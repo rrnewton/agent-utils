@@ -6541,3 +6541,29 @@ fn revive_renders_the_lean_settings_a_profile_gained_after_launch() {
         .unwrap()
         .contains("'--lane' 'worker-hands'"));
 }
+
+#[test]
+fn revive_renders_the_command_guard_a_profile_gained_after_launch() {
+    // #2994: as the lean case above, and the candidate verification
+    // compares without the rendered guard settings.
+    let (fixture, _old, path) = profile_fixture();
+    let mut config = agent::read_private_json(&path).unwrap();
+    config["profiles"]["claude-recovery"]["command_guard"] = json!(true);
+    agent::atomic_json(&path, &config).unwrap();
+    let manager = fixture.manager();
+    manager.revive("worker", false, None, TIMEOUT).unwrap();
+    let new = manager.load("worker").unwrap();
+    let settings = crate::command_guard::settings_path(&manager.registry, "worker");
+    assert!(
+        new.arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--settings" && pair[1] == settings.display().to_string()),
+        "{:?}",
+        new.arguments
+    );
+    let rendered: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert!(rendered["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("'command-guard-hook'"));
+}

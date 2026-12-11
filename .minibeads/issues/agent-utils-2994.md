@@ -1,0 +1,143 @@
+---
+title: 'fleet-command-guard-hook: an opt-in PreToolUse guard against process substitution, device paths and filler pipes'
+status: in_progress
+priority: 2
+issue_type: feature
+labels:
+- agentctl
+created_at: 2026-12-11T17:42:00-05:00
+updated_at: 2026-12-11T17:42:00-05:00
+---
+
+# Description
+
+Agents reach by accident for command forms a fleet has ruled out:
+process substitution, discarding stderr to a device, and a filler
+pipe that keeps zero lines. A written rule is read once; a hook
+refuses the call every time, with the remedy in the refusal.
+
+The guard is opt-in per launch profile, because a lane whose profile
+does not ask for it must launch exactly as before. It is an accident
+guard, not a security boundary.
+
+# Design
+
+`command_guard: true` in a Claude launch profile renders a
+PreToolUse hook at every launch, through the same rendered-settings
+machinery as `coordinator_lean` (#2322): the operator's own
+`--settings` is merged, the hook command ends in `|| exit 2` so a
+hook that cannot run blocks the call, and a profile with both keys
+keeps one settings file holding both hooks. Re-rendering recognises
+either rendered file, so a relaunch is idempotent, gaining or losing
+one policy never keeps the other's hook, and the revive candidate
+comparison strips the rendered settings (guard-only keeps its MCP
+arguments in that comparison, since the guard renders no MCP
+configuration). Headless Claude is covered: the wrapper launch uses
+the same renderer. A takeover's interactive session is the owner's
+own and is not guarded, as it is not lean.
+
+The hook refuses:
+
+- Bash process substitution, `<(...)` and `>(...)`;
+- Bash `/dev/` device paths, including `2>/dev/null`, `</dev/null`,
+  quoted redirection targets, repeated separators and `..` forms,
+  and a path after `=` such as `--output=/dev/null`;
+- a filler pipe keeping zero lines. The asked form is `| head -0`;
+  the implementation widens it, by name, to `-n 0`, `-n0`, combined
+  short forms, `--lines 0` and `--lines=0`, after a pipe only;
+- Read, Write and Edit whose `file_path` is lexically under `/dev/`
+  after normalising `.`, `..` and repeated separators, resolving a
+  relative path against the hook input's cwd.
+
+Merging stderr with `2>&1` is the mandated form and is never
+refused. The Bash scan is shell-aware: quoted and escaped text,
+comments, grep patterns and heredoc bodies pass (an unquoted heredoc
+body's substitutions are scanned, since those run; a here-string's
+word is literal), while command substitution, backticks, a
+double-quoted `$(...)` and a nested `bash` or `sh -c` are scanned
+recursively. A refusal names the rule and the remedy — stderr to an
+absolute file in the lane's own folder — and the lane coordinator by
+name, from the recorded manager or designated coordinator, for a
+false-positive report; it says never to bypass the guard, and never
+echoes the command or a path from it.
+
+Named residuals, because this is an accident guard: variables and
+parameter, brace or arithmetic expansion values, `eval`, scripts and
+other interpreters, aliases and functions defined elsewhere, a fully
+quoted device path passed as an ordinary argument (a quoted
+redirection target is refused), symlinks (file paths are normalised
+lexically, never resolved), dynamically built words, a heredoc
+inside a command substitution, nesting past the scan depth, tools
+other than Bash/Read/Write/Edit, and byte-count filler such as
+`| head -c 0`.
+
+The Python edition parses and reports the key and refuses to launch
+or relaunch it, like `coordinator_lean`.
+
+## Muse and Codex, scoped rather than waved at
+
+**Muse** has plugin hooks with trust, and agentctl already approves
+exact hook capabilities through `muse plugins list` / `inspect` /
+`approve` (#1972), but it installs no per-launch plugin. The route
+would cost: author and version a bundle; install it with `muse
+plugins install <path> --scope user|project`; approve its exact
+`plugin:<id>:hook:...` capability at its current definition hash;
+enable it. The blocker to prove first is isolation finer than those
+scopes: a user-scope enabled plugin loads in future sessions
+generally and a project-scope one in that project, so guarded and
+unguarded lanes sharing either would share the guard, and
+enable/disable would race concurrent launches. Then: carry the agent
+and registry into the hook (no per-launch hook arguments are known
+here, so a bundle per agent or a proved environment interpolation);
+re-approve whenever the bundle or the agentctl path changes the hash,
+without weakening the #1932 decline-by-default answer for other
+hooks; clean up with `disable`/`remove` only when no live lane still
+needs it, including after a crash or a profile losing the key; map
+Muse's tool names and hook input fields; and prove the headless
+transports load it.
+
+**Codex** has no hook install path in this repository and no
+per-launch settings file agentctl renders into, as Claude's
+`--settings` gives it. The installed CLI's plugin route installs
+from a configured or remote marketplace (`codex plugin add
+PLUGIN@MARKETPLACE`), with no local-bundle form in its help. A
+follow-up must first prove a per-profile isolation surface — a config
+override, a per-lane Codex home, or project config — that mutates
+neither the user's global config nor the repository for other lanes,
+then Codex's hook event, tool names and input schema, its trust
+step, and that a deny holds under the profile's bypass flag.
+
+Until either is proved, the key refuses at load for every harness
+but Claude, by name.
+
+# Acceptance Criteria
+
+- [x] Opt-in Claude profile key; other harnesses and a bad value
+  refused at load; a profile without it launches as before.
+- [x] Each refused form tested, `2>&1` allowed, and quoted, escaped,
+  comment, heredoc, substitution, nested-shell and file-tool cases.
+- [x] Both hooks in one file beside `coordinator_lean`, idempotent
+  relaunch, revive verification.
+- [x] Python parity: parse, report, refuse launch and relaunch.
+- [x] User guide and harness support matrix in the same change.
+- [ ] A disposable live Claude lane proves the real hook, or the
+  live limit stays named below.
+- [ ] Muse and Codex, each on the scoped route above, or their
+  blockers re-proved.
+
+# Notes
+
+Claude slice delivered in the Rust edition (`command_guard` in
+`rs/agentctl/src/profiles.rs`, `rs/agentctl/src/command_guard.rs`,
+the hidden `command-guard-hook`, rendered through the generalised
+settings renderer in `rs/agentctl/src/lean.rs`), with the Python
+edition refusing it. `status` shows `command_guard`. No differential
+case was added: the cross suite carries no lean or strict-MCP profile
+case either, and the editions deliberately differ here (one renders,
+one refuses), each tested in its own suite.
+
+Not yet verified: a disposable live Claude lane. The PreToolUse
+mechanism, settings merge and `|| exit 2` are the ones #2322 proved
+live, and the hook binary is tested over stdin, but no real harness
+has run this guard yet. This issue stays in progress for that proof
+and for Muse and Codex.

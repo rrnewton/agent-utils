@@ -382,6 +382,9 @@ enum Commands {
     /// Internal: the coordinator-lean PreToolUse hook a lean launch's settings run before every tool call (#2322); reads the hook input on stdin, prints a deny decision or nothing
     #[command(hide = true, name = "lean-hook")]
     LeanHook(LeanHook),
+    /// Internal: the command-guard PreToolUse hook a guarded launch's settings run before Bash and file calls (#2994); reads the hook input on stdin, prints a deny decision or nothing
+    #[command(hide = true, name = "command-guard-hook")]
+    CommandGuardHook(CommandGuardHook),
     /// Queue /compact for a headless agent; it runs when the current turn ends and the log records compact.started and compact.completed with token counts
     #[command(after_help = "Example: agentctl compact coordinator")]
     Compact(Named),
@@ -1445,6 +1448,13 @@ struct LeanHook {
     /// An operator-added read-only command, as space-separated words that a command must start with (repeatable)
     #[arg(long = "extra-command", value_name = "WORDS")]
     extra_commands: Vec<String>,
+}
+
+#[derive(Args)]
+struct CommandGuardHook {
+    /// The agent this hook guards; a refusal names its recorded lane coordinator for a false-positive report
+    #[arg(long, value_name = "NAME")]
+    agent: String,
 }
 
 #[derive(Args)]
@@ -4670,16 +4680,52 @@ const LEAN_HOOK_INPUT_LIMIT: u64 = 4 * 1024 * 1024;
 /// `agentctl lean-hook` (#2322): decide one PreToolUse call of a coordinator-lean agent. A deny
 /// prints the PreToolUse decision; a pass prints nothing; an input it cannot read fails, which
 /// the settings' `|| exit 2` turns into a blocked call.
-fn run_lean_hook(registry: &Path, herdr_bin: &Path, value: &LeanHook) -> Result<i32, Failure> {
+fn read_hook_input(name: &str) -> Result<Value, Failure> {
     use std::io::Read as _;
     let failed = |message: String| Failure::Agent(AgentError::Delivery(message));
     let mut text = String::new();
     std::io::stdin()
         .take(LEAN_HOOK_INPUT_LIMIT)
         .read_to_string(&mut text)
-        .map_err(|error| failed(format!("lean-hook: cannot read the hook input: {error}")))?;
-    let input: Value = serde_json::from_str(&text)
-        .map_err(|error| failed(format!("lean-hook: the hook input is not JSON: {error}")))?;
+        .map_err(|error| failed(format!("{name}: cannot read the hook input: {error}")))?;
+    serde_json::from_str(&text)
+        .map_err(|error| failed(format!("{name}: the hook input is not JSON: {error}")))
+}
+
+/// `agentctl command-guard-hook` (#2994): decide one PreToolUse call of a
+/// guarded agent. The registry is read only to name the lane coordinator
+/// in a refusal; an unreadable registry still refuses, unnamed.
+fn run_command_guard_hook(
+    registry: &Path,
+    herdr_bin: &Path,
+    value: &CommandGuardHook,
+) -> Result<i32, Failure> {
+    let failed = |message: String| Failure::Agent(AgentError::Delivery(message));
+    let input = read_hook_input("command-guard-hook")?;
+    let decision = crate::command_guard::decide(&input, None)
+        .map_err(|error| failed(format!("command-guard-hook: {error}")))?;
+    // Only a refusal reads the registry, to name the coordinator.
+    let decision = if matches!(decision, crate::lean::Decision::Deny(_)) {
+        let client = HerdrClient::with_executable("direct", herdr_bin).ok();
+        let coordinator = client
+            .as_ref()
+            .and_then(|client| ManagedAgents::new(client, registry).ok())
+            .and_then(|manager| manager.manager_target(&value.agent).ok())
+            .map(|(name, _)| name);
+        crate::command_guard::decide(&input, coordinator.as_deref())
+            .map_err(|error| failed(format!("command-guard-hook: {error}")))?
+    } else {
+        decision
+    };
+    if let Some(output) = decision.output() {
+        write_json(&output).map_err(Failure::Output)?;
+    }
+    Ok(0)
+}
+
+fn run_lean_hook(registry: &Path, herdr_bin: &Path, value: &LeanHook) -> Result<i32, Failure> {
+    let failed = |message: String| Failure::Agent(AgentError::Delivery(message));
+    let input = read_hook_input("lean-hook")?;
     let policy = crate::lean::HookPolicy {
         agent: value.agent.clone(),
         registry: registry.display().to_string(),
@@ -5345,6 +5391,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
     // records only for a send or interrupt, and touches nothing else (#2322).
     let command = match command {
         Commands::LeanHook(value) => return run_lean_hook(&args.registry, &args.herdr_bin, &value),
+        Commands::CommandGuardHook(value) => {
+            return run_command_guard_hook(&args.registry, &args.herdr_bin, &value)
+        }
         other => other,
     };
     // Directory and manifest I/O is lazy. Session-control commands never inspect the user plugin
@@ -8138,6 +8187,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::LeanHook(value) => {
             return run_lean_hook(&args.registry, &args.herdr_bin, &value);
         }
+        Commands::CommandGuardHook(value) => {
+            return run_command_guard_hook(&args.registry, &args.herdr_bin, &value);
+        }
         Commands::RunHeadless(value) => {
             let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -10426,6 +10478,25 @@ mod tests {
         assert_eq!(hook.extra_commands, vec!["/opt/t report".to_owned()]);
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("lean-hook"), "{help}");
+    }
+
+    #[test]
+    fn the_command_guard_hook_parses_and_stays_hidden() {
+        let cli = Cli::try_parse_from([
+            "agentctl",
+            "--registry",
+            "/team/.agentctl",
+            "command-guard-hook",
+            "--agent",
+            "worker",
+        ])
+        .unwrap();
+        let Some(Commands::CommandGuardHook(hook)) = cli.command else {
+            panic!("not the command guard hook")
+        };
+        assert_eq!(hook.agent, "worker");
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("command-guard-hook"), "{help}");
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod chat_transcript;
 pub mod cli;
 pub mod client;
 pub mod codex_goal;
+pub(crate) mod command_guard;
 pub mod console;
 pub(crate) mod credentials;
 pub mod error;

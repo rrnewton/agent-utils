@@ -70,6 +70,10 @@ pub(crate) struct LaunchProfile {
     /// time ceiling, tool denies and the `lean-hook`. Claude only; implies
     /// `no_mcp_servers`. `None` launches as before.
     pub(crate) coordinator_lean: Option<crate::lean::LeanPolicy>,
+    /// Command guard (#2994): a PreToolUse hook refusing process
+    /// substitution, `/dev/` paths and a filler `| head -0`. Claude only,
+    /// off by default; composes with `coordinator_lean` in one file.
+    pub(crate) command_guard: bool,
 }
 
 /// The roles a launch profile may give its agents (#897 chat-latency-stamps).
@@ -222,6 +226,9 @@ pub(crate) struct PublicProfile {
     /// The coordinator-lean setting (#2322), when the profile has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     coordinator_lean: Option<crate::lean::LeanPolicy>,
+    /// The command guard (#2994), when the profile sets it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    command_guard: bool,
 }
 
 impl LaunchProfile {
@@ -249,6 +256,7 @@ impl LaunchProfile {
             no_mcp_servers: self.no_mcp_servers,
             strict_mcp_config: self.strict_mcp_config.clone(),
             coordinator_lean: self.coordinator_lean.clone(),
+            command_guard: self.command_guard,
         }
     }
 }
@@ -414,6 +422,8 @@ struct RawProfile {
     strict_mcp_config: Option<String>,
     #[serde(default)]
     coordinator_lean: Option<Value>,
+    #[serde(default)]
+    command_guard: Option<Value>,
     #[serde(default)]
     muse_hooks_trust: Option<Value>,
     /// #2421 agentctl-asks-never-block, per profile; see [`permission_policy`].
@@ -1313,6 +1323,22 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
             raw.harness
         )));
     }
+    let command_guard = match raw.command_guard.as_ref() {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(fail(format!(
+                "profile {name:?} command_guard must be true or false"
+            )))
+        }
+    };
+    if command_guard && raw.harness != "claude" {
+        return Err(fail(format!(
+            "profile {name:?} command_guard applies only to harness claude (agentctl enforces \
+             it through a Claude Code PreToolUse hook; {} gets no per-launch hook from agentctl)",
+            raw.harness
+        )));
+    }
     if coordinator_lean.is_some() && raw.harness != "claude" {
         return Err(fail(format!(
             "profile {name:?} coordinator_lean applies only to harness claude (agentctl enforces it \
@@ -1354,6 +1380,7 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
         no_mcp_servers: raw.no_mcp_servers.unwrap_or(false) || coordinator_lean.is_some(),
         strict_mcp_config: raw.strict_mcp_config,
         coordinator_lean,
+        command_guard,
     })
 }
 

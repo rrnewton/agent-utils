@@ -2044,3 +2044,39 @@ def test_lean_profile_is_refused_at_launch_by_the_python_edition(tmp_path: Path)
     })
     with pytest.raises(AgentDeliveryError, match="only to harness claude"):
         load_profiles(other)
+
+
+def test_command_guard_profile_is_refused_at_launch_by_the_python_edition(tmp_path: Path) -> None:
+    # #2994: only the Rust edition renders the command-guard hook, so this
+    # edition parses and reports the key and refuses the launch.
+    _write_profiles(tmp_path, {
+        "guarded": {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+                    "argv": ["--dangerously-skip-permissions"], "command_guard": True},
+        "plain": {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+                  "argv": ["--dangerously-skip-permissions"]},
+    })
+    _path, profiles = load_profiles(tmp_path)
+    assert profiles["guarded"].command_guard is True
+    assert profiles["guarded"].no_mcp_servers is False
+    assert profiles["guarded"].public()["command_guard"] is True
+    assert profiles["guarded"].public()["requires_edition"] == "rust"
+    assert profiles["plain"].command_guard is False
+    assert "command_guard" not in profiles["plain"].public()
+    import io, contextlib
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        code = cli.main(["start", "guarded-agent", "--cwd", str(tmp_path), "--profile", "guarded"])
+    assert code == 2
+    assert "command_guard" in stderr.getvalue()
+    for label, profile, match in [
+        ("other", {"harness": "codex", "mode": "interactive", "reasoning_effort": "high",
+                   "argv": ["--yolo"], "command_guard": True}, "only to harness claude"),
+        ("bad", {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+                 "argv": ["--dangerously-skip-permissions"], "command_guard": "on"},
+         "must be true or false"),
+    ]:
+        root = tmp_path / label
+        root.mkdir()
+        _write_profiles(root, {"bad": profile})
+        with pytest.raises(AgentDeliveryError, match=match):
+            load_profiles(root)

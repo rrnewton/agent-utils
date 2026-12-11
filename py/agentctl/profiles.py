@@ -194,6 +194,9 @@ class LaunchProfile:
     #: Coordinator-lean launch (#2322): the Rust edition renders its settings and
     #: hook; this edition refuses at launch rather than launching unconfined.
     coordinator_lean: bool = False
+    #: Command guard (#2994): the Rust edition renders its PreToolUse hook;
+    #: this edition refuses at launch rather than launching unguarded.
+    command_guard: bool = False
     #: MCP config a Claude launch is pinned to (#2558); parsed here so a
     #: shared profiles file loads in both editions.
     strict_mcp_config: str | None = None
@@ -222,6 +225,9 @@ class LaunchProfile:
             result["strict_mcp_config"] = self.strict_mcp_config
         if self.coordinator_lean:
             result["coordinator_lean"] = True
+            result["requires_edition"] = "rust"
+        if self.command_guard:
+            result["command_guard"] = True
             result["requires_edition"] = "rust"
         if self.agentcloud is not None:
             result["agentcloud"] = dict(self.agentcloud)
@@ -753,6 +759,11 @@ def _profile(name: str, raw: object) -> LaunchProfile:
         raise AgentDeliveryError(f"profile {name!r} coordinator_lean must be true, false, or an object")
     if lean and harness != "claude":
         raise AgentDeliveryError(f"profile {name!r} coordinator_lean applies only to harness claude")
+    guard = raw.get("command_guard")
+    if guard is not None and not isinstance(guard, bool):
+        raise AgentDeliveryError(f"profile {name!r} command_guard must be true or false")
+    if guard and harness != "claude":
+        raise AgentDeliveryError(f"profile {name!r} command_guard applies only to harness claude")
     strict_mcp = raw.get("strict_mcp_config")
     if strict_mcp is not None and not isinstance(strict_mcp, str):
         raise AgentDeliveryError(f"profile {name!r} strict_mcp_config must be a string")
@@ -765,7 +776,7 @@ def _profile(name: str, raw: object) -> LaunchProfile:
     return LaunchProfile(
         name, harness, mode, model, effort, argv, tuple(environment), agentcloud,
         required, hooks_trust, tuple(masked or ()), tuple(unset or ()), bool(no_mcp) or bool(lean),
-        bool(lean), strict_mcp, raw.get("record_edges"),
+        bool(lean), bool(guard), strict_mcp, raw.get("record_edges"),
     )
 
 
@@ -991,7 +1002,7 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
 _PROFILE_FIELDS = frozenset({
     "harness", "mode", "model", "reasoning_effort", "argv", "env", "agentcloud", "record_edges",
     "role", "protocol", "required_env", "muse_hooks_trust", "masked_paths", "unset_env",
-    "no_mcp_servers", "coordinator_lean", "strict_mcp_config",
+    "no_mcp_servers", "coordinator_lean", "command_guard", "strict_mcp_config",
     "permission_prompts", "permission_deny_after_s", "approval_timeout_s",
 })
 _ROLES = ("coordinator", "liaison", "coordinator-hands", "worker")

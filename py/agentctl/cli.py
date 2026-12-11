@@ -769,6 +769,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "edition of agentctl enforces; start the agent with the Rust agentctl rather "
                     "than launching it unconfined"
                 )
+            if profile is not None and profile.command_guard:
+                raise ValueError(
+                    f"profile {profile.name!r} declares command_guard, which only the Rust "
+                    "edition of agentctl enforces; start the agent with the Rust agentctl rather "
+                    "than launching it unguarded"
+                )
             if profile is not None and profile.strict_mcp_config is not None:
                 raise ValueError(
                     f"profile {profile.name!r} declares strict_mcp_config, which only the Rust "

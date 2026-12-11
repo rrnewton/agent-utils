@@ -4303,6 +4303,28 @@ in at most 15 lines and the log path'`, and the answer comes back as an
 ordinary queued input. `agentctl status NAME` shows `coordinator_lean` for
 a lean agent.
 
+**Command guard (#2994).** A Claude launch profile may set
+`"command_guard": true`. It is off unless a profile asks for it, another
+harness refuses it at load, and the Python edition reports the key and
+refuses to launch it. At every launch (interactive, relaunch, and the
+headless wrapper) agentctl renders a PreToolUse hook into the agent's one
+`--settings` file, merging the profile's own settings; a profile that is
+also `coordinator_lean` keeps the lean file with both hooks in it. The
+hook refuses process substitution (`<(...)`, `>(...)`), `/dev/` device
+paths (including discarding stderr to a device), a filler pipe that keeps
+zero lines (`| head -0`, and the `-n 0` and `--lines=0` forms), and Read,
+Write or Edit under `/dev/`. Merging stderr with `2>&1` is never refused.
+The Bash scan is shell-aware: quoted and escaped text, comments, heredoc
+bodies and grep patterns pass, while command substitution, a double-quoted
+`$(...)` and a nested `bash` or `sh -c` are scanned. A refusal names the
+rule, the remedy (stderr to an absolute file in the lane's own folder) and
+the lane coordinator to report a false positive to; it never echoes the
+command. This is an accident guard, not a security boundary: variables and
+expansions, `eval`, scripts and other interpreters, a fully quoted device
+path as an ordinary argument, and symlinks can pass. `agentctl status
+NAME` shows `command_guard` for a guarded agent. The harness support
+matrix records what a Muse plugin route would cost and what Codex lacks.
+
 ## Headless worker extension
 
 When listed by `agentctl capabilities`, headless workers use the same names and

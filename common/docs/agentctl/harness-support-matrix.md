@@ -94,6 +94,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
 | No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude only) |
 | Coordinator-lean launch (`coordinator_lean`, #2322) | supported | none | none | none | partial (Claude only) |
+| Command guard (`command_guard`, #2994) | supported | none | none | none | partial (Claude only) |
 | Launch-argument overrides (`agentctl set --args`, #2558) | supported | partial (effort only) | partial (effort only) | none | supported (Claude and Muse) |
 | Strict MCP pin (`strict_mcp_config`, #2558) | supported | none | none | none | partial (Claude only) |
 | Transient-failure recovery | supported | supported | none | none | none |
@@ -1269,6 +1270,61 @@ with Claude Code 2.1.319).
 - **Headless**: Claude only. It is rendered at every wrapper launch, like
   the no-MCP arguments. A takeover's interactive session is the owner's
   own and is not lean.
+
+### Command guard (`command_guard`, #2994)
+
+An opt-in Claude launch-profile key (`command_guard: true` in
+`rs/agentctl/src/profiles.rs`) renders a PreToolUse hook
+(`rs/agentctl/src/command_guard.rs`, the hidden `command-guard-hook`,
+ending in `|| exit 2`) refusing process substitution, `/dev/` device
+paths, a filler `| head -0` (with its `-n 0` / `--lines=0` forms), and
+Read/Write/Edit under `/dev/`. `2>&1` is never refused. The scan is
+shell-aware for quotes, comments, escapes, heredocs, substitutions and
+nested `bash`/`sh -c`; variables, `eval`, scripts, symlinks and the rest
+of the module's named residuals make it an accident guard, not a security
+boundary. A guard-only launch renders `REGISTRY/command-guard-settings/NAME.json`;
+with `coordinator_lean` both hooks share the lean file, and re-rendering
+recognises either rendered file, so a relaunch is idempotent and the
+revive candidate comparison strips it (guard-only keeps its MCP
+arguments in that comparison).
+
+- **Claude Code**: supported, at `start` and every relaunch through the
+  one renderer. Interactive and headless (below). A takeover's
+  interactive session is the owner's own and is not guarded, as it is not
+  lean. The Python edition parses and reports the key and refuses to
+  launch or relaunch it.
+- **Muse**: none, and the route is a plugin, not a settings file. Muse
+  has plugin hooks with trust, and agentctl already approves exact hook
+  capabilities through `muse plugins list` / `inspect` / `approve`
+  (#1972, above), but it installs no per-launch plugin. A follow-up would
+  have to author and version a bundle, install it with `muse plugins
+  install <path> --scope user|project`, approve its exact
+  `plugin:<id>:hook:...` capability at its current definition hash, and
+  enable it — and first prove an isolation unit finer than those scopes:
+  a user-scope enabled plugin loads in future sessions generally and a
+  project-scope one in that project, so guarded and unguarded lanes
+  sharing either would share the guard, and enable/disable would race
+  concurrent launches. It must also carry the agent and registry into
+  the hook (no per-launch hook arguments are known here, so a bundle per
+  agent or a proved environment interpolation), re-approve whenever the
+  bundle or the agentctl path changes the hash without weakening the
+  #1932 decline-by-default answer for other hooks, clean up with
+  `disable`/`remove` only when no live lane still needs it, map Muse's
+  tool names and hook input fields, and prove the headless transports
+  load it. Until that isolation is proved, the key refuses at load.
+- **Codex**: none. This repository has no Codex hook install path and no
+  per-launch settings file to render into, as Claude's `--settings`
+  gives it; the installed CLI's plugin route installs from a configured
+  or remote marketplace (`codex plugin add PLUGIN@MARKETPLACE`), with no
+  local-bundle form in its help. A follow-up must first prove a
+  per-profile isolation surface (a config override, a per-lane Codex
+  home, or project config) that mutates neither the user's global config
+  nor the repository for other lanes, then Codex's hook event, tool
+  names and input schema, its trust step, and that a deny holds under
+  the profile's bypass flag. The key refuses at load meanwhile.
+- **agentcloud, Unknown TUI**: none; refused at load.
+- **Headless**: Claude only, rendered at every wrapper launch through
+  the same renderer as lean.
 
 ### Launch-argument overrides (`agentctl set --args`, #2558)
 

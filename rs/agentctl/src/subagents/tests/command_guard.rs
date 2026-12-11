@@ -1,0 +1,233 @@
+//! `#2994 fleet-command-guard-hook`: an opt-in Claude profile renders the
+//! command-guard PreToolUse hook, both hooks share one file when the
+//! profile is also coordinator-lean, other harnesses refuse at load, and
+//! a profile without the key launches as before. The hook's decisions are
+//! unit-tested in `crate::command_guard::tests`.
+
+use super::*;
+
+fn write_profiles(fixture: &Fixture, profiles: &Value) -> PathBuf {
+    if !fixture.root.join(".git").exists() {
+        assert!(std::process::Command::new("/usr/bin/git")
+            .args(["init", "-q"])
+            .arg(&fixture.root)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(fixture.root.join(".gitignore"), ".agentctl/\n").unwrap();
+    }
+    let directory = fixture.root.join(".agentctl");
+    agent::create_private_directory(&directory, "test launch profiles", false, false).unwrap();
+    let path = directory.join("profiles.json");
+    agent::atomic_json(
+        &path,
+        &json!({"schema": "agentctl-profiles/v1", "profiles": profiles}),
+    )
+    .unwrap();
+    path
+}
+
+fn start(fixture: &Fixture, profile: &str, argv: &[&str]) {
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                profile: Some(profile.to_owned()),
+                harness: "claude".to_owned(),
+                harness_args: argv.iter().map(|item| (*item).to_owned()).collect(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+}
+
+fn hooks(path: &Path) -> Vec<String> {
+    let rendered: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    rendered["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["hooks"][0]["command"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn settings_arguments(arguments: &[String]) -> Vec<&String> {
+    arguments
+        .windows(2)
+        .filter(|pair| pair[0] == "--settings")
+        .map(|pair| &pair[1])
+        .collect()
+}
+
+#[test]
+fn a_guarded_profile_renders_its_hook_and_status_names_it() {
+    let fixture = Fixture::new();
+    write_profiles(
+        &fixture,
+        &json!({"guarded": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions"],
+            "command_guard": true,
+        }}),
+    );
+    start(&fixture, "guarded", &["--dangerously-skip-permissions"]);
+    let manager = fixture.manager();
+    let record = manager.load("worker").unwrap();
+    let settings = crate::command_guard::settings_path(&manager.registry, "worker");
+    assert_eq!(
+        settings_arguments(&record.arguments),
+        vec![&settings.display().to_string()]
+    );
+    assert!(
+        !record.arguments.contains(&"--strict-mcp-config".to_owned()),
+        "the guard implies no MCP rendering: {:?}",
+        record.arguments
+    );
+    let rendered = hooks(&settings);
+    assert_eq!(rendered.len(), 1);
+    assert!(rendered[0].contains("'command-guard-hook' '--agent' 'worker'"));
+    assert_eq!(manager.status("worker").unwrap()["command_guard"], true);
+    // The one relaunch renderer (revive, restart and the headless wrapper
+    // launch) re-renders in place, never merging the file into itself.
+    let again = manager
+        .render_relaunch_arguments(&record, record.arguments.clone(), true)
+        .unwrap();
+    assert_eq!(settings_arguments(&again).len(), 1);
+    assert_eq!(hooks(&settings).len(), 1);
+}
+
+#[test]
+fn lean_and_guard_share_one_settings_file() {
+    let fixture = Fixture::new();
+    let profiles = |lean: bool| {
+        let mut profile = json!({
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions", "--settings", "{\"env\":{\"KEEP\":\"1\"}}"],
+            "command_guard": true,
+        });
+        if lean {
+            profile["coordinator_lean"] = json!({"lanes": ["worker-hands"]});
+        }
+        json!({"both": profile})
+    };
+    write_profiles(&fixture, &profiles(true));
+    let manager = fixture.manager();
+    // no_mcp_servers as the loaded lean profile declares it.
+    manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                profile: Some("both".to_owned()),
+                harness: "claude".to_owned(),
+                harness_args: vec![
+                    "--dangerously-skip-permissions".to_owned(),
+                    "--settings".to_owned(),
+                    "{\"env\":{\"KEEP\":\"1\"}}".to_owned(),
+                ],
+                no_mcp_servers: true,
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let record = manager.load("worker").unwrap();
+    let lean = crate::lean::settings_path(&manager.registry, "worker");
+    assert_eq!(
+        settings_arguments(&record.arguments),
+        vec![&lean.display().to_string()],
+        "one settings file: {:?}",
+        record.arguments
+    );
+    let rendered: Value = serde_json::from_str(&fs::read_to_string(&lean).unwrap()).unwrap();
+    assert_eq!(
+        rendered["env"]["KEEP"], "1",
+        "the operator's settings merge"
+    );
+    let rendered = hooks(&lean);
+    assert_eq!(rendered.len(), 2, "{rendered:?}");
+    assert!(rendered[0].contains("'lean-hook'"));
+    assert!(rendered[1].contains("'command-guard-hook'"));
+    // Losing lean on a relaunch moves to the guard file with only its hook:
+    // the rendered lean file is recognised, never merged into itself.
+    write_profiles(&fixture, &profiles(false));
+    let again = manager
+        .render_relaunch_arguments(&record, record.arguments.clone(), true)
+        .unwrap();
+    let guard = crate::command_guard::settings_path(&manager.registry, "worker");
+    assert_eq!(
+        settings_arguments(&again),
+        vec![&guard.display().to_string()]
+    );
+    let rendered = hooks(&guard);
+    assert_eq!(rendered.len(), 1);
+    assert!(rendered[0].contains("'command-guard-hook'"));
+}
+
+#[test]
+fn the_guard_is_opt_in_and_claude_only() {
+    let fixture = Fixture::new();
+    write_profiles(
+        &fixture,
+        &json!({"plain": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions"], "command_guard": false,
+        }}),
+    );
+    start(&fixture, "plain", &["--dangerously-skip-permissions"]);
+    let manager = fixture.manager();
+    let record = manager.load("worker").unwrap();
+    assert!(settings_arguments(&record.arguments).is_empty());
+    assert!(!crate::command_guard::settings_path(&manager.registry, "worker").exists());
+    assert!(manager
+        .status("worker")
+        .unwrap()
+        .get("command_guard")
+        .is_none());
+
+    for (harness, argv, guard, why) in [
+        ("codex", "--yolo", json!(true), "only to harness claude"),
+        ("muse", "--yolo", json!(true), "only to harness claude"),
+        (
+            "claude",
+            "--dangerously-skip-permissions",
+            json!("on"),
+            "must be true or false",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        write_profiles(
+            &fixture,
+            &json!({"bad": {
+                "harness": harness, "mode": "interactive", "reasoning_effort": "high",
+                "argv": [argv], "command_guard": guard,
+            }}),
+        );
+        let root =
+            crate::profiles::configuration_root(&fixture.root, &fixture.manager().registry, false)
+                .unwrap();
+        let error = crate::profiles::load_profiles(&root, false).unwrap_err();
+        assert!(error.to_string().contains(why), "{harness}: {error}");
+    }
+}
+
+#[test]
+fn guard_only_comparison_keeps_the_strict_mcp_pin() {
+    let fixture = Fixture::new();
+    let registry = &fixture.manager().registry;
+    let guard = crate::command_guard::settings_path(registry, "worker");
+    let arguments = vec![
+        "--settings".to_owned(),
+        guard.display().to_string(),
+        "--strict-mcp-config".to_owned(),
+        "--mcp-config".to_owned(),
+        "/pins/servers.json".to_owned(),
+    ];
+    assert_eq!(
+        crate::lean::without_rendered_settings(&arguments, registry, "worker", false),
+        arguments[2..]
+    );
+}

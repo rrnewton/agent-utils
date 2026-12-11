@@ -3562,15 +3562,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(refreshed) = refreshed.as_ref() {
             effectives.insert(0, refreshed);
         }
-        // A coordinator-lean candidate carries the agentctl-rendered lean and
-        // no-MCP arguments (#2322), which no recorded or refreshed spec need
-        // hold; they are compared without them.
-        let lean = self
-            .profile_for_record(old)
+        // A lean or guarded candidate carries the agentctl-rendered settings
+        // (and, when lean, no-MCP) arguments (#2322/#2994), which no recorded
+        // or refreshed spec need hold; they are compared without them.
+        let profile = self.profile_for_record(old);
+        let lean = profile
+            .as_ref()
             .is_some_and(|profile| profile.coordinator_lean.is_some());
+        let guard = profile
+            .as_ref()
+            .is_some_and(|profile| profile.command_guard);
         let comparable = |arguments: &[String]| -> Vec<String> {
-            if lean {
-                crate::lean::without_rendered(arguments, &self.registry, &old.name)
+            if lean || guard {
+                // Guard-only keeps its MCP arguments in the comparison.
+                crate::lean::without_rendered_settings(arguments, &self.registry, &old.name, lean)
             } else {
                 arguments.to_vec()
             }

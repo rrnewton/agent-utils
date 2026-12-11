@@ -241,7 +241,7 @@ pub(crate) fn settings_path(registry: &Path, agent: &str) -> PathBuf {
         .join(format!("{agent}.json"))
 }
 
-fn shell_quote(word: &str) -> String {
+pub(crate) fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
@@ -371,16 +371,35 @@ fn read_operator_settings(value: &str) -> Result<Value, String> {
         .map_err(|error| format!("the profile's --settings {value} is not JSON: {error}"))
 }
 
-/// Render a lean launch: write the agent's settings file (the operator's own `--settings`, if the
-/// arguments carry one, merged with the lean settings) and return the arguments with that one
-/// `--settings` in place of the operator's. Idempotent: arguments that already name this agent's
-/// rendered file are rendered again from scratch, never merged into themselves.
-pub(crate) fn apply_launch(
+/// Every settings file agentctl renders for `agent`: lean, and guard-only
+/// (#2994). Re-rendering recognises both, so gaining or losing one policy
+/// never merges a rendered file into itself or keeps the other's hooks.
+fn rendered_paths(registry: &Path, agent: &str) -> [PathBuf; 2] {
+    [
+        settings_path(registry, agent),
+        crate::command_guard::settings_path(registry, agent),
+    ]
+}
+
+/// Render agentctl-owned Claude settings: write `ours` (the operator's own
+/// `--settings`, if the arguments carry one, merged with each of
+/// `additions` in order) and return the arguments with that one
+/// `--settings` in place of the operator's. Idempotent: arguments that
+/// already name either rendered file of this agent are rendered again from
+/// scratch, in the same place.
+pub(crate) fn apply_rendered_settings(
     arguments: &[String],
-    launch: &LeanLaunch<'_>,
+    registry: &Path,
+    agent: &str,
+    ours: &Path,
+    label: &str,
+    additions: &[Value],
 ) -> Result<Vec<String>, String> {
-    let ours = settings_path(launch.registry, launch.agent);
     let ours_text = ours.display().to_string();
+    let rendered: Vec<String> = rendered_paths(registry, agent)
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
     let mut kept = Vec::with_capacity(arguments.len() + 2);
     let mut operator: Option<String> = None;
     let mut position: Option<usize> = None;
@@ -403,54 +422,92 @@ pub(crate) fn apply_launch(
             None
         };
         if let Some(value) = value {
-            if value == ours_text {
+            if rendered.contains(&value) {
                 // Re-rendered in the same place, so a relaunch keeps its argument order.
                 position.get_or_insert(kept.len());
                 continue;
             }
             if operator.is_some() {
-                return Err(
-                    "the launch arguments carry more than one --settings; a lean launch merges \
-                     exactly one"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "the launch arguments carry more than one --settings; a {label} launch \
+                     merges exactly one"
+                ));
             }
             operator = Some(value);
         }
     }
-    let base = match operator.as_deref() {
+    let mut merged = match operator.as_deref() {
         Some(value) => read_operator_settings(value)?,
         None => Value::Object(Map::new()),
     };
-    let merged = merge_settings(base, &lean_settings(launch))?;
-    let directory = launch.registry.join(SETTINGS_DIRECTORY);
-    crate::agent::create_private_directory(&directory, "lean settings", false, true)
+    for addition in additions {
+        merged = merge_settings(merged, addition)?;
+    }
+    let directory = ours
+        .parent()
+        .expect("a rendered settings path has a directory");
+    crate::agent::create_private_directory(directory, "rendered settings", false, true)
         .map_err(|error| error.to_string())?;
-    crate::agent::atomic_json(&ours, &merged).map_err(|error| error.to_string())?;
+    crate::agent::atomic_json(ours, &merged).map_err(|error| error.to_string())?;
     let at = position.unwrap_or(kept.len());
     kept.splice(at..at, ["--settings".to_owned(), ours_text]);
     Ok(kept)
 }
 
-/// `arguments` without what a lean launch of `agent` renders: its `--settings` and the
-/// agentctl-owned strict-MCP arguments. A relaunch verification compares the rest, since a
+/// Render a lean launch (#2322), through [`apply_rendered_settings`].
+#[cfg(test)]
+pub(crate) fn apply_launch(
+    arguments: &[String],
+    launch: &LeanLaunch<'_>,
+) -> Result<Vec<String>, String> {
+    apply_rendered_settings(
+        arguments,
+        launch.registry,
+        launch.agent,
+        &settings_path(launch.registry, launch.agent),
+        "lean",
+        &[lean_settings(launch)],
+    )
+}
+
+/// `arguments` without what a lean launch of `agent` renders: its
+/// `--settings` (either rendered file, #2994) and the agentctl-owned
+/// strict-MCP arguments. A relaunch verification compares the rest, since a
 /// recorded or refreshed launch spec need not hold them.
+#[cfg(test)]
 pub(crate) fn without_rendered(arguments: &[String], registry: &Path, agent: &str) -> Vec<String> {
-    let ours = settings_path(registry, agent).display().to_string();
+    without_rendered_settings(arguments, registry, agent, true)
+}
+
+/// As [`without_rendered`], keeping the MCP arguments when `lean_mcp` is
+/// false: a guard-only launch renders no MCP configuration, so a strict-MCP
+/// pin beside it is the profile's and must still compare.
+pub(crate) fn without_rendered_settings(
+    arguments: &[String],
+    registry: &Path,
+    agent: &str,
+    lean_mcp: bool,
+) -> Vec<String> {
+    let rendered: Vec<String> = rendered_paths(registry, agent)
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
     let empty_mcp = registry.join("mcp-empty.json").display().to_string();
     let mut kept = Vec::with_capacity(arguments.len());
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
         let pair_value = arguments.get(index + 1);
-        if (argument == "--settings" && pair_value == Some(&ours))
-            || (argument == "--mcp-config" && pair_value == Some(&empty_mcp))
+        if (argument == "--settings" && pair_value.is_some_and(|value| rendered.contains(value)))
+            || (lean_mcp && argument == "--mcp-config" && pair_value == Some(&empty_mcp))
         {
             index += 2;
             continue;
         }
-        if argument == "--strict-mcp-config"
-            || argument.strip_prefix("--settings=") == Some(ours.as_str())
+        if (lean_mcp && argument == "--strict-mcp-config")
+            || argument
+                .strip_prefix("--settings=")
+                .is_some_and(|value| rendered.iter().any(|ours| ours == value))
         {
             index += 1;
             continue;

@@ -12203,10 +12203,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     crate::profiles::with_strict_mcp(&structured_arguments, &path);
             }
         }
-        // Coordinator-lean rendering (#2322), from the named profile's setting.
-        if let Some(policy) = self.lean_policy(options.profile.as_deref(), &cwd) {
-            structured_arguments =
-                self.lean_arguments(&structured_arguments, &policy, agent_name)?;
+        // Coordinator-lean (#2322) and command-guard (#2994) rendering, from
+        // the named profile's settings, in one settings file.
+        let (lean, guard) = self.settings_policy(options.profile.as_deref(), &cwd);
+        if lean.is_some() || guard {
+            structured_arguments = self.rendered_settings_arguments(
+                &structured_arguments,
+                lean.as_ref(),
+                guard,
+                agent_name,
+            )?;
         }
         // A harness with its own folder-trust screen trusts this launch's directory for the
         // session only, so an unattended start never parks on it.
@@ -13991,14 +13997,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// The one relaunch renderer (#2558): in start's order it
     /// re-validates a stored override against the allow-list, strips
     /// recorded MCP config under a no-MCP or lean profile, renders
-    /// no-MCP, strict MCP, coordinator-lean (when `include_lean`), and
+    /// no-MCP, strict MCP, lean/guard settings (when `include_settings`), and
     /// safety arguments last. Codex's non-login-shell safety applies
     /// only when the project launch environment needs it, as at start.
     fn render_relaunch_arguments(
         &self,
         record: &AgentRecord,
         arguments: Vec<String>,
-        include_lean: bool,
+        include_settings: bool,
     ) -> Result<Vec<String>> {
         let profile = self.profile_for_record(record);
         if let Some(overridden) = &record.args_override {
@@ -14028,12 +14034,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let no_mcp = profile
             .as_ref()
             .is_some_and(|profile| profile.no_mcp_servers);
-        let lean_policy = if include_lean {
-            profile
-                .as_ref()
-                .and_then(|profile| profile.coordinator_lean.clone())
+        // Settings are launch-time files (#2322/#2994): only a real launch
+        // renders them, never a status or set composition.
+        let (lean_policy, guard) = if include_settings {
+            (
+                profile
+                    .as_ref()
+                    .and_then(|profile| profile.coordinator_lean.clone()),
+                profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.command_guard),
+            )
         } else {
-            None
+            (None, false)
         };
         let lean = profile
             .as_ref()
@@ -14072,8 +14085,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
             arguments = crate::profiles::with_strict_mcp(&arguments, &path);
         }
-        if let Some(policy) = &lean_policy {
-            arguments = self.lean_arguments(&arguments, policy, &record.name)?;
+        if lean_policy.is_some() || guard {
+            arguments = self.rendered_settings_arguments(
+                &arguments,
+                lean_policy.as_ref(),
+                guard,
+                &record.name,
+            )?;
         }
         // The launch's session-only folder trust, as at start; a no-op when already present.
         if let Some(adapter) = crate::harness::adapter(&record.harness) {
@@ -14103,47 +14121,83 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         profiles.get(profile_name).cloned()
     }
 
-    /// The coordinator-lean setting of launch profile `profile` as seen from `cwd` (#2322).
-    fn lean_policy(&self, profile: Option<&str>, cwd: &Path) -> Option<crate::lean::LeanPolicy> {
-        let root = crate::profiles::configuration_root(cwd, &self.registry, false).ok()?;
-        let (_, profiles) = crate::profiles::load_profiles(&root, false).ok()?;
-        profiles.get(profile?)?.coordinator_lean.clone()
+    /// The lean and command-guard settings of launch profile `profile` as
+    /// seen from `cwd` (#2322/#2994).
+    fn settings_policy(
+        &self,
+        profile: Option<&str>,
+        cwd: &Path,
+    ) -> (Option<crate::lean::LeanPolicy>, bool) {
+        let Some(root) = crate::profiles::configuration_root(cwd, &self.registry, false).ok()
+        else {
+            return (None, false);
+        };
+        let Some((_, profiles)) = crate::profiles::load_profiles(&root, false).ok() else {
+            return (None, false);
+        };
+        match profile.and_then(|name| profiles.get(name)) {
+            Some(profile) => (profile.coordinator_lean.clone(), profile.command_guard),
+            None => (None, false),
+        }
     }
 
-    /// Render a coordinator-lean launch of `agent_name` (#2322): write its settings file under
-    /// the registry and return `arguments` with that one `--settings`. The hook runs this
-    /// agentctl executable.
-    pub(crate) fn lean_arguments(
+    /// Render the agentctl-owned Claude settings of `agent_name`: the lean
+    /// policy, the command guard, or both hooks in the one lean file
+    /// (#2322/#2994). A guard-only launch uses its own file. The hooks run
+    /// this agentctl executable.
+    fn rendered_settings_arguments(
         &self,
         arguments: &[String],
-        policy: &crate::lean::LeanPolicy,
+        lean: Option<&crate::lean::LeanPolicy>,
+        guard: bool,
         agent_name: &str,
     ) -> Result<Vec<String>> {
+        let label = if lean.is_some() {
+            "lean"
+        } else {
+            "command-guard"
+        };
         let agentctl = std::env::current_exe().map_err(|error| {
             fail(format!(
-                "cannot name this agentctl executable for the coordinator-lean hook: {error}"
+                "cannot name this agentctl executable for the {label} hook: {error}"
             ))
         })?;
         // A first start renders before anything else has made the registry.
         agent_queue::registry::prepare(&self.registry).map_err(|error| {
             fail(format!(
-                "cannot prepare the agent registry for a coordinator-lean launch: {error}"
+                "cannot prepare the agent registry for a {label} launch: {error}"
             ))
         })?;
-        crate::lean::apply_launch(
-            arguments,
-            &crate::lean::LeanLaunch {
+        let mut additions = Vec::new();
+        if let Some(policy) = lean {
+            additions.push(crate::lean::lean_settings(&crate::lean::LeanLaunch {
                 policy,
                 agentctl: &agentctl,
                 registry: &self.registry,
                 agent: agent_name,
-            },
+            }));
+        }
+        if guard {
+            additions.push(crate::command_guard::guard_settings(
+                &agentctl,
+                &self.registry,
+                agent_name,
+            ));
+        }
+        let ours = if lean.is_some() {
+            crate::lean::settings_path(&self.registry, agent_name)
+        } else {
+            crate::command_guard::settings_path(&self.registry, agent_name)
+        };
+        crate::lean::apply_rendered_settings(
+            arguments,
+            &self.registry,
+            agent_name,
+            &ours,
+            label,
+            &additions,
         )
-        .map_err(|error| {
-            fail(format!(
-                "coordinator-lean launch of {agent_name:?}: {error}"
-            ))
-        })
+        .map_err(|error| fail(format!("{label} launch of {agent_name:?}: {error}")))
     }
 
     /// Declared masks: the profile's current `masked_paths` (#2163).
@@ -14247,13 +14301,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // Direct children in this registry (#1904), beside the managed_by
         // edge record_row already carries, for a per-lieutenant scan.
         result["children_count"] = json!(self.children_count(agent_name));
-        // A coordinator-lean agent says so (#2322), from its profile's current setting,
+        // A lean or guarded agent says so (#2322/#2994), from its profile's current setting,
         // which every launch renders.
-        if let Some(policy) = self
-            .profile_for_record(&record)
-            .and_then(|profile| profile.coordinator_lean)
-        {
-            result["coordinator_lean"] = json!(policy);
+        if let Some(profile) = self.profile_for_record(&record) {
+            if let Some(policy) = &profile.coordinator_lean {
+                result["coordinator_lean"] = json!(policy);
+            }
+            if profile.command_guard {
+                result["command_guard"] = json!(true);
+            }
         }
         // Name a terminal another registry also records (#1683): two
         // registries driving one pane is easy to miss from either side.
@@ -30568,6 +30624,8 @@ fi
 
     /// A stranded Claude Code prompt proved taken by its pinned session's transcript (#1099).
     mod claude_stranded;
+    /// Opt-in command-guard launches, alone and beside lean (#2994).
+    mod command_guard;
     /// The coordinator designation, created_by and managed_by edges, manage and the tree.
     mod control;
     /// Offline retirement of an exact adopted generation with no runtime mutation.

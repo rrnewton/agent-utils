@@ -398,6 +398,11 @@ def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRef
             f"recorded launch profile {record.profile!r} declares strict_mcp_config, "
             "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
         )
+    if selected.command_guard:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares command_guard, "
+            "which only the Rust edition of agentctl enforces; relaunch it with the Rust agentctl"
+        )
     if selected.no_mcp_servers or selected.coordinator_lean:
         raise AgentDeliveryError(
             f"recorded launch profile {record.profile!r} declares no-MCP or coordinator-lean rendering, "
