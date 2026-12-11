@@ -11752,7 +11752,7 @@ SCENES: tuple[Scene, ...] = (
                 "every section but Server is folded to its title, and says so",
                 "(() => { const toggles = [...document.querySelectorAll('#screen-settings .settings-section > h2 > .fold-toggle, "
                 "#screen-settings .settings-section > .group-head > h2 > .fold-toggle')]; "
-                "return toggles.length === 5 && toggles.every((b) => b.getAttribute('aria-expanded') === 'false' "
+                "return toggles.length === 6 && toggles.every((b) => b.getAttribute('aria-expanded') === 'false' "
                 "&& document.getElementById(b.getAttribute('aria-controls')).getAttribute('hidden') === 'until-found' "
                 "&& window.__visible(b.id)); })()",
             ),
