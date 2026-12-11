@@ -608,29 +608,41 @@ pub(crate) enum MuseModelAnswer {
     Unavailable,
 }
 
+fn muse_model_answer(line: &str) -> Option<MuseModelAnswer> {
+    let line = strip(line);
+    if line == "◆ model selection is not available for this session" {
+        return Some(MuseModelAnswer::Unavailable);
+    }
+    let rest = line.strip_prefix("Model set to ")?;
+    let model = rest
+        .strip_suffix(" for this session (saved model unchanged)")
+        .unwrap_or(rest);
+    (!model.is_empty()
+        && model.len() <= 256
+        && !model.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then(|| MuseModelAnswer::Set(model.to_owned()))
+}
+
 pub(crate) fn muse_model_answers(screen: &str) -> Vec<MuseModelAnswer> {
     let Some((transcript, _)) = muse_composer_regions(screen, false) else {
         return Vec::new();
     };
     splitlines(&transcript)
         .into_iter()
-        .filter_map(|line| {
-            let line = strip(line);
-            if line == "◆ model selection is not available for this session" {
-                return Some(MuseModelAnswer::Unavailable);
-            }
-            let rest = line.strip_prefix("Model set to ")?;
-            let model = rest
-                .strip_suffix(" for this session (saved model unchanged)")
-                .unwrap_or(rest);
-            (!model.is_empty()
-                && model.len() <= 256
-                && !model.chars().any(|c| c.is_whitespace() || c.is_control()))
-            .then(|| MuseModelAnswer::Set(model.to_owned()))
-        })
+        .filter_map(muse_model_answer)
         .collect()
 }
 
+/// The model answer when it is the last transcript row, as Muse draws a
+/// fresh switch. An older quoted or redrawn row higher up proves nothing.
+pub(crate) fn muse_trailing_model_answer(screen: &str) -> Option<MuseModelAnswer> {
+    let (transcript, _) = muse_composer_regions(screen, false)?;
+    splitlines(&transcript)
+        .into_iter()
+        .rev()
+        .find(|line| !strip(line).is_empty())
+        .and_then(muse_model_answer)
+}
 /// Return all structurally valid footer modes; callers require one authority.
 fn muse_footer_modes(lines: &[&str]) -> Vec<String> {
     lines

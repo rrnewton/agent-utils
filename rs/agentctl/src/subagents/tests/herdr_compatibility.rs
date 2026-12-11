@@ -82,6 +82,14 @@ pub(super) struct MuseEditor {
     pub(super) model_unavailable: bool,
     /// Enter clears a model command without an answer or footer change.
     pub(super) model_unproved: bool,
+    /// Completion rows under a staged model command.
+    pub(super) model_menu: bool,
+    /// Enter opens a model picker instead of switching.
+    pub(super) model_picker: bool,
+    /// A second switch answer redraws beside the real one.
+    pub(super) model_extra_answer: Option<String>,
+    /// The footer model after a switch, when canonicalised.
+    pub(super) model_footer: Option<String>,
 }
 
 /// Input a stalled Muse has not read yet.
@@ -126,6 +134,10 @@ impl Default for MuseEditor {
             model_answer: None,
             model_unavailable: false,
             model_unproved: false,
+            model_menu: false,
+            model_picker: false,
+            model_extra_answer: None,
+            model_footer: None,
         }
     }
 }
@@ -212,6 +224,9 @@ impl MuseEditor {
             }
             (None, Some(text)) if self.wrap_columns.is_some() => {
                 wrapped_editor(text, self.wrap_columns.unwrap())
+            }
+            (None, Some(text)) if self.model_menu && text.starts_with("/model ") => {
+                format!("❯ {text}\n  /model  Change the model")
             }
             (None, Some(text)) => format!("❯ {text}"),
             (None, None) => "❯".to_owned(),
@@ -338,11 +353,20 @@ impl MuseEditor {
             if self.model_unavailable {
                 self.history
                     .push("◆ model selection is not available for this session".to_owned());
+            } else if self.model_picker {
+                self.history
+                    .push("Choose a model\n  ⟩ model-first\n    model-second".to_owned());
             } else if !self.model_unproved {
-                self.model = model.to_owned();
+                self.model = self
+                    .model_footer
+                    .clone()
+                    .unwrap_or_else(|| model.to_owned());
                 self.effort = "high".to_owned();
                 let answer = self.model_answer.as_deref().unwrap_or(model);
                 self.history.push(format!("  Model set to {answer}"));
+                if let Some(extra) = self.model_extra_answer.clone() {
+                    self.history.push(format!("  Model set to {extra}"));
+                }
             }
             return Some(prompt);
         }

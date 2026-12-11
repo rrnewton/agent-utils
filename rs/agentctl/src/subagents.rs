@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{self, AgentApi, AgentError, DrainOptions, QueueResult, Target};
 use crate::client::{
-    muse_editor_rows_empty, muse_model_answers, muse_startup_metadata, muse_trust_prompt,
-    muse_verified_pane_status, muse_verified_process_editor_draft,
+    muse_editor_rows_empty, muse_model_answers, muse_startup_metadata, muse_trailing_model_answer,
+    muse_trust_prompt, muse_verified_pane_status, muse_verified_process_editor_draft,
     muse_verified_process_editor_rows, muse_verified_process_footer,
     muse_verified_process_idle_composer, muse_verified_process_paste_drawn,
     muse_verified_process_paste_in_composer, muse_verified_process_paste_is_exact_composer,

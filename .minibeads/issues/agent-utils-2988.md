@@ -20,8 +20,11 @@ and updates agentctl at once.
 
 A disposable Muse 1.4.29 session proved the direct form on 2026-12-11 ET.
 Its menu names `/model [<model-id>]`. A direct switch answers
-`Model set to MODEL`, sometimes with a session-only suffix, and the footer
-then names the requested model and its effective effort. A session without
+`Model set to MODEL`, sometimes with a session-only suffix. A later real
+agentctl-path smoke on a throwaway idle pane proved the bracketed paste too:
+an exact model is named by the answer while the footer shows a display
+label, and an alias is kept in the footer while the answer names its
+canonical model. The pane was restored and stopped. A session without
 model selection answers `model selection is not available for this session`.
 Muse may also save a catalogued model as the user's saved default. Agentctl
 must disclose that harness effect, not hide it.
@@ -45,8 +48,9 @@ refuses pending or in-flight queue work, and requires a verified idle Muse
 pane with an empty editor and no queued user-interface input.
 
 The guarded composer pastes `/model MODEL` once and presses Enter once.
-Success needs a new strict model answer, an idle empty editor, and a footer
-naming the exact requested model. Only then does one record save update
+Success needs one new trailing strict model answer, an idle empty editor,
+and a request binding: the answer names the requested exact model, or the
+footer keeps the requested alias. Two answers prove nothing. Only then does one record save update
 `model_override`, `resolved_model`, and the effective effort. An already
 matching footer types nothing. A definite refusal or uncertain outcome
 updates no metadata. Uncertain input is never retried automatically.

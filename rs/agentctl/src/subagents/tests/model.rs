@@ -346,3 +346,80 @@ fn live_model_refuses_unproved_harnesses_and_headless_by_name() {
     assert!(error.to_string().contains("headless"), "{error}");
     assert_eq!(live_input(&fixture), (0, Vec::<String>::new()));
 }
+
+#[test]
+fn live_model_menu_picker_and_ambiguous_answers_are_uncertain() {
+    for case in ["menu", "picker", "two-answers"] {
+        let fixture = Fixture::new();
+        let manager = live_muse(&fixture, &format!("live-model-{case}"));
+        {
+            let mut editor = fixture.client.muse_editor.lock().unwrap();
+            let editor = editor.as_mut().unwrap();
+            editor.model_menu = case == "menu";
+            editor.model_picker = case == "picker";
+            if case == "two-answers" {
+                editor.model_extra_answer = Some("model-other".to_owned());
+            }
+        }
+        let error = manager
+            .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("uncertain"), "{case}: {error}");
+        assert!(
+            error.to_string().contains("metadata was not updated"),
+            "{case}: {error}"
+        );
+        let expected_keys = if case == "menu" {
+            Vec::<String>::new()
+        } else {
+            vec!["Enter".to_owned()]
+        };
+        assert_eq!(live_input(&fixture), (1, expected_keys), "{case}");
+        assert_eq!(
+            manager.load("worker").unwrap().model_override,
+            None,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_live_exact_model_may_show_a_display_label_footer() {
+    // Real agentctl smoke, 2026-12-11 ET: the answer named the exact model
+    // and the footer showed only its display label.
+    let fixture = Fixture::new();
+    let manager = live_muse(&fixture, "live-model-label");
+    fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .model_footer = Some("model-second-label".to_owned());
+    let result = manager
+        .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+        .unwrap();
+    assert_eq!(result["effective_model"], "model-second");
+    assert!(result["evidence"]
+        .as_str()
+        .unwrap()
+        .contains("model-second-label"));
+}
+
+#[test]
+fn a_live_model_answer_bound_to_another_request_is_uncertain() {
+    let fixture = Fixture::new();
+    let manager = live_muse(&fixture, "live-model-other");
+    {
+        let mut editor = fixture.client.muse_editor.lock().unwrap();
+        let editor = editor.as_mut().unwrap();
+        editor.model_answer = Some("model-other".to_owned());
+        editor.model_footer = Some("model-other".to_owned());
+    }
+    let error = manager
+        .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("uncertain"), "{error}");
+    assert_eq!(manager.load("worker").unwrap().model_override, None);
+}

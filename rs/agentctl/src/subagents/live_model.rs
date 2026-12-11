@@ -122,14 +122,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     fn refuse_live_model_queue(&self, record: &AgentRecord, queue: &Path) -> Result<()> {
         let pending = agent::pending_prompts(queue)?;
-        let inflight = fs::read_dir(queue.join("inflight"))
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                    .count()
-            })
-            .unwrap_or(0);
+        let inflight = match fs::read_dir(queue.join("inflight")) {
+            Ok(entries) => entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(fail(format!("in-flight queue cannot be read: {error}"))),
+        };
         if pending.is_empty() && inflight == 0 {
             return Ok(());
         }
@@ -234,7 +234,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         current.model_override = Some(model.to_owned());
         current.resolved_model = Some(effective.clone());
-        current.effective_reasoning_effort = effort;
+        if effort.is_some() {
+            current.effective_reasoning_effort = effort;
+        }
         self.save(&current).map_err(|error| {
             fail(format!(
                 "the live switch was proved, but the agent record could not be saved: {error}"
@@ -328,21 +330,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                              available for this session",
                         ));
                     }
-                    if let Some(footer) = muse_verified_process_footer(&screen) {
-                        if footer.model == model {
-                            if let Some(MuseModelAnswer::Set(effective)) = answers
-                                .into_iter()
-                                .find(|answer| matches!(answer, MuseModelAnswer::Set(_)))
-                            {
-                                return Ok((
-                                    effective.clone(),
-                                    footer.effort,
-                                    format!(
-                                        "Muse answered Model set to {effective} and its footer \
-                                         names {model}"
-                                    ),
-                                ));
-                            }
+                    // One new trailing answer, bound to the request. An
+                    // exact model is named by the answer while the footer
+                    // shows a display label; an alias is kept in the footer
+                    // while the answer names its canonical model.
+                    let sets = answers
+                        .iter()
+                        .filter_map(|answer| match answer {
+                            MuseModelAnswer::Set(effective) => Some(effective.clone()),
+                            MuseModelAnswer::Unavailable => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if let (Some(footer), [effective]) =
+                        (muse_verified_process_footer(&screen), sets.as_slice())
+                    {
+                        if muse_trailing_model_answer(&screen)
+                            == Some(MuseModelAnswer::Set(effective.clone()))
+                            && (effective == model || footer.model == model)
+                        {
+                            return Ok((
+                                effective.clone(),
+                                footer.effort,
+                                format!(
+                                    "Muse answered Model set to {effective} and its footer \
+                                     names {}",
+                                    footer.model
+                                ),
+                            ));
                         }
                     }
                 }
@@ -353,7 +367,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(uncertain(format!(
                     "uncertain: Muse in pane {pane} showed no proved model answer and footer \
                      within {}s; it may have taken the command; inspect the pane and do not \
-                     retry automatically",
+                     retry automatically; Muse may also have saved a catalogued model as the user's saved default",
                     MODEL_ANSWER_TIMEOUT.as_secs()
                 )));
             }
