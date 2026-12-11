@@ -31,7 +31,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 37] = [
+const OPTIONAL: [&str; 38] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -43,6 +43,7 @@ const OPTIONAL: [&str; 37] = [
     "eden_probe_slice",
     "build_cache_root",
     "kache",
+    "kache_store",
     "layout",
     "cache_globs",
     "repo_cache_globs",
@@ -1720,9 +1721,11 @@ pub(crate) fn validate_eden_hand_unit_patterns(value: &Value) -> Result<Vec<Stri
     Ok(out)
 }
 
-/// The configured Eden probe slice (#2758): a plain slice unit name.
-pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<String> {
-    let raw = as_str(value, "configuration.build_cache_root")?;
+/// One #2946 cache path key: `~` and `$USER`/`$HOME` expanded, a
+/// relative path relative to the project root, and `"none"` as the
+/// explicit off value, mirroring Python `_parse_cache_path`.
+fn validate_cache_path(value: &Value, key: &str, root: &Path) -> Result<String> {
+    let raw = as_str(value, &format!("configuration.{key}"))?;
     if raw == "none" {
         return Ok(raw.to_owned());
     }
@@ -1738,6 +1741,15 @@ pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<St
     Ok(resolved.to_string_lossy().into_owned())
 }
 
+pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<String> {
+    validate_cache_path(value, "build_cache_root", root)
+}
+
+/// The shared kache store (#2946), parsed as `build_cache_root` is.
+pub(crate) fn validate_kache_store(value: &Value, root: &Path) -> Result<String> {
+    validate_cache_path(value, "kache_store", root)
+}
+
 pub(crate) fn validate_kache(value: &Value) -> Result<String> {
     let raw = as_str(value, "configuration.kache")?;
     if raw != "off" && raw != "opt-in" {
@@ -1746,6 +1758,7 @@ pub(crate) fn validate_kache(value: &Value) -> Result<String> {
     Ok(raw.to_owned())
 }
 
+/// The configured Eden probe slice (#2758): a plain slice unit name.
 pub(crate) fn validate_eden_probe_slice(value: &Value) -> Result<String> {
     let raw = as_str(value, "configuration.eden_probe_slice")?;
     let safe = raw.ends_with(".slice")
@@ -1955,6 +1968,10 @@ pub(crate) fn load_config_with_sha(
     let kache = match raw.get("kache") {
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(validate_kache(value)?)),
+    };
+    let kache_store = match raw.get("kache_store") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_kache_store(value, &root)?)),
     };
     let cache_globs = match raw.get("cache_globs") {
         None => Vec::new(),
@@ -2212,6 +2229,12 @@ pub(crate) fn load_config_with_sha(
             .as_object_mut()
             .expect("config payload object")
             .insert("kache".to_owned(), value);
+    }
+    if let Some(value) = kache_store {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("kache_store".to_owned(), value);
     }
     Ok((payload, config_sha256))
 }

@@ -220,6 +220,45 @@ def test_validate_config_eden_mount_root_matches_python(tmp_path: Path) -> None:
         wrkslots_cli._load_config(str(inside), None)
 
 
+def test_validate_config_kache_store_matches_python(tmp_path: Path) -> None:
+    # #2946: kache_store is parsed as build_cache_root is, in both
+    # editions: relative to the project root, ~ expanded, 'none' for
+    # no store (the Rust payload keeps the off value, as it does for
+    # build_cache_root), and a non-string refused by the same name.
+    root = _root(tmp_path, 'kache: "opt-in"\nkache_store: stores/kache\n')
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["kache"] == "opt-in"
+    assert payload["kache_store"] == str(root / "stores" / "kache")
+    assert wrkslots_cli._load_config(str(root), None).kache_store == (
+        root / "stores" / "kache"
+    )
+
+    home = _root(tmp_path / "home", 'kache_store: "~/kache-store"\n')
+    result = _rust(home)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["kache_store"] == str(Path.home() / "kache-store")
+    assert wrkslots_cli._load_config(str(home), None).kache_store == (
+        Path.home() / "kache-store"
+    )
+
+    none = _root(tmp_path / "none", 'kache: "opt-in"\nkache_store: "none"\n')
+    result = _rust(none)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["kache_store"] == "none"
+    assert wrkslots_cli._load_config(str(none), None).kache_store is None
+
+    bad = _root(tmp_path / "bad", "kache_store: 3\n")
+    refused = _rust(bad)
+    assert refused.returncode != 0
+    assert "configuration.kache_store must be a string" in refused.stderr
+    with pytest.raises(
+        wrkslots_cli.StateError, match=r"configuration\.kache_store must be a string"
+    ):
+        wrkslots_cli._load_config(str(bad), None)
+
+
 def test_validate_config_with_sections_matches_python(tmp_path: Path) -> None:
     root = _root(
         tmp_path,

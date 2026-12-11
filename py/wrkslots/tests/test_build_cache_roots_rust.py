@@ -30,7 +30,8 @@ def _project_with_cache(tmp_path: Path) -> tuple[Path, Path]:
     config_path.write_text(
         config_path.read_text(encoding="utf-8")
         + f'build_cache_root: "{base}"\n'
-        + 'kache: "opt-in"\n',
+        + 'kache: "opt-in"\n'
+        + f'kache_store: "{tmp_path / "kache-store"}"\n',
         encoding="utf-8",
     )
     assert create(project, slot="slot01", agent="agent-1", branch="suite/one").returncode == 0
@@ -40,9 +41,12 @@ def _project_with_cache(tmp_path: Path) -> tuple[Path, Path]:
     return project, root
 
 
-def _rust(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _rust(
+    root: Path, *args: str, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
+    env.update(env_extra or {})
     return subprocess.run(
         [str(rust_wrkslotsd()), *args, "--root", str(root)],
         cwd=root,
@@ -100,3 +104,34 @@ def test_rust_config_accepts_keys(tmp_path: Path) -> None:
     result = _rust(project, "status")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "slot01" in result.stdout
+
+
+def test_rust_env_slot_root_is_not_double_nested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No configured base: a box exports the per-slot root itself, and
+    # the Rust edition inside the box must derive that same root, not
+    # <root>/<project>/<slot>. A plain base and =none keep their meaning.
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project, slot="slot01", agent="agent-1", branch="suite/one").returncode == 0
+    config = cli._load_config(str(project), "testhost")
+    base = tmp_path / "env-targets"
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(base))
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    for value, expected in (
+        (str(root), f'"build_cache_root": "{root}"'),
+        (str(base), f'"build_cache_root": "{root}"'),
+        ("none", '"build_cache_root": null'),
+    ):
+        result = _rust(
+            project,
+            "status",
+            "--slot",
+            "slot01",
+            "--format",
+            "json",
+            env_extra={"WRKSLOTS_BUILD_CACHE_ROOT": value},
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert expected in result.stdout, result.stdout

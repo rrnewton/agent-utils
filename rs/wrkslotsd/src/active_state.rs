@@ -69,35 +69,15 @@ pub(crate) struct Cfg {
 }
 
 impl Cfg {
-    /// One slot's build cache root, derived from the slot name
-    /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
-    /// `_slot_build_cache_root`. None when the feature is off.
     /// One slot's buck-out root on scratch (#2973): beside cargo.
     pub(crate) fn slot_buck_out_root(&self, slot: &str) -> Option<PathBuf> {
         self.slot_build_cache_root(slot)
             .map(|root| root.join("buck-out"))
     }
 
-    pub(crate) fn slot_build_cache_root(&self, slot: &str) -> Option<PathBuf> {
-        // "none" is the explicit rollback switch (#2946).
-        if self.build_cache_root.as_deref() == Some(Path::new("none")) {
-            return None;
-        }
-        let base = match &self.build_cache_root {
-            Some(root) => root.clone(),
-            None => match std::env::var_os("WRKSLOTS_BUILD_CACHE_ROOT") {
-                Some(value) if value == "none" => return None,
-                Some(value) if !value.is_empty() => PathBuf::from(value),
-                _ => {
-                    let home = std::env::var_os("HOME")?;
-                    let scratch = PathBuf::from(home).join("agent_scratch");
-                    if !scratch.is_dir() {
-                        return None;
-                    }
-                    scratch.join("targets")
-                }
-            },
-        };
+    /// This project's directory name under a build cache base (#2946),
+    /// mirroring Python `_build_cache_project_slug`.
+    fn build_cache_project_slug(&self) -> String {
         use sha2::{Digest, Sha256};
         let digest = format!(
             "{:x}",
@@ -108,7 +88,53 @@ impl Cfg {
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Some(base.join(format!("{name}-{}", &digest[..8])).join(slot))
+        format!("{name}-{}", &digest[..8])
+    }
+
+    /// One slot's build cache root, derived from the slot name
+    /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
+    /// `_slot_build_cache_root`. None when the feature is off.
+    pub(crate) fn slot_build_cache_root(&self, slot: &str) -> Option<PathBuf> {
+        // "none" is the explicit rollback switch (#2946).
+        if self.build_cache_root.as_deref() == Some(Path::new("none")) {
+            return None;
+        }
+        let base = match &self.build_cache_root {
+            Some(root) => root.clone(),
+            None => match std::env::var_os("WRKSLOTS_BUILD_CACHE_ROOT") {
+                Some(value) if value == "none" => return None,
+                Some(value) if !value.is_empty() => {
+                    let path = PathBuf::from(value);
+                    // A box exports the per-slot root itself, while a
+                    // host caller sets the documented base; this
+                    // project's slug as the parent tells them apart,
+                    // as Python `_build_cache_base` explains. The
+                    // configured key is always a base.
+                    let slug = self.build_cache_project_slug();
+                    if path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name == std::ffi::OsStr::new(&slug))
+                    {
+                        path.parent()
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                            .unwrap_or(path)
+                    } else {
+                        path
+                    }
+                }
+                _ => {
+                    let home = std::env::var_os("HOME")?;
+                    let scratch = PathBuf::from(home).join("agent_scratch");
+                    if !scratch.is_dir() {
+                        return None;
+                    }
+                    scratch.join("targets")
+                }
+            },
+        };
+        Some(base.join(self.build_cache_project_slug()).join(slot))
     }
 
     /// The GIT_SSH_COMMAND for `remote`, or None when none is declared.

@@ -1158,6 +1158,9 @@ pub(crate) struct SlotView {
     pub(crate) build_cache_root: Option<PathBuf>,
     pub(crate) kache: bool,
     pub(crate) kache_wrapper: String,
+    /// The shared kache store the wrapper must use (#2946); None
+    /// exports no wrapper, never kache's default store.
+    pub(crate) kache_store: Option<PathBuf>,
     pub(crate) eden_checkout: Option<PathBuf>,
     pub(crate) eden_backing: Option<PathBuf>,
     pub(crate) eden_hidden: Vec<PathBuf>,
@@ -2034,7 +2037,7 @@ pub(crate) fn child_environment(
                 "WRKSLOTS_BUILD_CACHE_ROOT",
                 root.to_string_lossy().into_owned(),
             );
-            if view.kache {
+            if let Some(store) = view.kache_store.as_ref().filter(|_| view.kache) {
                 env_set(
                     &mut environment,
                     "RUSTC_WRAPPER",
@@ -2050,6 +2053,21 @@ pub(crate) fn child_environment(
                     &mut environment,
                     "KACHE_BUILD_SCRIPT_CACHE",
                     "0".to_string(),
+                );
+                env_set(
+                    &mut environment,
+                    "KACHE_CACHE_DIR",
+                    store.to_string_lossy().into_owned(),
+                );
+                env_set(
+                    &mut environment,
+                    "KACHE_CONFIG",
+                    store.join("kache.toml").to_string_lossy().into_owned(),
+                );
+                env_set(
+                    &mut environment,
+                    "KACHE_RUNTIME_DIR",
+                    store.join("run").to_string_lossy().into_owned(),
                 );
             }
         }
@@ -2486,7 +2504,12 @@ from wrkslots import sandbox
 
 case, base = sys.argv[1], Path(sys.argv[2])
 coordinator = case == "coordinator"
-view = sandbox.SlotView(slot="box-a" if coordinator else "slot-a", slot_type="box" if coordinator else "agent", slot_path=base / "slot-a", state_directory=base / "state" / "slot-a", git_directories=(), control_directory=base / "control", representation="worktrees", project_root=base / "project", coordinator=coordinator, writable=(), propagate=())
+extra = {}
+if case in ("kache-store", "kache-storeless"):
+    extra = {"build_cache_root": base / "targets" / "slot-a", "kache": True}
+    if case == "kache-store":
+        extra["kache_store"] = base / "kache-store"
+view = sandbox.SlotView(slot="box-a" if coordinator else "slot-a", slot_type="box" if coordinator else "agent", slot_path=base / "slot-a", state_directory=base / "state" / "slot-a", git_directories=(), control_directory=base / "control", representation="worktrees", project_root=base / "project", coordinator=coordinator, writable=(), propagate=(), **extra)
 isolation = "cgroup" if case == "slot-cgroup" else "userns"
 settings = sandbox.settings_from_obj({"isolation": isolation, "env": {"EXTRA": "~/x"}})
 environ = {"HOME": str(base / "home"), "PATH": "/usr/bin", "INVOCATION_ID": "x", "TMPDIR": "/host-tmp", "WRKSLOTS_BOX": "old", "WRKSLOTS_SLOT": "old", "KEEP": "yes"}
@@ -2512,6 +2535,9 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
             ("slot-userns", "userns", false),
             ("slot-cgroup", "cgroup", false),
             ("coordinator", "userns", true),
+            // #2946: the wrapper with its store, and no wrapper without one.
+            ("kache-store", "userns", false),
+            ("kache-storeless", "userns", false),
         ] {
             let output = std::process::Command::new("python3")
                 .arg(&driver_path)
@@ -2533,9 +2559,11 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 coordinator,
                 writable: Vec::new(),
                 propagate: Vec::new(),
-                build_cache_root: None,
-                kache: false,
+                build_cache_root: matches!(case, "kache-store" | "kache-storeless")
+                    .then(|| root.join("targets/slot-a")),
+                kache: matches!(case, "kache-store" | "kache-storeless"),
                 kache_wrapper: "kache".to_string(),
+                kache_store: (case == "kache-store").then(|| root.join("kache-store")),
                 eden_checkout: None,
                 eden_backing: None,
                 eden_hidden: Vec::new(),
@@ -2686,6 +2714,7 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             build_cache_root: None,
             kache: false,
             kache_wrapper: "kache".to_string(),
+            kache_store: None,
             eden_checkout: None,
             eden_backing: None,
             eden_hidden: Vec::new(),
