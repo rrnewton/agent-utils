@@ -24,13 +24,15 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{self, AgentApi, AgentError, DrainOptions, QueueResult, Target};
 use crate::client::{
-    muse_editor_rows_empty, muse_startup_metadata, muse_trust_prompt, muse_verified_pane_status,
-    muse_verified_process_editor_draft, muse_verified_process_editor_rows,
+    muse_editor_rows_empty, muse_model_answers, muse_startup_metadata, muse_trust_prompt,
+    muse_verified_pane_status, muse_verified_process_editor_draft,
+    muse_verified_process_editor_rows, muse_verified_process_footer,
     muse_verified_process_idle_composer, muse_verified_process_paste_drawn,
     muse_verified_process_paste_in_composer, muse_verified_process_paste_is_exact_composer,
     muse_verified_process_prompt_queued_count, muse_verified_process_prompt_transcript_count,
-    AgentIdentity, AgentPaneInfo, CustomProcessIdentity, HerdrClient, HooksTrustAnswer,
-    MusePasteDrawn, Pane, PaneShellProof, ProcessLiveness, ReexecutedCommand,
+    muse_verified_process_turn_running, AgentIdentity, AgentPaneInfo, CustomProcessIdentity,
+    HerdrClient, HooksTrustAnswer, MuseModelAnswer, MusePasteDrawn, Pane, PaneShellProof,
+    ProcessLiveness, ReexecutedCommand,
 };
 use crate::error::{AdapterError, AdapterErrorKind};
 use crate::submission::{GuardedInput, GuardedPrompt, Submission};
@@ -40,6 +42,7 @@ pub(crate) use cloud::pane_views_session;
 mod control;
 mod headless;
 mod launch_spec;
+mod live_model;
 mod nested;
 mod redact;
 mod retire_registration;
@@ -11969,6 +11972,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     pub fn set_model(&self, agent_name: &str, model: &str) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
+        if record.is_cloud() {
+            return Err(fail(format!(
+                "agent {agent_name:?} is an agentcloud session; set-model and restart do not \
+                 patch the cloud session model, so nothing was recorded; start a new cloud \
+                 session with the model"
+            )));
+        }
         crate::profiles::validate_model(&record.harness, model)?;
         let previous = record.declared_model();
         record.model_override = Some(model.to_owned());
@@ -11976,7 +11986,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let applies = if record.is_headless() {
             "next run-headless launch (restart the wrapper or its unit to apply now); the running turn is unchanged"
         } else {
-            "on restart --resume; the running agent is unchanged"
+            "on agentctl restart --when-idle; the running agent is unchanged"
         };
         Ok(json!({
             "name": agent_name,

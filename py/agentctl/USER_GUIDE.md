@@ -882,6 +882,29 @@ fails, its retained status record uses a generic diagnostic so terminal-control
 errors cannot copy a value into later status output; the immediate command still
 reports the launch failure to its caller.
 
+### Change a Muse pane model live (Rust edition)
+
+```bash
+agentctl set-model worker model-second --live
+```
+
+Plain `set-model` records a relaunch override. `--live` changes a local
+interactive Muse pane now, without restart. The pane must be verified idle,
+with an empty editor and no agentctl or Muse queued input. Agentctl pastes
+`/model MODEL` once and presses Enter once. It updates the override, resolved
+model, and effective effort only after Muse's strict answer and footer prove
+the switch, so `status` and `list` agree at once.
+
+Busy, staged, queued, paused, unreachable, and truncated-footer cases refuse
+before typing. Uncertain input updates no metadata and is never retried
+automatically. Inspect the pane before a deliberate rerun. Muse may also save
+a catalogued model as the user's saved default.
+
+Claude Code and Codex refuse `--live` by name and name restart, because only
+their pickers are proved here. Headless, relay, and adopted foreign records
+refuse too. Plain and live `set-model` refuse AgentCloud, because recording
+and restart do not patch the cloud session model.
+
 ### The sender header on every prompt
 
 Every prompt `agentctl send` delivers opens with one line naming who sent it

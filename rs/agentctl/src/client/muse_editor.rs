@@ -542,7 +542,7 @@ fn is_benign_startup_line(line: &str) -> bool {
             && line.contains("; using "))
 }
 
-fn muse_status_mode(line: &str) -> Option<String> {
+fn muse_footer_fields(line: &str) -> Option<Vec<&str>> {
     let line = strip(line);
     if line.starts_with(PANEL_ROW_GLYPHS) || line.contains(PANEL_HEADER_HINT) {
         return None;
@@ -552,17 +552,83 @@ fn muse_status_mode(line: &str) -> Option<String> {
     }
     let (footer, _) = split_notice(line);
     let fields = footer.split('·').map(strip).collect::<Vec<_>>();
-    if fields.iter().any(|field| field.is_empty()) {
+    if fields.iter().any(|field| field.is_empty())
+        || !(fields.len() >= 3 || (fields.len() == 2 && fields[0].ends_with('…')))
+    {
         return None;
     }
+    Some(fields)
+}
+
+fn muse_status_mode(line: &str) -> Option<String> {
+    let fields = muse_footer_fields(line)?;
     if fields.len() >= 3 {
         return Some(fields.get(3).copied().unwrap_or("standard").to_owned());
     }
     // Muse's squeezed narrow footer: truncated model plus one surviving tail field.
-    if fields.len() == 2 && fields[0].ends_with('…') {
-        return Some(fields[1].to_owned());
+    Some(fields[1].to_owned())
+}
+
+/// The model and effort one verified Muse footer names (#2988).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MuseFooter {
+    pub(crate) model: String,
+    pub(crate) effort: Option<String>,
+}
+
+/// Read the one footer below a verified Muse composer. A truncated model is
+/// returned as shown, so callers that need exact proof can refuse it by name.
+pub(crate) fn muse_verified_process_footer(screen: &str) -> Option<MuseFooter> {
+    muse_composer_regions(screen, false)?;
+    let lines = splitlines(screen);
+    let bottom = lines.iter().rposition(|line| is_divider(line))?;
+    let mut footers = lines[bottom + 1..]
+        .iter()
+        .filter(|line| !strip(line).is_empty())
+        .filter_map(|line| muse_footer_fields(line));
+    let fields = footers.next()?;
+    if footers.next().is_some() {
+        return None;
     }
-    None
+    Some(MuseFooter {
+        model: fields[0].to_owned(),
+        effort: fields
+            .get(1)
+            .filter(|field| fields.len() >= 3 && crate::client::muse_effort(field))
+            .map(|field| (*field).to_owned()),
+    })
+}
+
+/// One strict Muse model-command answer above the composer (#2988).
+/// Measured on Muse 1.4.29: `Model set to MODEL`, the same row with a
+/// session-only suffix, or the unavailable-session row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MuseModelAnswer {
+    Set(String),
+    Unavailable,
+}
+
+pub(crate) fn muse_model_answers(screen: &str) -> Vec<MuseModelAnswer> {
+    let Some((transcript, _)) = muse_composer_regions(screen, false) else {
+        return Vec::new();
+    };
+    splitlines(&transcript)
+        .into_iter()
+        .filter_map(|line| {
+            let line = strip(line);
+            if line == "◆ model selection is not available for this session" {
+                return Some(MuseModelAnswer::Unavailable);
+            }
+            let rest = line.strip_prefix("Model set to ")?;
+            let model = rest
+                .strip_suffix(" for this session (saved model unchanged)")
+                .unwrap_or(rest);
+            (!model.is_empty()
+                && model.len() <= 256
+                && !model.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .then(|| MuseModelAnswer::Set(model.to_owned()))
+        })
+        .collect()
 }
 
 /// Return all structurally valid footer modes; callers require one authority.
@@ -1598,6 +1664,42 @@ mod tests {
         assert_eq!(
             muse_verified_process_prompt_transcript_count(&accepted, prompt),
             1
+        );
+    }
+
+    #[test]
+    fn model_answers_and_footer_are_strict_and_exact() {
+        // Row shapes measured in a disposable Muse 1.4.29 session on
+        // 2026-12-11 ET; names here are synthetic.
+        let divider = "─".repeat(40);
+        let screen = format!(
+            "  Model set to model-first\n  Model set to model-second for this session \
+             (saved model unchanged)\n◆ model selection is not available for this session\n\
+             quoted Model set to model-third\n{divider}\n❯\n{divider}\n  model-second · \
+             high · /work/project · YOLO\n"
+        );
+        assert_eq!(
+            muse_model_answers(&screen),
+            [
+                MuseModelAnswer::Set("model-first".to_owned()),
+                MuseModelAnswer::Set("model-second".to_owned()),
+                MuseModelAnswer::Unavailable,
+            ]
+        );
+        assert_eq!(
+            muse_verified_process_footer(&screen),
+            Some(MuseFooter {
+                model: "model-second".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+        let narrow = screen.replace(
+            "model-second · high · /work/project · YOLO",
+            "model-… · YOLO",
+        );
+        assert_eq!(
+            muse_verified_process_footer(&narrow).unwrap().model,
+            "model-…"
         );
     }
 

@@ -3910,6 +3910,25 @@ exit 0
     }
 
     #[test]
+    fn set_model_refuses_a_cloud_session_instead_of_recording_success() {
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(None).unwrap();
+        let manager = fixture.manager();
+        for error in [
+            manager.set_model("sub-worker", "model-second").unwrap_err(),
+            manager
+                .set_model_live("sub-worker", "model-second")
+                .unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("agentcloud"), "{message}");
+            assert!(message.contains("do not patch"), "{message}");
+        }
+        assert_eq!(fixture.record()["model_override"], Value::Null);
+    }
+
+    #[test]
     fn noisy_create_diagnostics_never_make_the_record_unloadable() {
         for (exit, stderr) in [
             (0, "x".repeat(2001)),

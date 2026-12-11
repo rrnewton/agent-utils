@@ -2,6 +2,7 @@
 //! captured once into `resolved_model` and read back; an older record
 //! without it still loads.
 
+use super::herdr_compatibility::{Clock, MuseEditor};
 use super::*;
 
 #[test]
@@ -81,4 +82,267 @@ fn a_record_without_resolved_model_still_loads() {
     // And the status row a reader sees names the declared model.
     let status = manager.status("worker").unwrap();
     assert_eq!(status["model"], "claude-declared-1");
+}
+
+/// One idle Muse worker on its own pane, for #2988 live model tests.
+fn live_muse<'a>(fixture: &'a Fixture, pane: &str) -> ManagedAgents<'a, Fake> {
+    fixture.use_pane(pane);
+    let manager = fixture.manager();
+    manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "muse".to_owned(),
+                model: Some("model-first".to_owned()),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let mut record = manager.load("worker").unwrap();
+    record.resolved_model = Some("model-first".to_owned());
+    manager.save(&record).unwrap();
+    *fixture.client.status.lock().unwrap() = Some("done".to_owned());
+    let mut editor = MuseEditor::new("YOLO", false, None);
+    editor.model = "model-first".to_owned();
+    *fixture.client.muse_editor.lock().unwrap() = Some(editor);
+    manager
+}
+
+fn live_input(fixture: &Fixture) -> (usize, Vec<String>) {
+    (
+        fixture.client.literal_pastes.lock().unwrap().len(),
+        fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, key)| key.clone())
+            .collect(),
+    )
+}
+
+#[test]
+fn a_live_muse_model_switch_is_proved_and_recorded_at_once() {
+    let fixture = Fixture::new();
+    let manager = live_muse(&fixture, "live-model-success");
+    fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .model_answer = Some("model-second-resolved".to_owned());
+    let result = manager
+        .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+        .unwrap();
+    assert_eq!(result["live"], true);
+    assert_eq!(result["model"], "model-second");
+    assert_eq!(result["effective_model"], "model-second-resolved");
+    assert_eq!(result["previous_model"], "model-first");
+    assert_eq!(live_input(&fixture), (1, vec!["Enter".to_owned()]));
+    assert!(fixture.client.literal_pastes.lock().unwrap()[0]
+        .1
+        .contains("/model model-second"));
+    let record = manager.load("worker").unwrap();
+    assert_eq!(record.model_override.as_deref(), Some("model-second"));
+    assert_eq!(
+        record.resolved_model.as_deref(),
+        Some("model-second-resolved")
+    );
+    assert_eq!(record.effective_reasoning_effort.as_deref(), Some("high"));
+    for row in [
+        manager.status("worker").unwrap(),
+        manager.list().unwrap()[0].clone(),
+    ] {
+        assert_eq!(row["declared_model"], "model-second");
+        assert_eq!(row["effective_model"], "model-second-resolved");
+        assert_eq!(row["resolved_model"], "model-second-resolved");
+    }
+}
+
+#[test]
+fn a_live_model_already_in_the_footer_types_nothing() {
+    let fixture = Fixture::new();
+    let manager = live_muse(&fixture, "live-model-same");
+    let result = manager
+        .set_model_live_with_runtime("worker", "model-first", &Clock::default())
+        .unwrap();
+    assert_eq!(result["live"], true);
+    assert_eq!(live_input(&fixture), (0, Vec::<String>::new()));
+    assert_eq!(
+        manager.load("worker").unwrap().model_override.as_deref(),
+        Some("model-first")
+    );
+}
+
+#[test]
+fn live_model_preflight_refusals_type_nothing_and_save_nothing() {
+    for case in [
+        "working",
+        "draft",
+        "queued",
+        "inflight",
+        "queued-ui",
+        "paused",
+        "unreachable",
+        "truncated",
+    ] {
+        let fixture = Fixture::new();
+        let manager = live_muse(&fixture, &format!("live-model-{case}"));
+        match case {
+            "working" => {
+                fixture
+                    .client
+                    .muse_editor
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .busy = true
+            }
+            "draft" => fixture
+                .client
+                .muse_editor
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .draft("a person is typing"),
+            "queued" => {
+                agent::enqueue(
+                    &manager.queue("worker").unwrap(),
+                    "waiting",
+                    Some("waiting"),
+                )
+                .unwrap();
+            }
+            "inflight" => {
+                let directory = manager.queue("worker").unwrap().join("inflight");
+                fs::create_dir_all(&directory).unwrap();
+                agent::atomic_json(&directory.join("waiting.json"), &json!({"id": "waiting"}))
+                    .unwrap();
+            }
+            "queued-ui" => fixture
+                .client
+                .muse_editor
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .show("◆ Queued input\n  └ waiting"),
+            "paused" => {
+                let mut record = manager.load("worker").unwrap();
+                record.paused = true;
+                manager.save(&record).unwrap();
+            }
+            "unreachable" => fixture.client.fail_read.store(true, Ordering::Relaxed),
+            "truncated" => {
+                fixture
+                    .client
+                    .muse_editor
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .model = "model-…".to_owned()
+            }
+            _ => unreachable!(),
+        }
+        let error = manager
+            .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("metadata was not updated"),
+            "{case}: {error}"
+        );
+        assert_eq!(live_input(&fixture), (0, Vec::<String>::new()), "{case}");
+        let record = manager.load("worker").unwrap();
+        assert_eq!(record.model_override, None, "{case}");
+        assert_eq!(
+            record.resolved_model.as_deref(),
+            Some("model-first"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_live_model_refusal_and_an_unproved_switch_save_no_metadata() {
+    for (case, needle) in [
+        ("unavailable", "not available"),
+        ("unproved", "uncertain"),
+        ("ignored", "uncertain"),
+    ] {
+        let fixture = Fixture::new();
+        let manager = live_muse(&fixture, &format!("live-model-{case}"));
+        {
+            let mut editor = fixture.client.muse_editor.lock().unwrap();
+            let editor = editor.as_mut().unwrap();
+            editor.model_unavailable = case == "unavailable";
+            editor.model_unproved = case == "unproved";
+            editor.ignore_enter = case == "ignored";
+        }
+        let error = manager
+            .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+            .unwrap_err();
+        assert!(error.to_string().contains(needle), "{case}: {error}");
+        assert!(
+            error.to_string().contains("metadata was not updated"),
+            "{case}: {error}"
+        );
+        assert_eq!(
+            live_input(&fixture),
+            (1, vec!["Enter".to_owned()]),
+            "{case}"
+        );
+        let record = manager.load("worker").unwrap();
+        assert_eq!(record.model_override, None, "{case}");
+        assert_eq!(
+            record.resolved_model.as_deref(),
+            Some("model-first"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn live_model_refuses_unproved_harnesses_and_headless_by_name() {
+    for harness in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        fixture.use_pane(&format!("live-model-{harness}"));
+        let manager = fixture.manager();
+        manager
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    workspace_id: Some("workspace".to_owned()),
+                    harness: harness.to_owned(),
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let error = manager
+            .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+            .unwrap_err();
+        assert!(error.to_string().contains(harness), "{error}");
+        assert!(error.to_string().contains("restart"), "{error}");
+        assert_eq!(manager.load("worker").unwrap().model_override, None);
+    }
+    let fixture = Fixture::new();
+    let manager = live_muse(&fixture, "live-model-headless");
+    let mut record = manager.load("worker").unwrap();
+    record.adapter = crate::headless::ADAPTER.to_owned();
+    record.mode = "headless".to_owned();
+    record.custom_process_identity = None;
+    manager.save(&record).unwrap();
+    let error = manager
+        .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("headless"), "{error}");
+    assert_eq!(live_input(&fixture), (0, Vec::<String>::new()));
 }

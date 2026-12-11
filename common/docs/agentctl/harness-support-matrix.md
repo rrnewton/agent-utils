@@ -845,10 +845,19 @@ mid-turn agent is never interrupted for it without `--urgent`.
   the model through (`launch_arguments` per adapter); agentctl keeps no
   model allowlist of its own, so the harness accepts or refuses the
   name.
+- **Live pane change (#2988 agentctl-live-model-change)**: Muse only.
+  `set-model NAME MODEL --live` needs a local interactive verified idle
+  pane, an empty editor, and empty queues. It pastes `/model MODEL`
+  once, presses Enter once, and records the override and resolved model
+  only after Muse's strict answer and footer prove the switch.
+  Uncertain input updates no metadata. Muse may also save a catalogued
+  model as the user's saved default. Claude Code and Codex refuse by
+  name, because the tree proves only their pickers, and name restart.
+  Relay and adopted foreign panes also refuse.
 - **Unknown TUI**: none — a harness with no structured launch takes no
   structured model, and validation refuses it.
 - **Headless**: supported for Claude Code, applied at the next wrapper
-  launch or turn boundary.
+  launch or turn boundary. `--live` refuses headless records by name.
 
 ### Launch failure hints
 
@@ -1332,7 +1341,9 @@ through its journal, and the driver inside the session (Claude Code,
 Codex, or Muse) is chosen at creation (`rs/agentctl/src/harness/agentcloud.rs`).
 It supports send, status, read, wait, stop, attach, pause, resume, and
 final-output; it has no composer, no turn to interrupt, no takeover, and
-the watcher skips it. It is deliberately not a matrix column — its
+the watcher skips it. Plain and live `set-model` refuse it, because
+recording and restart do not patch the cloud session model (#2988
+agentctl-live-model-change). It is deliberately not a matrix column — its
 support is defined by that list, not by the screen-driven rows — but any
 change to it still updates this section under the same rule.
 

@@ -332,9 +332,9 @@ enum Commands {
         after_help = "Examples:\n  agentctl set-effort coordinator high\n  agentctl set-effort coordinator medium --urgent\n\nThe level is validated against the agent's harness (Claude Code: low, medium, high, xhigh, max; Muse: none, minimal, low, medium, high, xhigh, max, ultra; Codex: minimal, low, medium, high, xhigh, max, ultra) and recorded in the agent record at once, overriding its profile. Headless agents apply it when their wrapper next launches (restart the unit or the wrapper to apply now); TUI agents apply it at a safe point through the harness control where one exists, otherwise on restart --resume. Without --urgent a mid-turn agent is left alone and the change is reported as recorded, not yet effective. Prints {name, effort, previous_effort, applies}."
     )]
     SetEffort(SetEffort),
-    /// Record a per-agent model override for a live agent (#1396 agentctl-console-effort-model): wins over its launch profile on every relaunch; the running turn is unchanged
+    /// Record a per-agent model override, or change an idle Muse pane live (#1396 agentctl-console-effort-model, #2988 agentctl-live-model-change): plain form wins on relaunch; --live proves the pane switch before recording it
     #[command(
-        after_help = "Examples:\n  agentctl set-model coordinator claude-sonnet-4-5\n\nThe model is validated against the agent's harness (a harness with no structured launch takes no model; otherwise the harness itself accepts the name, so agentctl keeps no model allowlist) and recorded in the agent record at once, overriding its profile. Headless agents apply it when their wrapper next launches; the console's /model applies it at the next turn boundary. Prints {name, model, previous_model, applies}."
+        after_help = "Examples:\n  agentctl set-model coordinator claude-sonnet-4-5\n  agentctl set-model worker model-second --live\n\nPlain form validates the model shape and records an override for relaunch; AgentCloud refuses, because recording and restart do not patch its cloud session. --live supports a local interactive Muse pane only. It needs a verified idle pane, empty editor, and empty agentctl and Muse queues; it pastes /model MODEL once, presses Enter once, and records the override and resolved model only after Muse's strict answer and footer prove the switch. Uncertain input updates no metadata and is never retried automatically. Muse may also save a catalogued model as the user's saved default. Claude Code and Codex have no proved direct form here, so --live refuses them and names restart. Prints {name, model, previous_model, applies}, plus {effective_model, live, evidence} with --live."
     )]
     SetModel(SetModel),
     /// Interrupt a headless agent's running turn; queued inputs stay queued and run next
@@ -1543,6 +1543,9 @@ struct SetModel {
     /// New model name, validated against the agent's harness (the harness itself accepts the name; agentctl keeps no model allowlist)
     #[arg(value_name = "MODEL")]
     model: String,
+    /// Change an idle local Muse pane now, with no restart; refuse busy, staged, queued, or unproved cases and update no metadata on uncertainty (default: record for relaunch only)
+    #[arg(long)]
+    live: bool,
 }
 
 #[derive(Args)]
@@ -7984,7 +7987,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::SetEffort(value) => {
             manager.set_effort(&value.agent.name, &value.level, value.urgent)?
         }
-        Commands::SetModel(value) => manager.set_model(&value.agent.name, &value.model)?,
+        Commands::SetModel(value) => {
+            if value.live {
+                manager.set_model_live(&value.agent.name, &value.model)?
+            } else {
+                manager.set_model(&value.agent.name, &value.model)?
+            }
+        }
         Commands::Interrupt(value) => manager.headless_control(&value.name, "interrupt")?,
         Commands::Approvals(value) => manager.headless_approvals(&value.name)?,
         Commands::Approve(value) => answer_prompt(

@@ -73,6 +73,15 @@ pub(super) struct MuseEditor {
     pub(super) wrap_columns: Option<usize>,
     /// Input a stalled Muse has not read yet, in the order it was typed.
     held: Vec<Held>,
+    /// The footer's model and effort (#2988 agentctl-live-model-change).
+    pub(super) model: String,
+    pub(super) effort: String,
+    /// The canonical model a switch answer names, when it differs from the footer.
+    pub(super) model_answer: Option<String>,
+    /// Model selection is unavailable in this session.
+    pub(super) model_unavailable: bool,
+    /// Enter clears a model command without an answer or footer change.
+    pub(super) model_unproved: bool,
 }
 
 /// Input a stalled Muse has not read yet.
@@ -112,6 +121,11 @@ impl Default for MuseEditor {
             stalled: None,
             held: Vec::new(),
             wrap_columns: None,
+            model: "watermelon-preview".to_owned(),
+            effort: "xhigh".to_owned(),
+            model_answer: None,
+            model_unavailable: false,
+            model_unproved: false,
         }
     }
 }
@@ -217,15 +231,15 @@ impl MuseEditor {
             "             Paste again to expand for editing"
         } else if let Some(goal) = self.goal_notice.as_deref() {
             return format!(
-                "{header}{}{progress}\n────────────\n{editor}\n────────────\nwatermelon-preview · xhigh · /work/project{mode}   {goal}\n",
-                self.history.join("\n")
+                "{header}{}{progress}\n────────────\n{editor}\n────────────\n{} · {} · /work/project{mode}   {goal}\n",
+                self.history.join("\n"), self.model, self.effort
             );
         } else {
             ""
         };
         format!(
-            "{header}{}{progress}\n────────────\n{editor}\n────────────\nwatermelon-preview · xhigh · /work/project{mode}{notice}\n",
-            self.history.join("\n")
+            "{header}{}{progress}\n────────────\n{editor}\n────────────\n{} · {} · /work/project{mode}{notice}\n",
+            self.history.join("\n"), self.model, self.effort
         )
     }
 
@@ -318,6 +332,20 @@ impl MuseEditor {
             return None;
         }
         let prompt = self.staged.take()?;
+        // Muse 1.4.29 (#2988): a direct model switch answers on its own
+        // row and redraws the footer; an unavailable session says so.
+        if let Some(model) = prompt.strip_prefix("/model ") {
+            if self.model_unavailable {
+                self.history
+                    .push("◆ model selection is not available for this session".to_owned());
+            } else if !self.model_unproved {
+                self.model = model.to_owned();
+                self.effort = "high".to_owned();
+                let answer = self.model_answer.as_deref().unwrap_or(model);
+                self.history.push(format!("  Model set to {answer}"));
+            }
+            return Some(prompt);
+        }
         // Muse answers a `/goal` command on a row of its own and prints no user turn for it.
         if let Some(argument) = crate::goal_command::argument(&prompt).map(str::to_owned) {
             let argument = argument.as_str();
@@ -388,6 +416,11 @@ impl MuseEditor {
     /// Stage text as an operator typing into the editor would.
     pub(super) fn draft(&mut self, text: &str) {
         self.staged = Some(text.to_owned());
+    }
+
+    /// Show one transcript row above the editor.
+    pub(super) fn show(&mut self, row: &str) {
+        self.history.push(row.to_owned());
     }
 
     /// The staged editor text, if any.

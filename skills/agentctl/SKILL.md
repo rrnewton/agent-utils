@@ -220,6 +220,10 @@ this repository's agentctl reference documentation
 (#1561 harness-support-matrix). If your change adds or removes support
 for one harness, update that matrix in the same commit.
 
+`agentctl set-model NAME MODEL --live` changes an idle local Muse pane
+without restart and records it only after Muse's answer and footer prove
+the switch. Other harnesses and AgentCloud refuse by name; check the matrix.
+
 ## Restart a session in place
 
 `agentctl restart NAME --when-idle` restarts a live agent in its own pane

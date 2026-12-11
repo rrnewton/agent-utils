@@ -4955,6 +4955,13 @@ def _model_override_edition(harness: Harness, report: Report) -> None:
         rust.returncode != 0 and "nobody" in (rust.stdout + rust.stderr),
         f"the Rust edition did not refuse set-model for a missing agent: {rust!r}",
     )
+    rust = _rust_only(harness, report, case, "model-override/set-model-live",
+                      ("set-model", "nobody", "some-model", "--live", *_COMMON))
+    report.require(
+        "model-override/set-model-live/rust",
+        rust.returncode != 0 and "metadata was not updated" in (rust.stdout + rust.stderr),
+        f"the Rust edition did not refuse live set-model safely: {rust!r}",
+    )
 
 
 def _rename_alias(harness: Harness, report: Report) -> None:

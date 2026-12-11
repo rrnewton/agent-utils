@@ -375,11 +375,14 @@ def parser() -> argparse.ArgumentParser:
     set_effort.add_argument("--urgent", action="store_true",
         help="allow the change while the agent is mid-turn (the running turn is never killed)")
 
-    set_model = command("set-model", "Record a per-agent model override for a live agent "
-        "(the Rust edition only; this edition refuses it).",
-        "agentctl set-model coordinator claude-sonnet-4-5", named=True)
+    set_model = command("set-model", "Record a per-agent model override, or change an idle "
+        "Muse pane live (the Rust edition only; this edition refuses it).",
+        "agentctl set-model worker model-second --live", named=True)
     set_model.add_argument("model", metavar="MODEL",
         help="new model name, validated against the agent's harness")
+    set_model.add_argument("--live", action="store_true",
+        help="change an idle local Muse pane now, with no restart; uncertain input "
+        "updates no metadata (default: record for relaunch only)")
 
     restart = command("restart", "Restart a live agent with its recorded session: exit the harness "
         "gracefully at an idle turn boundary, relaunch resuming its session, re-pin it, restore "
