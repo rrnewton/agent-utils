@@ -51,6 +51,7 @@ _DIRTY = {
     "KACHE_RUNTIME_DIR": "/stale/store/run",
     "KACHE_RUSTC_PATH_NORMALIZE": "1",
     "KACHE_SOME_FUTURE_KNOB": "1",
+    "WRKSLOTS_BUCK_OUT_ROOT": "/stale/buck-out",
     "KEEP": "yes",
 }
 
@@ -400,28 +401,45 @@ def test_child_environment_exports(tmp_path: Path) -> None:
     # A dirty parent: active kache replaces the stale values exactly,
     # future KACHE_* knobs included, and keeps unrelated variables.
     env = sandbox.child_environment(view, sandbox.SandboxSettings(), dict(_DIRTY))
-    assert env["CARGO_TARGET_DIR"] == str(tmp_path / "targets" / "slot01" / "cargo")
+    root = tmp_path / "targets" / "slot01"
+    assert env["CARGO_TARGET_DIR"] == str(root / "cargo")
+    assert env["WRKSLOTS_BUILD_CACHE_ROOT"] == str(root)
+    # #2973 buck-out-cache-root: the real child environment, not only
+    # the _slot_build_cache_env overlay, exports this slot's buck-out
+    # root -- the stale inherited one never survives.
+    assert env["WRKSLOTS_BUCK_OUT_ROOT"] == str(root / "buck-out")
     assert _wrapper_vars(env) == _kache_vars(tmp_path / "kache-store", "kache")
     assert env["KEEP"] == "yes"
     # Not active in any shape -- off, storeless opt-in, no cache root,
     # coordinator box -- pops the inherited wrapper instead of merely
     # not setting one. (Daemon-inactive never reaches a view with
     # kache set; that path is covered through slot_view above.)
-    for inactive in (
-        dataclasses.replace(view, kache=False),
-        dataclasses.replace(view, kache_store=None),
-        dataclasses.replace(view, build_cache_root=None),
-        dataclasses.replace(view, coordinator=True),
+    # The buck-out root follows the cache root alone: still this
+    # slot's when kache is off/storeless, absent with no cache root
+    # and in a coordinator box (even one carrying a root), never the
+    # stale inherited value.
+    for inactive, buck_out in (
+        (dataclasses.replace(view, kache=False), str(root / "buck-out")),
+        (dataclasses.replace(view, kache_store=None), str(root / "buck-out")),
+        (dataclasses.replace(view, build_cache_root=None), None),
+        (dataclasses.replace(view, coordinator=True), None),
     ):
         env = sandbox.child_environment(inactive, sandbox.SandboxSettings(), dict(_DIRTY))
         assert _wrapper_vars(env) == {}, inactive
+        assert env.get("WRKSLOTS_BUCK_OUT_ROOT") == buck_out, inactive
         assert env["KEEP"] == "yes"
     # Order, pinned: settings.env is applied last, so
     # configuration.sandbox.env (and --env, merged into it) may re-add
     # a wrapper deliberately even when kache is off, and override the
     # configured one when it is on. Inheritance alone may not.
     deliberate = sandbox.settings_from_obj(
-        {"env": {"RUSTC_WRAPPER": "my-wrapper", "KACHE_CACHE_DIR": "/deliberate"}}
+        {
+            "env": {
+                "RUSTC_WRAPPER": "my-wrapper",
+                "KACHE_CACHE_DIR": "/deliberate",
+                "WRKSLOTS_BUCK_OUT_ROOT": "/deliberate-buck-out",
+            }
+        }
     )
     off = dataclasses.replace(view, kache=False)
     env = sandbox.child_environment(off, deliberate, dict(_DIRTY))
@@ -429,9 +447,11 @@ def test_child_environment_exports(tmp_path: Path) -> None:
         "RUSTC_WRAPPER": "my-wrapper",
         "KACHE_CACHE_DIR": "/deliberate",
     }
+    assert env["WRKSLOTS_BUCK_OUT_ROOT"] == "/deliberate-buck-out"
     env = sandbox.child_environment(view, deliberate, dict(_DIRTY))
     assert env["RUSTC_WRAPPER"] == "my-wrapper"
     assert env["KACHE_CACHE_DIR"] == "/deliberate"
+    assert env["WRKSLOTS_BUCK_OUT_ROOT"] == "/deliberate-buck-out"
 
 
 def test_status_reports_root(tmp_path: Path) -> None:

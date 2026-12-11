@@ -6464,8 +6464,9 @@ def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
     nothing from an inherited environment. No production caller merges
     this dict into ``os.environ``; the one child-environment site,
     ``sandbox.child_environment``, pops every inherited
-    ``RUSTC_WRAPPER``/``KACHE_*`` before setting the configured values
-    (or none), and any future merge of this overlay must do the same.
+    ``RUSTC_WRAPPER``/``KACHE_*``/``WRKSLOTS_BUCK_OUT_ROOT`` before
+    setting the configured values (or none), and any future merge of
+    this overlay must do the same.
     """
 
     root = _slot_build_cache_root(config, slot)

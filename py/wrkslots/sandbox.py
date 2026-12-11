@@ -990,16 +990,20 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
     # then set exactly the configured values when kache is active.
     # settings.env below is applied last, so configuration.sandbox.env
     # (and a per-run --env, merged into it) may still re-add a wrapper
-    # deliberately; inheritance alone may not.
+    # deliberately; inheritance alone may not. WRKSLOTS_BUCK_OUT_ROOT
+    # (#2973) is wrkslots-owned the same way: an inherited one is
+    # another box's root, so drop it too and set only this slot's.
     for key in [
         name
         for name in environment
-        if name == "RUSTC_WRAPPER" or name.startswith("KACHE_")
+        if name in ("RUSTC_WRAPPER", "WRKSLOTS_BUCK_OUT_ROOT")
+        or name.startswith("KACHE_")
     ]:
         environment.pop(key, None)
     if not view.coordinator and view.build_cache_root is not None:
         environment["CARGO_TARGET_DIR"] = str(view.build_cache_root / "cargo")
         environment["WRKSLOTS_BUILD_CACHE_ROOT"] = str(view.build_cache_root)
+        environment["WRKSLOTS_BUCK_OUT_ROOT"] = str(view.build_cache_root / "buck-out")
         if view.kache and view.kache_store is not None:
             environment["RUSTC_WRAPPER"] = view.kache_wrapper
             environment["KACHE_RUSTC_PATH_NORMALIZE"] = "0"

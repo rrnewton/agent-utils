@@ -1086,7 +1086,8 @@ and name it in the migration remainder rather than inventing an owner.
 ## Per-slot build cache roots
 
 Each slot builds under its own build cache root outside the slot directory (#2946): box launches
-export `CARGO_TARGET_DIR=<root>/cargo` and `WRKSLOTS_BUILD_CACHE_ROOT=<root>`, and the root is
+export `CARGO_TARGET_DIR=<root>/cargo`, `WRKSLOTS_BUILD_CACHE_ROOT=<root>` and
+`WRKSLOTS_BUCK_OUT_ROOT=<root>/buck-out` (#2973 buck-out-cache-root), and the root is
 bound writable in the box. The root is derived from the slot name, never stored in slot state:
 `<base>/<project>/<slot>/`, where the base is the `build_cache_root` configuration key, else
 `$WRKSLOTS_BUILD_CACHE_ROOT`, else `~/agent_scratch/targets` when `~/agent_scratch` exists, else
