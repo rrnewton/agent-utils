@@ -15,6 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -78,9 +79,31 @@ while True:
 /// and a console that scanned in that window refused under load (#2381
 /// console-pty-launcher-race). The wait is an event wait with a generous
 /// cap, so a stuck launcher fails by name.
+///
+/// A double-fork alone no longer reaches init: orphan custody (#2759
+/// test-orphan-signal-guard) makes the boxed test runner a child
+/// subreaper, so the orphan is adopted there and its ancestry runs on
+/// to whatever harness launched the gate — and the console rightly
+/// refuses. The guard keeps no exemption for tests, so the orphan
+/// modes instead run in a pid namespace when one is available (see
+/// [`pid_namespace`]): parentage reaches the namespace init
+/// and the mounted `/proc` holds no harness, which is the owner's
+/// terminal this test always meant to present. Only the console is
+/// namespaced; the agent, its wrapper and the registry stay outside,
+/// reached over the inherited pty and the control socket (the mapped
+/// user is the suite's own, so file and peer credentials still match).
+///
+/// In the namespace this script is pid 1, and pid 1 exiting kills the
+/// whole namespace, so it cannot be the intermediate that exits: it
+/// forks the launcher below and stays as init, reaping the launcher
+/// and the console it adopts. The pidfile then holds a namespace pid,
+/// which names some unrelated process (or none) outside, so init
+/// publishes `console.pid.exited` once it has reaped that pid and the
+/// suite reads liveness from the marker, never from the pid. Init
+/// exits right after, so the pty still closes when the console does.
 const LAUNCHER: &str = r##"
 import fcntl, os, sys, termios, time
-pidfile, agentctl, registry, name, mode = sys.argv[1:6]
+pidfile, agentctl, registry, name, mode, namespace = sys.argv[1:7]
 console = [agentctl, "--registry", registry, "console", name]
 
 def publish(path):
@@ -88,6 +111,32 @@ def publish(path):
     with open(path + ".tmp", "w") as handle:
         handle.write(str(os.getpid()))
     os.rename(path + ".tmp", path)
+
+def namespace_init():
+    # Pid 1: reap the launcher and the console adopted from it, publish
+    # the console's exit for the suite outside, and only then leave.
+    if os.getpid() != 1:
+        sys.stderr.write("console launcher: namespace init is pid %d, not 1\n" % os.getpid())
+        os._exit(1)
+    reaped = set()
+    console_pid = None
+    while True:
+        if console_pid is None and os.path.exists(pidfile):
+            with open(pidfile) as handle:
+                console_pid = int(handle.read())
+        if console_pid in reaped:
+            publish(pidfile + ".exited")
+            os._exit(0)
+        try:
+            pid, _ = os.waitpid(-1, 0)
+        except ChildProcessError:
+            # The launcher died without leaving a console.
+            publish(pidfile + ".exited")
+            os._exit(1)
+        reaped.add(pid)
+
+if namespace == "pidns" and os.fork() > 0:
+    namespace_init()
 
 def wait_until(what, done):
     deadline = time.monotonic() + 60
@@ -140,7 +189,9 @@ enum Launch {
     /// time, wherever the suite runs.
     OrphanHeld,
     /// A direct child of a process named like a harness, which holds the
-    /// pty as its controlling terminal: the console must refuse.
+    /// pty as its controlling terminal: the console must refuse. This
+    /// mode stays outside the pid namespace, so the refusal names the
+    /// harness stand-in's own pid exactly as it would on a real host.
     ChildOfHarness,
 }
 
@@ -162,6 +213,68 @@ fn executable(name: &str) -> Option<PathBuf> {
             fs::metadata(candidate)
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         })
+}
+
+/// The namespace the orphan modes ask `unshare` for: a user namespace
+/// mapping the suite's user to root (what lets an unprivileged suite
+/// create the rest), a pid namespace forked into, and a `/proc` mounted
+/// for it, so the ancestor scan reads namespace parentage and nothing
+/// else.
+const UNSHARE_ARGS: [&str; 5] = [
+    "--user",
+    "--map-root-user",
+    "--pid",
+    "--fork",
+    "--mount-proc",
+];
+
+/// The `(unshare, interpreter)` to launch the orphan modes with, when
+/// this host really grants the namespace above. The probe runs the
+/// exact command and proves the child is pid 1 in the `/proc` it sees,
+/// not merely that the binary exists: a host can carry `unshare` and
+/// still refuse user namespaces. `None` keeps today's direct launch,
+/// which still passes wherever no subreaper custody stands between
+/// the suite and init; the tests are never skipped for want of a
+/// namespace. Probed once.
+///
+/// The interpreter is the real one behind `python3`, resolved before
+/// entering the namespace: on some hosts `python3` is a launcher that
+/// runs the interpreter as its child and stays its parent, which would
+/// leave the launcher as pid 1 — adopting the console itself, outliving
+/// nothing, and killing the namespace when it left.
+fn pid_namespace() -> Option<(PathBuf, PathBuf)> {
+    static NAMESPACE: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    NAMESPACE
+        .get_or_init(|| {
+            let unshare = executable("unshare")?;
+            let resolved = Command::new("python3")
+                .args([
+                    "-c",
+                    "import os, sys; print(os.path.realpath(sys.executable))",
+                ])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())?;
+            let python = PathBuf::from(String::from_utf8(resolved.stdout).ok()?.trim());
+            if python.as_os_str().is_empty() {
+                return None;
+            }
+            let works = Command::new(&unshare)
+                .args(UNSHARE_ARGS)
+                .arg(&python)
+                .args([
+                    "-c",
+                    "import os, sys; sys.exit(0 if os.getpid() == 1 and \
+                     open('/proc/self/stat').read().split()[0] == '1' else 1)",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            works.then_some((unshare, python))
+        })
+        .clone()
 }
 
 struct Fixture {
@@ -254,13 +367,30 @@ impl Drop for Fixture {
 }
 
 /// One console under a pty: the master side, the accumulated output,
-/// the console's own pid (from its pidfile, never a name search), and
-/// the launcher process the suite spawned.
+/// the console's own pid (from its pidfile, never a name search), the
+/// exit marker its namespace init publishes when it ran in a pid
+/// namespace (where that pid means nothing out here), and the process
+/// the suite spawned.
 struct Console {
     master: fs::File,
     output: String,
     pid: i32,
+    exited: Option<PathBuf>,
     launched: std::process::Child,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        // Reap what the suite spawned: in a namespace that is the
+        // `unshare` supervisor, which lives as long as the console.
+        // Bounded, so a failing case whose console is still up reports
+        // its failure instead of hanging here; the pty master closes
+        // next either way.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(self.launched.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Console {
@@ -310,7 +440,12 @@ impl Console {
     }
 
     fn alive(&self) -> bool {
-        Path::new(&format!("/proc/{}", self.pid)).exists()
+        match &self.exited {
+            // Namespaced: init publishes this once it has reaped the
+            // console, and the pidfile's pid is not a host pid at all.
+            Some(exited) => !exited.exists(),
+            None => Path::new(&format!("/proc/{}", self.pid)).exists(),
+        }
     }
 
     /// The final screen a terminal would show: interpret CR, LF and
@@ -455,13 +590,28 @@ fn launch_console(fixture: &Fixture, name: &str, launch: Launch) -> Console {
         unsafe { fs::File::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 0)) };
     let slave_err =
         unsafe { fs::File::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 0)) };
-    let mut launched = Command::new("python3")
+    // Orphan modes go in a pid namespace where the host grants one
+    // (#2759, see LAUNCHER); the refusal mode and a host without one
+    // launch directly, as before.
+    let namespace = (launch != Launch::ChildOfHarness)
+        .then(pid_namespace)
+        .flatten();
+    let mut command = match &namespace {
+        Some((unshare, python)) => {
+            let mut command = Command::new(unshare);
+            command.args(UNSHARE_ARGS).arg(python);
+            command
+        }
+        None => Command::new("python3"),
+    };
+    let mut launched = command
         .arg(&launcher)
         .arg(&pidfile)
         .arg(env!("CARGO_BIN_EXE_agentctl"))
         .arg(fixture.registry.as_os_str())
         .arg(name)
         .arg(launch.mode())
+        .arg(if namespace.is_some() { "pidns" } else { "host" })
         .env("PATH", path)
         .env("CLAUDE_CONFIG_DIR", &fixture.config)
         .env("FAKE_INPUTS", &fixture.inputs)
@@ -473,9 +623,10 @@ fn launch_console(fixture: &Fixture, name: &str, launch: Launch) -> Console {
         .stderr(Stdio::from(slave_err))
         .spawn()
         .expect("launch console");
-    if launch != Launch::ChildOfHarness {
+    if launch != Launch::ChildOfHarness && namespace.is_none() {
         // The launcher's own processes exit once the console is orphaned;
-        // a harness stand-in lives as long as its console.
+        // a harness stand-in, and a namespace supervisor, live as long
+        // as the console (`Console`'s drop reaps the supervisor).
         let _ = launched.wait();
     }
     // SAFETY: fcntl only sets the master nonblocking.
@@ -494,12 +645,15 @@ fn launch_console(fixture: &Fixture, name: &str, launch: Launch) -> Console {
         master,
         output: String::new(),
         pid,
+        exited: namespace.map(|_| fixture.root.join("console.pid.exited")),
         launched,
     }
 }
 
 /// The pid the harness stand-in published (`Launch::OrphanHeld` and
-/// `Launch::ChildOfHarness`).
+/// `Launch::ChildOfHarness`). Namespaced, it is a namespace pid and
+/// only ever names the stand-in in a failure message; the refusal case
+/// runs on the host, where it is the pid the refusal must print.
 fn harness_pid(fixture: &Fixture) -> i32 {
     let published = fixture.root.join("console.pid.harness");
     fixture.wait_for("harness stand-in pid", || published.exists());
