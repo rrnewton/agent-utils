@@ -54,8 +54,8 @@ TEAM_B = {**CHANNEL, "id": "1110000000000000004", "label": "general", "provider"
 LISTED = [SPACE_A, TEAM_A, SPACE_B, TEAM_B]
 # Slack configured first, so its group comes first.
 GROUPED = [
-    {"group": "Slack", "channels": [TEAM_A["id"], TEAM_B["id"]]},
-    {"group": "Google Chat", "channels": [SPACE_A["id"], SPACE_B["id"]]},
+    {"group": "Slack", "channels": [TEAM_B["id"], TEAM_A["id"]]},
+    {"group": "Google Chat", "channels": [SPACE_B["id"], SPACE_A["id"]]},  # alphabetical inside (#3208)
 ]
 FIRST_ROW = "#discord-log > li[data-id]"
 
@@ -186,17 +186,17 @@ def desk(context: BrowserContext, url: str, shots: Path | None) -> str:
     sign_in(page, url)
     found = picker(page)
     check(found["groups"] == GROUPED, f"the picker is not grouped by service in configuration order: {found['groups']}")
-    on_channel(page, TEAM_A, "signed in, nothing stored: the first channel shown")
+    on_channel(page, TEAM_B, "signed in, nothing stored: the first channel shown")
     shot(page, shots, "desk-grouped")
 
     # Alt+Down and Alt+Up from the list, in the order shown.
     page.evaluate("() => document.getElementById('scroll-area').focus()")
     for chord, channel, why in (
-        ("Alt+ArrowDown", TEAM_B, "Alt+Down from the first Slack channel"),
-        ("Alt+ArrowDown", SPACE_A, "Alt+Down from the last Slack channel, across into Google Chat"),
-        ("Alt+ArrowDown", SPACE_B, "Alt+Down within Google Chat"),
-        ("Alt+ArrowDown", SPACE_B, "Alt+Down at the last channel shown"),
-        ("Alt+ArrowUp", SPACE_A, "Alt+Up within Google Chat"),
+        ("Alt+ArrowDown", TEAM_A, "Alt+Down from the first Slack channel"),
+        ("Alt+ArrowDown", SPACE_B, "Alt+Down from the last Slack channel, across into Google Chat"),
+        ("Alt+ArrowDown", SPACE_A, "Alt+Down within Google Chat"),
+        ("Alt+ArrowDown", SPACE_A, "Alt+Down at the last channel shown"),
+        ("Alt+ArrowUp", SPACE_B, "Alt+Up within Google Chat"),
     ):
         kb.press(cdp, chord)
         page.wait_for_timeout(200)
@@ -204,7 +204,7 @@ def desk(context: BrowserContext, url: str, shots: Path | None) -> str:
 
     # A real reload: the groups again, and the channel chosen restored inside its group.
     page.reload(wait_until="load")
-    found = on_channel(page, SPACE_A, "after a reload")
+    found = on_channel(page, SPACE_B, "after a reload")
     check(found["groups"] == GROUPED, f"after a reload the picker is not grouped: {found['groups']}")
 
     # Ctrl+K, and a channel chosen from the open picker.
@@ -215,7 +215,7 @@ def desk(context: BrowserContext, url: str, shots: Path | None) -> str:
     page.select_option("#discord-channel", str(TEAM_B["id"]))
     on_channel(page, TEAM_B, "chosen from Ctrl+K")
     shot(page, shots, "desk-chosen")
-    settings_by_service(page, "slack", "gchat", [str(SPACE_A["id"]), str(SPACE_B["id"])], "at 1280x800")
+    settings_by_service(page, "slack", "gchat", [str(SPACE_B["id"]), str(SPACE_A["id"])], "at 1280x800")
     shot(page, shots, "desk-settings")
     return ("the picker held a Slack group then a Google Chat group from an interleaved list; Alt+Down "
             "crossed from Slack into Google Chat and stopped at the last, Alt+Up crossed back; a reload "
@@ -228,12 +228,12 @@ def phone(context: BrowserContext, url: str, shots: Path | None) -> str:
     sign_in(page, url)
     found = picker(page)
     check(found["groups"] == GROUPED, f"on a phone the picker is not grouped: {found['groups']}")
-    found = on_channel(page, TEAM_A, "on a phone")
+    found = on_channel(page, TEAM_B, "on a phone")
     left, right, width, sideways = (number(found, key) for key in ("left", "right", "width", "sideways"))
     check(left >= 0 and right <= width, f"on a phone the picker leaves the window: {left}..{right} of {width}")
     check(sideways <= 0, f"on a phone the page scrolls sideways by {sideways}px")
     shot(page, shots, "phone-grouped")
-    settings_by_service(page, "slack", "gchat", [str(SPACE_A["id"]), str(SPACE_B["id"])], "at 375x812")
+    settings_by_service(page, "slack", "gchat", [str(SPACE_B["id"]), str(SPACE_A["id"])], "at 375x812")
     shot(page, shots, "phone-settings")
     return ("at 375x812 the same groups, the picker inside the window and nothing scrolling sideways; "
             "Settings' Service row, channel picker and facts inside the window, nothing scrolling sideways")

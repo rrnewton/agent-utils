@@ -11911,7 +11911,7 @@ SCENES: tuple[Scene, ...] = (
             (
                 "the channel picker lists only Slack's channels, under All Slack channels",
                 "(() => { const s = document.getElementById('settings-channel'); "
-                "return [...s.options].map((o) => o.textContent).join('|') === 'All Slack channels|team|release'; })()",
+                "return [...s.options].map((o) => o.textContent).join('|') === 'All Slack channels|release|team'; })()",
             ),
             (
                 "Slack's Add a channel and Browse channels are offered",
@@ -14308,8 +14308,8 @@ def check_state_controls() -> list[str]:
         "71-settings-columns-folded": ("__tabbed", "placed"),
         # `#355 provider-grouped-channels`. Pinned to the Service row in place of the one-service line
         # (`chat-provider-line`), to Slack's facts (`Slack: New messages`), to the picker listing only
-        # Slack's channels (`All Slack channels|team|release`) and to the bar's groups (`optgroup`).
-        "72-settings-services": ("chat-provider-line", "Slack: New messages", "All Slack channels|team|release",
+        # Slack's channels (`All Slack channels|release|team`) and to the bar's groups (`optgroup`).
+        "72-settings-services": ("chat-provider-line", "Slack: New messages", "All Slack channels|release|team",
                                  "optgroup"),
     }
     for name, needles in required.items():
