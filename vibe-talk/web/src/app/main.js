@@ -8707,6 +8707,7 @@ const liveStream = createLiveStream({
   refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => { timelineView.takeOlderEvent(event); threadList.takeOlderEvent(event); },
   onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)),
   onThreadsEvent: (event) => threadList.takeThreadsEvent(event),
+  onDocumentEvent: (event) => documentsView.takeDocumentEvent(event),
   onSummariesHealthEvent: (event) => summariesHealthRef?.(/** @type {any} */ (event)), hiddenNow: () => document.hidden,
   noteHiddenMessage: () => hiddenStream.noteMessage(),
   relayToAgent: (message, selfPosted, replayed, arrival) => voiceCall().relayToAgent(message, selfPosted, replayed, arrival),
@@ -9093,6 +9094,7 @@ const watchFrameOwner = createWatchFrame({
   relayMode: () => relayMode(),
   onSettingsFrame: (frame) => onSettingsFrame(frame),
   onSummariesHealthEvent: (event) => summariesHealthRef?.(event),
+  onDocumentEvent: (event) => documentsView.takeDocumentEvent(event),
   noteSelfAuthor: (id) => noteSelfAuthor(id),
   settleFromServer: (key) => settleFromServer(key),
 });

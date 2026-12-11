@@ -1069,7 +1069,7 @@ test("documents list: refreshFetched says its scope, progress counts completions
     gates.get("a").resolve({ update_available: true });
     await flush([]);
     assert.deepEqual(progress, [[1, 3], [2, 3]], "the update's progress did not wait for its refetch");
-    assert.deepEqual(fetches.map((one) => one.body), [{ key: "a", refresh: true }], "the update was not refetched");
+    assert.deepEqual(fetches.map((one) => one.body), [{ key: "a", refresh: true, wait: true }], "the update was not refetched awaited");
     gates.get("b").resolve({ update_available: false });
     const result = await run;
     assert.deepEqual(result, { updated: 1, current: 2, skipped: 0 });
@@ -2118,10 +2118,10 @@ test("documents load failure: a gateway's own JSON 5xx is the front end's, not v
 
 // ---- held first paint, the fetch behind it (`#2852 documents-held-first-paint`) -----------------
 //
-// Order and counts only: a held (deferred) POST is the fetcher that never
-// answers, the DOM is read while its completions stand at zero, then it is
-// released. The one upstream read is the POST; a local re-GET of this
-// server's own copy is named as such where one is spent.
+// Order and counts only: the POST answers at once with the held state and
+// the flight stands until its document event is delivered (the fetcher that
+// never answers), the DOM read while completions stand at zero. The one
+// upstream read is that flight; a local re-GET is named where one is spent.
 
 function deferred() {
   let release;
@@ -2140,7 +2140,7 @@ async function withScriptedReader(api, run, options = {}) {
   const reader = mod.createDocumentsReader({
     intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
     api, byId: (id) => els[id], readDocument: () => {}, onBack: () => {},
-    onStatus: (text) => statuses.push(text),
+    onStatus: (text) => statuses.push(text), fetchPollMs: options.fetchPollMs,
   });
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => readerEl(tag), createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }) };
@@ -2158,19 +2158,18 @@ const heldRow = (key, version = "v1") => ({
 const fetchingNotice = (els) => els["doc-body"].children.find((kid) => kid.className === "doc-fetching");
 
 test("documents reader: a held copy paints before the behind refresh answers; fresh replaces it, same version re-reads nothing (#2852)", async () => {
-  for (const [name, posted, getsAfter, wordsAfter] of [
-    ["changed", { fetched: [{ key: "doc-a", version: "v2" }] }, 2, /Fresh words/],
-    ["same version", { fetched: [{ key: "doc-a", version: "v1" }] }, 1, /Held words/],
-    ["unreadable answer", {}, 2, /Fresh words/],
+  for (const [name, posted, event, getsAfter, wordsAfter] of [
+    ["changed", { key: "doc-a", fetching: true, held: { version: "v1", fetched_ms: 1 } },
+      { key: "doc-a", stored: true, version: "v2", fetched_ms: 2 }, 2, /Fresh words/],
+    ["same version", { key: "doc-a", fetching: true, held: { version: "v1", fetched_ms: 1 } },
+      { key: "doc-a", stored: true, version: "v1", fetched_ms: 2 }, 1, /Held words/],
   ]) {
-    const post = deferred();
     let completions = 0;
-    post.promise.then(() => { completions += 1; });
     const calls = [];
     let gets = 0;
     const api = async (path, options = {}) => {
       calls.push({ method: options.method || "GET", path, body: options.body });
-      if (options.method === "POST") return post.promise;
+      if (options.method === "POST") return posted;
       gets += 1;
       return gets === 1
         ? { document: heldRow("doc-a"), content: "# Doc A\n\nHeld words.\n", outline: [] }
@@ -2191,7 +2190,7 @@ test("documents reader: a held copy paints before the behind refresh answers; fr
       assert.equal(notice.children.length, 0, "the notice wraps its words in a reading block");
       assert.deepEqual(calls.filter((one) => one.method === "POST").map((one) => one.body),
         [{ key: "doc-a", refresh: true }], `${name}: the behind read is not one refresh`);
-      post.release(posted);
+      completions += 1; reader.takeDocumentEvent(event);
       await opening;
       await drain();
       assert.match(els["doc-body"].innerHTML, wordsAfter, `${name}: the landed copy does not stand`);
@@ -2204,13 +2203,14 @@ test("documents reader: a held copy paints before the behind refresh answers; fr
 });
 
 test("documents reader: an unheld indexed document paints its index identity and fetching state first (#2852)", async () => {
-  const post = deferred();
   const calls = [];
   let betaGets = 0;
   const api = async (path, options = {}) => {
     calls.push({ method: options.method || "GET", path, body: options.body });
     if (options.method === "POST") {
-      return options.body.key === "doc-beta" ? post.promise : { fetched: [{ key: options.body.key, version: "v1" }] };
+      return options.body.key === "doc-beta"
+        ? { key: "doc-beta", fetching: true, held: null }
+        : { key: options.body.key, fetching: false, held: { version: "v1", fetched_ms: 1 } };
     }
     if (path.endsWith("doc-prev")) return { document: heldRow("doc-prev"), content: "# Prev\n\nPrevious words.\n", outline: [] };
     betaGets += 1;
@@ -2234,7 +2234,7 @@ test("documents reader: an unheld indexed document paints its index identity and
     assert.equal(reader.current(), null);
     assert.deepEqual(calls.filter((one) => one.method === "POST" && one.body.key === "doc-beta").map((one) => one.body),
       [{ key: "doc-beta" }]);
-    post.release({ fetched: [{ key: "doc-beta", version: "v1" }] });
+    reader.takeDocumentEvent({ key: "doc-beta", stored: true, version: "v1", fetched_ms: 2 });
     await drain();
     assert.match(els["doc-body"].innerHTML, /Landed words/);
     assert.equal(reader.current()?.key, "doc-beta");
@@ -2244,12 +2244,11 @@ test("documents reader: an unheld indexed document paints its index identity and
 
 test("documents reader: an unindexed key paints the key and fetching state, then the landed document (#2852)", async () => {
   const key = "github:octo/widgets@main:docs/new.md";
-  const post = deferred();
   const calls = [];
   let indexed = false;
   const api = async (path, options = {}) => {
     calls.push(`${options.method || "GET"} ${path}`);
-    if (options.method === "POST") { indexed = true; return post.promise; }
+    if (options.method === "POST") { indexed = true; return { key, fetching: true, held: null }; }
     if (!indexed) throw Object.assign(new Error("HTTP 404 unknown_document: no such document"), { code: "unknown_document" });
     return { document: heldRow("new"), content: "# New\n\nRegistered words.\n", outline: [] };
   };
@@ -2261,7 +2260,7 @@ test("documents reader: an unindexed key paints the key and fetching state, then
     assert.equal(els["doc-title"].textContent, key, "an identity was invented for an unindexed key");
     assert.equal(els["doc-title"].children.length, 0, "an address was invented for an unindexed key");
     assert.equal(els["doc-body"].textContent, "Fetching…");
-    post.release({ fetched: [{ key, version: "v1" }] });
+    reader.takeDocumentEvent({ key, stored: true, version: "v1", fetched_ms: 2 });
     await drain();
     assert.match(els["doc-body"].innerHTML, /Registered words/);
     assert.deepEqual(calls, [
@@ -2283,12 +2282,14 @@ test("documents reader: the 15 s timeout stands in place over the held copy, and
     const { api } = realApi((method) => {
       if (method !== "POST") return { status: 200, text: row };
       posts += 1;
-      return posts === 1
-        ? { status: 504, text: JSON.stringify({ error: "document_fetch_timeout", detail }) }
-        : { status: 200, text: JSON.stringify({ fetched: [{ key: "stalled", version: "v1" }] }) };
+      // Behind (`#2852`): the POST answers the held state; the deadline's
+      // sentence arrives on the flight's event, delivered below.
+      return { status: 200, text: JSON.stringify({ key: "stalled", fetching: true, held: held ? { version: "v1", fetched_ms: 1 } : null }) };
     });
     await withScriptedReader(api, async ({ reader, els, statuses }) => {
       await reader.open("stalled");
+      await drain();
+      reader.takeDocumentEvent({ key: "stalled", stored: false, fetch_error: { detail, at_ms: 2 } });
       await drain();
       const box = els["doc-body"].children.find((kid) => kid.className === "doc-load-error");
       assert.ok(box, `held=${held}: no failure stands in place`);
@@ -2305,6 +2306,8 @@ test("documents reader: the 15 s timeout stands in place over the held copy, and
         for (const listener of retry.listeners.click || []) listener({ type: "click" });
         await drain();
         assert.equal(posts, 2, "Retry spent no new fetch");
+        reader.takeDocumentEvent({ key: "stalled", stored: true, version: "v1", fetched_ms: 3 });
+        await drain();
         assert.equal(els["doc-body"].children.some((kid) => kid.className === "doc-load-error"), false,
           "the failure outlived a landed retry");
         assert.match(els["doc-body"].innerHTML, /Held words/);
@@ -2318,11 +2321,10 @@ test("documents reader: the 15 s timeout stands in place over the held copy, and
 
 test("documents reader: one fetch per key in flight, and a superseded open paints nothing (#2852)", async () => {
   // A double open of one key joins the fetch already in flight.
-  const post = deferred();
   let posts = 0;
   let gets = 0;
   await withScriptedReader(async (_path, options = {}) => {
-    if (options.method === "POST") { posts += 1; return post.promise; }
+    if (options.method === "POST") { posts += 1; return { key: "doc-a", fetching: true, held: { version: "v1", fetched_ms: 1 } }; }
     gets += 1;
     return gets <= 2
       ? { document: heldRow("doc-a"), content: "# A\n\nHeld words.\n", outline: [] }
@@ -2332,17 +2334,18 @@ test("documents reader: one fetch per key in flight, and a superseded open paint
     await reader.open("doc-a");
     await drain();
     assert.equal(posts, 1, "a double open spent two upstream fetches");
-    post.release({ fetched: [{ key: "doc-a", version: "v2" }] });
+    reader.takeDocumentEvent({ key: "doc-a", stored: true, version: "v2", fetched_ms: 2 });
     await drain();
     assert.match(els["doc-body"].innerHTML, /Fresh words/);
     assert.equal(gets, 3, "the joined fetch re-read the local copy more than once");
   });
   // A fetch landing after another document opened paints nothing over it.
-  const postA = deferred();
   const getCounts = {};
   await withScriptedReader(async (path, options = {}) => {
     if (options.method === "POST") {
-      return options.body.key === "doc-a" ? postA.promise : { fetched: [{ key: options.body.key, version: "v1" }] };
+      return options.body.key === "doc-a"
+        ? { key: "doc-a", fetching: true, held: { version: "v1", fetched_ms: 1 } }
+        : { key: options.body.key, fetching: false, held: { version: "v1", fetched_ms: 1 } };
     }
     const key = decodeURIComponent(path.split("/").at(-1));
     getCounts[key] = (getCounts[key] || 0) + 1;
@@ -2352,7 +2355,7 @@ test("documents reader: one fetch per key in flight, and a superseded open paint
     await drain();
     await reader.open("doc-b");
     await drain();
-    postA.release({ fetched: [{ key: "doc-a", version: "v2" }] });
+    reader.takeDocumentEvent({ key: "doc-a", stored: true, version: "v2", fetched_ms: 2 });
     await drain();
     assert.match(els["doc-body"].innerHTML, /doc-b words/, "a superseded fetch painted over the open document");
     assert.equal(reader.current()?.key, "doc-b");
@@ -2362,7 +2365,7 @@ test("documents reader: one fetch per key in flight, and a superseded open paint
   const getA = deferred();
   const posted = [];
   await withScriptedReader(async (path, options = {}) => {
-    if (options.method === "POST") { posted.push(options.body.key); return { fetched: [{ key: options.body.key, version: "v1" }] }; }
+    if (options.method === "POST") { posted.push(options.body.key); return { key: options.body.key, fetching: false, held: { version: "v1", fetched_ms: 1 } }; }
     if (path.endsWith("doc-a")) return getA.promise;
     return { document: heldRow("doc-b"), content: "# B\n\ndoc-b words.\n", outline: [] };
   }, async ({ reader, els }) => {
@@ -2381,11 +2384,12 @@ test("documents reader: one fetch per key in flight, and a superseded open paint
 test("documents reader: a cross-document fragment lands on the first content and never re-scrolls (#2852)", async () => {
   for (const held of [true, false]) {
     const headings = [headingEl(2, "doc-install-steps", "Install steps")];
-    const postB = deferred();
     let getsB = 0;
     const api = async (path, options = {}) => {
       if (options.method === "POST") {
-        return options.body.key === "doc-b" ? postB.promise : { fetched: [{ key: options.body.key, version: "v1" }] };
+        return options.body.key === "doc-b"
+          ? { key: "doc-b", fetching: true, held: held ? { version: "v1", fetched_ms: 1 } : null }
+          : { key: options.body.key, fetching: false, held: { version: "v1", fetched_ms: 1 } };
       }
       if (path.endsWith("doc-a")) return { document: heldRow("doc-a"), content: "# A\n\nA words.\n", outline: [] };
       getsB += 1;
@@ -2405,13 +2409,82 @@ test("documents reader: a cross-document fragment lands on the first content and
       await drain();
       assert.equal(headings[0].scrolls.length, held ? 1 : 0,
         `held=${held}: the fragment scrolled at the wrong paint`);
-      postB.release({ fetched: [{ key: "doc-b", version: "v2" }] });
+      reader.takeDocumentEvent({ key: "doc-b", stored: true, version: "v2", fetched_ms: 2 });
       await drain();
       assert.match(els["doc-body"].innerHTML, /Fresh steps/);
       assert.equal(headings[0].scrolls.length, 1,
         `held=${held}: the fragment did not land exactly once`);
     }, { headings });
   }
+});
+
+test("documents reader: with no event, the fetching flag poll lands the copy and the failure (#2852)", async () => {
+  for (const [name, last, check] of [
+    ["stored", { document: heldRow("doc-a", "v2"), content: "# A\n\nFresh words.\n", outline: [] },
+      (els) => assert.match(els["doc-body"].innerHTML, /Fresh words/)],
+    ["failed", { document: { ...heldRow("doc-a"), fetch_error: { detail: "GitHub did not answer within 15 s, so vibe-talk stopped waiting; try again later", at_ms: 2 } }, content: "# A\n\nHeld words.\n", outline: [] },
+      (els) => {
+        assert.match(els["doc-body"].innerHTML, /Held words/);
+        assert.ok(els["doc-body"].children.some((kid) => kid.className === "doc-load-error"), "no failure in place");
+      }],
+  ]) {
+    let gets = 0;
+    let posts = 0;
+    await withScriptedReader(async (_path, options = {}) => {
+      if (options.method === "POST") { posts += 1; return { key: "doc-a", fetching: true, held: { version: "v1", fetched_ms: 1 } }; }
+      gets += 1;
+      if (gets === 1) return { document: heldRow("doc-a"), content: "# A\n\nHeld words.\n", outline: [] };
+      if (gets === 2) return { document: { ...heldRow("doc-a"), fetching: true }, content: "# A\n\nHeld words.\n", outline: [] };
+      return last;
+    }, async ({ reader, els }) => {
+      await reader.open("doc-a");
+      // Bounded wait for the poll, never a timing assertion.
+      for (let i = 0; i < 200 && fetchingNotice(els); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(fetchingNotice(els), undefined, `${name}: the poll never landed`);
+      check(els);
+      assert.equal(posts, 1, `${name}: the poll spent another fetch`);
+      assert.equal(gets, 3, `${name}: local GETs`);
+    }, { fetchPollMs: 1 });
+  }
+});
+
+test("documents list: fetching and fetch_error rows say so in place; fetch-recent starts behind and an event re-reads (#2852)", async () => {
+  let stage = 0;
+  const rows = () => [
+    { ...docRow("a", 100), ...(stage === 0 ? { fetching: true } : {}) },
+    { ...docRow("b", 200), fetched: false, fetched_ms: null,
+      fetch_error: { detail: "GitHub did not answer within 15 s, so vibe-talk stopped waiting; try again later", at_ms: 2 } },
+  ];
+  await withList((path, options) => {
+    if (path === "/api/v1/documents/fetch-recent") {
+      assert.equal(options.body.wait, undefined, "fetch-recent waited");
+      return { attempts: [{ key: "b", state: "running" }, { key: "a", state: "queued" }] };
+    }
+    return { documents: rows(), total: 2 };
+  }, async ({ list, listEl, paths }) => {
+    await list.refresh();
+    const cards = () => listEl.children.filter((kid) => String(kid.className).includes("doc-card"));
+    assert.ok(cards()[0].textContent.includes("Fetching…"), `the fetching row is silent: ${cards()[0].textContent}`);
+    assert.equal(cards()[0].getAttribute("aria-busy"), "true");
+    assert.ok(cards()[1].textContent.includes("did not answer within 15 s"),
+      `the list row does not carry the deadline sentence: ${cards()[1].textContent}`);
+    assert.equal(await list.fetchRecent(), 2, "fetch-recent did not say its attempts");
+    const reads = paths.filter((path) => path.startsWith("/api/v1/documents?")).length;
+    stage = 1;
+    list.takeDocumentEvent({ key: "a", stored: true, version: "v2", fetched_ms: 3 });
+    await flush([]);
+    await drain();
+    assert.ok(paths.filter((path) => path.startsWith("/api/v1/documents?")).length > reads,
+      "the document event re-read nothing");
+    assert.ok(!cards()[0].textContent.includes("Fetching…"), "the landed row still fetches");
+    // An event for a row the list does not hold reads nothing.
+    const after = paths.length;
+    list.takeDocumentEvent({ key: "elsewhere", stored: true });
+    await drain();
+    assert.equal(paths.length, after);
+  });
 });
 
 // ---- reader kind header (`#1327 doc-reader-kind-header`) ---------------------------------------

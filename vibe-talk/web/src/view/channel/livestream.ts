@@ -40,6 +40,8 @@ export interface LiveStreamDependencies {
   onLabelsEvent?(event: unknown): void;
   /** `#2848`: a thread-list read begun behind a dated answer landed (a `LiveThreadsEvent`). */
   onThreadsEvent?(event: unknown): void;
+  /** `#2852`: a document fetch flight ended (a `LiveDocumentEvent`). */
+  onDocumentEvent?(event: unknown): void;
   /** `#2722`: the summariser-health standing changed (a `LiveSummariesHealthEvent`). */
   onSummariesHealthEvent?(event: { overall?: unknown; headline?: unknown }): void;
   hiddenNow(): boolean;
@@ -256,6 +258,18 @@ function onStreamFrame(frame: LiveFrame): void {
       return;
     }
     if (deps.contractIs("LiveThreadsEvent", event)) deps.onThreadsEvent?.(event);
+    return;
+  }
+  // `#2852 documents-held-first-paint`. A document fetch flight ended: its
+  // outcome, carrying no content and no cursor, for the reader and list.
+  if (frame.event === "document") {
+    let event = null;
+    try {
+      event = JSON.parse(frame.data || "null");
+    } catch (_error) {
+      return;
+    }
+    if (deps.contractIs("LiveDocumentEvent", event)) deps.onDocumentEvent?.(event);
     return;
   }
   // `#2722 vibe-talk-summaries-health-live-push`. The summariser-health standing changed:

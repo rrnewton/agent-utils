@@ -1414,6 +1414,22 @@ declare namespace VibeTalk {
   }
 
   /**
+   * A document fetch's recorded failure, said in place over the held copy
+   * (`#2852 documents-held-first-paint`): the readable sentence and when
+   * the flight failed.
+   */
+  interface DocumentFetchError {
+    /**
+     * When the flight failed, in Unix milliseconds.
+     */
+    at_ms: number;
+    /**
+     * The readable failure sentence (the timeout sentence included).
+     */
+    detail: string;
+  }
+
+  /**
    * One person a draft's writer picked to mention (`#2859
    * vibe-talk-composer-at-autocomplete`): the account a mention of them names, and their name as
    * the box shows it. The pick rides with the draft so the device that continues it still sends
@@ -1633,6 +1649,40 @@ declare namespace VibeTalk {
    * How channel changes reach the live stream.
    */
   type LiveDelivery = "off" | "poll" | "push";
+
+  /**
+   * The data of a live stream `document` event: a document fetch flight
+   * ended (`#2852 documents-held-first-paint`). Published only after the
+   * outcome is readable (store, record, flag clear, then this event), so
+   * a page told of it finds the outcome on its next read. Carried with
+   * no `id`, as a settings or older event has none, so it never moves a
+   * resume cursor; a page that missed it learns the same state from its
+   * next document read. It carries no content.
+   */
+  interface LiveDocumentEvent {
+    /**
+     * The flight's recorded failure, when it failed.
+     */
+    fetch_error?: DocumentFetchError | null;
+    /**
+     * When the stored copy was fetched, in Unix milliseconds.
+     */
+    fetched_ms?: number | null;
+    /**
+     * The document whose flight ended.
+     */
+    key: string;
+    /**
+     * Whether the flight stored a copy. False with no `fetch_error`
+     * when the document left the index mid-flight: nothing stored,
+     * nothing to serve.
+     */
+    stored: boolean;
+    /**
+     * The stored copy's version, when stored.
+     */
+    version?: string | null;
+  }
 
   /**
    * One message's labels changed from a message menu (`#2279 vibe-talk-post-facto-labels`), on
@@ -4697,6 +4747,8 @@ declare namespace VibeTalk {
     ShortRefResponse: ShortRefResponse;
     LiveThreadsEvent: LiveThreadsEvent;
     MentionPeopleResponse: MentionPeopleResponse;
+    LiveDocumentEvent: LiveDocumentEvent;
+    DocumentFetchError: DocumentFetchError;
   }
 
   /** A contract type a peer may extend with new `type` tags. */

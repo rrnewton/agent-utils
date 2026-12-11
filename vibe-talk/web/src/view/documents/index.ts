@@ -122,6 +122,8 @@ export interface DocumentsView {
   setShowHidden(on: boolean): void;
   /** Per-document state landed from another device: reread and redraw both surfaces. */
   reloadDocStates(): void;
+  /** A document flight ended on the live stream (`#2852`): reader and list each take theirs. */
+  takeDocumentEvent(event: unknown): void;
   /** Take down every listener the view added. */
   unmount(): void;
 }
@@ -920,6 +922,10 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     reloadDocStates(): void {
       list.reloadStates();
       if (readingNow) reader.refreshStar();
+    },
+    takeDocumentEvent(event: unknown): void {
+      reader.takeDocumentEvent(event);
+      list.takeDocumentEvent(event);
     },
     unmount(): void {
       if (liveTimer !== 0) clearTimeout(liveTimer);

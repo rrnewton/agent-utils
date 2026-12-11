@@ -514,6 +514,12 @@ pub struct LiveHub {
     /// same streams as messages, as an event of its own name, so the page that asked steps again
     /// at once. No replay tail: a page that reconnects takes the step again itself.
     older: broadcast::Sender<crate::contract::LiveOlderEvent>,
+    /// A document fetch flight ended (`#2852 documents-held-first-paint`):
+    /// its outcome, carried on the same streams as messages so an open
+    /// reader swaps in the fresh copy (or the failure said in place)
+    /// once it lands. No replay tail: a page that reconnects
+    /// reads the document state from GET, which then answers it.
+    documents: broadcast::Sender<crate::contract::LiveDocumentEvent>,
     /// A thread-list read begun behind a dated answer landed (`#2848 cache-miss-at-once`):
     /// its summaries and way back, carried on the channel's stream as an event of its own
     /// name so the page folds them into its list with no further request. No replay tail:
@@ -602,6 +608,7 @@ impl LiveHub {
             store: std::sync::OnceLock::new(),
             settings: settings_sender,
             older: broadcast::channel(OLDER_CAPACITY).0,
+            documents: broadcast::channel(OLDER_CAPACITY).0,
             threads: broadcast::channel(OLDER_CAPACITY).0,
             labels: broadcast::channel(LABELS_CAPACITY).0,
             summaries_health: summaries_sender,
@@ -662,6 +669,18 @@ impl LiveHub {
     pub fn publish_older(&self, event: crate::contract::LiveOlderEvent) {
         // No subscriber is not an error: nobody is open to tell.
         let _ = self.older.send(event);
+    }
+
+    /// Tell every open page that a document fetch flight ended (`#2852`).
+    pub fn publish_document(&self, event: crate::contract::LiveDocumentEvent) {
+        // No subscriber is not an error: nobody is open to tell.
+        let _ = self.documents.send(event);
+    }
+
+    /// Document flight outcomes from now on, for one stream to carry.
+    #[must_use]
+    pub fn subscribe_documents(&self) -> broadcast::Receiver<crate::contract::LiveDocumentEvent> {
+        self.documents.subscribe()
     }
 
     /// Tell every open page that one message's labels changed (`#2279`).
@@ -1964,6 +1983,8 @@ pub const EVENT_SETTINGS: &str = "settings";
 /// The SSE event name for the end of a walk of a view's older history. `#2264
 /// vibe-talk-all-view-older-load-stuck`.
 pub const EVENT_OLDER: &str = "older";
+/// A document fetch flight ended (`#2852`).
+pub const EVENT_DOCUMENT: &str = "document";
 
 /// The SSE event name for a landed thread list (`#2848 cache-miss-at-once`): a
 /// thread-list read begun behind a dated answer, carrying its summaries and way back.
@@ -2046,6 +2067,7 @@ pub fn events(
         settings_receiver: broadcast::Receiver<Vec<crate::client_settings::SyncedSetting>>,
         /// Ends of older-history walks, this channel's carried (`#2264`).
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
+        documents_receiver: broadcast::Receiver<crate::contract::LiveDocumentEvent>,
         /// Landed thread lists, this channel's carried (`#2848`).
         threads_receiver: broadcast::Receiver<crate::contract::LiveThreadsEvent>,
         /// Label changes, this channel's carried (`#2279`).
@@ -2061,6 +2083,7 @@ pub fn events(
     let profiles = crate::render::profile_base_for(&app.config, &channel);
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
+    let documents_receiver = app.live.subscribe_documents();
     let threads_receiver = app.live.subscribe_threads();
     let labels_receiver = app.live.subscribe_labels();
     let start = State {
@@ -2077,6 +2100,7 @@ pub fn events(
         replay_hues: None,
         settings_receiver,
         older_receiver,
+        documents_receiver,
         threads_receiver,
         labels_receiver,
         summaries_receiver,
@@ -2161,6 +2185,18 @@ pub fn events(
                             Err(broadcast::error::RecvError::Lagged(_))
                             | Err(broadcast::error::RecvError::Closed) => {
                                 state.older_receiver = state.app.live.subscribe_older();
+                            }
+                        }
+                    }
+                    document = state.documents_receiver.recv() => {
+                        match document {
+                            Ok(event) => {
+                                return Some((Ok(document_event(&event)), state));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.documents_receiver =
+                                    state.app.live.subscribe_documents();
                             }
                         }
                     }
@@ -2275,6 +2311,7 @@ pub fn all_events(
         settings_receiver: broadcast::Receiver<Vec<crate::client_settings::SyncedSetting>>,
         /// Ends of older-history walks, for listed channels (`#2264`).
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
+        documents_receiver: broadcast::Receiver<crate::contract::LiveDocumentEvent>,
         /// Label changes, for listed channels (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
         summaries_receiver: broadcast::Receiver<crate::contract::LiveSummariesHealthEvent>,
@@ -2283,6 +2320,7 @@ pub fn all_events(
     let (summaries_receiver, summaries_initial) = attach_summaries(&app);
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
+    let documents_receiver = app.live.subscribe_documents();
     let labels_receiver = app.live.subscribe_labels();
     let start = State {
         start: subscription.start,
@@ -2294,6 +2332,7 @@ pub fn all_events(
         caller,
         settings_receiver,
         older_receiver,
+        documents_receiver,
         labels_receiver,
         summaries_receiver,
         summaries_initial: summaries_initial.filter(|_| !subscription.reset_on_attach),
@@ -2340,6 +2379,18 @@ pub fn all_events(
                             Err(broadcast::error::RecvError::Lagged(_))
                             | Err(broadcast::error::RecvError::Closed) => {
                                 state.older_receiver = state.app.live.subscribe_older();
+                            }
+                        }
+                    }
+                    document = state.documents_receiver.recv() => {
+                        match document {
+                            Ok(event) => {
+                                return Some((Ok(document_event(&event)), state));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.documents_receiver =
+                                    state.app.live.subscribe_documents();
                             }
                         }
                     }
@@ -2574,6 +2625,20 @@ fn threads_event(event: &crate::contract::LiveThreadsEvent) -> axum::response::s
         .unwrap_or_else(|_| {
             axum::response::sse::Event::default()
                 .event(EVENT_THREADS)
+                .data("{}")
+        })
+}
+
+fn document_event(event: &crate::contract::LiveDocumentEvent) -> axum::response::sse::Event {
+    axum::response::sse::Event::default()
+        .event(EVENT_DOCUMENT)
+        .json_data(event)
+        // Plain strings, a bool and integers: serialization cannot fail. If it ever could, the
+        // reader's next document read says the same outcome; nothing here is worth ending the
+        // stream for.
+        .unwrap_or_else(|_| {
+            axum::response::sse::Event::default()
+                .event(EVENT_DOCUMENT)
                 .data("{}")
         })
 }

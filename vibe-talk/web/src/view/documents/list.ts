@@ -53,8 +53,10 @@ export interface DocumentsList {
   fetchVisible(progress?: (done: number, total: number) => unknown): Promise<number>;
   /** Fetch unfetched rows last mentioned at or after `cutoffMs`. */
   fetchSince(cutoffMs: number, progress?: (done: number, total: number) => unknown): Promise<number>;
-  /** Fetch the most recent unfetched documents, then redraw. */
+  /** Start the most recent unfetched documents' sequential batch behind the answer (`#2852`), redraw its fetching rows, and say how many attempts stand; completions land by document event. */
   fetchRecent(): Promise<number>;
+  /** A document flight ended on the live stream (`#2852`): its row re-reads where the list is up. */
+  takeDocumentEvent(event: unknown): void;
   /** Check fetched rows for newer versions, updating them; progress as each check completes. Just-checked rows are skipped and counted. */
   refreshFetched(progress?: (done: number, total: number) => unknown): Promise<{ updated: number; current: number; skipped: number }>;
   /** Drop every cached copy and redraw; how many were held. */
@@ -367,6 +369,9 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   let undoOffer: { key: string; timer: ReturnType<typeof setTimeout> } | null = null;
   // A committed swipe's click, claimed so the card does not also open.
   let swipeClaimedClick = false;
+  // A document event's re-read standing, and one more owed (`#2852`).
+  let eventRefreshing = false;
+  let eventRefreshAgain = false;
 
   function visibleRows(): readonly DocumentRow[] {
     const held = states.states();
@@ -496,7 +501,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   }
 
   function cardFor(row: DocumentRow): HTMLElement {
-    const isBusy = busy.has(row.key);
+    const isBusy = busy.has(row.key) || row.fetching === true;
     const state = docStateOf(states.states(), row.key);
     const card = document.createElement("div");
     card.className = row.fetched ? "doc-card" : "doc-card doc-unfetched";
@@ -526,7 +531,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     // linking out — all on one line, the file name ellipsising first.
     const meta = document.createElement("span");
     meta.className = "doc-meta";
-    const failed = errors.get(row.key);
+    const failed = errors.get(row.key)
+      ?? (row.fetch_error ? `Could not fetch it. ${row.fetch_error.detail}` : undefined);
     if (isBusy) meta.textContent = "Fetching…";
     else if (failed) {
       meta.textContent = failed;
@@ -1095,7 +1101,10 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
    */
   async function fetchRowEntry(row: DocumentRow): Promise<FetchedEntryPatch | null | false> {
     try {
-      const answer = await deps.api(FETCH_PATH, { method: "POST", body: { key: row.key } });
+      // An explicit download or bulk run keeps its awaited shape (`#2852`):
+      // its busy card, progress and count are the outcome, so it waits —
+      // single-flighted on the server with any reader flight for the key.
+      const answer = await deps.api(FETCH_PATH, { method: "POST", body: { key: row.key, wait: true } });
       return fetchedPatchOf(answer, row.key);
     } catch (error) {
       // vibe-talk's own cause as it wrote it; anything else — a proxy's or
@@ -1160,9 +1169,9 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   // A tap opens at once, fetched or not (`#2852 documents-held-first-paint`):
   // the reader paints what the server holds and owns the fetch behind that
   // paint, so no upstream answer gates the tap. The explicit download and
-  // bulk fetches keep their busy cards and awaited shape; opening a row one
-  // of those already holds busy can spend a second upstream fetch, as no
-  // single-flight is shared between them and the reader.
+  // bulk fetches keep their busy cards and awaited shape (`wait: true`);
+  // the server's single flight per key is shared with the reader, so
+  // opening a busy row joins its flight instead of spending a second.
   function open(row: DocumentRow): void {
     deps.onOpen(row.key);
   }
@@ -1326,10 +1335,10 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       const answer = (await deps.api(FETCH_RECENT_PATH, {
         method: "POST",
         body: { limit: FETCH_RECENT_LIMIT },
-      })) as { fetched?: unknown } | null;
-      const fetched = Array.isArray(answer?.fetched) ? answer.fetched.length : 0;
+      })) as { attempts?: unknown } | null;
+      const attempts = Array.isArray(answer?.attempts) ? answer.attempts.length : 0;
       await refresh();
-      return fetched;
+      return attempts;
     },
     async refreshFetched(progress) {
       // Say the scope (`#1309`): fetched rows only, and among them only the
@@ -1377,7 +1386,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         try {
           const answer = (await deps.api(FETCH_PATH, {
             method: "POST",
-            body: { key: row.key, refresh: true },
+            body: { key: row.key, refresh: true, wait: true },
           })) as { fetched?: unknown } | null;
           const raw = Array.isArray(answer?.fetched) ? answer.fetched[0] : null;
           if (raw && typeof raw === "object") {
@@ -1480,6 +1489,22 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     capturePlace,
     restorePlace,
     rowFor: (key) => rowsNow.find((row) => row.key === key) ?? null,
+    takeDocumentEvent(value: unknown): void {
+      const key = (value as { key?: unknown } | null)?.key;
+      if (typeof key !== "string" || busy.has(key)) return;
+      if (!rowsNow.some((row) => row.key === key) || !listOnScreen()) return;
+      errors.delete(key);
+      // One re-read at a time: a batch's events coalesce into the refresh
+      // standing plus one more, never one read per document.
+      if (eventRefreshing) { eventRefreshAgain = true; return; }
+      eventRefreshing = true;
+      void (async () => {
+        try {
+          do { eventRefreshAgain = false; await refresh(); } while (eventRefreshAgain);
+        } catch { /* the minute's re-check says the same rows */ }
+        eventRefreshing = false;
+      })();
+    },
     unmount(): void {
       endUndoOffer();
       wiredOuter = false;

@@ -16,9 +16,11 @@
 //! fails: fixing a route means moving its entry to an asserted class in the same change.
 //! Conditions of an asserted route that still go provider-first (a view the cache holds
 //! nothing of, above all) are listed in `CONDITIONS` the same way, and the cold-timeline test
-//! proves the hold can tell them apart. Model and document/vendor upstreams do not pass
+//! proves the hold can tell them apart. Model and voice-vendor upstreams do not pass
 //! through `ChatClient`, so this file cannot hold them; they stay `NotChat`/`Awaited` until
-//! their step adds a double at that seam. Writes are classified, not behaviourally asserted
+//! their step adds a double at that seam. The document fetcher has its double
+//! below (`#2852 documents-held-first-paint`): both fetch routes answer while
+//! it is held, and `wait: true` is a named condition, not the page's shape. Writes are classified, not behaviourally asserted
 //! here: S0 gates page reads, and each later step asserts the family it changes.
 
 use std::collections::BTreeSet;
@@ -1785,26 +1787,12 @@ fn classification() -> Vec<Entry> {
                 reason: "page shell static",
             },
         ),
-        // #2852 paints the held copy in the client and leaves this POST
-        // unawaited behind it; the route itself still awaits its upstream
-        // before answering, so it stays NotChat, never Held.
+        // #2852: both fetch routes start the flight behind the answer
+        // (asserted with the fetcher held below); `wait: true` and the
+        // tool reason are the named condition in CONDITIONS.
         e("GET", "/api/v1/documents", Class::Zero),
-        e(
-            "POST",
-            "/api/v1/documents/fetch",
-            Class::NotChat {
-                bound: "document upstream 15s",
-                step: "S5",
-            },
-        ),
-        e(
-            "POST",
-            "/api/v1/documents/fetch-recent",
-            Class::NotChat {
-                bound: "serial to 20 x 15s",
-                step: "S5",
-            },
-        ),
+        e("POST", "/api/v1/documents/fetch", Class::Held),
+        e("POST", "/api/v1/documents/fetch-recent", Class::Held),
         e("GET", "/api/v1/documents/search", Class::Zero),
         e("DELETE", "/api/v1/documents/cache", Class::Local),
         e("GET", "/api/v1/documents/{key}", Class::Zero),
@@ -2368,6 +2356,11 @@ const CONDITIONS: &[(&str, &str, &str)] = &[
         "JUSTIFY",
     ),
     (
+        "document fetch and fetch-recent with wait:true or the tool reason",
+        "document upstream 15s; fetch-recent serial to 20 x 15s (asserted cases are the page's behind shape)",
+        "JUSTIFY",
+    ),
+    (
         "post-proposals with wait above zero",
         "bounded watch to 25s (asserted case uses wait=0)",
         "JUSTIFY",
@@ -2393,6 +2386,8 @@ const HELD_TEMPLATES: &[(&str, &str)] = &[
     ("GET", "/api/v1/channels/{channel_id}/catchup/preview"),
     ("GET", "/api/v1/transcripts/{channel_id}/{thread_id}"),
     ("GET", "/api/v1/channel-directory"),
+    ("POST", "/api/v1/documents/fetch"),
+    ("POST", "/api/v1/documents/fetch-recent"),
 ];
 
 /// Every `(METHOD, path)` the router source registers with a literal path. The same
@@ -2572,4 +2567,121 @@ fn every_condition_has_a_bound_and_a_step() {
     // S2 removed the behind-failure and flat-owed conditions by fixing them; the
     // retry cases above are their proof now, not entries here. S1's cold step
     // (`#2848`) did the same for the cold view: the cold test above is its proof.
+}
+
+/// A document fetcher held open until released (`#2852`): the seam this file
+/// could not hold while documents stayed `NotChat`.
+#[derive(Default)]
+struct HeldFetcher {
+    released: std::sync::Mutex<bool>,
+    entered: std::sync::Mutex<usize>,
+    wake: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl vibe_talk::documents::Fetcher for HeldFetcher {
+    async fn fetch(
+        &self,
+        _entry: &vibe_talk::documents::Entry,
+    ) -> Result<vibe_talk::documents::FetchedRaw, vibe_talk::documents::FetchError> {
+        *self.entered.lock().expect("lock") += 1;
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if *self.released.lock().expect("lock") {
+                break;
+            }
+            notified.await;
+        }
+        Ok(vibe_talk::documents::FetchedRaw {
+            content: "# Doc\n\nWords.\n".to_owned(),
+            version: Some("v1".to_owned()),
+            moved_to: None,
+        })
+    }
+    async fn current_version(
+        &self,
+        _entry: &vibe_talk::documents::Entry,
+    ) -> Result<Option<String>, vibe_talk::documents::FetchError> {
+        Ok(None)
+    }
+}
+
+/// `#2852 documents-held-first-paint`: the page's fetch and fetch-recent
+/// answer while the document fetcher is held — the flight runs behind the
+/// answer, so a route that awaited it could not complete here at any load.
+#[tokio::test]
+async fn document_fetches_answer_while_the_fetcher_is_held() {
+    let (mut state, _discord, _elevenlabs) = testing::state_parts();
+    let index = Arc::new(vibe_talk::documents::Index::new(Vec::new()));
+    for (name, ms) in [("a", 1_000), ("b", 2_000)] {
+        index.apply_message(
+            READ_CHANNEL,
+            &format!("m-{name}"),
+            Some(ms),
+            "agent",
+            None,
+            &format!("https://github.com/octo/widgets/blob/main/docs/{name}.md"),
+        );
+    }
+    let fetcher = Arc::new(HeldFetcher::default());
+    state.documents = Arc::new(vibe_talk::documents::Service::new(
+        index,
+        fetcher.clone(),
+        100,
+        1 << 20,
+    ));
+    let app = vibe_talk::http::router(state);
+    let post = |uri: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let response = tokio::time::timeout(WAIT, app.oneshot(request))
+                .await
+                .expect("the route answered while the fetcher was held")
+                .expect("the router answers");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (status, body) = post(
+        "/api/v1/documents/fetch",
+        serde_json::json!({ "key": "github:octo/widgets@main:docs/a.md" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetching"], true, "{body}");
+    let (status, body) = post(
+        "/api/v1/documents/fetch-recent",
+        serde_json::json!({ "limit": 20 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["attempts"].is_array(), "{body}");
+    // The flights really are out (not skipped): one fetcher call stands held.
+    tokio::time::timeout(WAIT, async {
+        while *fetcher.entered.lock().expect("lock") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a flight entered the fetcher");
+    *fetcher.released.lock().expect("lock") = true;
+    fetcher.wake.notify_waiters();
 }

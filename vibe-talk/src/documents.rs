@@ -627,6 +627,13 @@ fn message_slot(channel_id: &str, message_id: &str) -> String {
     format!("{channel_id}\u{1f}{message_id}")
 }
 
+/// A fold read hold for one store decision: see [`Index::hold_indexed`].
+pub struct IndexHold<'a> {
+    /// Whether the key was indexed when the hold was taken.
+    pub indexed: bool,
+    _fold: std::sync::RwLockReadGuard<'a, Fold>,
+}
+
 /// The incremental document index. Share it; every method takes a short lock.
 pub struct Index {
     paste_prefixes: Vec<String>,
@@ -954,6 +961,20 @@ impl Index {
             .cloned()
     }
 
+    /// Hold the fold still for a store decision (`#2852
+    /// documents-held-first-paint`): while the hold stands, no
+    /// unindexing can land, so a fetched copy's insert linearizes
+    /// with the index at one point — the store's index guard.
+    #[must_use]
+    pub fn hold_indexed(&self, key: &str) -> IndexHold<'_> {
+        let fold = self.fold.read().unwrap_or_else(|p| p.into_inner());
+        let indexed = fold.docs.contains_key(key);
+        IndexHold {
+            indexed,
+            _fold: fold,
+        }
+    }
+
     /// How many documents the fold holds.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1016,6 +1037,137 @@ pub enum FetchError {
     /// and answers its own error page.
     #[error("fetch timed out: {0}")]
     TimedOut(String),
+    /// The fetch completed but its document left the index while the
+    /// flight was out, so nothing was stored (`#2852
+    /// documents-held-first-paint`): content never outlives its last
+    /// mention, and a waiter is told the document is unknown rather
+    /// than handed metadata for a copy no read will serve.
+    #[error("unknown document")]
+    StoredNothing,
+}
+
+/// One failed flight's recorded outcome (`#2852
+/// documents-held-first-paint`): said in place over the held copy
+/// until a fetch succeeds or a new one starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchFailure {
+    /// The readable failure sentence (the timeout sentence included).
+    pub detail: String,
+    /// When the flight failed, in Unix milliseconds.
+    pub at_ms: i64,
+    /// The failure class: `timeout`, `failed`, or `unsupported`.
+    pub kind: &'static str,
+}
+
+/// A document's fetching state (`#2852`): whether a flight is running
+/// or queued for it, and the last flight's failure when one stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchState {
+    /// A fetch is running or queued for this document.
+    pub fetching: bool,
+    /// The last failed flight's outcome, cleared on success or a new start.
+    pub fetch_error: Option<FetchFailure>,
+}
+
+/// A behind fetch's start answer (`#2852`): the held state at once,
+/// while the flight runs behind it.
+#[derive(Clone, Debug)]
+pub struct StartAnswer {
+    /// A flight is running or queued for the document.
+    pub fetching: bool,
+    /// The held copy at answer time, when one exists.
+    pub held: Option<Fetched>,
+}
+
+/// One key of a behind fetch-recent batch answer (`#2852`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchAttempt {
+    /// The document key attempted.
+    pub key: String,
+    /// `running` for the flight in the air, `queued` for one waiting its turn.
+    pub state: &'static str,
+}
+
+/// Where document flight outcomes are published (`#2852`): the live
+/// hub's document channel, wired at state construction.
+pub type DocumentEventSink = Arc<dyn Fn(crate::contract::LiveDocumentEvent) + Send + Sync>;
+
+/// What a flight ended as, for its slot: an outcome, or the panic a
+/// fetcher raised inside the flight task. A panic is carried, never
+/// allowed to unwind the task before the slot is filled — a slot
+/// nothing completes would hold every waiter (and the key's running
+/// flag, and a batch's queue) forever (`#2852`). A synchronous waiter
+/// re-raises it, so the request answers exactly as it did when the
+/// fetch ran in the handler (`#2241`); a behind reader is told only
+/// that an internal error ended the flight, never the panic's words.
+#[derive(Clone)]
+enum FlightOutcome {
+    Fetched(Result<Fetched, FetchError>),
+    Panicked(String),
+}
+
+/// One flight's shared outcome slot: waiters join the flight by
+/// awaiting the slot, never by starting a second fetch.
+struct FlightSlot {
+    result: Mutex<Option<FlightOutcome>>,
+    done: tokio::sync::Notify,
+}
+
+impl FlightSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            result: Mutex::new(None),
+            done: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn wait(&self) -> Result<Fetched, FetchError> {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            // Register before checking: a completion landing between
+            // the check and the await must not be missed.
+            let _ = notified.as_mut().enable();
+            if let Some(result) = self
+                .result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                return match result {
+                    FlightOutcome::Fetched(result) => result,
+                    FlightOutcome::Panicked(message) => std::panic::panic_any(message),
+                };
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The flight registry (`#2852`): one running flight per key, a
+/// sequential queue behind the fetch-recent batch, and each key's
+/// last failure. A queued key counts as fetching everywhere the flag
+/// shows: work is coming for it.
+#[derive(Default)]
+struct Flights {
+    running: HashMap<String, Arc<FlightSlot>>,
+    queue: VecDeque<String>,
+    queued: HashMap<String, Arc<FlightSlot>>,
+    batch_running: bool,
+    errors: HashMap<String, FetchFailure>,
+}
+
+/// The pieces a flight task needs, cloned out of the service so the
+/// task owns no borrow of it.
+#[derive(Clone)]
+struct FlightRunner {
+    index: Arc<Index>,
+    cache: Arc<Mutex<CacheState>>,
+    fetcher: Arc<dyn Fetcher>,
+    persist_path: Option<std::path::PathBuf>,
+    fetch_deadline: std::time::Duration,
+    flights: Arc<Mutex<Flights>>,
+    events: Arc<Mutex<Option<DocumentEventSink>>>,
 }
 
 /// How long one document fetch or freshness check may take before the
@@ -1439,6 +1591,7 @@ fn failure_detail(error: &FetchError) -> String {
     match error {
         FetchError::Failed(detail) | FetchError::TimedOut(detail) => detail.clone(),
         FetchError::Unsupported(kind) => format!("no fetcher for {kind} documents yet"),
+        FetchError::StoredNothing => "unknown document".to_owned(),
     }
 }
 
@@ -2748,12 +2901,16 @@ pub fn rebuild_from_cache(
 pub struct Service {
     /// The fold index.
     pub index: Arc<Index>,
-    cache: Mutex<CacheState>,
+    cache: Arc<Mutex<CacheState>>,
     fetcher: Arc<dyn Fetcher>,
     persist_path: Option<std::path::PathBuf>,
     /// How long one fetch or freshness check may take ([`FETCH_DEADLINE`]
     /// unless a test sets a shorter one with [`Service::with_fetch_deadline`]).
     fetch_deadline: std::time::Duration,
+    /// Fetch flights in the air, the batch queue, and last failures (`#2852`).
+    flights: Arc<Mutex<Flights>>,
+    /// Where flight outcomes are published, when wired (`#2852`).
+    events: Arc<Mutex<Option<DocumentEventSink>>>,
 }
 
 impl Service {
@@ -2768,16 +2925,18 @@ impl Service {
     ) -> Self {
         Self {
             index,
-            cache: Mutex::new(CacheState {
+            cache: Arc::new(Mutex::new(CacheState {
                 docs: HashMap::new(),
                 order: VecDeque::new(),
                 bytes: 0,
                 max_entries: max_entries.max(1),
                 max_bytes: max_bytes.max(1),
-            }),
+            })),
             fetcher,
             persist_path: None,
             fetch_deadline: FETCH_DEADLINE,
+            flights: Arc::new(Mutex::new(Flights::default())),
+            events: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2798,21 +2957,185 @@ impl Service {
         entry: &Entry,
         call: impl std::future::Future<Output = Result<T, FetchError>>,
     ) -> Result<T, FetchError> {
-        match tokio::time::timeout(self.fetch_deadline, call).await {
-            Ok(answer) => answer,
-            Err(_) => {
-                let who = self
-                    .fetcher
-                    .upstream(entry)
-                    .unwrap_or_else(|| "the document's source".to_owned());
-                let detail = format!(
-                    "{who} did not answer within {}, so vibe-talk stopped waiting; try again later",
-                    deadline_words(self.fetch_deadline)
-                );
-                tracing::warn!(key = %entry.key, %detail, "document fetch timed out");
-                Err(FetchError::TimedOut(detail))
+        self.runner().within_deadline(entry, call).await
+    }
+
+    fn runner(&self) -> FlightRunner {
+        FlightRunner {
+            index: Arc::clone(&self.index),
+            cache: Arc::clone(&self.cache),
+            fetcher: Arc::clone(&self.fetcher),
+            persist_path: self.persist_path.clone(),
+            fetch_deadline: self.fetch_deadline,
+            flights: Arc::clone(&self.flights),
+            events: Arc::clone(&self.events),
+        }
+    }
+
+    /// Wire where flight outcomes are published (`#2852`): the live
+    /// hub's document channel, set once at state construction.
+    pub fn set_event_sink(&self, sink: DocumentEventSink) {
+        *self.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    /// A document's fetching state (`#2852`): a flight running or
+    /// queued for it, and its last failure when one stands.
+    #[must_use]
+    pub fn fetch_state(&self, key: &str) -> FetchState {
+        let flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        FetchState {
+            fetching: flights.running.contains_key(key) || flights.queued.contains_key(key),
+            fetch_error: flights.errors.get(key).cloned(),
+        }
+    }
+
+    /// Start (or join) a fetch flight and answer at once with the
+    /// held state (`#2852`): the fetch runs behind the answer,
+    /// single-flight per key, the held copy servable throughout.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::Failed`] when the key is not indexed.
+    pub fn start_fetch(&self, key: &str, refresh: bool) -> Result<StartAnswer, FetchError> {
+        if self.index.get(key).is_none() {
+            return Err(FetchError::Failed(format!("unknown document {key}")));
+        }
+        let held = self.cached(key);
+        if !refresh && held.is_some() {
+            // No new flight, but one may already be out for this key.
+            return Ok(StartAnswer {
+                fetching: self.fetch_state(key).fetching,
+                held,
+            });
+        }
+        let (slot, spawn) = self.join_or_start(key);
+        if spawn {
+            let runner = self.runner();
+            let key = key.to_owned();
+            drop(tokio::spawn(
+                crate::read_reason::ReadReason::current().scope(async move {
+                    runner.run_flight(&key, slot).await;
+                }),
+            ));
+        }
+        Ok(StartAnswer {
+            fetching: true,
+            held,
+        })
+    }
+
+    /// Join the flight for `key`, or start one: the slot to await and
+    /// whether this call must spawn the flight task.
+    fn join_or_start(&self, key: &str) -> (Arc<FlightSlot>, bool) {
+        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = flights.running.get(key) {
+            return (Arc::clone(slot), false);
+        }
+        if let Some(slot) = flights.queued.get(key) {
+            return (Arc::clone(slot), false);
+        }
+        let slot = FlightSlot::new();
+        flights.errors.remove(key);
+        flights.running.insert(key.to_owned(), Arc::clone(&slot));
+        (slot, true)
+    }
+
+    /// Start (or join) a flight and await its outcome: the
+    /// synchronous fetch, single-flighted (`#2852`).
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError`] when no fetcher serves its kind, the source
+    /// fails, or the flight stored nothing ([`FetchError::StoredNothing`]).
+    pub async fn fetch_wait(&self, key: &str, refresh: bool) -> Result<Fetched, FetchError> {
+        if self.index.get(key).is_none() {
+            return Err(FetchError::Failed(format!("unknown document {key}")));
+        }
+        if !refresh {
+            if let Some(cached) = self.cached(key) {
+                return Ok(cached);
             }
         }
+        let (slot, spawn) = self.join_or_start(key);
+        if spawn {
+            let runner = self.runner();
+            let owned = key.to_owned();
+            let flight = Arc::clone(&slot);
+            drop(tokio::spawn(
+                crate::read_reason::ReadReason::current().scope(async move {
+                    runner.run_flight(&owned, flight).await;
+                }),
+            ));
+        }
+        slot.wait().await
+    }
+
+    /// Queue the most recent unfetched documents behind one sequential
+    /// batch (`#2852`): the answer names each attempt `running` or
+    /// `queued`; completions arrive by document event.
+    pub fn start_fetch_recent(&self, n: usize) -> Vec<FetchAttempt> {
+        let n = n.clamp(1, MAX_FETCH_RECENT);
+        let mut candidates: Vec<Entry> = self
+            .index
+            .list()
+            .into_iter()
+            .filter(|e| self.cached(&e.key).is_none())
+            .collect();
+        candidates.reverse();
+        let mut attempts = Vec::new();
+        let spawn_batch = {
+            let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            for entry in candidates.into_iter().take(n) {
+                let key = entry.key;
+                if flights.running.contains_key(&key) {
+                    attempts.push(FetchAttempt {
+                        key,
+                        state: "running",
+                    });
+                } else if flights.queued.contains_key(&key) {
+                    attempts.push(FetchAttempt {
+                        key,
+                        state: "queued",
+                    });
+                } else {
+                    flights.errors.remove(&key);
+                    flights.queued.insert(key.clone(), FlightSlot::new());
+                    flights.queue.push_back(key.clone());
+                    attempts.push(FetchAttempt {
+                        key,
+                        state: "queued",
+                    });
+                }
+            }
+            // Where no batch is out, the first queued key is the flight
+            // the batch task is about to run; say so in the answer. A
+            // queue behind a running batch is queued, all of it.
+            if let Some(first) = (!flights.batch_running)
+                .then(|| flights.queue.front().cloned())
+                .flatten()
+            {
+                for attempt in &mut attempts {
+                    if attempt.key == first {
+                        attempt.state = "running";
+                    }
+                }
+            }
+            if flights.batch_running || flights.queue.is_empty() {
+                false
+            } else {
+                flights.batch_running = true;
+                true
+            }
+        };
+        if spawn_batch {
+            let runner = self.runner();
+            drop(tokio::spawn(
+                crate::read_reason::ReadReason::current().scope(async move {
+                    runner.run_batch().await;
+                }),
+            ));
+        }
+        attempts
     }
 
     /// A service whose fetched copies persist at `persist_path` beside the
@@ -2843,10 +3166,12 @@ impl Service {
         };
         let service = Self {
             index,
-            cache: Mutex::new(cache),
+            cache: Arc::new(Mutex::new(cache)),
             fetcher,
             persist_path,
             fetch_deadline: FETCH_DEADLINE,
+            flights: Arc::new(Mutex::new(Flights::default())),
+            events: Arc::new(Mutex::new(None)),
         };
         if trimmed {
             // What was dropped or evicted on load leaves the disk too, so
@@ -2907,24 +3232,6 @@ impl Service {
         (cache.docs.len(), cache.bytes)
     }
 
-    fn put(&self, fetched: Fetched) {
-        let key = fetched.key.clone();
-        let evicted = {
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.insert(fetched)
-        };
-        // Write through: the persisted file holds exactly the bounded
-        // cache, evictions included, before the fetch is announced.
-        self.persist_cache();
-        // Fetched state is part of the synced record: say it changed.
-        self.index.touch(&key);
-        for old_key in evicted {
-            if old_key != key {
-                self.index.touch(&old_key);
-            }
-        }
-    }
-
     /// The GitHub helper's standing as last checked, without running it (`#1998`).
     #[must_use]
     pub fn github_helper_report(&self) -> HelperReport {
@@ -2950,6 +3257,11 @@ impl Service {
 
     /// Drop every fetched copy (a storage purge).
     pub fn clear_cache(&self) {
+        self.flights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .errors
+            .clear();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             cache.docs.clear();
@@ -2967,15 +3279,7 @@ impl Service {
     ///
     /// [`FetchError`] when no fetcher serves its kind or the source fails.
     pub async fn fetch_one(&self, key: &str) -> Result<Fetched, FetchError> {
-        // Content never outlives its last mention: an unindexed key has no
-        // cached copy to return, whatever the cache still holds.
-        if self.index.get(key).is_none() {
-            return Err(FetchError::Failed(format!("unknown document {key}")));
-        }
-        if let Some(cached) = self.cached(key) {
-            return Ok(cached);
-        }
-        self.fetch_one_refresh(key).await
+        self.fetch_wait(key, false).await
     }
 
     /// Fetch one document now, replacing any cached copy.
@@ -2984,32 +3288,7 @@ impl Service {
     ///
     /// [`FetchError`] when no fetcher serves its kind or the source fails.
     pub async fn fetch_one_refresh(&self, key: &str) -> Result<Fetched, FetchError> {
-        let entry = self
-            .index
-            .get(key)
-            .ok_or_else(|| FetchError::Failed(format!("unknown document {key}")))?;
-        let raw = self
-            .within_deadline(&entry, self.fetcher.fetch(&entry))
-            .await?;
-        if raw.content.len() > MAX_DOCUMENT_BYTES {
-            return Err(FetchError::Failed("document over 1 MiB".to_owned()));
-        }
-        let (title, outline) = title_and_outline(&raw.content, entry.display_name());
-        let fetched = Fetched {
-            key: entry.key.clone(),
-            kind: entry.kind,
-            title,
-            version: raw.version.unwrap_or_else(|| version_of(&raw.content)),
-            fetched_ms: crate::cache::wall_ms(),
-            outline,
-            issue_status: (entry.kind == DocKind::GithubIssue)
-                .then(|| issue_status_of(&raw.content))
-                .flatten(),
-            content: raw.content,
-            moved_to: raw.moved_to,
-        };
-        self.put(fetched.clone());
-        Ok(fetched)
+        self.fetch_wait(key, true).await
     }
 
     /// Fetch the most recent `n` unfetched documents, newest mention first in
@@ -3055,7 +3334,11 @@ impl Service {
         let terms = query.positive_terms();
         let day_start = |day: crate::search_query::Day| day.start_ms_at_offset(0);
         let mut hits: Vec<DocSearchHit> = Vec::new();
-        let all = self.cached_all();
+        // Filtering precedes matching (`#2852`): copies whose last
+        // mention dropped are never examined, so `searched` counts
+        // only copies search may surface.
+        let mut all = self.cached_all();
+        all.retain(|doc| self.index.get(&doc.key).is_some());
         let searched = all.len();
         for doc in all {
             let haystack = format!("{}\n{}", doc.title, doc.content);
@@ -3126,6 +3409,231 @@ impl Service {
             version: Some(cached.version),
             latest_version: latest,
         })
+    }
+}
+
+impl FlightRunner {
+    async fn within_deadline<T>(
+        &self,
+        entry: &Entry,
+        call: impl std::future::Future<Output = Result<T, FetchError>>,
+    ) -> Result<T, FetchError> {
+        match tokio::time::timeout(self.fetch_deadline, call).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                let who = self
+                    .fetcher
+                    .upstream(entry)
+                    .unwrap_or_else(|| "the document's source".to_owned());
+                let detail = format!(
+                    "{who} did not answer within {}, so vibe-talk stopped waiting; try again later",
+                    deadline_words(self.fetch_deadline)
+                );
+                tracing::warn!(key = %entry.key, %detail, "document fetch timed out");
+                Err(FetchError::TimedOut(detail))
+            }
+        }
+    }
+
+    fn persist_cache(&self) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        let docs = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .persisted_docs();
+        write_persisted_cache(path, docs);
+    }
+
+    /// Store a fetched copy under the index guard (`#2852`): the
+    /// insert decision and the fold's stillness are one linearization
+    /// point, so a document whose last mention drops mid-flight
+    /// stores nothing observable. Answers whether the copy stored.
+    fn put_checked(&self, fetched: Fetched) -> bool {
+        let key = fetched.key.clone();
+        let evicted = {
+            let hold = self.index.hold_indexed(&key);
+            if !hold.indexed {
+                return false;
+            }
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.insert(fetched)
+        };
+        // Write through: the persisted file holds exactly the bounded
+        // cache, evictions included, before the fetch is announced.
+        self.persist_cache();
+        // Fetched state is part of the synced record: say it changed.
+        self.index.touch(&key);
+        for old_key in evicted {
+            if old_key != key {
+                self.index.touch(&old_key);
+            }
+        }
+        true
+    }
+
+    /// One fetch, fresh from the source: the flight's work.
+    async fn fetch_fresh(&self, key: &str) -> Result<Fetched, FetchError> {
+        // The start validated the key; one gone by the time its flight
+        // runs (unindexed while queued) stores nothing (`#2852`).
+        let Some(entry) = self.index.get(key) else {
+            return Err(FetchError::StoredNothing);
+        };
+        let raw = self
+            .within_deadline(&entry, self.fetcher.fetch(&entry))
+            .await?;
+        if raw.content.len() > MAX_DOCUMENT_BYTES {
+            return Err(FetchError::Failed("document over 1 MiB".to_owned()));
+        }
+        let (title, outline) = title_and_outline(&raw.content, entry.display_name());
+        let fetched = Fetched {
+            key: entry.key.clone(),
+            kind: entry.kind,
+            title,
+            version: raw.version.unwrap_or_else(|| version_of(&raw.content)),
+            fetched_ms: crate::cache::wall_ms(),
+            outline,
+            issue_status: (entry.kind == DocKind::GithubIssue)
+                .then(|| issue_status_of(&raw.content))
+                .flatten(),
+            content: raw.content,
+            moved_to: raw.moved_to,
+        };
+        if self.put_checked(fetched.clone()) {
+            Ok(fetched)
+        } else {
+            Err(FetchError::StoredNothing)
+        }
+    }
+
+    /// Run one flight to its outcome, in the fixed completion order
+    /// (`#2852`): the copy is stored inside the fetch, then the
+    /// outcome is recorded, then the flight flag clears, then the
+    /// document event publishes — a reader told of the outcome can
+    /// always already read it.
+    async fn run_flight(&self, key: &str, slot: Arc<FlightSlot>) {
+        use futures_util::FutureExt as _;
+        // A panicking fetcher must not unwind this task: completion
+        // below (record, clear, fill the slot, event) is what every
+        // waiter and the registry itself are waiting on (`#2852`).
+        let outcome = match std::panic::AssertUnwindSafe(self.fetch_fresh(key))
+            .catch_unwind()
+            .await
+        {
+            Ok(result) => FlightOutcome::Fetched(result),
+            Err(payload) => FlightOutcome::Panicked(
+                payload
+                    .downcast_ref::<&'static str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "(no message)".to_owned()),
+            ),
+        };
+        let result = match &outcome {
+            FlightOutcome::Fetched(result) => result.clone(),
+            FlightOutcome::Panicked(_) => Err(FetchError::Failed(
+                "vibe-talk hit an internal error while fetching this document; try again"
+                    .to_owned(),
+            )),
+        };
+        let failure = match &result {
+            Ok(_) => None,
+            Err(FetchError::StoredNothing) => None,
+            Err(error) => Some(FetchFailure {
+                detail: match error {
+                    FetchError::TimedOut(detail) | FetchError::Failed(detail) => detail.clone(),
+                    FetchError::Unsupported(kind) => {
+                        format!("no fetcher for {kind} documents yet")
+                    }
+                    FetchError::StoredNothing => unreachable!(),
+                },
+                at_ms: crate::cache::wall_ms(),
+                kind: match error {
+                    FetchError::TimedOut(_) => "timeout",
+                    FetchError::Unsupported(_) => "unsupported",
+                    _ => "failed",
+                },
+            }),
+        };
+        {
+            let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            match &failure {
+                Some(failure) => {
+                    flights.errors.insert(key.to_owned(), failure.clone());
+                }
+                None => {
+                    flights.errors.remove(key);
+                }
+            }
+            if flights
+                .running
+                .get(key)
+                .is_some_and(|running| Arc::ptr_eq(running, &slot))
+            {
+                flights.running.remove(key);
+            }
+        }
+        *slot.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+        slot.done.notify_waiters();
+        let event = match &result {
+            Ok(fetched) => crate::contract::LiveDocumentEvent {
+                key: key.to_owned(),
+                stored: true,
+                version: Some(fetched.version.clone()),
+                fetched_ms: Some(fetched.fetched_ms),
+                fetch_error: None,
+            },
+            Err(FetchError::StoredNothing) => crate::contract::LiveDocumentEvent {
+                key: key.to_owned(),
+                stored: false,
+                version: None,
+                fetched_ms: None,
+                fetch_error: None,
+            },
+            Err(_) => crate::contract::LiveDocumentEvent {
+                key: key.to_owned(),
+                stored: false,
+                version: None,
+                fetched_ms: None,
+                fetch_error: failure.map(|failure| crate::contract::DocumentFetchError {
+                    detail: failure.detail,
+                    at_ms: failure.at_ms,
+                }),
+            },
+        };
+        let sink = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// The fetch-recent batch: one flight at a time, in queue order
+    /// (`#2852`), each under the same completion order.
+    async fn run_batch(&self) {
+        loop {
+            let next = {
+                let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+                match flights.queue.pop_front() {
+                    Some(key) => {
+                        let slot = flights.queued.remove(&key).unwrap_or_else(FlightSlot::new);
+                        flights.running.insert(key.clone(), Arc::clone(&slot));
+                        Some((key, slot))
+                    }
+                    None => {
+                        flights.batch_running = false;
+                        None
+                    }
+                }
+            };
+            let Some((key, slot)) = next else { break };
+            self.run_flight(&key, slot).await;
+        }
     }
 }
 

@@ -1933,6 +1933,43 @@ pub struct LiveThreadsEvent {
     pub observed_ms: i64,
 }
 
+/// A document fetch's recorded failure, said in place over the held copy
+/// (`#2852 documents-held-first-paint`): the readable sentence and when
+/// the flight failed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentFetchError {
+    /// The readable failure sentence (the timeout sentence included).
+    pub detail: String,
+    /// When the flight failed, in Unix milliseconds.
+    pub at_ms: i64,
+}
+
+/// The data of a live stream `document` event: a document fetch flight
+/// ended (`#2852 documents-held-first-paint`). Published only after the
+/// outcome is readable (store, record, flag clear, then this event), so
+/// a page told of it finds the outcome on its next read. Carried with
+/// no `id`, as a settings or older event has none, so it never moves a
+/// resume cursor; a page that missed it learns the same state from its
+/// next document read. It carries no content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveDocumentEvent {
+    /// The document whose flight ended.
+    pub key: String,
+    /// Whether the flight stored a copy. False with no `fetch_error`
+    /// when the document left the index mid-flight: nothing stored,
+    /// nothing to serve.
+    pub stored: bool,
+    /// The stored copy's version, when stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// When the stored copy was fetched, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetched_ms: Option<i64>,
+    /// The flight's recorded failure, when it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_error: Option<DocumentFetchError>,
+}
+
 /// One message's labels changed from a message menu (`#2279 vibe-talk-post-facto-labels`), on
 /// this or another device. Carried on the live streams as SSE event `labels`, with no `id` (as a
 /// settings or older event has none), so it never moves a resume cursor. The state is whole,
@@ -2723,6 +2760,9 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<LiveThreadsEvent>(),
         // `#2870 vibe-talk-mention-people-read`. Appended, for the same reason.
         generator.subschema_for::<MentionPeopleResponse>(),
+        // `#2852 documents-held-first-paint`. Appended, for the same reason.
+        generator.subschema_for::<LiveDocumentEvent>(),
+        generator.subschema_for::<DocumentFetchError>(),
     ]
 }
 

@@ -1818,6 +1818,25 @@
       ],
       "type": "object"
     },
+    "DocumentFetchError": {
+      "description": "A document fetch's recorded failure, said in place over the held copy\n(`#2852 documents-held-first-paint`): the readable sentence and when\nthe flight failed.",
+      "properties": {
+        "at_ms": {
+          "description": "When the flight failed, in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "detail": {
+          "description": "The readable failure sentence (the timeout sentence included).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "detail",
+        "at_ms"
+      ],
+      "type": "object"
+    },
     "DraftMention": {
       "description": "One person a draft's writer picked to mention (`#2859\nvibe-talk-composer-at-autocomplete`): the account a mention of them names, and their name as\nthe box shows it. The pick rides with the draft so the device that continues it still sends\nthe mention its writer chose.",
       "properties": {
@@ -2172,6 +2191,50 @@
           "type": "string"
         }
       ]
+    },
+    "LiveDocumentEvent": {
+      "description": "The data of a live stream `document` event: a document fetch flight\nended (`#2852 documents-held-first-paint`). Published only after the\noutcome is readable (store, record, flag clear, then this event), so\na page told of it finds the outcome on its next read. Carried with\nno `id`, as a settings or older event has none, so it never moves a\nresume cursor; a page that missed it learns the same state from its\nnext document read. It carries no content.",
+      "properties": {
+        "fetch_error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentFetchError"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The flight's recorded failure, when it failed."
+        },
+        "fetched_ms": {
+          "description": "When the stored copy was fetched, in Unix milliseconds.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "The document whose flight ended.",
+          "type": "string"
+        },
+        "stored": {
+          "description": "Whether the flight stored a copy. False with no `fetch_error`\nwhen the document left the index mid-flight: nothing stored,\nnothing to serve.",
+          "type": "boolean"
+        },
+        "version": {
+          "description": "The stored copy's version, when stored.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "stored"
+      ],
+      "type": "object"
     },
     "LiveLabelsEvent": {
       "description": "One message's labels changed from a message menu (`#2279 vibe-talk-post-facto-labels`), on\nthis or another device. Carried on the live streams as SSE event `labels`, with no `id` (as a\nsettings or older event has none), so it never moves a resume cursor. The state is whole,\nnot a delta: a page sets the message's three label fields to these, ignoring an event whose\n`revision` is older than one it already applied. A page that missed the event learns the same\nlabels from its next read of the message, since every read merges them at serve time.",
@@ -6300,6 +6363,12 @@
     },
     {
       "$ref": "#/$defs/MentionPeopleResponse"
+    },
+    {
+      "$ref": "#/$defs/LiveDocumentEvent"
+    },
+    {
+      "$ref": "#/$defs/DocumentFetchError"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

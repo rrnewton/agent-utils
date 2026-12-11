@@ -81,6 +81,18 @@ use crate::state::AppState;
 /// list the methods a path serves. Wrapped from outside, the bearer check sees every request before
 /// routing does, and the access log still sees every request.
 pub fn router(state: AppState) -> Router {
+    // `#2852 documents-held-first-paint`: document flight outcomes ride the
+    // live hub's document channel. Wired here, over the state this router
+    // actually serves, so no construction order can leave a service whose
+    // outcomes go nowhere.
+    {
+        let live = std::sync::Arc::clone(&state.live);
+        state
+            .documents
+            .set_event_sink(std::sync::Arc::new(move |event| {
+                live.publish_document(event);
+            }));
+    }
     Router::new()
         .fallback_service(routes(state.clone()))
         // Innermost of all: a handler that panics still answers, a JSON 500

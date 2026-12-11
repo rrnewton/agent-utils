@@ -11952,10 +11952,19 @@ pub struct DocumentRow {
     pub last_mentioned_ms: Option<i64>,
     /// Every mention, oldest first.
     pub mentions: Vec<crate::documents::Mention>,
+    /// A fetch flight is running or queued for this document
+    /// (`#2852 documents-held-first-paint`); present only while true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fetching: bool,
+    /// The last failed flight's outcome, said in place (`#2852`);
+    /// cleared on success or a new start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_error: Option<crate::contract::DocumentFetchError>,
 }
 
 fn document_row(state: &AppState, entry: &crate::documents::Entry) -> DocumentRow {
     let cached = state.documents.cached(&entry.key);
+    let fetch_state = state.documents.fetch_state(&entry.key);
     DocumentRow {
         key: entry.key.clone(),
         kind: entry.kind.as_str(),
@@ -11976,6 +11985,13 @@ fn document_row(state: &AppState, entry: &crate::documents::Entry) -> DocumentRo
         first_mentioned_ms: entry.first_mentioned_ms(),
         last_mentioned_ms: entry.last_mentioned_ms(),
         mentions: entry.mentions.clone(),
+        fetching: fetch_state.fetching,
+        fetch_error: fetch_state
+            .fetch_error
+            .map(|failure| crate::contract::DocumentFetchError {
+                detail: failure.detail,
+                at_ms: failure.at_ms,
+            }),
     }
 }
 
@@ -12117,6 +12133,13 @@ pub struct FetchDocumentBody {
     /// Replace a cached copy with the newest version (the update chip's tap).
     /// Without it, fetching a cached document is idempotent and returns it.
     pub refresh: Option<bool>,
+    /// Await the fetch and answer with its outcome, as every caller did
+    /// before `#2852 documents-held-first-paint`. Absent (the page's
+    /// call): the fetch starts behind the answer, which carries the
+    /// held state at once. A caller already under the server's own tool
+    /// reason always waits (no tool fetches today: the document tools and
+    /// speech prepare read the held copy; this keeps it that way).
+    pub wait: Option<bool>,
 }
 
 fn fetch_error(error: crate::documents::FetchError) -> ApiError {
@@ -12136,6 +12159,14 @@ fn fetch_error(error: crate::documents::FetchError) -> ApiError {
             StatusCode::GATEWAY_TIMEOUT,
             "document_fetch_timeout",
             detail,
+        ),
+        // The flight stored nothing: the document left the index
+        // mid-flight (`#2852`), so the waiter gets the same refusal
+        // an unindexed key gets — never fetched metadata.
+        crate::documents::FetchError::StoredNothing => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown_document",
+            "no such document",
         ),
     }
 }
@@ -12165,6 +12196,27 @@ pub async fn fetch_document(
             ));
         }
     }
+    // `#2852 documents-held-first-paint`: a page caller's fetch
+    // starts behind the answer (the held state at once, the flight
+    // single-flighted, its outcome by document event); `wait: true`
+    // and tool-scope callers keep the synchronous answer verbatim.
+    let wait = body.wait.unwrap_or(false)
+        || crate::read_reason::ReadReason::current() == crate::read_reason::ReadReason::Tool;
+    if !wait {
+        let answer = state
+            .documents
+            .start_fetch(&key, body.refresh.unwrap_or(false))
+            .map_err(fetch_error)?;
+        return Ok(Json(serde_json::json!({
+            "key": key,
+            "fetching": answer.fetching,
+            "held": answer.held.as_ref().map(|held| serde_json::json!({
+                "version": held.version,
+                "fetched_ms": held.fetched_ms,
+            })),
+        }))
+        .into_response());
+    }
     let fetched = if body.refresh.unwrap_or(false) {
         state.documents.fetch_one_refresh(&key).await
     } else {
@@ -12189,6 +12241,21 @@ pub async fn fetch_recent_documents(
     _scope: WriteScope,
     Json(body): Json<FetchDocumentBody>,
 ) -> Result<Response, ApiError> {
+    // `#2852`: the batch answers at once with its attempt list; the
+    // flights run sequentially behind it. `wait: true` and
+    // tool-scope callers keep the synchronous batch.
+    if !body.wait.unwrap_or(false)
+        && crate::read_reason::ReadReason::current() != crate::read_reason::ReadReason::Tool
+    {
+        let attempts = state
+            .documents
+            .start_fetch_recent(body.limit.unwrap_or(crate::documents::MAX_FETCH_RECENT));
+        let rows: Vec<_> = attempts
+            .iter()
+            .map(|attempt| serde_json::json!({ "key": attempt.key, "state": attempt.state }))
+            .collect();
+        return Ok(Json(serde_json::json!({ "attempts": rows })).into_response());
+    }
     let fetched = state
         .documents
         .fetch_recent(body.limit.unwrap_or(crate::documents::MAX_FETCH_RECENT))

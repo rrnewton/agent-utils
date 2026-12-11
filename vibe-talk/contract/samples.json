@@ -965,6 +965,12 @@
       "thread_id": null
     }
   ],
+  "DocumentFetchError": [
+    {
+      "at_ms": 1790000000000,
+      "detail": "fetch failed: not found"
+    }
+  ],
   "HistoryModeRequest": [
     {
       "mode": "recent"
@@ -1051,6 +1057,26 @@
       "message_id": "300",
       "observed_ms": 1790000000000,
       "replayed": true
+    }
+  ],
+  "LiveDocumentEvent": [
+    {
+      "fetched_ms": 1790000000000,
+      "key": "github:octo/widgets@main:docs/report.md",
+      "stored": true,
+      "version": "v2"
+    },
+    {
+      "fetch_error": {
+        "at_ms": 1790000000000,
+        "detail": "GitHub did not answer within 15 s, so vibe-talk stopped waiting; try again later"
+      },
+      "key": "github:octo/widgets@main:docs/report.md",
+      "stored": false
+    },
+    {
+      "key": "github:octo/widgets@main:docs/report.md",
+      "stored": false
     }
   ],
   "LiveLabelsEvent": [

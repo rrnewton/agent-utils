@@ -18,19 +18,19 @@ use vibe_talk::contract::{
     CatchupFooterLink, CatchupPreview, CatchupRecordResponse, CatchupRequest, CatchupResponse,
     CatchupStamp, CatchupUnreadRef, CatchupUpdateRequest, CatchupWindow, ClientConfigResponse,
     ClientSettings, CommittedPostResponse, ComposerDraft, ComposerDrafts,
-    DeleteComposerDraftRequest, DraftMention, DraftScope, LabelCount, LabelGroupRequest,
-    LabelGroupsResponse, LabelsResponse, LiveDeleteEvent, LiveDelivery, LiveLabelsEvent,
-    LiveMessageEvent, LiveOlderEvent, LiveResetEvent, LiveSummariesHealthEvent, LiveThreadsEvent,
-    MentionPeopleResponse, MentionPerson, MessageCacheHistory, MessageCacheRequest,
-    MessageCacheStatus, MessageLabelChangeResponse, MessageLabelRequest, MessageLabelsResponse,
-    MessagesResponse, NoiseRules, PendingPost, PendingPostResponse, PinChangeResponse,
-    PinnedThreadsResponse, PinsResponse, ProposalSettled, ProviderDescription, ReplayUnavailable,
-    ReplyDismissals, SearchResponse, SearchScope, ShortRefResponse, ThreadLayoutEntry,
-    ThreadLayoutFlags, ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse,
-    TimelineAround, TimelineResponse, TokenScope, TranscriptRole, TranscriptThreadInfo,
-    TranscriptsResponse, UpstreamClearAttemptView, UpstreamClearNowOutcome,
-    UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame,
-    VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
+    DeleteComposerDraftRequest, DocumentFetchError, DraftMention, DraftScope, LabelCount,
+    LabelGroupRequest, LabelGroupsResponse, LabelsResponse, LiveDeleteEvent, LiveDelivery,
+    LiveDocumentEvent, LiveLabelsEvent, LiveMessageEvent, LiveOlderEvent, LiveResetEvent,
+    LiveSummariesHealthEvent, LiveThreadsEvent, MentionPeopleResponse, MentionPerson,
+    MessageCacheHistory, MessageCacheRequest, MessageCacheStatus, MessageLabelChangeResponse,
+    MessageLabelRequest, MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost,
+    PendingPostResponse, PinChangeResponse, PinnedThreadsResponse, PinsResponse, ProposalSettled,
+    ProviderDescription, ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope,
+    ShortRefResponse, ThreadLayoutEntry, ThreadLayoutFlags, ThreadLayoutResponse,
+    ThreadPinChangeResponse, ThreadPinsResponse, TimelineAround, TimelineResponse, TokenScope,
+    TranscriptRole, TranscriptThreadInfo, TranscriptsResponse, UpstreamClearAttemptView,
+    UpstreamClearNowOutcome, UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame,
+    VibeTalkV1ServerFrame, VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
@@ -1048,6 +1048,38 @@ fn samples() -> Value {
                 observed_ms: 1_790_000_000_000,
             }),
         ],
+        // `#2852 documents-held-first-paint`: a stored outcome, a failed
+        // flight, and a stored-nothing flight (the document left the index).
+        "LiveDocumentEvent": [
+            to(&LiveDocumentEvent {
+                key: "github:octo/widgets@main:docs/report.md".into(),
+                stored: true,
+                version: Some("v2".into()),
+                fetched_ms: Some(1_790_000_000_000),
+                fetch_error: None,
+            }),
+            to(&LiveDocumentEvent {
+                key: "github:octo/widgets@main:docs/report.md".into(),
+                stored: false,
+                version: None,
+                fetched_ms: None,
+                fetch_error: Some(DocumentFetchError {
+                    detail: "GitHub did not answer within 15 s, so vibe-talk stopped waiting; try again later".into(),
+                    at_ms: 1_790_000_000_000,
+                }),
+            }),
+            to(&LiveDocumentEvent {
+                key: "github:octo/widgets@main:docs/report.md".into(),
+                stored: false,
+                version: None,
+                fetched_ms: None,
+                fetch_error: None,
+            }),
+        ],
+        "DocumentFetchError": [to(&DocumentFetchError {
+            detail: "fetch failed: not found".into(),
+            at_ms: 1_790_000_000_000,
+        })],
         "MessageLabelsResponse": [
             to(&MessageLabelsResponse {
                 channel_id: vibe_talk::model::ChannelId("100".into()),

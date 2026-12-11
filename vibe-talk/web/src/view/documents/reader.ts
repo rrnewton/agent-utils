@@ -81,6 +81,8 @@ export interface DocumentsReaderDependencies {
    * The header star (`#1265 documents-star-hide`): whether the open document is
    * starred, and toggling it. Without it, the header star is not wired.
    */
+  /** How often a behind fetch's flag is polled where no event lands (`#2852`); a test's shorter one. */
+  fetchPollMs?: number;
   star?: {
     isStarred(key: string): boolean;
     toggle(key: string): unknown;
@@ -190,6 +192,8 @@ export interface DocumentsReader {
   anchorDelta(anchor: ReaderAnchor | null): number | null;
   /** Stop any reading in progress. */
   close(): void;
+  /** A document flight ended on the live stream (`#2852`): the open fetch it names lands. */
+  takeDocumentEvent(event: unknown): void;
   /** Take down every listener the reader added. */
   unmount(): void;
 }
@@ -205,6 +209,8 @@ interface DocumentAnswer {
     version?: unknown;
     issue_number?: unknown;
     issue_status?: unknown;
+    fetching?: unknown;
+    fetch_error?: unknown;
   } | null;
   content: unknown;
   outline: unknown;
@@ -241,21 +247,31 @@ function isUnknownDocument(error: unknown): boolean {
   return typeof record.message === "string" && record.message.includes("unknown_document");
 }
 
-/**
- * The version a fetch answer says it landed for `key`, or null where the
- * answer does not say one readably (`#2852`): only a version known to be
- * the held copy's own may spare the local re-read.
- */
-function fetchedVersionOf(value: unknown, key: string): string | null {
+/** How one behind fetch ended (`#2852`): a stored copy (its version where
+ * known, and the poll's answer where the poll is what learned it), the
+ * recorded failure's sentence, or nothing stored (the document left the
+ * index mid-flight). */
+type FetchOutcome =
+  | { stored: true; version: string | null; answer?: DocumentAnswer }
+  | { stored: false; detail: string | null };
+
+/** The recorded failure's sentence in a row or event, or null. */
+function fetchErrorDetail(value: unknown): string | null {
+  const detail = (value as { detail?: unknown } | null)?.detail;
+  return typeof detail === "string" && detail !== "" ? detail : null;
+}
+
+/** One live `document` event as key and outcome, or null where unreadable. */
+function documentEventOf(value: unknown): { key: string; outcome: FetchOutcome } | null {
   if (typeof value !== "object" || value === null) return null;
-  const fetched = (value as { fetched?: unknown }).fetched;
-  if (!Array.isArray(fetched)) return null;
-  const entry = fetched.find((one) => typeof one === "object" && one !== null
-    && (one as { key?: unknown }).key === key)
-    ?? (fetched.length === 1 && typeof fetched[0] === "object" && fetched[0] !== null
-      && (fetched[0] as { key?: unknown }).key === undefined ? fetched[0] : undefined);
-  const version = (entry as { version?: unknown } | undefined)?.version;
-  return typeof version === "string" ? version : null;
+  const record = value as { key?: unknown; stored?: unknown; version?: unknown; fetch_error?: unknown };
+  if (typeof record.key !== "string") return null;
+  return {
+    key: record.key,
+    outcome: record.stored === true
+      ? { stored: true, version: typeof record.version === "string" ? record.version : null }
+      : { stored: false, detail: fetchErrorDetail(record.fetch_error) },
+  };
 }
 
 // The failure wording is shared with the list (`#2241`); re-exported so the
@@ -483,7 +499,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   // view's own top landing, so that landing cannot overwrite the fragment.
   let openGeneration = 0;
   let openKey: string | null = null;
-  const fetchInFlight = new Map<string, Promise<unknown>>();
+  const fetchInFlight = new Map<string, Promise<FetchOutcome>>();
+  // The live event's way to the one flight standing for a key (`#2852`).
+  const fetchWaiters = new Map<string, (outcome: FetchOutcome) => void>();
   let wantedAnchor: { key: string; anchor: string; callerWillScroll: boolean } | null = null;
 
   /** Scroll the rendered heading `id` into view; say whether it was drawn. */
@@ -1738,28 +1756,95 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     return titleText;
   }
 
-  /** The one fetch in flight for `key`, started here or joined (`#2852`). */
-  function fetchOnce(key: string, body: { key: string; refresh?: boolean }): Promise<unknown> {
+  /** A document flight ended (`#2852`): land the fetch standing for its key, if any. */
+  function takeDocumentEvent(value: unknown): void {
+    const event = documentEventOf(value);
+    if (event !== null) fetchWaiters.get(event.key)?.(event.outcome);
+  }
+
+  /**
+   * The poll behind the event (`#2852`): where the stream is down or its
+   * frame was missed, the document's own `fetching` flag clearing says the
+   * same outcome. Bounded past the longest flight the server can stand (a
+   * queued batch of 20 at the 15 s deadline); a restart clears the flag, so
+   * the bound is a backstop, said in place where it ever lands.
+   */
+  async function pollFetch(path: string, done: { over: boolean }, firstDelay: boolean): Promise<FetchOutcome> {
+    const interval = deps.fetchPollMs ?? 1_000;
+    const until = Date.now() + 340_000;
+    let delay = firstDelay;
+    while (true) {
+      if (delay) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, interval);
+          (timer as unknown as { unref?: () => void }).unref?.();
+        });
+      }
+      delay = true;
+      if (done.over) return { stored: false, detail: null };
+      let answer: DocumentAnswer;
+      try {
+        answer = asAnswer(await deps.api(path));
+      } catch (error) {
+        if (isUnknownDocument(error)) return { stored: false, detail: null };
+        if (Date.now() >= until) throw error;
+        continue;
+      }
+      if (answer.document?.fetching !== true) {
+        const detail = fetchErrorDetail(answer.document?.fetch_error);
+        if (detail !== null) return { stored: false, detail };
+        const version = answer.document?.version;
+        return { stored: true, version: typeof version === "string" ? version : null, answer };
+      }
+      if (Date.now() >= until) {
+        throw { detail: "the fetch did not finish; try again" };
+      }
+    }
+  }
+
+  /**
+   * The one fetch in flight for `key`, started here or joined (`#2852`): the
+   * POST starts it behind the server's answer, and its outcome arrives by
+   * the live document event, or by the flag poll where no event lands. The
+   * waiter stands before the POST, so a flight ending at once is not missed.
+   */
+  function fetchOnce(key: string, path: string, body: { key: string; refresh?: boolean }): Promise<FetchOutcome> {
     const standing = fetchInFlight.get(key);
     if (standing !== undefined) return standing;
-    let promise: Promise<unknown>;
-    try {
-      promise = Promise.resolve(deps.api("/api/v1/documents/fetch", { method: "POST", body }));
-    } catch (error) {
-      promise = Promise.reject(error);
-    }
+    const promise = (async (): Promise<FetchOutcome> => {
+      let wake: (outcome: FetchOutcome) => void = () => {};
+      const byEvent = new Promise<FetchOutcome>((resolve) => { wake = resolve; });
+      fetchWaiters.set(key, wake);
+      const done = { over: false };
+      try {
+        const posted = await deps.api("/api/v1/documents/fetch", { method: "POST", body });
+        const record = (typeof posted === "object" && posted !== null ? posted : {}) as {
+          fetching?: unknown; held?: { version?: unknown } | null;
+        };
+        if (record.fetching === false) {
+          const version = record.held?.version;
+          return { stored: true, version: typeof version === "string" ? version : null };
+        }
+        // Fetching, or an answer this page cannot read: the event, else the
+        // flag (read at once where the answer said nothing readable).
+        return await Promise.race([byEvent, pollFetch(path, done, record.fetching === true)]);
+      } finally {
+        done.over = true;
+        if (fetchWaiters.get(key) === wake) fetchWaiters.delete(key);
+      }
+    })();
     fetchInFlight.set(key, promise);
-    const done = (): void => {
+    const clear = (): void => {
       if (fetchInFlight.get(key) === promise) fetchInFlight.delete(key);
     };
-    void promise.then(done, done);
+    void promise.then(clear, clear);
     return promise;
   }
 
   /**
-   * The fetch behind one first paint (`#2852`): the POST's own promise is
-   * the completion and typed-failure channel, deadline sentence included,
-   * so no wire or polling path joins it. A held copy already at the landed
+   * The fetch behind one first paint (`#2852`): the server runs it behind
+   * its answer and the document event (else the flag poll) carries the
+   * outcome, deadline sentence included. A held copy already at the landed
    * version is left exactly as drawn; a changed, unreadable or unheld one
    * takes one local re-GET of this server's copy. A failure stands in
    * place, over the held copy where one exists, and is never thrown: the
@@ -1808,22 +1893,28 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       // no body to draw in says it on the status line.
       if (!drawn) deps.onStatus?.(failure.reason);
     };
-    let posted: unknown;
+    let outcome: FetchOutcome;
     try {
-      posted = await fetchOnce(key, held ? { key, refresh: true } : { key });
+      outcome = await fetchOnce(key, path, held ? { key, refresh: true } : { key });
     } catch (error) {
       if (current()) await failInPlace(error);
       return;
     }
     if (!current()) return;
-    if (held && standing.heldVersion !== null
-        && fetchedVersionOf(posted, key) === standing.heldVersion) {
+    if (outcome.stored === false) {
+      // The recorded failure, or nothing stored: the document left the
+      // index mid-flight, which the reader says as an unindexed key.
+      const detail = outcome.detail;
+      await failInPlace(detail !== null ? { detail } : { code: "unknown_document" });
+      return;
+    }
+    if (held && standing.heldVersion !== null && outcome.version === standing.heldVersion) {
       notice.remove();
       return;
     }
     let answer: DocumentAnswer;
     try {
-      answer = asAnswer(await deps.api(path));
+      answer = outcome.answer ?? asAnswer(await deps.api(path));
     } catch (error) {
       if (current()) await failInPlace(error);
       return;
@@ -2072,6 +2163,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         // A host without the navigator keeps the reader as it was.
       }
     },
+    takeDocumentEvent,
     unmount(): void {
       clearReadingLight();
       closeOutline(false);

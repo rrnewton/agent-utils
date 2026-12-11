@@ -207,7 +207,7 @@ async fn cache_report(app: &axum::Router) {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": KEY })),
+        Some(serde_json::json!({ "wait": true, "key": KEY })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -251,7 +251,7 @@ async fn list_is_mention_order_dimmed_then_fetched_with_real_title() {
         "POST",
         "/api/v1/documents/fetch",
         Some(READ_TOKEN),
-        Some(serde_json::json!({ "key": KEY })),
+        Some(serde_json::json!({ "wait": true, "key": KEY })),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -261,7 +261,7 @@ async fn list_is_mention_order_dimmed_then_fetched_with_real_title() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": KEY })),
+        Some(serde_json::json!({ "wait": true, "key": KEY })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -346,7 +346,7 @@ async fn issue_and_gist_rows_carry_their_kinds_and_issue_fields() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": issue_key })),
+        Some(serde_json::json!({ "wait": true, "key": issue_key })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -369,7 +369,7 @@ async fn fetch_recent_and_freshness_and_since_sync() {
         "POST",
         "/api/v1/documents/fetch-recent",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "limit": 20 })),
+        Some(serde_json::json!({ "wait": true, "limit": 20 })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -383,7 +383,7 @@ async fn fetch_recent_and_freshness_and_since_sync() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": KEY })),
+        Some(serde_json::json!({ "wait": true, "key": KEY })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -407,7 +407,7 @@ async fn fetch_recent_and_freshness_and_since_sync() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": KEY, "refresh": true })),
+        Some(serde_json::json!({ "wait": true, "key": KEY, "refresh": true })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -619,7 +619,7 @@ async fn fetch_admits_an_unmentioned_document_by_key() {
         "POST",
         "/api/v1/documents/fetch",
         Some(READ_TOKEN),
-        Some(serde_json::json!({ "key": LINKED })),
+        Some(serde_json::json!({ "wait": true, "key": LINKED })),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -637,7 +637,7 @@ async fn fetch_admits_an_unmentioned_document_by_key() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": LINKED })),
+        Some(serde_json::json!({ "wait": true, "key": LINKED })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -648,7 +648,7 @@ async fn fetch_admits_an_unmentioned_document_by_key() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": LINKED })),
+        Some(serde_json::json!({ "wait": true, "key": LINKED })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -705,7 +705,7 @@ async fn fetch_admits_an_unmentioned_document_by_key() {
             "POST",
             "/api/v1/documents/fetch",
             Some(WRITE_TOKEN),
-            Some(serde_json::json!({ "key": bad })),
+            Some(serde_json::json!({ "wait": true, "key": bad })),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "admitted {bad}: {body}");
@@ -736,7 +736,7 @@ async fn fetch_admits_an_unmentioned_paste_under_its_prefix() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": "paste:Ab12" })),
+        Some(serde_json::json!({ "wait": true, "key": "paste:Ab12" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -757,7 +757,7 @@ async fn fetch_admits_an_unmentioned_paste_under_its_prefix() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": "paste:bad/id" })),
+        Some(serde_json::json!({ "wait": true, "key": "paste:bad/id" })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -990,7 +990,9 @@ async fn a_private_document_loads_through_the_real_router() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": "github:octo/widgets@main:docs/private.md" })),
+        Some(
+            serde_json::json!({ "wait": true, "key": "github:octo/widgets@main:docs/private.md" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1049,7 +1051,9 @@ async fn a_missing_token_helper_is_named_at_the_vibe_talk_layer_through_the_rout
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": "github:octo/widgets@main:docs/private.md" })),
+        Some(
+            serde_json::json!({ "wait": true, "key": "github:octo/widgets@main:docs/private.md" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
@@ -1215,7 +1219,7 @@ async fn a_stalled_upstream_answers_json_504_through_the_real_router() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": key })),
+        Some(serde_json::json!({ "wait": true, "key": key })),
     )
     .await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
@@ -1379,7 +1383,7 @@ async fn a_panicking_handler_answers_json_500_and_logs_one_error_line() {
         "POST",
         "/api/v1/documents/fetch",
         Some(WRITE_TOKEN),
-        Some(serde_json::json!({ "key": "github:octo/widgets@main:docs/panics.md" })),
+        Some(serde_json::json!({ "wait": true, "key": "github:octo/widgets@main:docs/panics.md" })),
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -2004,4 +2008,559 @@ async fn persisted_write_is_atomic_and_keyed_by_identity_and_version() {
         "keyed by the same SHA-256 content version as the cache"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- fetch behind the answer (`#2852 documents-held-first-paint`) -----------
+// Order and counts only: a gated fetcher holds flights open, answers are
+// read while a flight is out, then it is released. No timing is asserted;
+// timeouts below only bound a hang into a failure.
+
+#[derive(Default)]
+struct GatedFetcher {
+    answers: Mutex<HashMap<String, (String, String)>>,
+    held: Mutex<std::collections::HashSet<String>>,
+    /// `enter:<key>` / `leave:<key>` in order, and the most calls at once.
+    log: Mutex<Vec<String>>,
+    in_flight: Mutex<usize>,
+    max_in_flight: Mutex<usize>,
+    released: tokio::sync::Notify,
+}
+
+impl GatedFetcher {
+    fn put(&self, key: &str, content: &str, version: &str) {
+        self.answers
+            .lock()
+            .expect("lock")
+            .insert(key.to_owned(), (content.to_owned(), version.to_owned()));
+    }
+    fn hold(&self, key: &str) {
+        self.held.lock().expect("lock").insert(key.to_owned());
+    }
+    fn release(&self, key: &str) {
+        self.held.lock().expect("lock").remove(key);
+        self.released.notify_waiters();
+    }
+    fn log(&self) -> Vec<String> {
+        self.log.lock().expect("lock").clone()
+    }
+    fn calls(&self, key: &str) -> usize {
+        self.log()
+            .iter()
+            .filter(|one| *one == &format!("enter:{key}"))
+            .count()
+    }
+    async fn until_entered(&self, key: &str, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while self.calls(key) < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the flight entered the fetcher");
+    }
+}
+
+#[async_trait::async_trait]
+impl Fetcher for GatedFetcher {
+    async fn fetch(&self, entry: &Entry) -> Result<FetchedRaw, FetchError> {
+        {
+            let mut now = self.in_flight.lock().expect("lock");
+            *now += 1;
+            let mut max = self.max_in_flight.lock().expect("lock");
+            *max = (*max).max(*now);
+        }
+        self.log
+            .lock()
+            .expect("lock")
+            .push(format!("enter:{}", entry.key));
+        loop {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if !self.held.lock().expect("lock").contains(&entry.key) {
+                break;
+            }
+            notified.await;
+        }
+        *self.in_flight.lock().expect("lock") -= 1;
+        self.log
+            .lock()
+            .expect("lock")
+            .push(format!("leave:{}", entry.key));
+        match self.answers.lock().expect("lock").get(&entry.key).cloned() {
+            Some((content, version)) => Ok(FetchedRaw {
+                content,
+                version: Some(version),
+                moved_to: None,
+            }),
+            None => Err(FetchError::Failed("not found".to_owned())),
+        }
+    }
+    async fn current_version(&self, _entry: &Entry) -> Result<Option<String>, FetchError> {
+        Ok(None)
+    }
+    fn upstream(&self, _entry: &Entry) -> Option<String> {
+        Some("GitHub".to_owned())
+    }
+}
+
+fn doc_key(name: &str) -> String {
+    format!("github:octo/widgets@main:docs/{name}.md")
+}
+
+/// A router indexing `docs` (name, mentioned ms; message `m-<name>`), fetching
+/// through a gated fetcher, with the document events subscribed.
+fn flight_harness(
+    docs: &[(&str, i64)],
+) -> (
+    axum::Router,
+    Arc<GatedFetcher>,
+    Arc<Index>,
+    tokio::sync::broadcast::Receiver<vibe_talk::contract::LiveDocumentEvent>,
+) {
+    let (mut state, _discord, _elevenlabs) = testing::state_parts();
+    let index = Arc::new(Index::new(Vec::new()));
+    for (name, ms) in docs {
+        index.apply_message(
+            READ_CHANNEL,
+            &format!("m-{name}"),
+            Some(*ms),
+            "agent",
+            None,
+            &format!("https://github.com/octo/widgets/blob/main/docs/{name}.md"),
+        );
+    }
+    let fetcher = Arc::new(GatedFetcher::default());
+    state.documents = Arc::new(Service::new(
+        Arc::clone(&index),
+        fetcher.clone(),
+        100,
+        1 << 20,
+    ));
+    let events = state.live.subscribe_documents();
+    (router(state), fetcher, index, events)
+}
+
+async fn next_document_event(
+    events: &mut tokio::sync::broadcast::Receiver<vibe_talk::contract::LiveDocumentEvent>,
+) -> vibe_talk::contract::LiveDocumentEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        .await
+        .expect("a document event arrived")
+        .expect("the stream stands")
+}
+
+async fn post_fetch(app: &axum::Router, body: Value) -> (StatusCode, Value) {
+    call(
+        app,
+        "POST",
+        "/api/v1/documents/fetch",
+        Some(WRITE_TOKEN),
+        Some(body),
+    )
+    .await
+}
+
+async fn get_doc(app: &axum::Router, key: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        "GET",
+        &format!("/api/v1/documents/{}", encoded(key)),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_behind_fetch_answers_the_held_state_and_lands_by_event() {
+    let (app, fetcher, _index, mut events) = flight_harness(&[("a", 1_000), ("b", 2_000)]);
+    let (a, b) = (doc_key("a"), doc_key("b"));
+    fetcher.put(&a, "# A\n\nHeld words.\n", "v1");
+    fetcher.put(&b, "# B\n\nLanded words.\n", "v1");
+    // Scope first: a read token starts nothing (`#2852` keeps WRITE).
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/v1/documents/fetch",
+        Some(READ_TOKEN),
+        Some(serde_json::json!({ "key": a, "refresh": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(fetcher.calls(&a), 0, "a refused start spent a fetch");
+    let (status, _) = post_fetch(&app, serde_json::json!({ "key": a, "wait": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = next_document_event(&mut events).await;
+
+    // The discriminator: with the fetcher held, the POST still answers.
+    fetcher.put(&a, "# A\n\nFresh words.\n", "v2");
+    fetcher.hold(&a);
+    let (status, body) = post_fetch(&app, serde_json::json!({ "key": a, "refresh": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetching"], true, "{body}");
+    assert_eq!(body["held"]["version"], "v1", "{body}");
+    assert!(body["held"]["fetched_ms"].is_number(), "{body}");
+    // A second start joins the one flight.
+    let (status, body) = post_fetch(&app, serde_json::json!({ "key": a, "refresh": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetching"], true);
+    fetcher.until_entered(&a, 2).await;
+    assert_eq!(fetcher.calls(&a), 2, "two starts spent two fetches");
+    // GET and the list row serve the held copy with the flight said.
+    let (status, body) = get_doc(&app, &a).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["content"]
+        .as_str()
+        .expect("content")
+        .contains("Held words"));
+    assert_eq!(body["document"]["fetching"], true, "{body}");
+    assert!(body["document"].get("fetch_error").is_none(), "{body}");
+    let (_, list) = call(&app, "GET", "/api/v1/documents", Some(READ_TOKEN), None).await;
+    let row = list["documents"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["key"] == a)
+        .expect("row a")
+        .clone();
+    assert_eq!(row["fetching"], true, "{row}");
+    assert_eq!(row["version"], "v1", "{row}");
+
+    fetcher.release(&a);
+    let event = next_document_event(&mut events).await;
+    assert_eq!(
+        (event.key.as_str(), event.stored, event.version.as_deref()),
+        (a.as_str(), true, Some("v2"))
+    );
+    // Completion ordering: the event is never observed before GET serves it.
+    let (_, body) = get_doc(&app, &a).await;
+    assert!(
+        body["content"]
+            .as_str()
+            .expect("content")
+            .contains("Fresh words"),
+        "{body}"
+    );
+    assert!(body["document"].get("fetching").is_none(), "{body}");
+
+    // Unheld: identity and fetching at once, one fetch total.
+    fetcher.hold(&b);
+    let (status, body) = post_fetch(&app, serde_json::json!({ "key": b })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetching"], true);
+    assert!(body["held"].is_null(), "{body}");
+    fetcher.until_entered(&b, 1).await;
+    let (_, body) = get_doc(&app, &b).await;
+    assert!(body["content"].is_null(), "{body}");
+    assert_eq!(body["document"]["file_name"], "b.md", "{body}");
+    assert_eq!(body["document"]["fetching"], true, "{body}");
+    fetcher.release(&b);
+    assert!(next_document_event(&mut events).await.stored);
+    let (_, body) = get_doc(&app, &b).await;
+    assert!(body["content"]
+        .as_str()
+        .expect("content")
+        .contains("Landed words"));
+    assert_eq!(fetcher.calls(&b), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deadline_failure_stands_in_place_over_the_held_copy_and_its_row() {
+    let (app, fetcher, _index, mut events) = flight_harness(&[("a", 1_000)]);
+    let a = doc_key("a");
+    fetcher.put(&a, "# A\n\nHeld words.\n", "v1");
+    let (status, _) = post_fetch(&app, serde_json::json!({ "key": a, "wait": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = next_document_event(&mut events).await;
+    fetcher.hold(&a);
+    let (status, body) = post_fetch(&app, serde_json::json!({ "key": a, "refresh": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    fetcher.until_entered(&a, 2).await;
+    tokio::time::advance(std::time::Duration::from_secs(16)).await;
+    let event = next_document_event(&mut events).await;
+    let sentence =
+        "GitHub did not answer within 15 s, so vibe-talk stopped waiting; try again later";
+    assert!(!event.stored);
+    assert_eq!(event.fetch_error.expect("fetch error").detail, sentence);
+    let (_, body) = get_doc(&app, &a).await;
+    assert!(
+        body["content"]
+            .as_str()
+            .expect("content")
+            .contains("Held words"),
+        "{body}"
+    );
+    assert_eq!(
+        body["document"]["fetch_error"]["detail"], sentence,
+        "{body}"
+    );
+    assert!(
+        body["document"]["fetch_error"]["at_ms"].is_number(),
+        "{body}"
+    );
+    assert!(body["document"].get("fetching").is_none(), "{body}");
+    let (_, list) = call(&app, "GET", "/api/v1/documents", Some(READ_TOKEN), None).await;
+    assert_eq!(
+        list["documents"][0]["fetch_error"]["detail"], sentence,
+        "{list}"
+    );
+    // A new start clears the failure while its flight is out.
+    let (status, _) = post_fetch(&app, serde_json::json!({ "key": a, "refresh": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    fetcher.until_entered(&a, 3).await;
+    let (_, body) = get_doc(&app, &a).await;
+    assert!(body["document"].get("fetch_error").is_none(), "{body}");
+    fetcher.release(&a);
+    assert!(next_document_event(&mut events).await.stored);
+}
+
+#[tokio::test]
+async fn content_never_outlives_its_last_mention_in_flight_or_search() {
+    let (app, fetcher, index, mut events) = flight_harness(&[
+        ("keep", 1_000),
+        ("gone", 2_000),
+        ("waited", 3_000),
+        ("after", 4_000),
+    ]);
+    for (key, word) in [
+        ("keep", "keeperword"),
+        ("gone", "goneword"),
+        ("waited", "waitedword"),
+        ("after", "afterword"),
+    ] {
+        fetcher.put(&doc_key(key), &format!("# {key}\n\n{word}\n"), "v1");
+    }
+    let (status, _) = post_fetch(
+        &app,
+        serde_json::json!({ "key": doc_key("keep"), "wait": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = next_document_event(&mut events).await;
+    let search = |word: &'static str| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "GET",
+                &format!("/api/v1/documents/search?q={word}"),
+                Some(READ_TOKEN),
+                None,
+            )
+            .await
+            .1
+        }
+    };
+
+    // Unindexed mid-flight, behind: nothing stored, the event says only so.
+    let gone = doc_key("gone");
+    fetcher.hold(&gone);
+    let (status, _) = post_fetch(&app, serde_json::json!({ "key": gone })).await;
+    assert_eq!(status, StatusCode::OK);
+    fetcher.until_entered(&gone, 1).await;
+    index.remove_message(READ_CHANNEL, "m-gone");
+    fetcher.release(&gone);
+    let event = next_document_event(&mut events).await;
+    assert_eq!((event.key.as_str(), event.stored), (gone.as_str(), false));
+    assert!(
+        event.version.is_none() && event.fetched_ms.is_none() && event.fetch_error.is_none(),
+        "{event:?}"
+    );
+    assert_eq!(get_doc(&app, &gone).await.0, StatusCode::NOT_FOUND);
+    let found = search("goneword").await;
+    assert_eq!(found["hits"].as_array().expect("hits").len(), 0, "{found}");
+    assert_eq!(
+        found["searched"], 1,
+        "searched counts a copy nobody may surface: {found}"
+    );
+
+    // Unindexed mid-flight, waited on: the unindexed refusal, no metadata.
+    let waited = doc_key("waited");
+    fetcher.hold(&waited);
+    let ((status, body), ()) = tokio::join!(
+        post_fetch(&app, serde_json::json!({ "key": waited, "wait": true })),
+        async {
+            fetcher.until_entered(&waited, 1).await;
+            index.remove_message(READ_CHANNEL, "m-waited");
+            fetcher.release(&waited);
+        }
+    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "unknown_document", "{body}");
+    assert!(body.get("fetched").is_none(), "{body}");
+    let _ = next_document_event(&mut events).await;
+
+    // Mention dropped after the store: search neither hits nor counts it.
+    let (status, _) = post_fetch(
+        &app,
+        serde_json::json!({ "key": doc_key("after"), "wait": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = next_document_event(&mut events).await;
+    assert_eq!(search("afterword").await["searched"], 2);
+    index.remove_message(READ_CHANNEL, "m-after");
+    let found = search("afterword").await;
+    assert_eq!(found["hits"].as_array().expect("hits").len(), 0, "{found}");
+    assert_eq!(found["searched"], 1, "{found}");
+}
+
+#[tokio::test]
+async fn fetch_recent_answers_its_attempts_and_runs_one_flight_at_a_time() {
+    let (app, fetcher, _index, mut events) =
+        flight_harness(&[("a", 1_000), ("b", 2_000), ("c", 3_000)]);
+    let (a, b, c) = (doc_key("a"), doc_key("b"), doc_key("c"));
+    for key in [&a, &b, &c] {
+        fetcher.put(key, "# Doc\n\nWords.\n", "v1");
+        fetcher.hold(key);
+    }
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/documents/fetch-recent",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "limit": 20 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["attempts"],
+        serde_json::json!([
+            { "key": c, "state": "running" },
+            { "key": b, "state": "queued" },
+            { "key": a, "state": "queued" },
+        ]),
+        "{body}"
+    );
+    fetcher.until_entered(&c, 1).await;
+    assert_eq!(
+        fetcher.log(),
+        vec![format!("enter:{c}")],
+        "a queued flight started early"
+    );
+    // Queued counts as fetching on GET and the row; a manual start joins it.
+    let (_, body) = get_doc(&app, &b).await;
+    assert_eq!(body["document"]["fetching"], true, "{body}");
+    let (_, list) = call(&app, "GET", "/api/v1/documents", Some(READ_TOKEN), None).await;
+    assert!(
+        list["documents"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|row| row["fetching"] == true),
+        "{list}"
+    );
+    let (status, body) = post_fetch(&app, serde_json::json!({ "key": b })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetching"], true);
+    fetcher.release(&c);
+    assert_eq!(next_document_event(&mut events).await.key, c);
+    fetcher.until_entered(&b, 1).await;
+    assert_eq!(
+        fetcher.log(),
+        vec![
+            format!("enter:{c}"),
+            format!("leave:{c}"),
+            format!("enter:{b}")
+        ],
+        "the second flight entered before the first completed"
+    );
+    fetcher.release(&b);
+    assert_eq!(next_document_event(&mut events).await.key, b);
+    fetcher.until_entered(&a, 1).await;
+    fetcher.release(&a);
+    assert_eq!(next_document_event(&mut events).await.key, a);
+    assert_eq!(
+        *fetcher.max_in_flight.lock().expect("lock"),
+        1,
+        "the batch ran flights together"
+    );
+    for key in [&a, &b, &c] {
+        assert_eq!(fetcher.calls(key), 1, "{key} fetched more than once");
+    }
+}
+
+#[tokio::test]
+async fn tool_and_speech_callers_keep_their_synchronous_held_answers() {
+    let (app, fetcher, _index, mut events) = flight_harness(&[("a", 1_000), ("b", 2_000)]);
+    let (a, b) = (doc_key("a"), doc_key("b"));
+    fetcher.put(&a, "Held paragraph for the reader.\n", "v1");
+    fetcher.put(&b, "# B\n\nWords.\n", "v1");
+    // Under the server's tool reason an absent `wait` still waits: a tool
+    // must not mistake "fetching" for the document.
+    let (status, body) = vibe_talk::read_reason::ReadReason::Tool
+        .scope(post_fetch(&app, serde_json::json!({ "key": a })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetched"][0]["version"], "v1", "{body}");
+    let _ = next_document_event(&mut events).await;
+    // Speech prepare triggers no fetch: held copy while a flight is out,
+    // the empty answer where unheld, both at once.
+    fetcher.hold(&a);
+    fetcher.hold(&b);
+    let _ = post_fetch(&app, serde_json::json!({ "key": a, "refresh": true })).await;
+    let _ = post_fetch(&app, serde_json::json!({ "key": b })).await;
+    fetcher.until_entered(&a, 2).await;
+    fetcher.until_entered(&b, 1).await;
+    for (key, prepared) in [(&a, 1), (&b, 0)] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/documents/{}/speech/prepare", encoded(key)),
+            Some(READ_TOKEN),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["prepared"].as_array().expect("prepared").len(),
+            prepared,
+            "{body}"
+        );
+    }
+    fetcher.release(&a);
+    fetcher.release(&b);
+    let _ = next_document_event(&mut events).await;
+    let _ = next_document_event(&mut events).await;
+}
+
+#[tokio::test]
+async fn a_panicking_flight_completes_its_slot_instead_of_hanging() {
+    // The preserved WIP's second hang: the panic unwound the spawned task
+    // before the slot filled. Behind, it is an internal failure in place
+    // (never the panic's words) and the key is free to start again.
+    let (mut state, _discord, _elevenlabs) = testing::state_parts();
+    let index = Arc::new(Index::new(Vec::new()));
+    index.apply_message(
+        READ_CHANNEL,
+        "m-panics",
+        Some(1_000),
+        "agent",
+        None,
+        "https://github.com/octo/widgets/blob/main/docs/panics.md",
+    );
+    state.documents = Arc::new(Service::new(
+        index,
+        Arc::new(PanickingFetcher),
+        100,
+        1 << 20,
+    ));
+    let mut events = state.live.subscribe_documents();
+    let app = router(state);
+    let key = doc_key("panics");
+    for _ in 0..2 {
+        let (status, body) = post_fetch(&app, serde_json::json!({ "key": key })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let event = next_document_event(&mut events).await;
+        assert!(!event.stored);
+        let detail = event.fetch_error.expect("fetch error").detail;
+        assert!(detail.contains("internal error"), "{detail}");
+        assert!(!detail.contains("internal detail 2241"), "{detail}");
+        let (_, body) = get_doc(&app, &key).await;
+        assert!(
+            body["document"].get("fetching").is_none(),
+            "the dead flight stands: {body}"
+        );
+    }
 }

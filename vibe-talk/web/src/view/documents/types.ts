@@ -50,6 +50,10 @@ export interface DocumentRow {
   last_mentioned_ms: number | null;
   /** Every mention, oldest first. */
   mentions: DocumentMention[];
+  /** A fetch flight is running or queued (`#2852`); absent where none is. */
+  fetching?: boolean;
+  /** The last failed flight's outcome (`#2852`); absent where none stands. */
+  fetch_error?: { detail: string; at_ms: number };
 }
 
 /** The answer of `GET /api/v1/documents` without a sync cursor. */

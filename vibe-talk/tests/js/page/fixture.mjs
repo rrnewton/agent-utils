@@ -3877,9 +3877,13 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           // open re-reads or redraws the document it just painted.
           const asked = JSON.parse(options.body || "{}");
           const doc = page.documents.find((entry) => entry.key === asked.key);
-          if (!doc) return json(200, { fetched: [] });
+          if (!doc) return json(200, asked.wait ? { fetched: [] } : { key: asked.key, fetching: false, held: null });
           doc.fetched = true;
-          return json(200, { fetched: [{ key: doc.key, title: doc.title, version: "v1", fetched_ms: 1 }] });
+          // `wait: true` (an explicit download) answers the outcome; the
+          // reader's behind shape answers the held state, nothing flying.
+          return json(200, asked.wait
+            ? { fetched: [{ key: doc.key, title: doc.title, version: "v1", fetched_ms: 1 }] }
+            : { key: doc.key, fetching: false, held: { version: "v1", fetched_ms: 1 } });
         }
         return json(200, {});
       }

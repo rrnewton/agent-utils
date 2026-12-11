@@ -35,6 +35,8 @@ export interface WatchFrameDependencies {
   onSettingsFrame(frame: WatchFrame): void;
   /** `#2722`: the summariser-health standing changed (a `LiveSummariesHealthEvent`). */
   onSummariesHealthEvent?(event: { overall?: unknown; headline?: unknown }): void;
+  /** `#2852`: a document fetch flight ended (a `LiveDocumentEvent`). */
+  onDocumentEvent?(event: unknown): void;
   noteSelfAuthor(id: unknown): void;
   settleFromServer(key: string): void;
 }
@@ -85,6 +87,17 @@ export function createWatchFrame(deps: WatchFrameDependencies): WatchFrameOwner 
         return undefined;
       }
       if (is("LiveSummariesHealthEvent", event)) deps.onSummariesHealthEvent?.(event);
+      return undefined;
+    }
+    // `#2852`: as the health standing above, for a page with no channel open.
+    if (frame.event === "document") {
+      let event = null;
+      try {
+        event = JSON.parse(frame.data || "null");
+      } catch (_error) {
+        return undefined;
+      }
+      if (is("LiveDocumentEvent", event)) deps.onDocumentEvent?.(event);
       return undefined;
     }
     if (frame.event !== "message" || !frame.data) return undefined;
