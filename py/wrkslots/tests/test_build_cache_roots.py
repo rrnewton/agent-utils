@@ -139,6 +139,28 @@ def test_kache_opt_in_without_store_is_uncached(
     assert marker.read_text(encoding="utf-8") == "plain\n"
 
 
+def test_kache_store_is_a_writable_box_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The kache client writes the store and reaches its daemon socket
+    # under <store>/run, so a confined box binds it writable beside
+    # the slot root; without a store only the slot root is writable.
+    from wrkslots import imagecmd
+
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
+    project, _base = _project_with_cache(tmp_path, extra=_opt_in_with_store(tmp_path))
+    config = cli._load_config(str(project), "testhost")
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    view = imagecmd.slot_view(config, "slot01", "agent")
+    assert view.writable == (root, tmp_path / "kache-store")
+    storeless = dataclasses.replace(config, kache_store=None)
+    # The slot was marked kache above; a storeless view is plain mode,
+    # so clear the marker the way clean-caches would.
+    (root / "cargo" / cli.KACHE_MODE_MARKER).unlink()
+    assert imagecmd.slot_view(storeless, "slot01", "agent").writable == (root,)
+
+
 def test_kache_store_parsing(tmp_path: Path) -> None:
     # build_cache_root's parsing exactly: ~ expansion, relative to the
     # project root, and 'none' for no store.

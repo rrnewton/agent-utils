@@ -2415,7 +2415,15 @@ def slot_view(
         kache=kache_store is not None,
         kache_wrapper=cli._kache_wrapper(),
         kache_store=kache_store,
-        writable=(build_cache_root,) if build_cache_root is not None else (),
+        # The kache client writes the shared store and reaches its
+        # daemon socket under <store>/run (#2946), so an active store
+        # is a writable root beside the slot's own cache root.
+        writable=(
+            (build_cache_root,)
+            + ((kache_store,) if kache_store is not None else ())
+            if build_cache_root is not None
+            else ()
+        ),
         eden_checkout=eden_checkout,
         eden_backing=eden_backing,
         eden_hidden=_other_eden_state_dirs(config, slot_path) if eden_checkout is not None else (),
