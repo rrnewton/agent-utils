@@ -1,0 +1,1413 @@
+//! Scoped org-chart rendering for `!who` (#2841 chat-who-subteam-chart).
+//!
+//! The chart is built and truncated before any live probe runs, so the
+//! injected probe is asked only for registered agents whose lines will
+//! actually be posted. Record lifecycle is never rendered as live status.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+
+use super::bang::{near_matches, BangAgent, BangSnapshot};
+
+/// Whether verified working status may be shown as `running`.
+///
+/// #2838 is still open: a withdrawn-model lane can verify as working.
+/// Until its repair lands, working and turn-error lanes read
+/// `unverified`, while idle, stalled, lifecycle-failed, and stopped
+/// keep their designed categories.
+const VERIFIED_STATUS_TRUSTED: bool = false;
+const MAX_BODY_LINES: usize = 50;
+const MAX_BODY_BYTES: usize = 30_000;
+
+/// A bound thread's identity as admission computed it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WhoScope {
+    /// Agent name when the thread was bound.
+    pub name: String,
+    /// Generation token when the thread was bound.
+    pub token: String,
+}
+
+/// One registered agent a live probe may inspect.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WhoProbeAgent {
+    /// Current registered name.
+    pub name: String,
+    /// Current generation token; facts for another token are discarded.
+    pub token: String,
+}
+
+/// Why a live probe could not produce trusted status.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum WhoProbeFailure {
+    /// The per-agent deadline expired.
+    TimedOut,
+    /// The pane, wrapper, or cloud session could not be reached.
+    Unreachable(String),
+    /// The record changed or could not be read again.
+    RecordError(String),
+    /// A workspace move is incomplete.
+    MovePending(String),
+}
+
+/// A transcript turn error, capped by the probe for display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WhoTurnError {
+    /// Human-readable error detail.
+    pub detail: String,
+}
+
+/// Live facts for one shown agent. Absence means unverified.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WhoProbeFacts {
+    /// Verified agent status, when the probe produced one.
+    pub verified_status: Option<String>,
+    /// Host report before correction, when it disagreed and was kept.
+    pub reported_status: Option<String>,
+    /// Probe failure, when one occurred.
+    pub failure: Option<WhoProbeFailure>,
+    /// Latest transcript turn error, when one is open.
+    pub turn_error: Option<WhoTurnError>,
+    /// Whether a blank-working episode is open.
+    pub blank_working: bool,
+}
+
+/// Process-local live status probe injected by the chat service.
+///
+/// Implementations must be read-only, bounded, and infallible at this
+/// seam: an agent they cannot judge is absent or carries a failure.
+pub(crate) trait WhoStatusProbe: Send + Sync + Debug {
+    /// Probe exactly `agents`, keyed by current registered name.
+    fn probe(&self, agents: &[WhoProbeAgent]) -> BTreeMap<String, WhoProbeFacts>;
+}
+
+#[derive(Clone, Debug)]
+enum NodeKind {
+    Forest,
+    Agent {
+        name: String,
+        reports: bool,
+        this_thread: bool,
+    },
+    MissingCoordinator(String),
+    CycleHeader,
+    CycleLeaf(String),
+    Collapsed {
+        text: String,
+        manager: Option<String>,
+        hidden: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    kind: NodeKind,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn agent(name: &str) -> Self {
+        Self::new(NodeKind::Agent {
+            name: name.to_owned(),
+            reports: true,
+            this_thread: false,
+        })
+    }
+
+    fn new(kind: NodeKind) -> Self {
+        Self {
+            kind,
+            children: Vec::new(),
+        }
+    }
+}
+
+struct Chart<'a> {
+    snapshot: &'a BangSnapshot,
+    by_name: BTreeMap<&'a str, &'a BangAgent>,
+    children: BTreeMap<String, Vec<String>>,
+    counts: BTreeMap<String, crate::tab_order::ReportCounts>,
+    cycle_members: BTreeSet<String>,
+}
+
+impl<'a> Chart<'a> {
+    fn new(snapshot: &'a BangSnapshot) -> Self {
+        let counts = snapshot.facts.counts();
+        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for agent in &snapshot.agents {
+            if let Some(parent) = snapshot.facts.parents.get(&agent.name) {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(agent.name.clone());
+            }
+        }
+        for list in children.values_mut() {
+            list.sort_by(|left, right| {
+                snapshot
+                    .facts
+                    .key_for(left, &counts)
+                    .cmp(&snapshot.facts.key_for(right, &counts))
+            });
+        }
+        let mut cycle_members = BTreeSet::new();
+        for agent in &snapshot.agents {
+            let mut path: Vec<String> = Vec::new();
+            let mut current = agent.name.clone();
+            loop {
+                if let Some(index) = path.iter().position(|name| name == &current) {
+                    cycle_members.extend(path[index..].iter().cloned());
+                    break;
+                }
+                path.push(current.clone());
+                match snapshot.facts.parents.get(&current) {
+                    Some(parent) => current = parent.clone(),
+                    None => break,
+                }
+            }
+        }
+        Self {
+            snapshot,
+            by_name: snapshot
+                .agents
+                .iter()
+                .map(|agent| (agent.name.as_str(), agent))
+                .collect(),
+            children,
+            counts,
+            cycle_members,
+        }
+    }
+
+    fn sort_names(&self, names: &mut [String]) {
+        names.sort_by(|left, right| {
+            self.snapshot
+                .facts
+                .key_for(left, &self.counts)
+                .cmp(&self.snapshot.facts.key_for(right, &self.counts))
+        });
+    }
+
+    fn build_agent(&self, name: &str, path: &mut Vec<String>) -> Node {
+        let mut node = Node::agent(name);
+        path.push(name.to_owned());
+        if let Some(children) = self.children.get(name) {
+            for child in children {
+                if path.contains(child) {
+                    node.children
+                        .push(Node::new(NodeKind::CycleLeaf(child.clone())));
+                } else {
+                    node.children.push(self.build_agent(child, path));
+                }
+            }
+        }
+        path.pop();
+        node
+    }
+
+    fn tree(&self, name: &str) -> Node {
+        self.build_agent(name, &mut Vec::new())
+    }
+}
+
+fn collect_agents(node: &Node, out: &mut Vec<String>) {
+    if let NodeKind::Agent { name, .. } = &node.kind {
+        if !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    for child in &node.children {
+        collect_agents(child, out);
+    }
+}
+
+fn agent_names(node: &Node) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_agents(node, &mut out);
+    out
+}
+
+fn line_count(node: &Node) -> usize {
+    let own = usize::from(!matches!(node.kind, NodeKind::Forest));
+    own + node.children.iter().map(line_count).sum::<usize>()
+}
+
+fn status_category(
+    agent: &BangAgent,
+    facts: Option<&WhoProbeFacts>,
+    trusted: bool,
+) -> &'static str {
+    match agent.lifecycle.as_str() {
+        "launch_failed" | "adopt_failed" => return "failed",
+        "stopping" | "stopped" => return "stopped",
+        "running" | "starting" => {}
+        _ => return "unverified",
+    }
+    let Some(facts) = facts else {
+        return "unverified";
+    };
+    match &facts.failure {
+        Some(WhoProbeFailure::Unreachable(_)) => return "stalled",
+        Some(WhoProbeFailure::MovePending(_)) => return "stalled",
+        Some(WhoProbeFailure::TimedOut | WhoProbeFailure::RecordError(_)) => {
+            return "unverified";
+        }
+        None => {}
+    }
+    let Some(status) = facts.verified_status.as_deref() else {
+        return "unverified";
+    };
+    if status == "blocked" || status == "waiting" || status.starts_with("waiting:") {
+        return "stalled";
+    }
+    if matches!(status, "dead" | "unreachable") {
+        return "stalled";
+    }
+    if facts.turn_error.is_some() && matches!(status, "idle" | "done" | "working") {
+        return if trusted { "failed" } else { "unverified" };
+    }
+    match status {
+        "working" if facts.blank_working => "stalled",
+        "working" => {
+            if trusted {
+                "running"
+            } else {
+                "unverified"
+            }
+        }
+        "idle" | "done" | "staged" => "idle",
+        _ => "unverified",
+    }
+}
+
+impl Chart<'_> {
+    fn agent_line(
+        &self,
+        agent: &BangAgent,
+        depth: usize,
+        facts: Option<&WhoProbeFacts>,
+        show_reports: bool,
+        this_thread: bool,
+    ) -> String {
+        let reports = if show_reports && !self.cycle_members.contains(&agent.name) {
+            self.counts
+                .get(&agent.name)
+                .map_or(0, |count| count.transitive)
+        } else {
+            0
+        };
+        let mut line = format!("{}- {}", "  ".repeat(depth), agent.name);
+        if reports > 0 {
+            line.push_str(&format!(
+                " ({reports} report{})",
+                if reports == 1 { "" } else { "s" }
+            ));
+        }
+        line.push_str(&format!(" — {}/{}", agent.harness, agent.model));
+        if facts.is_some_and(|facts| facts.turn_error.is_some()) {
+            line.push_str(" (unavailable)");
+        }
+        line.push_str(&format!(
+            " — {}",
+            status_category(agent, facts, VERIFIED_STATUS_TRUSTED)
+        ));
+        if agent.pinned {
+            line.push_str(" · pinned");
+        }
+        if this_thread {
+            line.push_str(" · this thread");
+        }
+        line
+    }
+
+    fn render_node(
+        &self,
+        node: &Node,
+        depth: usize,
+        facts: &BTreeMap<String, WhoProbeFacts>,
+        lines: &mut Vec<String>,
+    ) {
+        let child_depth = match &node.kind {
+            NodeKind::Forest => depth,
+            NodeKind::Agent {
+                name,
+                reports,
+                this_thread,
+            } => {
+                if let Some(agent) = self.by_name.get(name.as_str()) {
+                    lines.push(self.agent_line(
+                        agent,
+                        depth,
+                        facts.get(name),
+                        *reports,
+                        *this_thread,
+                    ));
+                }
+                depth + 1
+            }
+            NodeKind::MissingCoordinator(name) => {
+                lines.push(format!(
+                    "{}- {name} — designated coordinator (not registered)",
+                    "  ".repeat(depth)
+                ));
+                depth + 1
+            }
+            NodeKind::CycleHeader => {
+                lines.push(format!("{}- (managed_by cycle)", "  ".repeat(depth)));
+                depth + 1
+            }
+            NodeKind::CycleLeaf(name) => {
+                lines.push(format!(
+                    "{}- {name} (cycle: already shown above)",
+                    "  ".repeat(depth)
+                ));
+                depth + 1
+            }
+            NodeKind::Collapsed { text, .. } => {
+                lines.push(format!("{}- {text}", "  ".repeat(depth)));
+                depth + 1
+            }
+        };
+        for child in &node.children {
+            self.render_node(child, child_depth, facts, lines);
+        }
+    }
+
+    fn chart_lines(&self, forest: &Node, facts: &BTreeMap<String, WhoProbeFacts>) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.render_node(forest, 0, facts, &mut lines);
+        lines
+    }
+
+    fn estimated_bytes(&self, forest: &Node) -> usize {
+        // Reserve the turn-error mark and status-word growth on every
+        // line, so probing after truncation cannot break the budget.
+        self.chart_lines(forest, &BTreeMap::new())
+            .iter()
+            .map(|line| line.len() + 24)
+            .sum()
+    }
+}
+
+fn collapsed_text(manager: Option<&str>, hidden: usize) -> String {
+    match manager {
+        Some(manager) => format!("+{hidden} more under {manager}"),
+        None => format!("+{hidden} more agents at top level"),
+    }
+}
+
+fn node_manager(node: &Node) -> (Option<String>, Option<String>) {
+    match &node.kind {
+        NodeKind::Agent { name, .. } => (Some(name.clone()), Some(name.clone())),
+        NodeKind::MissingCoordinator(name) => (Some(name.clone()), None),
+        NodeKind::CycleHeader => (Some("managed_by cycle".to_owned()), None),
+        _ => (None, None),
+    }
+}
+
+fn hidden_agents(node: &Node) -> usize {
+    let own = match &node.kind {
+        NodeKind::Agent { .. } => 1,
+        NodeKind::Collapsed { hidden, .. } => *hidden,
+        _ => 0,
+    };
+    own + node.children.iter().map(hidden_agents).sum::<usize>()
+}
+
+fn collect_candidates(
+    node: &Node,
+    depth: usize,
+    path: &mut Vec<usize>,
+    protected: &BTreeSet<String>,
+    out: &mut Vec<(usize, Vec<usize>)>,
+) {
+    if node.children.iter().any(|child| {
+        !matches!(child.kind, NodeKind::Collapsed { .. })
+            && agent_names(child)
+                .iter()
+                .all(|name| !protected.contains(name))
+    }) {
+        out.push((depth, path.clone()));
+    }
+    for (index, child) in node.children.iter().enumerate() {
+        path.push(index);
+        collect_candidates(child, depth + 1, path, protected, out);
+        path.pop();
+    }
+}
+
+fn node_at_mut<'a>(mut node: &'a mut Node, path: &[usize]) -> &'a mut Node {
+    for index in path {
+        node = &mut node.children[*index];
+    }
+    node
+}
+
+fn hide_one(forest: &mut Node, protected: &BTreeSet<String>) -> bool {
+    let mut candidates = Vec::new();
+    collect_candidates(forest, 0, &mut Vec::new(), protected, &mut candidates);
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    let Some((_, path)) = candidates.into_iter().next() else {
+        return false;
+    };
+    let node = node_at_mut(forest, &path);
+    let Some(index) = node.children.iter().rposition(|child| {
+        !matches!(child.kind, NodeKind::Collapsed { .. })
+            && agent_names(child)
+                .iter()
+                .all(|name| !protected.contains(name))
+    }) else {
+        return false;
+    };
+    let hidden_node = node.children.remove(index);
+    let hidden = hidden_agents(&hidden_node);
+    if hidden == 0 {
+        return true;
+    }
+    let (label, manager) = node_manager(node);
+    if let Some(NodeKind::Collapsed {
+        text,
+        hidden: total,
+        ..
+    }) = node
+        .children
+        .iter_mut()
+        .find_map(|child| match &mut child.kind {
+            kind @ NodeKind::Collapsed { .. } => Some(kind),
+            _ => None,
+        })
+    {
+        *total += hidden;
+        *text = collapsed_text(label.as_deref(), *total);
+    } else {
+        node.children.push(Node::new(NodeKind::Collapsed {
+            text: collapsed_text(label.as_deref(), hidden),
+            manager,
+            hidden,
+        }));
+    }
+    true
+}
+
+fn truncate(
+    chart: &Chart<'_>,
+    forest: &mut Node,
+    max_lines: usize,
+    max_bytes: usize,
+    protected: &BTreeSet<String>,
+) {
+    while line_count(forest) > max_lines || chart.estimated_bytes(forest) > max_bytes {
+        if !hide_one(forest, protected) {
+            break;
+        }
+    }
+}
+
+fn collapsed_managers(node: &Node, out: &mut Vec<String>) {
+    if let NodeKind::Collapsed {
+        manager: Some(manager),
+        ..
+    } = &node.kind
+    {
+        if manager != "managed_by cycle" && !out.contains(manager) {
+            out.push(manager.clone());
+        }
+    }
+    for child in &node.children {
+        collapsed_managers(child, out);
+    }
+}
+
+impl Chart<'_> {
+    fn unscoped(&self) -> Node {
+        let mut forest = Node::new(NodeKind::Forest);
+        let mut reached: BTreeSet<String> = BTreeSet::new();
+        let push = |forest: &mut Node, reached: &mut BTreeSet<String>, node: Node| {
+            reached.extend(agent_names(&node));
+            forest.children.push(node);
+        };
+        if let Some(coordinator) = &self.snapshot.coordinator {
+            if self.by_name.contains_key(coordinator.as_str()) {
+                let node = self.tree(coordinator);
+                push(&mut forest, &mut reached, node);
+            }
+        } else if let Some((name, token)) = &self.snapshot.designation {
+            let mut direct: Vec<String> = self
+                .snapshot
+                .agents
+                .iter()
+                .filter(|agent| {
+                    agent
+                        .managed_by
+                        .as_ref()
+                        .is_some_and(|(_, edge_token, registry)| {
+                            edge_token == token
+                                && std::path::Path::new(registry) == self.snapshot.registry
+                        })
+                })
+                .map(|agent| agent.name.clone())
+                .collect();
+            self.sort_names(&mut direct);
+            let mut root = Node::new(NodeKind::MissingCoordinator(name.clone()));
+            for child in direct {
+                root.children.push(self.tree(&child));
+            }
+            push(&mut forest, &mut reached, root);
+        }
+        let mut roots: Vec<String> = self
+            .snapshot
+            .agents
+            .iter()
+            .filter(|agent| {
+                !reached.contains(&agent.name)
+                    && !self.snapshot.facts.parents.contains_key(&agent.name)
+            })
+            .map(|agent| agent.name.clone())
+            .collect();
+        self.sort_names(&mut roots);
+        for root in roots {
+            if !reached.contains(&root) {
+                let node = self.tree(&root);
+                push(&mut forest, &mut reached, node);
+            }
+        }
+        let mut cycles: Vec<(String, Node)> = Vec::new();
+        loop {
+            let remaining: Vec<String> = self
+                .snapshot
+                .agents
+                .iter()
+                .map(|agent| agent.name.clone())
+                .filter(|name| !reached.contains(name))
+                .collect();
+            let Some(start) = remaining.first().cloned() else {
+                break;
+            };
+            // Follow parents to the cycle this component hangs from,
+            // then enter it at its first member in shared order.
+            let mut path: Vec<String> = Vec::new();
+            let mut current = start;
+            let cycle: Vec<String> = loop {
+                if let Some(index) = path.iter().position(|name| name == &current) {
+                    break path[index..].to_vec();
+                }
+                path.push(current.clone());
+                match self.snapshot.facts.parents.get(&current) {
+                    Some(parent) if !reached.contains(parent) => current = parent.clone(),
+                    _ => break vec![current],
+                }
+            };
+            let mut entries = cycle;
+            self.sort_names(&mut entries);
+            let entry = entries.into_iter().next().expect("cycle entry");
+            let mut header = Node::new(NodeKind::CycleHeader);
+            header.children.push(self.tree(&entry));
+            reached.extend(agent_names(&header));
+            cycles.push((entry, header));
+        }
+        cycles.sort_by(|left, right| {
+            self.snapshot
+                .facts
+                .key_for(&left.0, &self.counts)
+                .cmp(&self.snapshot.facts.key_for(&right.0, &self.counts))
+        });
+        forest
+            .children
+            .extend(cycles.into_iter().map(|(_, node)| node));
+        forest
+    }
+
+    fn bound(&self, root_name: &str) -> (Node, usize, BTreeSet<String>) {
+        let mut root = self.tree(root_name);
+        if let NodeKind::Agent { this_thread, .. } = &mut root.kind {
+            *this_thread = true;
+        }
+        let count = agent_names(&root).len();
+        let mut ancestors: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::from([root_name.to_owned()]);
+        let mut current = root_name.to_owned();
+        let mut cycle_above = false;
+        let mut root_in_cycle = false;
+        while let Some(parent) = self.snapshot.facts.parents.get(&current) {
+            if !seen.insert(parent.clone()) {
+                root_in_cycle = parent == root_name;
+                cycle_above = !root_in_cycle;
+                break;
+            }
+            ancestors.push(parent.clone());
+            current = parent.clone();
+        }
+        if root_in_cycle {
+            ancestors.clear();
+        }
+        ancestors.reverse();
+        // Keep the top and nearest ancestors; collapse only the middle
+        // of a very long chain, so truncation can never delete the root.
+        enum Segment {
+            Agent(String),
+            Collapsed(usize),
+        }
+        let segments: Vec<Segment> = if ancestors.len() > 8 {
+            let mut segments: Vec<Segment> =
+                ancestors[..2].iter().cloned().map(Segment::Agent).collect();
+            segments.push(Segment::Collapsed(ancestors.len() - 6));
+            segments.extend(
+                ancestors[ancestors.len() - 4..]
+                    .iter()
+                    .cloned()
+                    .map(Segment::Agent),
+            );
+            segments
+        } else {
+            ancestors.into_iter().map(Segment::Agent).collect()
+        };
+        let mut protected = BTreeSet::from([root_name.to_owned()]);
+        let mut node = root;
+        for segment in segments.into_iter().rev() {
+            let mut parent = match segment {
+                Segment::Agent(name) => {
+                    protected.insert(name.clone());
+                    let mut node = Node::agent(&name);
+                    if let NodeKind::Agent { reports, .. } = &mut node.kind {
+                        *reports = false;
+                    }
+                    node
+                }
+                Segment::Collapsed(hidden) => Node::new(NodeKind::Collapsed {
+                    text: format!("+{hidden} ancestors"),
+                    manager: None,
+                    hidden,
+                }),
+            };
+            parent.children.push(node);
+            node = parent;
+        }
+        if cycle_above || root_in_cycle {
+            let mut header = Node::new(NodeKind::CycleHeader);
+            header.children.push(node);
+            node = header;
+        }
+        let mut forest = Node::new(NodeKind::Forest);
+        forest.children.push(node);
+        (forest, count, protected)
+    }
+
+    fn probe(
+        &self,
+        forest: &Node,
+        extra: Option<&str>,
+        probe: Option<&dyn WhoStatusProbe>,
+    ) -> BTreeMap<String, WhoProbeFacts> {
+        let Some(probe) = probe else {
+            return BTreeMap::new();
+        };
+        let mut names = agent_names(forest);
+        if let Some(extra) = extra {
+            if !names.iter().any(|name| name == extra) {
+                names.push(extra.to_owned());
+            }
+        }
+        let agents: Vec<WhoProbeAgent> = names
+            .iter()
+            .filter_map(|name| self.by_name.get(name.as_str()))
+            .filter(|agent| {
+                !matches!(
+                    agent.lifecycle.as_str(),
+                    "stopping" | "stopped" | "launch_failed" | "adopt_failed"
+                )
+            })
+            .map(|agent| WhoProbeAgent {
+                name: agent.name.clone(),
+                token: agent.token.clone(),
+            })
+            .collect();
+        if agents.is_empty() {
+            return BTreeMap::new();
+        }
+        probe.probe(&agents)
+    }
+
+    fn finish(
+        &self,
+        mut out: String,
+        forest: &Node,
+        facts: &BTreeMap<String, WhoProbeFacts>,
+        details: bool,
+    ) -> String {
+        for line in self.chart_lines(forest, facts) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        let mut managers = Vec::new();
+        collapsed_managers(forest, &mut managers);
+        if !managers.is_empty() {
+            out.push_str(&format!(
+                "Collapsed: {} — !who MANAGER to expand\n",
+                managers.join(", ")
+            ));
+        }
+        if details {
+            out.push_str("Details: !who NAME · Help: !help");
+        }
+        out
+    }
+}
+
+fn resolve_scope<'a>(snapshot: &'a BangSnapshot, scope: &WhoScope) -> Option<&'a BangAgent> {
+    if scope.token.is_empty() {
+        return None;
+    }
+    let answers = |agent: &&BangAgent| {
+        agent.token == scope.token || agent.former_tokens.contains(&scope.token)
+    };
+    snapshot
+        .agents
+        .iter()
+        .find(|agent| agent.name == scope.name && answers(agent))
+        .or_else(|| snapshot.agents.iter().find(answers))
+}
+
+fn vanished(scope: &WhoScope) -> String {
+    format!(
+        "This thread is bound to {}, but that agent is no longer registered. No sub-team chart is available.\nDetails: !who NAME · Help: !help",
+        scope.name
+    )
+}
+
+/// Render plain `!who`, scoped when `scope` names a bound thread.
+pub(crate) fn render_who(
+    snapshot: &BangSnapshot,
+    scope: Option<&WhoScope>,
+    probe: Option<&dyn WhoStatusProbe>,
+) -> String {
+    render_who_budget(snapshot, scope, probe, MAX_BODY_LINES - 6)
+}
+
+fn render_who_budget(
+    snapshot: &BangSnapshot,
+    scope: Option<&WhoScope>,
+    probe: Option<&dyn WhoStatusProbe>,
+    max_chart_lines: usize,
+) -> String {
+    let chart = Chart::new(snapshot);
+    let (mut forest, header, protected) = match scope {
+        Some(scope) => {
+            let Some(root) = resolve_scope(snapshot, scope) else {
+                return vanished(scope);
+            };
+            let (forest, count, protected) = chart.bound(&root.name);
+            (
+                forest,
+                format!(
+                    "Sub-team of {} (host {}) — {count} agent(s)\n",
+                    root.name, snapshot.host
+                ),
+                protected,
+            )
+        }
+        None => {
+            let root = snapshot
+                .coordinator
+                .clone()
+                .or_else(|| snapshot.designation.as_ref().map(|(name, _)| name.clone()))
+                .unwrap_or_else(|| "(no coordinator designated)".to_owned());
+            (
+                chart.unscoped(),
+                format!(
+                    "Sub-agents of {root} (host {}) — {} agent(s)\n",
+                    snapshot.host,
+                    snapshot.agents.len()
+                ),
+                snapshot
+                    .coordinator
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+            )
+        }
+    };
+    if snapshot.agents.is_empty() && scope.is_none() {
+        return format!("{header}(no agents registered)\n");
+    }
+    truncate(
+        &chart,
+        &mut forest,
+        max_chart_lines,
+        MAX_BODY_BYTES - 2_000,
+        &protected,
+    );
+    let facts = chart.probe(&forest, None, probe);
+    chart.finish(
+        format!("{header}Legend: · pinned = persistent lane\n"),
+        &forest,
+        &facts,
+        true,
+    )
+}
+
+/// Render `!who NAME`, with a scoped chart for unknown names.
+pub(crate) fn render_who_one(
+    snapshot: &BangSnapshot,
+    name: &str,
+    scope: Option<&WhoScope>,
+    probe: Option<&dyn WhoStatusProbe>,
+) -> String {
+    let bound_root = match scope {
+        Some(scope) => match resolve_scope(snapshot, scope) {
+            Some(root) => Some(root.name.clone()),
+            None => return vanished(scope),
+        },
+        None => None,
+    };
+    let Some(agent) = snapshot.agents.iter().find(|agent| agent.name == name) else {
+        let names: Vec<&str> = snapshot
+            .agents
+            .iter()
+            .map(|agent| agent.name.as_str())
+            .collect();
+        let near = near_matches(&names, name);
+        let mut out = format!("No agent named {name:?} is registered here.\n");
+        if !near.is_empty() {
+            out.push_str(&format!("Near matches: {}\n", near.join(", ")));
+        }
+        out.push_str(&render_who_budget(
+            snapshot,
+            scope,
+            probe,
+            MAX_BODY_LINES - 8,
+        ));
+        return out;
+    };
+    let chart = Chart::new(snapshot);
+    let mut forest = Node::new(NodeKind::Forest);
+    forest.children.push(chart.tree(&agent.name));
+    truncate(
+        &chart,
+        &mut forest,
+        30,
+        MAX_BODY_BYTES - 4_000,
+        &BTreeSet::from([agent.name.clone()]),
+    );
+    let facts = chart.probe(&forest, Some(&agent.name), probe);
+    let own = facts.get(&agent.name);
+    let mut out = String::new();
+    if let Some(root) = bound_root.as_deref() {
+        // Team membership is the root tree alone, not its ancestors.
+        if !agent_names(&chart.tree(root)).contains(&agent.name) {
+            out.push_str("outside this thread's team\n");
+        }
+    }
+    out.push_str(&format!("**{}**", agent.name));
+    let reports = chart
+        .counts
+        .get(&agent.name)
+        .map_or(0, |count| count.transitive);
+    if reports > 0 {
+        out.push_str(&format!(
+            " ({reports} report{})",
+            if reports == 1 { "" } else { "s" }
+        ));
+    }
+    out.push_str(&format!(" — {}/{}", agent.harness, agent.model));
+    if own.is_some_and(|facts| facts.turn_error.is_some()) {
+        out.push_str(" (unavailable)");
+    }
+    out.push_str(&format!(
+        " — {}\n",
+        status_category(agent, own, VERIFIED_STATUS_TRUSTED)
+    ));
+    out.push_str(&format!(
+        "- pinned: {} ({})\n",
+        if agent.pinned { "yes" } else { "no" },
+        agent.pinned_source
+    ));
+    if let Some(parent) = snapshot.facts.parents.get(&agent.name) {
+        out.push_str(&format!("- managed by: {parent}\n"));
+    } else if let Some((manager, _, _)) = &agent.managed_by {
+        out.push_str(&format!(
+            "- managed by: {manager} outside this registry or stopped\n"
+        ));
+    } else {
+        out.push_str("- managed by: (none recorded)\n");
+    }
+    if let Some(error) = own.and_then(|facts| facts.turn_error.as_ref()) {
+        let detail: String = error.detail.chars().take(200).collect();
+        out.push_str(&format!("- turn error: {detail}\n"));
+    }
+    if let Some(reported) = own.and_then(|facts| facts.reported_status.as_ref()) {
+        out.push_str(&format!("- host reported: {reported}\n"));
+    }
+    if let Some(override_model) = &agent.model_override {
+        out.push_str(&format!("- model override: {override_model}\n"));
+    }
+    if let Some(purpose) = &agent.purpose {
+        out.push_str(&format!("- purpose: {purpose}\n"));
+    }
+    if let Some(creator) = &agent.created_by {
+        out.push_str(&format!("- created by: {creator}\n"));
+    }
+    if let Some(profile) = &agent.profile {
+        out.push_str(&format!("- profile: {profile}\n"));
+    }
+    if let Some(cwd) = &agent.cwd {
+        out.push_str(&format!("- cwd: {cwd}\n"));
+    }
+    if let Some(pane) = &agent.pane_id {
+        out.push_str(&format!("- pane: {pane}\n"));
+    }
+    if let Some(created) = agent.created_at {
+        out.push_str(&format!("- created_at: {created}\n"));
+    }
+    out.push_str(&format!("- host: {}\n", snapshot.host));
+    out.push_str("Sub-team:\nLegend: · pinned = persistent lane\n");
+    let mut out = chart.finish(out, &forest, &facts, false);
+    out.push_str(&format!(
+        "Inspect: agentctl read {} · agentctl status {}",
+        agent.name, agent.name
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn agent(name: &str, parent: Option<&str>) -> BangAgent {
+        BangAgent {
+            name: name.to_owned(),
+            token: format!("t-{name}"),
+            lifecycle: "running".to_owned(),
+            harness: "muse".to_owned(),
+            model: "preview".to_owned(),
+            model_override: None,
+            profile: None,
+            record_role: None,
+            cwd: None,
+            pane_id: None,
+            created_at: None,
+            managed_by: parent.map(|parent| {
+                (
+                    parent.to_owned(),
+                    format!("t-{parent}"),
+                    "/registry".to_owned(),
+                )
+            }),
+            created_by: None,
+            former_tokens: Vec::new(),
+            pinned: false,
+            pinned_source: "none".to_owned(),
+            pinned_explicit: None,
+            parent: parent.map(str::to_owned),
+            purpose: None,
+        }
+    }
+
+    fn snapshot(agents: Vec<BangAgent>) -> BangSnapshot {
+        let parents = agents
+            .iter()
+            .filter_map(|agent| {
+                agent
+                    .parent
+                    .clone()
+                    .map(|parent| (agent.name.clone(), parent))
+            })
+            .collect();
+        BangSnapshot {
+            coordinator: Some("coord".to_owned()),
+            designation: Some(("coord".to_owned(), "t-coord".to_owned())),
+            registry: std::path::PathBuf::from("/registry"),
+            host: "example".to_owned(),
+            agents,
+            facts: crate::tab_order::OrderFacts {
+                designated: Some("coord".to_owned()),
+                parents,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn team() -> BangSnapshot {
+        let mut agents = vec![
+            agent("coord", None),
+            agent("lieutenant", Some("coord")),
+            agent("lead", Some("lieutenant")),
+            agent("child", Some("lead")),
+            agent("grandchild", Some("child")),
+            agent("sibling", Some("lieutenant")),
+            agent("other", None),
+        ];
+        agents[0].pinned = true;
+        agents[2].pinned = true;
+        snapshot(agents)
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingProbe {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+        facts: BTreeMap<String, WhoProbeFacts>,
+    }
+
+    impl WhoStatusProbe for RecordingProbe {
+        fn probe(&self, agents: &[WhoProbeAgent]) -> BTreeMap<String, WhoProbeFacts> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(agents.iter().map(|agent| agent.name.clone()).collect());
+            agents
+                .iter()
+                .filter_map(|agent| {
+                    self.facts
+                        .get(&agent.name)
+                        .cloned()
+                        .map(|facts| (agent.name.clone(), facts))
+                })
+                .collect()
+        }
+    }
+
+    fn verified(status: &str) -> WhoProbeFacts {
+        WhoProbeFacts {
+            verified_status: Some(status.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bound_who_shows_ancestors_rollup_and_only_the_subteam() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let probe = RecordingProbe {
+            calls: calls.clone(),
+            facts: BTreeMap::from([
+                ("lead".to_owned(), verified("working")),
+                ("child".to_owned(), verified("idle")),
+                ("grandchild".to_owned(), verified("done")),
+            ]),
+        };
+        let who = render_who(
+            &team(),
+            Some(&WhoScope {
+                name: "lead".to_owned(),
+                token: "t-lead".to_owned(),
+            }),
+            Some(&probe),
+        );
+        assert!(
+            who.contains("Sub-team of lead (host example) — 3 agent(s)"),
+            "{who}"
+        );
+        assert!(who.contains("- coord —"), "{who}");
+        assert!(!who.contains("coord (5 reports)"), "{who}");
+        assert!(who.contains("  - lieutenant —"), "{who}");
+        assert!(
+            who.contains("    - lead (2 reports) — muse/preview — unverified · pinned"),
+            "{who}"
+        );
+        assert!(
+            who.contains("      - child (1 report) — muse/preview — idle"),
+            "{who}"
+        );
+        assert!(
+            who.contains("        - grandchild — muse/preview — idle"),
+            "{who}"
+        );
+        assert!(!who.contains("sibling"), "{who}");
+        assert!(!who.contains("other"), "{who}");
+        assert!(!who.contains("— running"), "{who}");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [vec![
+                "coord".to_owned(),
+                "lieutenant".to_owned(),
+                "lead".to_owned(),
+                "child".to_owned(),
+                "grandchild".to_owned()
+            ]]
+        );
+    }
+
+    #[test]
+    fn scope_follows_token_and_vanished_binding_never_falls_back() {
+        let mut snap = team();
+        snap.agents[2].former_tokens.push("t-old-lead".to_owned());
+        let mut reused = agent("old-lead", None);
+        reused.token = "t-fresh".to_owned();
+        snap.agents.push(reused);
+        let who = render_who(
+            &snap,
+            Some(&WhoScope {
+                name: "old-lead".to_owned(),
+                token: "t-old-lead".to_owned(),
+            }),
+            None,
+        );
+        assert!(who.contains("Sub-team of lead"), "{who}");
+        assert!(!who.contains("- old-lead"), "{who}");
+        let gone = render_who(
+            &snap,
+            Some(&WhoScope {
+                name: "lead".to_owned(),
+                token: "t-gone".to_owned(),
+            }),
+            None,
+        );
+        assert!(
+            gone.contains("bound to lead, but that agent is no longer registered"),
+            "{gone}"
+        );
+        assert!(!gone.contains("Sub-agents of"), "{gone}");
+        assert!(!gone.contains("grandchild"), "{gone}");
+    }
+
+    #[test]
+    fn outside_detail_and_unknown_name_stay_scoped() {
+        let scope = WhoScope {
+            name: "lead".to_owned(),
+            token: "t-lead".to_owned(),
+        };
+        let detail = render_who_one(&team(), "sibling", Some(&scope), None);
+        assert!(
+            detail.starts_with("outside this thread's team\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("Sub-team:\n"), "{detail}");
+        let unknown = render_who_one(&team(), "siblin", Some(&scope), None);
+        assert!(unknown.contains("Near matches: sibling"), "{unknown}");
+        assert!(unknown.contains("Sub-team of lead"), "{unknown}");
+        assert!(!unknown.contains("- other"), "{unknown}");
+    }
+
+    #[test]
+    fn status_categories_and_ship_first_gate() {
+        let mut lane = agent("lane", None);
+        let error = WhoProbeFacts {
+            verified_status: Some("idle".to_owned()),
+            turn_error: Some(WhoTurnError {
+                detail: "model unavailable".to_owned(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(status_category(&lane, Some(&error), false), "unverified");
+        assert_eq!(status_category(&lane, Some(&error), true), "failed");
+        assert_eq!(
+            status_category(&lane, Some(&verified("working")), false),
+            "unverified"
+        );
+        assert_eq!(
+            status_category(&lane, Some(&verified("working")), true),
+            "running"
+        );
+        assert_eq!(
+            status_category(&lane, Some(&verified("done")), false),
+            "idle"
+        );
+        assert_eq!(
+            status_category(&lane, Some(&verified("blocked")), false),
+            "stalled"
+        );
+        assert_eq!(
+            status_category(&lane, Some(&verified("waiting: hooks trust")), false),
+            "stalled"
+        );
+        let mut blank = verified("working");
+        blank.blank_working = true;
+        assert_eq!(status_category(&lane, Some(&blank), false), "stalled");
+        let unreachable = WhoProbeFacts {
+            verified_status: Some("unknown".to_owned()),
+            failure: Some(WhoProbeFailure::Unreachable("gone".to_owned())),
+            ..Default::default()
+        };
+        assert_eq!(status_category(&lane, Some(&unreachable), false), "stalled");
+        let timeout = WhoProbeFacts {
+            failure: Some(WhoProbeFailure::TimedOut),
+            ..Default::default()
+        };
+        assert_eq!(status_category(&lane, Some(&timeout), true), "unverified");
+        assert_eq!(status_category(&lane, None, true), "unverified");
+        lane.lifecycle = "launch_failed".to_owned();
+        assert_eq!(status_category(&lane, None, false), "failed");
+        lane.lifecycle = "stopped".to_owned();
+        assert_eq!(status_category(&lane, None, false), "stopped");
+    }
+
+    #[test]
+    fn withdrawn_model_is_unavailable_and_never_running() {
+        let probe = RecordingProbe {
+            calls: Arc::default(),
+            facts: BTreeMap::from([(
+                "child".to_owned(),
+                WhoProbeFacts {
+                    verified_status: Some("working".to_owned()),
+                    reported_status: Some("working".to_owned()),
+                    turn_error: Some(WhoTurnError {
+                        detail: "model does not exist".to_owned(),
+                    }),
+                    ..Default::default()
+                },
+            )]),
+        };
+        let mut snap = team();
+        snap.agents[3].model_override = Some("preview".to_owned());
+        let detail = render_who_one(&snap, "child", None, Some(&probe));
+        assert!(
+            detail.contains("muse/preview (unavailable) — unverified"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("- turn error: model does not exist"),
+            "{detail}"
+        );
+        assert!(detail.contains("- model override: preview"), "{detail}");
+        assert!(!detail.contains("— running"), "{detail}");
+    }
+
+    #[test]
+    fn truncation_is_per_subtree_and_detail_expands_it() {
+        let mut agents = vec![agent("coord", None)];
+        for manager in 0..4 {
+            agents.push(agent(&format!("mgr-{manager}"), Some("coord")));
+            for leaf in 0..20 {
+                agents.push(agent(
+                    &format!("leaf-{manager}-{leaf:02}"),
+                    Some(&format!("mgr-{manager}")),
+                ));
+            }
+        }
+        let snap = snapshot(agents);
+        let who = render_who(&snap, None, None);
+        assert!(who.lines().count() <= 50, "{who}");
+        assert!(who.len() <= 30_000, "{}", who.len());
+        for manager in 0..4 {
+            assert!(
+                who.contains(&format!("mgr-{manager} (20 reports)")),
+                "{who}"
+            );
+        }
+        assert!(who.contains("more under mgr-"), "{who}");
+        assert!(who.contains("Collapsed:"), "{who}");
+        let detail = render_who_one(&snap, "mgr-3", None, None);
+        for leaf in 0..20 {
+            assert!(detail.contains(&format!("leaf-3-{leaf:02}")), "{detail}");
+        }
+    }
+
+    #[test]
+    fn missing_designated_coordinator_keeps_its_agents_nested() {
+        let mut snap = snapshot(vec![agent("child", Some("coord")), agent("other", None)]);
+        snap.coordinator = None;
+        snap.facts.designated = None;
+        snap.facts.parents.clear();
+        let who = render_who(&snap, None, None);
+        assert!(
+            who.contains("- coord — designated coordinator (not registered)\n  - child"),
+            "{who}"
+        );
+        assert!(who.contains("\n- other"), "{who}");
+        assert!(!who.contains("managed by coord"), "{who}");
+    }
+
+    #[test]
+    fn truncation_counts_every_hidden_agent_and_protects_the_bound_root() {
+        let mut agents = vec![agent("coord", None)];
+        for manager in 0..50 {
+            agents.push(agent(&format!("mgr-{manager:02}"), Some("coord")));
+            for leaf in 0..2 {
+                agents.push(agent(
+                    &format!("leaf-{manager:02}-{leaf}"),
+                    Some(&format!("mgr-{manager:02}")),
+                ));
+            }
+        }
+        let who = render_who(&snapshot(agents), None, None);
+        let shown = who
+            .lines()
+            .filter(|line| line.contains(" — muse/preview —"))
+            .count();
+        let hidden: usize = who
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- +"))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .filter_map(|count| count.parse::<usize>().ok())
+            .sum();
+        assert_eq!(shown + hidden, 151, "{who}");
+        assert!(who.lines().count() <= 50, "{who}");
+
+        let mut agents = vec![agent("coord", None)];
+        let mut parent = "coord".to_owned();
+        for index in 0..60 {
+            let name = format!("ancestor-{index:02}");
+            agents.push(agent(&name, Some(&parent)));
+            parent = name;
+        }
+        agents.push(agent("lead", Some(&parent)));
+        agents.push(agent("child", Some("lead")));
+        let mut snap = snapshot(agents);
+        snap.agents[0].pinned = true;
+        let who = render_who(
+            &snap,
+            Some(&WhoScope {
+                name: "lead".to_owned(),
+                token: "t-lead".to_owned(),
+            }),
+            None,
+        );
+        assert!(who.contains("- coord"), "{who}");
+        assert!(who.contains("+55 ancestors"), "{who}");
+        assert!(who.contains("ancestor-59"), "{who}");
+        assert!(who.contains("lead (1 report)"), "{who}");
+        assert!(who.contains("· this thread"), "{who}");
+        assert!(who.contains("child"), "{who}");
+        assert!(who.lines().count() <= 50, "{who}");
+    }
+
+    #[test]
+    fn bound_cycles_keep_the_chain_and_marker() {
+        let snap = snapshot(vec![
+            agent("coord", None),
+            agent("a", Some("b")),
+            agent("b", Some("a")),
+            agent("leaf", Some("b")),
+        ]);
+        let below = render_who(
+            &snap,
+            Some(&WhoScope {
+                name: "leaf".to_owned(),
+                token: "t-leaf".to_owned(),
+            }),
+            None,
+        );
+        assert!(below.contains("(managed_by cycle)"), "{below}");
+        assert!(below.contains("- a —"), "{below}");
+        assert!(below.contains("- b —"), "{below}");
+        assert!(below.contains("leaf"), "{below}");
+        assert!(!below.contains("reports)"), "{below}");
+        let inside = render_who(
+            &snap,
+            Some(&WhoScope {
+                name: "a".to_owned(),
+                token: "t-a".to_owned(),
+            }),
+            None,
+        );
+        assert!(inside.contains("(managed_by cycle)"), "{inside}");
+        assert!(inside.contains("· this thread"), "{inside}");
+        assert!(inside.contains("(cycle: already shown above)"), "{inside}");
+        assert!(!inside.contains("reports)"), "{inside}");
+    }
+
+    #[test]
+    fn stopped_and_failed_agents_are_not_probed() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let probe = RecordingProbe {
+            calls: calls.clone(),
+            facts: BTreeMap::new(),
+        };
+        let mut snap = team();
+        snap.agents[3].lifecycle = "stopped".to_owned();
+        snap.agents[4].lifecycle = "launch_failed".to_owned();
+        let _ = render_who(&snap, None, Some(&probe));
+        let called = &calls.lock().unwrap()[0];
+        assert!(!called.contains(&"child".to_owned()), "{called:?}");
+        assert!(!called.contains(&"grandchild".to_owned()), "{called:?}");
+    }
+}

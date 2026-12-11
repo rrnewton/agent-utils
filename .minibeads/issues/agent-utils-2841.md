@@ -1,13 +1,14 @@
 ---
 title: 'chat-who-subteam-chart: scope !who to the bound thread sub-team as an org chart with verified status'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - agentctl
 - chat
 created_at: 2026-12-06T00:22:49+00:00
-updated_at: 2026-12-06T00:22:49+00:00
+updated_at: 2026-12-11T21:32:19+00:00
+closed_at: 2026-12-11T21:32:19+00:00
 ---
 
 # Description
@@ -55,3 +56,12 @@ No persisted field is added, removed, or retyped: bindings and agent records are
 Depends on #2838 for the positive `failed` categorisation of withdrawn-model lanes; the ship-first gate keeps every other owner-visible promise before it lands. Coordinates with #2839, which changes binding creation and admission's binding resolution: this change reads the computed bound target as-is and resolves scope by token against the snapshot, so the two compose in either landing order. #2840 (bridge author lines) touches reply posting, not bang answers, and does not overlap.
 
 The provider's own message-size limit is not recorded in this repository; the 50-line and 30,000-byte budgets keep today's proven post size until evidence supports a larger one.
+
+
+
+Bound threads show the ancestor chain above the bound root, then only that
+agent's roll-up and nested sub-team (owner correction, 2026-12-11). Managers
+carry transitive report counts. The newer shared sibling ordering policy is
+retained. Live status is probed only for shown agents; while #2838 remains
+open, working lanes read unverified and transcript turn errors mark the model
+unavailable.

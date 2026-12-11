@@ -986,7 +986,10 @@ error (429 rate_limit) ended the turn N min ago; idle since: ..."
 (`turn_error_finding` in `rs/agentctl/src/agent_watch.rs`). An error
 still on screen stays the screen's `Stuck` cause (`api-rate-limit`,
 `model-capacity`), the only one the opt-in transient recovery acts on,
-since it re-reads the error on screen before it types anything.
+since it re-reads the error on screen before it types anything. The chat
+`!who` chart is another consumer (#2841): its bounded probe marks a model
+`(unavailable)` when the transcript turn error is open, including a lane
+whose verified status still says working.
 
 - **Claude Code**: supported — the synthetic assistant entry with
   `isApiErrorMessage: true`, `apiErrorStatus`, `error` and
@@ -1265,6 +1268,8 @@ The two smallest divergences, kept as rows so they cannot hide:
 The Python edition (`py/agentctl/`) still ships and is kept in
 differential lockstep for the interactive core, but it is not identical:
 
+- Multi-agent chat bang commands (`!who`, `!@NAME`, `!end`) are
+  **Rust-only**; Python chat remains a single-coordinator bridge.
 - Verified submission covers **Claude Code and Codex only**
   (`VERIFIED_HARNESSES` in `py/agentctl/submission.py`); its form
   adapters are likewise Claude and Codex only

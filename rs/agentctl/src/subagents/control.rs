@@ -1090,6 +1090,8 @@ pub(crate) struct ReadableAgent {
     pub(crate) model: Option<String>,
     /// Model the harness itself recorded, when captured.
     pub(crate) resolved_model: Option<String>,
+    /// Per-agent model override, when recorded.
+    pub(crate) model_override: Option<String>,
     /// Launch profile name, when selected.
     pub(crate) profile: Option<String>,
     /// The record's `role` mark, when it carries one.
@@ -1122,6 +1124,11 @@ pub(crate) struct RegistryTreeView {
     /// The designated coordinator's current name, when the private
     /// designation resolves to a readable record.
     pub(crate) designated: Option<String>,
+    /// The validated designation's recorded name and token, even when
+    /// no readable record answers to it (#2841).
+    pub(crate) designation: Option<(String, String)>,
+    /// Canonical registry path edges must name to resolve here.
+    pub(crate) registry: PathBuf,
     /// Child -> resolved parent in the live `managed_by` tree.
     pub(crate) parents: BTreeMap<String, String>,
 }
@@ -1133,10 +1140,11 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
     let Ok(records) = readable_records_at(registry) else {
         return RegistryTreeView::default();
     };
-    let designated = designated_record_from(registry, &records)
-        .ok()
-        .flatten()
-        .and_then(|(_, record)| record.map(|record| record.name));
+    let designation = designated_record_from(registry, &records).ok().flatten();
+    let designated = designation
+        .as_ref()
+        .and_then(|(_, record)| record.as_ref().map(|record| record.name.clone()));
+    let designation = designation.map(|(designation, _)| (designation.name, designation.token));
     let nodes = control_nodes(&records);
     let registry_path = fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
     let parents = nodes
@@ -1156,6 +1164,7 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
             harness: record.harness.clone(),
             model: record.model.clone(),
             resolved_model: record.resolved_model.clone(),
+            model_override: record.model_override.clone(),
             profile: record.profile.clone(),
             record_role: record.record_role(),
             cwd: record.cwd.clone(),
@@ -1170,6 +1179,8 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
     RegistryTreeView {
         agents,
         designated,
+        designation,
+        registry: registry_path,
         parents,
     }
 }

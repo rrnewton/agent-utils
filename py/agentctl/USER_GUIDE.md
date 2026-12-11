@@ -1705,7 +1705,7 @@ same step, and `coordinator clear` removes the designation. `watch-agents` and
 
 Agents and their tabs order by one owner policy everywhere agentctl lists
 them (`list`, the `tabs` listing, the control tree, team reports and the
-chat bridge's `!who` tree) and wherever
+chat bridge's `!who` siblings) and wherever
 it syncs Herdr tabs: first the lead — the designated coordinator
 and the liaison seats (the agent a chat bridge targets, and explicitly
 marked liaisons) — then coordinators, then workers pinned to a live chat
@@ -1723,7 +1723,13 @@ final tie-break is agent name ascending, and unmanaged tabs sort by label,
 then by their current position. A coordinator profile or role mark with
 zero reports no longer ranks an agent as a coordinator: it ranks pinned or
 worker by binding. The order is computed fresh on every pass and is never
-stored.
+stored. Chat scope and root groups are specific to `!who`: a bound thread
+shows ancestors plus one sub-team, while the shared policy orders siblings
+inside the chart. Persistent lanes carry `· pinned` there; that marker is
+not the thread-pinned ordering class. Chat scope and root groups are specific to `!who`: a bound thread
+shows ancestors plus one sub-team, while the shared policy orders siblings
+inside the chart. Persistent lanes carry `· pinned` there; that marker is
+not the thread-pinned ordering class.
 
 After `start`, `revive`, `adopt`, `attach-self` or `coordinator set`, when
 the agent is a coordinator or liaison under this policy, agentctl moves its

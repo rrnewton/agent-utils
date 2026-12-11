@@ -7379,6 +7379,54 @@ fn log_failed_sends(notice: &Value, child_done: &Value) {
     }
 }
 
+/// Read the transcript one status row points at (#2841). The pinned
+/// process is trusted only once a work sample checked its start time;
+/// callers that have no sample still get session/cwd/home hints.
+pub(crate) fn transcript_for_row(
+    row: &Value,
+    work: Option<&crate::work_state::WorkSample>,
+    proc_view: &crate::work_state::PassProc,
+    cache: &crate::harness::transcript::Cache,
+) -> Option<Activity> {
+    let identity = if row["harness_identity"].is_object() {
+        &row["harness_identity"]
+    } else {
+        &row["custom_process_identity"]
+    };
+    row["harness"]
+        .as_str()
+        .and_then(crate::harness::adapter)
+        .and_then(|adapter| {
+            let pid = work
+                .and(identity["pid"].as_u64())
+                .and_then(|pid| u32::try_from(pid).ok());
+            let home = pid
+                .and_then(|pid| crate::work_state::ProcView::environ(proc_view, pid))
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find_map(|entry| entry.strip_prefix("HOME=").map(PathBuf::from))
+                })
+                .or_else(|| row["runtime_home"].as_str().map(PathBuf::from))
+                .or_else(crate::harness::home);
+            let session = row["launch_spec"]["native_session"]["value"]
+                .as_str()
+                .or_else(|| row["native_session"]["value"].as_str())
+                .or_else(|| row["session_value"].as_str());
+            crate::harness::transcript::read_cached(
+                adapter,
+                &crate::harness::transcript::Hints {
+                    session,
+                    cwd: row["cwd"].as_str().map(Path::new),
+                    home: home.as_deref(),
+                    pid,
+                    proc: Some(proc_view),
+                },
+                Some(cache),
+            )
+        })
+}
+
 /// Agents checked at once in a pass. A check is mostly waiting on Herdr, and a loaded server
 /// can take seconds to read one busy pane's scrollback.
 const PASS_WORKERS: usize = 8;
@@ -7659,40 +7707,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         let transcript = if gone || headless.is_some() {
             None
         } else {
-            harness
-                .as_deref()
-                .and_then(crate::harness::adapter)
-                .and_then(|adapter| {
-                    // The pinned process is trusted only once its sample checked its start time.
-                    let pid = work
-                        .as_ref()
-                        .and(identity["pid"].as_u64())
-                        .and_then(|pid| u32::try_from(pid).ok());
-                    let home = pid
-                        .and_then(|pid| crate::work_state::ProcView::environ(proc_view, pid))
-                        .and_then(|entries| {
-                            entries
-                                .iter()
-                                .find_map(|entry| entry.strip_prefix("HOME=").map(PathBuf::from))
-                        })
-                        .or_else(|| row["runtime_home"].as_str().map(PathBuf::from))
-                        .or_else(crate::harness::home);
-                    let session = row["launch_spec"]["native_session"]["value"]
-                        .as_str()
-                        .or_else(|| row["native_session"]["value"].as_str())
-                        .or_else(|| row["session_value"].as_str());
-                    crate::harness::transcript::read_cached(
-                        adapter,
-                        &crate::harness::transcript::Hints {
-                            session,
-                            cwd: row["cwd"].as_str().map(Path::new),
-                            home: home.as_deref(),
-                            pid,
-                            proc: Some(proc_view),
-                        },
-                        Some(&self.transcripts),
-                    )
-                })
+            transcript_for_row(&row, work.as_ref(), proc_view, &self.transcripts)
         };
         let progress = match crate::progress_metric::load(&self.registry, &name) {
             Ok(Some(declaration)) => {

@@ -44,6 +44,7 @@ mod rejections;
 mod reply_notices;
 mod reply_reminders;
 pub(crate) mod reply_windows;
+pub(crate) mod who;
 pub use reply_windows::{ReplyWindowSettings, RequestCapacityHold};
 mod repoint;
 mod retire;
@@ -6847,6 +6848,9 @@ pub struct BridgeState {
     short_refs_pending: Arc<AtomicBool>,
     // The coordinator's transcript, read for the clean text of its replies; also process-local.
     transcript_replies: Option<Arc<std::sync::Mutex<Box<dyn TranscriptReplies>>>>,
+    // Live `!who` status probe (#2841); process-local, absent in tests
+    // and inspect-only states unless the service installs one.
+    who_status_probe: Option<Arc<dyn who::WhoStatusProbe>>,
     // Where that transcript reader last found the text, shared with it; also process-local.
     reply_source: Option<crate::chat_transcript::SharedReplySource>,
     // Screen blocks held back while a transcript is followed: when a capture first read each,
@@ -7029,6 +7033,7 @@ impl BridgeState {
             typed_retirements: Arc::default(),
             short_refs_pending: Arc::default(),
             transcript_replies: None,
+            who_status_probe: None,
             reply_source: None,
             screen_held: Arc::default(),
             screen_refusals: Arc::default(),
@@ -7155,6 +7160,7 @@ impl BridgeState {
             typed_retirements: Arc::default(),
             short_refs_pending: Arc::default(),
             transcript_replies: None,
+            who_status_probe: None,
             reply_source: None,
             screen_held: Arc::default(),
             screen_refusals: Arc::default(),
@@ -7541,6 +7547,13 @@ impl BridgeState {
     #[must_use]
     pub(crate) fn with_transcript_replies(mut self, source: Box<dyn TranscriptReplies>) -> Self {
         self.transcript_replies = Some(Arc::new(std::sync::Mutex::new(source)));
+        self
+    }
+
+    /// Install the live `!who` status probe (#2841).
+    #[must_use]
+    pub(crate) fn with_who_status_probe(mut self, probe: Arc<dyn who::WhoStatusProbe>) -> Self {
+        self.who_status_probe = Some(probe);
         self
     }
 
@@ -9844,6 +9857,8 @@ impl BridgeState {
                                 self.latency_registry.as_deref().map_or_else(
                                     || bang::BangSnapshot {
                                         coordinator: None,
+                                        designation: None,
+                                        registry: PathBuf::new(),
                                         host: "this host".to_owned(),
                                         agents: Vec::new(),
                                         facts: crate::tab_order::OrderFacts::default(),
@@ -10001,6 +10016,15 @@ impl BridgeState {
                                 });
                                 continue;
                             }
+                            // #2841: capture chart scope before this
+                            // command can bind or end the thread. An
+                            // ending earlier in the batch unscopes later
+                            // answers even though merge has not run yet.
+                            let who_scope = bound_target
+                                .clone()
+                                .filter(|_| !binding_endings.contains(&source.thread_id))
+                                .map(|(name, token)| who::WhoScope { name, token });
+                            let who_probe = self.who_status_probe.as_deref();
                             match &command {
                                 bang::Bang::End => {
                                     let body = match &bound_target {
@@ -10047,8 +10071,17 @@ impl BridgeState {
                                         channel_id: source.channel_id.clone(),
                                         thread_id: source.thread_id.clone(),
                                         body: match name {
-                                            Some(name) => bang::render_who_one(&snapshot, name),
-                                            None => bang::render_who(&snapshot),
+                                            Some(name) => who::render_who_one(
+                                                &snapshot,
+                                                name,
+                                                who_scope.as_ref(),
+                                                who_probe,
+                                            ),
+                                            None => who::render_who(
+                                                &snapshot,
+                                                who_scope.as_ref(),
+                                                who_probe,
+                                            ),
                                         },
                                     });
                                     continue;
@@ -10069,7 +10102,12 @@ impl BridgeState {
                                             ),
                                             channel_id: source.channel_id.clone(),
                                             thread_id: source.thread_id.clone(),
-                                            body: bang::render_who_one(&snapshot, name),
+                                            body: who::render_who_one(
+                                                &snapshot,
+                                                name,
+                                                who_scope.as_ref(),
+                                                who_probe,
+                                            ),
                                         });
                                         continue;
                                     };
@@ -10084,7 +10122,7 @@ impl BridgeState {
                                             body: format!(
                                                 "{name} is {} and cannot be bound; start or revive it, then try again.\n{}",
                                                 agent.lifecycle,
-                                                bang::render_who(&snapshot)
+                                                who::render_who(&snapshot, who_scope.as_ref(), who_probe)
                                             ),
                                         });
                                         continue;
@@ -27778,11 +27816,63 @@ fi"#
         assert!(who.contains("coordb"), "{who}");
         assert!(who.contains("lieutenant"), "{who}");
         assert!(who.contains("worker"), "{who}");
-        assert!(who.contains("Pinned"), "{who}");
+        assert!(who.contains("· pinned"), "{who}");
         let one = bang::render_who_one(&snapshot, "worker");
         assert!(one.contains("managed by: lieutenant"), "{one}");
         let missing = bang::render_who_one(&snapshot, "worke");
         assert!(missing.contains("Near matches: worker"), "{missing}");
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bound_who_scopes_to_the_thread_and_channel_stays_unscoped() {
+        // #2841: admission captures the active binding before the
+        // command; an ending earlier in a batch unscopes later answers.
+        let registry = bang_registry("bang-who-scope-registry");
+        let root = temporary("bang-who-scope");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap();
+        let scoped = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "who2",
+                "bang1",
+                "!who",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        let body = &scoped.bang_posts[0].body;
+        assert!(body.contains("Sub-team of worker"), "{body}");
+        assert!(body.contains("- coordb"), "{body}");
+        assert!(!body.contains("pinned-one"), "{body}");
+        let channel = state
+            .admit_batch(&bang_batch_at(
+                3,
+                "who3",
+                "other",
+                "!who",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        assert!(channel.bang_posts[0].body.contains("pinned-one"));
+        let ended = state
+            .admit_batch(&bang_batch_multi(4, "whoend", &["!end", "!who"]))
+            .unwrap();
+        assert!(
+            ended
+                .bang_posts
+                .iter()
+                .any(|post| post.body.contains("pinned-one")),
+            "{:?}",
+            ended.bang_posts
+        );
+        fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
 

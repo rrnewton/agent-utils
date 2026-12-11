@@ -14200,6 +14200,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         show_argv: bool,
         deadline: Option<(Instant, Duration)>,
         children: Option<usize>,
+        turn: bool,
     ) -> Result<Value> {
         if record.is_cloud() {
             let mut fleet = fleet.lock().expect("fleet cache lock poisoned");
@@ -14209,8 +14210,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             } else {
                 launch_spec::redact_document(&result)
             })
-        } else {
+        } else if turn {
             self.status_record_showing_bounded(record, show_argv, deadline, children)
+        } else {
+            let mut result =
+                self.status_record_viewing_showing(record, false, show_argv, deadline)?;
+            result["children_count"] = json!(children.unwrap_or(0));
+            Ok(result)
         }
     }
 
@@ -15030,6 +15036,31 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 })
                 .collect());
         }
+        Ok(self.probe_names_bounded(&names, Some(&counts), show_argv, true, workers, timeout))
+    }
+
+    /// Probe exactly `names` with the fleet listing's worker and
+    /// per-agent deadline bounds (#2841). Rows keep input order.
+    pub(crate) fn probe_named_bounded(&self, names: &[String]) -> Vec<Value> {
+        self.probe_names_bounded(
+            names,
+            None,
+            false,
+            false,
+            LIST_PROBE_WORKERS,
+            LIST_PROBE_TIMEOUT,
+        )
+    }
+
+    fn probe_names_bounded(
+        &self,
+        names: &[String],
+        counts: Option<&BTreeMap<String, usize>>,
+        show_argv: bool,
+        turn: bool,
+        workers: usize,
+        timeout: Duration,
+    ) -> Vec<Value> {
         // Each row stands alone: a record this build cannot read is reported as its own error row
         // instead of hiding every other agent in the registry.
         let slots: Vec<Mutex<Option<Value>>> = names.iter().map(|_| Mutex::new(None)).collect();
@@ -15056,7 +15087,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                     fleet,
                                     show_argv,
                                     Some((deadline, timeout)),
-                                    counts.get(name).copied(),
+                                    counts.and_then(|counts| counts.get(name).copied()),
+                                    turn,
                                 )
                             })
                             .unwrap_or_else(|error| Self::record_error_row(name, &error));
@@ -15073,21 +15105,23 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             row["probe_timed_out"] = json!(true);
                         }
                         if row.get("children_count").is_none() {
-                            row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
+                            row["children_count"] = json!(counts
+                                .and_then(|counts| counts.get(name).copied())
+                                .unwrap_or(0));
                         }
                         *slots[index].lock().expect("list row lock poisoned") = Some(row);
                     }
                 });
             }
         });
-        Ok(slots
+        slots
             .into_iter()
             .map(|slot| {
                 slot.into_inner()
                     .expect("list row lock poisoned")
                     .expect("every listed agent was probed")
             })
-            .collect())
+            .collect()
     }
 
     /// Every registered agent's `list` row with no live check, for `agentctl watch-agents` (#571

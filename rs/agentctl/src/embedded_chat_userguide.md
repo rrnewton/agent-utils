@@ -248,16 +248,22 @@ owner-only refusal, also with nothing delivered. With outbound replies off
 there is no way to answer, so `!` text is admitted normally instead.)
 
 - `!help` posts the command list in a thread under the message.
-- `!who` posts the managed-by tree of the registry's designated
-  coordinator: Pinned agents (persistent lanes) first, then Ephemeral,
-  each with its name, harness and model, lifecycle, and the bridge host.
-  An agent is pinned when its record says so (`agentctl manage NAME
-  --pin`, `agentctl start --pinned`, or a profile's `"pinned": true`);
-  without that, the designated coordinator, agents listed in
-  `restore.json`, and agents that manage others count as pinned.
-  `!who NAME` posts one agent in detail — including its recorded
-  `purpose`, what the agent is for (`agentctl purpose NAME`), when it has
-  one; an unknown name answers with near matches plus the full list.
+- `!who` posts one nested org chart. In a bound thread it shows the
+  ancestor chain above the bound agent, then only that agent's roll-up
+  and sub-team; in the channel or an unbound thread it shows everyone.
+  Managers carry transitive report counts, persistent lanes carry
+  `· pinned`, and disconnected `managed_by` cycles stay nested with a
+  back-edge leaf. Status comes from a bounded live probe of only the
+  agents shown: running, idle, stalled, failed, stopped, or unverified.
+  Record lifecycle is never presented as running. While verified working
+  status is untrusted, working lanes read unverified; a transcript turn
+  error marks the model `(unavailable)`. Large charts collapse child
+  lists per subtree rather than truncating the whole team flat.
+  `!who NAME` posts one agent in detail with its sub-team, notes when it
+  is outside the bound thread's team, and expands a collapsed manager.
+  An unknown name answers with registry-wide near matches plus the same
+  scoped chart. Persistent `· pinned` is distinct from thread-pinned
+  ordering: siblings retain the shared agent ordering policy.
 - `!@NAME <message>` opens a new thread bound to NAME and sends it
   `<message>`. Later owner messages in that thread are requests for NAME,
   delivered to its pane or queue with the usual admission and receipt

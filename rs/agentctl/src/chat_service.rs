@@ -55,6 +55,7 @@ mod reply_source;
 pub(crate) mod reply_windows;
 mod repoint;
 mod sender_grants;
+mod who_probe;
 
 pub use repoint::{repoint, validate_target as validate_repoint_target};
 pub use sender_grants::{grant, grant_limit, grants, revoke};
@@ -2220,7 +2221,11 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
         .with_headless_target(headless)
         .with_transcriptless_target(unknown)
         .with_receipt_when_started(headless || cloud)
-        .with_latency_profile(Some(manager.registry().to_path_buf()), headless);
+        .with_latency_profile(Some(manager.registry().to_path_buf()), headless)
+        .with_who_status_probe(Arc::new(who_probe::ServiceWhoProbe::new(
+            client.clone(),
+            manager.registry().to_path_buf(),
+        )));
     // Forced command-only (chat-fallback-dedup): the run flag overrides the bridge
     // configuration's key. Either source forces the mode whatever target resolution
     // above decided, and the reply path records which switch did it, before the first

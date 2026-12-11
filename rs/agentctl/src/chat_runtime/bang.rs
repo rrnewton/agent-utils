@@ -16,8 +16,8 @@ use serde_json::Value;
 /// The help text every `!help` (and every unrecognised `!` command) posts.
 pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, never sent to an agent):\n\
 - `!help` — this list\n\
-- `!who` — the sub-agents of this coordinator: the managed-by tree, Pinned (persistent lanes) first, then Ephemeral\n\
-- `!who NAME` — one agent in detail\n\
+- `!who` — in a bound thread, the ancestor chain and only that agent's roll-up and nested sub-team; in the channel, everyone as one org chart. `· pinned` marks persistent lanes; managers carry report counts; status is running, idle, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
+- `!who NAME` — one agent in detail with its sub-team (noted when outside this thread's team); use it to expand a collapsed manager\n\
 - `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
 \n\
@@ -709,6 +709,7 @@ pub(crate) struct BangAgent {
     pub lifecycle: String,
     pub harness: String,
     pub model: String,
+    pub model_override: Option<String>,
     pub profile: Option<String>,
     /// The record's `role` mark, when it carries one (a liaison seat
     /// under the ordering policy, #2950).
@@ -734,6 +735,10 @@ pub(crate) struct BangSnapshot {
     /// The designated coordinator's current name, resolved from the
     /// designation by token as `agentctl tree` resolves it.
     pub coordinator: Option<String>,
+    /// Validated designation name/token, even when no record answers.
+    pub designation: Option<(String, String)>,
+    /// Canonical registry path managed-by edges must name.
+    pub registry: std::path::PathBuf,
     pub host: String,
     pub agents: Vec<BangAgent>,
     /// The owner ordering facts (#2950 agentctl-tab-ordering-policy)
@@ -784,8 +789,11 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
             let profile = record.profile.filter(|profile| !profile.is_empty());
             // Declared first, then what the harness itself recorded (shown as the
             // default it is, #1340), then the profile, then unknown.
+            // A model override is pending until relaunch (#2841 review);
+            // the chart names the model actually recorded for this run.
             let model = record
                 .model
+                .clone()
                 .filter(|model| !model.is_empty())
                 .or_else(|| {
                     record
@@ -806,6 +814,7 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
                 lifecycle: record.lifecycle,
                 harness: record.harness,
                 model,
+                model_override: record.model_override,
                 profile,
                 record_role: record.record_role,
                 cwd: Some(record.cwd),
@@ -902,317 +911,25 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
     };
     BangSnapshot {
         coordinator,
+        designation: view.designation,
+        registry: view.registry,
         host,
         agents,
         facts,
     }
 }
 
-const MAX_WHO_AGENTS: usize = 50;
-
-/// Render `!who`: the managed-by tree under the designated coordinator, Pinned first.
-/// Roots and every node's children order by the shared ordering key
-/// (#2950 agentctl-tab-ordering-policy) — lead, coordinators by
-/// transitive report count, thread-pinned workers, then workers, name
-/// ascending last — so the chat tree agrees with `tree()` sibling order.
-/// A `managed_by` cycle is cut exactly as `tree()` cuts it: at the
-/// first cycle member in record order, whose edge is dropped so it
-/// hangs under the coordinator (or stands as a root), with the rest
-/// of the cycle nested under it — cycle members are never left flat
-/// split across the Pinned and Ephemeral sections.
+/// Render unscoped `!who` with no live probe.
+#[cfg(test)]
 pub(crate) fn render_who(snapshot: &BangSnapshot) -> String {
-    let mut out = String::new();
-    let root_name = snapshot
-        .coordinator
-        .clone()
-        .unwrap_or_else(|| "(no coordinator designated)".to_owned());
-    out.push_str(&format!(
-        "Sub-agents of {root_name} (host {}) — {} agent(s)\n",
-        snapshot.host,
-        snapshot.agents.len()
-    ));
-    if snapshot.agents.is_empty() {
-        out.push_str("(no agents registered)\n");
-        return out;
-    }
-    let counts = snapshot.facts.counts();
-    // Display parents, mirroring `tree()`: the resolved parents from
-    // the facts, each cycle cut at the first member the record-order
-    // walk finds on it, then every remaining root hung under the
-    // designated coordinator.
-    let mut display_parents: BTreeMap<String, Option<String>> = snapshot
-        .agents
-        .iter()
-        .map(|agent| {
-            (
-                agent.name.clone(),
-                snapshot.facts.parents.get(&agent.name).cloned(),
-            )
-        })
-        .collect();
-    let mut cycle_cut: BTreeSet<String> = BTreeSet::new();
-    for agent in &snapshot.agents {
-        let mut walked: BTreeSet<String> = BTreeSet::from([agent.name.clone()]);
-        let mut current = display_parents.get(&agent.name).cloned().flatten();
-        while let Some(name) = current {
-            if !walked.insert(name.clone()) {
-                // Cut at the agent the walk started from only when it
-                // is on the cycle; one that merely leads into a cycle
-                // keeps its parent.
-                if name == agent.name {
-                    display_parents.insert(agent.name.clone(), None);
-                    cycle_cut.insert(agent.name.clone());
-                }
-                break;
-            }
-            current = display_parents.get(&name).cloned().flatten();
-        }
-    }
-    if let Some(root) = snapshot.coordinator.as_deref().filter(|root| {
-        snapshot
-            .agents
-            .iter()
-            .any(|agent| agent.name.as_str() == *root)
-    }) {
-        display_parents.insert(root.to_owned(), None);
-        for (name, parent) in display_parents.iter_mut() {
-            if parent.is_none() && name != root {
-                *parent = Some(root.to_owned());
-            }
-        }
-    }
-    let children: BTreeMap<String, Vec<String>> = {
-        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for agent in &snapshot.agents {
-            if let Some(parent) = display_parents.get(&agent.name).cloned().flatten() {
-                map.entry(parent).or_default().push(agent.name.clone());
-            }
-        }
-        for list in map.values_mut() {
-            list.sort_by(|left, right| {
-                snapshot
-                    .facts
-                    .key_for(left, &counts)
-                    .cmp(&snapshot.facts.key_for(right, &counts))
-            });
-        }
-        map
-    };
-    let by_name: BTreeMap<&str, &BangAgent> = snapshot
-        .agents
-        .iter()
-        .map(|agent| (agent.name.as_str(), agent))
-        .collect();
-    let mut shown = 0_usize;
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        name: &str,
-        depth: usize,
-        by_name: &BTreeMap<&str, &BangAgent>,
-        children: &BTreeMap<String, Vec<String>>,
-        cycle_cut: &BTreeSet<String>,
-        seen: &mut BTreeSet<String>,
-        lines: &mut Vec<String>,
-        shown: &mut usize,
-    ) {
-        if *shown >= MAX_WHO_AGENTS || !seen.insert(name.to_owned()) {
-            return;
-        }
-        *shown += 1;
-        if let Some(agent) = by_name.get(name) {
-            // Nested bullets carry the managed-by tree (#1339): no
-            // suffix, except where a cycle was cut, said as `tree`
-            // says it.
-            let mut line = format!(
-                "{}- {} — {}/{} — {}",
-                "  ".repeat(depth),
-                agent.name,
-                agent.harness,
-                agent.model,
-                agent.lifecycle
-            );
-            if cycle_cut.contains(name) {
-                line.push_str(" — managed_by forms a cycle; cut here");
-            }
-            lines.push(line);
-        }
-        if let Some(kids) = children.get(name) {
-            for kid in kids {
-                walk(
-                    kid,
-                    depth + 1,
-                    by_name,
-                    children,
-                    cycle_cut,
-                    seen,
-                    lines,
-                    shown,
-                );
-            }
-        }
-    }
-    // Section order follows the tree: pinned subtrees first, then ephemeral ones.
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut ordered_roots: Vec<&BangAgent> = snapshot
-        .agents
-        .iter()
-        .filter(|agent| display_parents.get(&agent.name).is_none_or(Option::is_none))
-        .collect();
-    ordered_roots.sort_by(|left, right| {
-        snapshot
-            .facts
-            .key_for(&left.name, &counts)
-            .cmp(&snapshot.facts.key_for(&right.name, &counts))
-    });
-    let mut pinned_lines: Vec<String> = Vec::new();
-    let mut ephemeral_lines: Vec<String> = Vec::new();
-    for root in &ordered_roots {
-        let mut local: Vec<String> = Vec::new();
-        // The 50-agent cap is global across roots, not per root.
-        walk(
-            &root.name, 0, &by_name, &children, &cycle_cut, &mut seen, &mut local, &mut shown,
-        );
-        if root.pinned {
-            pinned_lines.extend(local);
-        } else {
-            ephemeral_lines.extend(local);
-        }
-    }
-    // Agents whose parent chain never reached a root (a parent the
-    // snapshot does not hold) still appear, flat, under their own
-    // section; a cycle no longer lands here, because the cut above
-    // already hung it under a root.
-    let mut rest: Vec<&BangAgent> = snapshot
-        .agents
-        .iter()
-        .filter(|agent| !seen.contains(&agent.name))
-        .collect();
-    rest.sort_by(|left, right| {
-        snapshot
-            .facts
-            .key_for(&left.name, &counts)
-            .cmp(&snapshot.facts.key_for(&right.name, &counts))
-    });
-    for agent in rest {
-        if shown >= MAX_WHO_AGENTS {
-            break;
-        }
-        shown += 1;
-        let line = format!(
-            "- {} — {}/{} — {} — managed by {}",
-            agent.name,
-            agent.harness,
-            agent.model,
-            agent.lifecycle,
-            display_parents
-                .get(&agent.name)
-                .and_then(|parent| parent.as_deref())
-                .unwrap_or("?")
-        );
-        if agent.pinned {
-            pinned_lines.push(line);
-        } else {
-            ephemeral_lines.push(line);
-        }
-    }
-    out.push_str("\n**Pinned (persistent lanes):**\n");
-    if pinned_lines.is_empty() {
-        out.push_str("- (none)\n");
-    } else {
-        for line in &pinned_lines {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out.push_str("\n**Ephemeral:**\n");
-    if ephemeral_lines.is_empty() {
-        out.push_str("- (none)\n");
-    } else {
-        for line in &ephemeral_lines {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if shown < snapshot.agents.len() {
-        out.push_str(&format!(
-            "\n… and {} more — !who NAME for one agent\n",
-            snapshot.agents.len() - shown
-        ));
-    }
-    out.push_str("\nDetails: !who NAME · Help: !help");
-    out
+    super::who::render_who(snapshot, None, None)
 }
 
-/// Render `!who NAME`, or the unknown-name answer with near matches.
+/// Render unscoped `!who NAME` with no live probe.
+#[cfg(test)]
 pub(crate) fn render_who_one(snapshot: &BangSnapshot, name: &str) -> String {
-    let Some(agent) = snapshot.agents.iter().find(|agent| agent.name == name) else {
-        let names: Vec<&str> = snapshot
-            .agents
-            .iter()
-            .map(|agent| agent.name.as_str())
-            .collect();
-        let near = near_matches(&names, name);
-        let mut out = format!("No agent named {name:?} is registered here.\n");
-        if !near.is_empty() {
-            out.push_str(&format!("Near matches: {}\n", near.join(", ")));
-        }
-        out.push_str(&render_who(snapshot));
-        return out;
-    };
-    let mut out = format!(
-        "**{}** — {}/{} — {}\n",
-        agent.name, agent.harness, agent.model, agent.lifecycle
-    );
-    out.push_str(&format!(
-        "- pinned: {} ({})\n",
-        if agent.pinned { "yes" } else { "no" },
-        agent.pinned_source
-    ));
-    // The resolved parent, never the edge's raw name: a pre-rename
-    // edge resolves by token to the parent's current name, and an
-    // edge that does not resolve here (a foreign registry, a token
-    // no live record answers to) is said as manager-not-here, as
-    // `tree` says it, rather than naming a manager this registry
-    // does not hold.
-    if let Some(parent) = snapshot.facts.parents.get(&agent.name) {
-        out.push_str(&format!("- managed by: {parent}\n"));
-    } else if let Some((manager, _, _)) = &agent.managed_by {
-        out.push_str(&format!(
-            "- managed by: {manager} outside this registry or stopped\n"
-        ));
-    } else if let Some(parent) = &agent.parent {
-        out.push_str(&format!(
-            "- managed by: {parent} (designated coordinator)\n"
-        ));
-    } else {
-        out.push_str("- managed by: (none recorded)\n");
-    }
-    if let Some(purpose) = &agent.purpose {
-        out.push_str(&format!("- purpose: {purpose}\n"));
-    }
-    if let Some(creator) = &agent.created_by {
-        out.push_str(&format!("- created by: {creator}\n"));
-    }
-    if let Some(profile) = &agent.profile {
-        out.push_str(&format!("- profile: {profile}\n"));
-    }
-    if let Some(cwd) = &agent.cwd {
-        out.push_str(&format!("- cwd: {cwd}\n"));
-    }
-    if let Some(pane) = &agent.pane_id {
-        out.push_str(&format!("- pane: {pane}\n"));
-    }
-    if let Some(created) = agent.created_at {
-        out.push_str(&format!("- created_at: {created}\n"));
-    }
-    out.push_str(&format!("- host: {}\n", snapshot.host));
-    out.push_str(&format!(
-        "Inspect: agentctl read {} · agentctl status {}",
-        agent.name, agent.name
-    ));
-    out
+    super::who::render_who_one(snapshot, name, None, None)
 }
-
 /// Names close to `query`: prefix matches, then substring, then edit distance at most 2.
 pub(crate) fn near_matches(names: &[&str], query: &str) -> Vec<String> {
     let mut scored: Vec<(u8, String)> = Vec::new();
@@ -1316,7 +1033,7 @@ mod tests {
         who.lines()
             .filter_map(|line| line.trim().strip_prefix("- "))
             .filter(|rest| rest.contains(" — "))
-            .map(|rest| rest.split(" — ").next().unwrap())
+            .map(|rest| rest.split_whitespace().next().unwrap())
             .collect()
     }
 
@@ -1848,6 +1565,7 @@ mod tests {
             lifecycle: "running".to_owned(),
             harness: "claude".to_owned(),
             model: "opus".to_owned(),
+            model_override: None,
             profile: None,
             record_role: None,
             cwd: None,
@@ -1864,6 +1582,8 @@ mod tests {
         };
         let snapshot = BangSnapshot {
             coordinator: Some("coordb".to_owned()),
+            designation: None,
+            registry: std::path::PathBuf::new(),
             host: "devbig014".to_owned(),
             agents: vec![
                 agent("coordb", None, true),
@@ -1880,20 +1600,26 @@ mod tests {
             },
         };
         let who = render_who(&snapshot);
-        assert!(who.contains("**Pinned (persistent lanes):**"), "{who}");
-        assert!(who.contains("**Ephemeral:**"), "{who}");
-        assert!(who.contains("- coordb — claude/opus — running"), "{who}");
+        assert!(!who.contains("**Pinned"), "{who}");
+        assert!(!who.contains("**Ephemeral:**"), "{who}");
         assert!(
-            who.contains("  - lieutenant — claude/opus — running"),
+            who.contains("- coordb (2 reports) — claude/opus — unverified · pinned"),
             "{who}"
         );
         assert!(
-            who.contains("    - worker — claude/opus — running"),
+            who.contains("  - lieutenant (1 report) — claude/opus — unverified · pinned"),
+            "{who}"
+        );
+        assert!(
+            who.contains("    - worker — claude/opus — unverified"),
             "{who}"
         );
         assert!(!who.contains("managed by lieutenant"), "{who}");
         let one = render_who_one(&snapshot, "worker");
-        assert!(one.contains("**worker** — claude/opus — running"), "{one}");
+        assert!(
+            one.contains("**worker** — claude/opus — unverified"),
+            "{one}"
+        );
         assert!(one.contains("- managed by: lieutenant"), "{one}");
         // #1342: purpose is a detail-view line only; the tree stays terse.
         assert!(one.contains("- purpose: fix the parser"), "{one}");
@@ -2157,10 +1883,7 @@ mod tests {
             "{who}"
         );
         let one = render_who_one(&snap, "proofless-leaf");
-        assert!(
-            one.contains("- managed by: lead (designated coordinator)"),
-            "{one}"
-        );
+        assert!(one.contains("- managed by: (none recorded)"), "{one}");
         let missing = render_who_one(&snap, "corrupt-leaf");
         assert!(
             missing.contains("No agent named \"corrupt-leaf\""),
@@ -2170,7 +1893,7 @@ mod tests {
     }
 
     #[test]
-    fn who_cycle_is_cut_as_the_tree_cuts_it() {
+    fn who_cycles_render_nested_with_back_edge_leaves() {
         // #2950 round 3: a `managed_by` cycle is cut at its first
         // member in record order, as `tree()` cuts it, and the rest
         // of the cycle nests under the cut member — never left flat
@@ -2182,6 +1905,7 @@ mod tests {
             lifecycle: "running".to_owned(),
             harness: "claude".to_owned(),
             model: "opus".to_owned(),
+            model_override: None,
             profile: None,
             record_role: None,
             cwd: None,
@@ -2198,6 +1922,8 @@ mod tests {
         };
         let snapshot = BangSnapshot {
             coordinator: None,
+            designation: None,
+            registry: std::path::PathBuf::new(),
             host: "devbig014".to_owned(),
             agents: vec![
                 agent("aa-small", "bb-mid"),
@@ -2225,29 +1951,33 @@ mod tests {
             ["mm-mid", "zz-big", "yy-leaf1", "yy-leaf2", "aa-small", "bb-mid"],
             "{who}"
         );
-        // Each cycle is cut at its first member in the snapshot's
-        // record order (`aa-small`, `mm-mid`), said as `tree` says
-        // it, and the roots order by the shared key: `mm-mid`'s
-        // tree (three transitive reports) before `aa-small`'s (one).
+        // #2841: disconnected cycles keep shared-key component order,
+        // with a header and one back-edge leaf instead of a flat list.
         assert!(
-            who.contains("- mm-mid — claude/opus — running — managed_by forms a cycle; cut here"),
-            "{who}"
-        );
-        assert!(who.contains("  - zz-big — claude/opus — running"), "{who}");
-        assert!(
-            who.contains("    - yy-leaf1 — claude/opus — running"),
+            who.contains("- (managed_by cycle)\n  - mm-mid — claude/opus — unverified · pinned"),
             "{who}"
         );
         assert!(
-            who.contains("- aa-small — claude/opus — running — managed_by forms a cycle; cut here"),
+            who.contains("    - zz-big — claude/opus — unverified · pinned"),
             "{who}"
         );
-        assert!(who.contains("  - bb-mid — claude/opus — running"), "{who}");
+        assert!(
+            who.contains("      - mm-mid (cycle: already shown above)\n      - yy-leaf1 — claude/opus — unverified · pinned"),
+            "{who}"
+        );
+        assert!(
+            who.contains("- (managed_by cycle)\n  - aa-small — claude/opus — unverified · pinned"),
+            "{who}"
+        );
+        assert!(
+            who.contains("    - bb-mid — claude/opus — unverified · pinned"),
+            "{who}"
+        );
         assert!(!who.contains("managed by zz-big"), "{who}");
     }
 
     #[test]
-    fn who_snapshot_cycle_hangs_under_the_coordinator() {
+    fn who_snapshot_cycle_stays_a_disconnected_component() {
         // #2950 round 3, through `snapshot()` on real records: a
         // cycle between two subcoords hangs under the designated
         // coordinator as one nested tree in the Pinned section, cut
@@ -2288,20 +2018,18 @@ mod tests {
             "{who}"
         );
         assert!(
-            who.contains(
-                "  - aa-cycle — claude/opus — running — managed_by forms a cycle; cut here"
-            ),
+            who.contains("- (managed_by cycle)\n  - aa-cycle — claude/opus — unverified · pinned"),
             "{who}"
         );
         assert!(
-            who.contains("    - bb-cycle — claude/opus — running"),
+            who.contains("    - bb-cycle — claude/opus — unverified · pinned"),
             "{who}"
         );
         assert!(
-            who.contains("      - mm-leaf — claude/opus — running"),
+            who.contains("      - mm-leaf — claude/opus — unverified"),
             "{who}"
         );
-        assert!(who.contains("**Ephemeral:**\n- (none)"), "{who}");
+        assert!(!who.contains("**Ephemeral:**"), "{who}");
         std::fs::remove_dir_all(&registry).unwrap();
     }
 
@@ -2386,6 +2114,7 @@ mod tests {
                 lifecycle: "running".to_owned(),
                 harness: "claude".to_owned(),
                 model: "opus".to_owned(),
+                model_override: None,
                 profile: None,
                 record_role: None,
                 cwd: None,
@@ -2403,19 +2132,19 @@ mod tests {
             .collect();
         let snapshot = BangSnapshot {
             coordinator: None,
+            designation: None,
+            registry: std::path::PathBuf::new(),
             host: "devbig014".to_owned(),
             agents,
             facts: crate::tab_order::OrderFacts::default(),
         };
         let who = render_who(&snapshot);
         let shown = shown_names(&who);
-        assert_eq!(shown.len(), MAX_WHO_AGENTS, "{who}");
+        assert_eq!(shown.len(), 43, "{who}");
+        assert!(who.lines().count() <= 50, "{who}");
         assert_eq!(shown.first().copied(), Some("worker-00"), "{who}");
-        assert_eq!(shown.last().copied(), Some("worker-49"), "{who}");
-        assert!(
-            who.contains("… and 5 more — !who NAME for one agent"),
-            "{who}"
-        );
+        assert_eq!(shown.last().copied(), Some("worker-42"), "{who}");
+        assert!(who.contains("- +12 more agents at top level"), "{who}");
     }
 
     #[test]
@@ -2430,6 +2159,7 @@ mod tests {
             lifecycle: "running".to_owned(),
             harness: "claude".to_owned(),
             model: "opus".to_owned(),
+            model_override: None,
             profile: None,
             record_role: None,
             cwd: None,
@@ -2446,6 +2176,8 @@ mod tests {
         };
         let snapshot = BangSnapshot {
             coordinator: None,
+            designation: None,
+            registry: std::path::PathBuf::new(),
             host: "devbig014".to_owned(),
             agents: vec![
                 agent("mm-worker-root", None),
@@ -2464,7 +2196,7 @@ mod tests {
             .lines()
             .filter_map(|line| line.trim().strip_prefix("- "))
             .filter(|rest| rest.contains(" — "))
-            .map(|rest| rest.split(" — ").next().unwrap())
+            .map(|rest| rest.split_whitespace().next().unwrap())
             .collect();
         assert_eq!(
             shown,
