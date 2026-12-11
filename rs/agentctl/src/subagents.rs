@@ -41,6 +41,7 @@ mod cloud;
 pub(crate) use cloud::pane_views_session;
 mod control;
 mod headless;
+mod idle_rows;
 mod launch_spec;
 mod live_model;
 mod nested;
@@ -7795,6 +7796,8 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     alias_noted: AtomicBool,
     /// The alias this manager resolved a name through, for JSON output.
     alias_used: Mutex<Option<AliasRecord>>,
+    /// Transcripts read for idle measurement (#2990), reused while unchanged.
+    idle_transcripts: crate::harness::transcript::Cache,
     #[cfg(test)]
     revive_wrkslots_executable: Option<PathBuf>,
     /// The registry launch environment as a test pretends it, instead of `profiles.json`.
@@ -7897,6 +7900,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             lock_priority: AtomicBool::new(false),
             alias_noted: AtomicBool::new(false),
             alias_used: Mutex::new(None),
+            idle_transcripts: crate::harness::transcript::Cache::default(),
             #[cfg(test)]
             revive_wrkslots_executable: None,
             #[cfg(test)]
@@ -14224,7 +14228,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             self.status_record_showing_bounded(record, show_argv, deadline, children)
         } else {
             let mut result =
-                self.status_record_viewing_showing(record, false, show_argv, deadline)?;
+                self.status_record_viewing_showing(record, false, show_argv, deadline, true)?;
             result["children_count"] = json!(children.unwrap_or(0));
             Ok(result)
         }
@@ -14591,7 +14595,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     ) -> Result<Value> {
         // Every status-shaped row carries children_count (#1904), so the
         // editions agree on start/adopt/status/list outputs alike.
-        let mut result = self.status_record_viewing_showing(record, true, show_argv, deadline)?;
+        let mut result =
+            self.status_record_viewing_showing(record, true, show_argv, deadline, true)?;
         result["children_count"] = json!(match children {
             Some(count) => count,
             None => self.children_count(&record.name),
@@ -14702,13 +14707,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Value::Null
         };
         result["goal_delivery"] = json!(self.goal_delivery(record));
+        // #2990: every row carries the idle fields; a record-only row
+        // (--no-probe, a census) has measured nothing, and a probed
+        // row overwrites these nulls with its measurement.
+        crate::idle::Measurement::default().apply_to(&mut result);
         Ok(result)
     }
 
     /// [`Self::status_record`], with the running-turn view (a screen read of its own) only when
     /// `turn` is set.
     fn status_record_viewing(&self, record: &AgentRecord, turn: bool) -> Result<Value> {
-        self.status_record_viewing_showing(record, turn, false, None)
+        // The watcher reads each transcript and event log through its
+        // own cache, so its row is not measured again here (#2990).
+        self.status_record_viewing_showing(record, turn, false, None, false)
     }
 
     fn status_record_viewing_showing(
@@ -14717,6 +14728,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         turn: bool,
         show_argv: bool,
         deadline: Option<(Instant, Duration)>,
+        measure: bool,
     ) -> Result<Value> {
         if record.is_cloud() {
             let result = self.cloud_status_record(record, &mut cloud::FleetCache::new())?;
@@ -14727,7 +14739,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             });
         }
         if record.is_headless() {
-            return self.headless_status_record_showing(record, show_argv);
+            return self.headless_status_record_showing(record, show_argv, measure);
         }
         let agent_name = &record.name;
         let mut result = self.record_row_showing(record, show_argv)?;
@@ -14794,6 +14806,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         match probe {
             Ok(status) => {
                 let pane = status.pane_id.clone();
+                let live_status = status.agent_status.clone();
+                let live_session = status.session_value.clone().filter(|_| {
+                    status
+                        .session_agent
+                        .as_deref()
+                        .is_none_or(|agent| agent == record.harness)
+                });
                 // Herdr's own report beside the derived status, when the two disagree
                 // (#734 chat-status-disagreement).
                 let disagreement = status
@@ -14817,6 +14836,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     crate::blank_working::current(&self.registry, agent_name)
                 {
                     result["blank_working"] = blank_working;
+                }
+                // #2990: the transcript clock, only on a probe that
+                // finished inside its deadline; a late row keeps nulls
+                // rather than paying a transcript read past the bound.
+                if measure && !expired(deadline) {
+                    self.idle_measurement(
+                        record,
+                        &live_status,
+                        idle_rows::now_seconds(),
+                        true,
+                        live_session.as_deref(),
+                    )
+                    .apply_to(&mut result);
                 }
                 if let Some(view) = (turn && !expired(deadline))
                     .then(|| self.turn_view(record, &pane))
@@ -14954,6 +14986,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             "agent_status": "unknown",
             "probe_error": error.to_string(),
             "record_error": true,
+            "last_turn_end_at": null,
+            "last_turn_end_outcome": null,
+            "idle_seconds": null,
+            "idle_source": "unknown",
         })
     }
 
@@ -29747,6 +29783,8 @@ fi
     /// Muse plugin-hooks trust answers in managed panes (#1932).
     mod hooks_trust;
     mod identity;
+    /// Row idle clocks, headless ends and the bounded timeline (#2990).
+    mod idle_rows;
     /// Supported launch-argument changes on a registered agent (#2558).
     mod launch_args;
     /// Launch specs written at start, read at adopt and anchor, and replayed by revive.

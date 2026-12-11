@@ -1627,6 +1627,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         result["session_id"] = json!(record.session_value);
         result["terminal"] = self.cloud_terminal(record);
         result["cloud"] = Value::Null;
+        // #2990: cloud activity has no established turn semantics, so
+        // the idle fields are explicit nulls, never a fabricated clock.
+        crate::idle::Measurement::default().apply_to(&mut result);
         let Some(session) = record.session_value.as_deref() else {
             result["agent_status"] = json!("unknown");
             result["probe_error"] = json!("no agentcloud session was recorded for this agent");

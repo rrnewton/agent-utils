@@ -850,7 +850,14 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
             ("event_msg", "task_complete" | "turn_aborted") => {
                 open.clear();
                 activity.event(at, "turn complete");
-                activity.request_since = None;
+                activity.turn_ended(
+                    at,
+                    if item == "turn_aborted" {
+                        "aborted"
+                    } else {
+                        "completed"
+                    },
+                );
             }
             ("response_item", "reasoning") => activity.output(at, "reasoning"),
             ("response_item", "agent_message") => activity.output(at, "assistant text"),

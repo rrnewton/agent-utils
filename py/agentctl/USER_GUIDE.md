@@ -332,6 +332,15 @@ deadline. A probe that finishes late keeps its real state, marked
 agent's registry record only, with no Herdr call; those record-only rows
 carry `probe: "skipped"` and no live status fields.
 
+Every status, list, and tabs row carries `last_turn_end_at`,
+`last_turn_end_outcome`, `idle_seconds`, and `idle_source` (#2990).
+Interactive agents measure their own transcript turn ends and headless
+agents their exact event log. `idle_seconds` is set only when no turn,
+request, or foreground tool is open and status is idle or done. Unknown
+clocks stay null with source `unknown`; tab bare-shell and orphan clocks
+keep those sources. `agentctl idle` prints the bounded turn-end timeline;
+see `agentctl idle --help`. Measurement is Rust-only.
+
 ### Registry layout
 
 The registry keeps its few fixed files at the top and gives every collection

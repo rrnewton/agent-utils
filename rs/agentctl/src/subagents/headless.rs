@@ -1966,6 +1966,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         show_argv: bool,
+        measure: bool,
     ) -> Result<Value> {
         let mut result = self.record_row_showing(record, show_argv)?;
         result["launch_env_keys"] = json!(self.launch_env_keys(record));
@@ -2034,6 +2035,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             |index| json!({"seq": index["last_seq"], "updated_at": index["updated_at"]}),
         );
         result["last_harness_exit"] = last_harness_exit(&events_dir);
+        // #2990: exact turn.completed ends; idle only while the
+        // wrapper itself answers idle.
+        if measure {
+            self.idle_measurement(
+                record,
+                agent_status,
+                super::idle_rows::now_seconds(),
+                true,
+                None,
+            )
+            .apply_to(&mut result);
+        }
         result["session"] = json!(record.headless_session().ok());
         Ok(result)
     }

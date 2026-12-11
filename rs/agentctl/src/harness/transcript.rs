@@ -191,6 +191,22 @@ pub struct Activity {
     /// come since: the harness gave up on the turn, so the agent sits idle until someone acts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<TurnError>,
+    /// Turn ends visible in the bounded tail, in transcript order (#2990). Not serialized in
+    /// activity: status rows carry the newest end and `agentctl idle` carries the timeline.
+    #[serde(skip)]
+    pub turn_ends: Vec<TurnEnd>,
+    /// Whether transcript order shows a turn open after the newest end.
+    #[serde(skip)]
+    pub turn_open: bool,
+}
+
+/// One harness-recorded turn end (#2990 agentctl-idle-measurement).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TurnEnd {
+    /// Unix seconds.
+    pub at: f64,
+    /// `completed`, `aborted`, `cancelled`, `failed`, or the harness terminal word.
+    pub outcome: String,
 }
 
 /// A turn that ended on a model-provider error rather than a reply (#2523), as the harness's
@@ -246,6 +262,7 @@ impl Activity {
 
     /// Note model output of `kind` at `at`; it answers any request sent before it.
     pub fn output(&mut self, at: f64, kind: &str) {
+        self.turn_open = true;
         self.event(at, kind);
         self.clear_turn_error(at);
         if self.last_output_at.is_none_or(|last| at >= last) {
@@ -259,6 +276,7 @@ impl Activity {
 
     /// Note a model request sent at `at`.
     pub fn request(&mut self, at: f64) {
+        self.turn_open = true;
         self.event(at, "model request");
         if self.last_output_at.is_none_or(|last| at >= last) {
             self.request_since = Some(at);
@@ -267,6 +285,7 @@ impl Activity {
 
     /// Note a prompt that starts a turn.
     pub fn prompt(&mut self, at: f64) {
+        self.turn_open = true;
         self.event(at, "prompt");
         self.prompt_at = Some(at);
         self.request_since = None;
@@ -277,11 +296,23 @@ impl Activity {
     /// reply came, and the open request, if any, is over.
     pub fn turn_failed(&mut self, error: TurnError) {
         let at = error.at;
+        self.turn_ended(at, "failed");
         self.event(at, "api error");
         self.request_since = None;
         if self.turn_error.as_ref().is_none_or(|last| at >= last.at) {
             self.turn_error = Some(error);
         }
+    }
+
+    /// Note a harness-recorded turn end. Transcript order decides, so a same-timestamp prompt
+    /// or output after it reopens the turn and bookkeeping after it does not.
+    pub fn turn_ended(&mut self, at: f64, outcome: &str) {
+        self.turn_open = false;
+        self.request_since = None;
+        self.turn_ends.push(TurnEnd {
+            at,
+            outcome: outcome.to_owned(),
+        });
     }
 
     /// Output or a prompt at `at` means the turn that failed before it is behind the agent.
@@ -583,5 +614,77 @@ mod tests {
         assert_eq!(activity.turn_error, None);
         assert_eq!(TurnError::short("first line\nsecond"), "first line");
         assert_eq!(TurnError::short(&"x".repeat(300)).len(), 200);
+    }
+
+    #[test]
+    fn turn_ends_per_harness_in_transcript_order() {
+        // #2990: ends, outcomes, bookkeeping/sidechain after an end, and a
+        // same-timestamp prompt after an end reopening the turn.
+        let read = |harness: &str, lines: &[&str]| {
+            let mut activity = Activity::default();
+            let bytes: Vec<&[u8]> = lines.iter().map(|l| l.as_bytes()).collect();
+            crate::harness::adapter(harness)
+                .unwrap()
+                .read_transcript(&bytes, &mut activity);
+            activity
+        };
+        let claude = read(
+            "claude",
+            &[
+                r#"{"type":"user","timestamp":"2026-11-28T09:00:00Z","message":{"content":"go"}}"#,
+                r#"{"type":"system","subtype":"turn_duration","timestamp":"2026-11-28T09:01:00Z"}"#,
+                r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-11-28T09:02:00Z","message":{"content":[{"type":"text","text":"sub"}]}}"#,
+                r#"{"type":"ai-title","timestamp":"2026-11-28T09:03:00Z"}"#,
+            ],
+        );
+        assert_eq!(claude.turn_ends.len(), 1);
+        assert_eq!(claude.turn_ends[0].outcome, "completed");
+        assert!(!claude.turn_open);
+        let reopened = read(
+            "claude",
+            &[
+                r#"{"type":"system","subtype":"turn_duration","timestamp":"2026-11-28T09:01:00Z"}"#,
+                r#"{"type":"user","timestamp":"2026-11-28T09:01:00Z","message":{"content":"again"}}"#,
+            ],
+        );
+        assert!(reopened.turn_open, "same-timestamp order decides");
+        let codex = read(
+            "codex",
+            &[
+                r#"{"timestamp":"2026-11-28T09:00:00Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+                r#"{"timestamp":"2026-11-28T09:01:00Z","type":"event_msg","payload":{"type":"task_complete"}}"#,
+                r#"{"timestamp":"2026-11-28T09:02:00Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+                r#"{"timestamp":"2026-11-28T09:03:00Z","type":"event_msg","payload":{"type":"turn_aborted"}}"#,
+            ],
+        );
+        assert_eq!(
+            codex
+                .turn_ends
+                .iter()
+                .map(|e| e.outcome.as_str())
+                .collect::<Vec<_>>(),
+            ["completed", "aborted"]
+        );
+        assert!(!codex.turn_open);
+        let muse = |terminal: &str| {
+            format!(
+                r#"{{"recorded_at":1000000,"payload_type":"runtime.session","payload":{{"kind":"run","event":{{"kind":"terminal","terminal":"{terminal}","reason":"x"}}}}}}"#
+            )
+        };
+        for outcome in ["completed", "cancelled", "failed"] {
+            let line = muse(outcome);
+            let activity = read("muse", &[&line]);
+            assert_eq!(activity.turn_ends[0].outcome, outcome);
+            assert_eq!(activity.turn_ends[0].at, 1.0);
+            assert!(!activity.turn_open);
+        }
+        // Truncated tail with output but no end: open, no fabricated clock.
+        let cut = read(
+            "codex",
+            &[
+                r#"{"timestamp":"2026-11-28T09:00:00Z","type":"response_item","payload":{"type":"reasoning"}}"#,
+            ],
+        );
+        assert!(cut.turn_ends.is_empty() && cut.turn_open);
     }
 }

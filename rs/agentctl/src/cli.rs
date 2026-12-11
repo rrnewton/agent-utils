@@ -199,7 +199,7 @@ enum Commands {
     Watch(Watch),
     /// List this registry's Herdr tabs, run one tab-hygiene pass, or turn tab gardening on, off, and check it: `tabs enable` installs and starts the keeper (the watch daemon, or the timer pair with --timer) after a dry run, `tabs disable --reason TEXT` records the opt-out pin, and `tabs check` proves the tab invariants read-only
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs --dry-run\n  agentctl --registry ~/project/.agentctl tabs enable\n  agentctl --registry ~/project/.agentctl tabs enable --timer\n  agentctl --registry ~/project/.agentctl tabs check --json\n  agentctl --registry ~/project/.agentctl tabs disable --reason \"manual tab layout\"\n\nTab gardening keeps canonical tab order (the lead, coordinators by transitive report count, thread-pinned workers, other workers, unmanaged last; #2950 agentctl-tab-ordering-policy), closes proven bare shells and orphan tabs, and syncs labels, inside the registry's own workspace only, and only on positive evidence. `tabs` alone lists every tab with its verdict and changes nothing; --dry-run also names what a pass would do (grace-driven closes as previews); --apply runs one pass now under the grace clocks in REGISTRY/tab-hygiene.json. Exit 0 for the listing and --apply. See `tabs enable --help`, `tabs disable --help`, and `tabs check --help` for the gardening commands."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs --dry-run\n  agentctl --registry ~/project/.agentctl tabs enable\n  agentctl --registry ~/project/.agentctl tabs enable --timer\n  agentctl --registry ~/project/.agentctl tabs check --json\n  agentctl --registry ~/project/.agentctl tabs disable --reason \"manual tab layout\"\n\nTab gardening keeps canonical tab order (the lead, coordinators by transitive report count, thread-pinned workers, other workers, unmanaged last; #2950 agentctl-tab-ordering-policy), closes proven bare shells and orphan tabs, and syncs labels, inside the registry's own workspace only, and only on positive evidence. `tabs` alone lists every tab with its verdict and changes nothing; every row carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990: a verified single row-owner inherits its status clock, transcript or headless-events; splits, duplicates, unclaimed and orphan rows do not, and legacy clocks keep source bare-shell or orphan); --dry-run also names what a pass would do (grace-driven closes as previews); --apply runs one pass now under the grace clocks in REGISTRY/tab-hygiene.json. Exit 0 for the listing and --apply. See `tabs enable --help`, `tabs disable --help`, and `tabs check --help` for the gardening commands."
     )]
     Tabs(TabsArgs),
     /// Watch every registered agent and tell its manager, else the coordinator, when one finished its turn with a verdict or needs a human: at a harness approval or permission prompt, idle without a verdict, stalled, blocked or silent while working, inside a long turn with input queued behind it, without progress on a declared metric, looping, or dead. One notice per episode, queued durably for its recipient; never answers a prompt and types into another agent only to interrupt a stuck turn with input queued behind it (the auto-interrupt policy, --auto-deliver-after); opt-in --auto-recover retries verified transient capacity/rate-limit stops
@@ -274,14 +274,19 @@ enum Commands {
     Shutdown(Shutdown),
     /// List registered agents with live status or an explicit probe error
     #[command(
-        after_help = "Example: agentctl list --registry .agentctl\n\nRows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending.\n\nEvery row also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
+        after_help = "Example: agentctl list --registry .agentctl\n\nEvery row carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990; see `agentctl idle --help`; --no-probe rows leave them null). Rows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending.\n\nEvery row also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
     )]
     List(ListArgs),
     /// Show durable metadata, queue state, and the live runtime probe
     #[command(
-        after_help = "Examples:\n  agentctl status reviewer\n  agentctl status reviewer --message review-1\n\nWith --message ID, prints only that prompt's definite state (what `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874).\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own.\n\nThe report also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
+        after_help = "Examples:\n  agentctl status reviewer\n  agentctl status reviewer --message review-1\n\nThe report carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990; see `agentctl idle --help`). With --message ID, prints only that prompt's definite state (what `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874).\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own.\n\nThe report also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
     )]
     Status(StatusArgs),
+    /// Print deterministic idle measurement and the visible turn-end timeline as JSON
+    #[command(
+        after_help = "Examples:\n  agentctl idle\n  agentctl idle --agent reviewer --agent worker-1\n  agentctl idle --agent reviewer --since 1765400000 --until 1765490000 --limit 50\n\nPrints schema agentctl-idle/v1: generated_at, the bounds and limit, turn_ends_returned and\nturn_ends_truncated, and agents by name. Each agent carries agent_status, last_turn_end_at\n(Unix seconds), last_turn_end_outcome, idle_seconds, idle_source and turn_ends [{at, outcome,\nsource}] oldest first. Interactive Claude Code, Codex and Muse agents measure the bounded tail\nof their own session transcript (source transcript); headless agents measure the bounded window\nof their exact turn.completed event log (source headless-events). No timeline database is kept,\nso ends older than that window are not visible. idle_seconds is set only when no turn, request\nor foreground tool is open and live status is idle or done; a historical last turn end may stay\nwhile working. Cloud, agy, unknown TUIs, timed-out probes and agents with no trustworthy turn\nend carry explicit nulls: creation time, last output and file times never fabricate a clock.\n--since and --until filter turn ends only, never the current measurement; --limit bounds ends\nacross every agent, keeping the newest. Status, list and tabs rows carry the same four fields\n(tabs only for a verified single row-owner; legacy bare-shell and orphan clocks keep those\nsources). Exit 0, or nonzero for a refused bound or unknown --agent."
+    )]
+    Idle(IdleArgs),
     /// Persist and deliver a prompt when the agent is ready
     #[command(
         after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn` (a leading\n/goal is sent without --end-of-turn), up to 102400 bytes. When --from-session (default:\n$AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses that send,\nso the prompt goes as an attributed `agentcloudctl send-message` from that session instead; it\narrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex or muse\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. No option\nsuppresses it; a one-line harness slash command such as `/compact` is sent as written."
@@ -500,6 +505,22 @@ struct ListArgs {
     /// Skip the live probe of every agent: print each agent's registry record only, with no Herdr call (record-only rows carry no live status fields)
     #[arg(long)]
     no_probe: bool,
+}
+
+#[derive(Args)]
+struct IdleArgs {
+    /// Registered agent to measure; repeatable (default: every listed agent)
+    #[arg(long, value_name = "NAME")]
+    agent: Vec<String>,
+    /// Earliest turn end to return, Unix seconds, inclusive (default: no lower bound)
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    since: Option<f64>,
+    /// Latest turn end to return, Unix seconds, inclusive (default: no upper bound)
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    until: Option<f64>,
+    /// Most turn ends to return across every agent, newest kept, from 1 to 1000 (default: 200)
+    #[arg(long, default_value_t = 200, value_parser = bounded_u32::<1, 1000>, value_name = "COUNT")]
+    limit: u32,
 }
 
 #[derive(Args)]
@@ -6178,6 +6199,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 &crate::restore::SystemHost,
                 socket.as_deref(),
             )?;
+            // #2990: idle fields on every row, probed only for a
+            // verified single row-owner, after the census.
+            ManagedAgents::new(&client, &args.registry)?.enrich_tab_listing(&mut listing);
             listing["dry_run"] = json!(value.dry_run);
             if !value.dry_run {
                 listing["would_do"] = json!([]);
@@ -7686,6 +7710,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             }
             status["tab_hygiene"] = object;
             status
+        }
+        Commands::Idle(value) => {
+            manager.idle(&value.agent, value.since, value.until, value.limit as usize)?
         }
         Commands::Prompts(value) => manager.prompts(&value.name, None, false)?,
         Commands::Answer(value) => manager.prompts(
@@ -9728,6 +9755,40 @@ mod tests {
     use super::*;
     use crate::agent;
     use clap::CommandFactory;
+
+    #[test]
+    fn idle_parses_with_bounded_defaults() {
+        let parsed = Cli::try_parse_from([
+            "agentctl", "idle", "--agent", "a", "--agent", "b", "--since", "10.5",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::Idle(value)) => {
+                assert_eq!(value.agent, ["a", "b"]);
+                assert_eq!(value.since, Some(10.5));
+                assert_eq!(value.until, None);
+                assert_eq!(value.limit, 200);
+            }
+            _ => panic!("expected idle"),
+        }
+        assert!(Cli::try_parse_from(["agentctl", "idle", "--limit", "0"]).is_err());
+        assert!(Cli::try_parse_from(["agentctl", "idle", "--limit", "1001"]).is_err());
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("idle")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for needle in [
+            "--since",
+            "1000",
+            "headless-events",
+            "explicit nulls",
+            "agentctl idle --agent",
+        ] {
+            assert!(help.contains(needle), "{needle}: {help}");
+        }
+    }
 
     #[test]
     fn tabs_gardening_subcommands_parse_with_the_listing_forms() {

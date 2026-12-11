@@ -381,6 +381,7 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                         // #2523: a run that ended `failed` (a model call chain that ran out of
                         // attempts, a transport error) ends the turn with no reply.
                         "terminal" if event["terminal"] == "failed" => {
+                            open.clear();
                             let reason = event["reason"].as_str().unwrap_or_default();
                             activity.turn_failed(super::transcript::TurnError {
                                 at,
@@ -389,6 +390,15 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                                 transient: None,
                                 detail: super::transcript::TurnError::short(reason),
                             });
+                        }
+                        "terminal" => {
+                            open.clear();
+                            let outcome = event["terminal"]
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or("completed");
+                            activity.event(at, "turn complete");
+                            activity.turn_ended(at, outcome);
                         }
                         _ => activity.bookkeeping(at, if kind.is_empty() { "run" } else { kind }),
                     }

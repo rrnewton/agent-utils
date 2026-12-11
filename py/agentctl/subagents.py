@@ -6521,6 +6521,10 @@ class ManagedAgents:
         result["output"] = str(self._directory(name) / "output.json")
         result["goal_source"] = "requested" if record.goal is not None else None
         result["goal_delivery"] = self._goal_delivery(record)
+        # #2990: measurement is Rust-only; this edition names it unknown
+        # rather than omitting the fields or fabricating a clock.
+        result.update({"last_turn_end_at": None, "last_turn_end_outcome": None,
+                       "idle_seconds": None, "idle_source": "unknown"})
         # A nested row stores a captured model only; the status row names it
         # either way, as the flat row and the Rust edition do (#1340).
         if "resolved_model" not in result:
@@ -6691,7 +6695,9 @@ class ManagedAgents:
                         "agent_status": "unknown",
                         "probe_error": str(exc),
                         "record_error": True,
-                        "children_count": counts.get(other_name, 0),
+                        "children_count": counts.get(other_name, 0), "last_turn_end_at": None,
+                        "last_turn_end_outcome": None, "idle_seconds": None,
+                        "idle_source": "unknown",
                     }
                 row["probe"] = "skipped"
                 rows.append(row)
@@ -6728,7 +6734,9 @@ class ManagedAgents:
                     "probe_error": str(exc),
                     "record_error": True,
                     # As the Rust list adds to every row (#1904).
-                    "children_count": counts.get(other_name, 0),
+                    "children_count": counts.get(other_name, 0), "last_turn_end_at": None,
+                    "last_turn_end_outcome": None, "idle_seconds": None,
+                    "idle_source": "unknown",
                 }
 
         from concurrent.futures import ThreadPoolExecutor
@@ -6769,7 +6777,9 @@ class ManagedAgents:
         if record is None:
             row: dict[str, object] = {
                 "name": name, "agent_status": "unknown",
-                "children_count": counts.get(name, 0)}
+                "children_count": counts.get(name, 0), "last_turn_end_at": None,
+                "last_turn_end_outcome": None, "idle_seconds": None,
+                "idle_source": "unknown"}
         else:
             row = self._record_row(
                 record, show_argv=show_argv,

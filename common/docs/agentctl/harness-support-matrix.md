@@ -661,6 +661,14 @@ last event, model output, open request, and tool call in flight
   per prompt; only with no log followed do they ask solely for
   `agentctl chat reply --file`, which stays as the fallback either way.
 
+Idle measurement (#2990 agentctl-idle-measurement) reads turn ends from
+the same sources: Claude Code main-chain `turn_duration` and API-error
+ends, Codex `task_complete` and `turn_aborted`, Muse every run terminal,
+and headless exact `turn.completed` events. Agy, unknown TUIs, and cloud
+have no trustworthy turn end, so rows name `idle_source: "unknown"` with
+null clocks. Measurement and `agentctl idle` are Rust-only; Python rows
+carry the four fields as unknown.
+
 ### `--trace-thread` harvesting
 
 The chat bridge harvesting one agent's transcript into a daily trace

@@ -514,7 +514,20 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if entry["isSidechain"] == true {
+            if let Some(at) = at {
+                activity.bookkeeping(at, "sidechain");
+            }
+            continue;
+        }
         match kind {
+            "system" if entry["subtype"] == "turn_duration" => {
+                if let Some(at) = at {
+                    open.clear();
+                    activity.event(at, "turn complete");
+                    activity.turn_ended(at, "completed");
+                }
+            }
             "assistant" => {
                 let Some(at) = at else { continue };
                 // #2523: a turn the provider refused ends with a synthetic assistant entry that
@@ -524,6 +537,7 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                         .iter()
                         .find_map(|block| block["text"].as_str())
                         .unwrap_or_default();
+                    open.clear();
                     activity.turn_failed(TurnError {
                         at,
                         status: entry["apiErrorStatus"].as_u64(),

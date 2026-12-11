@@ -15,6 +15,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::{json, Value};
+
+use crate::idle::Measurement;
+
 /// Observed facts about one live pane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaneFacts {
@@ -1339,6 +1343,116 @@ pub fn plan(
         }
     }
     (rows, actions)
+}
+
+/// One record's tab claims, for the idle join (#2990).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdleClaim {
+    /// The agent's registered name.
+    pub name: String,
+    /// Its registered pane, when it has one.
+    pub pane_id: Option<String>,
+    /// Its recorded viewer tab, when named.
+    pub viewer_tab_id: Option<String>,
+}
+
+/// The agent whose clock each listing row may inherit, parallel to
+/// `rows` (#2990 agentctl-idle-measurement). A row's `owner` already
+/// counts only verified claims ([`plan`]); inheritance additionally
+/// requires the tab to hold exactly that one pane row, the owner to
+/// own no other row, and the claim to be unique — the record's own
+/// seat pane, or its viewer tab with the pane provably running its
+/// view ([`viewer_pane_is_view`]). Splits, duplicate claims,
+/// unclaimed, duplicate-labelled and orphan rows inherit nothing.
+#[must_use]
+pub fn tab_idle_owners(rows: &[Value], claims: &[IdleClaim]) -> Vec<Option<String>> {
+    let mut tab_rows: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut owner_rows: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        *tab_rows
+            .entry((
+                row["workspace_id"].as_str().unwrap_or_default().to_owned(),
+                row["tab_id"].as_str().unwrap_or_default().to_owned(),
+            ))
+            .or_default() += 1;
+        if let Some(owner) = row["owner"].as_str() {
+            *owner_rows.entry(owner.to_owned()).or_default() += 1;
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let pane = row["pane_id"].as_str()?;
+            let tab = row["tab_id"].as_str().unwrap_or_default();
+            let workspace = row["workspace_id"].as_str().unwrap_or_default();
+            let owner = row["owner"].as_str()?;
+            if tab_rows.get(&(workspace.to_owned(), tab.to_owned())) != Some(&1)
+                || owner_rows.get(owner) != Some(&1)
+            {
+                return None;
+            }
+            let claim = claims.iter().find(|claim| claim.name == owner)?;
+            let seat = claim.pane_id.as_deref() == Some(pane)
+                && claims
+                    .iter()
+                    .filter(|other| other.pane_id.as_deref() == Some(pane))
+                    .count()
+                    == 1;
+            let viewer = claim.pane_id.as_deref() != Some(pane)
+                && claim.viewer_tab_id.as_deref() == Some(tab)
+                && claims
+                    .iter()
+                    .filter(|other| other.viewer_tab_id.as_deref() == Some(tab))
+                    .count()
+                    == 1
+                && viewer_pane_is_view(
+                    &PaneFacts {
+                        pane_id: pane.to_owned(),
+                        tab_id: tab.to_owned(),
+                        workspace_id: workspace.to_owned(),
+                        label: None,
+                        idle_shell: false,
+                        composer_text: false,
+                        foreground: row["foreground"].as_str().unwrap_or_default().to_owned(),
+                        cwd: String::new(),
+                        terminal_id: None,
+                    },
+                    owner,
+                );
+            (seat || viewer).then(|| owner.to_owned())
+        })
+        .collect()
+}
+
+/// Write the four idle fields on every listing row (#2990): a joined
+/// agent measurement with a turn end wins whole (its `idle_seconds`
+/// may be null while working); otherwise the bare-shell or orphan clock keeps its
+/// seconds under source `bare-shell` or `orphan`, with null turn-end
+/// fields, so it can never be read as agent idle. Rows with neither
+/// carry explicit nulls.
+pub fn apply_tab_idle(
+    rows: &mut [Value],
+    owners: &[Option<String>],
+    measurements: &BTreeMap<String, Measurement>,
+) {
+    for (row, owner) in rows.iter_mut().zip(owners) {
+        let legacy = row["idle_seconds"].as_f64();
+        if let Some(measurement) = owner
+            .as_ref()
+            .and_then(|owner| measurements.get(owner))
+            .filter(|measurement| measurement.last_turn_end_at.is_some())
+        {
+            measurement.apply_to(row);
+            continue;
+        }
+        row["last_turn_end_at"] = Value::Null;
+        row["last_turn_end_outcome"] = Value::Null;
+        row["idle_seconds"] = json!(legacy);
+        row["idle_source"] = json!(match legacy {
+            Some(_) if row["pane_id"].is_null() => "orphan",
+            Some(_) => "bare-shell",
+            None => "unknown",
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2707,5 +2821,90 @@ mod tests {
         let mut changed = tab;
         changed.report = Ok(report("w1", 1, None));
         assert!(recheck_close_dead_named_tab("w1:t9", "w1", "lane", &changed).is_err());
+    }
+
+    #[test]
+    fn only_a_verified_single_row_owner_inherits_the_agent_clock() {
+        // #2990: seat and proven viewer inherit; a split, a duplicate
+        // pane claim, an unclaimed duplicate label and an orphan do
+        // not, and legacy clocks keep their own sources.
+        let row =
+            |tab: &str, pane: Option<&str>, owner: Option<&str>, fg: &str, idle: Option<f64>| {
+                json!({"workspace_id": "w1", "tab_id": tab, "pane_id": pane,
+                   "label": owner.unwrap_or("worker"), "owner": owner,
+                   "foreground": fg, "idle_seconds": idle, "verdict": "keep"})
+            };
+        let mut rows = vec![
+            row("w1:t1", Some("w1:p1"), Some("worker"), "muse", Some(9.0)),
+            row(
+                "w1:t2",
+                Some("w1:p2"),
+                Some("headless"),
+                "agentctl console headless",
+                None,
+            ),
+            row("w1:t3", Some("w1:p3"), Some("split"), "muse", None),
+            row("w1:t3", Some("w1:p4"), None, "bash", Some(30.0)),
+            row("w1:t4", Some("w1:p5"), Some("dup"), "muse", None),
+            row("w1:t5", Some("w1:p6"), None, "bash", Some(40.0)),
+            row("w1:t6", None, Some("headless"), "", Some(50.0)),
+        ];
+        let claim = |name: &str, pane: Option<&str>, viewer: Option<&str>| IdleClaim {
+            name: name.into(),
+            pane_id: pane.map(str::to_owned),
+            viewer_tab_id: viewer.map(str::to_owned),
+        };
+        let claims = vec![
+            claim("worker", Some("w1:p1"), None),
+            claim("headless", None, Some("w1:t2")),
+            claim("split", Some("w1:p3"), None),
+            claim("dup", Some("w1:p5"), None),
+            claim("other", Some("w1:p5"), None),
+        ];
+        // The orphan names headless too, so its owner owns two rows:
+        // neither inherits. Drop it to prove the viewer, then check it.
+        let owners = tab_idle_owners(&rows[..6], &claims);
+        assert_eq!(
+            owners,
+            vec![
+                Some("worker".to_owned()),
+                Some("headless".to_owned()),
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+        let measured = |source: &str| Measurement {
+            last_turn_end_at: Some(400.0),
+            last_turn_end_outcome: Some("completed".into()),
+            idle_seconds: Some(600.0),
+            idle_source: Some(source.into()),
+            ends: Vec::new(),
+        };
+        let measurements = BTreeMap::from([
+            ("worker".to_owned(), measured("transcript")),
+            ("headless".to_owned(), measured("headless-events")),
+            ("split".to_owned(), measured("transcript")),
+        ]);
+        let mut owners = owners;
+        owners.push(None);
+        apply_tab_idle(&mut rows, &owners, &measurements);
+        assert_eq!(rows[0]["idle_seconds"], 600.0);
+        assert_eq!(rows[0]["idle_source"], "transcript");
+        assert_eq!(rows[1]["idle_source"], "headless-events");
+        for row in &rows[2..7] {
+            assert!(row["last_turn_end_at"].is_null(), "{row}");
+            assert!(row["last_turn_end_outcome"].is_null());
+        }
+        assert!(rows[2]["idle_seconds"].is_null() && rows[2]["idle_source"] == "unknown");
+        assert_eq!(rows[3]["idle_source"], "bare-shell");
+        assert_eq!(rows[5]["idle_seconds"], 40.0);
+        assert_eq!(rows[5]["idle_source"], "bare-shell");
+        assert_eq!(rows[6]["idle_seconds"], 50.0);
+        assert_eq!(rows[6]["idle_source"], "orphan");
+        // Whole-listing join: the orphan's owner claim blocks the viewer.
+        assert_eq!(tab_idle_owners(&rows, &claims)[1], None);
+        assert_eq!(tab_idle_owners(&rows, &claims)[6], None);
     }
 }

@@ -32,6 +32,7 @@ pub mod goal_command;
 pub mod harness;
 pub mod harness_tui;
 pub mod headless;
+pub mod idle;
 pub(crate) mod inbox;
 pub mod kill_pid;
 pub mod landing_queue;
