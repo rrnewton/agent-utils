@@ -3970,18 +3970,12 @@ def _adoption(harness: Harness, report: Report) -> None:
     # The successor starts sessionless (a start reporting the
     # archived-owned session refuses at launch recording), then its
     # pane reports session-1 for the bind's live proof.
-    for root in (case.python_root, case.rust_root):
-        state = _state(root)
-        state["sessionless"] = True
-        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    _change(case, {"sessionless": True})
     _pair(harness, report, case, "primary/adopt/successor", (
         "start", "successor", "--cwd", "<ROOT>", "--workspace-id", "w1",
         "--harness", "codex", *common,
     ))
-    for root in (case.python_root, case.rust_root):
-        state = _state(root)
-        state["sessionless"] = False
-        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    _change(case, {"sessionless": False})
     python, _ = _pair(harness, report, case, "primary/adopt/transfer",
                       ("bind-session", "successor", "session-1", *common))
     transferred = _json(python)
