@@ -387,7 +387,18 @@ saved, or no recorded unit lost; 1 a recorded unit was lost.
 agentctl services turnover --report
 agentctl services turnover --from ~/team/agent-utils --dry-run
 agentctl services turnover --from ~/team/agent-utils
+agentctl services turnover --global-only --from ~/team/agent-utils
+agentctl services turnover --global-only --adopt-unknown-global --from ~/team/agent-utils
 ```
+
+`--global-only` (#2997 services-global-only-adopt) moves only the global
+binary. It discovers no units and runs no notify or tab gardening. It holds
+the refresh lock, honours `ROOT/global.pin`, refuses a known-ahead or diverged
+commit, and makes a current binary a no-op. A binary reporting no commit
+needs separate `--adopt-unknown-global` consent. Its first `--version` line
+must name `agentctl`; its previous target or file backup and SHA-256 are
+recorded under `ROOT/global-backups` before the atomic move, commit check,
+and automatic rollback. Report and dry-run write nothing.
 
 Turnover is the host-wide form of refresh (schema
 `agentctl-services-turnover/v1`): it discovers every user unit running an

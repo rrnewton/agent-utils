@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-06 (Dec 6-12)
 
 **agentctl**
+- `agentctl services turnover --global-only` moves only the global binary, with `--adopt-unknown-global` as separate consent for a binary reporting no commit (#2997 services-global-only-adopt).
 - `agentctl set-model NAME MODEL --live` changes an idle local Muse pane without restart and updates its record only after Muse's answer and footer prove the switch; unproved harnesses and AgentCloud refuse by name (#2988 agentctl-live-model-change).
 - agentctl 0.2.0: agents and Herdr tabs order by the owner policy — lead coordinator and liaison seats, then coordinators (agents with direct reports) by transitive report count, then workers pinned to a live chat thread, then other workers (#2950 agentctl-tab-ordering-policy).
 

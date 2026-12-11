@@ -1191,6 +1191,12 @@ struct ServicesTurnover {
     /// Run `systemctl --user daemon-reload` where a unit-file move needs one (the one-time move to link form, a changed command, or NeedDaemonReload=yes). Without it (the default) such a unit is skipped unchanged and named, and the rest move: use it only in a window where a reload is safe on this host
     #[arg(long)]
     allow_reload: bool,
+    /// Move only the global agentctl binary (#2997 services-global-only-adopt): discover no units, run no notify calls, and garden no tabs; the refresh lock, ROOT/global.pin, verified snapshot, backup, commit check, and automatic rollback still apply
+    #[arg(long)]
+    global_only: bool,
+    /// Explicit consent to adopt a global binary whose --version names agentctl but no commit; only with --global-only. Its previous target or file backup and SHA-256 are recorded under ROOT/global-backups
+    #[arg(long, requires = "global_only")]
+    adopt_unknown_global: bool,
     /// Print the report as JSON (schema agentctl-services-turnover/v1) instead of text
     #[arg(long)]
     json: bool,
@@ -5089,6 +5095,8 @@ fn run_services(registry: &Path, value: Services) -> Result<i32, Failure> {
                 global_binary,
                 interrupted: None,
                 allow_reload: turnover.allow_reload,
+                global_only: turnover.global_only,
+                adopt_unknown_global: turnover.adopt_unknown_global,
             };
             if !options.report_only && !options.dry_run {
                 let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

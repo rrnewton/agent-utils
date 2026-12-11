@@ -335,14 +335,8 @@ pub fn build(host: &dyn Host, options: &snapshot::BuildOptions) -> Result<Value,
     }))
 }
 
-/// Run `services refresh` while holding `ROOT/refresh.lock`.
-pub fn refresh(
-    host: &dyn Host,
-    tables: &dyn OptionTables,
-    registry: &Path,
-    root: &Path,
-    options: &refresh::RefreshOptions,
-) -> Result<refresh::RefreshReport, String> {
+/// Hold `ROOT/refresh.lock` for one applying services run.
+pub(crate) fn refresh_lock(root: &Path) -> Result<agent_queue::fsio::HeldLock, String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -356,17 +350,30 @@ pub fn refresh(
         .mode(0o600)
         .open(&lock_path)
         .map_err(|error| format!("{}: {error}", lock_path.display()))?;
-    if !options.dry_run {
-        lock.try_lock_exclusive().map_err(|_| {
-            format!(
-                "another services refresh holds {}; wait for it to finish",
-                lock_path.display()
-            )
-        })?;
+    lock.try_lock_exclusive().map_err(|_| {
+        format!(
+            "another services refresh holds {}; wait for it to finish",
+            lock_path.display()
+        )
+    })?;
+    Ok(agent_queue::fsio::HeldLock::new(lock))
+}
+
+/// Run `services refresh` while holding `ROOT/refresh.lock`.
+pub fn refresh(
+    host: &dyn Host,
+    tables: &dyn OptionTables,
+    registry: &Path,
+    root: &Path,
+    options: &refresh::RefreshOptions,
+) -> Result<refresh::RefreshReport, String> {
+    let _lock = if options.dry_run {
+        None
+    } else {
+        let lock = refresh_lock(root)?;
         refresh::reap_check_units(host);
-    }
-    // Unlocked explicitly when this returns (#1032); unlocking a file never locked is harmless.
-    let _lock = agent_queue::fsio::HeldLock::new(lock);
+        Some(lock)
+    };
     let (services, unreadable) = discover::discover(host, tables, registry)?;
     let mut report = refresh::refresh(host, &services, options)?;
     for (unit, error) in &unreadable {

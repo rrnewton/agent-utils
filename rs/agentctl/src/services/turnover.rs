@@ -75,6 +75,10 @@ pub struct TurnoverOptions {
     /// unattended host-wide turnover skips such a unit by name (fail closed) and moves the
     /// rest; an operator turns it on for a migration window.
     pub allow_reload: bool,
+    /// Move only the global binary; discover no units (#2997).
+    pub global_only: bool,
+    /// Explicit consent to adopt a global binary reporting no commit.
+    pub adopt_unknown_global: bool,
 }
 
 /// The designed notify identity for timer-driven turnover runs (#1220):
@@ -871,6 +875,185 @@ fn decide(
     }
 }
 
+/// Global-only turnover (#2997): no discovery, units, notify, or gardening.
+fn global_only_turnover(
+    host: &dyn Host,
+    options: &TurnoverOptions,
+    candidate: String,
+) -> Result<TurnoverReport, String> {
+    let global = options.global_binary.as_deref().ok_or_else(|| {
+        "--global-only needs a global binary; do not pass an empty --global-binary".to_owned()
+    })?;
+    let applying = !options.report_only && !options.dry_run;
+    let _lock = applying
+        .then(|| super::refresh_lock(&options.root))
+        .transpose()?;
+    let pin_path = options.root.join("global.pin");
+    let pin = pin_reason(host, &pin_path)?;
+    let running = host.binary_commit(global);
+    let paths: Vec<String> = affecting_paths(Kind::Bridge)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut changed = Vec::new();
+    let (mut decision, mut detail) = if let Some(reason) = &pin {
+        (Decision::Pinned, format!("pinned: {reason}"))
+    } else if let Some(running) = running.as_deref() {
+        if running == candidate {
+            (Decision::Unchanged, "current; no-op".to_owned())
+        } else {
+            match change_test(&options.checkout, running, &candidate, &paths) {
+                Some((paths, true)) => {
+                    changed = paths;
+                    (
+                        Decision::Ahead,
+                        "the running commit is ahead of the candidate; refusing a downgrade"
+                            .to_owned(),
+                    )
+                }
+                Some((paths, false)) => {
+                    changed = paths;
+                    let descends = git(
+                        &options.checkout,
+                        &[
+                            "merge-base".to_owned(),
+                            "--is-ancestor".to_owned(),
+                            running.to_owned(),
+                            candidate.clone(),
+                        ],
+                    )
+                    .is_ok_and(|(code, _)| code == 0);
+                    if descends {
+                        (Decision::Refresh, String::new())
+                    } else {
+                        (
+                            Decision::Unknown,
+                            "the running and candidate commits have diverged; refusing".to_owned(),
+                        )
+                    }
+                }
+                None => (
+                    Decision::Unknown,
+                    format!(
+                        "commits {running} and {candidate} cannot be compared in {}",
+                        options.checkout.display()
+                    ),
+                ),
+            }
+        }
+    } else if !options.adopt_unknown_global {
+        (
+            Decision::Unknown,
+            "the binary reports no commit; pass --adopt-unknown-global to adopt it explicitly"
+                .to_owned(),
+        )
+    } else {
+        let first = host
+            .binary_version(global)
+            .and_then(|version| version.lines().next().map(str::to_owned))
+            .unwrap_or_default();
+        if first.split_whitespace().next() == Some("agentctl") {
+            (
+                Decision::Refresh,
+                "adopting an unknown agentctl binary by explicit consent".to_owned(),
+            )
+        } else {
+            (
+                Decision::Unknown,
+                format!("the first --version line does not name agentctl: {first:?}"),
+            )
+        }
+    };
+    let mut notes = vec!["global-only: no units were discovered".to_owned()];
+    let mut exit_code = match decision {
+        Decision::Refresh if options.report_only => 74,
+        Decision::Ahead | Decision::Unknown => 75,
+        _ => 0,
+    };
+    if applying && decision == Decision::Refresh {
+        let (snapshot, _built) = snapshot::build(
+            host,
+            &BuildOptions {
+                root: options.root.clone(),
+                checkout: options.checkout.clone(),
+                revision: options.revision.clone(),
+                cargo: options.cargo.clone(),
+                work_dir: options.work_dir.clone(),
+                keep_work: options.keep_work,
+            },
+        )?;
+        if snapshot.commit != candidate {
+            return Err(format!(
+                "the built snapshot is {} but turnover decided against {candidate}",
+                snapshot.commit
+            ));
+        }
+        if let Some(reason) = pin_reason(host, &pin_path)? {
+            decision = Decision::Pinned;
+            detail = format!("pinned: {reason}");
+            notes.push("global binary pinned at its turn; skipped untouched".to_owned());
+        } else {
+            let sha256 = host
+                .file_sha256(global)
+                .ok_or_else(|| format!("global binary {} cannot be hashed", global.display()))?;
+            let backups = options.root.join("global-backups");
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&backups)
+                .map_err(|error| format!("{}: {error}", backups.display()))?;
+            let identity = backups.join(format!(
+                "identity-{}-{}.json",
+                &candidate[..12],
+                &sha256[..sha256.len().min(12)]
+            ));
+            let document = json!({
+                "global": global,
+                "symlink_target": fs::read_link(global).ok(),
+                "sha256": sha256,
+                "version": host.binary_version(global),
+                "running_commit": running,
+                "candidate_commit": candidate,
+            });
+            write_private(&identity, format!("{document}\n").as_bytes(), 0o600)?;
+            notes.push(format!("global identity backup: {}", identity.display()));
+            match move_global_binary(host, options, &snapshot, &candidate) {
+                Ok(moved) => notes.push(format!("global binary: {moved}")),
+                Err(error) => {
+                    notes.push(format!("global binary: {error}"));
+                    exit_code = 1;
+                }
+            }
+        }
+    }
+    let row = Row {
+        kind_label: "global".to_owned(),
+        registry: None,
+        unit: global.display().to_string(),
+        binary: global.to_path_buf(),
+        running,
+        changed_paths: changed,
+        decision,
+        detail,
+        pin_checked: vec![pin_path.clone()],
+        pin_path: pin.map(|_| pin_path),
+        service: None,
+    };
+    Ok(render(
+        candidate,
+        &[],
+        Some(&row),
+        &[],
+        &[],
+        &notes,
+        &[],
+        "",
+        &[],
+        options,
+        exit_code,
+    ))
+}
+
 /// Run `services turnover` (or its report / dry run).
 pub fn turnover(
     host: &dyn Host,
@@ -878,6 +1061,12 @@ pub fn turnover(
     options: &TurnoverOptions,
 ) -> Result<TurnoverReport, String> {
     let candidate = snapshot::resolve_commit(&options.checkout, &options.revision)?;
+    if options.global_only {
+        return global_only_turnover(host, options, candidate);
+    }
+    if options.adopt_unknown_global {
+        return Err("--adopt-unknown-global needs --global-only".to_owned());
+    }
     let (services, unreadable) = discover::discover_all(host, tables)?;
     // Pins are read for every registry in play before anything is decided,
     // so a malformed pin refuses the whole run untouched.

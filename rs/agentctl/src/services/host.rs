@@ -64,6 +64,10 @@ pub trait Host {
     /// The commit an agentctl binary reports on `--version`; `None` when it names none or does
     /// not run.
     fn binary_commit(&self, binary: &Path) -> Option<String>;
+    /// The full `--version` output of a binary; `None` when it does not run.
+    fn binary_version(&self, _binary: &Path) -> Option<String> {
+        None
+    }
     /// The SHA-256 of a file, in lowercase hexadecimal.
     fn file_sha256(&self, path: &Path) -> Option<String>;
     /// Read a small file.
@@ -331,13 +335,20 @@ impl Host for SystemHost {
     }
 
     fn binary_commit(&self, binary: &Path) -> Option<String> {
+        parse_version_commit(&self.binary_version(binary)?)
+    }
+
+    fn binary_version(&self, binary: &Path) -> Option<String> {
         let output = Command::new(binary)
             .arg("--version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .ok()?;
-        parse_version_commit(&String::from_utf8_lossy(&output.stdout))
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn file_sha256(&self, path: &Path) -> Option<String> {

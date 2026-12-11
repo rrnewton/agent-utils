@@ -69,6 +69,8 @@ struct Fake {
     /// `chat health` says DOWN.
     bridge_down: Cell<bool>,
     commits: RefCell<BTreeMap<PathBuf, String>>,
+    versions: RefCell<BTreeMap<PathBuf, String>>,
+    discovery_calls: Cell<usize>,
     next_pid: Cell<u32>,
     clock: Cell<SystemTime>,
     drop_in_dir: PathBuf,
@@ -150,6 +152,8 @@ impl Fake {
             sticky: Cell::new(false),
             bridge_down: Cell::new(false),
             commits: RefCell::default(),
+            versions: RefCell::default(),
+            discovery_calls: Cell::new(0),
             next_pid: Cell::new(100),
             clock: Cell::new(UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
             drop_in_dir,
@@ -320,6 +324,7 @@ impl Fake {
 
 impl Host for Fake {
     fn service_units(&self) -> Result<Vec<String>, String> {
+        self.discovery_calls.set(self.discovery_calls.get() + 1);
         Ok(self.units.borrow().keys().cloned().collect())
     }
 
@@ -524,6 +529,22 @@ impl Host for Fake {
         if let Some(commit) = self.commits.borrow().get(binary) {
             return Some(commit.clone());
         }
+        if let Ok(target) = fs::read_link(binary) {
+            if let Some(commit) = self.commits.borrow().get(&target) {
+                return Some(commit.clone());
+            }
+        }
+        if !binary.to_string_lossy().contains("/snapshots/") {
+            if let Ok(bytes) = fs::read(binary) {
+                let known = self.commits.borrow();
+                if let Some((_, commit)) = known
+                    .iter()
+                    .find(|(path, _)| fs::read(path).is_ok_and(|other| other == bytes))
+                {
+                    return Some(commit.clone());
+                }
+            }
+        }
         // A link-form unit's binary runs through its services link (#2441).
         let binary = if binary.to_string_lossy().contains("/links/") {
             resolve_links(binary)
@@ -544,6 +565,14 @@ impl Host for Fake {
                     .to_owned(),
             )
         })
+    }
+
+    fn binary_version(&self, binary: &Path) -> Option<String> {
+        if let Some(version) = self.versions.borrow().get(binary) {
+            return Some(version.clone());
+        }
+        self.binary_commit(binary)
+            .map(|commit| format!("agentctl 0.2.0\ncommit {commit}\n"))
     }
 
     fn file_sha256(&self, path: &Path) -> Option<String> {
@@ -2169,6 +2198,8 @@ fn turnover_options(world: &World, checkout: PathBuf) -> TurnoverOptions {
         global_binary: None,
         interrupted: None,
         allow_reload: false,
+        global_only: false,
+        adopt_unknown_global: false,
     }
 }
 
@@ -2717,6 +2748,148 @@ fn fabricate_candidate_snapshot(world: &World, new: &str) -> PathBuf {
     destination
 }
 
+fn global_only_options(world: &World, checkout: PathBuf, global: PathBuf) -> TurnoverOptions {
+    let mut options = turnover_options(world, checkout);
+    options.report_only = false;
+    options.global_binary = Some(global);
+    options.global_only = true;
+    options.notify = Some(vec!["notify".to_owned()]);
+    options
+}
+
+#[test]
+fn global_only_adopts_an_unknown_symlink_without_discovery() {
+    let world = world();
+    let (checkout, _old, new) = turnover_checkout(&world._temporary.0);
+    let destination = fabricate_candidate_snapshot(&world, &new);
+    let previous = world._temporary.0.join("agentctl-old-global");
+    fs::write(&previous, "unknown old binary\n").unwrap();
+    let global = world._temporary.0.join("global-agentctl");
+    std::os::unix::fs::symlink(&previous, &global).unwrap();
+    world
+        .fake
+        .versions
+        .borrow_mut()
+        .insert(global.clone(), "agentctl 0.1.0\n".to_owned());
+    let calls_before = world.fake.calls().len();
+    let mut options = global_only_options(&world, checkout, global.clone());
+    options.adopt_unknown_global = true;
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(
+        fs::read_link(&global).unwrap(),
+        destination.join(snapshot::AGENTCTL)
+    );
+    assert_eq!(world.fake.discovery_calls.get(), 0);
+    assert_eq!(world.fake.calls().len(), calls_before);
+    assert!(world.fake.notify_calls.borrow().is_empty());
+    let backups = fs::read_dir(world.root.join("global-backups"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let identity = fs::read_to_string(&backups[0]).unwrap();
+    assert!(
+        identity.contains(&previous.display().to_string()),
+        "{identity}"
+    );
+    assert!(identity.contains("fake-"), "{identity}");
+}
+
+#[test]
+fn global_only_backs_up_an_unknown_file() {
+    let world = world();
+    let (checkout, _old, new) = turnover_checkout(&world._temporary.0);
+    fabricate_candidate_snapshot(&world, &new);
+    let global = world._temporary.0.join("global-agentctl");
+    fs::write(&global, "unknown file binary\n").unwrap();
+    world
+        .fake
+        .versions
+        .borrow_mut()
+        .insert(global.clone(), "agentctl 0.1.0\n".to_owned());
+    let mut options = global_only_options(&world, checkout, global.clone());
+    options.adopt_unknown_global = true;
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(
+        fs::read_to_string(world.root.join("global-backups/agentctl-unknown")).unwrap(),
+        "unknown file binary\n"
+    );
+    assert_eq!(world.fake.discovery_calls.get(), 0);
+}
+
+#[test]
+fn global_only_refusals_current_and_dry_run_change_nothing() {
+    for case in [
+        "no-consent",
+        "pin",
+        "ahead",
+        "other",
+        "current",
+        "dry",
+        "report",
+    ] {
+        let world = world();
+        let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+        fabricate_candidate_snapshot(&world, &new);
+        let previous = world._temporary.0.join("agentctl-old-global");
+        fs::write(&previous, "old global binary\n").unwrap();
+        let global = world._temporary.0.join("global-agentctl");
+        std::os::unix::fs::symlink(&previous, &global).unwrap();
+        world.fake.versions.borrow_mut().insert(
+            global.clone(),
+            if case == "other" {
+                "other-tool 1.0\n".to_owned()
+            } else {
+                "agentctl 0.1.0\n".to_owned()
+            },
+        );
+        let mut options = global_only_options(&world, checkout, global.clone());
+        options.adopt_unknown_global = case != "no-consent";
+        match case {
+            "pin" => {
+                fs::create_dir_all(&world.root).unwrap();
+                fs::write(world.root.join("global.pin"), "held\n").unwrap();
+            }
+            "ahead" => {
+                options.revision = old;
+                world
+                    .fake
+                    .commits
+                    .borrow_mut()
+                    .insert(global.clone(), new.clone());
+            }
+            "current" => {
+                world
+                    .fake
+                    .commits
+                    .borrow_mut()
+                    .insert(global.clone(), new.clone());
+            }
+            "dry" => options.dry_run = true,
+            "report" => options.report_only = true,
+            _ => {}
+        }
+        let report = turnover(&world.fake, &Tables, &options).unwrap();
+        assert_eq!(
+            fs::read_link(&global).unwrap(),
+            previous,
+            "{case}: {}",
+            report.text
+        );
+        assert_eq!(world.fake.discovery_calls.get(), 0, "{case}");
+        assert!(!world.root.join("global-backups").exists(), "{case}");
+        let expected = match case {
+            "pin" | "current" | "dry" => 0,
+            "report" => 74,
+            _ => 75,
+        };
+        assert_eq!(report.exit_code, expected, "{case}: {}", report.text);
+    }
+}
+
 #[test]
 fn turnover_skips_a_unit_pinned_after_planning() {
     // #2120: the pin is written after planning, while the turnover is
@@ -2948,6 +3121,8 @@ fn turnover_expands_percent_h_in_execstart_and_honours_the_pin_it_finds() {
         global_binary: None,
         interrupted: None,
         allow_reload: false,
+        global_only: false,
+        adopt_unknown_global: false,
     };
     let report = turnover(&fake, &Tables, &options).unwrap();
     let rows = report.document["services"].as_array().unwrap();
