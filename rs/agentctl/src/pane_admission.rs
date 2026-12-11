@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn no_new_path_types_into_a_pane_outside_the_admission_funnel() {
         // Every prompt typed into a TUI must reach `admit` (or the
-        // PaneAdmission lock in tui_prompts::answer). Direct terminal
+        // PaneAdmission lock in tui_prompts::answer or live_model). Direct terminal
         // input is allowed only in the transport and in the admitted
         // strategy bodies; a new call site anywhere else fails here.
         const ALLOWED: &[&str] = &[
@@ -272,6 +272,7 @@ mod tests {
             "unknown_harness.rs", // unknown strategy (admitted closure)
             "subagents.rs",       // GuardedInput transport + admitted callers
             "tui_prompts.rs",     // answer() holds PaneAdmission
+            "live_model.rs",      // set-model --live holds PaneAdmission
             "stale_composer.rs",  // deterministic sweep keys, not prompts
             "pane_admission.rs",
         ];
