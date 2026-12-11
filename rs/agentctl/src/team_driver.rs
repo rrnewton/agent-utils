@@ -2265,6 +2265,14 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
                 if pins.reason_for(unit).is_some() {
                     return Ok(refused("unit held by turnover pin"));
                 }
+                // A bridge whose provider refused its configuration as
+                // non-retryable: chat run would refuse anyway, and starting it
+                // would only report a start that did not happen.
+                if let Some(refusal) =
+                    crate::restore::unit_provider_fatal(self.host, &self.registry, unit)
+                {
+                    return Ok(refused(&refusal));
+                }
                 if unit.starts_with("agentctl-bridge-") {
                     let coordinator = manifest["coordinator"].as_str().unwrap_or_default();
                     let live = !coordinator.is_empty()

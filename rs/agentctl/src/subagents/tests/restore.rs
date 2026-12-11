@@ -278,6 +278,7 @@ fn restore_remounts_first_revives_then_starts_units_and_is_idempotent() {
         "",
         "wrkslots: mounted lane.img at /slots/lane\n",
     );
+    host.answer("-p ExecStart", 0, "ExecStart=\n", "");
     let config = config(&fixture, None);
     let registry = fixture.root.join("registry");
     let report = restore(
@@ -310,6 +311,7 @@ fn restore_remounts_first_revives_then_starts_units_and_is_idempotent() {
         host.commands(),
         [
             "/opt/wrkslots image status",
+            "systemctl --user show bridge.service --timestamp=unix -p ExecStart",
             "systemctl --user reset-failed bridge.service",
             "systemctl --user start bridge.service",
         ]
@@ -336,7 +338,7 @@ fn restore_remounts_first_revives_then_starts_units_and_is_idempotent() {
     assert_eq!(again["report"], report["report"], "{again}");
     assert_eq!(
         host.commands().len(),
-        3,
+        4,
         "a completed boot runs nothing again"
     );
 
@@ -1848,6 +1850,7 @@ fn watch_reports_a_failed_unit_it_cannot_start() {
     let host = ScriptedHost::new();
     host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
     host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
+    host.answer("-p ExecStart", 0, "ExecStart=\n", "");
     host.answer(
         "start bridge.service",
         1,
@@ -1877,6 +1880,133 @@ fn watch_reports_a_failed_unit_it_cannot_start() {
     assert!(host
         .commands()
         .contains(&"systemctl --user reset-failed bridge.service".to_owned()));
+}
+
+#[test]
+fn watch_and_restore_never_start_a_bridge_whose_provider_refused_its_configuration() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // The system loop, not the process one: the bridge exits nonzero on a
+    // non-retryable refusal, systemd restarts it, and the watch's reset-failed
+    // flushed the start limit that would have stopped that. The latch the bridge
+    // left in its state is what both restarters now read.
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let config = config(&fixture, None);
+    let state = fixture.root.join("bridge-state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let configuration = state.join("bridge.json");
+    fs::write(&configuration, "{\"gateway\":true}\n").unwrap();
+    fs::set_permissions(&configuration, fs::Permissions::from_mode(0o600)).unwrap();
+    crate::chat_runtime::record_provider_fatal(
+        &state,
+        "non-retryable provider failure: gateway_refused: Discord closed the gateway \
+         with 4014 (disallowed intents)",
+    )
+    .unwrap();
+    // A transient unit's effective command, shell wrapper and all: no unit file and
+    // no start limit to read, only what systemctl show answers.
+    let exec_start = format!(
+        "ExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c exec /opt/bin/agentctl \
+         --registry {} chat run --bridge-state {} 2>>/tmp/bridge.log ; \
+         ignore_errors=no ; }}\n",
+        registry.display(),
+        state.display()
+    );
+    let watch = WatchOptions {
+        interval: Duration::from_secs(60),
+        once: true,
+        check_only: false,
+        wrkslots: None,
+        state_dir: None,
+        queue_stale: Duration::from_secs(600),
+    };
+    let host = ScriptedHost::new();
+    let pass = |host: &ScriptedHost| {
+        watch_once(
+            &fixture.client,
+            &registry,
+            host,
+            &config,
+            &watch,
+            &mut Default::default(),
+            &mut Default::default(),
+        )
+        .into_iter()
+        .find(|row| row["check"] == "unit")
+        .unwrap()
+    };
+    host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
+    host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
+    host.answer("-p ExecStart", 0, &exec_start, "");
+    let unit = pass(&host);
+    assert_eq!(unit["ok"], false, "{unit}");
+    assert_eq!(unit["provider_fatal"], true, "{unit}");
+    assert!(unit["repair"].is_null(), "{unit}");
+    let detail = unit["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("4014")
+            && detail.contains("not started")
+            && detail.contains(&format!(
+                "delete {}",
+                state.join("provider-fatal.json").display()
+            )),
+        "{detail}"
+    );
+    assert!(
+        !host.commands().iter().any(|command| {
+            command.contains("reset-failed") || command.contains(" start bridge.service")
+        }),
+        "neither reset-failed nor start: {:?}",
+        host.commands()
+    );
+
+    // A changed bridge.json is tried once: the ordinary repair, start limit and all.
+    let mut text = fs::read_to_string(&configuration).unwrap();
+    text.push('\n');
+    fs::write(&configuration, text).unwrap();
+    host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
+    host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
+    host.answer("-p ExecStart", 0, &exec_start, "");
+    host.answer("show bridge.service", 0, "ActiveState=active\n", "");
+    let unit = pass(&host);
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert!(
+        host.commands()
+            .contains(&"systemctl --user reset-failed bridge.service".to_owned())
+            && host
+                .commands()
+                .contains(&"systemctl --user start bridge.service".to_owned()),
+        "{:?}",
+        host.commands()
+    );
+
+    // And a boot is not a fix: relatched for the file as it now stands, restore
+    // reports the unit skipped instead of starting it into the same refusal.
+    crate::chat_runtime::record_provider_fatal(
+        &state,
+        "non-retryable provider failure: gateway_refused: 4014",
+    )
+    .unwrap();
+    let host = ScriptedHost::new();
+    host.answer("-p ExecStart", 0, &exec_start, "");
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert_eq!(report["units"][0]["action"], "skipped", "{report}");
+    assert_eq!(report["units"][0]["provider_fatal"], true, "{report}");
+    assert!(
+        report["units"][0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("4014")),
+        "{report}"
+    );
+    assert!(
+        !host.commands().iter().any(|command| {
+            command.contains("reset-failed") || command.contains(" start bridge.service")
+        }),
+        "{:?}",
+        host.commands()
+    );
 }
 
 #[test]
@@ -1987,6 +2117,7 @@ fn watch_tells_a_live_coordinator_once_an_hour_about_what_it_could_not_repair() 
     for _ in 0..2 {
         host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
         host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
+        host.answer("-p ExecStart", 0, "ExecStart=\n", "");
         host.answer("start bridge.service", 1, "", "Job failed\n");
         host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
     }

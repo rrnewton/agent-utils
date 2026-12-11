@@ -1,7 +1,8 @@
 //! Bounded operator diagnostics.
 //!
-//! The bridge discards a plugin's stderr, so both executables can append diagnostics to an
-//! operator-chosen private file. Lines never contain message text, tokens or credentials: callers
+//! A plugin's stderr reaches the bridge log, but both executables can instead append
+//! diagnostics to an operator-chosen private file, keeping them separate and rotated. Lines
+//! never contain message text, tokens or credentials: callers
 //! log identifiers, exit statuses and bounded error codes only. The file is rotated to `<path>.1`
 //! once it exceeds 1 MiB, so at most about 2 MiB are kept.
 

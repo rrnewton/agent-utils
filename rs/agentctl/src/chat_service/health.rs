@@ -657,6 +657,13 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
         }
         problems.degraded.push(line);
     }
+    // A non-retryable provider failure latched in the state: no restarter will
+    // start the provider, so this is down with the recovery named, not a degraded
+    // subscription a restart might heal. One failure is below provider-health's
+    // alarm threshold, which is why the latch is read here in its own right.
+    if let Some(refusal) = status["provider_fatal"]["refusal"].as_str() {
+        problems.down.push(refusal.to_owned());
+    }
     for (field, label) in [
         ("subscription_down", "the chat subscription is down"),
         ("send_path_down", "the reply send path is down"),
@@ -2034,6 +2041,23 @@ mod tests {
         let health = assess(observed, options());
         assert_eq!(health.verdict, "down");
         assert!(health.text.contains("NOT ALIVE"));
+
+        // One non-retryable refusal, below the provider-health alarm threshold:
+        // the latch alone makes it down, with the recovery.
+        let mut observed = healthy();
+        observed.runner = None;
+        observed.status["provider_fatal"] = json!({
+            "refusal": "the chat provider refused this configuration and will not be \
+                        started again (/s/provider-fatal.json): 4014; delete \
+                        /s/provider-fatal.json",
+        });
+        let health = assess(observed, options());
+        assert_eq!(health.verdict, "down");
+        assert!(
+            health.text.contains("4014") && health.text.contains("delete /s/provider-fatal.json"),
+            "{}",
+            health.text
+        );
     }
 
     #[test]

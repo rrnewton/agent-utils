@@ -1213,10 +1213,17 @@ where
     let (pidfd_receiver, pidfd_sender) = socket_pair_cloexec()?;
     let pidfd_receiver_raw = pidfd_receiver.as_raw_fd();
     let pidfd_sender_raw = pidfd_sender.as_raw_fd();
+    // The protocol is the two dedicated pipes alone, so standard error carries no frames:
+    // inherit the host's, and a plugin's operator diagnostics (`gateway stopped`, a poll
+    // failure) land in the host log instead of /dev/null. No forwarding pipe or thread is
+    // needed, so no thread here waits for an EOF a surviving descendant could withhold;
+    // the sink and its volume are the host's, as they are for its own log lines. The
+    // supervisor cloned above closed its own descriptor 2 with the rest, but this child is
+    // spawned by the host, and `send_own_pidfd` closes only its handshake descriptors.
     command
         .stdin(Stdio::from(File::from(stdin_reader)))
         .stdout(Stdio::from(File::from(stdout_writer)))
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .process_group(libc::pid_t::try_from(process_id).expect("supervisor pid fits pid_t"));
     // SAFETY: the callback performs only raw close/pidfd_open/sendmsg syscalls and returns before
     // the standard launcher execs the plugin. It creates identity authority for this exact child,
@@ -2229,7 +2236,16 @@ struct CleanupBarrier {
 }
 
 impl ProcessPluginChild {
-    /// Spawn a command with piped protocol streams, null stderr, and a private process group.
+    /// Spawn a command with piped protocol streams, inherited stderr, and a private process
+    /// group.
+    ///
+    /// Standard input and output are dedicated protocol pipes, so nothing a command writes to
+    /// standard error can reach the protocol; it goes to the host's own standard error instead,
+    /// where a bridge log records it. The host therefore owns that sink: give it a file, a
+    /// terminal, or a pipe something drains, and expect a command's diagnostics there,
+    /// unbounded and unprefixed by this crate. A caller that wants the bytes itself, or none of
+    /// them, replaces descriptor 2 in a `pre_exec` hook, which runs after these streams are
+    /// installed.
     ///
     /// # Errors
     ///
@@ -4116,6 +4132,7 @@ mod tests {
     const SIGNAL_MASK_HELPER_ENV: &str = "CHAT_SUBSCRIPTION_SIGNAL_MASK_HELPER";
     const KILLED_HOST_MARKER_ENV: &str = "CHAT_SUBSCRIPTION_KILLED_HOST_MARKER";
     const TRANSFER_FAILURE_HELPER_ENV: &str = "CHAT_SUBSCRIPTION_TRANSFER_FAILURE_HELPER";
+    const STDERR_HELPER_ENV: &str = "CHAT_SUBSCRIPTION_STDERR_HELPER";
 
     extern "C" fn inherited_signal_handler(_signal: libc::c_int) {
         // SAFETY: _exit is async-signal-safe. Reaching this handler in the sentinel is the failure
@@ -4851,6 +4868,56 @@ mod tests {
             .expect("shut down descriptor regression fixture");
         drop(child);
         assert_eq!(registry.counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn plugin_stderr_reaches_host_stderr_without_touching_protocol_stdout() {
+        if std::env::var_os(STDERR_HELPER_ENV).is_some() {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                "printf 'protocol-only-bytes'; printf 'plugin-diagnostic-bytes\\n' >&2",
+            ]);
+            let mut child =
+                ProcessPluginChild::spawn(command).expect("spawn stderr fixture plugin");
+            let (mut reader, writer) = child.take_transport().expect("take protocol streams");
+            drop(writer);
+            let mut protocol = Vec::new();
+            reader
+                .read_to_end(&mut protocol)
+                .expect("read protocol stdout to EOF");
+            assert_eq!(protocol, b"protocol-only-bytes");
+            assert!(child
+                .shutdown(Duration::from_secs(2))
+                .expect("shut down stderr fixture")
+                .success());
+            return;
+        }
+
+        // Inherit is only observable from a host whose own descriptor 2 is a capture pipe, so
+        // rerun this test as that host, as the other isolated helpers here do.
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--exact",
+                "process::tests::plugin_stderr_reaches_host_stderr_without_touching_protocol_stdout",
+                "--nocapture",
+            ])
+            .env(STDERR_HELPER_ENV, "1")
+            .output()
+            .expect("run isolated stderr helper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "stderr helper failed:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains("plugin-diagnostic-bytes"),
+            "plugin diagnostic did not reach the host stderr:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(!stdout.contains("plugin-diagnostic-bytes"), "{stdout}");
+        assert!(!stdout.contains("protocol-only-bytes"), "{stdout}");
+        assert!(!stderr.contains("protocol-only-bytes"), "{stderr}");
     }
 
     #[test]

@@ -116,6 +116,28 @@ Guards:
   `GUILD_MESSAGES` and `MESSAGE_CONTENT`. If Discord refuses the privileged
   intent (close code 4014), or the token (4004), the subscription fails with
   `gateway_refused` instead of running on a misconfigured bot.
+- **A refused configuration is not retried.** Every non-retryable failure
+  above, the held lock and a bad token file included, ends the bridge once.
+  The bridge writes `provider-fatal.json` in its state directory.
+  That file holds the reason and a hash of `bridge.json`.
+  A later `chat run` reads it before it contacts Discord.
+  It then stops cleanly, so `Restart=on-failure` does not restart it.
+  This holds for an installed unit, a drop-in, and a transient unit.
+  It also holds when a unit has no start limit.
+  The watch and restore read the same file for a unit they can recognise.
+  They report the reason, and they run no `reset-failed` or `start`.
+  `chat health` and `chat status` name the latch too.
+
+  To recover, fix the cause first.
+  A changed `bridge.json` is then tried once.
+  Some fixes change no byte of that file.
+  These include the portal intent with the same token.
+  They also include a repaired token file, a released lock, and new code.
+  For those, delete `provider-fatal.json` in the bridge state.
+  Then start the bridge.
+  Each edit earns one trial, so a wrong fix costs at most one IDENTIFY.
+  A unit with `Restart=always` still starts the process again.
+  The process refuses each time, and it sends no IDENTIFY.
 - **Zombie connections.** An unacknowledged heartbeat ends the connection,
   which then resumes.
 

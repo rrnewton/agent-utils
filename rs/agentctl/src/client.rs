@@ -1219,8 +1219,9 @@ impl CapturedProcess {
     #[cfg(target_os = "linux")]
     fn spawn(mut command: Command) -> io::Result<Self> {
         let (stderr, stderr_writer) = pipe_cloexec()?;
-        // ProcessPluginChild deliberately sends a protocol plugin's stderr to /dev/null. Herdr is
-        // an ordinary control command, so restore this private capture pipe after Command has
+        // ProcessPluginChild inherits the host stderr, where a protocol plugin's diagnostics
+        // belong. Herdr is an ordinary control command whose stderr this caller must capture
+        // under a bound, so install this private capture pipe after Command has
         // installed its standard descriptors but before exec. The captured OwnedFd keeps the
         // writer live in the pre-exec child and O_CLOEXEC closes the extra copy on successful exec.
         unsafe {

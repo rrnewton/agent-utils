@@ -168,11 +168,13 @@ Resume the run only after you can name the cause in the report.
   ID appears in a log, an argument list, a screenshot, or evidence.
   Do not publish that evidence. Reset the token or delete the webhook
   first, then find how the copy was made.
-- **Repeated reconnects.** Three or more `gateway connection lost`
-  lines appear in 10 minutes outside the planned cut in Item 15.
+- **Repeated reconnects.** Three or more reconnect lines appear in
+  10 minutes outside the planned cut in Item 15.
+  Count `gateway connection lost` and `gateway reconnecting` lines
+  together, one count per line.
   Or the bridge or plugin exits and returns without you starting it.
-  One lost connection inside a timing window makes that window
-  inconclusive, because a reconnect can ring the doorbell itself.
+  One such line inside a timing window makes that window inconclusive,
+  because a reconnect can ring the doorbell itself.
 
 ### How to prove push, not a poll
 
@@ -917,27 +919,49 @@ Do not turn the intent off on this main test bot.
 
   Post nothing in `#bridge-4014`.
   Watch that log from the second terminal.
-  If the bridge does not exit on the refusal, stop it cleanly as soon
-  as the refusal appears.
+  Record the time the refusal line appears.
+  Do not stop the bridge when that line appears, unless a global stop
+  condition fires.
+  A fatal Gateway result does not ring the doorbell.
+  So the driver may not see it until its next heartbeat check.
+  That can be up to about 30 seconds in this setup.
+  Wait a full 90 seconds from the refusal line.
+  In that time, the bridge must exit by itself with `gateway_refused`.
+  If no refusal line appears within 90 seconds of the start, that is
+  a failure too.
+  Only after the full wait, stop a bridge that is still running cleanly
+  by hand.
+  That manual stop is a failure, not the expected end of this item.
   Start it no second time, whatever the result.
   Then start the main bridge again and wait 2 minutes.
   Record its session summary, so Item 18 begins with it running.
 - [ ] **Exact expected:** Discord closes the Gateway with code 4014.
   The plugin log says the Gateway stopped as a configuration failure.
   It names 4014 and the Message Content privileged intent.
-  The subscription fails with `gateway_refused`.
+  Within 90 seconds of that line, the bridge exits by itself.
+  The subscription fails with `gateway_refused`, with no manual stop.
   The bridge does not settle into quiet REST polling on a wrong setup.
   The throwaway session summary shows one IDENTIFY, the refused one.
+  There is no repeated IDENTIFY beyond that one in the wait or after it.
   Two or more is the IDENTIFY-jump stop condition.
   Nothing is posted, reacted to, or delivered in any channel.
   The main bridge then runs again on its own state and log.
   Its session summary follows the usual restart rule.
-  After the test, delete the throwaway application and its token file.
+  After the test, delete the throwaway application.
+  Keep its `0600` token file until Item 25, so that scan can include it.
 - [ ] **Evidence:** Throwaway application, bot, and channel IDs.
   Save its configuration, with secrets absent, and its whole log.
+  Save the start, refusal, and exit times and the exit status.
+  State whether a manual stop was needed.
   Save a screenshot of the intent being off, with no token shown.
   Save its session summary before you delete the state.
   Save the main session summaries from before and after the item.
+
+This foreground item does not test watch or systemd.
+Nothing here can restart the bridge, so it cannot show a restart loop.
+A separate deployment test must show that a fatal configuration does
+not loop under watch or systemd.
+Do not report that result from this item.
 
 For Items 18 and 19, bulk posts come from the unlisted listen webhook.
 They have no mention, so each one logs as not admitted.
@@ -1137,15 +1161,17 @@ Item 24 configures that channel and times what then happens.
 - [ ] **Exact expected:** A 429 that fails a poll logs `poll failed`.
   That log line also names `rate_limited`.
   It states a next-poll wait of at least 60 seconds in this run.
-  But a doorbell ring resets the scheduled poll to now.
-  So another poll attempt may come sooner than that stated wait.
-  Another `poll failed` line may come with it.
-  That attempt makes no Discord REST contact during `retry_after`.
-  The plugin transport holds every REST call until that wait ends.
-  It refuses the call locally as `rate_limited`, with `(not sent)`.
-  If `retry_after` is shorter than 60 seconds, the hold ends first.
-  A ring after the hold may then poll Discord before 60 seconds pass.
-  The hold covers the plugin REST transport only.
+  The wait is `poll_seconds` or `retry_after`, whichever is longer.
+  So a `retry_after` under 60 seconds does not shorten it.
+  The deadline runs from the poll failure.
+  A doorbell ring does not pull the next poll before that deadline.
+  No plugin poll before the deadline is normal, ring or no ring.
+  So a second `poll failed` line in that window is a failure.
+  An early `(not sent)` poll line in that window is a failure too.
+  `(not sent)` may be the first failure itself.
+  That happens when an earlier call left a local transport hold in force.
+  It is not the expected result of an early retry after the backoff.
+  The backoff covers plugin polls only.
   The Gateway can stay connected during it.
   The outbound helper is another process, with its own transport.
   The subscription stays alive and later posts still arrive once.
@@ -1156,7 +1182,14 @@ Item 24 configures that channel and times what then happens.
   If no log or response names a 429, mark the live case inconclusive.
   The deterministic 429 and bucket-header cases stay in the fake tests.
 - [ ] **Evidence:** The exact log or helper response lines and their times.
-  Keep any early `(not sent)` poll lines with the first 429 line.
+  For a bridge poll failure, save the stated wait and the deadline.
+  Save any post known to have rung the doorbell in that window.
+  Save its time, and when that post was admitted, if it was.
+  Save the time of the first later poll line too.
+  Keep any later poll line before the deadline as failure evidence.
+  Do not file it as an expected early retry.
+  If no ring is known in the window, say that case was not exercised.
+  If the log gives no usable times, the timing is inconclusive.
   Save the `retry_after` value if one was shown.
   Save the number of helper requests you sent.
   State plainly if no live bridge 429 was observed.
@@ -1352,48 +1385,63 @@ slower than polling mode, not faster.
 - [ ] **Setup:** The main bridge is running again.
   All of `$TEST_DIR` is in scope: every log, state, ledger, and the
   evidence, including Items 17 and 24.
-  The token file itself is not evidence.
-- [ ] **Action:** Scan for the token without typing it.
-  This script reads the token file itself.
-  It prints only matching paths:
+  The token files themselves are not evidence.
+  If Item 17 ran, its token file is still present for this scan.
+- [ ] **Action:** Scan for both tokens without typing either one.
+  The command names the main token file and the Item 17 token file.
+  If Item 17 did not run, remove its argument and record that.
+  If it ran but the file was deleted early, that part is inconclusive.
+  Do not drop the argument and call the throwaway token scanned.
+  This script reads the token files itself.
+  It skips those files and prints only paths:
 
   ```bash
-  python3 - "$TEST_DIR/token" "$TEST_DIR" <<'PY'
+  python3 - "$TEST_DIR" "$TEST_DIR/token" "$TEST_DIR/4014/token" <<'PY'
   import pathlib, sys
-  token_file = pathlib.Path(sys.argv[1])
-  lines = token_file.read_text().splitlines()
-  token = next(x.split("=", 1)[1].strip() for x in lines
-               if x.startswith("DISCORD_BOT_TOKEN=")).encode()
+  root = pathlib.Path(sys.argv[1])
+  token_files = [pathlib.Path(name) for name in sys.argv[2:]]
+  tokens = []
+  for token_file in token_files:
+      lines = token_file.read_text().splitlines()
+      token = next(x.split("=", 1)[1].strip() for x in lines
+                   if x.startswith("DISCORD_BOT_TOKEN=")).encode()
+      if not token:
+          raise SystemExit(f"empty token in {token_file}")
+      tokens.append((token_file, token))
   hits = []
-  for name in sys.argv[2:]:
-      root = pathlib.Path(name)
-      paths = [root] if root.is_file() else root.rglob("*")
-      for path in paths:
-          if path.is_file() and path != token_file:
-              try:
-                  if token in path.read_bytes():
-                      hits.append(str(path))
-              except OSError:
-                  pass
+  paths = [root] if root.is_file() else root.rglob("*")
+  for path in paths:
+      if path.is_file() and path not in token_files:
+          try:
+              data = path.read_bytes()
+          except OSError:
+              continue
+          hits.extend(f"{token_file}: {path}"
+                      for token_file, token in tokens if token in data)
   for path in pathlib.Path("/proc").glob("[0-9]*/cmdline"):
       try:
-          if token in path.read_bytes():
-              hits.append(str(path))
+          data = path.read_bytes()
       except OSError:
-          pass
+          continue
+      hits.extend(f"{token_file}: {path}"
+                  for token_file, token in tokens if token in data)
   print("token matches:", hits)
   PY
   ```
 
   Run it while the main bridge is still running.
   Then check the evidence by eye for webhook URLs and session IDs.
+  After a clean scan, delete the Item 17 token file.
   Stop the main bridge cleanly when the run is done.
 - [ ] **Exact expected:** `token matches: []`.
-  No argument list, log, state file, ledger, or evidence file holds the token.
+  No argument list, log, state file, ledger, or evidence file holds
+  either token.
   No evidence file holds a webhook URL or a Gateway session ID.
   If a match appears, do not publish the evidence.
-  Reset that bot token, then find how the copy was made.
+  Reset the named bot token if that bot still exists.
+  Then find how the copy was made.
 - [ ] **Evidence:** The scan command with paths only, and its one output line.
+  State whether both token files were included.
   Do not save a matching file until the secret has been removed.
 
 ### Report form
@@ -1426,8 +1474,8 @@ Name any global stop condition that fired, in that item's row.
 | 17 close code 4014 | | throwaway IDENTIFY count |
 | 18 gap under 100 | | counts, missing, duplicates |
 | 19 gap over 100 | | oldest or newest; missing ranges |
-| 20 archived while down | known loss | |
-| 21 edit, delete, reaction, unconfigured DM | observed unsupported | |
+| 20 archived while down | | archived and channel markers |
+| 21 edit, delete, reaction, unconfigured DM | | marker outcomes |
 | 22 rate limit 429 | | live, or inconclusive |
 | 23 cursor, SIGKILL, and lock | | duplicates; lock outcome |
 | 24 configured DM sweep | | delay in seconds; early, or not |
