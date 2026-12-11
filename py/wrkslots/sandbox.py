@@ -983,6 +983,20 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
                 "WRKSLOTS_SLOT_REPRESENTATION": view.representation,
             }
         )
+    # A dirty parent environment must never wrap this box's builds or
+    # point them at a stale store (#2946): drop every inherited
+    # RUSTC_WRAPPER/KACHE_* unconditionally -- kache off, storeless,
+    # daemon inactive, no cache root and coordinator boxes included --
+    # then set exactly the configured values when kache is active.
+    # settings.env below is applied last, so configuration.sandbox.env
+    # (and a per-run --env, merged into it) may still re-add a wrapper
+    # deliberately; inheritance alone may not.
+    for key in [
+        name
+        for name in environment
+        if name == "RUSTC_WRAPPER" or name.startswith("KACHE_")
+    ]:
+        environment.pop(key, None)
     if not view.coordinator and view.build_cache_root is not None:
         environment["CARGO_TARGET_DIR"] = str(view.build_cache_root / "cargo")
         environment["WRKSLOTS_BUILD_CACHE_ROOT"] = str(view.build_cache_root)

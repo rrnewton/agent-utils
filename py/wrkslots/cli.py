@@ -636,6 +636,8 @@ _ISOLATED_HISTORY_ENV: Mapping[str, str] = {
     "GIT_GRAFT_FILE": "/dev/null",
 }
 CONFIG_NAME = ".wrkslots.yml"
+#: The shared kache daemon unit when kache_daemon_unit is absent (#2946).
+DEFAULT_KACHE_DAEMON_UNIT = "kache-engine-449.service"
 # Configuration keys that may be absent. Absent is a meaning, not a default to
 # be materialised: no `max_active_slots` key means allocation is uncapped.
 OPTIONAL_CONFIG_KEYS = frozenset(
@@ -655,6 +657,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "build_cache_root",
         "kache",
         "kache_store",
+        "kache_daemon_unit",
         "post_provision_hooks",
         "identity",
         "harness_repo",
@@ -820,10 +823,13 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "Shared kache compiler cache for slot builds (#2946): 'opt-in' exports "
         "RUSTC_WRAPPER with KACHE_RUSTC_PATH_NORMALIZE=0, KACHE_CC_PATH_NORMALIZE=0 and "
         "KACHE_BUILD_SCRIPT_CACHE=0, plus KACHE_CACHE_DIR, KACHE_CONFIG and "
-        "KACHE_RUNTIME_DIR derived from kache_store, while the kache-engine-449 daemon "
-        "unit is active (an inactive daemon, or no kache_store, means uncached builds: "
-        "the default store is never used silently); absent or 'off' never wraps rustc. "
-        "Toggling kache on a slot requires clean-caches first (cargo does not rebuild "
+        "KACHE_RUNTIME_DIR derived from kache_store, while the kache daemon unit "
+        "(kache_daemon_unit) is active (an inactive daemon, or no kache_store, means "
+        "uncached builds: the default store is never used silently); absent or 'off' "
+        "never wraps rustc. Inherited RUSTC_WRAPPER and KACHE_* variables are never "
+        "forwarded into a box; configuration.sandbox.env is applied last and may set "
+        "one deliberately. Toggling kache on a slot requires clean-caches first (cargo "
+        "does not rebuild "
         "on wrapper changes). List the key in ignorable_keys."
     ),
     "kache_store": (
@@ -831,9 +837,19 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "active, slot builds export KACHE_CACHE_DIR=<store>, "
         "KACHE_CONFIG=<store>/kache.toml and KACHE_RUNTIME_DIR=<store>/run. A leading "
         "~ and $USER or $HOME are expanded; a relative path is relative to the project "
-        "root. Absent or 'none' means no store, so opt-in builds stay uncached rather "
-        "than using kache's default store. List the key in ignorable_keys so an older "
-        "wrkslots ignores it instead of refusing."
+        "root. The store must not be empty, /, the home directory, the project root, or "
+        "an ancestor of the project, control or slot roots, and while the daemon is "
+        "active it must already exist as a directory: its custody setup creates it, and "
+        "wrkslots refuses rather than creating or binding a missing store. Absent or "
+        "'none' means no store, so opt-in builds stay uncached rather than using kache's "
+        "default store. List the key in ignorable_keys so an older wrkslots ignores it "
+        "instead of refusing."
+    ),
+    "kache_daemon_unit": (
+        "systemd user unit serving the shared kache store (#2946), a .service unit "
+        "name; kache applies only while it is active. Absent means "
+        "kache-engine-449.service. List the key in ignorable_keys so an older wrkslots "
+        "ignores it instead of refusing."
     ),
     "repo_cache_globs": "Per-repository cache globs: repository name to a list of globs.",
     "post_provision_hooks": (
@@ -1806,6 +1822,8 @@ class Config:
     #: Shared kache store directory (#2946); None (absent or "none")
     #: means opt-in builds stay uncached, never kache's default store.
     kache_store: Path | None = None
+    #: systemd user unit serving the shared kache store (#2946).
+    kache_daemon_unit: str = DEFAULT_KACHE_DAEMON_UNIT
     post_provision_hooks: tuple[str, ...] = ()
     #: Per hook, parallel to ``post_provision_hooks``: the slot types it runs
     #: in, or None for every type (#1122).
@@ -6182,7 +6200,8 @@ def _config_from_raw(
         build_cache_root=_parse_build_cache_root(raw, root)[0],
         build_cache_root_off=_parse_build_cache_root(raw, root)[1],
         kache=_parse_kache(raw),
-        kache_store=_parse_kache_store(raw, root),
+        kache_store=_parse_kache_store(raw, root, control, worktrees),
+        kache_daemon_unit=_parse_kache_daemon_unit(raw),
         slot_representation=_parse_slot_representation(raw),
         image_settings=_parse_image_settings(raw),
         sandbox_settings=_parse_sandbox_settings(raw),
@@ -6383,13 +6402,13 @@ def _slot_buck_out_root(config: "Config", slot: str) -> Path | None:
 KACHE_MODE_MARKER = ".wrkslots-kache-mode"
 
 
-def _kache_daemon_active() -> bool:
+def _kache_daemon_active(unit: str) -> bool:
     """Whether the shared kache daemon unit is active (its custody unit
     owns start/stop; wrkslots never starts a daemon, #2946)."""
 
     try:
         proc = subprocess.run(
-            ["systemctl", "--user", "is-active", "--quiet", "kache-engine-449.service"],
+            ["systemctl", "--user", "is-active", "--quiet", unit],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,
@@ -6412,17 +6431,42 @@ def _active_kache_store(config: "Config") -> Path | None:
     The full predicate in one place: opted in, a configured store, and
     the daemon active. Without a store there is no wrapper at all, so
     a build never falls silently to kache's default store instead of
-    the shared one the daemon serves."""
+    the shared one the daemon serves.
+
+    A would-be-active store that is missing (or not a directory)
+    refuses by name rather than degrading: the daemon claims to serve
+    it, so silently building uncached -- or letting the wrapper
+    create it, or binding it writable blindly -- would hide broken
+    custody. The store is created by the daemon's custody setup, not
+    wrkslots. An inactive daemon touches no store at all and keeps
+    the documented uncached fallback."""
 
     if config.kache != "opt-in" or config.kache_store is None:
         return None
-    return config.kache_store if _kache_daemon_active() else None
+    if not _kache_daemon_active(config.kache_daemon_unit):
+        return None
+    if not config.kache_store.is_dir():
+        raise StateError(
+            f"configuration.kache_store {config.kache_store} does not exist or is "
+            f"not a directory, but the kache daemon unit "
+            f"{config.kache_daemon_unit} is active; the daemon's custody setup "
+            "creates the store, and wrkslots will not create or bind a missing one"
+        )
+    return config.kache_store
 
 
 def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
     """Build cache environment for one slot's builds (#2946): the
     per-slot cargo target root, plus the shared kache wrapper when the
-    project opted in, a store is configured and the daemon is active."""
+    project opted in, a store is configured and the daemon is active.
+
+    An overlay, not a child environment: a key's absence here removes
+    nothing from an inherited environment. No production caller merges
+    this dict into ``os.environ``; the one child-environment site,
+    ``sandbox.child_environment``, pops every inherited
+    ``RUSTC_WRAPPER``/``KACHE_*`` before setting the configured values
+    (or none), and any future merge of this overlay must do the same.
+    """
 
     root = _slot_build_cache_root(config, slot)
     if root is None:
@@ -6497,11 +6541,59 @@ def _parse_build_cache_root(
     return _parse_cache_path(raw, "build_cache_root", root)
 
 
-def _parse_kache_store(raw: Mapping[str, object], root: Path) -> Path | None:
-    """The shared kache store (#2946), parsed as build_cache_root is;
-    absent or "none" is no store."""
+def _lexical_absolute(path: Path) -> str:
+    """``path`` lexically normalised (``..``/``.`` collapsed, symlinks
+    not resolved), with a leading ``//`` folded to ``/`` as the Rust
+    edition's ``normpath_absolute`` does."""
 
-    return _parse_cache_path(raw, "kache_store", root)[0]
+    normalized = os.path.normpath(str(path))
+    return "/" + normalized.lstrip("/") if normalized.startswith("/") else normalized
+
+
+def _parse_kache_store(
+    raw: Mapping[str, object], root: Path, control: Path, worktrees: Path
+) -> Path | None:
+    """The shared kache store (#2946), parsed as build_cache_root is;
+    absent or "none" is no store.
+
+    An active store is bound writable into every slot box, so refuse
+    a store that would hand the box more than a cache: empty, ``/``,
+    the home directory, the project root, or any ancestor of the
+    project, control or slot (worktrees) roots -- compared lexically
+    after normalisation, so ``stores/../..`` and ``~`` are caught
+    too. A store *inside* one of those roots stays allowed: it
+    exposes only itself."""
+
+    if raw.get("kache_store") == "":
+        raise StateError("configuration.kache_store must not be empty")
+    store = _parse_cache_path(raw, "kache_store", root)[0]
+    if store is None:
+        return None
+    candidate = _lexical_absolute(store)
+    for target in (root, control, worktrees, Path.home()):
+        guarded = _lexical_absolute(target)
+        if candidate == "/" or guarded == candidate or guarded.startswith(candidate + "/"):
+            raise StateError(
+                "configuration.kache_store must not be /, the home directory, the "
+                "project root, or an ancestor of the project, control or slot "
+                f"roots: {store}"
+            )
+    return store
+
+
+_KACHE_DAEMON_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9._@-]+\.service$")
+
+
+def _parse_kache_daemon_unit(raw: Mapping[str, object]) -> str:
+    value = raw.get("kache_daemon_unit")
+    if value is None:
+        return DEFAULT_KACHE_DAEMON_UNIT
+    text = _as_str(value, "configuration.kache_daemon_unit")
+    if not _KACHE_DAEMON_UNIT_PATTERN.fullmatch(text):
+        raise StateError(
+            f"configuration.kache_daemon_unit must be a .service unit name: {text}"
+        )
+    return text
 
 
 def _parse_kache(raw: Mapping[str, object]) -> str:

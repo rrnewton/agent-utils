@@ -1102,12 +1102,19 @@ other cache.
 With `kache: "opt-in"` and a `kache_store` path in the configuration, slot builds also export
 `RUSTC_WRAPPER=kache` with `KACHE_RUSTC_PATH_NORMALIZE=0`, `KACHE_CC_PATH_NORMALIZE=0`,
 `KACHE_BUILD_SCRIPT_CACHE=0`, `KACHE_CACHE_DIR=<store>`, `KACHE_CONFIG=<store>/kache.toml` and
-`KACHE_RUNTIME_DIR=<store>/run` while the shared kache daemon unit is active. An inactive daemon,
-or no `kache_store`, means uncached builds — the wrapper is never exported without the store it
-must use, so a build cannot fall silently to kache's default store — and wrkslots never starts a
-daemon. `kache_store` expands a leading `~` and `$USER` or `$HOME`, resolves a relative path
-against the project root, and accepts `"none"` for no store; list `kache` and `kache_store` in
-`ignorable_keys` so an older wrkslots ignores them instead of refusing. One kache store is shared
+`KACHE_RUNTIME_DIR=<store>/run` while the shared kache daemon unit is active (`kache_daemon_unit`,
+default `kache-engine-449.service`). An inactive daemon, or no `kache_store`, means uncached
+builds — the wrapper is never exported without the store it must use, so a build cannot fall
+silently to kache's default store — and wrkslots never starts a daemon. Inherited `RUSTC_WRAPPER`
+and `KACHE_*` variables are never forwarded into a box, so a dirty parent environment cannot wrap
+a build or point it at a stale store; `sandbox.env` is applied last and may set one deliberately.
+`kache_store` expands a leading `~` and `$USER` or `$HOME`, resolves a relative path against the
+project root, and accepts `"none"` for no store. It must not be empty, `/`, the home directory,
+the project root, or an ancestor of the project, control or slot roots (an active store is bound
+writable into every slot box), and while the daemon is active it must already exist as a
+directory: the daemon's custody setup creates it, and wrkslots refuses rather than creating or
+binding a missing store. List `kache`, `kache_store` and `kache_daemon_unit` in `ignorable_keys`
+so an older wrkslots ignores them instead of refusing. One kache store is shared
 per filesystem, so compiled artifacts deduplicate across slots while each slot keeps its own
 target root. Toggling kache on a populated root refuses by name, because cargo does not rebuild
 on a wrapper change: run `clean-caches --only <slot>` first.

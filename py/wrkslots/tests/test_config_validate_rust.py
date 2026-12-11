@@ -258,6 +258,39 @@ def test_validate_config_kache_store_matches_python(tmp_path: Path) -> None:
     ):
         wrkslots_cli._load_config(str(bad), None)
 
+    # Bound writable into every slot box, so empty, /, home, the
+    # project and ancestors of project/control/slots refuse in both
+    # editions, however spelled (control is the worktrees dir here).
+    for name, value, fragment in (
+        ("empty", '""', "configuration.kache_store must not be empty"),
+        ("slash", '"/"', "must not be /, the home directory"),
+        ("guarded-home", '"~"', "must not be /, the home directory"),
+        ("dot", '"."', "must not be /, the home directory"),
+        ("parent", '"stores/../.."', "must not be /, the home directory"),
+        ("slots", "worktrees", "must not be /, the home directory"),
+    ):
+        guarded = _root(tmp_path / name, f"kache_store: {value}\n")
+        refused = _rust(guarded)
+        assert refused.returncode != 0, name
+        assert fragment in refused.stderr, refused.stderr
+        with pytest.raises(wrkslots_cli.StateError, match="kache_store"):
+            wrkslots_cli._load_config(str(guarded), None)
+
+    unit = _root(tmp_path / "unit", 'kache_daemon_unit: "kache-test.service"\n')
+    result = _rust(unit)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["kache_daemon_unit"] == "kache-test.service"
+    assert wrkslots_cli._load_config(str(unit), None).kache_daemon_unit == "kache-test.service"
+    assert wrkslots_cli._load_config(str(root), None).kache_daemon_unit == (
+        "kache-engine-449.service"
+    )
+    bad_unit = _root(tmp_path / "bad-unit", 'kache_daemon_unit: "../kache.service"\n')
+    refused = _rust(bad_unit)
+    assert refused.returncode != 0
+    assert "configuration.kache_daemon_unit must be a .service unit name" in refused.stderr
+    with pytest.raises(wrkslots_cli.StateError, match=r"kache_daemon_unit must be a \.service"):
+        wrkslots_cli._load_config(str(bad_unit), None)
+
 
 def test_validate_config_with_sections_matches_python(tmp_path: Path) -> None:
     root = _root(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -35,7 +37,30 @@ def _project_with_cache(tmp_path: Path, extra: str = "") -> tuple[Path, Path]:
 
 
 def _opt_in_with_store(tmp_path: Path) -> str:
+    # The daemon's custody setup creates the store; an active missing
+    # store refuses (#2946), so the fixture creates it too.
+    (tmp_path / "kache-store").mkdir(exist_ok=True)
     return f'kache: "opt-in"\nkache_store: "{tmp_path / "kache-store"}"\n'
+
+
+#: A parent environment already wrapping builds at a stale store.
+_DIRTY = {
+    "RUSTC_WRAPPER": "/stale/kache",
+    "KACHE_CACHE_DIR": "/stale/store",
+    "KACHE_CONFIG": "/stale/store/kache.toml",
+    "KACHE_RUNTIME_DIR": "/stale/store/run",
+    "KACHE_RUSTC_PATH_NORMALIZE": "1",
+    "KACHE_SOME_FUTURE_KNOB": "1",
+    "KEEP": "yes",
+}
+
+
+def _wrapper_vars(env: dict[str, str]) -> dict[str, str]:
+    return {
+        key: value
+        for key, value in env.items()
+        if key == "RUSTC_WRAPPER" or key.startswith("KACHE_")
+    }
 
 
 def _kache_vars(store: Path, wrapper: str) -> dict[str, str]:
@@ -108,9 +133,9 @@ def test_kache_opt_in_requires_daemon(
         "WRKSLOTS_BUILD_CACHE_ROOT": str(root),
         "WRKSLOTS_BUCK_OUT_ROOT": str(root / "buck-out"),
     }
-    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: False)
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda _unit: False)
     assert cli._slot_build_cache_env(config, "slot01") == plain
-    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda _unit: True)
     assert cli._slot_build_cache_env(config, "slot01") == {
         **plain,
         **_kache_vars(tmp_path / "kache-store", cli._kache_wrapper()),
@@ -127,7 +152,7 @@ def test_kache_opt_in_without_store_is_uncached(
     project, _base = _project_with_cache(tmp_path, extra='kache: "opt-in"\n')
     config = cli._load_config(str(project), "testhost")
     assert config.kache_store is None
-    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda _unit: True)
     env = cli._slot_build_cache_env(config, "slot01")
     assert "RUSTC_WRAPPER" not in env
     assert not any(key.startswith("KACHE_") for key in env)
@@ -147,7 +172,7 @@ def test_kache_store_is_a_writable_box_root(
     # the slot root; without a store only the slot root is writable.
     from wrkslots import imagecmd
 
-    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda _unit: True)
     project, _base = _project_with_cache(tmp_path, extra=_opt_in_with_store(tmp_path))
     config = cli._load_config(str(project), "testhost")
     root = cli._slot_build_cache_root(config, "slot01")
@@ -161,21 +186,122 @@ def test_kache_store_is_a_writable_box_root(
     assert imagecmd.slot_view(storeless, "slot01", "agent").writable == (root,)
 
 
+def test_missing_kache_store_refuses_at_the_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Through the real view builder (#2946): a configured store the
+    # daemon's custody setup never created is neither created nor
+    # bound writable blindly. Daemon inactive keeps the uncached
+    # fallback (no store touched, inherited wrapper popped); daemon
+    # active refuses by name; an existing directory gets the full
+    # environment and the writable root.
+    from wrkslots import imagecmd
+
+    store = tmp_path / "kache-store"
+    project, _base = _project_with_cache(
+        tmp_path,
+        extra=(
+            'kache: "opt-in"\n'
+            f'kache_store: "{store}"\n'
+            'kache_daemon_unit: "kache-test.service"\n'
+        ),
+    )
+    config = cli._load_config(str(project), "testhost")
+    assert config.kache_daemon_unit == "kache-test.service"
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    probed: list[str] = []
+
+    def daemon(active: bool) -> Callable[[str], bool]:
+        def probe(unit: str) -> bool:
+            probed.append(unit)
+            return active
+
+        return probe
+
+    monkeypatch.setattr(cli, "_kache_daemon_active", daemon(False))
+    view = imagecmd.slot_view(config, "slot01", "agent")
+    assert view.writable == (root,) and not view.kache
+    assert _wrapper_vars(
+        sandbox.child_environment(view, sandbox.SandboxSettings(), dict(_DIRTY))
+    ) == {}
+    monkeypatch.setattr(cli, "_kache_daemon_active", daemon(True))
+    with pytest.raises(cli.StateError, match="does not exist or is not a directory"):
+        imagecmd.slot_view(config, "slot01", "agent")
+    assert not store.exists(), "wrkslots must not create the store"
+    store.write_text("not a directory\n", encoding="utf-8")
+    with pytest.raises(cli.StateError, match="does not exist or is not a directory"):
+        imagecmd.slot_view(config, "slot01", "agent")
+    store.unlink()
+    store.mkdir()
+    (root / "cargo" / cli.KACHE_MODE_MARKER).unlink()
+    view = imagecmd.slot_view(config, "slot01", "agent")
+    assert view.writable == (root, store)
+    env = sandbox.child_environment(view, sandbox.SandboxSettings(), dict(_DIRTY))
+    assert _wrapper_vars(env) == _kache_vars(store, cli._kache_wrapper())
+    assert probed and set(probed) == {"kache-test.service"}
+
+
+def test_kache_daemon_unit_default_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert cli._parse_kache_daemon_unit({}) == "kache-engine-449.service"
+    assert (
+        cli._parse_kache_daemon_unit({"kache_daemon_unit": "kache@x-1.service"})
+        == "kache@x-1.service"
+    )
+    for bad in ("kache", ".service", "kache test.service", "../kache.service", 3):
+        with pytest.raises(cli.StateError, match=r"configuration\.kache_daemon_unit"):
+            cli._parse_kache_daemon_unit({"kache_daemon_unit": bad})
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert cli._kache_daemon_active("kache-test.service")
+    assert seen == [["systemctl", "--user", "is-active", "--quiet", "kache-test.service"]]
+
+
 def test_kache_store_parsing(tmp_path: Path) -> None:
     # build_cache_root's parsing exactly: ~ expansion, relative to the
     # project root, and 'none' for no store.
     root = tmp_path / "project"
-    assert cli._parse_kache_store({}, root) is None
-    assert cli._parse_kache_store({"kache_store": "none"}, root) is None
-    assert cli._parse_kache_store({"kache_store": "stores/kache"}, root) == (
+    guarded = (root, root / "control", root / "worktrees" / "slots")
+    assert cli._parse_kache_store({}, *guarded) is None
+    assert cli._parse_kache_store({"kache_store": "none"}, *guarded) is None
+    assert cli._parse_kache_store({"kache_store": "stores/kache"}, *guarded) == (
         root / "stores" / "kache"
     )
-    assert cli._parse_kache_store({"kache_store": "~/kache-store"}, root) == (
+    # Inside a guarded root exposes only the store itself: allowed.
+    assert cli._parse_kache_store({"kache_store": "control/kache"}, *guarded) == (
+        root / "control" / "kache"
+    )
+    assert cli._parse_kache_store({"kache_store": "~/kache-store"}, *guarded) == (
         Path.home() / "kache-store"
     )
-    assert cli._parse_kache_store({"kache_store": "/srv/kache"}, root) == Path("/srv/kache")
+    assert cli._parse_kache_store({"kache_store": "/srv/kache"}, *guarded) == Path("/srv/kache")
     with pytest.raises(cli.StateError, match=r"configuration\.kache_store must be a string"):
-        cli._parse_kache_store({"kache_store": 3}, root)
+        cli._parse_kache_store({"kache_store": 3}, *guarded)
+    with pytest.raises(cli.StateError, match=r"configuration\.kache_store must not be empty"):
+        cli._parse_kache_store({"kache_store": ""}, *guarded)
+    # Bound writable into every slot box, so a store that is /, home,
+    # the project, or an ancestor of project/control/slots refuses --
+    # lexically, however it is spelled.
+    for value in (
+        "/",
+        "~",
+        "$HOME",
+        "~/..",
+        ".",
+        str(root),
+        str(tmp_path),
+        "stores/../..",
+        "control",
+        "worktrees",
+        "worktrees/slots",
+    ):
+        with pytest.raises(cli.StateError, match="must not be /, the home directory"):
+            cli._parse_kache_store({"kache_store": value}, *guarded)
 
 
 def test_none_disables_derivation(tmp_path: Path) -> None:
@@ -204,12 +330,12 @@ def test_kache_mode_change_refuses(
 ) -> None:
     project, _base = _project_with_cache(tmp_path, extra=_opt_in_with_store(tmp_path))
     config = cli._load_config(str(project), "testhost")
-    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda _unit: True)
     cli._assert_kache_mode(config, "slot01")
     root = cli._slot_build_cache_root(config, "slot01")
     assert root is not None
     (root / "cargo" / "artifact").write_bytes(b"x")
-    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: False)
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda _unit: False)
     with pytest.raises(cli.StateError, match="clean-caches"):
         cli._assert_kache_mode(config, "slot01")
 
@@ -270,18 +396,42 @@ def test_child_environment_exports(tmp_path: Path) -> None:
         kache=True,
         kache_store=tmp_path / "kache-store",
     )
-    env = sandbox.child_environment(view, sandbox.SandboxSettings(), {})
+    (tmp_path / "kache-store").mkdir()
+    # A dirty parent: active kache replaces the stale values exactly,
+    # future KACHE_* knobs included, and keeps unrelated variables.
+    env = sandbox.child_environment(view, sandbox.SandboxSettings(), dict(_DIRTY))
     assert env["CARGO_TARGET_DIR"] == str(tmp_path / "targets" / "slot01" / "cargo")
-    assert {
-        key: value
-        for key, value in env.items()
-        if key == "RUSTC_WRAPPER" or key.startswith("KACHE_")
-    } == _kache_vars(tmp_path / "kache-store", "kache")
-    # A view claiming kache without a store exports no wrapper either.
-    storeless = dataclasses.replace(view, kache_store=None)
-    env = sandbox.child_environment(storeless, sandbox.SandboxSettings(), {})
-    assert "RUSTC_WRAPPER" not in env
-    assert not any(key.startswith("KACHE_") for key in env)
+    assert _wrapper_vars(env) == _kache_vars(tmp_path / "kache-store", "kache")
+    assert env["KEEP"] == "yes"
+    # Not active in any shape -- off, storeless opt-in, no cache root,
+    # coordinator box -- pops the inherited wrapper instead of merely
+    # not setting one. (Daemon-inactive never reaches a view with
+    # kache set; that path is covered through slot_view above.)
+    for inactive in (
+        dataclasses.replace(view, kache=False),
+        dataclasses.replace(view, kache_store=None),
+        dataclasses.replace(view, build_cache_root=None),
+        dataclasses.replace(view, coordinator=True),
+    ):
+        env = sandbox.child_environment(inactive, sandbox.SandboxSettings(), dict(_DIRTY))
+        assert _wrapper_vars(env) == {}, inactive
+        assert env["KEEP"] == "yes"
+    # Order, pinned: settings.env is applied last, so
+    # configuration.sandbox.env (and --env, merged into it) may re-add
+    # a wrapper deliberately even when kache is off, and override the
+    # configured one when it is on. Inheritance alone may not.
+    deliberate = sandbox.settings_from_obj(
+        {"env": {"RUSTC_WRAPPER": "my-wrapper", "KACHE_CACHE_DIR": "/deliberate"}}
+    )
+    off = dataclasses.replace(view, kache=False)
+    env = sandbox.child_environment(off, deliberate, dict(_DIRTY))
+    assert _wrapper_vars(env) == {
+        "RUSTC_WRAPPER": "my-wrapper",
+        "KACHE_CACHE_DIR": "/deliberate",
+    }
+    env = sandbox.child_environment(view, deliberate, dict(_DIRTY))
+    assert env["RUSTC_WRAPPER"] == "my-wrapper"
+    assert env["KACHE_CACHE_DIR"] == "/deliberate"
 
 
 def test_status_reports_root(tmp_path: Path) -> None:

@@ -31,7 +31,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 38] = [
+const OPTIONAL: [&str; 39] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -44,6 +44,7 @@ const OPTIONAL: [&str; 38] = [
     "build_cache_root",
     "kache",
     "kache_store",
+    "kache_daemon_unit",
     "layout",
     "cache_globs",
     "repo_cache_globs",
@@ -1745,9 +1746,67 @@ pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<St
     validate_cache_path(value, "build_cache_root", root)
 }
 
-/// The shared kache store (#2946), parsed as `build_cache_root` is.
-pub(crate) fn validate_kache_store(value: &Value, root: &Path) -> Result<String> {
-    validate_cache_path(value, "kache_store", root)
+/// The shared kache store (#2946), parsed as `build_cache_root` is;
+/// `"none"` is no store. An active store is bound writable into every
+/// slot box, so refuse a store that would hand the box more than a
+/// cache: empty, `/`, the home directory, the project root, or any
+/// ancestor of the project, control or slot (worktrees) roots --
+/// compared lexically after normalisation, so `stores/../..` and `~`
+/// are caught too. A store *inside* one of those roots stays allowed:
+/// it exposes only itself. Mirrors Python `_parse_kache_store`.
+pub(crate) fn validate_kache_store(
+    value: &Value,
+    root: &Path,
+    control: &Path,
+    worktrees: &Path,
+) -> Result<String> {
+    if value.as_str() == Some("") {
+        return Err("configuration.kache_store must not be empty".to_owned());
+    }
+    let store = validate_cache_path(value, "kache_store", root)?;
+    if store == "none" {
+        return Ok(store);
+    }
+    let candidate = normpath_absolute(&store);
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut targets = vec![
+        root.to_string_lossy().into_owned(),
+        control.to_string_lossy().into_owned(),
+        worktrees.to_string_lossy().into_owned(),
+    ];
+    if !home.is_empty() {
+        targets.push(home);
+    }
+    for target in &targets {
+        let guarded = normpath_absolute(target);
+        if candidate == "/" || guarded == candidate || guarded.starts_with(&format!("{candidate}/"))
+        {
+            return Err(format!(
+                "configuration.kache_store must not be /, the home directory, the project root, or an ancestor of the project, control or slot roots: {store}"
+            ));
+        }
+    }
+    Ok(store)
+}
+
+/// The systemd user unit serving the shared kache store (#2946): a
+/// plain `.service` unit name, mirroring Python
+/// `_parse_kache_daemon_unit` (absent keeps the default there; the
+/// Rust payload carries the key only when configured).
+pub(crate) fn validate_kache_daemon_unit(value: &Value) -> Result<String> {
+    let raw = as_str(value, "configuration.kache_daemon_unit")?;
+    let safe = raw
+        .strip_suffix(".service")
+        .is_some_and(|prefix| !prefix.is_empty())
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'));
+    if !safe {
+        return Err(format!(
+            "configuration.kache_daemon_unit must be a .service unit name: {raw}"
+        ));
+    }
+    Ok(raw.to_owned())
 }
 
 pub(crate) fn validate_kache(value: &Value) -> Result<String> {
@@ -1971,7 +2030,13 @@ pub(crate) fn load_config_with_sha(
     };
     let kache_store = match raw.get("kache_store") {
         None | Some(Value::Null) => None,
-        Some(value) => Some(json!(validate_kache_store(value, &root)?)),
+        Some(value) => Some(json!(validate_kache_store(
+            value, &root, &control, &worktrees
+        )?)),
+    };
+    let kache_daemon_unit = match raw.get("kache_daemon_unit") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_kache_daemon_unit(value)?)),
     };
     let cache_globs = match raw.get("cache_globs") {
         None => Vec::new(),
@@ -2235,6 +2300,12 @@ pub(crate) fn load_config_with_sha(
             .as_object_mut()
             .expect("config payload object")
             .insert("kache_store".to_owned(), value);
+    }
+    if let Some(value) = kache_daemon_unit {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("kache_daemon_unit".to_owned(), value);
     }
     Ok((payload, config_sha256))
 }

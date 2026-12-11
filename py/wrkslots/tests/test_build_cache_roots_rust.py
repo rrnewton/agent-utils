@@ -26,6 +26,8 @@ pytestmark = pytest.mark.ordinary_environment(
 def _project_with_cache(tmp_path: Path) -> tuple[Path, Path]:
     project, _repository, _remote = make_project(tmp_path)
     base = tmp_path / "targets"
+    # The daemon's custody setup creates the store (#2946).
+    (tmp_path / "kache-store").mkdir()
     config_path = project / ".wrkslots.yml"
     config_path.write_text(
         config_path.read_text(encoding="utf-8")

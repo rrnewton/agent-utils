@@ -2025,6 +2025,16 @@ pub(crate) fn child_environment(
             view.representation.clone(),
         );
     }
+    // A dirty parent environment must never wrap this box's builds
+    // or point them at a stale store (#2946): drop every inherited
+    // RUSTC_WRAPPER/KACHE_* unconditionally -- kache off, storeless,
+    // daemon inactive, no cache root and coordinator boxes included
+    // -- then set exactly the configured values when kache is
+    // active. settings.env below is applied last, so
+    // configuration.sandbox.env (and a per-run --env, merged into
+    // it) may still re-add a wrapper deliberately; inheritance
+    // alone may not.
+    environment.retain(|(name, _)| name != "RUSTC_WRAPPER" && !name.starts_with("KACHE_"));
     if !view.coordinator {
         if let Some(root) = &view.build_cache_root {
             env_set(
@@ -2505,14 +2515,17 @@ from wrkslots import sandbox
 case, base = sys.argv[1], Path(sys.argv[2])
 coordinator = case == "coordinator"
 extra = {}
-if case in ("kache-store", "kache-storeless"):
-    extra = {"build_cache_root": base / "targets" / "slot-a", "kache": True}
+if case in ("kache-store", "kache-storeless", "kache-deliberate"):
+    extra = {"build_cache_root": base / "targets" / "slot-a", "kache": case != "kache-deliberate"}
     if case == "kache-store":
         extra["kache_store"] = base / "kache-store"
 view = sandbox.SlotView(slot="box-a" if coordinator else "slot-a", slot_type="box" if coordinator else "agent", slot_path=base / "slot-a", state_directory=base / "state" / "slot-a", git_directories=(), control_directory=base / "control", representation="worktrees", project_root=base / "project", coordinator=coordinator, writable=(), propagate=(), **extra)
 isolation = "cgroup" if case == "slot-cgroup" else "userns"
-settings = sandbox.settings_from_obj({"isolation": isolation, "env": {"EXTRA": "~/x"}})
-environ = {"HOME": str(base / "home"), "PATH": "/usr/bin", "INVOCATION_ID": "x", "TMPDIR": "/host-tmp", "WRKSLOTS_BOX": "old", "WRKSLOTS_SLOT": "old", "KEEP": "yes"}
+env = {"EXTRA": "~/x"}
+if case == "kache-deliberate":
+    env |= {"KACHE_CACHE_DIR": "/deliberate", "RUSTC_WRAPPER": "my-wrapper"}
+settings = sandbox.settings_from_obj({"isolation": isolation, "env": env})
+environ = {"HOME": str(base / "home"), "PATH": "/usr/bin", "INVOCATION_ID": "x", "TMPDIR": "/host-tmp", "WRKSLOTS_BOX": "old", "WRKSLOTS_SLOT": "old", "RUSTC_WRAPPER": "/stale/kache", "KACHE_CACHE_DIR": "/stale/store", "KACHE_CONFIG": "/stale/store/kache.toml", "KACHE_RUSTC_PATH_NORMALIZE": "1", "KACHE_SOME_FUTURE_KNOB": "1", "KEEP": "yes"}
 result = sandbox.child_environment(view, settings, environ)
 sys.stdout.write(json.dumps(list(result.items())) + "\n")
 "####;
@@ -2535,9 +2548,12 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
             ("slot-userns", "userns", false),
             ("slot-cgroup", "cgroup", false),
             ("coordinator", "userns", true),
-            // #2946: the wrapper with its store, and no wrapper without one.
+            // #2946: every case starts from a dirty parent wrapping
+            // builds at a stale store -- active replaces it exactly,
+            // inactive pops it, settings.env may re-add one on purpose.
             ("kache-store", "userns", false),
             ("kache-storeless", "userns", false),
+            ("kache-deliberate", "userns", false),
         ] {
             let output = std::process::Command::new("python3")
                 .arg(&driver_path)
@@ -2559,8 +2575,11 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 coordinator,
                 writable: Vec::new(),
                 propagate: Vec::new(),
-                build_cache_root: matches!(case, "kache-store" | "kache-storeless")
-                    .then(|| root.join("targets/slot-a")),
+                build_cache_root: matches!(
+                    case,
+                    "kache-store" | "kache-storeless" | "kache-deliberate"
+                )
+                .then(|| root.join("targets/slot-a")),
                 kache: matches!(case, "kache-store" | "kache-storeless"),
                 kache_wrapper: "kache".to_string(),
                 kache_store: (case == "kache-store").then(|| root.join("kache-store")),
@@ -2571,7 +2590,12 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
             };
             let settings = settings_from_obj(&json!({
                 "isolation": isolation,
-                "env": {"EXTRA": "~/x"}
+                "env": if case == "kache-deliberate" {
+                    json!({"EXTRA": "~/x", "KACHE_CACHE_DIR": "/deliberate",
+                           "RUSTC_WRAPPER": "my-wrapper"})
+                } else {
+                    json!({"EXTRA": "~/x"})
+                }
             }))
             .expect("settings");
             let environ: Vec<(String, String)> = [
@@ -2581,6 +2605,11 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 ("TMPDIR", "/host-tmp".to_string()),
                 ("WRKSLOTS_BOX", "old".to_string()),
                 ("WRKSLOTS_SLOT", "old".to_string()),
+                ("RUSTC_WRAPPER", "/stale/kache".to_string()),
+                ("KACHE_CACHE_DIR", "/stale/store".to_string()),
+                ("KACHE_CONFIG", "/stale/store/kache.toml".to_string()),
+                ("KACHE_RUSTC_PATH_NORMALIZE", "1".to_string()),
+                ("KACHE_SOME_FUTURE_KNOB", "1".to_string()),
                 ("KEEP", "yes".to_string()),
             ]
             .iter()
@@ -2592,6 +2621,34 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 &environ,
                 &root.join("home").to_string_lossy(),
             );
+            // Pinned absolutely as well as against the oracle: no
+            // stale wrapper survives any case.
+            let wrapper: Vec<(&str, &str)> = ours
+                .iter()
+                .filter(|(key, _)| key == "RUSTC_WRAPPER" || key.starts_with("KACHE_"))
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            let store = root.join("kache-store");
+            let store_text = store.to_string_lossy().into_owned();
+            let config_text = store.join("kache.toml").to_string_lossy().into_owned();
+            let run_text = store.join("run").to_string_lossy().into_owned();
+            let expected: Vec<(&str, &str)> = match case {
+                "kache-store" => vec![
+                    ("RUSTC_WRAPPER", "kache"),
+                    ("KACHE_RUSTC_PATH_NORMALIZE", "0"),
+                    ("KACHE_CC_PATH_NORMALIZE", "0"),
+                    ("KACHE_BUILD_SCRIPT_CACHE", "0"),
+                    ("KACHE_CACHE_DIR", &store_text),
+                    ("KACHE_CONFIG", &config_text),
+                    ("KACHE_RUNTIME_DIR", &run_text),
+                ],
+                "kache-deliberate" => vec![
+                    ("KACHE_CACHE_DIR", "/deliberate"),
+                    ("RUSTC_WRAPPER", "my-wrapper"),
+                ],
+                _ => Vec::new(),
+            };
+            assert_eq!(wrapper, expected, "case {case}");
             let ours_text = format!(
                 "[{}]",
                 ours.iter()
