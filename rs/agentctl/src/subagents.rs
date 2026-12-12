@@ -24547,6 +24547,7 @@ pub(crate) mod tests {
                     tab_infos: Mutex::new(BTreeMap::new()),
                     extra_tabs: Mutex::new(Vec::new()),
                     scoped_extra: Mutex::new(Vec::new()),
+                    unlisted_panes: Mutex::new(BTreeSet::new()),
                     snapshotting: AtomicBool::new(false),
                     fail_create_tab: AtomicBool::new(false),
                     fail_close_tab: AtomicBool::new(false),
@@ -25221,6 +25222,9 @@ pub(crate) mod tests {
         pub(crate) extra_tabs: Mutex<Vec<(String, String, String)>>,
         /// Panes only the workspace-scoped pane listing reports (#2807).
         pub(crate) scoped_extra: Mutex<Vec<Pane>>,
+        /// Panes every pane listing misses although `pane get` still
+        /// places them (#2733).
+        pub(crate) unlisted_panes: Mutex<BTreeSet<String>>,
         /// Whether the client reports that it snapshots reads (#2807).
         pub(crate) snapshotting: AtomicBool,
         /// Whether creating a tab fails (#2912 viewer healing).
@@ -25523,7 +25527,15 @@ pub(crate) mod tests {
                     .unwrap()
                     .insert("owned".to_owned(), 999);
             }
-            Ok(self.panes.lock().unwrap().clone())
+            let unlisted = self.unlisted_panes.lock().unwrap().clone();
+            Ok(self
+                .panes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|pane| !unlisted.contains(&pane.pane_id))
+                .cloned()
+                .collect())
         }
         fn pane_info(&self, pane: &str) -> AdapterResult<AgentPaneInfo> {
             self.pane_info_calls.fetch_add(1, Ordering::Relaxed);
@@ -26196,12 +26208,13 @@ pub(crate) mod tests {
             if self.fail_panes.load(Ordering::Relaxed) {
                 return Err(AdapterError::unavailable("pane query failed"));
             }
+            let unlisted = self.unlisted_panes.lock().unwrap().clone();
             let mut panes: Vec<Pane> = self
                 .panes
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|pane| pane.workspace_id == workspace)
+                .filter(|pane| pane.workspace_id == workspace && !unlisted.contains(&pane.pane_id))
                 .cloned()
                 .collect();
             panes.extend(self.scoped_extra.lock().unwrap().iter().cloned());

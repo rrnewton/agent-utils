@@ -1668,6 +1668,56 @@ fn viewer_proof_from_states(
     }
 }
 
+/// Whether a pane listing of a protected coordinator's recorded
+/// tail tab is corroborated by Herdr's own tab report (#2733). A
+/// listing can miss the live tail — persistently, in every proof —
+/// while the tab's pane count does not: an empty listing proves the
+/// tab dead only on Herdr's positive absence (`tab_not_found` or
+/// its workspace gone) or a zero-pane report, and a nonempty one
+/// only when the count equals the panes listed. Anything else —
+/// a count that disagrees, a missing count, an unreadable report —
+/// is unproven, so no automatic path creates, types or records a
+/// console over a tail it merely failed to list.
+///
+/// # Errors
+///
+/// Why the listing is uncorroborated.
+pub(crate) fn protected_tail_listing(
+    tab: &str,
+    listed: usize,
+    report: &std::result::Result<crate::client::TabInfo, String>,
+) -> std::result::Result<(), String> {
+    match report {
+        Err(error)
+            if listed == 0
+                && matches!(
+                    missing_target(error),
+                    Some("tab-missing" | "workspace-missing")
+                ) =>
+        {
+            Ok(())
+        }
+        Ok(info) if listed == 0 && info.pane_count == Some(0) && info.agent_status.is_none() => {
+            Ok(())
+        }
+        Ok(info)
+            if listed > 0
+                && u64::try_from(listed).is_ok_and(|listed| info.pane_count == Some(listed)) =>
+        {
+            Ok(())
+        }
+        Ok(info) => Err(format!(
+            "viewer tab {tab} cannot be proved: the pane listing shows {listed} pane(s) \
+             and Herdr's tab report counts {:?} with agent status {:?}",
+            info.pane_count, info.agent_status
+        )),
+        Err(error) => Err(format!(
+            "viewer tab {tab} cannot be proved: the pane listing shows {listed} pane(s) \
+             and Herdr's tab report is unreadable: {error}"
+        )),
+    }
+}
+
 /// Which stage a console-tab ensure failed at (#1973, #2791): only a
 /// failure to create the tab in a workspace at all may fall back to
 /// another workspace, and only an inspection that proves nothing may
@@ -3233,6 +3283,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .collect()
     }
 
+    /// [`protected_tail_listing`] for one locked listing (#2733):
+    /// only a protected coordinator's recorded tail is corroborated,
+    /// so a deliberate repair or fresh start, and every unprotected
+    /// or console viewer, keeps the ordinary rules.
+    fn corroborate_protected_tail(
+        &self,
+        protected: bool,
+        viewer_kind: Option<&str>,
+        tab: &str,
+        listed: usize,
+    ) -> std::result::Result<(), String> {
+        if !protected || viewer_kind != Some("tail") {
+            return Ok(());
+        }
+        protected_tail_listing(
+            tab,
+            listed,
+            &self.client.tab_info(tab).map_err(|error| error.to_string()),
+        )
+    }
+
     /// The ONE viewer path every headless start goes through (#1973, #1879, #1793):
     /// ensure `agent_name` has a Herdr tab running `agentctl console NAME` in
     /// `workspace`, recorded as its `viewer_tab_id` with kind `console`, and return
@@ -3304,6 +3375,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .map_err(|error| ViewerEnsureError::InspectionUnproven(error.into()))?;
             let tab_panes: Vec<&crate::client::Pane> =
                 panes.iter().filter(|pane| pane.tab_id == tab).collect();
+            // #2733: a protected tail this listing missed, in whole
+            // or in part, is kept exactly as recorded — an empty
+            // listing without positive absence never falls through
+            // to creating a console over it.
+            if self
+                .corroborate_protected_tail(
+                    protected,
+                    snapshot.viewer_kind().as_deref(),
+                    tab,
+                    tab_panes.len(),
+                )
+                .is_err()
+            {
+                return Ok(tab.to_owned());
+            }
             if !tab_panes.is_empty() {
                 let stale_tail = snapshot.viewer_kind().as_deref() == Some("tail");
                 // Ownership proof: the tab carries this agent's name. A recycled
@@ -3590,6 +3676,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
     ) -> Result<(Option<String>, HeadlessViewerProof)> {
+        self.headless_viewer_proof_with_protection(agent_name, false)
+    }
+
+    /// [`Self::headless_viewer_proof`], corroborating the listing
+    /// with Herdr's tab report when `protected` and the record names
+    /// a tail (#2733, [`protected_tail_listing`]): a listing that
+    /// missed the tail is `Unproven`, never `Dead`.
+    pub(crate) fn headless_viewer_proof_with_protection(
+        &self,
+        agent_name: &str,
+        protected: bool,
+    ) -> Result<(Option<String>, HeadlessViewerProof)> {
         let record = self.load(agent_name)?;
         let Some(tab) = record.viewer_tab() else {
             return Ok((None, HeadlessViewerProof::NoViewer));
@@ -3597,6 +3695,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let panes = self.client.panes()?;
         let tab_panes: Vec<&crate::client::Pane> =
             panes.iter().filter(|pane| pane.tab_id == tab).collect();
+        if let Err(reason) = self.corroborate_protected_tail(
+            protected,
+            record.viewer_kind().as_deref(),
+            &tab,
+            tab_panes.len(),
+        ) {
+            return Ok((Some(tab), HeadlessViewerProof::Unproven(reason)));
+        }
         if tab_panes.is_empty() {
             return Ok((
                 Some(tab.clone()),
@@ -3659,10 +3765,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         workspace: Option<&str>,
     ) -> Result<(Option<String>, ViewerRecreation)> {
         let _viewer = self.viewer_lock(agent_name)?;
-        let (recorded, proof) = match self.headless_viewer_proof(agent_name) {
-            Ok(found) => found,
-            Err(error) => return Ok((None, ViewerRecreation::Unproven(error.to_string()))),
-        };
+        let (recorded, proof) =
+            match self.headless_viewer_proof_with_protection(agent_name, protected) {
+                Ok(found) => found,
+                Err(error) => return Ok((None, ViewerRecreation::Unproven(error.to_string()))),
+            };
         match proof {
             HeadlessViewerProof::Live => Ok((recorded, ViewerRecreation::AlreadyLive)),
             HeadlessViewerProof::Unproven(reason) => {
@@ -3690,6 +3797,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 };
                 let tab_panes: Vec<&crate::client::Pane> =
                     panes.iter().filter(|pane| pane.tab_id == tab).collect();
+                // #2733: this re-listing is corroborated too, so an
+                // idle sibling listed alone is never typed into or
+                // re-recorded as the console while Herdr counts the
+                // tail beside it.
+                let viewer_kind = match self.load(agent_name) {
+                    Ok(record) => record.viewer_kind(),
+                    Err(error) => {
+                        return Ok((Some(tab), ViewerRecreation::Unproven(error.to_string())));
+                    }
+                };
+                if let Err(reason) = self.corroborate_protected_tail(
+                    protected,
+                    viewer_kind.as_deref(),
+                    &tab,
+                    tab_panes.len(),
+                ) {
+                    return Ok((Some(tab), ViewerRecreation::Unproven(reason)));
+                }
                 let ours = self
                     .client
                     .tab_label(&tab)
@@ -3748,7 +3873,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let how = if ensured != tab {
                     ViewerRecreation::EnsuredNew
                 } else {
-                    match self.headless_viewer_proof(agent_name) {
+                    match self.headless_viewer_proof_with_protection(agent_name, protected) {
                         Ok((_, HeadlessViewerProof::Live)) => ViewerRecreation::EnsuredExisting,
                         Ok((_, HeadlessViewerProof::StaleTail(reason))) if protected => {
                             ViewerRecreation::StaleTailProtected(reason)
@@ -3854,7 +3979,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         allow_close: bool,
         protected: bool,
     ) -> Option<Value> {
-        let (tab, proof) = match self.headless_viewer_proof(agent_name) {
+        let (tab, proof) = match self.headless_viewer_proof_with_protection(agent_name, protected) {
             Ok(found) => found,
             Err(error) => {
                 return Some(json!({

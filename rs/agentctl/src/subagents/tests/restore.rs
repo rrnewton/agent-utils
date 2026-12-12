@@ -9025,3 +9025,249 @@ fn a_watch_pass_reports_a_protected_stale_tail_without_healing_it() {
         Some("tab-v")
     );
 }
+
+/// The coordinator's live pane, moved to `tab` and missed by every
+/// pane listing (#2733); its recorded seat tab stays stale, and only
+/// `pane get` places it.
+fn hidden_live_coordinator(fixture: &Fixture, coord: &AgentRecord, tab: &str) {
+    let pane = coord.pane_id.clone().unwrap();
+    for found in fixture.client.panes.lock().unwrap().iter_mut() {
+        if found.pane_id == pane {
+            found.tab_id = tab.to_owned();
+        }
+    }
+    fixture
+        .client
+        .unlisted_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn restore_keeps_a_tab_a_live_seat_fate_places_the_coordinator_in() {
+    // #2733 review: the coordinator's seat tab is stale, both
+    // listings miss its live pane, and `pane get` places it in a tab
+    // carrying the restoring lane's label beside a sole listed idle
+    // or dead sibling. The pre-launch sweep and the post-launch tidy
+    // close nothing there.
+    for dead in [false, true] {
+        let fixture = policy_fixture();
+        let coord = dead_named(&fixture, "coord");
+        dead_named(&fixture, "lane");
+        named_pane(&fixture, "sibling", "shared-tab", "workspace", "lane", true);
+        if dead {
+            fixture
+                .client
+                .gone_entries
+                .lock()
+                .unwrap()
+                .insert("sibling".to_owned());
+        }
+        hidden_live_coordinator(&fixture, &coord, "shared-tab");
+        *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+        let host = ScriptedHost::new();
+        let config = coordinator_config(&fixture, "coord");
+        let report = restore(
+            &fixture.client,
+            &fixture.root.join(".agentctl"),
+            &host,
+            &config,
+            &options(None),
+        )
+        .unwrap();
+        let row = agent_row(&report, "lane");
+        assert_eq!(row["action"], "revived", "dead={dead}: {report}");
+        let kept = dead_row(row, "shared-tab");
+        assert_eq!(kept["action"], "kept", "dead={dead}: {report}");
+        assert_eq!(kept["class"], "live", "dead={dead}: {report}");
+        assert!(
+            kept["reason"].as_str().unwrap().contains("listing missed"),
+            "dead={dead}: {report}"
+        );
+        let closed = fixture.client.closed.lock().unwrap().clone();
+        assert!(
+            !closed.contains(&"sibling".to_owned()),
+            "dead={dead}: {closed:?}"
+        );
+        assert!(
+            !closed.contains(coord.pane_id.as_ref().unwrap()),
+            "dead={dead}: {closed:?}"
+        );
+        assert!(
+            !report["tidy"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["pane_id"] == "sibling" && row["action"] == "closed-duplicate"),
+            "dead={dead}: {report}"
+        );
+    }
+}
+
+#[test]
+fn revive_never_relaunches_the_sibling_of_a_missed_live_pane() {
+    // #2733 review: the lane's recorded pane is gone and the only
+    // same-named idle shell shares its tab with the coordinator's
+    // live pane, which the census missed. Revive launches afresh
+    // instead of relaunching into that sibling.
+    let fixture = policy_fixture();
+    let coord = dead_named(&fixture, "coord");
+    let lane = dead_named(&fixture, "lane");
+    lose_recorded_pane(&fixture, &lane);
+    named_pane(&fixture, "sibling", "shared-tab", "workspace", "lane", true);
+    hidden_live_coordinator(&fixture, &coord, "shared-tab");
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    let revived = fixture
+        .manager()
+        .revive("lane", false, None, Duration::from_secs(30))
+        .unwrap();
+    assert_ne!(revived["pane_id"], "sibling", "{revived}");
+    assert!(
+        fixture
+            .client
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|pane| pane.pane_id == "sibling" && pane.tab_id == "shared-tab"),
+        "{revived}"
+    );
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"sibling".to_owned()),
+        "{revived}"
+    );
+}
+
+#[test]
+fn restore_sweep_rechecks_a_live_seat_fate_before_closing() {
+    // #2733 review: between classification and close, another
+    // record comes to name a live pane every listing misses in the
+    // duplicate's tab. The fresh claimed check probes its fate, so
+    // the scoped listing still missing it cannot close the sibling.
+    let fixture = policy_fixture();
+    dead_named(&fixture, "coord");
+    dead_named(&fixture, "lane");
+    named_pane(&fixture, "orphan", "orphan-tab", "workspace", "lane", true);
+    named_pane(&fixture, "hidden", "orphan-tab", "workspace", "lane", false);
+    fixture
+        .client
+        .unlisted_panes
+        .lock()
+        .unwrap()
+        .insert("hidden".to_owned());
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    let record = fixture.root.join(".agentctl/agents/coord/agent.json");
+    crate::restore::TIDY_BEFORE_ACT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |pane: &str| {
+            if pane == "orphan" {
+                let mut value: Value =
+                    serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+                rewrite_key(&mut value, "pane_id", &Some(json!("hidden")));
+                fs::write(&record, value.to_string()).unwrap();
+            }
+        }));
+    });
+    let host = ScriptedHost::new();
+    let config = coordinator_config(&fixture, "coord");
+    let report = restore(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &options(None),
+    );
+    crate::restore::TIDY_BEFORE_ACT.with(|hook| *hook.borrow_mut() = None);
+    let report = report.unwrap();
+    let kept = dead_row(agent_row(&report, "lane"), "orphan-tab");
+    assert_eq!(kept["action"], "kept", "{report}");
+    assert!(
+        kept["reason"]
+            .as_str()
+            .unwrap()
+            .contains("record now names"),
+        "{report}"
+    );
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"orphan".to_owned()),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_watch_pass_never_heals_a_protected_tail_the_listing_missed() {
+    // #2733 review: every listing persistently misses the protected
+    // coordinator's tail, or lists only an idle sibling while
+    // Herdr's tab report counts the tail beside it. The census proof
+    // is unproven either way: nothing is typed, created, closed or
+    // re-recorded.
+    for (case, count) in [("empty", 1), ("count-disagreeing", 2)] {
+        let (fixture, host, mut config) = dead_viewer_world();
+        config.coordinator = Some("lead".to_owned());
+        fixture
+            .manager()
+            .set_viewer_tab_kind("lead", Some("tab-v".to_owned()), Some("tail"))
+            .unwrap();
+        if case == "empty" {
+            fixture
+                .client
+                .unlisted_panes
+                .lock()
+                .unwrap()
+                .insert("pv".to_owned());
+        }
+        fixture.client.tab_infos.lock().unwrap().insert(
+            "tab-v".to_owned(),
+            crate::client::TabInfo {
+                workspace_id: Some("workspace".to_owned()),
+                pane_count: Some(count),
+                agent_status: None,
+            },
+        );
+        let health = crate::restore::watch(
+            &fixture.client,
+            &fixture.root.join(".agentctl"),
+            &host,
+            &config,
+            &viewer_watch_options(&fixture, false),
+            None,
+        )
+        .unwrap();
+        let findings = viewer_findings(&health);
+        assert_eq!(findings.len(), 1, "{case}: {health}");
+        assert_eq!(
+            findings[0]["viewer"]["state"], "unproven",
+            "{case}: {health}"
+        );
+        assert!(
+            findings[0]["viewer"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("tab report counts"),
+            "{case}: {health}"
+        );
+        assert!(
+            fixture.client.viewer_commands.lock().unwrap().is_empty(),
+            "{case}"
+        );
+        assert!(
+            fixture.client.closed_tabs.lock().unwrap().is_empty(),
+            "{case}"
+        );
+        let record = fixture.manager().load("lead").unwrap();
+        assert_eq!(record.viewer_tab().as_deref(), Some("tab-v"), "{case}");
+        assert_eq!(record.viewer_kind().as_deref(), Some("tail"), "{case}");
+    }
+}

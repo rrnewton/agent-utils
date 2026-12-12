@@ -2943,12 +2943,38 @@ fn prove_own_workspace<A: ManagedApi + ?Sized>(
     Ok((own, records, panes))
 }
 
+/// Whether `facts`' tab is a protected coordinator's (#2733), by
+/// every claim [`crate::tabs::protected_tabs`] reads: a protected
+/// seat or viewer tab, a listed protected pane, or the tab Herdr
+/// places a protected live pane the listing missed in. Any
+/// protected coordinator's, not only the restoring agent's: a tab
+/// carrying another lane's label can still hold the coordinator.
+fn protected_coordinator_tab(
+    protected: &std::collections::BTreeSet<String>,
+    seats: &[crate::tabs::SeatClaim],
+    viewers: &[(String, String)],
+    facts: &crate::tabs::DeadNamedTabFacts,
+) -> bool {
+    seats.iter().any(|seat| {
+        protected.contains(&seat.agent)
+            && (seat.tab_id.as_deref() == Some(facts.tab_id.as_str())
+                || seat.live_tab() == Some(facts.tab_id.as_str())
+                || seat
+                    .pane_id
+                    .as_deref()
+                    .is_some_and(|pane| facts.panes.iter().any(|found| found.pane_id == pane)))
+    }) || viewers
+        .iter()
+        .any(|(owner, viewer)| protected.contains(owner) && *viewer == facts.tab_id)
+}
+
 /// Whether a fresh registry reload claims `pane`/`tab` against a
 /// sweep close (#2882): any other record naming the pane or tab (seat
-/// or viewer), the restoring record naming the pane, or the restoring
+/// or viewer), the restoring record naming the pane, the restoring
 /// record newly naming the tab it did not record at classification
-/// time. The restoring record's own recorded tab, unchanged, does
-/// not block closing a replacement pane inside it.
+/// time, or any record's live fate placing a different pane in the
+/// tab (#2733). The restoring record's own recorded tab, unchanged,
+/// does not block closing a replacement pane inside it.
 fn sweep_claimed_now<A: ManagedApi + ?Sized>(
     client: &A,
     manager: &ManagedAgents<'_, A>,
@@ -2960,12 +2986,13 @@ fn sweep_claimed_now<A: ManagedApi + ?Sized>(
 ) -> std::result::Result<bool, String> {
     let (seats, viewers) = reload_seats(client, manager, registry, None)?;
     Ok(seats.iter().any(|seat| {
-        if seat.agent == restoring {
-            seat.pane_id.as_deref() == Some(pane)
-                || (seat.tab_id.as_deref() == Some(tab) && planned_recorded_tab != Some(tab))
-        } else {
-            seat.pane_id.as_deref() == Some(pane) || seat.tab_id.as_deref() == Some(tab)
-        }
+        seat.places_live_pane_in(tab, Some(pane))
+            || if seat.agent == restoring {
+                seat.pane_id.as_deref() == Some(pane)
+                    || (seat.tab_id.as_deref() == Some(tab) && planned_recorded_tab != Some(tab))
+            } else {
+                seat.pane_id.as_deref() == Some(pane) || seat.tab_id.as_deref() == Some(tab)
+            }
     }) || viewers.iter().any(|(_, viewer)| viewer == tab))
 }
 
@@ -3032,7 +3059,8 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
             let claimed_by_other = seats.iter().any(|seat| {
                 seat.agent != name
                     && (seat.pane_id.as_deref() == Some(occupant.pane_id.as_str())
-                        || seat.tab_id.as_deref() == Some(tab.as_str()))
+                        || seat.tab_id.as_deref() == Some(tab.as_str())
+                        || seat.live_tab() == Some(tab.as_str()))
             }) || viewers
                 .iter()
                 .any(|(owner, viewer)| owner != name && viewer == tab);
@@ -3112,7 +3140,7 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
         crate::tabs::choose_reusable(&pairs).map(str::to_owned)
     };
     let snapshotting = client.snapshots_reads();
-    let restoring_protected = protected_coordinators(manager, config).contains(name);
+    let protected_names = protected_coordinators(manager, config);
     // Dead-tab closes run recorded-tab first (#2882), then in shown
     // order: the recorded tab is the one revive's reuse prefers, so
     // it is also the first close decided.
@@ -3161,12 +3189,7 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
         // non-chosen idle recorded tab is kept. The chosen reusable
         // shell above is a relaunch, not a close, and a same-named
         // duplicate no record names keeps the ordinary rules.
-        let protected_tab = restoring_protected
-            && (facts.is_recorded_tab
-                || facts.is_viewer_tab
-                || record["pane_id"]
-                    .as_str()
-                    .is_some_and(|pane| facts.panes.iter().any(|found| found.pane_id == pane)));
+        let protected_tab = protected_coordinator_tab(&protected_names, &seats, &viewers, facts);
         if let Some(reason) = crate::tabs::protected_restore_close_refusal(protected_tab, class) {
             row["action"] = json!("kept");
             row["reason"] = json!(reason);
@@ -5347,7 +5370,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 // claimed (#2214, #2807 S18): the tidy never parks or
                 // closes in it, so a duplicate sharing a resumed lane's
                 // own tab is kept too.
-                let claimed_tabs: std::collections::BTreeSet<String> = records
+                let mut claimed_tabs: std::collections::BTreeSet<String> = records
                     .iter()
                     .flat_map(|(_, status)| {
                         [status["viewer_tab_id"].as_str(), status["tab_id"].as_str()]
@@ -5355,6 +5378,21 @@ pub fn restore<A: ManagedApi + ?Sized>(
                     .flatten()
                     .map(str::to_owned)
                     .collect();
+                // #2733: and the tab Herdr places a record's live pane
+                // in when the listing missed it and its seat tab is
+                // stale, so parked labelling never renames that tab.
+                for (_, status) in &records {
+                    if let Some(pane) = status["pane_id"]
+                        .as_str()
+                        .filter(|pane| !panes.iter().any(|found| found.pane_id == *pane))
+                    {
+                        if let crate::tabs::PaneFate::Live { tab_id: Some(tab) } =
+                            pane_fate(client, pane)
+                        {
+                            claimed_tabs.insert(tab);
+                        }
+                    }
+                }
                 let cwd_of = |name: &str| {
                     records
                         .iter()
@@ -5484,7 +5522,8 @@ pub fn restore<A: ManagedApi + ?Sized>(
                                             seat.agent != *name
                                                 && (seat.pane_id.as_deref()
                                                     == Some(occupant.pane_id.as_str())
-                                                    || seat.tab_id.as_deref() == Some(tab.as_str()))
+                                                    || seat.tab_id.as_deref() == Some(tab.as_str())
+                                                    || seat.live_tab() == Some(tab.as_str()))
                                         }) || viewers
                                             .iter()
                                             .any(|(owner, viewer)| owner != name && viewer == &tab);
@@ -5551,15 +5590,12 @@ pub fn restore<A: ManagedApi + ?Sized>(
                                     // #2733: same carve-out as the pre-launch
                                     // sweep — a protected coordinator's
                                     // recorded tab closes only proven dead.
-                                    let protected_tab = protected_names.contains(name)
-                                        && (facts.is_recorded_tab
-                                            || facts.is_viewer_tab
-                                            || record["pane_id"].as_str().is_some_and(|pane| {
-                                                facts
-                                                    .panes
-                                                    .iter()
-                                                    .any(|found| found.pane_id == pane)
-                                            }));
+                                    let protected_tab = protected_coordinator_tab(
+                                        &protected_names,
+                                        &seats,
+                                        &viewers,
+                                        &facts,
+                                    );
                                     if let Some(reason) =
                                         crate::tabs::protected_restore_close_refusal(
                                             protected_tab,
@@ -5681,6 +5717,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                             seats.iter().any(|seat| {
                                 seat.pane_id.as_deref() == Some(pane.pane_id.as_str())
                                     || seat.tab_id.as_deref() == Some(tab.as_str())
+                                    || seat.places_live_pane_in(&tab, Some(pane.pane_id.as_str()))
                             }) || viewers.iter().any(|(_, viewer)| *viewer == tab)
                         });
                     if !close {
@@ -7664,7 +7701,9 @@ type SeatReload = (Vec<crate::tabs::SeatClaim>, Vec<(String, String)>);
 /// Every record's seat and (name, viewer tab), read fresh (#2807): a failed read
 /// of the names or of any record fails the whole reload. A pane in
 /// `listed` takes its tab from there; any other pane gets a fresh
-/// [`pane_fate`].
+/// [`pane_fate`], `listed` or not (#2733: a close-time claim check
+/// with no listing to hand must still see a live pane every listing
+/// missed, or it re-proves nothing about that pane's tab).
 fn reload_seats<A: ManagedApi + ?Sized>(
     client: &A,
     manager: &ManagedAgents<'_, A>,
@@ -7682,15 +7721,15 @@ fn reload_seats<A: ManagedApi + ?Sized>(
             viewers.push((name.clone(), viewer.to_owned()));
         }
         let pane_id = status["pane_id"].as_str().map(str::to_owned);
-        let fate = listed.and_then(|listed| {
-            pane_id.as_deref().map(|pane| {
-                match listed.iter().find(|candidate| candidate.pane_id == pane) {
-                    Some(found) => crate::tabs::PaneFate::Live {
-                        tab_id: Some(found.tab_id.clone()),
-                    },
-                    None => pane_fate(client, pane),
-                }
-            })
+        let fate = pane_id.as_deref().map(|pane| {
+            match listed
+                .and_then(|listed| listed.iter().find(|candidate| candidate.pane_id == pane))
+            {
+                Some(found) => crate::tabs::PaneFate::Live {
+                    tab_id: Some(found.tab_id.clone()),
+                },
+                None => pane_fate(client, pane),
+            }
         });
         seats.push(crate::tabs::SeatClaim {
             agent: name.clone(),
@@ -7929,7 +7968,12 @@ fn gather_census<A: ManagedApi + ?Sized>(
         let Some(pane) = seat.pane_id.clone() else {
             continue;
         };
-        if panes.iter().any(|candidate| candidate.pane_id == pane) {
+        if let Some(listed) = panes.iter().find(|candidate| candidate.pane_id == pane) {
+            // #2733: a listed pane's tab too, so a stale seat tab
+            // never leaves the tab it actually sits in unclaimed.
+            seat.fate = Some(crate::tabs::PaneFate::Live {
+                tab_id: Some(listed.tab_id.clone()),
+            });
             continue;
         }
         let fate = if budget.spend() {
@@ -8756,7 +8800,10 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
             )));
             continue;
         }
-        let proof = match manager.headless_viewer_proof(&agent.name) {
+        let proof = match manager.headless_viewer_proof_with_protection(
+            &agent.name,
+            census.evidence.protected_coordinators.contains(&agent.name),
+        ) {
             Ok((_, proof)) => proof,
             Err(error) => {
                 findings.push(unproven(error.to_string()));
@@ -9144,11 +9191,10 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             .agents
             .iter()
             .any(|agent| agent.viewer_tab_id.as_deref() == Some(fact.tab_id.as_str()))
-            || census
-                .evidence
-                .seats
-                .iter()
-                .any(|seat| seat.tab_id.as_deref() == Some(fact.tab_id.as_str()));
+            || census.evidence.seats.iter().any(|seat| {
+                seat.tab_id.as_deref() == Some(fact.tab_id.as_str())
+                    || seat.live_tab() == Some(fact.tab_id.as_str())
+            });
         if fact.idle_shell == Some(true)
             && own.as_deref() == Some(fact.workspace_id.as_str())
             && !claimed.contains_key(&fact.pane_id)
@@ -9306,6 +9352,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                         seats.iter().any(|seat| {
                             seat.pane_id.as_deref() == Some(pane_id.as_str())
                                 || seat.tab_id.as_deref() == Some(tab_id.as_str())
+                                || seat.places_live_pane_in(&tab_id, Some(pane_id.as_str()))
                         }) || viewers.iter().any(|(_, viewer)| *viewer == tab_id)
                     });
                 let info = client.pane_info(&pane_id);
@@ -9428,6 +9475,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                         .filter(|seat| seat.agent != to)
                         .find(|seat| {
                             seat.tab_id.as_deref() == Some(tab_id.as_str())
+                                || seat.live_tab() == Some(tab_id.as_str())
                                 || seat
                                     .pane_id
                                     .as_deref()

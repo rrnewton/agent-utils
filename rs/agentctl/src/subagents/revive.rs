@@ -3610,7 +3610,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     let claimed = seats.iter().any(|seat| {
                         seat.agent != record.name
                             && (seat.pane_id.as_deref() == Some(occupant.pane_id.as_str())
-                                || seat.tab_id.as_deref() == Some(tab.as_str()))
+                                || seat.tab_id.as_deref() == Some(tab.as_str())
+                                || seat.live_tab() == Some(tab.as_str()))
                     });
                     let probe = occupants.len() == 1
                         && !claimed

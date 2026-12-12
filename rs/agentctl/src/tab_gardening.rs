@@ -1517,14 +1517,13 @@ pub(crate) fn recheck_proposed_closes(dry: &DryRunFacts) -> std::result::Result<
                     .ok_or_else(|| {
                         format!("pane {pane_id}: proposed close names no census pane")
                     })?;
-                let tab_named =
-                    dry.evidence
-                        .seats
-                        .iter()
-                        .any(|seat| seat.tab_id.as_deref() == Some(pane.tab_id.as_str()))
-                        || dry.agents.iter().any(|agent| {
-                            agent.viewer_tab_id.as_deref() == Some(pane.tab_id.as_str())
-                        });
+                let tab_named = dry.evidence.seats.iter().any(|seat| {
+                    seat.tab_id.as_deref() == Some(pane.tab_id.as_str())
+                        || seat.live_tab() == Some(pane.tab_id.as_str())
+                }) || dry
+                    .agents
+                    .iter()
+                    .any(|agent| agent.viewer_tab_id.as_deref() == Some(pane.tab_id.as_str()));
                 let fresh = crate::tabs::FreshPane {
                     claimed: Ok(crate::tabs::claimed_by_id(pane, &dry.agents) || tab_named),
                     located: Ok((

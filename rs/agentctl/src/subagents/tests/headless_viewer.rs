@@ -4,7 +4,7 @@
 //! Herdr (its systemd unit at boot) heals its own tab when Herdr appears.
 
 use super::*;
-use crate::subagents::control::DESIGNATION_FILE;
+use crate::subagents::control::{protected_tail_listing, DESIGNATION_FILE};
 
 fn headless_agent(fixture: &Fixture) -> ManagedAgents<'_, Fake> {
     // Viewer replacement closes whole tabs; the Fake keeps a tripwire panic for
@@ -1266,8 +1266,9 @@ fn automatic_paths_keep_a_protected_stale_tail_and_repair_turns_it_over() {
 #[test]
 fn a_stale_tail_only_the_locked_proof_sees_is_never_healed() {
     // #2733 review: protection judges in the final locked proof, not
-    // only a caller's earlier one. Restore's row first lists nothing
-    // (dead), then the locked proof finds the live stale tail.
+    // only a caller's earlier one, and the listing is corroborated
+    // with Herdr's tab report. Restore's row first lists nothing
+    // while the report counts the tail, so it is unproven, not dead.
     let fixture = Fixture::new();
     let manager = tail_viewer(&fixture);
     report(&fixture, "w1:t5", "w1", 1);
@@ -1279,15 +1280,15 @@ fn a_stale_tail_only_the_locked_proof_sees_is_never_healed() {
     let row = manager
         .restore_headless_viewer_with_close("lead", false, false, true)
         .unwrap();
-    assert_eq!(row["state"], "stale-tail-protected", "{row}");
+    assert_eq!(row["state"], "unproven", "{row}");
     assert_eq!(row["viewer_tab_id"], "w1:t5");
     assert_eq!(creates(&fixture), 0);
     assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
     assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
 
-    // Deeper: the locked proof and the in-place recheck both list
-    // nothing, and only the ensure path sees the tail. Withholding
-    // the close alone would create and record a console over it.
+    // Deeper: the locked proof itself lists nothing while the report
+    // counts the tail. Withholding the close alone would create and
+    // record a console over it.
     let fixture = Fixture::new();
     let manager = tail_viewer(&fixture);
     report(&fixture, "w1:t5", "w1", 1);
@@ -1300,10 +1301,7 @@ fn a_stale_tail_only_the_locked_proof_sees_is_never_healed() {
         .recreate_headless_viewer_in_workspace("lead", false, true, Some("w1"))
         .unwrap();
     assert_eq!(tab.as_deref(), Some("w1:t5"));
-    assert!(
-        matches!(how, ViewerRecreation::StaleTailProtected(_)),
-        "{how:?}"
-    );
+    assert!(matches!(how, ViewerRecreation::Unproven(_)), "{how:?}");
     assert_eq!(
         manager.load("lead").unwrap().viewer_kind().as_deref(),
         Some("tail")
@@ -1354,4 +1352,142 @@ fn an_unreadable_restore_config_errors_instead_of_dropping_protection() {
         "w1:t5"
     );
     assert_eq!(creates(&fixture), 0);
+}
+
+#[test]
+fn a_protected_tail_listing_needs_herdrs_tab_report() {
+    // #2733 review, the shared helper: empty proves dead only on
+    // positive absence or zero panes, nonempty only on an equal
+    // count. A missing count, an agent status beside zero panes, a
+    // disagreement, or an unreadable report is unproven.
+    let info = |pane_count, agent_status| {
+        Ok(crate::client::TabInfo {
+            workspace_id: Some("w1".to_owned()),
+            pane_count,
+            agent_status,
+        })
+    };
+    let missing = |code: &str| {
+        Err(format!(
+            r#"tab get: {{"error": {{"code": "{code}", "message": "gone"}}}}"#
+        ))
+    };
+    assert!(protected_tail_listing("w1:t5", 0, &missing("tab_not_found")).is_ok());
+    assert!(protected_tail_listing("w1:t5", 0, &missing("workspace_not_found")).is_ok());
+    assert!(protected_tail_listing("w1:t5", 0, &info(Some(0), None)).is_ok());
+    assert!(protected_tail_listing("w1:t5", 2, &info(Some(2), None)).is_ok());
+    for (listed, report) in [
+        (0, info(Some(1), None)),
+        (0, info(Some(0), Some("working".to_owned()))),
+        (0, info(None, None)),
+        (0, Err("connection reset".to_owned())),
+        (1, info(Some(2), None)),
+        (1, info(Some(0), None)),
+        (1, info(None, None)),
+        (1, missing("tab_not_found")),
+        (1, Err("connection reset".to_owned())),
+    ] {
+        assert!(
+            protected_tail_listing("w1:t5", listed, &report).is_err(),
+            "{listed}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn automatic_paths_never_heal_a_protected_tail_the_listing_missed() {
+    // #2733 review: the wrapper's ensure and restore's row, with
+    // every listing persistently missing the tail, then with only an
+    // idle sibling listed while Herdr counts two panes. Neither
+    // creates, types into the sibling, closes, or re-records.
+    for case in ["empty", "count-disagreeing"] {
+        let fixture = Fixture::new();
+        let manager = tail_viewer(&fixture);
+        fixture
+            .client
+            .unlisted_panes
+            .lock()
+            .unwrap()
+            .insert("w1:p5".to_owned());
+        if case == "count-disagreeing" {
+            push_pane(&fixture, "w1:p6", "w1:t5", "w1");
+            pane_blank(&fixture);
+            report(&fixture, "w1:t5", "w1", 2);
+        } else {
+            report(&fixture, "w1:t5", "w1", 1);
+        }
+        fs::write(
+            manager.registry.join("restore.json"),
+            json!({"schema": "agentctl-restore/v1", "coordinator": "lead"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            manager
+                .ensure_headless_console_tab_automatic("lead")
+                .unwrap(),
+            "w1:t5",
+            "{case}"
+        );
+        let row = manager
+            .restore_headless_viewer_with_close("lead", false, false, true)
+            .unwrap();
+        assert_eq!(row["state"], "unproven", "{case}: {row}");
+        assert_eq!(row["viewer_tab_id"], "w1:t5", "{case}: {row}");
+        let (tab, how) = manager
+            .recreate_headless_viewer_in_workspace("lead", false, true, Some("w1"))
+            .unwrap();
+        assert_eq!(tab.as_deref(), Some("w1:t5"), "{case}");
+        assert!(
+            matches!(how, ViewerRecreation::Unproven(_)),
+            "{case}: {how:?}"
+        );
+        assert_eq!(creates(&fixture), 0, "{case}");
+        assert!(
+            fixture.client.closed_tabs.lock().unwrap().is_empty(),
+            "{case}"
+        );
+        assert!(
+            fixture.client.viewer_commands.lock().unwrap().is_empty(),
+            "{case}"
+        );
+        let record = manager.load("lead").unwrap();
+        assert_eq!(record.viewer_tab().as_deref(), Some("w1:t5"), "{case}");
+        assert_eq!(record.viewer_kind().as_deref(), Some("tail"), "{case}");
+    }
+}
+
+#[test]
+fn a_proven_dead_protected_tail_heals_and_repair_stays_unprotected() {
+    // #2733 review: a zero-pane report corroborates the empty
+    // listing, so the proven-dead protected tail still heals; a
+    // deliberate repair is not corroborated at all and turns the
+    // count-disagreeing idle sibling over in place.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "tail");
+    report(&fixture, "w1:t5", "w1", 0);
+    let row = manager
+        .restore_headless_viewer_with_close("lead", false, false, true)
+        .unwrap();
+    assert_eq!(row["state"], "recreated", "{row}");
+    assert_ne!(row["viewer_tab_id"], "w1:t5", "{row}");
+
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    fixture
+        .client
+        .unlisted_panes
+        .lock()
+        .unwrap()
+        .insert("w1:p5".to_owned());
+    push_pane(&fixture, "w1:p6", "w1:t5", "w1");
+    pane_blank(&fixture);
+    report(&fixture, "w1:t5", "w1", 2);
+    let repaired = manager.repair_headless_viewer("lead").unwrap();
+    assert_eq!(repaired["state"], "recreated", "{repaired}");
+    assert_eq!(repaired["viewer_tab_id"], "w1:t5", "{repaired}");
+    assert_eq!(
+        manager.load("lead").unwrap().viewer_kind().as_deref(),
+        Some("console")
+    );
 }

@@ -202,9 +202,32 @@ pub struct SeatClaim {
     pub tab_id: Option<String>,
     /// The record's pane.
     pub pane_id: Option<String>,
-    /// `None` when the pane census holds the pane; otherwise Herdr's
-    /// answer for it.
+    /// Herdr's answer for the pane: live in its listed or
+    /// `pane get` tab, gone, or unknown; `None` with no pane.
     pub fate: Option<PaneFate>,
+}
+
+impl SeatClaim {
+    /// The tab Herdr places this seat's live pane in, when its fate
+    /// says so (#2733): the recorded tab can be stale and every pane
+    /// listing can miss the pane, so a claim check that reads only
+    /// the record and the listing leaves that tab's siblings
+    /// closable.
+    #[must_use]
+    pub fn live_tab(&self) -> Option<&str> {
+        match &self.fate {
+            Some(PaneFate::Live { tab_id }) => tab_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this seat's live fate places a pane other than
+    /// `except` in `tab` (#2733).
+    #[must_use]
+    pub fn places_live_pane_in(&self, tab: &str, except: Option<&str>) -> bool {
+        self.live_tab() == Some(tab)
+            && except.is_none_or(|except| self.pane_id.as_deref() != Some(except))
+    }
 }
 
 /// What one pass knows beyond the pane facts: the registry's own
@@ -811,11 +834,38 @@ pub fn classify_dead_named_tab(tab: &DeadNamedTabFacts, own: &str) -> DeadNamedC
             "a viewer tab the record names; viewer healing owns it".to_owned(),
         );
     }
+    // #2733: a seat whose live fate places a pane the listing missed
+    // in this tab keeps the whole tab, whatever the listed sibling
+    // looks like. The seat tab can be stale, so neither the recorded
+    // tab nor the listed occupants name this claim; without this a
+    // sole listed idle or dead sibling classified reusable or
+    // proven dead, and the sweep, tidy or revive could close or
+    // relaunch it beside the live pane — the proven-dead carve-out
+    // included. A tab listing no pane is judged by
+    // `seats_allow_dead_named` below, which reads the same fates.
+    if let Some(seat) = (!tab.panes.is_empty())
+        .then(|| {
+            tab.seats.iter().find(|seat| {
+                seat.live_tab() == Some(tab.tab_id.as_str())
+                    && !tab
+                        .panes
+                        .iter()
+                        .any(|pane| seat.pane_id.as_deref() == Some(pane.pane_id.as_str()))
+            })
+        })
+        .flatten()
+    {
+        return DeadNamedClass::Live(format!(
+            "record {}'s live pane is in this tab; the pane listing missed it",
+            seat.agent
+        ));
+    }
     let claimed_by_other = |pane: &DeadNamedPaneFacts| {
         tab.seats.iter().any(|seat| {
             seat.agent != tab.restoring
                 && (seat.pane_id.as_deref() == Some(pane.pane_id.as_str())
-                    || seat.tab_id.as_deref() == Some(tab.tab_id.as_str()))
+                    || seat.tab_id.as_deref() == Some(tab.tab_id.as_str())
+                    || seat.live_tab() == Some(tab.tab_id.as_str()))
         })
     };
     let live_reason = |pane: &DeadNamedPaneFacts| -> Option<String> {
@@ -1513,8 +1563,10 @@ pub fn plan(
         .filter_map(|a| Some((a.viewer_tab_id.as_deref()?, a)))
         .collect();
     let live_tabs: BTreeSet<&str> = panes.iter().map(|p| p.tab_id.as_str()).collect();
-    // A tab any record names as its seat or viewer tab (#2807): no bare
-    // shell in it is closed, verified claim or not, so a headless agent's
+    // A tab any record names as its seat or viewer tab (#2807), or
+    // Herdr places a record's live pane in (#2733: the seat tab can
+    // be stale and the listing can miss that pane): no bare shell in
+    // it is closed, verified claim or not, so a headless agent's
     // blank viewer is left to the viewer path and its proofs.
     let tab_named = |tab: &str| {
         agents
@@ -1523,7 +1575,7 @@ pub fn plan(
             || evidence
                 .seats
                 .iter()
-                .any(|seat| seat.tab_id.as_deref() == Some(tab))
+                .any(|seat| seat.tab_id.as_deref() == Some(tab) || seat.live_tab() == Some(tab))
     };
 
     let mut rows = Vec::new();
@@ -3341,6 +3393,50 @@ mod tests {
             dead_elsewhere.reason().contains("directory unrelated"),
             "{dead_elsewhere:?}"
         );
+    }
+
+    #[test]
+    fn a_live_seat_fate_keeps_a_tab_whose_listing_missed_it() {
+        // #2733: the coordinator's seat tab is stale, the listing
+        // missed its live pane, and `pane get` places that pane in a
+        // tab carrying the restoring lane's label beside a sole
+        // listed idle or dead sibling. Neither sibling is reusable
+        // or proven dead; in the restoring record's own recorded
+        // tab the dead sibling does not pass the proven-dead
+        // carve-out either.
+        for dead in [false, true] {
+            let mut sibling = dead_named_pane("w1:p2");
+            if dead {
+                sibling.process_missing = true;
+                sibling.idle_shell = Err("no process".into());
+                sibling.composer_readable = false;
+            }
+            let mut tab = dead_named_tab("w1:t2", vec![sibling]);
+            tab.seats.push(SeatClaim {
+                agent: "coord".into(),
+                tab_id: Some("w1:t0".into()),
+                pane_id: Some("w1:p9".into()),
+                fate: Some(PaneFate::Live {
+                    tab_id: Some("w1:t2".into()),
+                }),
+            });
+            let class = classify_dead_named_tab(&tab, "w1");
+            assert_eq!(class.name(), "live", "dead={dead}: {class:?}");
+            assert!(class.reason().contains("listing missed"), "{class:?}");
+            assert_eq!(choose_reusable(&[(&tab, &class)]), None);
+        }
+        let mut sibling = dead_named_pane("w1:p2");
+        sibling.process_missing = true;
+        sibling.idle_shell = Err("no process".into());
+        sibling.composer_readable = false;
+        let mut recorded = dead_named_tab("w1:t1", vec![sibling]);
+        recorded.is_recorded_tab = true;
+        recorded.seats[0].fate = Some(PaneFate::Live {
+            tab_id: Some("w1:t1".into()),
+        });
+        let class = classify_dead_named_tab(&recorded, "w1");
+        assert_eq!(class.name(), "live", "{class:?}");
+        assert!(protected_restore_close_refusal(true, &class).is_some());
     }
 
     #[test]
