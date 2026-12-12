@@ -2194,7 +2194,8 @@ agentctl-headless-viewer-heal):
   wrapper ensuring its own tab while it runs. Each watch pass proves
   every running headless agent's recorded viewer from a complete
   own-workspace census — a listed tab is not a
-  live viewer, a proven non-idle pane is, a stale tail viewer is dead,
+  live viewer, a proven non-idle pane is, a stale tail viewer is dead (a protected
+  coordinator's is reported `stale-tail-protected` and kept, #2733),
   and a just-created or unprobed viewer is unproven — and recreates a
   proven-dead one in the recorded tab's own idle pane when that pane is
   ours and alone, else as a fresh console tab in the own workspace.
@@ -2305,6 +2306,26 @@ A coordinator candidate's row (the designated one, and
 `designated_coordinator` and names no command: revive it with
 `restore`, do not retire it. Rows plan no action; retiring stays with
 the named stop form, which re-proves the record dead.
+Those coordinators are protected uniformly (#2733): the planner
+behind list, `--apply`, `check`, `enable` and the watch never closes
+a protected coordinator's recorded seat, pane or viewer tab however
+idle or orphaned (its row reads `keep (coordinator tab)`, and the
+enable gate refuses such a close however proposed), and its live
+stale `tail` viewer is exempt from automatic close-and-replace in
+the watch, in `restore`, and in the wrapper's periodic ensure —
+health reports a `stale-tail-protected` finding and `tabs check` a
+held row of that name, so neither alerts nor moves an exit, and only
+a deliberate turnover (`agentctl repair NAME`) replaces it. A
+missing or proven-dead protected viewer still heals, in place or
+afresh, never by closing its tab. The one close carve-out is
+restore's proven-dead replacement (#2882): a protected recorded tab
+closes only as a dead pane or dead tab, re-checked from fresh reads,
+in the pre-launch sweep and the tidy alike; live, composer-holding,
+idle and indeterminate recorded tabs are kept, the chosen idle shell
+is relaunched into rather than closed, and a same-named duplicate no
+record names keeps the ordinary rules. `tabs check` therefore exits
+nonzero only for drift automation may act on (plus unproven rows),
+never for a protected orphan, stale tail or `designation_problem`.
 `restore` runs one such pass at its end, on by default
 (turn it off with `tab_hygiene: false` under `duties`), but hygiene does
 not depend on restore finishing (#2912

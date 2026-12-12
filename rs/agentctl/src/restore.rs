@@ -718,13 +718,14 @@ pub(crate) fn designation_problem<A: ManagedApi + ?Sized>(
         .map(|error| error.to_string())
 }
 
-/// The coordinator candidates a listing marks (#2733): the configured
-/// coordinator (restore.json's, after designation following) and the
-/// registry's designated coordinator, resolved by token. When the two
-/// disagree — or `exclude` lists the designated name — both are named,
-/// so a confused configuration never offers either candidate for
-/// retirement. Reporting only: this set closes and keeps nothing.
-pub(crate) fn coordinator_candidates<A: ManagedApi + ?Sized>(
+/// The protected coordinators (#2733): the configured coordinator
+/// (restore.json's, after designation following) and the registry's
+/// designated coordinator, resolved by token. When the two disagree
+/// — or `exclude` lists the designated name — both are protected, so
+/// a confused configuration never exposes either to a close, a
+/// stale-tail heal, or a retire offer. The one set the planner, the
+/// viewer heals, the restore sweeps and gardening all judge by.
+pub(crate) fn protected_coordinators<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     config: &RestoreConfig,
 ) -> std::collections::BTreeSet<String> {
@@ -736,6 +737,21 @@ pub(crate) fn coordinator_candidates<A: ManagedApi + ?Sized>(
         candidates.insert(name);
     }
     candidates
+}
+
+/// [`protected_coordinators`] for a caller holding no config (the
+/// headless wrapper's periodic viewer ensure, #2733): load
+/// `restore.json`, follow the designation as the commands do, and
+/// judge by the same set. An unreadable config contributes no
+/// configured name; the designation still protects its coordinator.
+pub(crate) fn protected_coordinators_in_registry<A: ManagedApi + ?Sized>(
+    client: &A,
+    manager: &ManagedAgents<'_, A>,
+    registry: &Path,
+) -> std::collections::BTreeSet<String> {
+    let mut config = RestoreConfig::load(registry).unwrap_or_else(|_| RestoreConfig::empty());
+    let _ = designation_problem(client, registry, &mut config);
+    protected_coordinators(manager, &config)
 }
 
 impl RestoreConfig {
@@ -3082,6 +3098,7 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
         crate::tabs::choose_reusable(&pairs).map(str::to_owned)
     };
     let snapshotting = client.snapshots_reads();
+    let restoring_protected = protected_coordinators(manager, config).contains(name);
     // Dead-tab closes run recorded-tab first (#2882), then in shown
     // order: the recorded tab is the one revive's reuse prefers, so
     // it is also the first close decided.
@@ -3123,6 +3140,28 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
             rows.push(row);
             continue;
         };
+        // #2733 carve-out, explicitly: a protected coordinator's
+        // recorded tab (seat, viewer, or its pane's tab) closes here
+        // only as a proven-dead replacement, re-checked below; live
+        // and indeterminate classes never reach a close kind, and a
+        // non-chosen idle recorded tab is kept. The chosen reusable
+        // shell above is a relaunch, not a close, and a same-named
+        // duplicate no record names keeps the ordinary rules.
+        let protected_tab = restoring_protected
+            && (facts.is_recorded_tab
+                || facts.is_viewer_tab
+                || record["pane_id"]
+                    .as_str()
+                    .is_some_and(|pane| facts.panes.iter().any(|found| found.pane_id == pane)));
+        if let Some(reason) = crate::tabs::protected_restore_close_refusal(protected_tab, class) {
+            row["action"] = json!("kept");
+            row["reason"] = json!(reason);
+            if dry_run {
+                row["dry_run"] = json!(true);
+            }
+            rows.push(row);
+            continue;
+        }
         // Closes follow the hygiene switches (#2882); reuse above is
         // revive launch mechanics and stays. A dry run applies the
         // same gates: a preview must not promise a close the real
@@ -4693,10 +4732,12 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
     manager: &crate::subagents::ManagedAgents<'_, A>,
     registry: &Path,
     host: &dyn Host,
+    config: &RestoreConfig,
     names: &[String],
     dry_run: bool,
     allow_close: bool,
 ) -> Vec<Value> {
+    let protected = protected_coordinators(manager, config);
     let mut rows = Vec::new();
     for name in names {
         let Ok(census) = manager.census_record(name) else {
@@ -4706,8 +4747,13 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
         {
             continue;
         }
-        let Some(mut row) = manager.restore_headless_viewer_with_close(name, dry_run, allow_close)
-        else {
+        let is_protected = protected.contains(name);
+        let Some(mut row) = manager.restore_headless_viewer_with_close(
+            name,
+            dry_run,
+            allow_close && !is_protected,
+            is_protected,
+        ) else {
             continue;
         };
         if let Some(refresh) = stale_wrapper_refresh(host, registry, name) {
@@ -5278,6 +5324,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
         match own {
             Err(reason) => tidy.push(tidy_skip(&reason)),
             Ok((own, records, panes)) => {
+                let protected_names = protected_coordinators(&manager, config);
                 let claimed: std::collections::BTreeSet<String> = records
                     .iter()
                     .filter_map(|(_, status)| status["pane_id"].as_str().map(str::to_owned))
@@ -5487,6 +5534,32 @@ pub fn restore<A: ManagedApi + ?Sized>(
                                         record_cwd: cwd_of(name).unwrap_or_default(),
                                     };
                                     let class = crate::tabs::classify_dead_named_tab(&facts, &own);
+                                    // #2733: same carve-out as the pre-launch
+                                    // sweep — a protected coordinator's
+                                    // recorded tab closes only proven dead.
+                                    let protected_tab = protected_names.contains(name)
+                                        && (facts.is_recorded_tab
+                                            || facts.is_viewer_tab
+                                            || record["pane_id"].as_str().is_some_and(|pane| {
+                                                facts
+                                                    .panes
+                                                    .iter()
+                                                    .any(|found| found.pane_id == pane)
+                                            }));
+                                    if let Some(reason) =
+                                        crate::tabs::protected_restore_close_refusal(
+                                            protected_tab,
+                                            &class,
+                                        )
+                                    {
+                                        if matches!(class, crate::tabs::DeadNamedClass::Reusable) {
+                                            tidy.push(json!({
+                                                "tab_id": tab, "action": "kept",
+                                                "reason": reason,
+                                            }));
+                                        }
+                                        continue;
+                                    }
                                     match class {
                                         crate::tabs::DeadNamedClass::Reusable
                                         | crate::tabs::DeadNamedClass::DeadPane => {
@@ -5858,6 +5931,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
         &manager,
         registry,
         host,
+        config,
         &names,
         options.dry_run,
         config.duties.tab_hygiene && config.close_bare_shells,
@@ -7911,6 +7985,9 @@ fn gather_census<A: ManagedApi + ?Sized>(
             seats,
             listed_tabs,
             tab_reports,
+            // #2733: gathered once here, so list, apply, check, enable
+            // and the watch all plan by the same protected set.
+            protected_coordinators: protected_coordinators(manager, config),
         },
         truncated,
     })
@@ -8241,7 +8318,7 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
     // records before the pane listing, so a lane started mid-listing is
     // absent, never listed while live. No action above is planned from
     // these rows.
-    let candidates = coordinator_candidates(&manager, config);
+    let candidates = protected_coordinators(&manager, config);
     let pane_missing: Vec<crate::tabs::PaneMissingRow> =
         crate::tabs::pane_missing_rows(&census.agents, &census.pane_facts, &candidates)
             .into_iter()
@@ -8562,7 +8639,9 @@ fn tabs_apply_resolved<A: ManagedApi + ?Sized>(
 }
 
 /// One `headless_viewer` finding carrying its per-agent viewer row
-/// (#2791): `recreated` is healthy, `dead` and `failed` fail (so the
+/// (#2791): `recreated` and `stale-tail-protected` (#2733: reported,
+/// never alerted or healed automatically) are healthy, `dead` and
+/// `failed` fail (so the
 /// coordinator alert names them, at most hourly per agent, and a
 /// `--once` pass fails on them), and `unproven` is could-not-check —
 /// `ok` null, never a failing finding and never alerted, although a
@@ -8577,7 +8656,7 @@ fn headless_viewer_finding(mut row: Value) -> Value {
         finding(
             "headless_viewer",
             &name,
-            state == "recreated",
+            matches!(state.as_str(), "recreated" | "stale-tail-protected"),
             format!("{state}: {reason}"),
             Value::Null,
         )
@@ -8676,7 +8755,24 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
             crate::subagents::HeadlessViewerProof::Unproven(reason) => {
                 findings.push(unproven(reason));
             }
-            crate::subagents::HeadlessViewerProof::Dead(reason) if !heal => {
+            crate::subagents::HeadlessViewerProof::StaleTail(reason)
+                if census.evidence.protected_coordinators.contains(&agent.name) =>
+            {
+                findings.push(headless_viewer_finding(headless_viewer_row(
+                    &agent.name,
+                    Some(tab),
+                    "stale-tail-protected",
+                    format!(
+                        "{reason}; protected coordinator, replaced only by a \
+                         deliberate turnover (agentctl repair {})",
+                        agent.name
+                    ),
+                )));
+            }
+            crate::subagents::HeadlessViewerProof::Dead(reason)
+            | crate::subagents::HeadlessViewerProof::StaleTail(reason)
+                if !heal =>
+            {
                 findings.push(headless_viewer_finding(headless_viewer_row(
                     &agent.name,
                     Some(tab),
@@ -8684,10 +8780,13 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
                     reason,
                 )));
             }
-            crate::subagents::HeadlessViewerProof::Dead(reason) => {
+            crate::subagents::HeadlessViewerProof::Dead(reason)
+            | crate::subagents::HeadlessViewerProof::StaleTail(reason) => {
                 let recreated = manager.recreate_headless_viewer_in_workspace(
                     &agent.name,
-                    allow_close,
+                    // #2733: a protected coordinator's dead viewer
+                    // heals in place or afresh, never by closing its tab.
+                    allow_close && !census.evidence.protected_coordinators.contains(&agent.name),
                     Some(own),
                 );
                 match recreated {
@@ -9393,7 +9492,9 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                 match manager.ensure_headless_viewer_typed(
                     &agent,
                     &workspace_id,
-                    closes_allowed && recorded_inside,
+                    closes_allowed
+                        && recorded_inside
+                        && !census.evidence.protected_coordinators.contains(&agent),
                 ) {
                     Ok(_) => {}
                     Err(crate::subagents::ViewerEnsureError::InspectionUnproven(error)) => {

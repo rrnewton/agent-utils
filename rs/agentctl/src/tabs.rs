@@ -227,6 +227,43 @@ pub struct Evidence {
     pub listed_tabs: BTreeSet<String>,
     /// Herdr's report for each orphan candidate, or why it is unreadable.
     pub tab_reports: BTreeMap<String, Result<crate::client::TabInfo, String>>,
+    /// The protected coordinators (#2733): the designated coordinator
+    /// plus `restore.json`'s when the two disagree. Their recorded
+    /// tabs are never closed by hygiene; only restore's proven-dead
+    /// replacement (#2882) may close one.
+    pub protected_coordinators: BTreeSet<String>,
+}
+
+/// The recorded tabs of the protected coordinators (#2733): each one's
+/// viewer tab, seat tab, and the tab Herdr places its recorded pane
+/// in. A same-named duplicate none of these names is not the
+/// coordinator's tab and keeps the ordinary rules.
+#[must_use]
+pub fn protected_tabs(
+    panes: &[PaneFacts],
+    agents: &[AgentFacts],
+    evidence: &Evidence,
+) -> BTreeSet<String> {
+    agents
+        .iter()
+        .filter(|agent| evidence.protected_coordinators.contains(&agent.name))
+        .flat_map(|agent| {
+            let pane_tab = agent.pane_id.as_deref().and_then(|pane_id| {
+                panes
+                    .iter()
+                    .find(|pane| pane.pane_id == pane_id)
+                    .map(|pane| pane.tab_id.clone())
+            });
+            let seat_tab = evidence
+                .seats
+                .iter()
+                .find(|seat| seat.agent == agent.name)
+                .and_then(|seat| seat.tab_id.clone());
+            [agent.viewer_tab_id.clone(), pane_tab, seat_tab]
+                .into_iter()
+                .flatten()
+        })
+        .collect()
 }
 
 impl Evidence {
@@ -382,6 +419,13 @@ pub fn orphan_proof(
     };
     if !evidence.incomplete.is_empty() {
         return Err("census incomplete".to_owned());
+    }
+    // #2733: in the proof itself, so the planner and `tabs check`
+    // (which asks the proof directly) cannot disagree. Restore's
+    // proven-dead replacement judges by `seats_allow_dead_named`,
+    // not this proof, so its carve-out stands.
+    if protected_tabs(panes, agents, evidence).contains(tab) {
+        return Err("coordinator tab".to_owned());
     }
     if !evidence.listed_tabs.contains(tab) {
         return Err("not in the workspace's tab listing".to_owned());
@@ -629,6 +673,22 @@ impl DeadNamedClass {
             }
         }
     }
+}
+
+/// Why restore must not close a protected coordinator's recorded tab
+/// in this class (#2733), or `None` when it may. The carve-out is
+/// exactly the proven-dead replacement (#2882): a dead pane or a dead
+/// tab, each re-checked from fresh reads at close time. A live,
+/// composer-holding, reusable-idle or unproven recorded tab is never
+/// closed — reuse of the chosen idle shell is a relaunch, decided by
+/// the caller before this guard, not a close.
+#[must_use]
+pub fn protected_restore_close_refusal(
+    protected_tab: bool,
+    class: &DeadNamedClass,
+) -> Option<&'static str> {
+    (protected_tab && !matches!(class, DeadNamedClass::DeadPane | DeadNamedClass::DeadTab))
+        .then_some("protected coordinator tab; only a proven-dead restore replacement may close it")
 }
 
 /// Observed facts about one pane of a same-named tab (#2882).
@@ -1422,6 +1482,13 @@ pub fn duplicate_of<'a>(pane: &PaneFacts, agents: &'a [AgentFacts]) -> Option<&'
 /// plan only lists. While any incompleteness reason stands, nothing
 /// closes. A stale tail viewer is never closed here: the viewer
 /// replacement ([`TabAction::CreateViewer`]) proves and closes it.
+/// A protected coordinator's recorded tabs
+/// ([`Evidence::protected_coordinators`]) are never a close candidate
+/// however idle or orphaned, and its stale tail viewer is never
+/// healed away (#2733): health reports it and a deliberate turnover
+/// (`repair`) replaces it. A missing or proven-dead viewer still
+/// creates, because creation closes nothing; the execution paths
+/// withhold the close half for a protected name.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
@@ -1436,6 +1503,7 @@ pub fn plan(
 ) -> (Vec<TabRow>, Vec<TabAction>) {
     let own = evidence.own_workspace.as_deref();
     let complete = evidence.incomplete.is_empty();
+    let protected = protected_tabs(panes, agents, evidence);
     let by_viewer: BTreeMap<&str, &AgentFacts> = agents
         .iter()
         .filter_map(|a| Some((a.viewer_tab_id.as_deref()?, a)))
@@ -1467,6 +1535,8 @@ pub fn plan(
             verdict = "keep (no own workspace: listing only)".to_owned();
         } else if !inside {
             verdict = "keep (outside the registry's workspace)".to_owned();
+        } else if protected.contains(&pane.tab_id) {
+            verdict = "keep (coordinator tab)".to_owned();
         } else if owner.is_none() && claimed_by_id(pane, agents) {
             // #1971 re-review (1): an unverified claim blocks every close.
             verdict = "keep (unverified claim)".to_owned();
@@ -1543,7 +1613,9 @@ pub fn plan(
             let aged = tab_since
                 .get(tab)
                 .is_some_and(|since| *since < now && now - since >= grace_seconds);
-            let verdict = if !aged {
+            let verdict = if protected.contains(tab) {
+                "keep (coordinator tab)".to_owned()
+            } else if !aged {
                 "keep (orphan grace)".to_owned()
             } else {
                 match orphan_proof(tab, panes, agents, evidence) {
@@ -1598,9 +1670,14 @@ pub fn plan(
                     .iter()
                     .all(|pane| pane.idle_shell == Some(true)));
         let stale_tail = viewer_alive && agent.viewer_is_tail;
+        // #2733: a protected coordinator's live stale tail is exempt
+        // from automatic close-and-replace; a dead viewer still heals.
+        let protected_stale_tail =
+            stale_tail && evidence.protected_coordinators.contains(&agent.name);
         if agent.headless
             && (agent.lifecycle == "running" || agent.live_proven)
             && (stale_tail || viewer_dead)
+            && !protected_stale_tail
         {
             // Not while the census is incomplete (#2807 S3).
             if let Some(workspace) = own.filter(|_| complete) {
@@ -3418,5 +3495,143 @@ mod tests {
         // Whole-listing join: the orphan's owner claim blocks the viewer.
         assert_eq!(tab_idle_owners(&rows, &claims)[1], None);
         assert_eq!(tab_idle_owners(&rows, &claims)[6], None);
+    }
+
+    #[test]
+    fn protected_coordinator_tabs_never_close_and_its_stale_tail_never_heals() {
+        // #2733: seat orphan, a bare shell sharing the coordinator's
+        // tab, and a live stale tail are all kept; the same shapes
+        // unprotected close or heal, and a proven-dead protected
+        // viewer still creates.
+        let mut evidence = orphan_evidence("w1:t9");
+        evidence.seats[0].agent = "coord".into();
+        evidence.protected_coordinators.insert("coord".into());
+        let agents = vec![agent("coord", Some("w1:p99"))];
+        assert_eq!(
+            orphan_proof("w1:t9", &[], &agents, &evidence),
+            Err("coordinator tab".to_owned())
+        );
+        let order = vec![("w1".to_owned(), "w1:t9".to_owned())];
+        let (rows, actions) = plan(
+            &[],
+            &order,
+            &agents,
+            &BTreeMap::new(),
+            &since("w1:t9", 0.0),
+            10_000.0,
+            600.0,
+            &evidence,
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(rows[0].verdict, "keep (coordinator tab)");
+        evidence.protected_coordinators.clear();
+        let (_, actions) = plan(
+            &[],
+            &order,
+            &agents,
+            &BTreeMap::new(),
+            &since("w1:t9", 0.0),
+            10_000.0,
+            600.0,
+            &evidence,
+        );
+        assert!(matches!(actions[..], [TabAction::CloseTab { .. }]));
+
+        let panes = vec![
+            pane("w1:p1", "w1:t1", "w1", "coord", false, false),
+            pane("w1:p2", "w1:t1", "w1", "coord", true, false),
+            pane("w1:p3", "w1:t3", "w1", "scratch", true, false),
+        ];
+        let mut evidence = Evidence::complete("w1");
+        evidence.protected_coordinators.insert("coord".into());
+        let bare = BTreeMap::from([("w1:p2".to_owned(), 0.0), ("w1:p3".to_owned(), 0.0)]);
+        let (_, actions) = plan(
+            &panes,
+            &[],
+            &[agent("coord", Some("w1:p1"))],
+            &bare,
+            &BTreeMap::new(),
+            10_000.0,
+            600.0,
+            &evidence,
+        );
+        assert!(
+            matches!(
+                actions[..],
+                [TabAction::ClosePane { ref pane_id, .. }] if pane_id == "w1:p3"
+            ),
+            "{actions:?}"
+        );
+
+        let headless = |name: &str, tab: &str| {
+            let mut facts = agent(name, None);
+            facts.headless = true;
+            facts.viewer_tab_id = Some(tab.into());
+            facts.viewer_is_tail = true;
+            facts
+        };
+        let agents = vec![headless("coord", "w1:t5"), headless("lane", "w1:t6")];
+        let panes = vec![
+            pane("w1:p5", "w1:t5", "w1", "coord", false, false),
+            pane("w1:p6", "w1:t6", "w1", "lane", false, false),
+        ];
+        let (_, actions) = plan(
+            &panes,
+            &[],
+            &agents,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            10_000.0,
+            600.0,
+            &evidence,
+        );
+        assert!(
+            matches!(
+                actions[..],
+                [TabAction::CreateViewer { ref agent, .. }] if agent == "lane"
+            ),
+            "{actions:?}"
+        );
+        // Proven dead (only an idle shell): creation closes nothing.
+        let dead = vec![pane("w1:p5", "w1:t5", "w1", "coord", true, false)];
+        let (_, actions) = plan(
+            &dead,
+            &[],
+            &agents[..1],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            10_000.0,
+            600.0,
+            &evidence,
+        );
+        assert!(
+            matches!(
+                actions[..],
+                [TabAction::CreateViewer { ref agent, .. }] if agent == "coord"
+            ),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn the_restore_carve_out_is_exactly_the_proven_dead_classes() {
+        // #2733/#2882: protected live, composer, idle and unproven
+        // recorded tabs never close; dead pane and dead tab may, and
+        // an unprotected tab is this guard's business not at all.
+        for class in [
+            DeadNamedClass::Live("live".into()),
+            DeadNamedClass::ComposerText,
+            DeadNamedClass::Reusable,
+            DeadNamedClass::Unproven("unknown".into()),
+        ] {
+            assert!(
+                protected_restore_close_refusal(true, &class).is_some(),
+                "{class:?}"
+            );
+            assert_eq!(protected_restore_close_refusal(false, &class), None);
+        }
+        for class in [DeadNamedClass::DeadPane, DeadNamedClass::DeadTab] {
+            assert_eq!(protected_restore_close_refusal(true, &class), None);
+        }
     }
 }

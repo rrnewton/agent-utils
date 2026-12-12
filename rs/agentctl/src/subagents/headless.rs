@@ -1331,7 +1331,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             && takeover_marker(&record).is_none()
                     });
                     if ours {
-                        let outcome = match self.ensure_headless_console_tab(agent_name) {
+                        let outcome = match self.ensure_headless_console_tab_automatic(agent_name) {
                             Ok(tab) => {
                                 // A different tab than last tick means churn (the
                                 // console keeps dying): back off like a failure.

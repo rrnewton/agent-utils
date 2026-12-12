@@ -651,7 +651,7 @@ fn the_proof_judges_stale_tails_splits_and_young_viewers() {
     let manager = tail_viewer(&fixture);
     let (_, proof) = manager.headless_viewer_proof("lead").unwrap();
     assert!(
-        matches!(proof, HeadlessViewerProof::Dead(ref reason) if reason.contains("stale tail")),
+        matches!(proof, HeadlessViewerProof::StaleTail(ref reason) if reason.contains("stale tail")),
         "{proof:?}"
     );
     // The console itself is the paved view, whatever the record says.
@@ -971,7 +971,7 @@ fn ensure_judges_every_pane_in_both_orders_and_still_replaces_stale_tails() {
                 assert_eq!(proof, HeadlessViewerProof::Live, "{kind} {order:?}");
             } else {
                 assert!(
-                    matches!(proof, HeadlessViewerProof::Dead(_)),
+                    matches!(proof, HeadlessViewerProof::StaleTail(_)),
                     "{kind} {order:?}: {proof:?}"
                 );
             }
@@ -1229,4 +1229,36 @@ fn a_fallback_inspection_error_after_a_close_is_a_failure_not_unproven() {
         assert_eq!(creates(&fixture), 0, "closed={closed}");
         assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn automatic_paths_keep_a_protected_stale_tail_and_repair_turns_it_over() {
+    // #2733: restore.json's coordinator, a live stale tail. The
+    // wrapper's periodic ensure and restore's viewer row keep it
+    // exactly as found; a deliberate repair replaces it.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    report(&fixture, "w1:t5", "w1", 1);
+    fs::write(
+        manager.registry.join("restore.json"),
+        json!({"schema": "agentctl-restore/v1", "coordinator": "lead"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        manager
+            .ensure_headless_console_tab_automatic("lead")
+            .unwrap(),
+        "w1:t5"
+    );
+    let row = manager
+        .restore_headless_viewer_with_close("lead", false, false, true)
+        .unwrap();
+    assert_eq!(row["state"], "stale-tail-protected", "{row}");
+    assert_eq!(row["viewer_tab_id"], "w1:t5");
+    assert_eq!(creates(&fixture), 0);
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    let repaired = manager.repair_headless_viewer("lead").unwrap();
+    assert_eq!(repaired["state"], "recreated", "{repaired}");
+    assert_ne!(repaired["viewer_tab_id"], "w1:t5");
 }

@@ -8969,3 +8969,59 @@ fn restore_revives_with_arguments_set_after_launch() {
         revived.arguments
     );
 }
+
+#[test]
+fn a_watch_pass_reports_a_protected_stale_tail_without_healing_it() {
+    // #2733: the stale tail of `a_live_console_viewer...`, with its
+    // agent the configured coordinator. Health carries a healthy
+    // `stale-tail-protected` finding; nothing is typed, closed or
+    // re-recorded, so no alert or close-and-replace follows.
+    let (fixture, host, mut config) = dead_viewer_world();
+    config.coordinator = Some("lead".to_owned());
+    fixture
+        .manager()
+        .set_viewer_tab_kind("lead", Some("tab-v".to_owned()), Some("tail"))
+        .unwrap();
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture
+        .client
+        .tail_panes
+        .lock()
+        .unwrap()
+        .insert("pv".to_owned());
+    fixture.client.tab_infos.lock().unwrap().insert(
+        "tab-v".to_owned(),
+        crate::client::TabInfo {
+            workspace_id: Some("workspace".to_owned()),
+            pane_count: Some(1),
+            agent_status: None,
+        },
+    );
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+    )
+    .unwrap();
+    let findings = viewer_findings(&health);
+    assert_eq!(findings.len(), 1, "{health}");
+    assert_eq!(findings[0]["ok"], true, "{health}");
+    assert_eq!(
+        findings[0]["viewer"]["state"], "stale-tail-protected",
+        "{health}"
+    );
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture
+            .manager()
+            .load("lead")
+            .unwrap()
+            .viewer_tab()
+            .as_deref(),
+        Some("tab-v")
+    );
+}

@@ -1550,6 +1550,12 @@ pub(crate) enum HeadlessViewerProof {
     Live,
     /// Proven not a live viewer, with the reason.
     Dead(String),
+    /// A recorded tail viewer with a non-idle pane (#2733): live, but
+    /// not the paved console view. Distinct from `Dead` so automatic
+    /// paths can exempt a protected coordinator's stale tail from
+    /// close-and-replace while still healing a proven-dead viewer;
+    /// a deliberate `repair` treats it as dead.
+    StaleTail(String),
     /// Nothing could prove the state either way, with the reason.
     Unproven(String),
     /// The record names no viewer tab.
@@ -1628,7 +1634,7 @@ fn viewer_proof_from_states(
     if console {
         HeadlessViewerProof::Live
     } else if stale_tail && (tail || foreign || non_idle) {
-        HeadlessViewerProof::Dead(format!(
+        HeadlessViewerProof::StaleTail(format!(
             "viewer tab {tab} is a stale tail viewer (console is the paved view)"
         ))
     } else if tail || (states.len() > 1 && (foreign || non_idle)) {
@@ -3327,7 +3333,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         HeadlessViewerProof::Live | HeadlessViewerProof::Unproven(_) => {
                             ours || label_unreadable
                         }
-                        HeadlessViewerProof::Dead(_) => {
+                        HeadlessViewerProof::Dead(_) | HeadlessViewerProof::StaleTail(_) => {
                             !stale_tail && !all_idle && label_unreadable
                         }
                         HeadlessViewerProof::NoViewer => false,
@@ -3468,6 +3474,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// the headless wrapper itself call, so no start path can forget the tab.
     pub fn ensure_headless_console_tab(&self, agent_name: &str) -> Result<String> {
         self.ensure_headless_console_tab_with_close(agent_name, true)
+    }
+
+    /// The wrapper's periodic ensure (#2733): automatic, so a protected
+    /// coordinator's stale tail is kept as found (its recorded tab is
+    /// the answer) and no protected tab is ever closed to replace it;
+    /// a missing or proven-dead viewer still heals. A deliberate
+    /// start or `repair` keeps the ordinary path.
+    pub(crate) fn ensure_headless_console_tab_automatic(&self, agent_name: &str) -> Result<String> {
+        let protected =
+            crate::restore::protected_coordinators_in_registry(self.client, self, &self.registry)
+                .contains(agent_name);
+        if protected {
+            if let Ok((Some(tab), HeadlessViewerProof::StaleTail(_))) =
+                self.headless_viewer_proof(agent_name)
+            {
+                return Ok(tab);
+            }
+        }
+        self.ensure_headless_console_tab_with_close(agent_name, !protected)
     }
 
     /// [`Self::ensure_headless_console_tab`], closing a replaced viewer tab only
@@ -3627,7 +3652,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "agent {agent_name:?} records no viewer tab to recreate"
                 )),
             )),
-            HeadlessViewerProof::Dead(_) => {
+            HeadlessViewerProof::Dead(_) | HeadlessViewerProof::StaleTail(_) => {
                 let tab = recorded.unwrap_or_default();
                 // In place when the recorded tab is ours, holds exactly
                 // one pane, and that pane is a proven idle shell: type the
@@ -3696,9 +3721,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 } else {
                     match self.headless_viewer_proof(agent_name) {
                         Ok((_, HeadlessViewerProof::Live)) => ViewerRecreation::EnsuredExisting,
-                        Ok((_, HeadlessViewerProof::Dead(reason))) => {
-                            ViewerRecreation::StillDead(reason)
-                        }
+                        Ok((
+                            _,
+                            HeadlessViewerProof::Dead(reason)
+                            | HeadlessViewerProof::StaleTail(reason),
+                        )) => ViewerRecreation::StillDead(reason),
                         Ok((_, HeadlessViewerProof::Unproven(reason))) => {
                             ViewerRecreation::Unproven(reason)
                         }
@@ -3745,7 +3772,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "name": agent_name, "state": "unproven",
                 "viewer_tab_id": tab, "reason": reason,
             }),
-            HeadlessViewerProof::Dead(reason) => {
+            HeadlessViewerProof::Dead(reason) | HeadlessViewerProof::StaleTail(reason) => {
                 let (now, how) = self.recreate_headless_viewer(agent_name, true)?;
                 match how {
                     ViewerRecreation::AlreadyLive => json!({
@@ -3779,16 +3806,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// restarts a harness process.
     #[cfg(test)]
     pub(crate) fn restore_headless_viewer(&self, agent_name: &str, dry_run: bool) -> Option<Value> {
-        self.restore_headless_viewer_with_close(agent_name, dry_run, true)
+        self.restore_headless_viewer_with_close(agent_name, dry_run, true, false)
     }
 
     /// [`Self::restore_headless_viewer`], closing a replaced viewer tab only
-    /// when `allow_close` (#2807 S17).
+    /// when `allow_close` (#2807 S17). A `protected` coordinator's stale
+    /// tail is reported `stale-tail-protected` and never replaced here
+    /// (#2733); the caller also withholds `allow_close` for it, so a
+    /// proven-dead viewer heals without closing its tab.
     pub(crate) fn restore_headless_viewer_with_close(
         &self,
         agent_name: &str,
         dry_run: bool,
         allow_close: bool,
+        protected: bool,
     ) -> Option<Value> {
         let (tab, proof) = match self.headless_viewer_proof(agent_name) {
             Ok(found) => found,
@@ -3809,7 +3840,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 row["state"] = json!("unproven");
                 row["reason"] = json!(reason);
             }
-            HeadlessViewerProof::Dead(reason) => {
+            HeadlessViewerProof::StaleTail(reason) if protected => {
+                row["state"] = json!("stale-tail-protected");
+                row["reason"] = json!(format!(
+                    "{reason}; protected coordinator, replaced only by a deliberate turnover"
+                ));
+            }
+            HeadlessViewerProof::Dead(reason) | HeadlessViewerProof::StaleTail(reason) => {
                 if dry_run {
                     row["state"] = json!("dead");
                     row["reason"] = json!(reason);

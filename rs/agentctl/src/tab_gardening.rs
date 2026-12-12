@@ -1050,6 +1050,9 @@ struct OrphanFact {
 enum ViewerState {
     Alive,
     Dead(String),
+    /// A protected coordinator's live stale tail (#2733): reported as
+    /// held, never a violation automation could act on.
+    StaleTailProtected(String),
     Unprobed(String),
 }
 
@@ -1318,6 +1321,18 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
                 ),
                 Some(dead_viewer_fix(facts, viewer)),
             )),
+            ViewerState::StaleTailProtected(reason) => held.push(CheckRow::new(
+                "stale-tail-protected",
+                format!(
+                    "agent {} viewer tab {}: {reason}; protected coordinator",
+                    viewer.agent,
+                    viewer.tab.as_deref().unwrap_or("none")
+                ),
+                Some(format!(
+                    "replaced only by a deliberate turnover: agentctl repair {}",
+                    viewer.agent
+                )),
+            )),
             ViewerState::Unprobed(reason) => unproven.push(CheckRow::new(
                 "viewer-unprobed",
                 format!("agent {} viewer: {reason}", viewer.agent),
@@ -1481,7 +1496,18 @@ pub(crate) fn recheck_proposed_closes(dry: &DryRunFacts) -> std::result::Result<
         .own_workspace
         .as_deref()
         .ok_or_else(|| "no own workspace".to_owned())?;
+    let protected = crate::tabs::protected_tabs(&dry.pane_facts, &dry.agents, &dry.evidence);
     for action in &dry.proposed {
+        // #2733: the planner never proposes one, and the enable gate
+        // refuses a protected close however it was proposed.
+        let close_tab = match action {
+            crate::tabs::TabAction::ClosePane { tab_id, .. }
+            | crate::tabs::TabAction::CloseTab { tab_id, .. } => Some(tab_id),
+            _ => None,
+        };
+        if let Some(tab) = close_tab.filter(|tab| protected.contains(*tab)) {
+            return Err(format!("tab {tab}: protected coordinator tab"));
+        }
         match action {
             crate::tabs::TabAction::ClosePane { pane_id, .. } => {
                 let pane = dry
@@ -1646,7 +1672,11 @@ fn viewer_facts(dry: &DryRunFacts, own: &str, complete: bool, now: f64) -> Vec<V
             }
         });
         let state = if alive && agent.viewer_is_tail {
-            ViewerState::Dead("viewer is a stale tail viewer".to_owned())
+            if dry.evidence.protected_coordinators.contains(&agent.name) {
+                ViewerState::StaleTailProtected("viewer is a stale tail viewer".to_owned())
+            } else {
+                ViewerState::Dead("viewer is a stale tail viewer".to_owned())
+            }
         } else if alive {
             ViewerState::Alive
         } else if let Some(reason) = unprobed {
@@ -3731,12 +3761,28 @@ mod tests {
             terminal_id: None,
         };
         let refused = recheck_proposed_closes(&dry(
-            vec![close_pane],
-            vec![claimed],
+            vec![close_pane.clone()],
+            vec![claimed.clone()],
             crate::tabs::Evidence::complete("w1"),
         ))
         .unwrap_err();
         assert!(refused.contains("w1:p9"), "{refused}");
+        // #2733: a proposed close in a protected coordinator's seat
+        // tab refuses at the gate by that name.
+        let mut coord = claimed;
+        coord.name = "coord".to_owned();
+        coord.pane_id = None;
+        let mut evidence = crate::tabs::Evidence::complete("w1");
+        evidence.protected_coordinators.insert("coord".to_owned());
+        evidence.seats.push(crate::tabs::SeatClaim {
+            agent: "coord".to_owned(),
+            tab_id: Some("w1:t9".to_owned()),
+            pane_id: None,
+            fate: None,
+        });
+        let refused =
+            recheck_proposed_closes(&dry(vec![close_pane], vec![coord], evidence)).unwrap_err();
+        assert!(refused.contains("protected coordinator tab"), "{refused}");
         // An orphan close whose tab report shows a pane refuses.
         let mut evidence = crate::tabs::Evidence::complete("w1");
         evidence.listed_tabs.insert("w1:t8".to_owned());
@@ -5442,5 +5488,40 @@ mod tests {
             .unwrap();
         assert_eq!(row["status"], "fail", "{report}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_protected_stale_tail_is_held_and_never_moves_the_check_exit() {
+        // #2733: check exits nonzero only for drift automation may
+        // act on. A protected stale tail is a held row naming the
+        // deliberate turnover; an unprotected dead viewer beside it
+        // still violates, and a designation problem moves nothing.
+        let mut facts = check_facts();
+        facts.designation_problem = Some("restore.json and the registry disagree".into());
+        facts.viewers.push(ViewerFact {
+            agent: "coord".to_owned(),
+            tab: Some("w1:t1".to_owned()),
+            state: ViewerState::StaleTailProtected("viewer is a stale tail viewer".to_owned()),
+        });
+        let (violations, held, unproven, exit) = evaluate_check(&facts);
+        assert_eq!(exit, 0, "{violations:?} {unproven:?}");
+        assert_eq!(names(&held), ["stale-tail-protected"]);
+        assert!(held[0]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("agentctl repair coord"));
+        let report = check_report(&facts);
+        assert_eq!(report.exit_code, 0);
+        assert!(report.document.get("designation_problem").is_some());
+        facts.viewers.push(ViewerFact {
+            agent: "lane".to_owned(),
+            tab: Some("w1:t5".to_owned()),
+            state: ViewerState::Dead("viewer is a stale tail viewer".to_owned()),
+        });
+        let (violations, held, _, exit) = evaluate_check(&facts);
+        assert_eq!(exit, 1);
+        assert_eq!(names(&violations), ["dead-viewer"]);
+        assert_eq!(names(&held), ["stale-tail-protected"]);
     }
 }
