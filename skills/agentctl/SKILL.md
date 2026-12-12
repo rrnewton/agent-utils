@@ -167,12 +167,20 @@ It exits 75 when an existing journal can no longer be verified. Use `abort HANDO
 to archive a stale or unwanted preparation and allow a fresh plan. The abort is repeatable
 and leaves any successor, lane, designation and chat route alone.
 
-A prepared report proves the planned runtime and lane inventory at verification time. Routing
-and exit stay gated. A later command must compare the saved generations and manager edges under
-their lifecycle locks before moving direct lane edges, prove lane notification and brief
-receipt, and reconcile pending chat delivery under a single bridge owner before authorizing
-designation and retirement. The independent legacy handover commands below do not consult
-this journal. Keep them out of a staged succession until those checks are available.
+After preparation, the outgoing coordinator sends a handoff brief to the successor
+with `agentctl send NEXT --file BRIEF`. Include the exact line `Handoff brief HANDOFF_ID`.
+The prepared successor reads the brief, then runs
+`agentctl coordinator handoff acknowledge HANDOFF_ID MESSAGE_ID` using the delivery ID.
+This requires a verified processed delivery for that generation and a proved successor caller.
+
+`agentctl coordinator handoff rehome HANDOFF_ID` rechecks that acknowledgement and moves the
+original direct edges. It preserves nested managers. Retry the same ID after interruption.
+The journal records an intent before each write, and the retry accepts only the preserved
+original edge or the exact intended successor edge on the same lane generation. Once a move
+intent exists, preparation abort refuses even when the receipt for that move is missing.
+A successful re-home verifies the local registry manager routes. It leaves actual lane notices,
+team declarations, chat ownership, designation and exit gated. Keep the outgoing coordinator
+running. The independent legacy commands do not consult the journal.
 
 ## Coordinator handover: retire a coordinator without losing team messages
 

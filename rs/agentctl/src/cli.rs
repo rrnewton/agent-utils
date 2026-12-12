@@ -543,7 +543,7 @@ enum CoordinatorCommand {
     /// Prepare a durable coordinator succession without changing control or chat routes
     #[command(
         subcommand,
-        after_help = "Examples:\n  agentctl coordinator handoff plan successor --profile coordinator --cwd .\n  agentctl coordinator handoff status\n  agentctl coordinator handoff prepare HANDOFF_ID\n  agentctl coordinator handoff abort HANDOFF_ID"
+        after_help = "Examples:\n  agentctl coordinator handoff plan successor --profile coordinator --cwd .\n  agentctl coordinator handoff status\n  agentctl coordinator handoff prepare HANDOFF_ID\n  agentctl coordinator handoff acknowledge HANDOFF_ID MESSAGE_ID\n  agentctl coordinator handoff rehome HANDOFF_ID\n  agentctl coordinator handoff abort HANDOFF_ID"
     )]
     Handoff(CoordinatorHandoffCommand),
 }
@@ -565,6 +565,18 @@ enum CoordinatorHandoffCommand {
     Status,
     /// Verify and pin the successor launched with the planned start command
     Prepare {
+        /// Handoff ID printed by plan
+        id: String,
+    },
+    /// Acknowledge a verified handoff brief as the prepared successor
+    Acknowledge {
+        /// Handoff ID printed by plan
+        id: String,
+        /// Verified handoff brief message ID from the successor queue
+        message_id: String,
+    },
+    /// Move and verify the planned direct lane edges after successor acknowledgement
+    Rehome {
         /// Handoff ID printed by plan
         id: String,
     },
@@ -7446,6 +7458,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     CoordinatorHandoffCommand::Prepare { id } => {
                         manager.prepare_coordinator_handoff(&id)?
                     }
+                    CoordinatorHandoffCommand::Acknowledge { id, message_id } => {
+                        manager.acknowledge_coordinator_handoff(&id, &message_id)?
+                    }
+                    CoordinatorHandoffCommand::Rehome { id } => {
+                        manager.rehome_coordinator_handoff(&id)?
+                    }
                     CoordinatorHandoffCommand::Abort { id } => {
                         manager.abort_coordinator_handoff(&id)?
                     }
@@ -13121,6 +13139,8 @@ fn coordinator_handoff_cli_distinguishes_read_only_status_from_journal_writes() 
         (vec!["status"], false),
         (vec!["plan", "next", "--profile", "safe"], true),
         (vec!["prepare", "id"], true),
+        (vec!["acknowledge", "id", "message"], true),
+        (vec!["rehome", "id"], true),
         (vec!["abort", "id"], true),
     ] {
         let parsed = Cli::try_parse_from(

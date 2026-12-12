@@ -138,7 +138,12 @@ to pin its own live conversation and process. `agentctl coordinator handoff stat
 the evidence and reports stale generations without changing the journal.
 `agentctl coordinator handoff abort ID` preserves the journal and lets you plan again
 while all agents and routes stay in place. Keep the outgoing coordinator in charge
-until separate lane, brief and chat receipts can authorize cutover.
+while the successor reads the handoff brief. Send it with `agentctl send NEXT --file BRIEF`
+and include the exact line `Handoff brief HANDOFF_ID`. The successor acknowledges the
+verified delivery with `agentctl coordinator handoff acknowledge HANDOFF_ID MESSAGE_ID`. Then
+`agentctl coordinator handoff rehome ID` moves the verified direct manager edges and
+leaves nested routes intact. After a move intent is recorded, abort refuses.
+Designation, chat and retirement require separate evidence.
 
 ### Rust subscription plugin discovery
 
