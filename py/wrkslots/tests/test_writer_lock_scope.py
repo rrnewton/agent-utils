@@ -968,6 +968,32 @@ def test_warming_permits_read_the_shared_memory_floor(
         assert cli._heavy_memory_floor_bytes(256 * gib) == 256 * gib, extreme
         assert cli._warming_permit_count(control) == 1, extreme
 
+    # An integer too large to convert to float is judged, not an
+    # OverflowError out of math.isfinite -- and one past CPython's
+    # integer-string limit, which tomllib raises as a plain
+    # ValueError, likewise: every key, either sign, fails closed to
+    # one permit, never a crash or a refused command.
+    for huge in ("9" * 400, "9" * 5000):
+        for key in (
+            "version",
+            "heavy_min_gib",
+            "heavy_percent_of_total",
+            "light_floor_gib",
+            "poll_s",
+        ):
+            for sign in ("", "-"):
+                floor_file.write_text(f"{key} = {sign}{huge}\n")
+                assert cli._heavy_memory_floor_bytes(256 * gib) is None, (
+                    key,
+                    sign,
+                    len(huge),
+                )
+                assert cli._warming_permit_count(control) == 1, (
+                    key,
+                    sign,
+                    len(huge),
+                )
+
     # Present but malformed fails closed to one permit, never the
     # defaults and never a refused command -- every key is judged,
     # including the light floor this caller does not use.

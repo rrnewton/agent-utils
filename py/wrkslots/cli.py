@@ -17354,11 +17354,11 @@ def _heavy_memory_floor_bytes(mem_total: int) -> int | None:
     ``$MEMORY_FLOOR_CONFIG`` or ``~/.local/etc/host-limits/``
     ``memory-floor.toml``, defaults for an absent file or key, and a
     present file that is unreadable, not TOML, the wrong version,
-    carries an unknown key, or sets a non-finite, negative, or
-    non-numeric value fails closed -- every key is judged, not only
-    the heavy pair this caller uses, so a floor an operator tried to
-    set never silently vanishes. Failing closed here is one permit,
-    never a refused command.
+    carries an unknown key, or sets a non-finite, negative,
+    non-numeric, or float-unrepresentable value fails closed --
+    every key is judged, not only the heavy pair this caller uses,
+    so a floor an operator tried to set never silently vanishes.
+    Failing closed here is one permit, never a refused command.
     """
 
     path = Path(
@@ -17373,7 +17373,10 @@ def _heavy_memory_floor_bytes(mem_total: int) -> int | None:
     else:
         try:
             raw = tomllib.loads(text)
-        except tomllib.TOMLDecodeError:
+        except ValueError:
+            # TOMLDecodeError, and the plain ValueError tomllib
+            # lets through for an integer past CPython's
+            # integer-string conversion limit.
             return None
     if set(raw) - _MEMORY_FLOOR_ALLOWED_KEYS or raw.get("version", 1) != 1:
         return None
@@ -17383,11 +17386,16 @@ def _heavy_memory_floor_bytes(mem_total: int) -> int | None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(value)
             or value < 0
         ):
             return None
-        return float(value)
+        try:
+            converted = float(value)
+        except OverflowError:
+            # math.isfinite(huge int) raises this rather than
+            # answering; an unrepresentable floor fails closed.
+            return None
+        return converted if math.isfinite(converted) else None
 
     heavy_min = number("heavy_min_gib", _MEMORY_FLOOR_HEAVY_MIN_GIB)
     heavy_percent = number("heavy_percent_of_total", _MEMORY_FLOOR_HEAVY_PERCENT)
