@@ -235,7 +235,7 @@ fn word_has_device(word: &str) -> bool {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Word {
     text: String,
     /// Some part was unquoted (a device path there is a path, not a pattern).
@@ -243,6 +243,16 @@ struct Word {
     /// Some part was quoted or escaped (a heredoc delimiter then has no expansion).
     quoted: bool,
     redirect_target: bool,
+    /// Unquoted `[`/`]`, in order, and whether the word opens with one:
+    /// only there does an array element take a bracketed subscript or
+    /// glob (`a=([(])`), a quoted `'['` being plain text.
+    brackets: Vec<char>,
+    starts_bracket: bool,
+    /// The unquoted tail is an extglob operator (`@`, `?`, `+`, `*`, `!`
+    /// before a `(`), so that paren is a pattern, not a `case` arm's.
+    extglob: bool,
+    /// A `(` follows at once, with no space (`a=(`, never `a= (`).
+    attached_paren: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -651,18 +661,16 @@ impl Scanner {
     }
 
     fn word(&mut self, assignment_ok: bool) -> Word {
-        let mut word = Word {
-            text: String::new(),
-            unquoted: false,
-            quoted: false,
-            redirect_target: false,
-        };
+        let mut word = Word::default();
         if assignment_ok {
             self.assignment_subscript(&mut word);
         }
         while let Some(c) = self.peek(0) {
             if c.is_whitespace() || "|&;<>()".contains(c) {
                 break;
+            }
+            if !(c == '\\' && self.peek(1) == Some('\n')) {
+                word.extglob = false;
             }
             match c {
                 '\\' => {
@@ -701,11 +709,18 @@ impl Scanner {
                 }
                 _ => {
                     word.unquoted = true;
+                    word.starts_bracket |= word.text.is_empty() && c == '[';
+                    if matches!(c, '[' | ']') {
+                        word.brackets.push(c);
+                    }
+                    word.extglob = matches!(c, '@' | '?' | '+' | '*' | '!');
                     word.text.push(c);
                     self.position += 1;
                 }
             }
         }
+        word.attached_paren = self.peek(0) == Some('(');
+        word.extglob &= word.attached_paren;
         word
     }
 
@@ -901,8 +916,7 @@ impl Scanner {
                             tokens.push(Token::Word(Word {
                                 text: "((...))".to_owned(),
                                 unquoted: true,
-                                quoted: false,
-                                redirect_target: false,
+                                ..Word::default()
                             }));
                         }
                         None => {
@@ -1332,31 +1346,30 @@ fn skip_options(
 /// Split an `env -S` string by GNU env's own rules (#2994, checked
 /// against the real env), never as Bash: `|`, `;`, `<(...)`, `>file`
 /// and backticks are ordinary argument characters there, so scanning
-/// it as a shell refused literals. Whitespace separates, single
-/// quotes are literal, double quotes and bare text take env's escapes
-/// (`\f\n\r\t\v`, `\_` a space, `\\\'\"\#\$`, `\c` ends the string)
-/// and `${VAR}` (a placeholder here), and a `#` starting a word
-/// comments out the rest. `None` is a string env itself rejects
-/// (an unterminated quote, an unknown escape, a `$` that is not
-/// `${VAR}` such as `$(...)`): nothing runs, so nothing is refused.
+/// it as a shell refused literals. Only a space, a tab and a bare
+/// `\_` separate (a newline, a vertical tab or a no-break space is an
+/// ordinary character, so `head\n-0` is one unknown command); single
+/// quotes keep env's escapes literal but still reject an unknown one
+/// (`\\` and `\'` alone collapse), double quotes and bare text take
+/// `\f\n\r\t\v`, `\_` and `\\\'\"\#\$`, a bare `\c` ends the string
+/// and a double-quoted one is rejected, `${VAR}` is a placeholder
+/// here, and a `#` starting a word comments out the rest. `None` is a
+/// string env itself rejects (an unterminated quote, an unknown
+/// escape, a `$` that is not `${VAR}` such as `$(...)`): nothing
+/// runs, so nothing is refused.
 fn env_split(string: &str) -> Option<Vec<Word>> {
     let chars: Vec<char> = string.chars().collect();
     let mut words = Vec::new();
     let mut index = 0;
     'outer: while index < chars.len() {
-        while chars.get(index).is_some_and(|c| c.is_whitespace()) {
+        while chars.get(index).is_some_and(|c| matches!(c, ' ' | '\t')) {
             index += 1;
         }
         if index >= chars.len() || chars[index] == '#' {
             break;
         }
-        let mut word = Word {
-            text: String::new(),
-            unquoted: false,
-            quoted: false,
-            redirect_target: false,
-        };
-        while index < chars.len() && !chars[index].is_whitespace() {
+        let mut word = Word::default();
+        'word: while index < chars.len() && !matches!(chars[index], ' ' | '\t') {
             match chars[index] {
                 quote @ ('\'' | '"') => {
                     word.quoted = true;
@@ -1367,11 +1380,8 @@ fn env_split(string: &str) -> Option<Vec<Word>> {
                         if c == quote {
                             break;
                         }
-                        if quote == '"' && c == '\\' {
-                            if env_escape(&chars, &mut index, &mut word.text)? {
-                                words.push(word);
-                                break 'outer;
-                            }
+                        if c == '\\' {
+                            env_escape(&chars, &mut index, &mut word.text, Some(quote))?;
                         } else if quote == '"' && c == '$' {
                             env_expansion(&chars, &mut index, &mut word)?;
                         } else {
@@ -1382,11 +1392,15 @@ fn env_split(string: &str) -> Option<Vec<Word>> {
                 '\\' => {
                     word.unquoted = true;
                     index += 1;
-                    if env_escape(&chars, &mut index, &mut word.text)? {
-                        if !word.text.is_empty() || word.quoted {
-                            words.push(word);
+                    match env_escape(&chars, &mut index, &mut word.text, None)? {
+                        EnvEscape::Text => {}
+                        EnvEscape::Separator => break 'word,
+                        EnvEscape::End => {
+                            if !word.text.is_empty() || word.quoted {
+                                words.push(word);
+                            }
+                            break 'outer;
                         }
-                        break 'outer;
                     }
                 }
                 '$' => {
@@ -1401,18 +1415,51 @@ fn env_split(string: &str) -> Option<Vec<Word>> {
                 }
             }
         }
-        words.push(word);
+        if !word.text.is_empty() || word.quoted {
+            words.push(word);
+        }
     }
     Some(words)
 }
 
-/// One env `-S` escape past the backslash; true for `\c`, which ends
-/// the string. `None` for a sequence env rejects.
-fn env_escape(chars: &[char], index: &mut usize, text: &mut String) -> Option<bool> {
+enum EnvEscape {
+    Text,
+    /// A bare `\_`: a separator, not a space inside the word.
+    Separator,
+    /// A bare `\c`: the rest of the string is discarded.
+    End,
+}
+
+/// One env `-S` escape past the backslash, in `quote` when quoted.
+/// `None` for a sequence env rejects, a double-quoted `\c` included.
+fn env_escape(
+    chars: &[char],
+    index: &mut usize,
+    text: &mut String,
+    quote: Option<char>,
+) -> Option<EnvEscape> {
     let c = *chars.get(*index)?;
     *index += 1;
-    if c == 'c' {
-        return Some(true);
+    if !matches!(
+        c,
+        'c' | 'f' | 'n' | 'r' | 't' | 'v' | '_' | '\\' | '\'' | '"' | '#' | '$'
+    ) {
+        return None;
+    }
+    if quote == Some('\'') {
+        if matches!(c, '\\' | '\'') {
+            text.push(c);
+        } else {
+            text.push('\\');
+            text.push(c);
+        }
+        return Some(EnvEscape::Text);
+    }
+    match c {
+        'c' if quote.is_none() => return Some(EnvEscape::End),
+        'c' => return None,
+        '_' if quote.is_none() => return Some(EnvEscape::Separator),
+        _ => {}
     }
     text.push(match c {
         'f' => '\u{c}',
@@ -1421,10 +1468,9 @@ fn env_escape(chars: &[char], index: &mut usize, text: &mut String) -> Option<bo
         't' => '\t',
         'v' => '\u{b}',
         '_' => ' ',
-        '\\' | '\'' | '"' | '#' | '$' => c,
-        _ => return None,
+        _ => c,
     });
-    Some(false)
+    Some(EnvEscape::Text)
 }
 
 /// A `${VAR}` past the `$`, as a placeholder: its value is a variable
@@ -1455,12 +1501,29 @@ fn env_expansion(chars: &[char], index: &mut usize, word: &mut Word) -> Option<(
 
 /// `env` (#2994): assignments and its options, and `-S`, whose split
 /// words plus the arguments after it are the `env` command they spell
-/// (`env -S 'sh -c' 'cat /dev/null'`, `env -S "-i sh -c x"`).
+/// (`env -S 'sh -c' 'cat /dev/null'`, `env -S "-i sh -c x"`). GNU's
+/// order, checked against the real env: options first, then one mere
+/// `-` (also after `--`), then assignments -- any word with an `=`,
+/// `1=2` included -- then the command, so a `-S` or `-i` after an
+/// assignment or a `-` is the command's name, never an option, and
+/// `-0` with a command is an error that runs nothing. An option this
+/// does not know is read as a flag, as for the other wrappers.
 fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule> {
+    env_arguments(arguments, after_pipe, depth, false, false)
+}
+
+fn env_arguments(
+    arguments: &[&Word],
+    after_pipe: bool,
+    depth: usize,
+    mut null: bool,
+    mut split_device: bool,
+) -> Option<Rule> {
     if depth > MAX_DEPTH {
         return Some(Rule::TooDeep);
     }
     let mut index = 0;
+    let mut dash_ok = false;
     while index < arguments.len() {
         let text = arguments[index].text.as_str();
         // -S, -iS, --split-string and its abbreviations, attached or not.
@@ -1472,7 +1535,7 @@ fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
                     None => (long, None),
                 };
                 (!name.is_empty() && "split-string".starts_with(name))
-                    .then(|| attached.unwrap_or_default().to_owned())
+                    .then(|| (attached.map(str::to_owned), false))
             })
             .or_else(|| {
                 let short = text.strip_prefix('-')?;
@@ -1481,39 +1544,49 @@ fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
                 short[..at]
                     .chars()
                     .all(|c| matches!(c, 'i' | '0' | 'v'))
-                    .then(|| short[at + 1..].to_owned())
+                    .then(|| {
+                        (
+                            (!short[at + 1..].is_empty()).then(|| short[at + 1..].to_owned()),
+                            short[..at].contains('0'),
+                        )
+                    })
             });
-        if let Some(attached) = split {
-            let (string, rest) = if attached.is_empty() {
-                (arguments.get(index + 1)?.text.clone(), index + 2)
-            } else {
-                (attached, index + 1)
+        if let Some((attached, split_null)) = split {
+            null |= split_null;
+            // `--split-string=` is an empty string, not a missing
+            // one: the next argument stays the command.
+            let (string, rest) = match attached {
+                None => (arguments.get(index + 1)?.text.clone(), index + 2),
+                Some(attached) => (attached, index + 1),
             };
             // A string env rejects runs nothing. Its words are env's
             // own arguments: an unquoted device path among them is
-            // one, as in Bash, while its operators stay literal.
+            // one, as in Bash, while its operators stay literal. It is
+            // carried, not returned, so env's own later error (a
+            // `-0` with a command) still runs nothing.
             let mut split = env_split(&string)?;
-            if split
+            split_device |= split
                 .iter()
-                .any(|word| word.unquoted && word_has_device(&word.text))
-            {
-                return Some(Rule::DevicePath);
-            }
+                .any(|word| word.unquoted && word_has_device(&word.text));
             split.extend(
                 arguments[rest.min(arguments.len())..]
                     .iter()
                     .map(|word| (*word).clone()),
             );
             let split: Vec<&Word> = split.iter().collect();
-            return env_rule(&split, after_pipe, depth + 1);
+            return env_arguments(&split, after_pipe, depth + 1, null, split_device);
         }
         if text == "--" {
             index += 1;
+            dash_ok = true;
             break;
         }
-        if text == "-" || is_assignment(text) {
+        if text == "-" {
             index += 1;
-            continue;
+            break;
+        }
+        if !text.starts_with('-') {
+            break; // an assignment or the command: no options follow
         }
         // One option at a time, so a -S after another option is seen.
         if let Some(long) = text.strip_prefix("--") {
@@ -1521,19 +1594,27 @@ fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
                 Some((name, _)) => (name, true),
                 None => (long, false),
             };
+            null |= !name.is_empty() && "null".starts_with(name);
             index += 1;
             if !attached
                 && ["unset", "chdir"]
                     .iter()
                     .any(|option| !name.is_empty() && option.starts_with(name))
             {
+                if index >= arguments.len() {
+                    return None; // a missing value runs nothing
+                }
                 index += 1;
             }
         } else if let Some(short) = text.strip_prefix('-').filter(|s| !s.is_empty()) {
             index += 1;
             for (at, option) in short.char_indices() {
+                null |= option == '0';
                 if matches!(option, 'u' | 'C') {
-                    if at + 1 == short.len() {
+                    if at + option.len_utf8() == short.len() {
+                        if index >= arguments.len() {
+                            return None;
+                        }
                         index += 1;
                     }
                     break;
@@ -1543,7 +1624,22 @@ fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
             break;
         }
     }
+    if dash_ok && arguments.get(index).is_some_and(|word| word.text == "-") {
+        index += 1;
+    }
+    while arguments
+        .get(index)
+        .is_some_and(|word| word.text.contains('='))
+    {
+        index += 1;
+    }
     let rest = &arguments[index.min(arguments.len())..];
+    if null && !rest.is_empty() {
+        return None;
+    }
+    if split_device {
+        return Some(Rule::DevicePath);
+    }
     (!rest.is_empty()).then(|| segment_rule(rest, after_pipe, depth + 1))?
 }
 
@@ -1857,6 +1953,12 @@ struct Frame {
     /// A loop's brace body, whose `}` closes the loop too (no `done`).
     closes_loop: bool,
     case: Option<CasePhase>,
+    /// An array assignment's paren, and the bracket depth of the
+    /// element being read: Bash matches `[...]` there as a whole, so
+    /// a `(`, `|`, `;` or `>` inside it is text (`a=([(])`), where
+    /// the same text elsewhere is grammar or a syntax error.
+    array: bool,
+    bracket_depth: usize,
 }
 
 impl Frame {
@@ -1871,6 +1973,8 @@ impl Frame {
             awaiting_brace: false,
             closes_loop: false,
             case: None,
+            array: false,
+            bracket_depth: 0,
         }
     }
 }
@@ -1883,22 +1987,65 @@ fn data_context(frames: &[Frame]) -> bool {
     })
 }
 
-/// A `[[ ... ]]` command in this segment, and whether it closes here.
-/// Only in command position: `echo [[` is an argument.
-fn test_command(words: &[&Word]) -> Option<bool> {
-    let mut rest = command_words(words);
-    if rest.first().is_some_and(|word| word.text == "time") {
-        rest = &rest[1..];
-        while rest
-            .first()
-            .is_some_and(|word| matches!(word.text.as_str(), "-p" | "--"))
-        {
-            rest = &rest[1..];
+/// A `[[ ... ]]` command in this segment, and whether it closes here
+/// (#2994, checked against the real Bash). Only where Bash takes a
+/// compound: after its grammar, a `function` header, any mix of `!`
+/// and `time` (each `time` taking an optional `-p` then an optional
+/// `--`, so `time time`, `time -p time` and `time ! time -p` are
+/// tests while `time -p -p [[` runs a command named `-p`), or a
+/// `coproc` with its optional name directly before it (`coproc NAME
+/// time [[` runs `NAME`). An assignment or a redirection before it
+/// makes `[[` a simple command's name -- `a=1 [[ a || sh -c ... ]]`
+/// and `>out [[ a || sh -c ... ]]` really run the right of the `||`
+/// -- so `redirect_at`, the word count when the segment's first
+/// redirection appeared, must not precede it; a `>` inside the test
+/// is its comparison and follows it. `echo [[` is an argument.
+fn test_command(words: &[&Word], redirect_at: Option<usize>) -> Option<bool> {
+    let plain = |index: usize, text: &str| {
+        words
+            .get(index)
+            .is_some_and(|word| !word.quoted && word.text == text)
+    };
+    let mut index = 0;
+    loop {
+        let word = words.get(index)?;
+        if word.quoted {
+            return None;
+        }
+        match word.text.as_str() {
+            "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "{" | "!" => {
+                index += 1;
+            }
+            "for" if plain(index + 1, "((...))") => index += 2,
+            "function" if words.get(index + 1).is_some() => index += 2,
+            "time" => {
+                index += 1;
+                if plain(index, "-p") {
+                    index += 1;
+                }
+                if plain(index, "--") {
+                    index += 1;
+                }
+            }
+            "coproc" => {
+                index += 1;
+                if words
+                    .get(index)
+                    .is_some_and(|name| !name.quoted && is_identifier(&name.text))
+                    && plain(index + 1, "[[")
+                {
+                    index += 1;
+                }
+                break;
+            }
+            _ => break,
         }
     }
-    let (first, rest) = rest.split_first()?;
-    (!first.quoted && first.text == "[[")
-        .then(|| rest.iter().any(|word| !word.quoted && word.text == "]]"))
+    (plain(index, "[[") && redirect_at.is_none_or(|at| at > index)).then(|| {
+        words[index + 1..]
+            .iter()
+            .any(|word| !word.quoted && word.text == "]]")
+    })
 }
 
 /// A word Bash takes as a function name before `()` (#2994, checked
@@ -1939,6 +2086,27 @@ fn function_name(word: &Word) -> bool {
         )
 }
 
+/// One word of an array, for its bracket depth (#2994). Bash matches
+/// a `[...]` only where an element opens with it -- `a=(x[(])` is a
+/// syntax error, `a=([(] [|] [a b] [x|y]=1)` is elements -- and
+/// brackets nest (`[a[b]c]`, `[[:alpha:]]`), so operators stay text
+/// until the depth returns to zero. Any rest of the closing word is
+/// ordinary text (`[a]b`).
+fn array_bracket(frame: &mut Frame, word: &Word) {
+    if frame.bracket_depth == 0 && !word.starts_bracket {
+        return;
+    }
+    for bracket in &word.brackets {
+        match bracket {
+            '[' => frame.bracket_depth += 1,
+            _ => frame.bracket_depth = frame.bracket_depth.saturating_sub(1),
+        }
+        if frame.bracket_depth == 0 {
+            break;
+        }
+    }
+}
+
 /// Every segment, with the pipe its stdin carries (#2994). A pipeline
 /// component that is a compound keeps the pipe for the whole compound
 /// -- `cmd | if true; then head -0; fi`, `cmd | (true; head -0)`, a
@@ -1955,17 +2123,29 @@ fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
     let mut pending_function = false;
     let mut words: Vec<&Word> = Vec::new();
     let mut saw_redirect = false;
+    let mut redirect_at = None;
     for token in tokens.iter().chain(std::iter::once(&Token::Separator)) {
         match token {
-            Token::Word(word) if !word.redirect_target => {
-                words.push(word);
+            Token::Word(word) => {
+                if let Some(frame) = frames.last_mut().filter(|frame| frame.array) {
+                    array_bracket(frame, word);
+                }
+                if word.redirect_target {
+                    saw_redirect = true;
+                } else {
+                    words.push(word);
+                }
                 continue;
             }
-            Token::Word(_) | Token::Redirect => {
+            Token::Redirect => {
                 saw_redirect = true;
+                redirect_at.get_or_insert(words.len());
                 continue;
             }
             _ => {}
+        }
+        if frames.last().is_some_and(|frame| frame.bracket_depth > 0) {
+            continue; // an operator inside an array `[...]` is text
         }
         let empty = words.is_empty() && !saw_redirect;
         // Anything at all inside a parenthesis -- a word, a separator,
@@ -2067,7 +2247,7 @@ fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
             match shape
                 .case_at
                 .is_none()
-                .then(|| test_command(&words))
+                .then(|| test_command(&words, redirect_at))
                 .flatten()
             {
                 Some(false) => {
@@ -2095,8 +2275,13 @@ fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
                 && function_name(rest[0]));
         let had_words = !words.is_empty();
         let prefix_only = shape.prefix_only;
+        let extglob = words.last().is_some_and(|word| word.extglob);
+        let array = words.last().is_some_and(|word| {
+            word.attached_paren && word.text.ends_with('=') && is_assignment(&word.text)
+        });
         words.clear();
         saw_redirect = false;
+        redirect_at = None;
         // A header alone (`function f` before a newline) awaits its body;
         // an empty segment (a newline after `f()`) keeps that expectation.
         pending_function = if empty {
@@ -2133,7 +2318,9 @@ fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
                     matches!(frame.case, Some(CasePhase::Header | CasePhase::Pattern))
                 }) {
                     frame.data = true;
-                    frame.pattern_paren = true;
+                    // An extglob's paren (`@(a|b)|if)`) is a pattern
+                    // inside the arm's, so its close starts no arm.
+                    frame.pattern_paren = !extglob;
                 } else if frames.last().is_some_and(|frame| frame.data) {
                     frame.data = true;
                 } else if function_parens && !was_pending {
@@ -2143,7 +2330,8 @@ fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
                 } else if !had_words || prefix_only {
                     frame.stdin = current;
                 } else {
-                    frame.data = true; // an array or the like
+                    frame.data = true; // an array, an extglob or the like
+                    frame.array = array;
                 }
                 frames.push(frame);
                 after_pipe = false;
@@ -2803,9 +2991,9 @@ mod tests {
             "cmd | case x in a) cat ;;& b) head -0;; esac",
             "cmd | case x in a) head -0\nesac",
             "cmd | case x in a) case y in b|if) head -0;; esac;; esac",
-            "a=(x|y) | head -0",
+            "a=([|]) | head -0",
             "cmd | { >out; head -0; }",
-            "cmd | { a=1 [[ a || if ]]; head -0; }",
+            "cmd | { a=1 [[ a ]]; head -0; }",
         ] {
             assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
         }
@@ -2899,6 +3087,135 @@ mod tests {
             ("cmd | env -S 'head -0'", Rule::FillerHead),
         ] {
             assert_eq!(bash(command), Some(rule), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_test_takes_only_the_prefixes_bash_takes() {
+        // #2994 round 4, checked against the real Bash: an assignment
+        // or redirection makes `[[` a command name, so the right of
+        // the `||` runs; a named coprocess and repeated `time` are
+        // tests, so their regex and comparisons are data.
+        for command in [
+            "a=1 [[ a || sh -c 'cat /dev/null' ]]",
+            "! a=1 [[ a || sh -c 'cat /dev/null' ]]",
+            "time a=1 [[ a || sh -c 'cat /dev/null' ]]",
+            ">out [[ a || sh -c 'cat /dev/null' ]]",
+            "2>out [[ a || sh -c 'cat /dev/null' ]]",
+            "time >out [[ a || sh -c 'cat /dev/null' ]]",
+            "time -p -p [[ a || sh -c 'cat /dev/null' ]]",
+            "time -- -- [[ a || sh -c 'cat /dev/null' ]]",
+            "coproc NAME time [[ a || sh -c 'cat /dev/null' ]]",
+            "command [[ a || sh -c 'cat /dev/null' ]]",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+        for command in [
+            "cmd | { coproc NAME [[ a || head == -0 ]]; cat; }",
+            "cmd | { coproc [[ a || head == -0 ]]; cat; }",
+            "cmd | { time time [[ a || head == -0 ]]; cat; }",
+            "cmd | { time -p time [[ a || head == -0 ]]; cat; }",
+            "cmd | { time ! time -p [[ a || head == -0 ]]; cat; }",
+            "cmd | { ! ! time [[ a || head == -0 ]]; cat; }",
+            "cmd | { function f [[ a || head == -0 ]]; cat; }",
+            "cmd | { [[ $x > y || head == -0 ]]; cat; }",
+            "cmd | for ((i=0;i<1;i++)) do [[ a || head == -0 ]]; done",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        for command in [
+            "cmd | { coproc NAME [[ $x =~ a|if ]]; head -0; }",
+            "cmd | { time time [[ $x =~ a|if ]]; head -0; }",
+            "cmd | { time -p time [[ $x =~ a|if ]]; head -0; }",
+            "cmd | { [[ x ]] >out; head -0; }",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+    }
+
+    #[test]
+    fn an_array_bracket_is_text_and_an_extglob_starts_no_arm() {
+        // #2994 round 4, checked against the real Bash (extglob on):
+        // a bracketed array element used to leak its data frame over
+        // everything after the array, and an extglob's close used to
+        // start the arm, so a keyword later in the pattern opened a
+        // compound that never closed.
+        for command in [
+            "a=([(]); sh -c 'cat /dev/null'",
+            "a+=([(]); sh -c 'cat /dev/null'",
+            "a[1]=([(]); sh -c 'cat /dev/null'",
+            "declare -a a=([(]); sh -c 'cat /dev/null'",
+            "declare -A a=([(]=x [)]=y); sh -c 'cat /dev/null'",
+            "a=([|] [;] [&] [>] [<]); sh -c 'cat /dev/null'",
+            "a=([a b] [x|y] [[:alpha:]] [a[b]c]); sh -c 'cat /dev/null'",
+            "a=([$(echo x)] [(]); sh -c 'cat /dev/null'",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+        for command in [
+            "cmd | { a=([(]); head -0; }",
+            "a=([(]) | head -0",
+            "cmd | case x in @(a|b)|if) head -0;; esac",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+        assert_eq!(
+            bash("a=([i<(j)]=1)"),
+            Some(Rule::ProcessSubstitution),
+            "a process substitution in a subscript really runs"
+        );
+        for command in [
+            "a=([(] sh -c 'cat /dev/null')",
+            "a=('[' x); head -0 file",
+            "cmd | (a=([(] head -0); cat)",
+            "cmd | case x in @(a|b)|if) cat;; esac; head -0 file",
+            "cmd | case x in (@(a|b)|if) cat;; esac; head -0 file",
+            "cmd | case x in @(a|@(b|c))|if) cat;; esac; head -0 file",
+            "cmd | case x in !(a)|if) cat;; esac; head -0 file",
+            "case @(a|if) in x) cat;; esac; head -0 file",
+            "cmd | echo @(a|head -0)",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn an_env_error_or_a_literal_command_runs_nothing() {
+        // #2994 round 4, checked against GNU env: only a space, a
+        // tab and a bare `\_` separate, a double-quoted `\c` and an
+        // unknown single-quoted escape are errors, `--split-string=`
+        // is empty rather than missing, and no option follows an
+        // assignment or a mere `-`.
+        for command in [
+            "cmd | env -S 'head\n-0'",
+            "cmd | env -S 'head\u{b}-0'",
+            "cmd | env -S 'head\u{a0}-0'",
+            "cmd | env -S 'head\\t-0'",
+            "cmd | env -S '\"head\\_-0\"'",
+            "env -S 'cat /dev/null \"a\\cb\"'",
+            "env -S \"sh -c 'cat /dev/null' 'a\\qb'\"",
+            "env --split-string= 'sh -c \"cat /dev/null\"'",
+            "env A=1 -S 'sh -c \"cat /dev/null\"'",
+            "env - -S 'sh -c \"cat /dev/null\"'",
+            "env -S 'A=1 -S \"sh -c \\\"cat /dev/null\\\"\"'",
+            "env A=1 -- sh -c 'cat /dev/null'",
+            "cmd | env -0 -S 'head -0'",
+            "cmd | env -S '-0 head -0'",
+            "env -0 -S 'cat /dev/null'",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        assert_eq!(bash("cmd | env -S 'head\\_-0'"), Some(Rule::FillerHead));
+        for command in [
+            "env 1=2 sh -c 'cat /dev/null'",
+            "env -- - A=1 sh -c 'cat /dev/null'",
+            "env -i - sh -c 'cat /dev/null'",
+            "env --split-string= sh -c 'cat /dev/null'",
+            "env -S '' sh -c 'cat /dev/null'",
+            "env -S 'sh\\_-c \"cat /dev/null\"'",
+            "env -S \"sh -c 'cat /dev/null' 'a\\nb'\"",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
         }
     }
 

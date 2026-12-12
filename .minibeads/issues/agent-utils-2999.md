@@ -29,10 +29,17 @@ is why it is its own issue.
 
 - The opt-in guard profile (or a fleet config it names) declares
   `protected_roots` and `allowed_roots`, absolute directories. A protected
-  root covers its whole tree: a walk at it, above it, or at any descendant
-  is refused unless the root is at or under the caller's own folder or an
-  `allowed_roots` entry. A merely named or deeper subtree is no pass (an
-  immediate child can be nearly the whole tree, and a depth count proves
+  root covers its whole tree, judged per protected root so precedence
+  cannot be had by accident: a walk properly above one is refused, a
+  proved traversal-depth limit below aside, however allowed or own the
+  walk root is, because it still walks that tree; a walk at or under
+  one passes only when an allowed root or the caller's own folder is
+  itself at or under that protected root and the walk is at or under
+  it. So an allowed or own ancestor of a protected root exempts
+  nothing inside it, an allowed root equal to it or a configured
+  subtree of it does, and overlapping protected roots must each be
+  exempted. A merely named or deeper subtree is no pass (an immediate
+  child can be nearly the whole tree, and a depth count proves
   nothing), so a subtree a fleet wants walked is configured by path. The
   filesystem root and the agent's home are derivable defaults an opt-in
   profile may take, with that meaning stated where it takes them: taking
@@ -41,7 +48,9 @@ is why it is its own issue.
   configuration only, never literals in this repository.
 - The caller's own folder is derived, not configured per lane: the agent's
   registered working directory and slot, plus its own scratch, from the
-  registry record the hook already reads. A walk rooted at or under it passes.
+  registry record the hook already reads. It exempts a walk only under
+  the precedence above: a protected root inside the lane's own folder
+  stays protected.
 - Recognise the walkers and every root shell-aware, reusing the #2994 scan,
   with each tool's operand grammar proved by tests (a search pattern, an
   option's value and a `find` expression are not roots; `rg --files` and
@@ -59,13 +68,27 @@ is why it is its own issue.
 - A missing root is per tool, never "the cwd" by assumption: `find`/`bfs`
   and `du` default to the cwd, `grep -r` with no operand walks the cwd
   even when piped, and `rg` with no path reads a piped or redirected
-  stdin instead (each proved, `ugrep` included, before it is coded; an
-  explicit `-` is stdin). The cwd is the hook input's, resolved for
-  relative roots too, and a default or relative root with no usable cwd
-  blocks rather than passing unjudged. A literal `cd` earlier in the same
-  command moves it (normalised, subshells scoped); a dynamic `cd` makes
-  it unknown, so a later default or relative root blocks, while an
-  absolute root is still judged.
+  stdin instead (each proved, `ugrep` included, before it is coded).
+  An explicit `-` is per tool too, never stdin by assumption: `grep`
+  and `rg` read stdin, but GNU `find` and `du` take it as a literal
+  relative pathname (checked against the real tools: a directory so
+  named is judged, a missing one walks nothing), `bfs` and `ugrep`
+  are proved before coding, and an option value such as `du
+  --files0-from=-` is that option's grammar, not an operand. The cwd
+  is the hook input's, resolved for relative roots too, and a default
+  or relative root with no usable cwd blocks rather than passing
+  unjudged. A `cd` earlier in the same command moves it only where
+  every path reaching the walk proves the same cwd, for a literal
+  target no `CDPATH` can move (absolute, `./` or `../`): `cd X &&
+  walk` is in `X` and `cd X || walk` still in the old cwd, since a failed
+  `cd` changes nothing, but `cd X; walk`, a conditional `cd` joined
+  back in (`test && cd X; walk`, `cd X || cd Y && walk`, either side
+  of an `if` after its `fi`, a loop body), a dynamic, bare or `cd -`
+  form, and anything after a proved branch rejoins make it unknown --
+  a stat proves neither success nor failure, so none is guessed at.
+  Subshells and pipeline components are scoped and leak no `cd` to
+  the parent; an unknown cwd blocks a default or relative root, while
+  an absolute root is still judged.
 - File or directory is not lexical: a literal root is stat'ed (metadata
   only) at hook time. An existing regular file is no walk for any of
   these tools and passes; a directory is judged; a root that does not
@@ -90,9 +113,16 @@ is why it is its own issue.
   included) is refused, `-prune`/`--exclude-dir`/ignore forms and
   `du -s`/`--max-depth=0` included; the same walkers under the lane's own
   folder and at a configured allowed root pass, as does a proved
-  traversal-depth limit only where one is configured.
+  traversal-depth limit only where one is configured. Precedence is
+  tested both ways: an allowed and an own ancestor of a protected root
+  refuse at the ancestor, at the protected root and under it, an
+  allowed root equal to it and a configured subtree pass there, and
+  overlapping protected roots need each exemption.
 - A default root is tested per tool against the hook cwd, piped stdin
-  included, with a literal `cd`, a dynamic `cd` and no cwd; a relative
+  and an explicit `-` included (stdin for `grep`/`rg`, a literal
+  directory so named and a missing one for `find`/`du`), with no cwd
+  and every `cd` shape above: proved `&&` and failed `||`, sequential,
+  conditional, rejoined, dynamic and subshell forms. A relative
   root, several roots with one protected, and a pattern that looks like
   a path are covered. An existing single file (for `rg`, `grep -r`,
   `find` and `du` alike), a nonexistent root, quoted discussion of these
