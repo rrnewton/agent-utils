@@ -25,7 +25,7 @@ from typing import cast
 from agentctl.client import HerdrClient
 
 from agentctl.subagents import (
-    ManagedAgents, _wrkslots_missing_subcommand, redact_token_values, token_marker,
+    ManagedAgents, _wrkslots_slot_blockers_skew, redact_token_values, token_marker,
 )
 
 from .test_herdr_subagents import FakeManagedClient, setup
@@ -94,9 +94,11 @@ def _fake_wrkslots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -
         "  echo 'REFUSED: slot slot-a is not an active slot on node-a' >&2\n"
         "  exit 3\n"
         "elif [ \"$mode\" = old-wrkslots ]; then\n"
-        # #3004: a stale wrkslots, resolver line first, then argparse.
+        # #3004: a stale wrkslots, resolver line first, then argparse;
+        # the captured call must carry NO_COLOR.
+        "  [ \"$NO_COLOR\" = 1 ] || exit 9\n"
         "  echo '[wrkslots] engine=python (tracked entrypoint: py/bin/wrkslots)' >&2\n"
-        "  echo \"wrkslots: error: argument command: invalid choice: "
+        "  echo \"wrkslots: error: argument COMMAND: invalid choice: "
         "'slot-blockers' (choose from 'status', 'remove')\" >&2\n"
         "  exit 2\n"
         "else\n"
@@ -203,18 +205,35 @@ def test_stop_refuses_when_judgement_fails(
     )
 
 
-def test_wrkslots_missing_subcommand_reads_only_usage_errors() -> None:
-    assert _wrkslots_missing_subcommand(
-        2, "[wrkslots] engine=python\nerror: invalid choice: 'slot-blockers'",
-        "slot-blockers")
-    assert _wrkslots_missing_subcommand(
-        2, "error: unrecognized subcommand 'slot-blockers'", "slot-blockers")
-    # Another exit, another command, or a plain failure is not skew.
-    assert not _wrkslots_missing_subcommand(
-        1, "invalid choice: 'slot-blockers'", "slot-blockers")
-    assert not _wrkslots_missing_subcommand(
-        2, "invalid choice: 'remove'", "slot-blockers")
-    assert not _wrkslots_missing_subcommand(2, "boom", "slot-blockers")
+def test_wrkslots_slot_blockers_skew_reads_only_this_calls_shapes() -> None:
+    # #3004: only this call's two real stale shapes, behind the engine
+    # resolver's own stderr line. The clap text is the old binary's
+    # verbatim: it has no global, so it never reaches a subcommand name.
+    assert _wrkslots_slot_blockers_skew(
+        2, "[wrkslots] engine=python\nerror: argument COMMAND: invalid "
+        "choice: 'slot-blockers' (choose from 'status', 'remove')")
+    assert _wrkslots_slot_blockers_skew(
+        2, "[wrkslots] engine=rust\nerror: unexpected argument "
+        "'--project-root' found\n\nUsage: wrkslotsd <COMMAND>\n\n"
+        "For more information, try '--help'.")
+    # Another exit, command, or argument is not skew; nor is the
+    # unreachable clap subcommand wording, nor a current copy's
+    # subcommand-level refusal of an option-like slot or project value,
+    # nor its fixture-only guard, nor a plain failure.
+    assert not _wrkslots_slot_blockers_skew(1, "invalid choice: 'slot-blockers'")
+    assert not _wrkslots_slot_blockers_skew(2, "invalid choice: 'remove'")
+    assert not _wrkslots_slot_blockers_skew(
+        2, "error: unexpected argument '--bogus' found\n\n"
+        "Usage: wrkslotsd <COMMAND>")
+    assert not _wrkslots_slot_blockers_skew(
+        2, "error: unrecognized subcommand 'slot-blockers'")
+    assert not _wrkslots_slot_blockers_skew(
+        2, "error: unexpected argument '--project-root' found\n\n"
+        "  tip: to pass '--project-root' as a value, use "
+        "'-- --project-root'\n\nUsage: wrkslotsd slot-blockers [OPTIONS] <SLOT>")
+    assert not _wrkslots_slot_blockers_skew(
+        3, "wrkslotsd: this writer is fixture-only")
+    assert not _wrkslots_slot_blockers_skew(2, "boom")
 
 
 def test_stop_refuses_by_name_when_wrkslots_is_too_old(
@@ -229,14 +248,14 @@ def test_stop_refuses_by_name_when_wrkslots_is_too_old(
     # and every remedy; no choose-from list.
     assert str(caught.value) == (
         f"refusing to stop 'worker': the wrkslots at {script} is too old "
-        "for this agentctl — it has no 'slot-blockers' command (#2945 "
+        "for this agentctl — it cannot answer 'slot-blockers' (#2945 "
         "lane-retire-slot-coupling), so slot 'slot-a' cannot be judged; "
         'nothing was changed. Update that wrkslots, re-pin "wrkslots" '
         "in the project's .agentctl/profiles.json to a current one, or "
         "set AGENTCTL_WRKSLOTS_BIN to a current one for this command; "
-        "`agentctl stop worker "
-        "--keep-slot` retires the lane without consulting wrkslots, "
-        "leaving the slot for a coordinator decision"
+        "rerun the same command with --keep-slot to retire the lane "
+        "without consulting wrkslots, leaving the slot for a "
+        "coordinator decision"
     )
     assert manager._load("worker").lifecycle == "running"
     assert fake.closed == []

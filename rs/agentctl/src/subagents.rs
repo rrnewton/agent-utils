@@ -7807,17 +7807,30 @@ fn wrkslots_executable() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Whether wrkslots refused `subcommand` as unknown (#3004).
+/// Whether this `slot-blockers` call met a wrkslots too old for it (#3004).
 ///
-/// Agentctl and wrkslots are updated independently and wrkslots has no
-/// version that distinguishes a stale copy, so the capability is read
-/// from the call already made: exit 2 with argparse's or clap's
-/// unknown-subcommand error. Matched by substring, never anchored,
-/// because the engine resolver writes its own line to stderr first.
-fn wrkslots_missing_subcommand(code: Option<i32>, stderr: &str, subcommand: &str) -> bool {
+/// Scoped to the one call agentctl makes -- `--project-root PROJECT
+/// slot-blockers SLOT --json`, captured with `NO_COLOR` -- because the
+/// Rust shape means skew only in that context. Agentctl and wrkslots
+/// are updated independently and wrkslots has no version that
+/// distinguishes a stale copy, so the capability is read from that
+/// call. Old Python has no such subcommand: argparse's exit-2 invalid
+/// choice. A Rust copy predating the command, the Python-CLI
+/// translator, or its `slot-blockers` row never gets that far: clap has
+/// no global `--project-root`, so it refuses the leading word at the
+/// top level, exit 2. The top-level usage line is required beside the
+/// argument, since a current copy can say `unexpected argument
+/// '--project-root'` one level down -- an option-like slot or project
+/// value, under `Usage: wrkslotsd slot-blockers ...` -- and that is a
+/// bad value, not skew. A current copy otherwise gets past its
+/// parser (Python), or refuses at exit 3 (the Rust handler is fixture-only until cutover),
+/// never at exit 2 this way. Matched by substring, never anchored,
+/// because the engine resolver writes its own stderr line first.
+fn wrkslots_slot_blockers_skew(code: Option<i32>, stderr: &str) -> bool {
     code == Some(2)
-        && (stderr.contains(&format!("invalid choice: '{subcommand}'"))
-            || stderr.contains(&format!("unrecognized subcommand '{subcommand}'")))
+        && (stderr.contains("invalid choice: 'slot-blockers'")
+            || (stderr.contains("unexpected argument '--project-root'")
+                && stderr.contains("Usage: wrkslotsd <COMMAND>")))
 }
 
 /// Ask the slot manager for the exec-only command line that boxes a pane shell.
@@ -21673,6 +21686,10 @@ its drain would also type, so it was not queued",
             .arg(&project)
             .args(["slot-blockers", slot, "--json"])
             .current_dir(&project)
+            // Captured machine call (#3004): forced colour would split
+            // the parser words the skew classifier (and the operator)
+            // read with ANSI codes.
+            .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -21717,23 +21734,22 @@ its drain would also type, so it was not queued",
         })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if wrkslots_missing_subcommand(output.status.code(), &stderr, "slot-blockers") {
+            if wrkslots_slot_blockers_skew(output.status.code(), &stderr) {
                 // Skew, not a slot problem (#3004): name the stale
                 // executable and the remedies, never the parser's
                 // choose-from list. Both editions say this verbatim.
                 return Err(fail(format!(
                     "refusing to stop '{}': the wrkslots at {} is too old for this \
-                     agentctl — it has no 'slot-blockers' command (#2945 \
+                     agentctl — it cannot answer 'slot-blockers' (#2945 \
                      lane-retire-slot-coupling), so slot '{slot}' cannot be judged; \
                      nothing was changed. Update that wrkslots, re-pin \"wrkslots\" \
                      in the project's .agentctl/profiles.json to a current one, or \
                      set AGENTCTL_WRKSLOTS_BIN to a current one for this command; \
-                     `agentctl stop {} \
-                     --keep-slot` retires the lane without consulting wrkslots, \
-                     leaving the slot for a coordinator decision",
+                     rerun the same command with --keep-slot to retire the lane \
+                     without consulting wrkslots, leaving the slot for a \
+                     coordinator decision",
                     record.name,
-                    executable.display(),
-                    record.name
+                    executable.display()
                 )));
             }
             if stderr.contains("is not an active slot") {
@@ -27290,36 +27306,60 @@ fi
 
     #[test]
     fn stop_refuses_by_name_when_wrkslots_is_too_old() {
-        // #3004: the classifier reads only a usage error, either
-        // parser's, behind the engine resolver's own stderr line.
-        assert!(wrkslots_missing_subcommand(
+        // #3004: only this call's two real stale shapes, behind the
+        // engine resolver's own stderr line. The clap text is the old
+        // binary's verbatim: it has no global, so it never reaches a
+        // subcommand name.
+        assert!(wrkslots_slot_blockers_skew(
             Some(2),
-            "[wrkslots] engine=python\nerror: invalid choice: 'slot-blockers'",
-            "slot-blockers"
+            "[wrkslots] engine=python\nerror: argument COMMAND: invalid choice: \
+             'slot-blockers' (choose from 'status', 'remove')"
         ));
-        assert!(wrkslots_missing_subcommand(
+        assert!(wrkslots_slot_blockers_skew(
             Some(2),
-            "error: unrecognized subcommand 'slot-blockers'",
-            "slot-blockers"
+            "[wrkslots] engine=rust\nerror: unexpected argument \
+             '--project-root' found\n\nUsage: wrkslotsd <COMMAND>\n\n\
+             For more information, try '--help'."
         ));
-        assert!(!wrkslots_missing_subcommand(
+        // Another exit, command, or argument is not skew; nor is the
+        // unreachable clap subcommand wording, nor a current copy's
+        // subcommand-level refusal of an option-like slot or project
+        // value, nor its fixture-only guard, nor a plain failure.
+        assert!(!wrkslots_slot_blockers_skew(
             Some(1),
-            "invalid choice: 'slot-blockers'",
-            "slot-blockers"
+            "invalid choice: 'slot-blockers'"
         ));
-        assert!(!wrkslots_missing_subcommand(
+        assert!(!wrkslots_slot_blockers_skew(
             Some(2),
-            "invalid choice: 'remove'",
-            "slot-blockers"
+            "invalid choice: 'remove'"
         ));
-        assert!(!wrkslots_missing_subcommand(
+        assert!(!wrkslots_slot_blockers_skew(
             Some(2),
-            "boom",
-            "slot-blockers"
+            "error: unexpected argument '--bogus' found\n\nUsage: wrkslotsd <COMMAND>"
+        ));
+        assert!(!wrkslots_slot_blockers_skew(
+            Some(2),
+            "error: unrecognized subcommand 'slot-blockers'"
+        ));
+        assert!(!wrkslots_slot_blockers_skew(
+            Some(2),
+            "error: unexpected argument '--project-root' found\n\n  tip: to \
+             pass '--project-root' as a value, use '-- --project-root'\n\n\
+             Usage: wrkslotsd slot-blockers [OPTIONS] <SLOT>"
+        ));
+        assert!(!wrkslots_slot_blockers_skew(
+            Some(3),
+            "wrkslotsd: this writer is fixture-only"
+        ));
+        assert!(!wrkslots_slot_blockers_skew(Some(2), "boom"));
+        assert!(!wrkslots_slot_blockers_skew(
+            None,
+            "invalid choice: 'slot-blockers'"
         ));
         let fixture = slot_wrkslots_fixture(
-            "echo '[wrkslots] engine=python (tracked entrypoint: py/bin/wrkslots)' >&2\n\
-             echo \"wrkslots: error: argument command: invalid choice: \
+            "[ \"$NO_COLOR\" = 1 ] || exit 9\n\
+             echo '[wrkslots] engine=python (tracked entrypoint: py/bin/wrkslots)' >&2\n\
+             echo \"wrkslots: error: argument COMMAND: invalid choice: \
              'slot-blockers' (choose from 'status', 'remove')\" >&2\nexit 2\n",
         );
         let manager = fixture.manager();
@@ -27331,14 +27371,14 @@ fi
             error.to_string(),
             format!(
                 "refusing to stop 'worker': the wrkslots at {} is too old for this \
-                 agentctl — it has no 'slot-blockers' command (#2945 \
+                 agentctl — it cannot answer 'slot-blockers' (#2945 \
                  lane-retire-slot-coupling), so slot 'slot-a' cannot be judged; \
                  nothing was changed. Update that wrkslots, re-pin \"wrkslots\" \
                  in the project's .agentctl/profiles.json to a current one, or \
                  set AGENTCTL_WRKSLOTS_BIN to a current one for this command; \
-                 `agentctl stop worker \
-                 --keep-slot` retires the lane without consulting wrkslots, \
-                 leaving the slot for a coordinator decision",
+                 rerun the same command with --keep-slot to retire the lane \
+                 without consulting wrkslots, leaving the slot for a \
+                 coordinator decision",
                 fixture.root.join("bin/wrkslots").display()
             )
         );

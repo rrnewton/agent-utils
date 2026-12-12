@@ -8711,6 +8711,10 @@ class ManagedAgents:
             judged = subprocess.run(
                 [executable, "--project-root", project, "slot-blockers", slot, "--json"],
                 cwd=project, capture_output=True, text=True, timeout=600, check=False,
+                # Captured machine call (#3004): forced colour would split
+                # the parser words the skew classifier (and the operator)
+                # read with ANSI codes.
+                env={**os.environ, "NO_COLOR": "1"},
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise AgentDeliveryError(
@@ -8718,23 +8722,21 @@ class ManagedAgents:
                 f"failed: {exc}; resolve the slot first, then stop"
             ) from exc
         if judged.returncode != 0:
-            if _wrkslots_missing_subcommand(
-                judged.returncode, judged.stderr, "slot-blockers"
-            ):
+            if _wrkslots_slot_blockers_skew(judged.returncode, judged.stderr):
                 # Skew, not a slot problem (#3004): name the stale
                 # executable and the remedies, never the parser's
                 # choose-from list. Both editions say this verbatim.
                 raise AgentDeliveryError(
                     f"refusing to stop '{record.name}': the wrkslots at "
-                    f"{executable} is too old for this agentctl — it has no "
-                    "'slot-blockers' command (#2945 lane-retire-slot-coupling), "
+                    f"{executable} is too old for this agentctl — it cannot "
+                    "answer 'slot-blockers' (#2945 lane-retire-slot-coupling), "
                     f"so slot '{slot}' cannot be judged; nothing was changed. "
                     'Update that wrkslots, re-pin "wrkslots" in the '
                     "project's .agentctl/profiles.json to a current one, or "
                     "set AGENTCTL_WRKSLOTS_BIN to a current one for this "
-                    f"command; `agentctl stop {record.name} "
-                    "--keep-slot` retires the lane without consulting "
-                    "wrkslots, leaving the slot for a coordinator decision"
+                    "command; rerun the same command with --keep-slot to "
+                    "retire the lane without consulting wrkslots, leaving "
+                    "the slot for a coordinator decision"
                 )
             if "is not an active slot" in judged.stderr:
                 return None
@@ -10574,18 +10576,34 @@ def wrkslots_executable(registry: str | Path | None = None) -> str | None:
     return os.environ.get("AGENTCTL_WRKSLOTS_BIN") or configured or shutil.which("wrkslots")
 
 
-def _wrkslots_missing_subcommand(returncode: int, stderr: str, subcommand: str) -> bool:
-    """Whether wrkslots refused ``subcommand`` as unknown (#3004).
+def _wrkslots_slot_blockers_skew(returncode: int, stderr: str) -> bool:
+    """Whether this ``slot-blockers`` call met a wrkslots too old for it (#3004).
 
-    Agentctl and wrkslots are updated independently and wrkslots has no
-    version that distinguishes a stale copy, so the capability is read
-    from the call already made: exit 2 with argparse's or clap's
-    unknown-subcommand error. Matched by substring, never anchored,
-    because the engine resolver writes its own line to stderr first.
+    Scoped to the one call agentctl makes -- ``--project-root PROJECT
+    slot-blockers SLOT --json``, captured with ``NO_COLOR`` -- because
+    the Rust shape means skew only in that context. Agentctl and
+    wrkslots are updated independently and wrkslots has no version that
+    distinguishes a stale copy, so the capability is read from that
+    call. Old Python has no such subcommand: argparse's exit-2 invalid
+    choice. A Rust copy predating the command, the Python-CLI
+    translator, or its ``slot-blockers`` row never gets that far: clap
+    has no global ``--project-root``, so it refuses the leading word at
+    the top level, exit 2. The top-level usage line is required beside
+    the argument, since a current copy can say ``unexpected argument
+    '--project-root'`` one level down -- an option-like slot or project
+    value, under ``Usage: wrkslotsd slot-blockers ...`` -- and that is
+    a bad value, not skew. A current copy otherwise gets past its
+    parser (Python), or refuses at exit 3 (the Rust handler is fixture-only until
+    cutover), never at exit 2 this way. Matched by substring, never
+    anchored, because the engine resolver writes its own stderr line
+    first.
     """
     return returncode == 2 and (
-        f"invalid choice: '{subcommand}'" in stderr
-        or f"unrecognized subcommand '{subcommand}'" in stderr
+        "invalid choice: 'slot-blockers'" in stderr
+        or (
+            "unexpected argument '--project-root'" in stderr
+            and "Usage: wrkslotsd <COMMAND>" in stderr
+        )
     )
 
 

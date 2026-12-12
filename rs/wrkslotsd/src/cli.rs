@@ -1870,6 +1870,7 @@ const PY_IDENTITY: &[&str] = &[
     "remove",
     "retirement-queue",
     "shell-command",
+    "slot-blockers",
     "supersede-handoff",
     "transfer-owner",
     "unhold",
@@ -4497,6 +4498,46 @@ mod py_compat_tests {
                 "status-text",
                 "--format",
                 "json",
+                "--root",
+                "/p",
+                "--machine",
+                "node-a"
+            ])
+        );
+    }
+
+    #[test]
+    fn slot_blockers_python_call_translates_exactly() {
+        // #3004: agentctl's only spelling. The leading global moves to
+        // the native variant's `--root`; slot and `--json` are untouched,
+        // and a `--machine` global likewise. The native handler keeps its
+        // fixture-only guard, so a live Rust engine refuses by that name
+        // rather than answering -- routing is not cutover.
+        assert_eq!(
+            translated(
+                &["--project-root", "/p", "slot-blockers", "slot-a", "--json"],
+                false,
+            )
+            .unwrap(),
+            argv(&["slot-blockers", "slot-a", "--json", "--root", "/p"])
+        );
+        assert_eq!(
+            translated(
+                &[
+                    "--project-root",
+                    "/p",
+                    "--machine=node-a",
+                    "slot-blockers",
+                    "slot-a",
+                    "--json",
+                ],
+                true,
+            )
+            .unwrap(),
+            argv(&[
+                "slot-blockers",
+                "slot-a",
+                "--json",
                 "--root",
                 "/p",
                 "--machine",

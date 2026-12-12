@@ -17,12 +17,19 @@ pytestmark = pytest.mark.ordinary_environment(
 )
 
 
-def _blockers_rust(root: Path) -> dict[str, object]:
+def _blockers_rust(root: Path, *, compat: bool = False) -> dict[str, object]:
     env = dict(os.environ)
     env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
+    argv = (
+        # #3004: agentctl's exact Python spelling, leading global and all.
+        [str(rust_wrkslotsd()), "--project-root", str(root),
+         "slot-blockers", "slot-a", "--json"]
+        if compat
+        else [str(rust_wrkslotsd()), "slot-blockers", "slot-a", "--json",
+              "--root", str(root)]
+    )
     result = subprocess.run(
-        [str(rust_wrkslotsd()), "slot-blockers", "slot-a", "--json",
-         "--root", str(root)],
+        argv,
         cwd=root, capture_output=True, text=True, check=False, timeout=300, env=env,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -40,6 +47,17 @@ def test_blocker_kinds_match_no_handoff(tmp_path: Path) -> None:
     root, owner_proc, _owner_pid, _control = _fixture(tmp_path)
     _retire_owner(owner_proc)
     assert _kinds(_blockers_rust(root)) == _kinds(_blockers(root)) == ["no-handoff"]
+
+
+def test_python_spelling_routes_to_the_native_command(tmp_path: Path) -> None:
+    # #3004: the pycompat row, end to end on a fixture registry (the
+    # handler's fixture-only guard still governs a live one). Same
+    # document as the native spelling, same kinds as Python.
+    root, owner_proc, _owner_pid, _control = _fixture(tmp_path)
+    _retire_owner(owner_proc)
+    compat = _blockers_rust(root, compat=True)
+    assert compat == _blockers_rust(root)
+    assert _kinds(compat) == _kinds(_blockers(root)) == ["no-handoff"]
 
 
 def test_blocker_kinds_match_dirty(tmp_path: Path) -> None:

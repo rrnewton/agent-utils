@@ -3950,11 +3950,11 @@ awaiting a coordinator decision in the stop result and the archived
 `stop.json` (`slot_kept`), beside the archived `agent.json` that already
 carries the slot and its project. Wrkslots' own active record is not
 rewritten; its owner identity stays, dead or released. If the resolved
-wrkslots has no `slot-blockers` command, a default stop refuses unchanged
+wrkslots cannot answer `slot-blockers`, a default stop refuses unchanged
 naming that executable and the remedies — update it, re-pin `"wrkslots"`
 in the project's `.agentctl/profiles.json` to a current one, set
-`AGENTCTL_WRKSLOTS_BIN` to a current one for that command, or use
-`--keep-slot` (#3004).
+`AGENTCTL_WRKSLOTS_BIN` to a current one for that command, or rerun the
+same command with `--keep-slot` (#3004).
 
 The exact sequence, per case:
 
