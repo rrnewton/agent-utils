@@ -195,6 +195,7 @@
         "py/tests/test_load_journal.py",
         "py/tests/test_max_mem_enforcement.py",
         "py/tests/test_memory_feedback.py",
+        "py/tests/test_memory_packing.py",
         "py/tests/test_operator_build_width.py",
         "py/tests/test_outer_scope_containment.py",
         "py/tests/test_perflog.py",
