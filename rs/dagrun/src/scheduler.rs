@@ -5818,7 +5818,7 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
             crate::pid_namespace::preflight(None)
         } else {
             Err(format!(
-                "pid_namespace is not enforced on the {} lane",
+                "the pid_namespace capability is not enforced on the {} lane",
                 lane.as_str()
             ))
         };
