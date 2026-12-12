@@ -1,6 +1,6 @@
 ---
 title: 'validation-schema-path-selection: a change to a generated schema under validation/schemas selects every validation group'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -27,3 +27,9 @@ Add exact rules for the generated schema files, before the broad `validation/` r
 # Notes
 
 Filed at coordb's request (P2), from #2804's gate selection. The number was pre-assigned.
+
+[spacecraft-preview] Closed: every generated schema has an exact rule and
+an owning component (exact files beat the validation directory). The
+queue schema selects hygiene plus agentctl and agent-teams, with no
+vibe-talk or timeline steps; the wrkviz schema keeps its timeline steps.
+A new schema still selects every group. Selector self-test passed.

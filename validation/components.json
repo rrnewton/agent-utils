@@ -60,7 +60,10 @@
         "rs/claude-stream-session/",
         "rs/term-backend/",
         "skills/agentctl/",
-        "skills/herdr-agent/"
+        "skills/herdr-agent/",
+        "validation/schemas/quarantine-sidecar.schema.json",
+        "validation/schemas/queue-item.schema.json",
+        "validation/schemas/tombstone.schema.json"
       ],
       "reverse_dependencies": [
         "agent-teams"
@@ -300,7 +303,8 @@
         "py/bin/local-ci-hub",
         "py/local_ci_hub/",
         "rs/bin/local-ci-hub",
-        "rs/local-ci-hub/"
+        "rs/local-ci-hub/",
+        "validation/schemas/local-ci-hub-run-v1.schema.json"
       ],
       "reverse_dependencies": [],
       "test_files": [
@@ -476,7 +480,11 @@
         "py/wrkslots.py",
         "py/wrkslots/",
         "rs/wrkslotsd/",
-        "skills/wrkslots/"
+        "skills/wrkslots/",
+        "validation/schemas/wrkslots-active-state.schema.json",
+        "validation/schemas/wrkslots-archived-state.schema.json",
+        "validation/schemas/wrkslots-handoff-sidecar-v1.schema.json",
+        "validation/schemas/wrkslots-handoff-sidecar.schema.json"
       ],
       "reverse_dependencies": [],
       "test_files": [
@@ -698,7 +706,8 @@
         "py/wrkviz/",
         "rs/bin/wrkvizd",
         "rs/wrkviz/",
-        "skills/wrkviz/"
+        "skills/wrkviz/",
+        "validation/schemas/wrkviz-timeline-v3-bootstrap.schema.json"
       ],
       "reverse_dependencies": [],
       "test_files": [

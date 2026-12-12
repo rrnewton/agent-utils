@@ -352,7 +352,14 @@ def components_for_paths(
             selected.add(owner)
             because.setdefault(owner, path)
             continue
-        matches = {
+        exact = {
+            name
+            for name, component in manifest.components.items()
+            if path in component.source_prefixes
+        }
+        # An exact file boundary beats a directory that happens to
+        # contain it (#2808: generated schemas under validation/).
+        matches = exact or {
             name
             for name, component in manifest.components.items()
             if any(

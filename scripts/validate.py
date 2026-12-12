@@ -278,6 +278,18 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("scripts/run_pytest_shard.py", frozenset({PYTEST_SHARDS})),
     ("scripts/pid_namespace_init.py", frozenset({PYTHON_NAMESPACE_TESTS})),
     ("validation.dag.yaml", frozenset(GROUPS)),
+    # Generated schemas (#2808): exact rules, so the owning component in
+    # components.json and always-on hygiene freshness checks run, not
+    # every group. A new schema falls through to validation/ below.
+    ("validation/schemas/queue-item.schema.json", frozenset()),
+    ("validation/schemas/tombstone.schema.json", frozenset()),
+    ("validation/schemas/quarantine-sidecar.schema.json", frozenset()),
+    ("validation/schemas/wrkslots-active-state.schema.json", frozenset()),
+    ("validation/schemas/wrkslots-archived-state.schema.json", frozenset()),
+    ("validation/schemas/wrkslots-handoff-sidecar.schema.json", frozenset()),
+    ("validation/schemas/wrkslots-handoff-sidecar-v1.schema.json", frozenset()),
+    ("validation/schemas/wrkviz-timeline-v3-bootstrap.schema.json", frozenset()),
+    ("validation/schemas/local-ci-hub-run-v1.schema.json", frozenset()),
     ("validation/", frozenset(GROUPS)),
     # Their own group is always-on, so naming them here only stops them reading as unclassified.
     ("scripts/check_editions.py", frozenset()),
@@ -2327,6 +2339,32 @@ def self_test() -> int:
         ["scripts/check_no_any.py"],
         {PYTHON, CROSS, VIBE_TALK},
         "the no-Any checker selects every validation mode that invokes it",
+        {"repository-infrastructure"},
+    )
+    # #2808: generated schemas have one owner each; the always-on hygiene
+    # group carries their freshness checks, and the component label carries
+    # the owner (and its reverse dependencies). A new schema is unrouted.
+    for schema, owners in (
+        ("queue-item", {"agentctl", "agent-teams"}),
+        ("tombstone", {"agentctl", "agent-teams"}),
+        ("quarantine-sidecar", {"agentctl", "agent-teams"}),
+        ("wrkslots-active-state", {"wrkslots"}),
+        ("wrkslots-archived-state", {"wrkslots"}),
+        ("wrkslots-handoff-sidecar", {"wrkslots"}),
+        ("wrkslots-handoff-sidecar-v1", {"wrkslots"}),
+        ("wrkviz-timeline-v3-bootstrap", {"wrkviz"}),
+        ("local-ci-hub-run-v1", {"local-ci-hub"}),
+    ):
+        expect(
+            [f"validation/schemas/{schema}.schema.json"],
+            set(),
+            f"the {schema} schema selects only its owner and hygiene",
+            owners,
+        )
+    expect(
+        ["validation/schemas/brand-new.schema.json"],
+        set(ALL_GROUPS),
+        "a new schema with no exact rule still selects EVERYTHING",
         {"repository-infrastructure"},
     )
     expect([], set(), "no changes selects nothing by path")
