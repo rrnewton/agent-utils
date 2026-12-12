@@ -55,8 +55,8 @@ fn stamp(run: &Run, name: &str) -> Option<f64> {
         .and_then(|text| text.trim().parse().ok())
 }
 
-const PRODUCER_OK: &str = r#"{"group":"build","job":"P","cmd":"date +%s.%N > __DIR__/p_start; sleep 2; printf x > \"$DAGRUN_ARTIFACT_READY_DIR/build.P/x.tmp\"; mv \"$DAGRUN_ARTIFACT_READY_DIR/build.P/x.tmp\" \"$DAGRUN_ARTIFACT_READY_DIR/build.P/x\"; sleep 6; date +%s.%N > __DIR__/p_end","publishes":[{"name":"x"}]}"#;
-const DEPENDENT: &str = r#"{"group":"e2e","job":"D","cmd":"date +%s.%N > __DIR__/d_start; sleep 1; date +%s.%N > __DIR__/d_end","artifact_deps":[{"step":"build.P","artifact":"x"}]}"#;
+const PRODUCER_OK: &str = r#"{"group":"build","job":"P","cmd":"sleep 2; date +%s.%N > __DIR__/p_signal; printf x > \"$DAGRUN_ARTIFACT_READY_DIR/build.P/x.tmp\"; mv \"$DAGRUN_ARTIFACT_READY_DIR/build.P/x.tmp\" \"$DAGRUN_ARTIFACT_READY_DIR/build.P/x\"; i=0; while [ ! -s __DIR__/d_end ]; do i=$((i+1)); [ $i -lt 6000 ] || exit 1; sleep 0.05; done; date +%s.%N > __DIR__/p_end","publishes":[{"name":"x"}]}"#;
+const DEPENDENT: &str = r#"{"group":"e2e","job":"D","cmd":"date +%s.%N > __DIR__/d_start.tmp; mv __DIR__/d_start.tmp __DIR__/d_start; sleep 1; date +%s.%N > __DIR__/d_end.tmp; mv __DIR__/d_end.tmp __DIR__/d_end","artifact_deps":[{"step":"build.P","artifact":"x"}]}"#;
 const CONTROL: &str =
     r#"{"group":"gate","job":"C","cmd":"date +%s.%N > __DIR__/c_start","deps":["build.P"]}"#;
 
@@ -65,19 +65,15 @@ fn dependent_releases_at_signal_while_producer_keeps_running() {
     let dag = format!("{{\"steps\":[{PRODUCER_OK},{DEPENDENT},{CONTROL}]}}");
     let run = run_dag("release", &dag);
     assert_eq!(run.code, Some(0), "{}", run.out);
-    let p = stamp(&run, "p_start").unwrap();
+    let p = stamp(&run, "p_signal").unwrap();
     let p_end = stamp(&run, "p_end").unwrap();
     let d = stamp(&run, "d_start").unwrap();
     let d_end = stamp(&run, "d_end").unwrap();
     let c = stamp(&run, "c_start").unwrap();
-    assert!(
-        (1.5..4.0).contains(&(d - p)),
-        "D started {:+.2}s after P, expected ~2s: {}",
-        d - p,
-        run.out
-    );
-    assert!(d_end < p_end, "D must finish before P exits");
-    assert!(c >= p_end - 0.05, "C must wait for P to exit");
+    // Condition, not a clock (#2561): P stays running until D finishes.
+    assert!(p <= d, "D started before the signal: {}", run.out);
+    assert!(d_end <= p_end, "D must finish while P still runs");
+    assert!(c >= p_end, "C must wait for P to exit");
     let _ = std::fs::remove_dir_all(&run.dir);
 }
 

@@ -32,3 +32,5 @@ An exact equality between two clock readings is a wall-clock-sensitive assertion
 # Notes
 
 Filed 2026-11-28 at the lead coordinator's request (number allocated by the coordinator, unassigned). Seen while validating #2514.
+
+[spacecraft-preview] 2026-12-12: condition-based fix prepared in both editions (producer waits for the dependent's end marker; ordering only) and the nested clock readings are judged independently against the limit. Python artifact 5/5 at CPUQuota=25%, nested test passes, Rust mirror formatted but not built while the sole broad gate owns disk/load. Host load was about 27 of 316 threads, so the repeated-above-75% clause remains for a coordinator-sequenced gate; this issue stays open.

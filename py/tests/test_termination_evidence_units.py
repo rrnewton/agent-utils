@@ -136,4 +136,5 @@ def test_wall_breach_reports_wall_against_a_wall_limit(tmp_path: Path) -> None:
     assert record["unit"] == BudgetUnit.WALL_SECONDS.value
     assert record["limit_s"] == "1"
     assert float(record["measured_s"]) >= 1.0
-    assert float(record["measured_s"]) == float(record["wall_elapsed_s"])
+    # Two separately read clocks (#2561): never exact equality.
+    assert float(record["wall_elapsed_s"]) >= 0.99

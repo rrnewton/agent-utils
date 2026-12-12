@@ -32,7 +32,8 @@ def _dependent(tmp_path: Path) -> Step:
         "e2e",
         "D",
         "",
-        f"date +%s.%N > {tmp_path}/d_start; sleep 1; date +%s.%N > {tmp_path}/d_end",
+        f"date +%s.%N > {tmp_path}/d_start.tmp; mv {tmp_path}/d_start.tmp {tmp_path}/d_start; sleep 1; "
+        f"date +%s.%N > {tmp_path}/d_end.tmp; mv {tmp_path}/d_end.tmp {tmp_path}/d_end",
         artifact_deps=[ArtifactDep("build.P", "x")],
     )
 
@@ -61,10 +62,17 @@ _SIGNAL = (
 def test_dependent_releases_at_signal_while_producer_keeps_running(
     tmp_path: Path,
 ) -> None:
+    # Condition, not a clock (#2561): the producer stays running until
+    # the dependent it released has finished, so ordering is the verdict
+    # and a slow host cannot fail a correct release.
     producer = _producer(
         tmp_path,
-        f"date +%s.%N > {tmp_path}/p_start; sleep 2; {_SIGNAL}; "
-        f"sleep 6; date +%s.%N > {tmp_path}/p_end",
+        # The pre-signal delay is not the verdict: it gives a wrong
+        # early release time to expose itself before the stamp.
+        f"sleep 2; date +%s.%N > {tmp_path}/p_signal; {_SIGNAL}; "
+        f"i=0; while [ ! -s {tmp_path}/d_end ]; do i=$((i+1)); "
+        f"[ $i -lt 6000 ] || exit 1; sleep 0.05; done; "
+        f"date +%s.%N > {tmp_path}/p_end",
     )
     result = run_dag(
         DagConfig(steps=(producer, _dependent(tmp_path), _control(tmp_path))),
@@ -72,10 +80,9 @@ def test_dependent_releases_at_signal_while_producer_keeps_running(
         verbosity=0,
     )
     assert result.ok
-    p = _stamp(tmp_path, "p_start")
-    assert 1.5 < _stamp(tmp_path, "d_start") - p < 4.0
-    assert _stamp(tmp_path, "d_end") < _stamp(tmp_path, "p_end")
-    assert _stamp(tmp_path, "c_start") >= _stamp(tmp_path, "p_end") - 0.05
+    assert _stamp(tmp_path, "p_signal") <= _stamp(tmp_path, "d_start")
+    assert _stamp(tmp_path, "d_end") <= _stamp(tmp_path, "p_end")
+    assert _stamp(tmp_path, "c_start") >= _stamp(tmp_path, "p_end")
 
 
 def test_producer_failure_after_signal_discards_released_dependent(

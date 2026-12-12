@@ -615,7 +615,9 @@ def test_delegated_nested_run_keeps_descendants_in_outer_owned_subtree(
     assert breach["unit"] == BudgetUnit.WALL_SECONDS.value
     assert breach["limit_s"] == str(outer_timeout_s)
     assert float(breach["measured_s"]) >= outer_timeout_s
-    assert float(breach["measured_s"]) == float(breach["wall_elapsed_s"])
+    # Two separately read clocks (#2561): each names the limit on its
+    # own, within timer resolution, never exact equality.
+    assert float(breach["wall_elapsed_s"]) >= outer_timeout_s - 0.01
     assert cgroup_marker.exists(), output
     cgroup_path = cgroup_marker.read_text()
     assert "step-outer.delegating/nested-run-" in cgroup_path
