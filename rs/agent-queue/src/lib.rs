@@ -53,8 +53,9 @@
 //! never replacing a file ([`fsio::transition`]). Withdrawal deletes an inbox item, so its
 //! identifier may be queued again: the queue is not a permanent record of every identifier.
 //!
-//! **Lifecycle.** A drainer holds the delivery lock for the whole drain. For each inbox item, in
-//! queue order, it waits for the target to be ready, renames the item to `inflight/` and records
+//! **Lifecycle.** A drainer holds the delivery lock to claim and commit items, releasing it
+//! across its target-lock, readiness and typing waits (see the lock order below). For each
+//! inbox item, in queue order, it waits for the target to be ready, renames the item to `inflight/` and records
 //! `possibly_submitted: true` **before** typing, then types it. A confirmed delivery moves it to
 //! `processed/`; an outcome that may have reached the terminal moves it to `failed/`, never back
 //! to the inbox; a refusal proven to precede any input moves it back to `inbox/`. A drain that
@@ -106,11 +107,26 @@
 //! "expected_agent", "expected_workspace", "expected_cwd"}`, absent expectations being `null`.
 //! A drainer refuses a queue bound to a different target.
 //!
-//! **Lock order.** One process takes these locks in one order only: registry lifecycle
+//! **Lock order.** One process waits for these locks in one order only: registry lifecycle
 //! lock, registry identity lock, queue delivery lock, queue binding lock, host-wide pane
-//! (target) lock. Binding is only ever taken alone (the first send's bind, which acquires
-//! nothing while holding it) or after delivery (queue lock pairs, binding moves) — never
-//! while holding the pane lock, and no path takes delivery while holding binding. A queue
+//! (target) lock. A nonblocking try is not a wait and adds no edge to that order: the
+//! layout migration try-locks the lock files inside an agent directory and never takes a
+//! pane lock, a per-item claim lock is only ever tried, and a drain retaking delivery
+//! tries it first, as follows. A drainer releases delivery across its pane-lock,
+//! readiness and typing waits, so a concurrent send never waits out a delivery it is not
+//! part of. To retake delivery it tries the lock under the pane; when another holder has
+//! it, it releases the exact pane, waits for delivery, retakes that pane after it, and
+//! rechecks readiness before claiming, while a typed item stays its own under its claim
+//! lock for the commit (#2640). The yield is not optional and no bound saves a wait in
+//! its place: delivery-then-pane paths exist in both editions (a pane move, rename,
+//! presentation repair, revive and a new-conversation rebind, and in Rust a stop that
+//! locked its queue first), a Rust drain with no lock timeout and no deadline waits
+//! without a bound, a Python drain with no deadline does the same, and the Python commit
+//! after typing is never abandoned at a deadline. A countermand's second pane is the
+//! one pane waited for under another, and only for two seconds. Binding is only ever
+//! waited for alone (the first send's bind, which acquires nothing while holding it) or
+//! after delivery (queue lock pairs, binding moves) — never while holding the pane lock,
+//! and no path waits for delivery while holding binding. A queue
 //! lock this thread already holds is held, never re-taken: flock belongs to the open file
 //! description, so re-taking through a second `open()` blocks the thread on itself
 //! (#1723); [`fsio::already_held`] and [`fsio::HeldLock::reentrant`] make queue-lock

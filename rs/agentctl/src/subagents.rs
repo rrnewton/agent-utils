@@ -11534,6 +11534,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             return Err(refusal("the record has no pane"));
         };
         let old_target = old_target?;
+        // The rebind below takes the queue's delivery and binding locks,
+        // so both are held before the pane (#2640): waiting for them
+        // under the pane would deadlock against a drain or a move
+        // holding delivery and waiting for this pane, with no bound on
+        // either wait. The queue is prepared first, as the rebind
+        // would, so a queue created meanwhile cannot slip its locks
+        // in after the pane.
+        let queue = self.queue(&record.name)?;
+        agent::prepare(&queue)?;
+        let _queue_locks = self.queue_locks(&record.name)?;
         let _pane_lock = self.pane_lock(&pane)?;
         let info = self.client.pane_info(&pane)?;
         if !same_directory(&info.cwd, &record.cwd)
@@ -11607,7 +11617,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         // Prompts queued for the old conversation are never typed into the new one, nor
         // dropped, without the operator's word.
-        let queue = self.queue(agent_name)?;
         let waiting = agent::pending_prompts(&queue)?;
         if !waiting.is_empty() && pending == PendingChoice::Refuse {
             let now = agent::now_millis();

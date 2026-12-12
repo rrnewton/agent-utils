@@ -2803,6 +2803,49 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             )?;
             Ok(lock)
         };
+    // Hold the queue lock again after a wait or typing run without it,
+    // yielding the pane first when delivery is held (#2640): whether
+    // the pane was released and retaken, so nothing read under it
+    // before the yield may be trusted without a recheck. Delivery is
+    // tried without waiting under the pane; a holder may itself be
+    // waiting for this pane in the documented order (rename, move,
+    // repair, revive, a stop that locked its queue first), and with
+    // no lock timeout and no deadline a wait here would be permanent.
+    // A try is not a wait, so it adds no edge to the lock order, and a
+    // caller that already holds delivery counts as held, never as
+    // contention. Only the exact pane is retaken, never a fresh
+    // resolution that could lock a different pane than the one typed
+    // into; both waits keep this drain's lock bound and naming.
+    let retake_queue_lock = |target_lock: &mut Option<TargetLock>,
+                             locked_pane_id: Option<&str>|
+     -> AgentResult<(agent_queue::fsio::HeldLock, bool)> {
+        let lock = open_private_lock(&queue_lock_path, "queue delivery lock")?;
+        if let Some(lock) =
+            agent_queue::fsio::try_lock_exclusive(lock, &queue_lock_path, "queue delivery")?
+        {
+            verify_queue_lock(
+                root,
+                directory_identity,
+                &queue_lock_path,
+                &lock,
+                "queue delivery lock",
+            )?;
+            return Ok((lock, false));
+        }
+        if target_lock.is_none() {
+            return Ok((take_queue_lock(lock_runtime)?, false));
+        }
+        *target_lock = None;
+        let queue_lock = take_queue_lock(lock_runtime)?;
+        let pane = locked_pane_id.expect("target lock always records its pane");
+        *target_lock = Some(
+            lock_target_with(pane, "host-wide target lock", |file, path| {
+                lock_exclusive_with_runtime(file, path, TARGET_LOCK_WAIT, lock_runtime)
+            })
+            .map_err(lock_limit)?,
+        );
+        Ok((queue_lock, true))
+    };
     let mut queue_lock = take_queue_lock(lock_runtime)?;
     let mut delivered = Vec::new();
     // An item a previous process may have typed goes back to pending as
@@ -3115,21 +3158,32 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             // (#1480); the item is still pending here, so nothing is claimed
             // yet and a crash or a concurrent drain loses nothing.
             drop(queue_lock);
-            let readiness = (|| -> AgentResult<AgentPaneInfo> {
+            // The readiness budget the waits below have not spent yet.
+            // Lock waits are not readiness, so they never eat it; the
+            // drain's own deadline still ends every wait (#2640).
+            let mut ready_remaining = options.ready_timeout;
+            let readiness_wait = |target_lock: &mut Option<TargetLock>,
+                                  locked_pane_id: &mut Option<String>,
+                                  initial_info: &mut Option<AgentPaneInfo>,
+                                  remaining: Duration|
+             -> (AgentResult<AgentPaneInfo>, Duration) {
                 if target_lock.is_none() {
-                    let (lock, info) =
-                        lock_resolved_target_with_runtime(client, target, lock_runtime)
-                            .map_err(lock_limit)?;
-                    target_lock = Some(lock);
-                    locked_pane_id = Some(info.pane_id.clone());
-                    initial_info = Some(info);
+                    match lock_resolved_target_with_runtime(client, target, lock_runtime)
+                        .map_err(lock_limit)
+                    {
+                        Ok((lock, info)) => {
+                            *target_lock = Some(lock);
+                            *locked_pane_id = Some(info.pane_id.clone());
+                            *initial_info = Some(info);
+                        }
+                        Err(error) => return (Err(error), Duration::ZERO),
+                    }
                 }
-                let ready_timeout = deadline.map_or(options.ready_timeout, |deadline| {
-                    options
-                        .ready_timeout
-                        .min(deadline.saturating_sub(runtime.monotonic()))
+                let ready_timeout = deadline.map_or(remaining, |deadline| {
+                    remaining.min(deadline.saturating_sub(runtime.monotonic()))
                 });
-                wait_ready(
+                let started = runtime.monotonic();
+                let outcome = wait_ready(
                     client,
                     target,
                     ready_timeout,
@@ -3155,12 +3209,55 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         .flatten()
                         .as_deref(),
                     ),
-                )
-            })();
+                );
+                (outcome, runtime.monotonic().saturating_sub(started))
+            };
+            let readiness = loop {
+                let (outcome, spent) = readiness_wait(
+                    &mut target_lock,
+                    &mut locked_pane_id,
+                    &mut initial_info,
+                    ready_remaining,
+                );
+                ready_remaining = ready_remaining.saturating_sub(spent);
+                let (lock, released) =
+                    retake_queue_lock(&mut target_lock, locked_pane_id.as_deref())?;
+                queue_lock = lock;
+                if !released {
+                    break outcome;
+                }
+                // The pane was yielded to a delivery holder and retaken
+                // after delivery, so the look above is stale (#2640):
+                // probe it again under both locks. A pane that is ready
+                // now proceeds whatever the first look said; one that
+                // is not keeps a terminal or spent first look, and
+                // otherwise returns to the wait with its budget left.
+                let (rechecked, spent) = readiness_wait(
+                    &mut target_lock,
+                    &mut locked_pane_id,
+                    &mut initial_info,
+                    Duration::ZERO,
+                );
+                ready_remaining = ready_remaining.saturating_sub(spent);
+                match rechecked {
+                    Ok(info) => break Ok(info),
+                    Err(error) => {
+                        if outcome.is_err() {
+                            break outcome;
+                        }
+                        if ready_remaining.is_zero()
+                            || deadline.is_some_and(|deadline| runtime.monotonic() >= deadline)
+                        {
+                            break Err(error);
+                        }
+                        drop(queue_lock);
+                    }
+                }
+            };
             let info = match readiness {
                 Ok(info) => info,
                 Err(error) => {
-                    queue_lock = take_queue_lock(lock_runtime)?;
+                    // The queue lock is already retaken above (#2640).
                     let _commit_lock = &queue_lock;
                     // Re-read the record's phase under the queue lock before
                     // writing it back (#1775 (c)): a prompt cancelled,
@@ -3220,7 +3317,6 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     break 'message;
                 }
             };
-            queue_lock = take_queue_lock(lock_runtime)?;
             // While the queue lock was released, a concurrent drain may have
             // claimed or delivered this item; never claim it twice (#1480).
             // A tombstone written during the wait is now set aside by its
@@ -3535,7 +3631,12 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             options.working_timeout,
                             batch_runtime,
                         );
-                        queue_lock = take_queue_lock(lock_runtime)?;
+                        // Never waited for under the pane (#2640): a holder
+                        // waiting for this pane gets it first, the claims
+                        // keep the typed members this drain's, and the
+                        // exact pane is retaken for the verdict reads.
+                        queue_lock =
+                            retake_queue_lock(&mut target_lock, locked_pane_id.as_deref())?.0;
                         typing_started.set(false);
                         // A paste that may have been typed keeps the placeholder it was drawn as.
                         if !matches!(
@@ -3992,7 +4093,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 options.working_timeout,
                 delivery_runtime,
             );
-            queue_lock = take_queue_lock(lock_runtime)?;
+            // Never waited for under the pane (#2640), as the batch
+            // commit above: typing_started still holds across both
+            // waits, so a lock bound spent here is possibly submitted,
+            // never pending.
+            queue_lock = retake_queue_lock(&mut target_lock, locked_pane_id.as_deref())?.0;
             typing_started.set(false);
             // A paste that may have been typed keeps the placeholder it was drawn as.
             if !matches!(
@@ -8904,7 +9009,7 @@ impl Waiter for RuntimeWaiter<'_> {
     }
 }
 
-fn prepare(root: &Path) -> AgentResult<QueueDirectories> {
+pub(crate) fn prepare(root: &Path) -> AgentResult<QueueDirectories> {
     Ok(agent_queue::queue::prepare(root)?)
 }
 
@@ -9072,6 +9177,8 @@ mod tests {
     mod definite_state;
     // #2838: authorized bare slash commands in the queue.
     mod raw_slash;
+    // #2640: a drain yields the pane before waiting for delivery.
+    mod lock_order;
 
     #[test]
     fn a_stranded_prompts_flush_is_never_refused_for_its_text() {

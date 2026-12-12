@@ -985,6 +985,46 @@ fn a_rebind_that_wrote_the_asserted_session_into_routing_is_repaired_by_repeatin
 }
 
 #[test]
+fn a_new_conversation_takes_delivery_before_the_pane() {
+    // #2640: the rebind waits for the queue's delivery and binding
+    // locks, so it holds both before it waits for the pane. While this
+    // test holds the pane, the anchor must already hold delivery; in
+    // the old order it waited for the pane with delivery free, and a
+    // drain holding the pane and waiting for delivery wedged with it.
+    let (fixture, queue) = muse_worker_resumed_elsewhere();
+    let pane = fixture.manager().load("worker").unwrap().pane_id.unwrap();
+    let pane_lock = agent::lock_target(&pane, "host-wide target lock").unwrap();
+    std::thread::scope(|scope| {
+        let anchor = scope.spawn(|| {
+            fixture
+                .manager()
+                .anchor_new_conversation("worker", "sess-new", PendingChoice::Refuse)
+        });
+        let delivery = queue.join(".delivery.lock");
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut held = false;
+        while Instant::now() < end && !anchor.is_finished() {
+            let file = agent::open_private_lock(&delivery, "queue delivery lock").unwrap();
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(()) => {
+                    let _ = FileExt::unlock(&file);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    held = true;
+                    break;
+                }
+                Err(error) => panic!("try delivery: {error}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(pane_lock);
+        let result = anchor.join().unwrap();
+        assert!(held, "anchor waited for the pane without holding delivery");
+        result.unwrap();
+    });
+}
+
+#[test]
 fn prompts_queued_for_the_old_conversation_wait_for_the_operator_word() {
     let (fixture, queue) = muse_worker_resumed_elsewhere();
     let manager = fixture.manager();

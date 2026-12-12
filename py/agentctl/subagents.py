@@ -11006,7 +11006,15 @@ class ManagedAgents:
 
             if record.pane_id is None:
                 raise refusal("the record has no pane")
-            with self._pane_lock(record.pane_id):
+            # The rebind below takes the queue's delivery and binding
+            # locks, so both are held before the pane (#2640): waiting
+            # for them under the pane would deadlock against a drain or
+            # a move holding delivery and waiting for this pane, with
+            # no bound on either wait.  The queue is prepared first, as
+            # the rebind would, so a queue created meanwhile cannot
+            # slip its locks in after the pane.
+            agent._prepare(self._queue(record.name))
+            with self._queue_locks(record.name), self._pane_lock(record.pane_id):
                 info = self.client.pane_info(record.pane_id)
                 if (os.path.realpath(info.cwd) != os.path.realpath(record.cwd)
                         or (record.terminal_id is not None and info.terminal_id != record.terminal_id)):

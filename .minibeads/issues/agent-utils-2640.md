@@ -31,3 +31,55 @@ Found while checking #2636's lock ordering: the layout migration never takes the
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb; the number is from coordb. Related: #2636, #1480.
+
+[spacecraft-preview] Audit of both editions, 2026-12-12. The documented
+exception is false, so the order is restored instead. A Python drain with
+no deadline waited for delivery without a bound after readiness, and its
+post-typing commit used a raw blocking flock, so that wait was unbounded
+even with a deadline. The Rust drain had the same reversal at readiness,
+at a batch commit and at a single commit, unbounded with no lock timeout
+and no deadline. Python was worse still: the raw unlock never deregistered
+the counted hold, so each later relock in that thread was a no-op and the
+claim ran without delivery, until the raw commit flock wedged.
+
+Every delivery-then-pane path found:
+
+- Both editions: `move_to_project_workspace`, in its recovery and its
+  perform operation, where `rebind_queue_after` holds delivery and binding
+  across a pane lock; `rename` and its finish path; presentation repair;
+  a revive journal completion; and, after this fix, a new-conversation
+  rebind and a drain that yielded its pane and retakes it after delivery.
+- Rust also: a fresh revive launch, and a stop that took its retirement
+  queue locks before the pane lock for dead, legacy or managed retirement.
+- Python's fresh revive and its legacy and managed retirement take the
+  pane alone, and its dead-adoption retirement takes queue locks with no
+  pane, so none of those is a delivery-then-pane path.
+
+The other reverse path found was `anchor_new_conversation` in both
+editions: it held the pane, then its rebind waited without a bound for
+delivery and binding. It now prepares the queue and holds both queue
+locks before the pane, so a queue created meanwhile cannot slip in later.
+
+Everything else was checked and adds no waiting edge. Pane alone, with no
+delivery take inside: ordinary and custom anchor, relay promotion,
+promote, adoption, session prompts, Rust stale-composer recovery and
+live-model, and the workspace-allocation lock, which is a leaf. A
+countermand waits for a second pane for two seconds only. Delivery alone:
+enqueue, cancellation and withdrawal, chat population, Python queue
+mutators, and Rust redaction and registration retirement. The layout
+migration only try-locks lock files inside an agent directory and never
+takes a pane, and per-item claim locks are only ever tried. No in-tree
+caller enters a drain holding the pane; a caller holding counted delivery
+keeps it, and the drain then takes the pane after it.
+
+The drain now tries delivery without waiting under the pane. When a holder
+has it, the drain releases the exact pane, waits for delivery, retakes
+that pane after it and probes readiness again under both locks before
+claiming. A pane ready now proceeds; one that is not keeps a terminal or
+spent first look, and otherwise returns to the readiness wait with the
+budget its waits have not spent. The item is still re-read under delivery,
+so one retired during the yield is never typed. After typing, the claim
+keeps the item this drain's across the same yield, and the exact pane is
+retaken for the verdict reads. Python releases delivery through the
+counted registry and verifies the queue generation on each take, as Rust
+already did.

@@ -1893,7 +1893,15 @@ class _TargetLock:
 
     def close(self) -> None:
         while self._descriptors:
-            os.close(self._descriptors.pop())
+            descriptor = self._descriptors.pop()
+            # Explicitly, as the Rust edition's HeldLock drops: a lock
+            # released by close alone stays held while a child forked
+            # under it sits between fork and exec.
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(descriptor)
 
     def __enter__(self) -> "_TargetLock":
         return self
@@ -1967,6 +1975,26 @@ def _acquire_flock_bounded(descriptor: int, *, deadline: float | None,
                     "it with `agentctl queue retire` / `agentctl cancel`"
                 ) from None
             sleep(0.01)
+    with _HELD_FLOCKS_GUARD:
+        _HELD_FLOCKS[key] = _HELD_FLOCKS.get(key, 0) + 1
+    return True
+
+
+def _try_acquire_flock(descriptor: int) -> bool | None:
+    """As :func:`_acquire_flock`, without waiting: which hold this call
+    took, or ``None`` when another holder has the file (#2640).  A try
+    is not a wait, so it adds no edge to the lock order; a caller that
+    finds the lock held must release every later lock before it waits.
+    """
+    key = _flock_key(descriptor)
+    with _HELD_FLOCKS_GUARD:
+        if key in _HELD_FLOCKS:
+            _HELD_FLOCKS[key] += 1
+            return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
     with _HELD_FLOCKS_GUARD:
         _HELD_FLOCKS[key] = _HELD_FLOCKS.get(key, 0) + 1
     return True
@@ -4079,12 +4107,6 @@ def _drain(
     max_artifact_bytes = _effective_artifact_limit(max_artifact_bytes)
     deadline_end = None if deadline is None else monotonic() + deadline
 
-    def _relock() -> None:
-        _acquire_flock_bounded(
-            descriptor, deadline=deadline_end, sleep=sleep,
-            monotonic=monotonic, purpose="queue delivery lock",
-        )
-
     _refuse_queue_lanes(root)
     directory_identity = _bind_queue(
         root, target, max_artifact_bytes=max_artifact_bytes,
@@ -4100,9 +4122,68 @@ def _drain(
     target_lock: _TargetLock | None = None
     locked_pane_id = ""
     initial_info: AgentPaneInfo | None = None
+    # This drain's own counted delivery hold, when it has one.  Every
+    # release goes through the counted registry (#2640): a raw LOCK_UN
+    # once left the hold registered, so the next relock in the thread
+    # was a no-op and the claim ran without the lock.  A caller that
+    # already holds delivery keeps it for the whole drain instead, so
+    # the pane is then taken after delivery and nothing is yielded.
+    delivery_took: bool | None = None
+    delivery_outer = False
+
+    def _note_delivery(took: bool) -> None:
+        nonlocal delivery_took, delivery_outer
+        if took:
+            delivery_took = True
+        else:
+            delivery_outer = True
+        _verify_queue_lock(root, directory_identity, lock_path, descriptor,
+                           "queue delivery lock")
+
+    def _take_delivery(*, bounded: bool = True) -> None:
+        if delivery_outer or delivery_took is not None:
+            return
+        _note_delivery(_acquire_flock_bounded(
+            descriptor, deadline=deadline_end if bounded else None, sleep=sleep,
+            monotonic=monotonic, purpose="queue delivery lock",
+        ))
+
+    def _release_delivery() -> None:
+        nonlocal delivery_took
+        if delivery_took is not None:
+            _release_flock(descriptor, delivery_took)
+            delivery_took = None
+
+    def _retake_delivery(*, bounded: bool = True) -> bool:
+        """Hold delivery again, yielding the pane first when it is held.
+
+        True when the pane was released and retaken, so nothing read
+        under it before the yield may be trusted without a recheck
+        (#2640).  Delivery is tried without waiting under the pane; a
+        holder may itself be waiting for this pane in the documented
+        order (rename, move, repair, revive), and with no deadline a
+        wait here would be permanent, as the post-typing wait always
+        was.  Only the exact pane is retaken, never a fresh resolution
+        that could lock a different pane than the one typed into.
+        """
+        nonlocal target_lock
+        if delivery_outer:
+            return False
+        took = _try_acquire_flock(descriptor)
+        if took is not None:
+            _note_delivery(took)
+            return False
+        if target_lock is None:
+            _take_delivery(bounded=bounded)
+            return False
+        target_lock.close()
+        target_lock = None
+        _take_delivery(bounded=bounded)
+        target_lock = _lock_target(locked_pane_id, "host-wide target lock")
+        return True
+
     try:
-        _relock()
-        _verify_queue_lock(root, directory_identity, lock_path, descriptor, "queue delivery lock")
+        _take_delivery()
         policy = _ACTIVE_ATOMIC_POLICY.get()
         if policy is not None:
             # enqueue's create-only final may still share the fixed slot after
@@ -4171,8 +4252,20 @@ def _drain(
                 # The queue lock is released across the target-lock and readiness
                 # waits (#1480); the item is still pending, so nothing is claimed
                 # yet and a concurrent drain loses nothing.
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-                try:
+                _release_delivery()
+                # A slash command opens a harness menu, so it never goes to a working pane.
+                accept_working = (deliver_while_working
+                                  and not str(document.get("text", "")).lstrip().startswith("/"))
+                allow_followups = not str(document.get("text", "")).lstrip().startswith("/")
+                # The readiness budget the waits below have not spent yet.
+                # Lock waits are not readiness, so they never eat it; the
+                # drain's own deadline still ends every wait (#2640).
+                ready_remaining = ready_timeout
+                info: AgentPaneInfo | None = None
+                readiness_error: AgentDeliveryError | HerdrUnavailable | None = None
+
+                def _readiness(remaining: float) -> AgentPaneInfo:
+                    nonlocal target_lock, locked_pane_id, initial_info, ready_remaining
                     if target_lock is None:
                         # Resolve before choosing the lock so exact-pane and stable-session
                         # callers serialize on the same live pane. Re-resolve after acquisition
@@ -4180,25 +4273,56 @@ def _drain(
                         target_lock, locked_pane_id, initial_info = _lock_resolved_target(
                             client, target
                         )
-                    # A slash command opens a harness menu, so it never goes to a working pane.
-                    accept_working = (deliver_while_working
-                                      and not str(document.get("text", "")).lstrip().startswith("/"))
-                    info = _wait_ready(
-                        client,
-                        target,
-                        ready_timeout if deadline_end is None else min(
-                            ready_timeout, max(0.0, deadline_end - monotonic())),
-                        sleep=sleep,
-                        monotonic=monotonic,
-                        locked_pane_id=locked_pane_id,
-                        initial_info=initial_info,
-                        accept_working=accept_working,
-                        allow_followups=not str(document.get("text", "")).lstrip().startswith("/"),
-                    )
-                    initial_info = None
-                except (AgentDeliveryError, HerdrUnavailable) as exc:
-                    _relock()
-                    blocked = _bounded_error(str(exc), max_artifact_bytes)
+                    started = monotonic()
+                    try:
+                        return _wait_ready(
+                            client,
+                            target,
+                            remaining if deadline_end is None else min(
+                                remaining, max(0.0, deadline_end - monotonic())),
+                            sleep=sleep,
+                            monotonic=monotonic,
+                            locked_pane_id=locked_pane_id,
+                            initial_info=initial_info,
+                            accept_working=accept_working,
+                            allow_followups=allow_followups,
+                        )
+                    finally:
+                        initial_info = None
+                        ready_remaining = max(
+                            0.0, ready_remaining - (monotonic() - started))
+
+                while True:
+                    try:
+                        info = _readiness(ready_remaining)
+                        readiness_error = None
+                    except (AgentDeliveryError, HerdrUnavailable) as exc:
+                        info = None
+                        readiness_error = exc
+                    if not _retake_delivery():
+                        break
+                    # The pane was yielded to a delivery holder and retaken
+                    # after delivery, so the look above is stale (#2640):
+                    # probe it again under both locks.  A pane that is
+                    # ready now proceeds whatever the first look said; one
+                    # that is not keeps a terminal or spent first look, and
+                    # otherwise returns to the wait with its budget left.
+                    try:
+                        info = _readiness(0.0)
+                    except (AgentDeliveryError, HerdrUnavailable) as exc:
+                        if (readiness_error is not None or ready_remaining <= 0
+                                or (deadline_end is not None
+                                    and monotonic() >= deadline_end)):
+                            if readiness_error is None:
+                                readiness_error = exc
+                                info = None
+                            break
+                        _release_delivery()
+                        continue
+                    readiness_error = None
+                    break
+                if readiness_error is not None:
+                    blocked = _bounded_error(str(readiness_error), max_artifact_bytes)
                     # Re-check the record's phase under the queue lock
                     # before writing it back (#1775 (c)): a prompt cancelled
                     # or moved while this drain waited only in memory must
@@ -4232,7 +4356,7 @@ def _drain(
                                        for field, value in blocked_before.items()):
                         _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
                     break
-                _relock()
+                assert info is not None
                 # While the queue lock was released, a concurrent drain may have
                 # claimed or delivered this item; never claim it twice (#1480).
                 if not os.path.exists(path):
@@ -4287,7 +4411,7 @@ def _drain(
                     # Typing runs without the queue lock (#1480); the item is
                     # claimed in inflight under its claim lock.
                     # The outcome is captured and committed under the lock.
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    _release_delivery()
                     delivery_error: BaseException | None = None
                     verified_submission = False
                     # Confirmed input effects are stamped as they happen
@@ -4319,7 +4443,12 @@ def _drain(
                             )
                     except BaseException as error:  # re-dispatched below, under the lock
                         delivery_error = error
-                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                    # The commit is never abandoned at the drain's deadline,
+                    # and never waited for under the pane (#2640): a holder
+                    # waiting for this pane gets it first, the claim above
+                    # keeps the typed item this drain's, and the exact pane
+                    # is retaken after delivery for the verdict reads below.
+                    _retake_delivery(bounded=False)
                     os.close(claim_descriptor)
                     _remove_claim_lock(inflight, os.path.basename(path))
                     if isinstance(delivery_error, _NotStaged):
@@ -4532,6 +4661,9 @@ def _drain(
     finally:
         if target_lock is not None:
             target_lock.close()
+        _release_delivery()
+        if delivery_outer:
+            _release_flock(descriptor, False)
         os.close(descriptor)
     pending = tuple(name[:-5] for name in sorted(os.listdir(inbox)) if name.endswith(".json"))
     outcome = "pending" if blocked is not None else ("possibly_submitted" if quarantined else "delivered")
