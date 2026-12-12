@@ -155,10 +155,10 @@ fn start_refuses_a_pane_another_record_already_claims() {
     let mut other = record(&fixture, "worker");
     other["name"] = json!("other");
     other["token"] = json!("other-generation");
-    // Only the pane and terminal claims remain; the native-session check is separate.
-    other["session_agent"] = Value::Null;
-    other["session_value"] = Value::Null;
-    other["native_session"] = Value::Null;
+    // Only the pane and terminal claims remain; the native-session
+    // check is separate. Every census field goes (#2731): start
+    // capture fills the launch spec too.
+    null_session_fields(&mut other);
     // The live record moves away, so only the claim on pane `owned` remains.
     fs::rename(
         registry(&fixture).join("agents/worker"),

@@ -29,8 +29,9 @@ fn register(fixture: &Fixture, agent_name: &str, pid: u64) -> String {
     document["pane_id"] = json!(format!("{agent_name}-pane"));
     document["tab_id"] = json!(format!("{agent_name}-tab"));
     document["terminal_id"] = Value::Null;
-    document["native_session"] = Value::Null;
-    document["session_value"] = Value::Null;
+    // Every census field (#2731): start capture fills the launch
+    // spec too, so a copy naming it would bind the scratch session.
+    null_session_fields(&mut document);
     document["harness_identity"] = json!(Fake::harness(pid));
     for key in [
         crate::subagents::control::CREATED_BY,

@@ -3651,6 +3651,11 @@ def test_revive_rejects_ambiguous_native_identity_or_census(
     assert old.pane_id is not None
     if change in ("wrong-provider", "partial-session"):
         old.native_session = None
+        # The legacy shape (#2731): no spec session either, as a
+        # record written before start capture filled the spec.
+        # Selection stays #1603 agentctl-orphaned-harness's, where a
+        # spec session decides.
+        _set_spec_session(old, None)
         old.session_agent = "claude" if change == "wrong-provider" else None
         manager._save(old)
     elif change == "duplicate-census":

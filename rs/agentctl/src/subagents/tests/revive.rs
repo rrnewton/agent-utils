@@ -2335,6 +2335,11 @@ fn revive_refuses_partial_or_different_provider_legacy_routing_identity() {
     for provider in [None, Some("claude")] {
         let (fixture, mut old) = recoverable("codex", true);
         old.native_session = None;
+        // The legacy shape (#2731): no spec session either, as a
+        // record written before start capture filled the spec.
+        // Selection stays #1603 agentctl-orphaned-harness's, where a
+        // spec session decides.
+        old.clear_launch_spec_session();
         old.session_agent = provider.map(str::to_owned);
         fixture.manager().save(&old).unwrap();
         let before = files(&fixture.root.join("registry"));

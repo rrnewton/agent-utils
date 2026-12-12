@@ -2543,6 +2543,12 @@ def test_explicit_session_binding_preserves_existing_queue_authority(tmp_path: P
     record = manager.get("worker")
     record.session_agent = record.session_value = None
     record.native_session = None
+    # Every census field (#2731): start capture fills the launch
+    # spec too, so naming it would already bind the session.
+    record.resume = record.goal_session_id = None
+    spec = record.launch_spec
+    assert spec is not None
+    record.set_launch_spec({**spec, "native_session": None})
     manager._save(record)
     fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], session_agent=None, session_value=None)
     manager.send("worker", "before native binding")
