@@ -1689,8 +1689,11 @@ pub trait Notifier {
     /// Durably queue `text` for `coordinator` under `message_id` and return the queue
     /// outcome spelling. An error means nothing was queued and the batch is retried.
     fn notify(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String>;
-    /// [`Self::notify`] for a notice that must not wait behind the jam it reports: it is sent
-    /// as a priority sender. The default sends it as any other.
+    /// [`Self::notify`] for a notice that must not wait behind the jam it reports: it waits
+    /// for the lifecycle lock at watcher rank, below urgent work and above ordinary work
+    /// (#2834 agentctl-delivery-lag). Only this route and
+    /// [`Self::notify_urgent_expiring`] get that rank; child-done, batch, and
+    /// status notices stay ordinary. The default sends it as any other.
     fn notify_urgent(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
         self.notify(coordinator, text, message_id)
     }
@@ -1711,7 +1714,7 @@ pub trait Notifier {
         let _ = (ttl, supersede_key);
         self.notify(coordinator, text, message_id)
     }
-    /// [`Self::notify_expiring`] as a priority sender, like [`Self::notify_urgent`].
+    /// [`Self::notify_expiring`] at watcher rank, like [`Self::notify_urgent`].
     fn notify_urgent_expiring(
         &mut self,
         coordinator: &str,
@@ -4099,7 +4102,7 @@ fn alarm_owner(notifier: &mut dyn Notifier, text: &str, alarm_id: &str) -> (bool
     }
 }
 
-/// Send a notice about `subject`'s own queue or composer, as a priority sender, to whoever
+/// Send a notice about `subject`'s own queue or composer, at watcher rank, to whoever
 /// [`notice_route`] picks, or, with no one, log it and raise the owner alarm. Returns the
 /// outcome as row fields; an error means nothing was queued or raised.
 fn tell_about(
@@ -4813,7 +4816,7 @@ fn watch_agents_once(
     // A recipient's last send matters only while it can still rate-limit the next one.
     let window = options.min_notice_interval.as_secs_f64();
     state.last_notice_by.retain(|_, at| now - *at < window);
-    // First, as a priority sender: the other notices wait for the coordinator's lock like any
+    // First, at watcher rank: the other notices wait for the coordinator's lock like any
     // ordinary sender, so behind a jam on the coordinator they would hold this one up.
     let delivery_waits = report_delivery_jams(probe, notifier, state, now, options);
     let masked_processes = if probe_error.is_null() {
@@ -5422,7 +5425,7 @@ struct OwnerStuckEpisode {
 /// and while that copy is being typed (or cannot be withdrawn) no second copy is queued beside
 /// it. With no agent to tell, the notice is logged and one owner alarm is raised for the
 /// episode. An episode ends when the requests are delivered; its live notice is withdrawn then.
-/// Notices go as a priority sender. Returns a row for every agent with an owner request
+/// Notices go at watcher rank. Returns a row for every agent with an owner request
 /// waiting, for the pass report.
 fn report_waiting_owner_prompts(
     probe: &mut dyn Probe,
@@ -5749,7 +5752,7 @@ fn held_hint(agent: &str, kind: &str, reason: &str) -> String {
 /// agentctl-composer-unreadable-escalation): an unreadable composer, a refused recipient check,
 /// or a draft in the way. Such a queue fails silently otherwise: its senders see their messages
 /// accepted, and the agent never sees them. Once per hold (per agent and kind of refusal), the
-/// coordinator is told, as a priority sender; about the coordinator itself, whose own queue
+/// coordinator is told, at watcher rank; about the coordinator itself, whose own queue
 /// that notice would wait in, each local agent with a message held there is told instead, with
 /// the first `--notice-fallback` ([`notice_route`], which also skips every queue held this
 /// pass), and agent-teams senders are named in the row (their receipts carry the hold). With no
@@ -6710,7 +6713,7 @@ fn quarantine_notices<'a>(
 /// agentctl-misroute-false-positive). New filings batch into one notice per recipient
 /// per pass (#2983 misroute-notice-flood): owed-ness is preserved without converting a
 /// stale backlog into one coordinator message per filing. The notice goes to the
-/// coordinator as a priority sender. Returns a row for each such prompt, for the pass
+/// coordinator at watcher rank. Returns a row for each such prompt, for the pass
 /// report.
 fn report_quarantines(
     probe: &mut dyn Probe,
@@ -9065,7 +9068,8 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
 
     fn notify_urgent(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
         self.queue_notice(
-            ManagedAgents::new(self.client, &self.registry)?.with_lock_priority(),
+            ManagedAgents::new(self.client, &self.registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
             coordinator,
             text,
             message_id,
@@ -9101,7 +9105,8 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         supersede_key: Option<&str>,
     ) -> Result<String> {
         self.queue_notice(
-            ManagedAgents::new(self.client, &self.registry)?.with_lock_priority(),
+            ManagedAgents::new(self.client, &self.registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
             coordinator,
             text,
             message_id,
@@ -10243,7 +10248,7 @@ mod tests {
         assert!(notifier.sent[0]
             .1
             .contains("1 of your messages to coordinator has"));
-        assert_eq!(notifier.urgent.len(), 2, "sent as a priority sender");
+        assert_eq!(notifier.urgent.len(), 2, "sent at watcher rank");
         // One hold is told once, however long it lasts.
         probe.oldest_seconds = 7_200;
         watch_agents_once(&mut probe, &mut notifier, &mut state, 7_000.0, &options);

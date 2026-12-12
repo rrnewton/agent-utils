@@ -84,6 +84,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Permission bypass at launch | supported | supported | supported | n/a | supported |
 | Chat-bridge delivery | supported | supported | supported | partial | supported (Claude and Muse) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | none (skipped) |
+| Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (Claude and Muse) |
 | Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | none (skipped) |
 | Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude and Muse) |
 | Proved raw slash (`send --raw-slash`, #2838) | supported | supported | supported | none | none |
@@ -1062,6 +1063,32 @@ harness records one, else first-seen, and warns at the threshold, 4
 hours, 12 hours, and red over 24 hours. Standing is the idle exception;
 pinned is not. State additions are optional fields, with no new kind.
 
+### Lifecycle-lock ranks (#2834)
+
+Harness-neutral Rust manager code, so no cell diverges by harness
+(`lock_exclusive_ranked` in `rs/agent-queue/src/fsio.rs`, the operation
+ranks in `rs/agentctl/src/subagents.rs`, waiter records in
+`rs/agentctl/src/lock_wait.rs`). Urgent covers the chat bridge and repoint,
+interactive `send --urgent`, and a headless send whose urgent flag is set;
+watcher covers only the watch-agents urgent notices; child-done, batch, and
+status notices, drains, compact, restore, and lifecycle work are ordinary,
+and a console line takes no lifecycle lock. One gate per ranked rank is held
+across a lower attempt, in both registry layouts; the guarantee covers
+current ranked participants after gate registration and before the 300 s
+deference cap, with no order inside one rank. Try-only record locks and
+layout migration are ordinary participants. This ranks the lock only: the
+headless wrapper's own urgent order and backlog are later slices of #2834,
+and the Python edition does not defer to the gates yet (see
+[The Python edition](#the-python-edition)).
+
+- **Claude Code, Codex, Muse, Unknown TUI**: supported — the same manager
+  lock, whatever screen the send then types into.
+- **Headless (Claude Code, Muse)**: supported as a recipient — an urgent
+  flag waits urgent, a watcher notice to a headless coordinator waits at
+  watcher rank, and `--deliver-while-working` alone stays ordinary.
+- **agentcloud**: the same local manager lock ranks its sends; there is no
+  local harness lock beyond it.
+
 ### Turn ended on an API error (#2523)
 
 When the model provider refuses a turn (a 429 rate limit, a 5xx, a
@@ -1505,6 +1532,12 @@ The two smallest divergences, kept as rows so they cannot hide:
 The Python edition (`py/agentctl/`) still ships and is kept in
 differential lockstep for the interactive core, but it is not identical:
 
+- Lifecycle-lock ranks (#2834) are **Rust-only so far**: a Python lifecycle
+  lock or layout migration does not defer to either gate, so a current
+  Python send can race a registered Rust waiter and the guarantee is not
+  complete for both editions. Slice B adds Python ordinary deference only;
+  Python gains no urgent or watcher sender. The watcher companion and the
+  waiter `rank` key need no Python reader.
 - Multi-agent chat bang commands (`!who`, `!@NAME`, `!end`) are
   **Rust-only**; Python chat remains a single-coordinator bridge.
 - Verified submission covers **Claude Code and Codex only**

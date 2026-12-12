@@ -13,10 +13,11 @@ use std::os::unix::fs::{
 };
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_queue::fsio::LockRank;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -224,6 +225,36 @@ pub(crate) struct HeldLocks(Vec<agent_queue::fsio::HeldLock>);
 impl HeldLocks {
     pub(crate) fn push(&mut self, file: File) {
         self.0.push(agent_queue::fsio::HeldLock::new(file));
+    }
+}
+
+/// A [`LockRank`] as the code a manager's atomic holds, lowest first, so
+/// raising a rank is a maximum and never lowers one already held (#2834).
+fn lock_rank_code(rank: LockRank) -> u8 {
+    match rank {
+        LockRank::Ordinary => 0,
+        LockRank::Watcher => 1,
+        LockRank::Urgent => 2,
+    }
+}
+
+fn lock_rank_from_code(code: u8) -> LockRank {
+    match code {
+        1 => LockRank::Watcher,
+        2 => LockRank::Urgent,
+        _ => LockRank::Ordinary,
+    }
+}
+
+/// One operation's raised lock rank, restored when dropped, panic included.
+struct LockRankGuard<'a> {
+    rank: &'a AtomicU8,
+    previous: u8,
+}
+
+impl Drop for LockRankGuard<'_> {
+    fn drop(&mut self) {
+        self.rank.store(self.previous, Ordering::SeqCst);
     }
 }
 
@@ -8412,10 +8443,11 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     /// How long one `agentcloudctl list` may run, when shorter than the control timeout: see
     /// [`Self::with_cloud_list_timeout`].
     cloud_list_timeout: Option<Duration>,
-    /// Wait for an agent's lifecycle lock as a priority sender: see [`Self::with_lock_priority`].
-    /// An atomic so one send (`send_urgent`, #2683) can wait as a priority sender through a
-    /// shared `&self` without rebuilding the manager and losing its resolved state.
-    lock_priority: AtomicBool,
+    /// The rank this manager's work waits for an agent's lifecycle lock at:
+    /// see [`Self::with_lock_rank`]. An atomic so one urgent send (#2683,
+    /// #2834) can raise its own rank through a shared `&self` without
+    /// rebuilding the manager and losing its resolved state.
+    lifecycle_rank: AtomicU8,
     /// Whether the alias note has been printed in this process: one note per
     /// command however many loads it does (#1777).
     alias_noted: AtomicBool,
@@ -8524,7 +8556,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             inherited_workspace,
             cloud_tools: CloudTools::default(),
             cloud_list_timeout: None,
-            lock_priority: AtomicBool::new(false),
+            lifecycle_rank: AtomicU8::new(lock_rank_code(LockRank::Ordinary)),
             alias_noted: AtomicBool::new(false),
             alias_used: Mutex::new(None),
             idle_transcripts: crate::harness::transcript::Cache::default(),
@@ -8559,16 +8591,46 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         self
     }
 
-    /// Wait for an agent's lifecycle lock as a priority sender: while this manager waits, other
-    /// agentctl senders stop competing for the lock, so it waits only for the current holder.
-    /// Every managed send holds the lock from enqueue until its delivery is confirmed, and
-    /// without a rank a chat bridge's request for a busy coordinator could lose the race to
-    /// fifteen agent messages in a row (#556 chat-delivery-latency). Meant for senders that
-    /// carry a person's messages; ordinary agent-to-agent sends keep the default.
+    /// Wait for an agent's lifecycle lock at `rank` (#2834
+    /// agentctl-delivery-lag): while this manager waits registered, lower
+    /// ranked Rust waiters stop competing for the lock. Every managed send
+    /// holds the lock from enqueue until its delivery is confirmed, and
+    /// without a rank a chat bridge's request for a busy coordinator could
+    /// lose the race to fifteen agent messages in a row (#556
+    /// chat-delivery-latency).
+    ///
+    /// The rank belongs to the operation, not to the process. Urgent covers
+    /// the chat bridge, a chat repoint, an interactive `send --urgent`, and a
+    /// headless send whose urgent flag is set; the last two raise their own
+    /// rank for the send, so no caller sets it here for them. Watcher covers
+    /// only the watch-agents urgent notices (`notify_urgent` and
+    /// `notify_urgent_expiring`): child-done, batch, and status notices,
+    /// watcher drains, compact, restore, drains, and lifecycle work keep the
+    /// ordinary default. A console line takes no lifecycle lock, so it gets
+    /// no rank. Raising a manager never lowers a rank it already holds.
     #[must_use]
-    pub fn with_lock_priority(self) -> Self {
-        self.lock_priority.store(true, Ordering::SeqCst);
+    pub fn with_lock_rank(self, rank: LockRank) -> Self {
+        self.lifecycle_rank
+            .fetch_max(lock_rank_code(rank), Ordering::SeqCst);
         self
+    }
+
+    /// The rank this manager's work waits at now.
+    fn lock_rank(&self) -> LockRank {
+        lock_rank_from_code(self.lifecycle_rank.load(Ordering::SeqCst))
+    }
+
+    /// Raise this manager to at least `rank` for one operation, restoring the
+    /// rank it held when the guard drops. A rank already held is never
+    /// lowered, so an urgent send through a watcher or bridge manager waits
+    /// urgent and hands the manager back as it found it.
+    fn raised_lock_rank(&self, rank: LockRank) -> LockRankGuard<'_> {
+        LockRankGuard {
+            rank: &self.lifecycle_rank,
+            previous: self
+                .lifecycle_rank
+                .fetch_max(lock_rank_code(rank), Ordering::SeqCst),
+        }
     }
 
     /// Replace the inherited workspace, so tests never depend on the pane that runs them.
@@ -9110,28 +9172,35 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let waiting = std::cell::RefCell::new(None);
             let mut files = Vec::new();
             for &held in locations {
-                let (path, gate_path) =
-                    agent_queue::registry::lock_paths(&self.registry, agent_name, held);
+                let paths = agent_queue::registry::lock_paths(&self.registry, agent_name, held);
+                let path = paths.lifecycle;
                 let file = agent::open_private_lock(&path, "agent lifecycle lock")?;
-                // Every sender waits in rank behind any priority sender, and one that has to
-                // wait at all says so, so status and the watcher can show it (#556
-                // chat-delivery-latency).
-                let gate = agent::open_private_lock(&gate_path, "agent lifecycle rank lock")?;
-                let priority = self.lock_priority.load(Ordering::SeqCst);
+                // Every sender waits at its operation's rank (#2834), and one
+                // that has to wait at all says so, so status and the watcher
+                // can show it (#556 chat-delivery-latency). A layout-1 agent
+                // is ranked on each layout's own gates, in lock order.
+                let urgent_gate =
+                    agent::open_private_lock(&paths.urgent_gate, "agent lifecycle rank lock")?;
+                let watcher_gate =
+                    agent::open_private_lock(&paths.watcher_gate, "agent lifecycle watcher lock")?;
+                let rank = self.lock_rank();
                 agent::lock_exclusive_ranked_with_runtime(
                     &file,
                     &path,
                     "agent lifecycle",
                     runtime,
-                    (&gate, priority),
+                    (
+                        agent_queue::fsio::LockGates {
+                            urgent: &urgent_gate,
+                            watcher: &watcher_gate,
+                        },
+                        rank,
+                    ),
                     &|| {
                         let mut waiting = waiting.borrow_mut();
                         if waiting.is_none() {
-                            *waiting = Some(crate::lock_wait::register(
-                                &self.registry,
-                                agent_name,
-                                priority,
-                            ));
+                            *waiting =
+                                Some(crate::lock_wait::register(&self.registry, agent_name, rank));
                         }
                     },
                 )?;
@@ -16433,7 +16502,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 // prompt the way an urgent send does, waiting inside the call
                 // for the boundary instead of sampling it. The wait inside each
                 // call is bounded (#2683: at most 10 s under one lock hold,
-                // released and re-checked between holds, yielding to a priority
+                // released and re-checked between holds, yielding to a ranked
                 // waiter) — the #804 in-call wait is kept, the unbounded hold
                 // is not.
                 let harness = row["harness"].as_str().unwrap_or_default();
@@ -17795,20 +17864,12 @@ its drain would also type, so it was not queued",
         message_id: Option<&str>,
         boundary_wait: Duration,
     ) -> Result<Value> {
-        // #2683: an urgent send waits for the agent's lifecycle lock as a priority
-        // sender, so a watcher holding it hands it over at its next release instead
-        // of the urgent send racing ordinary re-takes until its deadline. The
-        // guard restores the previous rank even if the send panics.
-        struct PriorityGuard<'a>(&'a AtomicBool, bool);
-        impl Drop for PriorityGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(self.1, Ordering::SeqCst);
-            }
-        }
-        let _priority = PriorityGuard(
-            &self.lock_priority,
-            self.lock_priority.swap(true, Ordering::SeqCst),
-        );
+        // #2683, ranks #2834: an urgent send waits for the agent's lifecycle
+        // lock at urgent rank, so a watcher holding it hands it over at its
+        // next release instead of the urgent send racing watcher or ordinary
+        // re-takes until its deadline. The guard restores the previous rank
+        // even if the send panics, and never lowers one already held.
+        let _rank = self.raised_lock_rank(LockRank::Urgent);
         self.send_urgent_prioritized(agent_name, text, options, message_id, boundary_wait)
     }
 
@@ -19194,7 +19255,7 @@ its drain would also type, so it was not queued",
     ) -> Result<QueueResult> {
         // Like `drain`, one probe at a time (#2683): the lifecycle lock is held only
         // for a single readiness check and typing attempt, released between tries,
-        // and yielded to a priority waiter, instead of being held across the whole
+        // and yielded to a ranked waiter, instead of being held across the whole
         // readiness budget while the pane will not take input.
         agent::install_termination_handler();
         let started = Instant::now();
@@ -19207,7 +19268,7 @@ its drain would also type, so it was not queued",
             let probe = DrainOptions {
                 // A short in-call wait for a typeable frame (#804), bounded so
                 // one hold of the lock stays short; the loop re-checks between
-                // holds and yields to a priority waiter at each release.
+                // holds and yields to a ranked waiter at each release.
                 ready_timeout: Duration::from_secs(10),
                 deadline: Some(
                     deadline
@@ -19251,7 +19312,7 @@ its drain would also type, so it was not queued",
             if !retryable || budget.is_zero() {
                 return Ok(result);
             }
-            if self.priority_waiter(agent_name) {
+            if self.ranked_waiter(agent_name) {
                 let mut result = result;
                 result.blocked = Some(match result.blocked {
                     Some(blocked) => {
@@ -19326,14 +19387,18 @@ its drain would also type, so it was not queued",
         Ok(crate::failed_digest::failed_entries(&queue))
     }
 
-    /// Whether a priority sender is visibly waiting for `agent_name`'s lifecycle lock
-    /// (#2683 agentctl-watch-lifecycle-lock-starves-urgent): the waiter records
-    /// `lock_wait` registers while a ranked wait runs. A drain that is about to re-take
-    /// the lock between probes yields to such a waiter instead of racing it, so an
-    /// urgent send behind a watcher-held lock is handed the lock at the watcher's
-    /// next release; the ranked gate then keeps ordinary re-takes behind it.
-    fn priority_waiter(&self, agent_name: &str) -> bool {
-        crate::lock_wait::has_priority_waiter(&self.registry, agent_name)
+    /// Whether a ranked waiter at or above this manager's rank is visibly
+    /// waiting for `agent_name`'s lifecycle lock (#2683
+    /// agentctl-watch-lifecycle-lock-starves-urgent, ranks #2834): the waiter
+    /// records `lock_wait` registers while a ranked wait runs. A drain that
+    /// is about to re-take the lock between probes yields to such a waiter
+    /// instead of racing it, so an urgent send behind a watcher-held lock is
+    /// handed the lock at the watcher's next release, and an ordinary drain
+    /// hands it to a watcher notice the same way; an urgent bridge drain
+    /// yields to no watcher notice. The gates then keep lower re-takes
+    /// behind the waiter.
+    fn ranked_waiter(&self, agent_name: &str) -> bool {
+        crate::lock_wait::has_ranked_waiter(&self.registry, agent_name, self.lock_rank())
     }
 
     /// Drain only prompts known not to have been injected.
@@ -19438,9 +19503,9 @@ its drain would also type, so it was not queued",
             if finished || budget.is_zero() {
                 return Ok(merged);
             }
-            // #2683: a priority (urgent) sender waiting for this agent's lock gets it
-            // at this release instead of racing the next probe.
-            if self.priority_waiter(agent_name) {
+            // #2683, ranks #2834: a ranked waiter at or above this drain's
+            // rank gets the lock at this release instead of racing the next probe.
+            if self.ranked_waiter(agent_name) {
                 merged.blocked = Some(match merged.blocked {
                     Some(blocked) => {
                         format!("{blocked}; {}", agent::YIELDING_TO_A_PRIORITY_WAITER)

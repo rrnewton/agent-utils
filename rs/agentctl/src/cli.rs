@@ -238,7 +238,7 @@ enum Commands {
     /// Move a registry's agents from the old layout (REGISTRY/NAME/, REGISTRY/.NAME.lock) to layout 2 (REGISTRY/agents/NAME/, REGISTRY/locks/NAME.lock), so the registry's fixed files are not buried among per-agent entries. Reports what it would do unless --apply
     #[command(
         name = "migrate-layout",
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl migrate-layout\n  agentctl --registry ~/project/.agentctl migrate-layout --apply\n  agentctl --registry ~/project/.agentctl migrate-layout --apply --wait 60\n\nEach agent moves by one atomic rename while agentctl holds its old and new lifecycle locks and the registry's\nidentity lock; a crash leaves every agent wholly in one layout, and a rerun continues. An agent whose directory\nanother process has open or works in (a headless wrapper, a drain), whose record names paths inside it (a turn\nrunner's home), or whose lock stays busy for --wait, is left where it is and listed under left; rerun once it is idle. A name with an agent in both layouts is listed under\nconflicts and never touched; only a directory holding an agent record ever moves; a top-level directory without one (a queue-by-path leftover, or an unknown directory a newer build created) is listed under strays, reported and left in place, and known registry directories (restore/, locks/, archive/, bridges/, ...) are never agents. After the move, the old lock files nobody holds are deleted; .coordinator.lock stays.\nRunning it again changes nothing. Prints {registry, apply, layout_before, layout, moved | would_move, left,\nconflicts, strays, removed_lock_files | would_remove_lock_files, kept_lock_files, legacy_support_ends, removal_issue};\nexit 0, or 1 when something was left or conflicts.\n\nCommands that change an agent (start, adopt, stop, send, rename, revive, ...) run the same migration first, without\nwaiting for any lock, and print one notice on standard error when anything moved; set AGENTCTL_LAYOUT_AUTO_MIGRATE=0 to turn that off. Builds older than layout 2 cannot\nsee moved agents, and the tripwire REGISTRY/agents/agent.json makes them refuse to start, adopt or deliver in the\nregistry instead of misreading it: upgrade every agentctl and agent-teams that uses a registry, and the wrkslots\nliveness probe copies, before migrating it. The old layout stays readable until 2026-11-26."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl migrate-layout\n  agentctl --registry ~/project/.agentctl migrate-layout --apply\n  agentctl --registry ~/project/.agentctl migrate-layout --apply --wait 60\n\nEach agent moves by one atomic rename while agentctl holds its old and new lifecycle locks and the registry's\nidentity lock; a crash leaves every agent wholly in one layout, and a rerun continues. An agent whose directory\nanother process has open or works in (a headless wrapper, a drain), whose record names paths inside it (a turn\nrunner's home), or whose lock or rank gate stays busy for --wait (migration waits at ordinary rank), is left where it is and listed under left; rerun once it is idle. A name with an agent in both layouts is listed under\nconflicts and never touched; only a directory holding an agent record ever moves; a top-level directory without one (a queue-by-path leftover, or an unknown directory a newer build created) is listed under strays, reported and left in place, and known registry directories (restore/, locks/, archive/, bridges/, ...) are never agents. After the move, the old lock files nobody holds are deleted; .coordinator.lock stays.\nRunning it again changes nothing. Prints {registry, apply, layout_before, layout, moved | would_move, left,\nconflicts, strays, removed_lock_files | would_remove_lock_files, kept_lock_files, legacy_support_ends, removal_issue};\nexit 0, or 1 when something was left or conflicts.\n\nCommands that change an agent (start, adopt, stop, send, rename, revive, ...) run the same migration first, without\nwaiting for any lock, and print one notice on standard error when anything moved; set AGENTCTL_LAYOUT_AUTO_MIGRATE=0 to turn that off. Builds older than layout 2 cannot\nsee moved agents, and the tripwire REGISTRY/agents/agent.json makes them refuse to start, adopt or deliver in the\nregistry instead of misreading it: upgrade every agentctl and agent-teams that uses a registry, and the wrkslots\nliveness probe copies, before migrating it. The old layout stays readable until 2026-11-26."
     )]
     MigrateLayout(MigrateLayout),
     /// Archive an exact stale registration and its queued work without stopping any runtime; then use adopt to register the verified live pane
@@ -2658,7 +2658,7 @@ enum ChatCommand {
     Init(ChatInit),
     /// Inspect durable bridge state without contacting Herdr or a provider
     #[command(
-        after_help = "Example:\n  agentctl --registry ~/project/.agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n\nBesides the bridge's own records, delivery_alarm.agent_lock says who holds the bridged agent's\nlifecycle lock in --registry (from /proc/locks) and which senders are waiting for it, longest first,\nand each stalled request that has not reached the agent's queue gets waiting_on, one sentence\nnaming the holder and the waiters. Every managed send holds that lock until its delivery is\nconfirmed, so a request can wait behind other agents' messages; the bridge's own sends wait as\npriority senders and go ahead of ordinary agentctl sends. Pass the registry the bridge runs with."
+        after_help = "Example:\n  agentctl --registry ~/project/.agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n\nBesides the bridge's own records, delivery_alarm.agent_lock says who holds the bridged agent's\nlifecycle lock in --registry (from /proc/locks) and which senders are waiting for it, longest first,\nand each stalled request that has not reached the agent's queue gets waiting_on, one sentence\nnaming the holder and the waiters. Every managed send holds that lock until its delivery is\nconfirmed, so a request can wait behind other agents' messages; the bridge's own sends wait at\nurgent rank, ahead of watcher and ordinary Rust waiters once registered (a waiter that deferred\n300 s tries anyway, and older or plain flock users stay outside). Each waiter names its rank.\nPass the registry the bridge runs with."
     )]
     Status(ChatState),
     /// Grant explicit senders temporary permission to message the bridge
@@ -2782,11 +2782,11 @@ enum ChatCommand {
     )]
     OpenThread(ChatOpenThread),
     /// Run one bounded delivery, terminal-capture, and outbound recovery pass; its sends wait for
-    /// the agent's lifecycle lock as priority senders, ahead of ordinary agentctl sends
+    /// the agent's lifecycle lock at urgent rank, ahead of watcher and ordinary Rust waiters
     Tick(ChatOperate),
     /// Run event-driven provider and Herdr subscriptions until SIGINT or SIGTERM; the bridge's
-    /// sends wait for the agent's lifecycle lock as priority senders, ahead of ordinary agentctl
-    /// sends, so a person's message waits at most for the delivery in progress
+    /// sends wait for the agent's lifecycle lock at urgent rank, ahead of watcher and ordinary
+    /// Rust waiters once registered, apart from the 300 s deference cap
     #[command(
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat run --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat run --bridge-state ~/.local/state/agentctl/chat --command-only-replies\n\nOnly one bridge may serve a channel: chat run holds a lock for each configured channel while it\nruns, and refuses to start, naming the live bridge, when another chat run on this host already\nholds one. The locks live in /run/user/UID/agentctl/chat-channels/ (or\n/tmp/agentctl-UID/chat-channels/ without a user runtime directory); AGENTCTL_CHAT_CHANNEL_LOCK_DIR\nnames another directory.\n\n--command-only-replies restarts the bridge safely while transcript capture is distrusted: prompts\ngive only the `agentctl chat reply` command and nothing is captured from the transcript or screen,\nincluding at startup; replies sent with `chat reply` still post. It does not stop replies already\nstored and waiting to send, which still go out: quarantine stored duplicates first (`chat status`,\n`chat inspect`, `chat held`). The bridge configuration key `command_only_replies: true` forces\nthe same mode for every run, and a repoint keeps the forced mode."
     )]
@@ -9273,7 +9273,9 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
         ChatCommand::Repoint(value) => {
             let client =
                 HerdrClient::with_executable("direct", &herdr_bin).map_err(AgentError::from)?;
-            let manager = ManagedAgents::new(&client, &registry)?.with_lock_priority();
+            // A chat repoint is urgent work (#2834), like the bridge itself.
+            let manager = ManagedAgents::new(&client, &registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Urgent);
             let requested_by = crate::sender_header::resolve_current(
                 manager.caller_edge().map(|edge| edge.agent),
                 std::env::var("AGENTCTL_AGENT").ok(),
@@ -9725,8 +9727,9 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             let options = value.options();
             let client =
                 HerdrClient::with_executable("direct", &herdr_bin).map_err(AgentError::from)?;
-            // A person's messages go ahead of agent-to-agent sends (#556 chat-delivery-latency).
-            let manager = ManagedAgents::new(&client, &registry)?.with_lock_priority();
+            // A person's messages wait at urgent rank (#556 chat-delivery-latency, #2834).
+            let manager = ManagedAgents::new(&client, &registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Urgent);
             let result = crate::chat_service::tick(&value.state.dir(&registry), &manager, options)
                 .map_err(Failure::Chat)?;
             let code = if result.has_errors() { 75 } else { 0 };
@@ -9743,8 +9746,9 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             options.trace_window = Duration::from_secs(value.trace_window);
             let client =
                 HerdrClient::with_executable("direct", &herdr_bin).map_err(AgentError::from)?;
-            // A person's messages go ahead of agent-to-agent sends (#556 chat-delivery-latency).
-            let manager = ManagedAgents::new(&client, &registry)?.with_lock_priority();
+            // A person's messages wait at urgent rank (#556 chat-delivery-latency, #2834).
+            let manager = ManagedAgents::new(&client, &registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Urgent);
             // SIGTERM sets the termination flag from the start, so every in-process drain and
             // wait reads it, and a shutdown still joining or waiting on something past the grace
             // is abandoned rather than left for systemd's stop timeout (#870
@@ -10971,7 +10975,12 @@ mod tests {
         )
         .unwrap();
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
-        let _waiting = crate::lock_wait::register(&registry, "coordinator", true).unwrap();
+        let _waiting = crate::lock_wait::register(
+            &registry,
+            "coordinator",
+            agent_queue::fsio::LockRank::Urgent,
+        )
+        .unwrap();
         let mut status = json!({
             "agent_name": "coordinator",
             "delivery_alarm": {"stalled": [
@@ -11003,6 +11012,7 @@ mod tests {
             json!(std::process::id())
         );
         assert_eq!(alarm["agent_lock"]["waiters"][0]["priority"], json!(true));
+        assert_eq!(alarm["agent_lock"]["waiters"][0]["rank"], json!("urgent"));
         let waiting_on = alarm["stalled"][0]["waiting_on"].as_str().unwrap();
         assert!(waiting_on.starts_with("1 sender waiting for agent coordinator's"));
         assert!(alarm["stalled"][1].get("waiting_on").is_none());

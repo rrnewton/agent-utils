@@ -2089,7 +2089,7 @@ fn a_watcher_drain_and_an_urgent_send_share_one_ready_pane() {
 fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
     // #2683, the test that matters most for the lock: the watcher's drain
     // re-takes the agent's lifecycle lock between probes while an urgent send
-    // waits for it as a priority sender. The drain yields at its next release,
+    // waits for it at urgent rank. The drain yields at its next release,
     // the urgent send is handed the lock, and no two holders ever type into
     // the pane: the busy pane takes nothing, and both leave the prompt pending.
     let fixture = Fixture::new();
@@ -2106,7 +2106,7 @@ fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
     .unwrap();
     fixture.client.keys_sent.lock().unwrap().clear();
     // The handover: behind a held lock the urgent send is visible as a
-    // priority waiter, and at the release it — not an ordinary re-take — goes
+    // urgent waiter, and at the release it — not an ordinary re-take — goes
     // first. (The record a real ranked wait registers is transient, so the
     // second half holds one registered record steady, as a sender stuck
     // behind a long in-probe hold shows it.)
@@ -2144,6 +2144,7 @@ fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(report["waiters"][0]["priority"], true, "{report}");
+        assert_eq!(report["waiters"][0]["rank"], "urgent", "{report}");
         drop(holder);
         let error = urgent.join().unwrap().unwrap_err();
         assert!(matches!(error, AgentError::Pending(_)), "{error}");
@@ -2154,10 +2155,11 @@ fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
         agent::message_state(&queue, "urgent-yield").unwrap(),
         Some(agent::QueueMessageState::Pending)
     );
-    // The yield: with that priority waiter still waiting, the watcher's drain
+    // The yield: with that urgent waiter still waiting, the watcher's drain
     // stops at its first release instead of re-taking the lock for its next probe.
-    let waiting = crate::lock_wait::register(&fixture.root.join("registry"), "worker", true)
-        .expect("waiter record");
+    let waiting =
+        crate::lock_wait::register(&fixture.root.join("registry"), "worker", LockRank::Urgent)
+            .expect("waiter record");
     let drained = manager
         .drain(
             "worker",

@@ -11,15 +11,20 @@
 //!   agents/<name>/            one directory per active agent: agent.json, queue/, logs
 //!   agents/agent.json         the layout tripwire (below); never an agent
 //!   locks/<name>.lock         the agent's lifecycle lock
-//!   locks/<name>.rank.lock    its rank companion
+//!   locks/<name>.rank.lock    its urgent gate
+//!   locks/<name>.watcher.lock its watcher gate
 //!   archive/<name>-<token>/   retired agents
 //!   aliases/<old>.json        rename aliases kept by `rename --keep-alias`
 //!   .progress/, .waiting/, .renames/, .revives/, .inbox/                 other collections
 //! ```
 //!
 //! **Layout 1**, written by every build before this module, kept each agent directory at
-//! `REGISTRY/<name>/` and its two locks at `REGISTRY/.<name>.lock` and
-//! `REGISTRY/.<name>.rank.lock`, beside the fixed items. Readers accept both layouts until
+//! `REGISTRY/<name>/` and its locks at `REGISTRY/.<name>.lock`,
+//! `REGISTRY/.<name>.rank.lock`, and (since #2834 agentctl-delivery-lag)
+//! `REGISTRY/.<name>.watcher.lock`, beside the fixed items. The rank file keeps
+//! its old name and is the urgent gate, so an older ordinary sender still
+//! defers to a new urgent waiter, apart from its own race and cap; the watcher
+//! companion is new, and older builds ignore it. Readers accept both layouts until
 //! [`LEGACY_SUPPORT_ENDS`]; new agents are always created in layout 2, and the registry owner's
 //! layout migration (also run automatically by commands that change an agent) moves the rest.
 //!
@@ -232,21 +237,36 @@ pub fn directory(registry: &Path, name: &str) -> Result<PathBuf> {
     Ok(directory_at(registry, name, locate(registry, name)?))
 }
 
-/// The lifecycle lock and rank lock of agent `name` at `location`.
+/// One agent's lifecycle lock and the two gates that rank its waiters
+/// (#2834 agentctl-delivery-lag). The urgent gate keeps the old rank
+/// companion's name, so older builds meet it where they always did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockPaths {
+    /// The lifecycle lock itself.
+    pub lifecycle: PathBuf,
+    /// The urgent gate: `NAME.rank.lock`, or `.NAME.rank.lock` in layout 1.
+    pub urgent_gate: PathBuf,
+    /// The watcher gate: `NAME.watcher.lock`, or `.NAME.watcher.lock` in layout 1.
+    pub watcher_gate: PathBuf,
+}
+
+/// The lifecycle lock and rank gates of agent `name` at `location`.
 #[must_use]
-pub fn lock_paths(registry: &Path, name: &str, location: Location) -> (PathBuf, PathBuf) {
+pub fn lock_paths(registry: &Path, name: &str, location: Location) -> LockPaths {
     match location {
         Location::Current => {
             let locks = locks_directory(registry);
-            (
-                locks.join(format!("{name}.lock")),
-                locks.join(format!("{name}.rank.lock")),
-            )
+            LockPaths {
+                lifecycle: locks.join(format!("{name}.lock")),
+                urgent_gate: locks.join(format!("{name}.rank.lock")),
+                watcher_gate: locks.join(format!("{name}.watcher.lock")),
+            }
         }
-        Location::Legacy => (
-            registry.join(format!(".{name}.lock")),
-            registry.join(format!(".{name}.rank.lock")),
-        ),
+        Location::Legacy => LockPaths {
+            lifecycle: registry.join(format!(".{name}.lock")),
+            urgent_gate: registry.join(format!(".{name}.rank.lock")),
+            watcher_gate: registry.join(format!(".{name}.watcher.lock")),
+        },
     }
 }
 
@@ -458,8 +478,8 @@ fn archive_token_shape(rest: &str) -> bool {
 }
 
 /// The layout-1 lock files left in the registry's top level, as `(agent name, path)`, sorted by
-/// path: `.<name>.lock` and `.<name>.rank.lock`, except the [`FIXED_LOCK_STEMS`] (whose
-/// `.rank.lock` companions are agents' locks, and listed).
+/// path: `.<name>.lock`, `.<name>.rank.lock`, and `.<name>.watcher.lock`, except the
+/// [`FIXED_LOCK_STEMS`] (whose gate companions are agents' locks, and listed).
 ///
 /// # Errors
 ///
@@ -473,11 +493,14 @@ pub fn legacy_lock_files(registry: &Path) -> Result<Vec<(String, PathBuf)>> {
         else {
             continue;
         };
-        let (agent, rank) = match stem.strip_suffix(".rank") {
+        let (agent, gate) = match stem
+            .strip_suffix(".rank")
+            .or_else(|| stem.strip_suffix(".watcher"))
+        {
             Some(agent) => (agent, true),
             None => (stem, false),
         };
-        if is_agent_name(agent) && (rank || !FIXED_LOCK_STEMS.contains(&agent)) {
+        if is_agent_name(agent) && (gate || !FIXED_LOCK_STEMS.contains(&agent)) {
             found.push((agent.to_owned(), registry.join(&entry)));
         }
     }
@@ -624,16 +647,23 @@ mod tests {
         fs::create_dir(registry.join("old")).unwrap();
         assert_eq!(locate(&registry, "old").unwrap(), Location::Legacy);
         assert_eq!(directory(&registry, "old").unwrap(), registry.join("old"));
+        // #2834: the urgent gate keeps the rank companion's old name in both
+        // layouts, and the watcher companion sits beside it.
         assert_eq!(
             lock_paths(&registry, "old", Location::Legacy),
-            (registry.join(".old.lock"), registry.join(".old.rank.lock"))
+            LockPaths {
+                lifecycle: registry.join(".old.lock"),
+                urgent_gate: registry.join(".old.rank.lock"),
+                watcher_gate: registry.join(".old.watcher.lock"),
+            }
         );
         assert_eq!(
             lock_paths(&registry, "fresh", Location::Current),
-            (
-                registry.join("locks/fresh.lock"),
-                registry.join("locks/fresh.rank.lock")
-            )
+            LockPaths {
+                lifecycle: registry.join("locks/fresh.lock"),
+                urgent_gate: registry.join("locks/fresh.rank.lock"),
+                watcher_gate: registry.join("locks/fresh.watcher.lock"),
+            }
         );
         fs::remove_dir_all(registry).unwrap();
     }
@@ -736,9 +766,11 @@ mod tests {
         for file in [
             ".a.lock",
             ".a.rank.lock",
+            ".a.watcher.lock",
             ".identity.lock",
             ".coordinator.lock",
             ".coordinator.rank.lock",
+            ".coordinator.watcher.lock",
             ".b-2.lock",
             "x.lock",
         ] {
@@ -746,7 +778,7 @@ mod tests {
         }
         let found = legacy_lock_files(&registry).unwrap();
         let agents: Vec<&str> = found.iter().map(|(agent, _)| agent.as_str()).collect();
-        assert_eq!(agents, ["a", "a", "b-2", "coordinator"]);
+        assert_eq!(agents, ["a", "a", "a", "b-2", "coordinator", "coordinator"]);
         fs::remove_dir_all(registry).unwrap();
     }
 

@@ -1,12 +1,39 @@
-//! #556 chat-delivery-latency: a priority manager (the chat bridge) takes an agent's lifecycle
-//! lock before ordinary senders that were already waiting, and every waiter is visible.
+//! #556 chat-delivery-latency and #2834 agentctl-delivery-lag: urgent work
+//! takes an agent's lifecycle lock before watcher work, watcher work before
+//! ordinary work, and every waiter is visible with its rank.
 
 use super::*;
 use std::sync::Mutex as StdMutex;
 
-/// Real time, but polling at `every`, so a slow poller can only win by rank.
+/// A runtime a test can park between polls and then pace, so registration is
+/// proved by gate state, the waiter record, and the sleep count, never by
+/// sleeping alone. The waiter record is written before the runtime sleeps.
+#[derive(Clone)]
 struct Paced {
-    every: Duration,
+    every_millis: Arc<AtomicU64>,
+    sleeps: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Paced {
+    fn parked() -> Self {
+        Self {
+            every_millis: Arc::new(AtomicU64::new(60_000)),
+            sleeps: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+    fn pace(&self, every_millis: u64) {
+        self.every_millis.store(every_millis, Ordering::SeqCst);
+    }
+    fn wait_sleeps(&self, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while self.sleeps.load(Ordering::SeqCst) < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a waiter never polled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 impl agent::AgentRuntime for Paced {
@@ -14,25 +41,75 @@ impl agent::AgentRuntime for Paced {
         Duration::ZERO
     }
     fn sleep(&self, _duration: Duration) {
-        std::thread::sleep(self.every);
+        self.sleeps.fetch_add(1, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_millis(self.every_millis.load(Ordering::SeqCst)) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
-/// Wait (at most 30 s) until `count` senders wait for `worker`'s lifecycle lock.
-fn waiters_reach(registry: &Path, count: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while crate::lock_wait::contention(registry, "worker")["waiters"]
-        .as_array()
-        .map_or(0, Vec::len)
-        < count
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(10));
+/// Whether a fresh description finds the file at `path` flocked.
+fn flock_held(path: &Path) -> bool {
+    let file = agent::open_private_lock(path, "test probe").unwrap();
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {
+            fs2::FileExt::unlock(&file).unwrap();
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(error) => panic!("probe {}: {error}", path.display()),
     }
+}
+
+/// Run `operation` behind `holder`, name the one waiter record it registers,
+/// then let it finish.
+fn observed_waiter_rank(
+    registry: &Path,
+    agent_name: &str,
+    holder: LifecycleLock,
+    operation: impl FnOnce() + Send,
+) -> String {
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(operation);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let rank = loop {
+            let report = crate::lock_wait::contention(registry, agent_name);
+            if let Some(waiter) = report["waiters"].as_array().and_then(|list| list.first()) {
+                assert_eq!(report["waiters"].as_array().unwrap().len(), 1, "{report}");
+                break waiter["rank"].as_str().expect("waiter rank").to_owned();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the operation never registered as a waiter"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(holder);
+        waiting.join().unwrap();
+        rank
+    })
+}
+
+fn headless_lead(fixture: &Fixture) -> ManagedAgents<'_, Fake> {
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    manager
 }
 
 #[test]
-fn a_priority_manager_takes_a_contended_lifecycle_lock_first_and_waiters_are_visible() {
+fn urgent_then_watcher_then_ordinary_managers_and_waiters_are_visible() {
     let fixture = Fixture::new();
     let registry = fixture.root.join("registry");
     let holder = fixture
@@ -42,63 +119,231 @@ fn a_priority_manager_takes_a_contended_lifecycle_lock_first_and_waiters_are_vis
 
     let order = StdMutex::new(Vec::new());
     std::thread::scope(|scope| {
-        // The priority sender registers first (#2550): once it holds its
-        // shared rank gate, every ordinary sender defers from its very
-        // first rank check, so the order below is decided by rank alone.
-        // Spawning it last left one schedule open: an ordinary sender
-        // already between its rank check and its lock attempt when the
-        // holder let go could take the lock first, and on a loaded host
-        // that check-then-act window is exactly where threads stall.
-        let (bridge_fixture, bridge_order) = (&fixture, &order);
-        scope.spawn(move || {
-            let slow = Paced {
-                every: Duration::from_millis(50),
-            };
-            let _lock = bridge_fixture
-                .manager()
-                .with_lock_priority()
-                .lock_with_runtime("worker", &slow)
-                .unwrap();
-            bridge_order.lock().unwrap().push("bridge");
-            std::thread::sleep(Duration::from_millis(30));
-        });
-        waiters_reach(&registry, 1);
-        for name in ["agent-a", "agent-b", "agent-c"] {
+        // #2834, closing #2550's check-then-act window: a watcher registers
+        // first, an ordinary waiter waits, and an urgent waiter registers
+        // after both, each parked after one poll so its gate state is exact.
+        // The lower waiters then poll far faster, so only rank can decide.
+        let urgent_gate = registry.join("locks/worker.rank.lock");
+        let watcher_gate = registry.join("locks/worker.watcher.lock");
+        let mut paces = Vec::new();
+        for (name, rank) in [
+            ("watcher", LockRank::Watcher),
+            ("ordinary", LockRank::Ordinary),
+            ("urgent", LockRank::Urgent),
+        ] {
+            let pace = Paced::parked();
+            paces.push(pace.clone());
             let (fixture, order) = (&fixture, &order);
             scope.spawn(move || {
-                let fast = Paced {
-                    every: Duration::from_millis(10),
-                };
                 let _lock = fixture
                     .manager()
-                    .lock_with_runtime("worker", &fast)
+                    .with_lock_rank(rank)
+                    .lock_with_runtime("worker", &pace)
                     .unwrap();
                 order.lock().unwrap().push(name);
                 std::thread::sleep(Duration::from_millis(30));
             });
+            paces.last().unwrap().wait_sleeps(1);
+            match name {
+                "watcher" => {
+                    assert!(flock_held(&watcher_gate), "the watcher registered");
+                    assert!(!flock_held(&urgent_gate), "its attempt let go");
+                }
+                "ordinary" => assert!(
+                    !flock_held(&urgent_gate),
+                    "a failed ordinary attempt releases the gate it took"
+                ),
+                _ => {
+                    assert!(flock_held(&urgent_gate), "the urgent waiter registered");
+                    assert!(flock_held(&watcher_gate));
+                }
+            }
         }
-        // Wait until every sender is visibly waiting, however loaded the host is.
-        waiters_reach(&registry, 4);
 
         let report = crate::lock_wait::contention(&registry, "worker");
         let waiters = report["waiters"].as_array().expect("waiters");
-        assert_eq!(waiters.len(), 4, "{report}");
+        assert_eq!(waiters.len(), 3, "{report}");
+        let mut ranks: Vec<&str> = waiters
+            .iter()
+            .map(|waiter| waiter["rank"].as_str().expect("waiter rank"))
+            .collect();
+        ranks.sort_unstable();
+        assert_eq!(ranks, ["ordinary", "urgent", "watcher"], "{report}");
         assert_eq!(
             waiters
                 .iter()
                 .filter(|waiter| waiter["priority"] == true)
                 .count(),
-            1
+            1,
+            "priority stays true only for urgent: {report}"
         );
         assert_eq!(report["holder"]["pid"], json!(std::process::id()));
         drop(holder);
+        paces[1].pace(5);
+        paces[0].pace(20);
+        paces[2].pace(50);
     });
-    let order = order.into_inner().unwrap();
-    assert_eq!(order.first(), Some(&"bridge"), "{order:?}");
-    assert_eq!(order.len(), 4);
+    assert_eq!(
+        order.into_inner().unwrap(),
+        ["urgent", "watcher", "ordinary"]
+    );
     assert_eq!(
         crate::lock_wait::contention(&registry, "worker")["waiters"],
         json!([])
+    );
+}
+
+#[test]
+fn raising_a_manager_never_lowers_the_rank_it_holds() {
+    let fixture = Fixture::new();
+    let bridge = fixture
+        .manager()
+        .with_lock_rank(LockRank::Urgent)
+        .with_lock_rank(LockRank::Watcher);
+    assert_eq!(bridge.lock_rank(), LockRank::Urgent);
+    let watcher = fixture.manager().with_lock_rank(LockRank::Watcher);
+    {
+        let _urgent = watcher.raised_lock_rank(LockRank::Urgent);
+        assert_eq!(watcher.lock_rank(), LockRank::Urgent);
+    }
+    assert_eq!(watcher.lock_rank(), LockRank::Watcher, "the guard restores");
+    {
+        let _ordinary = watcher.raised_lock_rank(LockRank::Ordinary);
+        assert_eq!(watcher.lock_rank(), LockRank::Watcher, "never lowered");
+    }
+}
+
+#[test]
+fn try_only_record_locks_defer_to_either_gate_in_both_layouts() {
+    // #2834: a session follow or bind is ordinary try-only work, whatever
+    // rank its manager holds, and a later scan retries it.
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    drop(fixture.manager().lock("worker").unwrap());
+    let manager = fixture.manager().with_lock_rank(LockRank::Urgent);
+    for gate in ["locks/worker.rank.lock", "locks/worker.watcher.lock"] {
+        let registered = agent::open_private_lock(&registry.join(gate), "lock").unwrap();
+        fs2::FileExt::try_lock_shared(&registered).unwrap();
+        let error = manager
+            .try_record_locks("worker", "session bind")
+            .unwrap_err();
+        assert!(error.to_string().contains("lifecycle busy"), "{error}");
+        fs2::FileExt::unlock(&registered).unwrap();
+    }
+    drop(manager.try_record_locks("worker", "session bind").unwrap());
+
+    let old = registry.join("old");
+    fs::create_dir(&old).unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+    let registered = agent::open_private_lock(&registry.join(".old.watcher.lock"), "lock").unwrap();
+    fs2::FileExt::try_lock_shared(&registered).unwrap();
+    let error = manager
+        .try_record_locks("old", "session follow")
+        .unwrap_err();
+    assert!(error.to_string().contains("lifecycle busy"), "{error}");
+    fs2::FileExt::unlock(&registered).unwrap();
+    drop(manager.try_record_locks("old", "session follow").unwrap());
+    assert!(registry.join(".old.rank.lock").exists());
+    assert!(registry.join("locks/old.watcher.lock").exists());
+}
+
+#[test]
+fn a_headless_urgent_flag_waits_urgent_and_deliver_while_working_does_not() {
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let manager = headless_lead(&fixture);
+    let holder = manager.lock("lead").unwrap();
+    let rank = observed_waiter_rank(&registry, "lead", holder, || {
+        manager
+            .send_headless(
+                "lead",
+                "stop now",
+                Some("headless-urgent"),
+                true,
+                None,
+                None,
+                Duration::ZERO,
+            )
+            .unwrap();
+    });
+    assert_eq!(rank, "urgent");
+    assert_eq!(
+        manager.lock_rank(),
+        LockRank::Ordinary,
+        "the send restores it"
+    );
+
+    let holder = manager.lock("lead").unwrap();
+    let rank = observed_waiter_rank(&registry, "lead", holder, || {
+        manager
+            .send_headless_with_receipt(
+                "lead",
+                "while you work",
+                Some("headless-now"),
+                false,
+                true,
+                None,
+                None,
+                Duration::ZERO,
+                &|_| {},
+            )
+            .unwrap();
+    });
+    assert_eq!(rank, "ordinary", "deliver-now alone gets no lock rank");
+    let queue = manager.queue("lead").unwrap();
+    let urgent =
+        agent_queue::queue::load_message(&queue.join("inbox.v2/headless-urgent.json")).unwrap();
+    assert_eq!(urgent["priority"], "urgent", "{urgent:?}");
+    let now = agent_queue::queue::load_message(&queue.join("inbox.v2/headless-now.json")).unwrap();
+    assert_eq!(now["priority"], "normal", "{now:?}");
+    assert_eq!(now["deliver"], "now", "{now:?}");
+}
+
+#[test]
+fn only_urgent_watcher_notices_wait_at_watcher_rank() {
+    // #2834: notify_urgent and notify_urgent_expiring are watcher work;
+    // the ordinary routes child-done, batch, and status notices use stay
+    // ordinary, however urgent the queue item they enqueue is.
+    use crate::agent_watch::{ManagedNotifier, Notifier as _};
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let manager = headless_lead(&fixture);
+    let mut observed = Vec::new();
+    for route in ["urgent", "urgent-expiring", "plain", "expiring"] {
+        let holder = manager.lock("lead").unwrap();
+        let rank = observed_waiter_rank(&registry, "lead", holder, || {
+            let mut notifier = ManagedNotifier::new(&fixture.client, &registry);
+            let id = format!("notice-{route}");
+            match route {
+                "urgent" => notifier.notify_urgent("lead", "jammed", &id),
+                "urgent-expiring" => notifier.notify_urgent_expiring(
+                    "lead",
+                    "jammed again",
+                    &id,
+                    Some(Duration::from_secs(3600)),
+                    Some("jam:lead"),
+                ),
+                "plain" => notifier.notify("lead", "finished", &id),
+                _ => notifier.notify_expiring(
+                    "lead",
+                    "status",
+                    &id,
+                    Some(Duration::from_secs(3600)),
+                    Some("status:lead"),
+                ),
+            }
+            .unwrap();
+        });
+        observed.push((route, rank));
+    }
+    assert_eq!(
+        observed,
+        [
+            ("urgent", "watcher".to_owned()),
+            ("urgent-expiring", "watcher".to_owned()),
+            ("plain", "ordinary".to_owned()),
+            ("expiring", "ordinary".to_owned()),
+        ]
     );
 }
 

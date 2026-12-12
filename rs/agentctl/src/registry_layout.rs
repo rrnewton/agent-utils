@@ -19,8 +19,12 @@
 //! refused instead of running in a directory that is moving. A move first creates the lock files
 //! a starter would create itself (`headless.lock`, the queue's), inside the directory it moves.
 //!
-//! **Lock files.** After an agent moves, its layout-1 lock files are deleted while they are held,
-//! and so are layout-1 lock files no agent uses any more. A lock file someone holds is kept. The
+//! **Lock files.** The migration waits for each lifecycle lock as ordinary
+//! ranked work within its own wait (#2834 agentctl-delivery-lag), so a
+//! registered urgent or watcher waiter is never raced; the identity lock has
+//! no ranks. After an agent moves, its layout-1 lock files are deleted while they are held,
+//! the watcher companion with the rest, and so are layout-1 lock files no agent uses any more.
+//! Only files that were there before the move count as removed. A lock file someone holds is kept. The
 //! registry-wide `.coordinator.lock` is always kept: layout 1 also used it for an agent named
 //! `coordinator`, but it is the designation lock.
 //!
@@ -105,6 +109,41 @@ fn lock_within(file: &File, wait: Duration) -> bool {
             return false;
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One lifecycle lock at ordinary rank within `wait` (#2834): the file, held
+/// exclusive, or `None` when the lock or a gate stayed busy for the whole
+/// wait the caller already allowed this lock. The ranked wait's own 300 s
+/// deference cap still applies inside a longer wait.
+fn lifecycle_lock_within(paths: &registry::LockPaths, wait: Duration) -> Result<Option<File>> {
+    struct Until(Instant);
+    impl agent_queue::fsio::Waiter for Until {
+        fn cancelled(&self) -> bool {
+            Instant::now() >= self.0
+        }
+        fn sleep(&self, duration: Duration) {
+            thread::sleep(duration);
+        }
+    }
+    let lock = agent::open_private_lock(&paths.lifecycle, "agent lifecycle lock")?;
+    let urgent_gate = agent::open_private_lock(&paths.urgent_gate, "agent lifecycle rank lock")?;
+    let watcher_gate =
+        agent::open_private_lock(&paths.watcher_gate, "agent lifecycle watcher lock")?;
+    match agent_queue::fsio::lock_exclusive_ranked(
+        &lock,
+        &paths.lifecycle,
+        "agent lifecycle",
+        &Until(Instant::now() + wait),
+        agent_queue::fsio::LockGates {
+            urgent: &urgent_gate,
+            watcher: &watcher_gate,
+        },
+        agent_queue::fsio::LockRank::Ordinary,
+    ) {
+        Ok(()) => Ok(Some(lock)),
+        Err(error) if error.kind() == agent_queue::ErrorKind::Cancelled => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -421,18 +460,28 @@ fn move_agent(
             "no agent record; not positively identified as a legacy agent directory".to_owned(),
         ));
     }
-    let (legacy_lock_path, legacy_rank_path) =
-        registry::lock_paths(registry, name, Location::Legacy);
-    let legacy_lock = agent::open_private_lock(&legacy_lock_path, "agent lifecycle lock")?;
-    if !lock_within(&legacy_lock, wait) {
+    let legacy_paths = registry::lock_paths(registry, name, Location::Legacy);
+    let legacy_lock_path = legacy_paths.lifecycle.clone();
+    // The ranked attempt creates a gate that was absent; only a file that
+    // was there before the move counts as removed below, so an applied
+    // migration reports what its dry run promised (#2834).
+    let legacy_existed: Vec<PathBuf> = [
+        &legacy_paths.lifecycle,
+        &legacy_paths.urgent_gate,
+        &legacy_paths.watcher_gate,
+    ]
+    .into_iter()
+    .filter(|path| fs::symlink_metadata(path).is_ok())
+    .cloned()
+    .collect();
+    let Some(legacy_lock) = lifecycle_lock_within(&legacy_paths, wait)? else {
         return Ok(Some("its lifecycle lock is busy".to_owned()));
-    }
+    };
     let legacy_lock = HeldLock::unregistered(legacy_lock);
-    let (current_lock_path, _) = registry::lock_paths(registry, name, Location::Current);
-    let current_lock = agent::open_private_lock(&current_lock_path, "agent lifecycle lock")?;
-    if !lock_within(&current_lock, wait) {
+    let current_paths = registry::lock_paths(registry, name, Location::Current);
+    let Some(current_lock) = lifecycle_lock_within(&current_paths, wait)? else {
         return Ok(Some("its lifecycle lock is busy".to_owned()));
-    }
+    };
     let _current_lock = HeldLock::unregistered(current_lock);
     // Layout 1 gave an agent named `identity` the registry identity lock as its own lock, which
     // this process already holds.
@@ -504,15 +553,18 @@ fn move_agent(
     // The layout-1 locks guard nothing now. The designation lock shares the name of agent
     // `coordinator`'s layout-1 lock and stays, like the identity and restore locks.
     for (path, held) in [
-        (legacy_rank_path, None),
+        (legacy_paths.watcher_gate, None),
+        (legacy_paths.urgent_gate, None),
         (legacy_lock_path, Some(&*legacy_lock)),
     ] {
         if is_fixed_lock(&path) {
             continue;
         }
         match remove_lock_file(&path, held) {
-            Ok(true) => removed.push(path.display().to_string()),
-            Ok(false) => {}
+            Ok(true) if legacy_existed.contains(&path) => {
+                removed.push(path.display().to_string());
+            }
+            Ok(_) => {}
             Err(reason) => kept.push(json!({"path": path.display().to_string(), "reason": reason})),
         }
     }
@@ -1001,6 +1053,68 @@ mod tests {
     }
 
     #[test]
+    fn migration_defers_to_either_gate_and_removes_the_watcher_companion() {
+        // #2834: migration is ordinary ranked work in both layouts. A
+        // registered watcher or urgent waiter leaves the agent where it is
+        // within the migration's wait, and the legacy watcher companion is
+        // removed with the other legacy locks once it moves.
+        let registry = scratch("gates");
+        for name in ["alpha", "beta", "gamma"] {
+            legacy_agent(&registry, name);
+            agent::open_private_lock(&registry.join(format!(".{name}.watcher.lock")), "lock")
+                .unwrap();
+        }
+        registry::prepare(&registry).unwrap();
+        let dry = migrate(
+            &registry,
+            MigrateOptions {
+                apply: false,
+                wait: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry["would_remove_lock_files"], 9, "{dry:#}");
+        let mut registered = Vec::new();
+        for gate in [
+            registry.join(".alpha.watcher.lock"),
+            registry.join(".beta.rank.lock"),
+            registry.join("locks/gamma.watcher.lock"),
+        ] {
+            let file = agent::open_private_lock(&gate, "lock").unwrap();
+            FileExt::try_lock_shared(&file).unwrap();
+            registered.push(file);
+        }
+        let report = migrate(&registry, APPLY_NOW).unwrap();
+        assert_eq!(report["moved"], json!([]), "{report:#}");
+        assert_eq!(report["left"].as_array().unwrap().len(), 3, "{report:#}");
+        assert!(
+            report["left"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|left| left["reason"] == "its lifecycle lock is busy"),
+            "{report:#}"
+        );
+        for file in &registered {
+            FileExt::unlock(file).unwrap();
+        }
+        drop(registered);
+        let again = migrate(&registry, APPLY).unwrap();
+        assert_eq!(
+            again["moved"],
+            json!(["alpha", "beta", "gamma"]),
+            "{again:#}"
+        );
+        assert_eq!(again["removed_lock_files"], 9, "{again:#}");
+        for name in ["alpha", "beta", "gamma"] {
+            assert!(!registry.join(format!(".{name}.watcher.lock")).exists());
+            assert!(!registry.join(format!(".{name}.rank.lock")).exists());
+            assert!(!registry.join(format!(".{name}.lock")).exists());
+        }
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
     fn an_agent_another_process_works_in_is_left_alone() {
         let registry = scratch("in-use");
         legacy_agent(&registry, "served");
@@ -1375,7 +1489,7 @@ mod tests {
     fn a_lock_taken_before_a_migration_is_known_to_be_stale() {
         let registry = scratch("stale-lock");
         legacy_agent(&registry, "alpha");
-        let (path, _) = registry::lock_paths(&registry, "alpha", Location::Legacy);
+        let path = registry::lock_paths(&registry, "alpha", Location::Legacy).lifecycle;
         let file = agent::open_private_lock(&path, "lock").unwrap();
         assert!(lock_still_current(&registry, "alpha", Location::Legacy, &file, &path).unwrap());
         migrate(&registry, APPLY).unwrap();

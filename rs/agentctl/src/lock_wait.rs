@@ -7,9 +7,12 @@
 //! uncontended send.
 //!
 //! - A sender that finds the lock taken writes a waiter record,
-//!   `REGISTRY/.waiting/<agent>/<pid>-<n>.json` (`pid`, `starttime_ticks`, `priority`, `since`,
-//!   `comm`, and the agentctl subcommand and target agent where derivable), and removes it once
-//!   it holds the lock or gives up. A record whose process is gone is ignored by readers.
+//!   `REGISTRY/.waiting/<agent>/<pid>-<n>.json` (`pid`, `starttime_ticks`, `priority`, `rank`,
+//!   `since`, `comm`, and the agentctl subcommand and target agent where derivable), and removes
+//!   it once it holds the lock or gives up. A record whose process is gone is ignored by readers.
+//!   `rank` is `urgent`, `watcher`, or `ordinary` (#2834 agentctl-delivery-lag), and `priority`
+//!   stays true only for urgent, so a build that knows only the boolean reads the same record;
+//!   a record with no `rank` is an older build's, read as urgent when its `priority` is true.
 //! - The holder needs no record: Linux lists every `flock` holder in `/proc/locks`, which also
 //!   finds holders started by older agentctl builds.
 //!
@@ -27,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agent_queue::fsio::LockRank;
 use serde_json::{json, Value};
 
 /// Longest process name (`comm`) a report carries: the kernel's own limit
@@ -72,14 +76,20 @@ fn lock_location(registry: &Path, agent: &str) -> agent_queue::registry::Locatio
 /// an agent still in layout 1.
 #[must_use]
 pub fn lock_path(registry: &Path, agent: &str) -> PathBuf {
-    agent_queue::registry::lock_paths(registry, agent, lock_location(registry, agent)).0
+    agent_queue::registry::lock_paths(registry, agent, lock_location(registry, agent)).lifecycle
 }
 
-/// The companion lock that ranks waiters for `agent`'s lifecycle lock: see
-/// the queue library's ranked lock (`lock_exclusive_ranked`).
+/// The urgent gate for `agent`'s lifecycle lock, under the rank companion's
+/// old name: see the queue library's ranked lock (`lock_exclusive_ranked`).
 #[must_use]
-pub fn rank_path(registry: &Path, agent: &str) -> PathBuf {
-    agent_queue::registry::lock_paths(registry, agent, lock_location(registry, agent)).1
+pub fn urgent_gate_path(registry: &Path, agent: &str) -> PathBuf {
+    agent_queue::registry::lock_paths(registry, agent, lock_location(registry, agent)).urgent_gate
+}
+
+/// The watcher gate for `agent`'s lifecycle lock (#2834).
+#[must_use]
+pub fn watcher_gate_path(registry: &Path, agent: &str) -> PathBuf {
+    agent_queue::registry::lock_paths(registry, agent, lock_location(registry, agent)).watcher_gate
 }
 
 fn waiting_directory(registry: &Path, agent: &str) -> PathBuf {
@@ -190,10 +200,10 @@ impl Drop for Waiting {
     }
 }
 
-/// Record that this process is waiting for `agent`'s lifecycle lock, with `priority` when it
-/// waits as a priority sender. Best effort: a record that cannot be written only makes the wait
-/// less visible, so it never stops the send, and `None` is returned.
-pub fn register(registry: &Path, agent: &str, priority: bool) -> Option<Waiting> {
+/// Record that this process is waiting for `agent`'s lifecycle lock at `rank`.
+/// Best effort: a record that cannot be written only makes the wait less
+/// visible, so it never stops the send, and `None` is returned.
+pub fn register(registry: &Path, agent: &str, rank: LockRank) -> Option<Waiting> {
     let directory = waiting_directory(registry, agent);
     crate::agent::create_private_directory(&directory, "lock waiter directory", true, true).ok()?;
     // Records left by senders that died while waiting are removed here, by a writer; readers
@@ -220,7 +230,11 @@ pub fn register(registry: &Path, agent: &str, priority: bool) -> Option<Waiting>
     let mut record = json!({
         "pid": pid,
         "starttime_ticks": starttime_ticks,
-        "priority": priority,
+        // One additive key (#2834): `priority` stays true only for urgent,
+        // so a build that knows only the boolean reads this record as it
+        // always did, and a watcher waiter never reads as a priority sender.
+        "priority": rank == LockRank::Urgent,
+        "rank": rank.as_str(),
         "since": now(),
         "comm": comm_of_process(pid),
     });
@@ -248,6 +262,25 @@ fn live_record(path: &Path) -> Option<Value> {
     .then_some(record)
 }
 
+/// The rank a waiter record names (#2834): its `rank` key when this build
+/// knows the name, else the older boolean — an old `priority` record is
+/// urgent, and anything else ordinary. An older watcher or chat priority
+/// sender wrote `priority: true` on the gate that is now the urgent gate,
+/// so urgent is also the rank its gate still holds.
+fn record_rank(record: &Value) -> LockRank {
+    record
+        .get("rank")
+        .and_then(Value::as_str)
+        .and_then(LockRank::from_name)
+        .unwrap_or(
+            if record.get("priority").and_then(Value::as_bool) == Some(true) {
+                LockRank::Urgent
+            } else {
+                LockRank::Ordinary
+            },
+        )
+}
+
 /// The live waiter records for `agent`, the longest waiting first.
 fn waiters(registry: &Path, agent: &str, at: f64) -> Vec<Value> {
     let Ok(entries) = fs::read_dir(waiting_directory(registry, agent)) else {
@@ -263,10 +296,9 @@ fn waiters(registry: &Path, agent: &str, at: f64) -> Vec<Value> {
             // The identity is re-derived from the live process, so a record written by an
             // older build (which stored the raw command line) never surfaces it (#2217).
             let mut waiter = process_report(pid);
-            waiter["priority"] = json!(record
-                .get("priority")
-                .and_then(Value::as_bool)
-                .unwrap_or(false));
+            let rank = record_rank(&record);
+            waiter["priority"] = json!(rank == LockRank::Urgent);
+            waiter["rank"] = json!(rank.as_str());
             waiter["waiting_seconds"] = json!((at - since).max(0.0).round());
             Some((since, waiter))
         })
@@ -334,7 +366,7 @@ pub(crate) fn holder_of(path: &Path) -> Option<u64> {
 
 /// Who holds `agent`'s lifecycle lock in `registry` and who is waiting for it:
 /// `{"holder": {"pid", "comm", "subcommand", "agent"} | null, "waiters": [{"pid", "comm",
-/// "subcommand", "agent", "priority", "waiting_seconds"}]}`, waiters longest first. Each
+/// "subcommand", "agent", "priority", "rank", "waiting_seconds"}]}`, waiters longest first. Each
 /// process is named by pid, `comm` and, for an agentctl process, its subcommand and target
 /// agent — never by its raw command line (#2217). Reads only; never takes the lock.
 #[must_use]
@@ -353,14 +385,19 @@ pub fn contention(registry: &Path, agent: &str) -> Value {
     })
 }
 
-/// Whether a priority sender is waiting for `agent`'s lifecycle lock (records
-/// only, no `/proc/locks` scan): a drain about to re-take the lock checks this
-/// at each release and yields (#2683).
+/// Whether a ranked waiter at or above `own` is waiting for `agent`'s
+/// lifecycle lock (records only, no `/proc/locks` scan): a drain about to
+/// re-take the lock checks this at each release and yields (#2683, ranks
+/// #2834). Ordinary work yields to a watcher or urgent waiter, watcher work
+/// to a watcher or urgent waiter, and urgent work only to another urgent
+/// waiter — never to a lower rank, and never to ordinary work, whose race
+/// the gates already settle.
 #[must_use]
-pub fn has_priority_waiter(registry: &Path, agent: &str) -> bool {
-    waiters(registry, agent, now())
-        .iter()
-        .any(|waiter| waiter["priority"] == json!(true))
+pub fn has_ranked_waiter(registry: &Path, agent: &str, own: LockRank) -> bool {
+    waiters(registry, agent, now()).iter().any(|waiter| {
+        let rank = record_rank(waiter);
+        rank != LockRank::Ordinary && rank >= own
+    })
 }
 
 /// The longest any sender has been waiting, in seconds, in a [`contention`] report.
@@ -402,10 +439,10 @@ pub fn describe(agent: &str, report: &Value) -> Option<String> {
         waiters.len(),
         if waiters.len() == 1 { "" } else { "s" },
         who(longest),
-        if longest["priority"].as_bool() == Some(true) {
-            ", priority"
-        } else {
-            ""
+        match record_rank(longest) {
+            LockRank::Urgent => ", priority",
+            LockRank::Watcher => ", watcher",
+            LockRank::Ordinary => "",
         }
     );
     match report["holder"].as_object() {
@@ -447,11 +484,12 @@ mod tests {
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
 
         assert_eq!(describe("worker", &contention(&registry, "worker")), None);
-        let waiting = register(&registry, "worker", true).expect("waiter record");
+        let waiting = register(&registry, "worker", LockRank::Urgent).expect("waiter record");
         let report = contention(&registry, "worker");
         assert_eq!(report["holder"]["pid"], json!(std::process::id()));
         assert_eq!(report["waiters"][0]["pid"], json!(std::process::id()));
         assert_eq!(report["waiters"][0]["priority"], json!(true));
+        assert_eq!(report["waiters"][0]["rank"], json!("urgent"));
         let sentence = describe("worker", &report).unwrap();
         assert!(sentence.starts_with("1 sender waiting for agent worker's lifecycle lock"));
         assert!(sentence.contains(", priority"), "{sentence}");
@@ -586,8 +624,85 @@ mod tests {
         .unwrap();
         assert_eq!(contention(&registry, "worker")["waiters"], json!([]));
         // The next sender that has to wait removes the stale record.
-        let _waiting = register(&registry, "worker", false).unwrap();
+        let _waiting = register(&registry, "worker", LockRank::Ordinary).unwrap();
         assert!(!directory.join("1-0.json").exists());
+        let _ = fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn waiter_records_name_their_rank_and_old_records_read_by_the_boolean() {
+        // #2834: one additive `rank` key, `priority` true only for urgent,
+        // and a drain yields only to a ranked waiter at or above its rank.
+        let registry = std::env::temp_dir().join(format!(
+            "agentctl-lock-wait-rank-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        for (rank, yields) in [
+            (LockRank::Urgent, [true, true, true]),
+            (LockRank::Watcher, [true, true, false]),
+            (LockRank::Ordinary, [false, false, false]),
+        ] {
+            let waiting = register(&registry, "worker", rank).expect("waiter record");
+            let stored: Vec<Value> = fs::read_dir(waiting_directory(&registry, "worker"))
+                .unwrap()
+                .flatten()
+                .map(|entry| serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap())
+                .collect();
+            assert_eq!(stored.len(), 1, "{stored:?}");
+            assert_eq!(stored[0]["rank"], json!(rank.as_str()));
+            assert_eq!(stored[0]["priority"], json!(rank == LockRank::Urgent));
+            let report = contention(&registry, "worker");
+            assert_eq!(
+                report["waiters"][0]["rank"],
+                json!(rank.as_str()),
+                "{report}"
+            );
+            assert_eq!(
+                report["waiters"][0]["priority"],
+                json!(rank == LockRank::Urgent)
+            );
+            for (own, expected) in [LockRank::Ordinary, LockRank::Watcher, LockRank::Urgent]
+                .into_iter()
+                .zip(yields)
+            {
+                assert_eq!(
+                    has_ranked_waiter(&registry, "worker", own),
+                    expected,
+                    "{own:?} work against a {rank:?} waiter"
+                );
+            }
+            if rank == LockRank::Watcher {
+                let sentence = describe("worker", &report).unwrap();
+                assert!(sentence.contains(", watcher"), "{sentence}");
+            }
+            drop(waiting);
+        }
+        // Records an older build wrote: no `rank` key at all.
+        let directory = waiting_directory(&registry, "worker");
+        crate::agent::create_private_directory(&directory, "waiters", true, true).unwrap();
+        let own_pid = u64::from(std::process::id());
+        let ticks = agent_queue::identity::read_process_stat(own_pid)
+            .unwrap()
+            .unwrap()
+            .starttime_ticks;
+        for (priority, rank) in [(true, "urgent"), (false, "ordinary")] {
+            crate::agent::atomic_json(
+                &directory.join(format!("{own_pid}-old.json")),
+                &json!({"pid": own_pid, "starttime_ticks": ticks, "priority": priority,
+                        "since": now()}),
+            )
+            .unwrap();
+            let report = contention(&registry, "worker");
+            assert_eq!(report["waiters"][0]["rank"], json!(rank), "{report}");
+            assert_eq!(report["waiters"][0]["priority"], json!(priority));
+        }
+        // A rank this build does not know falls back to the boolean.
+        assert_eq!(
+            record_rank(&json!({"rank": "later", "priority": true})),
+            LockRank::Urgent
+        );
+        assert_eq!(record_rank(&json!({})), LockRank::Ordinary);
         let _ = fs::remove_dir_all(&registry);
     }
 }

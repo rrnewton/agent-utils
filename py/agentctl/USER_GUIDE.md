@@ -353,7 +353,7 @@ REGISTRY/
   .identity.lock  .coordinator.lock  .restore.lock
   agents/NAME/           one directory per active agent: agent.json, queue/, logs
   agents/agent.json      the layout tripwire; not an agent
-  locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock)
+  locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock, NAME.watcher.lock)
   archive/NAME-TOKEN/    retired agents
   bridges/NAME/          chat bridges (a state directory, or a link to one)
   .progress/  .waiting/  .renames/  .revives/  .inbox/
@@ -363,7 +363,8 @@ REGISTRY/
 agent.
 
 Builds before layout 2 kept each agent at `REGISTRY/NAME/` and its locks at
-`REGISTRY/.NAME.lock` and `REGISTRY/.NAME.rank.lock`. Both editions still read
+`REGISTRY/.NAME.lock` and `REGISTRY/.NAME.rank.lock`, with
+`REGISTRY/.NAME.watcher.lock` beside them since the lock ranks below. Both editions still read
 that layout until 2026-11-26 (#593 registry-agents-subdir; its removal is
 tracked as #597 registry-old-layout-removal), and always create new agents in
 layout 2. `agentctl migrate-layout` reports what it would move;
@@ -378,7 +379,7 @@ that off. Reads, dry runs, and the chat and inbox services never migrate.
 An agent stays where it is, and is listed under `left`, while another process
 works in its directory or holds a lock file there (a headless wrapper, a
 drain), while its record names a path inside that directory (a turn runner's
-runtime home), or while its lock stays busy for `--wait` seconds (default 10);
+runtime home), or while its lock or a rank gate stays busy for `--wait` seconds (default 10);
 a later run moves it. The migration takes each lock file in the agent's
 directory itself, without waiting, and holds them all through the move: a
 headless wrapper or a drain that starts meanwhile is refused (a wrapper exits
@@ -417,6 +418,50 @@ copy, including pinned chat bridge and watcher binaries, agent-teams, and
 copies of the liveness probe) before migrating it.
 Even before any migration, the first new agent a layout-2 build creates puts
 the tripwires in place.
+
+#### Lifecycle lock ranks
+
+Senders to one agent wait for its lifecycle lock at three ranks, by operation
+rather than by process (#2834 agentctl-delivery-lag, Rust edition). Urgent
+covers the chat bridge and a chat repoint, interactive `send --urgent`, and a
+headless send whose urgent flag is set. Watcher covers only the urgent
+watch-agents notices that must not wait behind the jam they report. Ordinary
+covers everything else: child-done, batch, and status watcher notices,
+watcher drains, compact, restore, drains, lifecycle work, and plain sends,
+including `--deliver-while-working` without `--urgent`. A console line takes
+no lifecycle lock, so it has no rank. So a peer STOP no longer waits behind a
+watcher notice for the lock, and a watcher notice no longer waits behind
+ordinary sends. This ranks the lock only; what an agent reads next is the
+queue's own order.
+
+`NAME.rank.lock` is the urgent gate, under its old name, and
+`NAME.watcher.lock` is the watcher gate. A ranked waiter holds its own gate
+shared while it waits. A watcher attempt holds the urgent gate exclusive
+across its lock attempt, and an ordinary attempt holds both gates exclusive
+across its attempt, always tried in urgent, then watcher order, so no
+registered higher waiter exists at the instant of a lower attempt. The
+guarantee covers current ranked participants, after gate registration, and
+before a deference cap of 300 s: a waiter that has deferred that long without
+a break tries the lock anyway, so a stopped gate holder cannot hold lower
+work off a free lock for ever. No first-in-first-out order is promised inside
+one rank. A drain yields between probes only to a ranked waiter at or above
+its own rank, a try-only session follow or bind defers when either gate is
+held and is retried at a later scan, and layout migration waits as ordinary
+work within its own `--wait`, removing the legacy watcher companion with the
+other legacy locks.
+
+A waiter record and every lock report name the waiter's `rank` (`urgent`,
+`watcher`, or `ordinary`); `priority` stays true only for urgent, and an
+older record with no `rank` reads as urgent when its `priority` is true. The
+Python edition does not defer to the gates yet, so the guarantee is not
+complete for both editions and a current Python send can race a ranked
+waiter. Mixed Rust builds are weaker in the same named ways: an old ordinary
+sender defers to a new urgent waiter apart from its old race and cap, an old
+watcher or chat priority sender shares the urgent gate and can race a new
+urgent waiter while a new watcher defers to it, and an old ordinary sender
+ignores the watcher gate. A program that flocks the lifecycle file directly
+stays outside the guarantee. Upgrade every bridge, watcher, and sender that
+shares a registry to get the whole rule.
 
 Workers run in the directory given by `--cwd` (default: the current directory).
 They share its files and credentials. Separate Git worktrees are an operator
@@ -3052,7 +3097,7 @@ each interactive agent's queue and reports `queue_drains`, with a prompt past
 `--queue-stale-minutes` keeping the pass not ok; `watch` runs the same drain.
 A stale queue held by a refusal that types nothing (an unreadable composer, a
 refused recipient check, a draft in the editor; not a busy agent) is also
-escalated by `watch-agents`, once per hold, as a priority sender.
+escalated by `watch-agents`, once per hold, at watcher lock rank.
 
 A chat-bridge prompt that stays pending wedges every sender behind it, so it
 never waits without bound (#1372 chat-stale-prompt-wedges-inbox). The bridge

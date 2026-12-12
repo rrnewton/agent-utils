@@ -1783,6 +1783,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         wait: Duration,
         receipt: &dyn Fn(&str),
     ) -> Result<QueueResult> {
+        // #2834: the urgent flag alone raises the lifecycle-lock rank, as an
+        // interactive urgent send does. `deliver_now` without it
+        // (--deliver-while-working) keeps the manager's rank, and the managed
+        // internal senders below never reach this path: a watcher notice
+        // waits at watcher rank however urgent its queue item is, and the
+        // bridge at the urgent rank it already holds.
+        let _rank = urgent.then(|| self.raised_lock_rank(LockRank::Urgent));
         let (queue_root, enqueued) = {
             let _lock = self.lock(agent_name)?;
             crate::relay::assert_sender_current(self).map_err(fail)?;

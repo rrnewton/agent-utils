@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(test)]
 pub(crate) use agent_queue::fsio::DIRECTORY_SYNC_HOOK;
-use agent_queue::fsio::{transition, Waiter};
+use agent_queue::fsio::{transition, LockGates, LockRank, Waiter};
 #[cfg(test)]
 use agent_queue::queue::json_paths;
 pub use agent_queue::queue::CancelOutcome;
@@ -5614,8 +5614,10 @@ pub(crate) enum PendingReason {
 /// by the sender that reports it, classified by [`classify_pending`]): shared,
 /// never copied, so the two cannot drift apart (#2683 delta review 3).
 pub(crate) const LOCKED_BY_ANOTHER_OPERATION: &str = "stayed locked by another operation until the";
-/// The wording a drain uses when it yields its agent's lock to a priority
-/// waiter (written by the drain, classified by [`classify_pending`]).
+/// The wording a drain uses when it yields its agent's lock to a ranked
+/// waiter at or above its own rank (written by the drain, classified by
+/// [`classify_pending`]). The wording itself keeps its old name for readers
+/// that already know it (#2834).
 pub(crate) const YIELDING_TO_A_PRIORITY_WAITER: &str =
     "yielding the agent lock to a priority waiter";
 
@@ -8963,15 +8965,15 @@ pub(crate) fn lock_exclusive_with_runtime(
     )?)
 }
 
-/// [`lock_exclusive_with_runtime`], ranked by `gate` with `priority` through the queue
-/// library's `lock_exclusive_ranked`, calling `waiting` before each pause: only a caller that
-/// finds the lock taken ever pauses.
+/// [`lock_exclusive_with_runtime`], at `rank` through the queue library's
+/// `lock_exclusive_ranked`, calling `waiting` before each pause: only a caller
+/// that finds the lock or a higher gate taken ever pauses.
 pub(crate) fn lock_exclusive_ranked_with_runtime(
     lock: &File,
     path: &Path,
     purpose: &str,
     runtime: &dyn AgentRuntime,
-    (gate, priority): (&File, bool),
+    (gates, rank): (LockGates<'_>, LockRank),
     waiting: &dyn Fn(),
 ) -> AgentResult<()> {
     struct Noting<'a> {
@@ -8992,8 +8994,8 @@ pub(crate) fn lock_exclusive_ranked_with_runtime(
         path,
         purpose,
         &Noting { runtime, waiting },
-        gate,
-        priority,
+        gates,
+        rank,
     )?)
 }
 
