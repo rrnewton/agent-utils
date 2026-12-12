@@ -5499,7 +5499,15 @@ mod tests {
     /// own/{src,secret},file.txt}` under one base, so no host, user or
     /// team path appears and every root judged really is a directory.
     fn walk_tree(label: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
+        // The guard refuses /dev/ paths, so a temp dir there (a
+        // private tmpfs) cannot host the tree it judges.
+        let temp = std::env::temp_dir();
+        let parent = if temp.starts_with("/dev") {
+            std::env::current_dir().unwrap()
+        } else {
+            temp
+        };
+        let base = parent.join(format!(
             "agentctl-guard-roots-{}-{label}",
             std::process::id()
         ));

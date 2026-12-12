@@ -24,7 +24,9 @@ Public code cannot hard-code host, user, or team paths, so this cannot be a
 string list in the guard. It needs configuration and derivation first, which
 is why it is its own issue.
 
-# Design (bounded, superseding the over-specified draft)
+# Design
+
+Bounded, superseding the over-specified draft.
 
 [spacecraft-preview] Amended 2026-12-11 under #2994
 fleet-command-guard-hook's coordinator bound: an opt-in accident guard
