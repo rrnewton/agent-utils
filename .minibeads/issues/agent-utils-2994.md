@@ -66,12 +66,16 @@ The hook refuses:
   while a function body, array or `xargs` (which eats the pipe) is no
   filler (an array, a `[[ ... ]]` test and a `case` pattern hold data,
   so a keyword or an alternation `|` there opens nothing, and the
-  tokenizer matches a bracketed array element or extglob bracket
-  whole, so `a=([1<<2]=x [a #b])` is text rather than a heredoc and a
-  comment; a function barrier is its body alone, so a compound opened
-  before it keeps its pipe and an array or extglob in the body is data;
-  a `coproc` compound, named or not, takes a `[[ ... ]]`, where
-  `coproc time -p [[` runs an external `time`; a
+  tokenizer matches a bracketed array element whole and consumes an
+  extglob as one word wherever it sits, so `a=([1<<2]=x [a #b])` and a
+  comment, heredoc, redirection or bracket class in `@(...)` are text
+  rather than tokens, and a command-position extglob is no definition;
+  a function barrier is its body alone and its header is where it sits,
+  so a compound opened before it keeps its pipe without destroying its
+  `()` or a newline before its body; one coprocess grammar (a quoted
+  name is a name, an unquoted reserved word never is) serves the shape,
+  the `[[ ... ]]` test and the command words, where `coproc time -p [[`
+  runs an external `time`; a
   redirect-only component ends a pipeline; only an empty `()` after a
   name is a definition). Repeated unterminated text is bounded by a
   lookahead budget, so invalid Bash cannot make the scan quadratic

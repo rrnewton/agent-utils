@@ -100,29 +100,43 @@ is why it is its own issue.
   record is a literal pathname, and a relative record is relative to
   the cwd, not to `F`); past the bound, a non-UTF-8 record, `F` as `-`
   (roots on stdin the hook cannot see) or a dynamic `F` blocks rather
-  than passing unjudged, while a missing, non-regular or unreadable
-  `F` is `du`'s own error and walks nothing. The file can of course
-  change between hook and tool; that is the accident guard's named
+  than passing unjudged, while a missing, directory or unreadable
+  regular `F` is `du`'s own error and walks nothing. Any other
+  existing non-regular `F` blocks, judged by metadata and never
+  opened: GNU `du` really reads its roots from a FIFO, `/dev/stdin`
+  and an fd path (checked), so those roots are as unseen as `-`'s,
+  and opening a FIFO to find out could block the hook itself. The
+  file can of course change between hook and tool; that is the accident guard's named
   limit, not a race it claims to win. The cwd
   is the hook input's, resolved for relative roots too, and a default
   or relative root with no usable cwd blocks rather than passing
   unjudged. A `cd` earlier in the same command moves it only where
   every path reaching the walk proves the same cwd, for a literal
   target no `CDPATH` can move (absolute, `./` or `../`): `cd X &&
-  walk` is in `X` and `cd X || walk` still in the old cwd, since a failed
-  `cd` changes nothing, but `cd X; walk`, a conditional `cd` joined
-  back in (`test && cd X; walk`, `cd X || cd Y && walk`, either side
-  of an `if` after its `fi`, a loop body), a dynamic, bare or `cd -`
-  form, and anything after a proved branch rejoins make it unknown --
-  a stat proves neither success nor failure, so none is guessed at.
+  walk` is in `X` and a failed `cd` changes nothing, whatever its
+  target: `cd X || walk`, `cd "$D" || walk`, a bare `cd`, `cd -` and
+  a `CDPATH`-susceptible name all leave the `||` path in the old cwd,
+  while their success path is `X` only for the literal form and
+  unknown for the rest (one exception, from Bash's own help: an
+  effective `-P` with `-e` can change directory and still fail to
+  determine it, so its failed path is unknown too; `!` swaps which
+  branch is which, and `time` changes neither). But `cd X; walk`, a
+  conditional `cd` joined back in (`test && cd X; walk`, `cd X || cd
+  Y && walk`, either side of an `if` after its `fi`, a loop body),
+  and anything after a proved branch rejoins make it unknown -- a
+  stat proves neither success nor failure, so none is guessed at.
   Subshells and pipeline components are scoped and leak no `cd` to
   the parent; an unknown cwd blocks a default or relative root, while
   an absolute root is still judged. `cd` is not the only spelling
-  that moves it (checked against the real Bash): `builtin cd` and
-  `command cd`, `--` and `command -p` included, move the shell just
-  as `cd` does, as do `builtin`/`command` `pushd` and `popd`, while
-  `command -v`/`-V` runs nothing and an external `env cd` moves no
-  shell; cd's own `-L`/`-P`/`-e`/`--` are options, not the target.
+  that moves it (checked against the real Bash): a quoted or escaped
+  name (`'cd'`, `c\d`), an assignment prefix, `time`, and
+  `builtin`/`command` in any chain (`command builtin cd`, `builtin
+  command cd`), `builtin --`, `command --` and repeated or combined
+  `command -p` included, move the shell just as `cd` does, as do the
+  same prefixes on `pushd` and `popd`, while a `-v`/`-V` anywhere in
+  a `command` cluster runs nothing and an external `env cd` moves no
+  shell; cd's own `-L`/`-P`/`-e`, combined or repeated, and `--` are
+  options, not the target, and `pushd` takes `--` too.
   `pushd DIR` for a literal target no `CDPATH` can move is a `cd` for
   every rule above, proved and failed paths included; `pushd -n` and
   `popd -n` change the stack and not the cwd. Everything else that
@@ -131,7 +145,7 @@ is why it is its own issue.
   where an earlier `pushd` in the same command looks as if it settles
   it (an inherited stack, a `-n`, a failed push and a conditional
   each break that), so its success path is unknown and its failed
-  `||` path the old cwd, exactly as a dynamic `cd`.
+  `||` path the old cwd, exactly as a dynamic `cd` or `pushd`.
 - File or directory is not lexical: a literal root is stat'ed (metadata
   only) at hook time. An existing regular file is no walk for any of
   these tools and passes; a directory is judged; a root that does not
@@ -170,9 +184,12 @@ is why it is its own issue.
   and an explicit `-` included (stdin for `grep`/`rg`, a literal
   directory so named and a missing one for `find`/`du`), with no cwd
   and every `cd` shape above: proved `&&` and failed `||`, sequential,
-  conditional, rejoined, dynamic and subshell forms, and the other
-  spellings that move it: `builtin`/`command` (and `--`/`-p`) `cd`,
-  `pushd` and `popd`, `command -v` and `env cd` moving nothing,
+  conditional, rejoined, dynamic (its failed `||` path in the old
+  cwd, `-P -e` excepted) and subshell forms, and the other spellings
+  that move it: quoted and escaped names, `builtin`/`command`
+  chains (and `--`/`-p`), an assignment prefix and `time`, `!`
+  swapping the branches, `pushd` and `popd`, `command -v` and `env
+  cd` moving nothing,
   `pushd DIR` proved and failed, `-n` changing no cwd, and `popd`, a
   bare or rotating `pushd` unknown. `du --files0-from` is tested with
   a protected and an allowed record, a relative and a `-` record, an
