@@ -121,6 +121,12 @@ pub struct QueueItem {
     /// The numbered placeholder the harness drew for the paste, without its blanks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paste_label: Option<String>,
+    /// Whether the drainer that filed the item processed proved the submission: the
+    /// prompt was typed and submitted with its composer checked, a screen-proving
+    /// working wait saw it taken, or the harness transcript recorded it accepted.
+    /// Absent on an unproven delivery and on records older drainers wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_submission: Option<bool>,
     /// Unix seconds when the prompt was first left stranded at the bottom of a TUI's screen
     /// after its Enter presses; it stays pending, and later passes only press Enter.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,6 +208,7 @@ impl QueueItem {
             typed_as: None,
             raw_text: None,
             paste_label: None,
+            verified_submission: None,
             second_enter_at: None,
             second_enter_skipped: None,
             stranded_at: None,

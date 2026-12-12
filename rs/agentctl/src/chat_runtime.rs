@@ -6731,13 +6731,22 @@ pub(crate) trait CoordinatorDelivery {
         let _ = (agent_name, prompt, message_id, options, printed);
         Err("this delivery cannot take a prompt back out of the coordinator's queue".to_owned())
     }
-    /// Note that the coordinator's queue shows that the model started the prompt `message_id`,
-    /// for a state that gives the ✅ receipt then: see [`BridgeState::with_receipt_when_started`].
-    /// Called before the request is recorded as delivered, so a crash between the two notes it
-    /// again at the next pass, which finds the request still waiting. A delivery that keeps no
-    /// receipts ignores it.
+    /// Note that the prompt `message_id` is proved admitted: the coordinator's queue shows
+    /// that the model started it, for a state that gives the ✅ receipt then (see
+    /// [`BridgeState::with_receipt_when_started`]), its processed record carries
+    /// verified-submission proof whoever drained it (#2615
+    /// chat-receipt-reaction-missing), or the agent answered it. Called before the request
+    /// is recorded as delivered, so a crash between the two notes it again at the next pass,
+    /// which finds the request still waiting. A delivery that keeps no receipts ignores it.
     fn prompt_started(&self, message_id: &str) {
         let _ = message_id;
+    }
+    /// Whether `agent_name`'s queue holds `message_id` processed with
+    /// verified-submission proof: see [`agent::verified_submission`]. A delivery that
+    /// cannot tell gives `false`, so `Processed` alone never earns a receipt.
+    fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        let _ = (agent_name, message_id);
+        false
     }
     /// Take the prompt `message_id` back out of the coordinator's queue inbox, untyped; `true`
     /// when it was there. A prompt the queue has begun to type is left alone. See
@@ -6958,6 +6967,10 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
 
     fn goal_outcome(&self, agent_name: &str, message_id: &str) -> (Option<String>, Option<String>) {
         self.goal_outcome(agent_name, message_id)
+    }
+
+    fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        ManagedAgents::verified_submission(self, agent_name, message_id)
     }
 }
 
@@ -11795,8 +11808,9 @@ impl BridgeState {
     }
 
     /// Save a ✅ receipt reaction for each request whose queue message ID is in `message_ids`:
-    /// the prompts that a queue drain typed and verified against the agent's composer, with
-    /// printed evidence or by the prompt leaving the composer it checked before typing. See [`ReceiptReactionRecord`]. An ID that is not a request's is ignored, as
+    /// the prompts proved admitted, at a drain that verified them against the agent's
+    /// composer or at a reconciliation from the processed record's proof or the agent's
+    /// answer (#2615 chat-receipt-reaction-missing). See [`ReceiptReactionRecord`]. An ID that is not a request's is ignored, as
     /// is a request that is retired, was admitted without an acknowledgement reaction, or already
     /// has a ✅ waiting. Nothing is saved when this state has no acknowledgement reaction. A ✅
     /// that finds `MAX_RECEIPT_REACTIONS` already waiting is lost and counted in
@@ -17883,7 +17897,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .map_err(|error| format!("its queue entry could not be read: {error}"))?
         {
             Some(QueueMessageState::Processed) => match self
-                .note_started(delivery, &record.delivery_message_id)
+                .note_processed(
+                    delivery,
+                    &self.config.agent_name,
+                    &record.delivery_message_id,
+                )
                 .record_typed_if_waiting(key)
             {
                 Ok(recorded) => Ok(recorded),
@@ -17898,12 +17916,28 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
     }
 
-    /// Pass `message_id` to `delivery` as a prompt the model started, when this state gives the
-    /// ✅ receipt then; the caller saw its queue entry processed. Gives this state back.
-    fn note_started(&self, delivery: &dyn CoordinatorDelivery, message_id: &str) -> &Self {
-        if self.receipt_when_started {
+    /// Pass `message_id` to `delivery` as a prompt proved admitted, when this state gives
+    /// the ✅ receipt as the model starts it, or when `agent_name`'s processed record
+    /// carries verified-submission proof whoever drained the queue (#2615
+    /// chat-receipt-reaction-missing); the caller saw its queue entry processed. A
+    /// processed prompt with no such proof earns none. Gives this state back.
+    fn note_processed(
+        &self,
+        delivery: &dyn CoordinatorDelivery,
+        agent_name: &str,
+        message_id: &str,
+    ) -> &Self {
+        if self.receipt_when_started || delivery.verified_submission(agent_name, message_id) {
             delivery.prompt_started(message_id);
         }
+        self
+    }
+
+    /// Pass `message_id` to `delivery` as a prompt proved admitted by the agent's own
+    /// captured answer (#2615 chat-receipt-reaction-missing), whatever its queue filing
+    /// proved. Gives this state back.
+    fn note_answered(&self, delivery: &dyn CoordinatorDelivery, message_id: &str) -> &Self {
+        delivery.prompt_started(message_id);
         self
     }
 
@@ -20380,8 +20414,8 @@ pub(crate) fn deliver_request_with(
 
     if operation_error.is_none() && observed != Some(QueueMessageState::Pending) {
         // The queue showed the prompt processed, or took it: a headless agent's queue takes a
-        // prompt only once the model started it.
-        state.note_started(delivery, message_id);
+        // prompt only once the model started it, and a TUI record may carry the proof.
+        state.note_processed(delivery, agent_name, message_id);
         state.set_delivery_phase(key, RequestPhase::Delivered, None)?;
         reply_to_goal_command(state, delivery, &record, None);
         finish_raw_delivery(state, &record);
@@ -20390,7 +20424,7 @@ pub(crate) fn deliver_request_with(
 
     match delivery.message_state(agent_name, message_id) {
         Ok(Some(QueueMessageState::Processed)) => {
-            state.note_started(delivery, message_id);
+            state.note_processed(delivery, agent_name, message_id);
             state.set_delivery_phase(key, RequestPhase::Delivered, None)?;
             reply_to_goal_command(state, delivery, &record, None);
             finish_raw_delivery(state, &record);
@@ -20492,7 +20526,7 @@ fn resolve_uncertain_delivery(
             .is_ok_and(|reply| state.reply_bridge_origin(record, &reply).is_none())
     });
     if agent_answered {
-        state.note_started(delivery, &record.delivery_message_id);
+        state.note_answered(delivery, &record.delivery_message_id);
         state.set_delivery_phase(key, RequestPhase::Delivered, None)?;
         reply_to_goal_command(state, delivery, record, None);
         finish_raw_delivery(state, record);
@@ -20502,7 +20536,7 @@ fn resolve_uncertain_delivery(
     let agent_name = &agent_name;
     match delivery.message_state(agent_name, &record.delivery_message_id) {
         Ok(Some(QueueMessageState::Processed)) => {
-            state.note_started(delivery, &record.delivery_message_id);
+            state.note_processed(delivery, agent_name, &record.delivery_message_id);
             state.set_delivery_phase(key, RequestPhase::Delivered, None)?;
             reply_to_goal_command(state, delivery, record, None);
             finish_raw_delivery(state, record);
@@ -25644,6 +25678,10 @@ pub(crate) mod tests {
         /// End the next drain early with this reason, typing nothing, as a drain that stopped
         /// before the queue's inbox was empty reports why.
         drain_blocked: Mutex<Option<String>>,
+        /// Whether a processed record carries verified-submission proof.
+        verified: Mutex<bool>,
+        /// Prompts noted proved admitted, for their receipt reaction.
+        started: Mutex<Vec<String>>,
     }
 
     impl CoordinatorDelivery for FakeDelivery {
@@ -25657,6 +25695,17 @@ pub(crate) mod tests {
             _message_id: &str,
         ) -> (Option<String>, Option<String>) {
             self.goal.lock().expect("goal lock").clone()
+        }
+
+        fn verified_submission(&self, _agent_name: &str, _message_id: &str) -> bool {
+            *self.verified.lock().expect("verified lock")
+        }
+
+        fn prompt_started(&self, message_id: &str) {
+            self.started
+                .lock()
+                .expect("started lock")
+                .push(message_id.to_owned());
         }
 
         fn message_state(
@@ -38006,6 +38055,7 @@ A reply written only in your thinking is not delivered: print each pair as ordin
             .expect("mark uncertain");
         let target = FakeDelivery::default();
         *target.queue_state.lock().expect("queue state lock") = Some(QueueMessageState::Processed);
+        *target.verified.lock().expect("verified lock") = true;
         // Within the bound nothing changes, however the queue answers.
         assert!(matches!(
             deliver_request_with(&state, &target, key, DrainOptions::default())
@@ -38022,6 +38072,12 @@ A reply written only in your thinking is not delivered: print each pair as ordin
         assert_eq!(
             state.read_request(key).expect("request").phase,
             RequestPhase::Delivered
+        );
+        // #2615 chat-receipt-reaction-missing: the processed record's proof
+        // earns the receipt at resolution, once.
+        assert_eq!(
+            *target.started.lock().expect("started lock"),
+            [format!("chat-{key}")]
         );
         fs::remove_dir_all(root).expect("cleanup");
     }
@@ -38257,6 +38313,12 @@ A reply written only in your thinking is not delivered: print each pair as ordin
         assert_eq!(record.phase, RequestPhase::Delivered);
         assert_eq!(record.reply_count, 1, "no report reply was added");
         assert!(record.uncertain_reported_at_millis.is_none());
+        // #2615 chat-receipt-reaction-missing: the answer itself proves the
+        // prompt was admitted, so it earns the receipt.
+        assert_eq!(
+            *target.started.lock().expect("started lock"),
+            [format!("chat-{key}")]
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 

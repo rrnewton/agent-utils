@@ -2188,7 +2188,14 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     let state = match state.pending_repoint()? {
         Some(_) => {
             let mut transport = state.outbound_transport()?;
-            match repoint::apply_pending(&state, manager, manager, transport.as_mut(), "service")? {
+            match repoint::apply_pending(
+                &state,
+                manager,
+                manager,
+                transport.as_mut(),
+                "service",
+                None,
+            )? {
                 Some((_, Some(next))) => next,
                 _ => state,
             }
@@ -4946,6 +4953,10 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDe
     fn goal_outcome(&self, agent_name: &str, message_id: &str) -> (Option<String>, Option<String>) {
         self.manager.goal_outcome(agent_name, message_id)
     }
+
+    fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        self.manager.verified_submission(agent_name, message_id)
+    }
 }
 
 /// What a pass's deliveries did in the pane, as `TypingWatch` notes it.
@@ -4959,6 +4970,11 @@ struct TypingNotes {
     receipts_lost: RefCell<Vec<String>>,
     /// A line for the service log for each time such losses started.
     log_lines: RefCell<Vec<String>>,
+    /// Prompts whose receipt this pass already saved or counted lost, so the
+    /// reconciliation that follows a drain-time callback saves no second one
+    /// even when the worker added and removed the first meanwhile (#2615
+    /// chat-receipt-reaction-missing).
+    receipts_noted: RefCell<BTreeSet<String>>,
 }
 
 /// A delivery that notes in `notes` when it is asked to type into the pane: `submit` types a
@@ -4980,8 +4996,15 @@ impl TypingWatch<'_> {
         if chat_runtime::request_key_of_message(message_id).is_none() {
             return;
         }
+        if self.notes.receipts_noted.borrow().contains(message_id) {
+            return;
+        }
         match self.state.save_receipt_reactions(&[message_id.to_owned()]) {
             Ok(saves) => {
+                self.notes
+                    .receipts_noted
+                    .borrow_mut()
+                    .insert(message_id.to_owned());
                 if saves.losses_began {
                     // A loss is counted only when a receipt is configured.
                     let receipt = self.state.config().receipt_emoji().unwrap_or("receipt");
@@ -5118,8 +5141,14 @@ impl chat_runtime::CoordinatorDelivery for TypingWatch<'_> {
         self.delivery.goal_outcome(agent_name, message_id)
     }
 
-    /// A headless agent's model started the prompt: the request earns its ✅ now, as a pane's
-    /// prompt does once a drain verified it (#601 headless-second-reaction).
+    fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        self.delivery.verified_submission(agent_name, message_id)
+    }
+
+    /// The prompt is proved admitted — a headless agent's model started it (#601
+    /// headless-second-reaction), its processed record carries verified-submission
+    /// proof whoever drained it, or the agent answered it (#2615
+    /// chat-receipt-reaction-missing): the request earns its ✅ now.
     fn prompt_started(&self, message_id: &str) {
         self.note_printed(message_id);
     }
@@ -6404,7 +6433,14 @@ fn apply_waiting_repoint<A: ManagedApi + ?Sized>(
         manager,
         runtime: StopRuntime::new(stop),
     };
-    match repoint::apply_pending(state, manager, &delivery, transport.as_mut(), "service") {
+    match repoint::apply_pending(
+        state,
+        manager,
+        &delivery,
+        transport.as_mut(),
+        "service",
+        stop.ack_queue.as_ref(),
+    ) {
         Ok(Some((_, Some(next)))) => *state = next,
         Ok(_) => {}
         Err(error) => service_log(format_args!(
@@ -7045,7 +7081,14 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
     // requests and leaves the rest to the passes that run as the loop starts, so it can list
     // prompts that no pass has tried yet since the service started.
     let mut watch = DeliveryWatch::new(options.timing);
-    watch.scan(state, &queue_reader, &mut routes);
+    scan_saving_receipts(
+        &mut watch,
+        state,
+        &queue_reader,
+        stop.ack_queue.as_ref(),
+        &mut routes,
+        &mut notes,
+    );
     // Herdr's own report for the pane, and the last status disagreement logged, for the
     // owner alarm and the bridge log (#734 chat-status-disagreement).
     let mut herdr_idle = false;
@@ -7132,7 +7175,14 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
         let scanned = watch.due();
         if scanned {
             let _step = SlowStep::new("scan for prompts waiting to be typed");
-            watch.scan(state, &queue_reader, &mut routes);
+            scan_saving_receipts(
+                &mut watch,
+                state,
+                &queue_reader,
+                stop.ack_queue.as_ref(),
+                &mut routes,
+                &mut notes,
+            );
             if !recover && !watch.retry_keys.is_empty() {
                 match manager.pane_info_with_runtime(&state.config().agent_name, &owner_runtime) {
                     Ok(info) => {
@@ -7310,7 +7360,14 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                 routes.replace(key, state.next_reply_route(key)?);
             }
             // Log the prompts the retry typed now rather than at the next scan.
-            watch.scan(state, &queue_reader, &mut routes);
+            scan_saving_receipts(
+                &mut watch,
+                state,
+                &queue_reader,
+                stop.ack_queue.as_ref(),
+                &mut routes,
+                &mut notes,
+            );
         }
         if scanned {
             let _step = SlowStep::new("owner alarm and reply source checks");
@@ -7801,10 +7858,11 @@ impl StartWatch {
 }
 
 /// Run `watch.scan` through a delivery that saves the ✅ receipt of each request whose prompt
-/// the scan finds started, as a pass does, and log what that could not save.
-fn headless_scan(
+/// the scan finds proved admitted — started by a headless model, or processed with
+/// verified-submission proof whoever drained the queue (#2615
+/// chat-receipt-reaction-missing) — as a pass does, and log what that could not save.
+fn scan_saving_receipts(
     watch: &mut DeliveryWatch,
-    starts: &mut StartWatch,
     state: &BridgeState,
     queue_reader: &dyn chat_runtime::CoordinatorDelivery,
     receipts: Option<&Arc<AckQueue>>,
@@ -7822,10 +7880,24 @@ fn headless_scan(
         },
         routes,
     );
-    starts.keys.extend(watch.retry_keys.iter().cloned());
     let mut report = CycleReport::default();
     report_receipt_errors(&typing, &mut report);
     notes.log(&report);
+}
+
+/// [`scan_saving_receipts`] for a headless target, also watching the requests the scan left
+/// waiting for the model to start them.
+fn headless_scan(
+    watch: &mut DeliveryWatch,
+    starts: &mut StartWatch,
+    state: &BridgeState,
+    queue_reader: &dyn chat_runtime::CoordinatorDelivery,
+    receipts: Option<&Arc<AckQueue>>,
+    routes: &mut RouteCache,
+    notes: &mut NoteLog,
+) {
+    scan_saving_receipts(watch, state, queue_reader, receipts, routes, notes);
+    starts.keys.extend(watch.retry_keys.iter().cloned());
 }
 
 /// Posts a headless agent's permission prompts, and what became of them, to the bridge's first
@@ -9922,6 +9994,8 @@ mod tests {
     struct RecordingDelivery {
         states: Mutex<BTreeMap<String, QueueMessageState>>,
         prompts: Mutex<Vec<String>>,
+        /// Message IDs whose processed queue record carries verified-submission proof.
+        verified: Mutex<BTreeSet<String>>,
     }
 
     struct AckReleasingDelivery {
@@ -10162,6 +10236,10 @@ mod tests {
 
         fn screen(&self, _agent_name: &str) -> std::result::Result<String, String> {
             Ok(String::new())
+        }
+
+        fn verified_submission(&self, _agent_name: &str, message_id: &str) -> bool {
+            self.verified.lock().expect("verified").contains(message_id)
         }
     }
 
@@ -10427,6 +10505,10 @@ mod tests {
 
         fn screen(&self, agent_name: &str) -> std::result::Result<String, String> {
             self.inner.screen(agent_name)
+        }
+
+        fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+            self.inner.verified_submission(agent_name, message_id)
         }
     }
 
@@ -10923,6 +11005,199 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             .pending_receipt_reactions()
             .expect("nothing saved")
             .is_empty());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn another_senders_verified_drain_earns_exactly_one_receipt_reaction() {
+        // #2615 chat-receipt-reaction-missing: the queue already shows the
+        // request processed with verified-submission proof before this
+        // bridge pass runs, as when another sender's drain typed it, so no
+        // drain-time callback can fire here. Reconciliation earns the one
+        // receipt from that persisted proof, and a later pass earns none.
+        let (state, key, root) = state_with_request();
+        let recording = RecordingDelivery::default();
+        recording
+            .states
+            .lock()
+            .expect("states")
+            .insert(format!("chat-{key}"), QueueMessageState::Processed);
+        recording
+            .verified
+            .lock()
+            .expect("verified")
+            .insert(format!("chat-{key}"));
+        let mut transport = None;
+        let mut pass = || {
+            process_keys_with_delivery(
+                &state,
+                &recording,
+                DrainOptions::default(),
+                std::slice::from_ref(&key),
+                &mut PassControl {
+                    transport: &mut transport,
+                    stop: None,
+                },
+            )
+            .expect("delivery pass")
+        };
+        let report = pass();
+        assert_eq!(report.delivered, vec![key.clone()], "{report:?}");
+        assert!(
+            recording.prompts.lock().expect("prompts").is_empty(),
+            "this pass typed nothing"
+        );
+        assert_eq!(
+            state.pending_receipt_reactions().expect("saved receipt"),
+            vec![key.clone()]
+        );
+        let (submitted, submissions) = mpsc::channel();
+        let mut outbound = EmojiObservingTransport { submitted };
+        assert!(state
+            .ensure_receipt_reaction(&key, &mut outbound)
+            .expect("add the receipt")
+            .is_some());
+        let receipt = submissions.try_recv().expect("one outbound receipt");
+        assert_eq!(receipt.0, "spaces/example/messages/one");
+        assert_eq!(receipt.1, "\u{2705}");
+        let report = pass();
+        assert_eq!(report.delivered, vec![key.clone()], "{report:?}");
+        assert!(state
+            .pending_receipt_reactions()
+            .expect("no second receipt")
+            .is_empty());
+        assert!(submissions.try_recv().is_err(), "the receipt ran once");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_processed_prompt_without_proof_or_a_set_aside_prompt_earns_no_receipt() {
+        // #2615 chat-receipt-reaction-missing: `Processed` alone can be a
+        // lifecycle wait that proved nothing about the composer, and a
+        // stranded (still pending), failed, cancelled, or superseded
+        // prompt (the last two both set aside as cancelled) was never
+        // proved admitted, whatever a stale proof field might say.
+        for (queue_state, verified) in [
+            (QueueMessageState::Processed, false),
+            (QueueMessageState::Pending, true),
+            (QueueMessageState::Failed, true),
+            (QueueMessageState::Cancelled, true),
+        ] {
+            let (state, key, root) = state_with_request();
+            let recording = RecordingDelivery::default();
+            recording
+                .states
+                .lock()
+                .expect("states")
+                .insert(format!("chat-{key}"), queue_state);
+            if verified {
+                recording
+                    .verified
+                    .lock()
+                    .expect("verified")
+                    .insert(format!("chat-{key}"));
+            }
+            let mut transport = None;
+            process_keys_with_delivery(
+                &state,
+                &recording,
+                DrainOptions::default(),
+                std::slice::from_ref(&key),
+                &mut PassControl {
+                    transport: &mut transport,
+                    stop: None,
+                },
+            )
+            .expect("delivery pass");
+            assert!(
+                state
+                    .pending_receipt_reactions()
+                    .expect("nothing saved")
+                    .is_empty(),
+                "{queue_state:?} earned a receipt"
+            );
+            fs::remove_dir_all(root).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn a_scan_saves_the_receipt_a_verified_drain_by_another_sender_earned() {
+        // #2615 chat-receipt-reaction-missing: the delivery scan, not only a
+        // delivery pass, reconciles a waiting request from the queue, and it
+        // runs through the delivery that saves receipts.
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Submitting, None)
+            .expect("submitting");
+        let recording = RecordingDelivery::default();
+        recording
+            .states
+            .lock()
+            .expect("states")
+            .insert(format!("chat-{key}"), QueueMessageState::Processed);
+        recording
+            .verified
+            .lock()
+            .expect("verified")
+            .insert(format!("chat-{key}"));
+        let mut watch = DeliveryWatch::new(DeliveryTiming::default());
+        let mut routes = RouteCache::new(Vec::new());
+        scan_saving_receipts(
+            &mut watch,
+            &state,
+            &recording,
+            None,
+            &mut routes,
+            &mut NoteLog::default(),
+        );
+        assert_eq!(
+            state.pending_receipt_reactions().expect("saved receipt"),
+            vec![key.clone()]
+        );
+        // A second scan finds the request delivered and saves no second one.
+        scan_saving_receipts(
+            &mut watch,
+            &state,
+            &recording,
+            None,
+            &mut routes,
+            &mut NoteLog::default(),
+        );
+        assert_eq!(
+            state.pending_receipt_reactions().expect("one receipt"),
+            vec![key]
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn one_pass_saves_no_second_receipt_after_the_worker_added_the_first() {
+        // #2615 chat-receipt-reaction-missing: a drain-time callback and the
+        // reconciliation after it are one pass; when the worker adds and
+        // removes the saved reaction between them, the already-saved skip
+        // alone would save another, under a fresh operation ID.
+        let (state, key, root) = state_with_request();
+        let recording = RecordingDelivery::default();
+        let notes = TypingNotes::default();
+        let watch = TypingWatch {
+            delivery: &recording,
+            notes: &notes,
+            state: &state,
+            receipts: None,
+        };
+        watch.note_printed(&format!("chat-{key}"));
+        let (submitted, submissions) = mpsc::channel();
+        let mut outbound = EmojiObservingTransport { submitted };
+        assert!(state
+            .ensure_receipt_reaction(&key, &mut outbound)
+            .expect("add the receipt")
+            .is_some());
+        watch.note_printed(&format!("chat-{key}"));
+        assert!(state
+            .pending_receipt_reactions()
+            .expect("no second receipt")
+            .is_empty());
+        assert_eq!(submissions.try_iter().count(), 1);
         fs::remove_dir_all(root).expect("cleanup");
     }
 

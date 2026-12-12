@@ -522,11 +522,9 @@ impl BridgeState {
                 Settled::Moved => {
                     self.set_waiting_phase(&key, RequestPhase::Pending, Some(&moved_detail))
                 }
-                Settled::Typed => self.note_started(delivery, message_id).set_waiting_phase(
-                    &key,
-                    RequestPhase::Delivered,
-                    None,
-                ),
+                Settled::Typed => self
+                    .note_processed(delivery, previous, message_id)
+                    .set_waiting_phase(&key, RequestPhase::Delivered, None),
                 Settled::Uncertain(detail) => {
                     self.set_waiting_phase(&key, RequestPhase::DeliveryUncertain, Some(detail))
                 }
@@ -699,6 +697,7 @@ mod tests {
         unreadable: Mutex<BTreeSet<String>>,
         asked: Mutex<Vec<String>>,
         started: Mutex<Vec<String>>,
+        verified: Mutex<BTreeSet<(String, String)>>,
     }
 
     impl Queues {
@@ -758,6 +757,13 @@ mod tests {
                 .lock()
                 .expect("started lock")
                 .push(message_id.to_owned());
+        }
+
+        fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+            self.verified
+                .lock()
+                .expect("verified lock")
+                .contains(&(agent_name.to_owned(), message_id.to_owned()))
         }
 
         fn withdraw(
@@ -978,6 +984,11 @@ mod tests {
         let queues = Queues::default();
         queues.set("old-agent", &queued, QueueMessageState::Pending);
         queues.set("old-agent", &typed, QueueMessageState::Processed);
+        queues
+            .verified
+            .lock()
+            .expect("verified lock")
+            .insert(("old-agent".to_owned(), format!("chat-{typed}")));
         queues.set("old-agent", &set_aside, QueueMessageState::Cancelled);
 
         assert_eq!(state.pending_repoint().expect("pending"), None);
@@ -1023,6 +1034,12 @@ mod tests {
                 .contains("moved from old-agent to new-agent"));
         }
         assert_eq!(phase(state, &typed).0, RequestPhase::Delivered);
+        // #2615 chat-receipt-reaction-missing: only the prompt the previous
+        // queue proves admitted earns a receipt at the repoint.
+        assert_eq!(
+            *queues.started.lock().expect("started lock"),
+            [format!("chat-{typed}")]
+        );
         assert_eq!(state.pending_repoint().expect("pending"), None);
         assert!(outcome
             .summary()

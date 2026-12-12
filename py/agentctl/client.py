@@ -3475,6 +3475,11 @@ class HerdrClient:
         except TypeError as exc:
             raise HerdrUnavailable(f"workspace get: invalid Herdr response: {exc}") from exc
 
+    def working_wait_proves_printed(self) -> bool:
+        """Whether this client's ``working`` wait proves on screen that the pane
+        took the prompt. Herdr's lifecycle state alone proves nothing about it."""
+        return False
+
     def wait_agent_status(self, pane_id: str, status: str, timeout_ms: int) -> None:
         """Wait for a native Herdr agent-state transition."""
         purpose = f"wait for pane {pane_id} status {status}"

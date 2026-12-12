@@ -996,6 +996,18 @@ A chat request typed into the bridged agent by `agentctl chat run`
 The bridge delivers through the same queue and submission paths as
 `agentctl send`, so its per-harness truth is the send rows above, plus:
 
+The ✅ receipt reaction (#2615 chat-receipt-reaction-missing) is earned
+from proof, not from who drained the queue. Every drainer, in both
+editions, stamps `verified_submission` on a processed record whose
+submission it proved: typed and submitted with the composer checked,
+taken on Muse's screen-proving working wait, or recorded accepted in
+the transcript. The bridge earns the receipt at reconciliation from
+that stamp, from the `transcript_proof` or `paste_label` an older
+drainer wrote, or from the agent's captured answer. A prompt processed
+on a lifecycle wait alone, stranded, failed, cancelled, or superseded
+earns none, on every harness. Headless and cloud targets keep their
+receipt when the model starts the prompt.
+
 - **Claude Code, Codex, Muse**: supported, including delivery while
   working under each harness's follow-up policy.
 - **Unknown TUI**: partial — the generic paste-and-Enter path; an

@@ -17980,6 +17980,15 @@ its drain would also type, so it was not queued",
         )
     }
 
+    /// Whether the queue of `agent_name` holds `message_id` processed with
+    /// verified-submission proof (#2615 chat-receipt-reaction-missing): see
+    /// [`agent::verified_submission`]. A queue that cannot be named proves
+    /// nothing.
+    pub(crate) fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        self.queue(agent_name)
+            .is_ok_and(|queue| agent::verified_submission(&queue, message_id))
+    }
+
     fn send_record(
         &self,
         record: &AgentRecord,

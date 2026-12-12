@@ -1587,6 +1587,21 @@ fn strip_paste_stamps(document: &mut Map<String, Value>) {
     document.remove("delivery_claimed_at");
 }
 
+/// Record on a prompt being filed processed whether its submission was proved
+/// (#2615 chat-receipt-reaction-missing): typed and submitted with the composer
+/// checked, taken on a screen-proving working wait, or recorded accepted in the
+/// harness transcript. Whoever drained the queue leaves this proof in the record,
+/// so a reader that was not the drainer — the chat bridge earning a receipt
+/// reaction, above all — need not have seen the typing. An unproven delivery
+/// carries no stamp, and a stale one never survives into its record.
+fn record_verified_submission(document: &mut Map<String, Value>, verified: bool) {
+    if verified {
+        document.insert("verified_submission".to_owned(), Value::Bool(true));
+    } else {
+        document.remove("verified_submission");
+    }
+}
+
 /// Set once the process is asked to terminate (SIGTERM or SIGINT), so every wait that
 /// polls a [`SystemRuntime`] ends and its locks are released (#734 chat-status-disagreement:
 /// hung drains and sends ignored termination for hours). Installed by
@@ -3180,6 +3195,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     }
                                     let document = &mut documents[index];
                                     strip_paste_stamps(document);
+                                    record_verified_submission(document, verified);
                                     document.insert(
                                         "delivery_state".to_owned(),
                                         json!(if queued { "queued" } else { "processed" }),
@@ -3264,6 +3280,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                             .insert("transcript_proof".to_owned(), json!(proof));
                                         document.remove("possibly_submitted");
                                         strip_paste_stamps(document);
+                                        record_verified_submission(document, true);
                                         document
                                             .insert("delivery_state".to_owned(), json!("queued"));
                                         document.insert(
@@ -3678,6 +3695,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             document.insert("transcript_proof".to_owned(), json!(proof));
                             document.remove("possibly_submitted");
                             strip_paste_stamps(&mut document);
+                            record_verified_submission(&mut document, true);
                             document.insert("delivery_state".to_owned(), json!("queued"));
                             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
                             document.insert("delivery_pane".to_owned(), json!(info.pane_id));
@@ -3817,6 +3835,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             document.insert("transcript_proof".to_owned(), json!(proof));
                             document.remove("possibly_submitted");
                             strip_paste_stamps(&mut document);
+                            record_verified_submission(&mut document, true);
                             document.insert("delivery_state".to_owned(), json!("queued"));
                             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
                             document.insert("delivery_pane".to_owned(), json!(info.pane_id));
@@ -3886,6 +3905,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         runtime.prompt_printed(&identifier);
                     }
                     strip_paste_stamps(&mut document);
+                    record_verified_submission(&mut document, verified);
                     // A `/goal` command typed raw is proved by the harness's answer, which the
                     // chat bridge quotes in its reply: see `crate::goal_command`.
                     if let Some(evidence) = evidence.filter(|_| {
@@ -4342,6 +4362,8 @@ pub(crate) fn requeue_failed_id(
         "stranded_at",
         "stranded_passes",
         "paste_label",
+        "verified_submission",
+        "transcript_proof",
         "typed_as",
         "inflight_at",
         "transcript_baseline",
@@ -4406,6 +4428,7 @@ fn reclassify_failed_delivered_locked(
     }
     let mut document = load_message(&failed_path)?;
     document.insert("transcript_proof".to_owned(), json!(proof));
+    record_verified_submission(&mut document, true);
     document.insert("delivery_state".to_owned(), json!("queued"));
     document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
     document.insert("delivery_pane".to_owned(), json!(pane));
@@ -5384,6 +5407,40 @@ fn status_with_binding_mode_resolved<A: AgentApi + ?Sized>(
 /// phase while the caller holds the surrounding agent lifecycle lock.
 pub fn message_state(root: &Path, message_id: &str) -> AgentResult<Option<QueueMessageState>> {
     Ok(agent_queue::queue::message_state(root, message_id)?)
+}
+
+/// Whether the queue at `root` holds `message_id` processed with proof its
+/// submission was admitted (#2615 chat-receipt-reaction-missing), whoever
+/// drained it. `Processed` alone is not that proof: an unconfirmed submission
+/// confirmed only by a lifecycle working wait is filed processed too. The
+/// proof is the drainer's `verified_submission` stamp
+/// ([`record_verified_submission`]), or, on a record an older drainer wrote,
+/// a `transcript_proof` or a `paste_label`: the label is noted only when the
+/// verified path drew the paste in the checked composer, and a filing that
+/// reached `processed/` carrying one was verified or transcript-proved, a
+/// stranded or unsubmitted paste staying pending or filed failed instead.
+/// A prompt in any other phase, an unreadable record, and a record naming
+/// another message prove nothing.
+pub(crate) fn verified_submission(root: &Path, message_id: &str) -> bool {
+    if agent_queue::queue::validate_message_id(message_id).is_err() {
+        return false;
+    }
+    let path = QueueDirectories::new(root)
+        .processed
+        .join(format!("{message_id}.json"));
+    let Ok(document) = load_message(&path) else {
+        return false;
+    };
+    if document.get("id").and_then(Value::as_str) != Some(message_id) {
+        return false;
+    }
+    document.get("verified_submission") == Some(&Value::Bool(true))
+        || ["transcript_proof", "paste_label"].iter().any(|field| {
+            document
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|proof| !proof.is_empty())
+        })
 }
 
 /// Whether the pending item `document` was ever typed: a paste of it stranded in a composer,
@@ -10330,6 +10387,89 @@ mod tests {
             } else {
                 assert!(printed.is_empty(), "{printed:?}");
             }
+            // #2615 chat-receipt-reaction-missing: the processed record
+            // itself carries the proof, or its absence, for a reader that
+            // was not this drainer. This delivery drew no paste label and
+            // no transcript proof, as an idle Muse delivery does not.
+            let record =
+                read_private_json(&directory.path().join("processed/chat-proof.json")).unwrap();
+            assert!(record.get("paste_label").is_none(), "{record}");
+            assert_eq!(
+                record.get("verified_submission"),
+                proves.then_some(&json!(true)),
+                "{record}"
+            );
+            assert_eq!(verified_submission(directory.path(), "chat-proof"), proves);
+        }
+    }
+
+    #[test]
+    fn only_a_processed_record_with_proof_is_a_verified_submission() {
+        // #2615 chat-receipt-reaction-missing: the new stamp and the two
+        // proof fields older drainers already wrote count, in
+        // `processed/` only; `Processed` alone, an empty or false field,
+        // another phase, and another message's record prove nothing.
+        let directory = TestDirectory::new("verified-submission");
+        let root = directory.path();
+        let file = |phase: &str, id: &str, fields: Value| {
+            enqueue(root, "a prompt", Some(id)).unwrap();
+            let queued = root.join(format!("inbox/{id}.json"));
+            let mut document = load_message(&queued).unwrap();
+            document.extend(fields.as_object().expect("fields").clone());
+            atomic_json(&queued, &Value::Object(document)).unwrap();
+            if phase != "inbox" {
+                let destination = root.join(phase);
+                fs::create_dir_all(&destination).unwrap();
+                fs::rename(&queued, destination.join(format!("{id}.json"))).unwrap();
+            }
+        };
+        file("processed", "stamped", json!({"verified_submission": true}));
+        file(
+            "processed",
+            "transcript",
+            json!({"transcript_proof": "accepted"}),
+        );
+        file(
+            "processed",
+            "label",
+            json!({"paste_label": "[Pastedtext#3+4lines]"}),
+        );
+        file("processed", "bare", json!({"confirmed_at": 1.0}));
+        file(
+            "processed",
+            "empty",
+            json!({"verified_submission": false, "transcript_proof": "", "paste_label": ""}),
+        );
+        file(
+            "inbox",
+            "stranded",
+            json!({"verified_submission": true, "stranded_at": 1.0}),
+        );
+        file("failed", "failed", json!({"verified_submission": true}));
+        file(
+            "cancelled",
+            "set-aside",
+            json!({"verified_submission": true}),
+        );
+        file(
+            "processed",
+            "other",
+            json!({"id": "stamped", "verified_submission": true}),
+        );
+        for (id, expected) in [
+            ("stamped", true),
+            ("transcript", true),
+            ("label", true),
+            ("bare", false),
+            ("empty", false),
+            ("stranded", false),
+            ("failed", false),
+            ("set-aside", false),
+            ("other", false),
+            ("absent", false),
+            ("../stamped", false),
+        ] {
+            assert_eq!(verified_submission(root, id), expected, "{id}");
         }
     }
 
@@ -11431,6 +11571,12 @@ mod tests {
             .expect("the chat request is reported printed");
         assert_eq!(position, 0, "{printed:?}");
         assert_eq!(when[position], (1, 0), "{when:?}");
+        // #2615 chat-receipt-reaction-missing: every member of the verified
+        // batch, and each single owner prompt, keeps the proof in its own
+        // processed record.
+        for id in [chat.as_str(), "console", "note-a", "note-b", "note-c"] {
+            assert!(verified_submission(directory.path(), id), "{id}");
+        }
     }
 
     #[test]
@@ -13434,6 +13580,7 @@ mod tests {
                 "{failure}"
             );
             assert_eq!(document["delivery_state"], "queued", "{failure}");
+            assert_eq!(document["verified_submission"], true, "{failure}");
             assert!(
                 json_paths(&directory.path().join("failed"))
                     .unwrap()

@@ -343,6 +343,13 @@
         "string",
         "null"
       ]
+    },
+    "verified_submission": {
+      "description": "Whether the drainer that filed the item processed proved the submission: the\nprompt was typed and submitted with its composer checked, a screen-proving\nworking wait saw it taken, or the harness transcript recorded it accepted.\nAbsent on an unproven delivery and on records older drainers wrote.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [

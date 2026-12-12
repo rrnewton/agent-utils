@@ -2816,6 +2816,11 @@ class _WorkspaceClient:
             raise PromptNotStaged(f"{exc}; nothing was typed") from exc
         return before
 
+    def working_wait_proves_printed(self) -> bool:
+        """The Muse ``working`` wait reads the screen for the submitted prompt,
+        never Herdr's state alone (#2615 chat-receipt-reaction-missing)."""
+        return self._uses_muse_composer()
+
     def wait_agent_status(self, pane_id: str, status: str, timeout_ms: int) -> None:
         """Wait for ``status``; a delivery confirmation ("working") also needs the pinned
         recipient to hold afterwards, so a replacement's state never confirms delivery."""

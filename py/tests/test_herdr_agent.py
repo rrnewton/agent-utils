@@ -101,6 +101,8 @@ class FakeAgentHerdr:
         self.read_text = "agent transcript\n"
         self.run_entered = threading.Event()
         self.run_release: threading.Event | None = None
+        self.receipt: SubmissionReceipt | None = None
+        self.working_proves = False
 
     def panes(self, workspace_id: str | None = None) -> tuple[Pane, ...]:
         del workspace_id
@@ -122,7 +124,10 @@ class FakeAgentHerdr:
         if self.run_release is not None:
             assert self.run_release.wait(5)
         self.runs.append(text)
-        return None
+        return self.receipt
+
+    def working_wait_proves_printed(self) -> bool:
+        return self.working_proves
 
     def wait_agent_status(self, pane_id: str, state: str, timeout_ms: int) -> None:
         self.waits.append((pane_id, state, timeout_ms))
@@ -150,6 +155,26 @@ def target(**changes: str) -> Target:
     }
     values.update(changes)
     return Target(**values)
+
+
+@pytest.mark.parametrize("proof", ["receipt", "working", "none"])
+def test_drain_stamps_only_a_proved_submission(tmp_path: Path, proof: str) -> None:
+    """#2615 chat-receipt-reaction-missing: the processed record carries the
+    verified-submission proof for a reader that was not this drainer, and a
+    lifecycle wait that proved nothing leaves no stamp."""
+    fake = FakeAgentHerdr()
+    if proof == "receipt":
+        fake.receipt = SubmissionReceipt("enter", 1, 0.1, "composer cleared")
+    elif proof == "working":
+        fake.working_proves = True
+    enqueue(str(tmp_path), "a prompt", message_id="chat-proof")
+    result = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert result.delivered == ("chat-proof",)
+    document = json.loads((tmp_path / "processed/chat-proof.json").read_text())
+    if proof == "none":
+        assert "verified_submission" not in document
+    else:
+        assert document["verified_submission"] is True
 
 
 def test_enqueue_artifact_limit_counts_serialized_bytes_before_temporary_write(

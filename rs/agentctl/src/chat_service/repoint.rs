@@ -4,6 +4,7 @@
 //! wakes or stands in for the running service, and posts the channel notice.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -15,7 +16,10 @@ use crate::chat_runtime::{
 };
 use crate::subagents::{ManagedAgents, ManagedApi};
 
-use super::{service_log, ChatServiceError};
+use super::{
+    report_receipt_errors, service_log, AckQueue, ChatServiceError, CycleReport, NoteLog,
+    TypingNotes, TypingWatch,
+};
 
 /// The datagram that tells a running service a repoint request is waiting.
 pub(super) const REPOINT_WAKE: &str = "repoint";
@@ -183,6 +187,20 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for PreviousQueue
     fn withdraw(&self, agent_name: &str, message_id: &str) -> Result<bool, String> {
         self.inner.withdraw(agent_name, message_id)
     }
+
+    fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        // A stopped agent's proof lives in its archived queue, as its queue
+        // state does (#2615 chat-receipt-reaction-missing).
+        match self.manager.archived_queues(agent_name) {
+            Ok(Some(queues)) => queues.iter().any(|queue| {
+                matches!(
+                    crate::agent::message_state(queue, message_id),
+                    Ok(Some(QueueMessageState::Processed))
+                ) && crate::agent::verified_submission(queue, message_id)
+            }),
+            _ => self.inner.verified_submission(agent_name, message_id),
+        }
+    }
 }
 
 /// Apply the pending repoint request of `state`, if any, through `delivery`, which reads and
@@ -194,6 +212,7 @@ pub(super) fn apply_pending<A: ManagedApi + ?Sized>(
     delivery: &dyn chat_runtime::CoordinatorDelivery,
     transport: Option<&mut CommandOutboundTransport>,
     applied_by: &str,
+    receipts: Option<&Arc<AckQueue>>,
 ) -> Result<Option<(RepointOutcome, Option<BridgeState>)>, ChatServiceError> {
     let Some(request) = state.pending_repoint()? else {
         return Ok(None);
@@ -215,11 +234,26 @@ pub(super) fn apply_pending<A: ManagedApi + ?Sized>(
         headless.set(pane_id.is_none() && !cloud.get());
         Ok(pane_id)
     };
+    // Through a delivery that saves the ✅ receipt of each request the
+    // previous agent's queue proves admitted, as a pass does (#2615
+    // chat-receipt-reaction-missing); with no worker the saved reaction
+    // waits for the next service start.
+    let typing = TypingNotes::default();
+    let delivery = TypingWatch {
+        delivery,
+        notes: &typing,
+        state,
+        receipts,
+    };
     let previous = PreviousQueue {
-        inner: delivery,
+        inner: &delivery,
         manager,
     };
-    let outcome = state.apply_repoint(&request, &previous, &validate, applied_by)?;
+    let applied = state.apply_repoint(&request, &previous, &validate, applied_by);
+    let mut report = CycleReport::default();
+    report_receipt_errors(&typing, &mut report);
+    NoteLog::default().log(&report);
+    let outcome = applied?;
     let summary = outcome.summary();
     service_log(format_args!("agentctl: {summary}"));
     for entry in &outcome.uncertain {
@@ -308,7 +342,14 @@ pub fn repoint<A: ManagedApi + ?Sized>(
             Ok(_lease) => {
                 service = false;
                 let mut transport = state.outbound_transport()?;
-                apply_pending(&state, manager, manager, transport.as_mut(), "command")?;
+                apply_pending(
+                    &state,
+                    manager,
+                    manager,
+                    transport.as_mut(),
+                    "command",
+                    None,
+                )?;
                 continue;
             }
             Err(_) => {

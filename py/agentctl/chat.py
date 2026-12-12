@@ -821,6 +821,9 @@ class _NamedClient(HerdrClient):
         self.pane_info(pane_id)
         return self._delegate.prompt_agent(pane_id, command, terminal=terminal)
 
+    def working_wait_proves_printed(self) -> bool:
+        return self._delegate.working_wait_proves_printed()
+
     def wait_agent_status(self, pane_id: str, status: str, timeout_ms: int) -> None:
         self.pane_info(pane_id)
         self._delegate.wait_agent_status(pane_id, status, timeout_ms)

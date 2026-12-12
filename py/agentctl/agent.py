@@ -180,6 +180,7 @@ _UPDATE_ENVELOPE: dict[str, object] = {
     "key_sent_at": _LONGEST_JSON_FLOAT,
     "prompt_written_at": _LONGEST_JSON_FLOAT,
     "transcript_proof": "x" * 400,
+    "verified_submission": True,
     "reached_target": "proven_not",
     "reached_pane": "yes",
     "reached_pane_evidence": "x" * 400,
@@ -3186,7 +3187,8 @@ def requeue_failed_id(
         "reached_legacy",
         "misroutes", "typing_began", "paste_written_at", "key_sent_at", "prompt_written_at",
         "blocked_reason", "blocked_passes", "blocked_screen", "delivery_blocked_at",
-        "stranded_at", "stranded_passes", "paste_label", "typed_as", "inflight_at",
+        "stranded_at", "stranded_passes", "paste_label", "verified_submission",
+        "transcript_proof", "typed_as", "inflight_at",
         "transcript_baseline",
     ):
         document.pop(field, None)
@@ -3217,6 +3219,7 @@ def reclassify_failed_delivered(
         return False
     document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
     document["transcript_proof"] = proof
+    document["verified_submission"] = True
     document["delivery_state"] = "queued"
     document["confirmed_at"] = time.time()
     document["reclassified_at"] = time.time()
@@ -3629,7 +3632,9 @@ def _deliver_one(
     text: str,
     *,
     working_timeout: float,
-) -> None:
+) -> bool:
+    """Type one prompt; give whether its submission was proved admitted
+    (#2615 chat-receipt-reaction-missing), as the Rust drain's verified flag."""
     try:
         from agentctl.harness_tui import harness_tui
         adapter = harness_tui(info.agent)
@@ -3658,7 +3663,7 @@ def _deliver_one(
     if isinstance(receipt, SubmissionReceipt):
         # The screen already proved the prompt left the composer. A lifecycle
         # transition adds nothing and is absent when the agent queues the prompt.
-        return
+        return True
     try:
         client.wait_agent_status(info.pane_id, "working", max(1, int(working_timeout * 1000)))
     except MisrouteRecovered as exc:
@@ -3683,6 +3688,8 @@ def _deliver_one(
         raise _PossiblySubmitted(
             f"pane {info.pane_id} did not confirm idle/done -> working submission: {exc}"
         ) from exc
+    proves = getattr(client, "working_wait_proves_printed", None)
+    return bool(proves()) if proves is not None else False
 
 
 def drain(
@@ -3947,6 +3954,7 @@ def _drain(
                     # The outcome is captured and committed under the lock.
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
                     delivery_error: BaseException | None = None
+                    verified_submission = False
                     # Confirmed input effects are stamped as they happen
                     # (#2874/#2875): durably on the inflight item, so a crash
                     # mid-typing leaves the evidence, and in memory for the
@@ -3970,7 +3978,7 @@ def _drain(
                         # it never accepts is taken back out of the composer so it stays pending.
                         with (withdrawing_unaccepted() if (accept_working or info.agent == "codex") and info.status == "working"
                               else nullcontext()), recording_input(input_stamps):
-                            _deliver_one(
+                            verified_submission = _deliver_one(
                                 client, info, _typed_text(document),
                                 working_timeout=working_timeout,
                             )
@@ -4031,6 +4039,7 @@ def _drain(
                                 client, info, document, probable_misroute=True)
                             if proof:
                                 document["transcript_proof"] = proof
+                                document["verified_submission"] = True
                                 document.pop("possibly_submitted", None)
                                 document["delivery_state"] = "queued"
                                 document["confirmed_at"] = time.time()
@@ -4099,6 +4108,7 @@ def _drain(
                             screen_proof_allowed=not submitted_error.recipient_changed)
                         if proof:
                             document["transcript_proof"] = proof
+                            document["verified_submission"] = True
                             document.pop("possibly_submitted", None)
                             for field in ("paste_tracking", "inflight_from",
                                           "paste_started_at", "delivery_claimed_at",
@@ -4146,6 +4156,14 @@ def _drain(
                         break
                     elif delivery_error is None:
                         document.pop("delivery_claimed_at", None)
+                        # The proof, or its absence, stays in the record for a
+                        # reader that was not this drainer (#2615
+                        # chat-receipt-reaction-missing); a stale stamp never
+                        # survives an unproven delivery.
+                        if verified_submission:
+                            document["verified_submission"] = True
+                        else:
+                            document.pop("verified_submission", None)
                         document["delivery_state"] = "processed"
                         document["confirmed_at"] = time.time()
                         document["delivery_pane"] = info.pane_id
