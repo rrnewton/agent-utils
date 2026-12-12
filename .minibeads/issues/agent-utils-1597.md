@@ -1,6 +1,6 @@
 ---
 title: 'proccpu-breach-breakdown: record the PIDs and per-PID ticks behind a budget-crossing CPU sample'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 external_ref: gh-234
@@ -42,3 +42,5 @@ compatibility helpers bind by group number when they (re)bind and can bind a lat
 occupant; no scheduler caller uses them, and this issue does not claim they
 cannot misattribute. The original cause stays unestablished; the next breach
 is diagnosable.
+
+Verified: Rust proccpu 33 and Python 37 tests pass.
