@@ -4450,3 +4450,18 @@ def test_a_gate_row_names_the_merge_base_and_ref_at_start(tmp_path: Path) -> Non
     assert _git(root, "rev-parse", "upstream").strip() != ref
     assert row["tree_sha"] == _git(root, "rev-parse", "HEAD^{tree}").strip()
     assert row["head_at_finish"] == row["head_sha"]
+
+
+def test_known_red_row_hash_names_the_list_it_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2701: git blob hash of exact bytes, or none when absent."""
+    gate = _gate_module()
+    path = tmp_path / "known.toml"
+    monkeypatch.setenv("GATE_KNOWN_RED", str(path))
+    assert gate.known_red_decide({"a.step"}).blob == "none"
+    path.write_bytes(b"# a different list\n")
+    expected = subprocess.run(
+        ["git", "hash-object", str(path)], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert gate.known_red_decide({"a.step"}).blob == expected

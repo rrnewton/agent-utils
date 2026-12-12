@@ -27,3 +27,5 @@ updated_at: 2026-12-01T16:19:00-05:00
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb, a follow-up of #2536; the number is from coordb.
+
+[spacecraft-preview] Gate half: rows record known_red_list_blob from exact bytes read, none absent. Landing helper exemption remains, open.

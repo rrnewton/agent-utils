@@ -422,6 +422,7 @@ import dataclasses
 import datetime as dt
 import fcntl
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -2267,23 +2268,24 @@ def known_red_entries() -> tuple[list[dict[str, object]], str | None]:
     steps. A list with any entry that breaks these rules labels NOTHING (an unknown red must
     never become known-red by accident), and the problem, naming the entry, is reported for
     the gate log."""
-    loaded, problem = _known_red_load()
+    loaded, problem, _blob = _known_red_load()
     return [form.entry for form in loaded], problem
 
 
-def _known_red_load() -> tuple[list[_KnownRedForm], str | None]:
+def _known_red_load() -> tuple[list[_KnownRedForm], str | None, str]:
     """`known_red_entries`, each entry loaded with its compiled form."""
     path = known_red_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except FileNotFoundError:
-        return [], None
+        return [], None, "none"
     except OSError as exc:
-        return [], f"known-red list {path} is unreadable: {exc}"
+        return [], f"known-red list {path} is unreadable: {exc}", "none"
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
     try:
-        raw = tomllib.loads(text)
+        parsed = tomllib.loads(raw.decode("utf-8"))
         # A list with no entries is valid: nothing is known-red.
-        entries = raw.get("known-red", [])
+        entries = parsed.get("known-red", [])
         if not isinstance(entries, list):
             raise ValueError("known-red must be [[known-red]] entries")
         latest = _known_red_today() + dt.timedelta(days=KNOWN_RED_MAX_DAYS)
@@ -2303,9 +2305,9 @@ def _known_red_load() -> tuple[list[_KnownRedForm], str | None]:
                 out.append(_known_red_form(entry))
             except ValueError as exc:
                 raise ValueError(f"{name}: {exc}") from exc
-        return out, None
+        return out, None, blob
     except Exception as exc:
-        return [], f"known-red list {path} is malformed: {exc}"
+        return [], f"known-red list {path} is malformed: {exc}", blob
 
 
 def _step_failure_text(log_dir: Path | None, step: str) -> str | None:
@@ -2602,6 +2604,7 @@ class KnownRedVerdict:
     expired: list[str]
     match: dict[str, dict[str, str]]
     problem: str | None
+    blob: str = "none"
 
 
 def known_red_decide(
@@ -2617,7 +2620,7 @@ def known_red_decide(
     known. A step that only
     expired entries name is unknown and listed as expired, so the entry
     gets renewed or removed."""
-    entries, problem = _known_red_load()
+    entries, problem, blob = _known_red_load()
     day = today or _known_red_today()
     known: list[str] = []
     expired: list[str] = []
@@ -2641,7 +2644,7 @@ def known_red_decide(
         else:
             match[step] = {"verdict": "new-signature", "line": why or _failure_line(text or "")}
     unknown = sorted(set(failed) - set(known))
-    return KnownRedVerdict(known, unknown, expired, match, problem)
+    return KnownRedVerdict(known, unknown, expired, match, problem, blob)
 
 
 def known_red_split(
@@ -5302,6 +5305,7 @@ def _record_ledger(
             "known_red_steps": _known_red.known,
             "only_known_red": bool(failed_steps) and not _known_red.unknown,
             "known_red_match": _known_red.match,
+            "known_red_list_blob": _known_red.blob,
             "rerun_passed": (rc == 0) if kind == "exclusive-rerun" else None,
             "verdict": verdict,
             "exit_code": rc,
