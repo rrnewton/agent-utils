@@ -68,6 +68,7 @@ struct Args {
     retire_dead_adoption: bool,
     retire_dead_native: bool,
     expected_record_sha256: Option<String>,
+    keep_slot: bool,
 }
 
 impl Default for Args {
@@ -107,6 +108,7 @@ impl Default for Args {
             retire_dead_adoption: false,
             retire_dead_native: false,
             expected_record_sha256: None,
+            keep_slot: false,
         }
     }
 }
@@ -393,7 +395,8 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
             || args.recover_legacy_adoption
             || args.retire_dead_adoption
             || args.retire_dead_native
-            || args.expected_record_sha256.is_some())
+            || args.expected_record_sha256.is_some()
+            || args.keep_slot)
     {
         return Err(CliError::Usage(
             "legacy recovery options are valid only with stop".to_owned(),
@@ -546,6 +549,7 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
                 expected_record_sha256: args.expected_record_sha256.clone(),
                 skip_cloud_halt: false,
                 discard_queued_input: false,
+                keep_slot: args.keep_slot,
             },
         )?)?,
         "list" => {
@@ -794,6 +798,7 @@ where
                 "--recover-legacy-adoption" => args.recover_legacy_adoption = true,
                 "--retire-dead-adoption" => args.retire_dead_adoption = true,
                 "--retire-dead-native" => args.retire_dead_native = true,
+                "--keep-slot" => args.keep_slot = true,
                 option if value_option(option).is_some() => {
                     let value = raw
                         .get(index + 1)
@@ -998,7 +1003,7 @@ fn usage_line() -> &'static str {
 
 fn print_help() {
     println!(
-        "usage: {}\n\nQueue, submit, inspect, and read interactive agents hosted in Herdr panes.\n\npositional arguments:\n  {{start,stop,list,wait,goal,bind-session,send,drain,status,read,userguide}}\n  text\n\noptions:\n  -h, --help\n  --version\n  --userguide\n  --file FILE\n  --pane PANE\n  --session-agent SESSION_AGENT\n  --session SESSION\n  --agent AGENT\n  --workspace WORKSPACE\n  --cwd CWD\n  --queue QUEUE\n  --ready-timeout READY_TIMEOUT\n  --working-timeout WORKING_TIMEOUT\n  --max-attempts MAX_ATTEMPTS\n  --lines LINES\n  --herdr-bin HERDR_BIN\n  --term-backend BACKEND\n  --tmux-bin TMUX_BIN\n  --tmux-socket NAME\n  --name NAME\n  --registry REGISTRY\n  --workspace-id WORKSPACE_ID\n  --harness HARNESS\n  --model MODEL\n  --resume SESSION\n  --harness-arg ARGUMENT\n  --brief TEXT\n  --startup-timeout SECONDS\n  --goal-command-json ARGV_JSON\n  --expected-token TOKEN\n  --recover-legacy-adoption\n  --retire-dead-adoption\n  --retire-dead-native\n  --expected-record-sha256 SHA256\n\nRecovery applies only to stop. Select exactly one recovery flag and supply\n--expected-token TOKEN and the lowercase 64-hex SHA-256 of the raw agent.json bytes.\n--retire-dead-adoption archives a running adopted record with a dead pinned harness\nwithout querying Herdr. --retire-dead-native archives a running or launch-failed native record whose\nHerdr agent is gone, closing nothing. Example: herdr-agent stop reviewer --retire-dead-adoption\n  --expected-token TOKEN --expected-record-sha256 SHA256",
+        "usage: {}\n\nQueue, submit, inspect, and read interactive agents hosted in Herdr panes.\n\npositional arguments:\n  {{start,stop,list,wait,goal,bind-session,send,drain,status,read,userguide}}\n  text\n\noptions:\n  -h, --help\n  --version\n  --userguide\n  --file FILE\n  --pane PANE\n  --session-agent SESSION_AGENT\n  --session SESSION\n  --agent AGENT\n  --workspace WORKSPACE\n  --cwd CWD\n  --queue QUEUE\n  --ready-timeout READY_TIMEOUT\n  --working-timeout WORKING_TIMEOUT\n  --max-attempts MAX_ATTEMPTS\n  --lines LINES\n  --herdr-bin HERDR_BIN\n  --term-backend BACKEND\n  --tmux-bin TMUX_BIN\n  --tmux-socket NAME\n  --name NAME\n  --registry REGISTRY\n  --workspace-id WORKSPACE_ID\n  --harness HARNESS\n  --model MODEL\n  --resume SESSION\n  --harness-arg ARGUMENT\n  --brief TEXT\n  --startup-timeout SECONDS\n  --goal-command-json ARGV_JSON\n  --expected-token TOKEN\n  --recover-legacy-adoption\n  --retire-dead-adoption\n  --retire-dead-native\n  --expected-record-sha256 SHA256\n  --keep-slot\n\n--keep-slot (stop only) retires the harness and its recorded pane while keeping its\nwrkslots slot untouched, awaiting a coordinator decision; wrkslots is not consulted,\nevery agentctl guard still applies, and there is no idle check (#3000).\nRecovery applies only to stop. Select exactly one recovery flag and supply\n--expected-token TOKEN and the lowercase 64-hex SHA-256 of the raw agent.json bytes.\n--retire-dead-adoption archives a running adopted record with a dead pinned harness\nwithout querying Herdr. --retire-dead-native archives a running or launch-failed native record whose\nHerdr agent is gone, closing nothing. Example: herdr-agent stop reviewer --retire-dead-adoption\n  --expected-token TOKEN --expected-record-sha256 SHA256",
         usage_line()
     );
 }

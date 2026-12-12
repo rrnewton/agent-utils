@@ -1029,6 +1029,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 token: record.token.clone(),
                 record_sha256: None,
                 skip_cloud_halt: false,
+                keep_slot: false,
             };
             return Err(fail(format!(
                 "retiring headless worker {name:?}, whose runner has exited, requires --expected-token"

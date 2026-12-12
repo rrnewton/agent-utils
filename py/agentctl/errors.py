@@ -18,6 +18,8 @@ class RecoveryAction:
     token: str | None = None
     rename_to: str | None = None
     record_sha256: str | None = None
+    #: Preserve the caller's --keep-slot assertion in the printed retry (#3000).
+    keep_slot: bool = False
 
 
 class AgentCtlError(Exception):

@@ -232,6 +232,7 @@ class Sessions(ManagedAgents):
         # As in the base status: report launch-profile drift (#1023).
         if (drift := self._profile_drift(record)) is not None:
             result["profile_drift"] = drift
+        self._add_dead_native_recovery(record, result)
         return result
 
     def _status_record(self, record: AgentRecord, *, show_argv: bool = False,
@@ -366,6 +367,7 @@ class Sessions(ManagedAgents):
         retire_dead_adoption: bool = False,
         retire_dead_native: bool = False,
         discard_queued_input: bool = False,
+        keep_slot: bool = False,
     ) -> dict[str, object]:
         """Retire a runtime, then archive its canonical identity and artifacts."""
         if retire_dead_native and (retire_dead_adoption or recover_legacy_adoption):
@@ -386,6 +388,13 @@ class Sessions(ManagedAgents):
                 retire_dead_adoption=retire_dead_adoption,
                 retire_dead_native=retire_dead_native,
                 discard_queued_input=discard_queued_input,
+                keep_slot=keep_slot,
+            )
+        if keep_slot:
+            raise AgentDeliveryError(
+                "--keep-slot applies only to interactive herdr records, whose "
+                "stop the slot gate covers; this runtime's stop never consults "
+                "wrkslots, so there is no slot judgement to set aside"
             )
         if retire_dead_native:
             raise AgentDeliveryError(

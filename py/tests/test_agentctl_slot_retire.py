@@ -7,18 +7,26 @@ by name and change nothing.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shlex
+from dataclasses import replace
 import stat
 from pathlib import Path
 
 import pytest
 
-from agentctl.errors import AgentDeliveryError
+from agentctl.client import Pane
+from agentctl.errors import AgentDeliveryError, HerdrUnavailable
+from agentctl.sessions import Sessions
+from agentctl.stop_recovery import stop_refusal_message
+from typing import cast
+from agentctl.client import HerdrClient
 
-from agentctl.subagents import ManagedAgents
+from agentctl.subagents import ManagedAgents, redact_token_values
 
-from .test_herdr_subagents import setup
+from .test_herdr_subagents import FakeManagedClient, setup
 
 pytestmark = pytest.mark.ordinary_environment
 
@@ -34,6 +42,25 @@ _BLOCKED = {
     ],
 }
 _CLEAN = {"slot": "slot-a", "generation": 1, "removable": True, "blockers": []}
+
+
+def _blocked(*kinds: str) -> dict[str, object]:
+    return {"slot": "slot-a", "generation": 1, "removable": False,
+            "blockers": [{"kind": kind, "detail": f"{kind} detail"} for kind in kinds]}
+
+
+# The shapes #3000 exists for. "released" really does read no-handoff:
+# slot-blockers tests only the structured finish handoff, while
+# write-handoff publishes a prose sidecar and release appends an event,
+# neither setting it; real remove admits a released slot and synthesizes
+# the handoff itself. --keep-slot bypasses that judgement entirely
+# rather than teaching agentctl a second handoff rule.
+_MODES = {
+    "blocked": _BLOCKED,
+    "no-handoff": _blocked("live-processes", "no-handoff"),
+    "successor": _blocked("branch-changed", "dirty-checkout", "live-processes"),
+    "released": _blocked("no-handoff", "branch-changed", "live-processes"),
+}
 
 
 def _fake_wrkslots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Path:
@@ -54,8 +81,9 @@ def _fake_wrkslots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -
         "    exit 0\n"
         "    ;;\n"
         "esac\n"
-        "if [ \"$mode\" = blocked ]; then\n"
-        f"  printf '%s' '{json.dumps(_BLOCKED)}'\n"
+        "if [ \"$mode\" = blocked ] || [ \"$mode\" = no-handoff ] || "
+        "[ \"$mode\" = successor ] || [ \"$mode\" = released ]; then\n"
+        f"  printf '%s' '{json.dumps(_MODES.get(mode, _BLOCKED))}'\n"
         "  exit 0\n"
         "elif [ \"$mode\" = clean ] || [ \"$mode\" = remove-refuse ]; then\n"
         f"  printf '%s' '{json.dumps(_CLEAN)}'\n"
@@ -74,13 +102,24 @@ def _fake_wrkslots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -
 
 
 def _slotted_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ManagedAgents:
-    manager, _fake = setup(tmp_path, monkeypatch)
-    manager.start("worker", cwd=str(tmp_path), brief="worker task")
+    return _slotted(tmp_path, monkeypatch)[0]
+
+
+def _slotted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: Path | None = None,
+) -> tuple[ManagedAgents, FakeManagedClient]:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(cwd or tmp_path), brief="worker task")
     record = manager._load("worker")
     record.slot = "slot-a"
     record.slot_project = str(tmp_path)
     manager._save(record)
-    return manager
+    return manager, fake
+
+
+def _calls(tmp_path: Path) -> str:
+    log = tmp_path / "fake-wrkslots.log"
+    return log.read_text(encoding="utf-8") if log.exists() else ""
 
 
 def test_stop_refuses_naming_blockers(
@@ -161,3 +200,202 @@ def test_stop_without_slot_never_consults_wrkslots(
     assert os.access(script, os.X_OK)
     result = manager.stop("worker")
     assert result["pane_closed"] is True
+
+
+def test_keep_slot_live_no_handoff_closes_pane_and_records_awaiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "no-handoff")
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    manager.queue_only("worker", "undelivered prompt", message_id="keep-1")
+    # No idle check: a working lane can be closed, as in any stop.
+    pane = manager._load("worker").pane_id
+    assert pane
+    fake.infos[pane] = replace(fake.infos[pane], status="working")
+    with pytest.raises(AgentDeliveryError, match="no-handoff"):
+        manager.stop("worker")
+    before = _calls(tmp_path)
+    result = manager.stop("worker", keep_slot=True)
+    assert result["pane_closed"] is True and result["tab_closed"] is True
+    assert fake.presentations == []
+    kept = {"slot": "slot-a", "project": str(tmp_path), "kept": True,
+            "awaiting": "coordinator"}
+    assert result["slot_kept"] == kept
+    assert "slot_removal" not in result
+    # wrkslots was not consulted at all for the kept stop.
+    assert _calls(tmp_path) == before
+    archive = Path(str(result["archive"]))
+    saved = json.loads((archive / "agent.json").read_text(encoding="utf-8"))
+    assert saved["lifecycle"] == "stopped"
+    # The slot may sit in the launch section of a nested record.
+    assert "slot-a" in json.dumps(saved)
+    stop_record = json.loads((archive / "stop.json").read_text(encoding="utf-8"))
+    assert stop_record["slot_kept"] == kept
+    # Existing queue semantics: stranded-cancelled, never silently lost.
+    aside = json.loads(
+        (archive / "queue/cancelled/keep-1.json").read_text(encoding="utf-8"))
+    assert aside["cancel_reason"] == "stranded-archived"
+    # A repeat is a refusal, not a second close.
+    with pytest.raises(AgentDeliveryError):
+        manager.stop("worker", keep_slot=True)
+
+
+def test_keep_slot_successor_branch_and_dirty_bytes_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "successor")
+    slot = tmp_path / "slot-a"
+    slot.mkdir()
+    manager, fake = _slotted(tmp_path, monkeypatch, cwd=slot)
+    manager.start("successor", cwd=str(slot), brief="successor task")
+    (slot / "HEAD").write_text("ref: refs/heads/successor\n", encoding="utf-8")
+    (slot / "dirty.txt").write_bytes(b"successor work\x00bytes")
+    before_bytes = {p.name: p.read_bytes() for p in slot.iterdir()}
+    with pytest.raises(AgentDeliveryError, match="branch-changed"):
+        manager.stop("worker")
+    calls = _calls(tmp_path)
+    result = manager.stop("worker", keep_slot=True)
+    assert result["slot_kept"]["slot"] == "slot-a"  # type: ignore[index]
+    assert _calls(tmp_path) == calls
+    # Identity is the record's pane, never the shared cwd.
+    assert manager._load("successor").lifecycle == "running"
+    assert [p.pane_id for p in fake.presentations] == [
+        manager._load("successor").pane_id]
+    assert {p.name: p.read_bytes() for p in slot.iterdir()} == before_bytes
+
+
+def test_keep_slot_released_still_refused_by_default_then_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # RELEASED after write-handoff+release: default stop still reads
+    # no-handoff (see _MODES), and --keep-slot is the named bypass.
+    _fake_wrkslots(tmp_path, monkeypatch, "released")
+    manager, _fake = _slotted(tmp_path, monkeypatch)
+    with pytest.raises(AgentDeliveryError, match="no-handoff.*branch-changed"):
+        manager.stop("worker")
+    assert manager.stop("worker", keep_slot=True)["pane_closed"] is True
+
+
+def test_keep_slot_broken_wrkslots_and_no_slot_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "broken")
+    manager, _fake = _slotted(tmp_path, monkeypatch)
+    assert manager.stop("worker", keep_slot=True)["pane_closed"] is True
+    assert _calls(tmp_path) == ""
+    manager.start("plain", cwd=str(tmp_path))
+    with pytest.raises(AgentDeliveryError, match="holds none"):
+        manager.stop("plain", keep_slot=True)
+    assert manager._load("plain").lifecycle == "running"
+
+
+def test_keep_slot_guards_still_refuse_sibling_and_queued_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "blocked")
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    record = manager._load("worker")
+    assert record.tab_id and record.workspace_id and record.pane_id
+    fake.presentations.append(Pane("w1:human", record.tab_id, record.workspace_id))
+    with pytest.raises(AgentDeliveryError, match="pane ownership changed"):
+        manager.stop("worker", keep_slot=True)
+    fake.presentations = [p for p in fake.presentations if p.pane_id != "w1:human"]
+    monkeypatch.setattr(
+        fake, "read",
+        lambda pane_id, *, source, lines: "Queued follow-up inputs\n  ↳ later\n")
+    with pytest.raises(AgentDeliveryError, match="queued"):
+        manager.stop("worker", keep_slot=True)
+    assert manager._load("worker").lifecycle == "running"
+    assert fake.closed == []
+
+
+def test_keep_slot_managed_dead_retry_carries_flag_then_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "blocked")
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    record = manager._load("worker")
+    assert record.pane_id
+    fake.infos[record.pane_id] = replace(
+        fake.infos[record.pane_id], agent=None, status="unknown",
+        session_agent=None, session_value=None)
+    with pytest.raises(AgentDeliveryError, match="requires --expected-token") as caught:
+        manager.stop("worker", keep_slot=True)
+    message = stop_refusal_message(
+        caught.value, prefix="agentctl", registry=str(manager.registry),
+        herdr_bin="herdr")
+    assert "--expected-token=sha256:" in message and "--keep-slot" in message
+    marker = next(w.split("=", 1)[1] for w in shlex.split(message)
+                  if w.startswith("--expected-token="))
+    result = manager.stop("worker", expected_token=marker, keep_slot=True)
+    assert result["managed_dead"] is True and result["pane_closed"] is True
+    assert result["slot_kept"]["awaiting"] == "coordinator"  # type: ignore[index]
+    assert _calls(tmp_path) == ""
+
+
+def test_unknown_native_status_prints_exact_dead_native_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "blocked")
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    record = manager._load("worker")
+    assert record.pane_id
+    fake.infos[record.pane_id] = replace(
+        fake.infos[record.pane_id], agent=None, status="unknown",
+        session_agent=None, session_value=None)
+
+    def gone(name: str) -> str:
+        raise HerdrUnavailable('agent get: {"error":{"code":"agent_not_found"}}')
+
+    monkeypatch.setattr(fake, "agent_pane", gone)
+    status = manager.status("worker")
+    assert status["agent_status"] == "unknown"
+    recovery = status["dead_native_recovery"]
+    # Printed output redaction leaves the marker and digest copyable.
+    shown = redact_token_values(status)
+    assert isinstance(shown, dict) and shown["dead_native_recovery"] == recovery
+    assert isinstance(recovery, dict)
+    raw = (manager._directory("worker") / "agent.json").read_bytes()
+    assert recovery["expected_record_sha256"] == hashlib.sha256(raw).hexdigest()
+    argv = shlex.split(str(recovery["command"]))
+    assert argv[:2] == ["agentctl", f"--registry={manager.registry}"]
+    assert "--retire-dead-native" in argv and "--keep-slot" in argv
+    # The printed path works; honestly, it closes no pane.
+    result = manager.stop(
+        "worker", retire_dead_native=True, keep_slot=True,
+        expected_token=str(recovery["expected_token"]),
+        expected_record_sha256=str(recovery["expected_record_sha256"]))
+    assert result["retired_dead_native"] is True
+    assert result["pane_closed"] is False
+    assert fake.presentations != []
+    archive = Path(str(result["archive"]))
+    assert (archive / "agent.json").read_bytes() == raw
+    assert json.loads((archive / "stop.json").read_text())["slot_kept"]["kept"] is True
+    assert _calls(tmp_path) == ""
+
+
+def test_keep_slot_mismatched_identity_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "blocked")
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    record = manager._load("worker")
+    assert record.pane_id
+    fake.infos[record.pane_id] = replace(
+        fake.infos[record.pane_id], session_value="someone-else")
+    with pytest.raises(AgentDeliveryError):
+        manager.stop("worker", keep_slot=True)
+    assert fake.closed == []
+    assert manager._load("worker").lifecycle == "running"
+
+
+def test_keep_slot_refuses_non_interactive_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    record = manager._load("worker")
+    record.adapter = "turn-runner"
+    manager._save(record)
+    sessions = Sessions(cast(HerdrClient, fake), manager.registry)
+    with pytest.raises(AgentDeliveryError, match="only to interactive"):
+        sessions.stop("worker", keep_slot=True)

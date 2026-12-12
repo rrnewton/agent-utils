@@ -436,6 +436,8 @@ def parser() -> argparse.ArgumentParser:
         help="exact lowercase 64-hex SHA-256 of raw agent.json bytes; requires --recover-legacy-adoption, --retire-dead-adoption, or --retire-dead-native")
     stop.add_argument("--discard-queued-input", action="store_true",
         help="discard the harness's queued UI inputs that closing the pane would drop without replay (only when the human or coordinator confirms each is stale; what was discarded is recorded in the stop report) (#2045)")
+    stop.add_argument("--keep-slot", action="store_true",
+        help="retire the harness and its recorded pane while keeping its wrkslots slot untouched, awaiting a coordinator decision: wrkslots is not consulted at all (no slot-blockers judgement, no removal), so a handed-off, released, dirty, or successor-held slot does not refuse the stop; every agentctl identity, sibling-pane, and queued-input guard still applies, there is no idle check (a working lane can be closed and its undelivered prompts are stranded-cancelled as in any stop), and later wrkslots removal judges the slot by its own rules (interactive records holding a slot only) (#3000)")
     attach_self = command("attach-self",
         "Show the agentcloud session this process runs in through its viewer in a Herdr tab and "
         "register it (Rust edition only; this edition refuses).",
@@ -1003,6 +1005,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 retire_dead_native=args.retire_dead_native,
                 expected_record_sha256=args.expected_record_sha256,
                 discard_queued_input=args.discard_queued_input,
+                keep_slot=args.keep_slot,
             )
         elif args.command in ("reset", "repair"):
             result = sessions.runtime_operation(name, args.command)

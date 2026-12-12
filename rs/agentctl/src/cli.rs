@@ -2114,6 +2114,9 @@ struct Stop {
     /// Discard the harness's queued UI inputs that closing the pane would drop without replay (only when the human or coordinator confirms each is stale; what was discarded is recorded in the stop report) (#2045)
     #[arg(long)]
     discard_queued_input: bool,
+    /// Retire the harness and its recorded pane while keeping its wrkslots slot untouched, awaiting a coordinator decision: wrkslots is not consulted at all (no slot-blockers judgement, no removal), so a handed-off, released, dirty, or successor-held slot does not refuse the stop; every agentctl identity, sibling-pane, and queued-input guard still applies, there is no idle check (a working lane can be closed and its undelivered prompts are stranded-cancelled as in any stop), and later wrkslots removal judges the slot by its own rules (interactive records holding a slot only) (#3000)
+    #[arg(long)]
+    keep_slot: bool,
 }
 
 #[derive(Args)]
@@ -7567,6 +7570,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     expected_record_sha256: value.expected_record_sha256,
                     skip_cloud_halt: value.skip_cloud_halt,
                     discard_queued_input: value.discard_queued_input,
+                    keep_slot: value.keep_slot,
                 },
             );
             match stopped {

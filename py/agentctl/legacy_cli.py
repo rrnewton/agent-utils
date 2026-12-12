@@ -90,6 +90,8 @@ def _parser() -> argparse.ArgumentParser:
         help="stop only: archive a running adopted record whose pinned harness is dead, without querying Herdr; requires token and raw digest")
     parser.add_argument("--expected-record-sha256",
         help="stop only: exact lowercase 64-hex SHA-256 of raw agent.json; requires an adoption recovery selector")
+    parser.add_argument("--keep-slot", action="store_true",
+        help="stop only: retire the harness and its recorded pane while keeping its wrkslots slot untouched, awaiting a coordinator decision; wrkslots is not consulted, every agentctl guard still applies, no idle check (#3000)")
     parser.add_argument("--ready-timeout", type=_ascii_float, default=900.0)
     parser.add_argument("--working-timeout", type=_ascii_float, default=30.0)
     parser.add_argument("--max-attempts", type=_bounded_uint, default=3)
@@ -108,7 +110,7 @@ def _managed(args: argparse.Namespace, client: HerdrClient) -> int:
     command = args.command
     if command != "stop" and (
         args.expected_token is not None or args.recover_legacy_adoption or args.retire_dead_adoption or args.retire_dead_native
-        or args.expected_record_sha256 is not None
+        or args.expected_record_sha256 is not None or args.keep_slot
     ):
         raise ValueError("legacy recovery options are valid only with stop")
     goal_command: list[str] | None = None
@@ -164,6 +166,7 @@ def _managed(args: argparse.Namespace, client: HerdrClient) -> int:
             retire_dead_adoption=args.retire_dead_adoption,
             retire_dead_native=args.retire_dead_native,
             expected_record_sha256=args.expected_record_sha256,
+            keep_slot=args.keep_slot,
         )
     elif command == "list":
         if args.text or args.name:

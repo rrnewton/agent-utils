@@ -51,6 +51,8 @@ def stop_refusal_message(
             "--expected-token=" + token_marker(action.token),
             "--expected-record-sha256=" + action.record_sha256,
         ])
+        if action.keep_slot:
+            argv.append("--keep-slot")
     elif (action.command in ("stop", "revive") and action.name and action.token
             and "\0" not in action.name and "\0" not in action.token):
         argv.extend([action.command, action.name, "--expected-token=" + token_marker(action.token)])
@@ -59,6 +61,8 @@ def stop_refusal_message(
                 "--recover-legacy-adoption",
                 "--expected-record-sha256=" + action.record_sha256,
             ])
+        if action.command == "stop" and action.keep_slot:
+            argv.append("--keep-slot")
     else:
         # Rename and move have no generation assertion in their CLI. A delayed
         # printed command could otherwise operate on a later replacement.

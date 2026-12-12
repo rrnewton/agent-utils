@@ -89,6 +89,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
 | Boxed launch (`--slot`, userns) | none | none | supported | none | n/a |
+| Stop keeping the slot (`--keep-slot`, #3000) | supported | supported | supported | supported | none (refuses by name) |
 | Send from a slot box (host relay, #2935) | supported | supported | supported | supported | supported |
 | Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
 | No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude only) |
@@ -1119,6 +1120,18 @@ sender header (#609 sender-header-mandatory;
   (`muse skills install`), with its receipt checked.
 - **Unknown TUI**: none — there is no known skill directory, and the
   install refuses the harness by name.
+
+### Stop keeping the slot (`--keep-slot`, #3000)
+
+Harness-agnostic and in both editions: `agentctl stop NAME --keep-slot`
+retires an interactive record's harness and recorded pane without
+consulting wrkslots, recording the slot awaiting a coordinator decision
+(`rs/agentctl/src/subagents.rs`, `py/agentctl/subagents.py`). The guards
+are record and pane identity, never a harness screen, except the queued
+UI input refusal each harness already has. Headless, turn-runner, and
+cloud stops never consulted wrkslots, so the flag refuses there by name
+rather than no-opping. An unknown native's single-agent status prints
+the exact dead-native command in both editions.
 
 ### Boxed launch (`--slot`, userns)
 

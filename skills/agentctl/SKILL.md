@@ -208,6 +208,17 @@ doing anything. Never resubmit a possibly-submitted prompt automatically.
 
 `agentctl stop NAME` retires only the exact owned runtime after identity checks.
 Do not remove registry files or panes by hand to work around a refusal.
+For a slotted lane whose slot must stay (handed to a successor, released, or
+still holding work), `agentctl stop NAME --keep-slot` (#3000) closes the
+recorded pane without consulting wrkslots at all and records the slot
+awaiting a coordinator decision; every identity, sibling-pane, and
+queued-input guard still applies, there is no idle check, and later
+`wrkslots remove` judges the slot by its own rules. A pane returned to its
+idle shell refuses with the exact `--expected-token=sha256:... --keep-slot`
+retry printed; an unknown native's `agentctl status NAME` prints
+`dead_native_recovery` with the marker, the raw record digest, and the whole
+`--retire-dead-native ... --keep-slot` command (it archives and closes no
+pane). The user guide's "Keep the slot" section is the exact sequence.
 
 ## Per-harness support differs; check the matrix
 

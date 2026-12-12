@@ -3842,6 +3842,66 @@ around capture. It closes only the recorded pane. A moved pane, sibling pane,
 replacement process, capture failure, or changed registry generation refuses
 before close or archive.
 
+### Keep the slot: the coordinator teardown sequence (#3000)
+
+A lane that holds a wrkslots slot stops by default only when
+`wrkslots slot-blockers` judges the slot removable, and the slot is then
+removed after the lane retires. That coupling has no answer for a slot
+that must stay — handed to a successor, still holding work to land, or
+released (a RELEASED slot still reads `no-handoff` to the blocker
+collector, which tests only the structured `finish` handoff, not the
+`write-handoff` sidecar `release` binds to) — and a still-open pane is
+itself `live-processes` in its own slot. `agentctl stop NAME --keep-slot`
+is the coordinator's explicit assertion that the slot stays: wrkslots is
+not consulted at all, the recorded pane closes (an adopted record only
+unregisters, as always), and the slot is recorded
+awaiting a coordinator decision in the stop result and the archived
+`stop.json` (`slot_kept`), beside the archived `agent.json` that already
+carries the slot and its project. Wrkslots' own active record is not
+rewritten; its owner identity stays, dead or released.
+
+The exact sequence, per case:
+
+```sh
+# 1. Live, handed-off, released, dirty, or successor-held slot.
+#    Read the handoff first when there is one; then retire the lane only.
+wrkslots read-handoff SLOT --coordinator-pid PID   # when a handoff exists
+agentctl stop NAME --keep-slot
+#    Only when the slot itself should go, and no successor uses it:
+wrkslots remove SLOT --coordinator-pid PID --expected-generation N
+
+# 2. The harness exited and its pane sits at the idle shell. The command
+#    above refuses asking for a token and prints the exact retry:
+agentctl stop NAME --expected-token=sha256:<12 hex> --keep-slot
+
+# 3. Status is unknown. One agent's status prints dead_native_recovery:
+#    the token marker, the raw agent.json SHA-256, and this whole command.
+agentctl status NAME
+agentctl --registry=REGISTRY stop NAME --retire-dead-native \
+  --expected-token=sha256:<12 hex> --expected-record-sha256=<64 hex> --keep-slot
+```
+
+Case 3 succeeds only when Herdr reports the agent gone or the
+previous-boot proof holds; it archives the pinned record bytes and
+closes no pane. Any record rewrite after the status invalidates the
+digest, so rerun `status` rather than editing the command. An unknown or
+mismatched agent still present in the pane refuses identity as before:
+no flag closes a pane agentctl cannot prove it owns.
+
+`--keep-slot` bypasses only the slot judgement. Every agentctl guard
+still applies: record generation, pending move, coordinator handover,
+moved, sibling, or human panes, workspace and identity rechecks, and
+queued UI input (unless `--discard-queued-input`). Only the recorded
+pane closes — identity is the record's pane, never the shared slot
+directory — so a successor working in the same slot is untouched. There
+is no idle check, as in any stop: a working lane can be closed, and its
+undelivered prompts are stranded-cancelled with a coordinator notice,
+never silently lost or replayed. The flag refuses by name for an agent
+holding no slot and for non-interactive runtimes, whose stop never
+consulted wrkslots. Later removal is wrkslots' judgement by its own
+rules: a released slot can go once its handoff is read and it is unused;
+an unreleased slot still waits for a dead owner, its TTL, and liveness.
+
 An unavailable terminal server is not proof that an agent died. A lost terminal
 view is not proof that a headless runner stopped. Preserve the registry and
 inspect `status` when ownership checks refuse an operation.

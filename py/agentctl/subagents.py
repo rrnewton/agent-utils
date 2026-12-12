@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -5564,7 +5565,53 @@ class ManagedAgents:
         # checks it (#1023).
         if (drift := self._profile_drift(record)) is not None:
             result["profile_drift"] = drift
+        self._add_dead_native_recovery(record, result)
         return result
+
+    def _add_dead_native_recovery(
+        self, record: AgentRecord, result: dict[str, object],
+    ) -> None:
+        """Print the exact dead-native command for an unknown native (#3000).
+
+        ``--retire-dead-native`` demands a token marker and the raw
+        ``agent.json`` digest, and neither was printed anywhere a
+        coordinator could copy them from. A single agent's status now
+        carries both plus the whole command (``--keep-slot`` included
+        when the record holds a slot) whenever the probe could not
+        judge the agent. The command is not proof of death: it
+        re-proves Herdr reports the agent gone (or the previous-boot
+        proof) and refuses, closing nothing, when it cannot. Any
+        record rewrite after this status invalidates the digest, so
+        rerun status rather than editing the command.
+        """
+        if (result.get("agent_status") != "unknown" or result.get("move_pending")
+                or record.lifecycle not in ("running", "launch_failed")
+                or record.mode != "interactive" or record.backend != "herdr"
+                or record.adapter not in ("herdr", "herdr-pane", "herdr-relay")):
+            return
+        try:
+            content = (self._directory(record.name) / "agent.json").read_bytes()
+            if self._load(record.name).token != record.token:
+                return
+        except (OSError, HerdrRunError):
+            return
+        marker = token_marker(record.token)
+        digest = hashlib.sha256(content).hexdigest()
+        argv = [
+            "agentctl", f"--registry={os.path.abspath(self.registry)}",
+            "stop", record.name, "--retire-dead-native",
+            f"--expected-token={marker}", f"--expected-record-sha256={digest}",
+        ]
+        if record.slot:
+            argv.append("--keep-slot")
+        result["dead_native_recovery"] = {
+            "expected_token": marker,
+            "expected_record_sha256": digest,
+            "command": shlex.join(argv),
+            "note": ("succeeds only when Herdr reports the agent gone or the "
+                     "previous-boot proof holds; it archives the record and "
+                     "closes no pane"),
+        }
 
     def _pending_expiry(self) -> float:
         """The registry's pending bound in seconds (#2874)."""
@@ -6912,6 +6959,7 @@ class ManagedAgents:
                 # The missing-session flag belongs to a single status,
                 # not to fleet rows (the Rust list omits it too) (#948).
                 row.pop("native_session_missing", None)
+                row.pop("dead_native_recovery", None)
                 if row.get("probe_error") == probe_timeout_message(timeout):
                     row["probe_timed_out"] = True
                 elif time.monotonic() > deadline and row.get("probe_error") is None:
@@ -8620,8 +8668,10 @@ class ManagedAgents:
         record: AgentRecord,
         judgement: tuple[str, str, str, int] | None,
         result: dict[str, object],
+        *,
+        keep_slot: bool = False,
     ) -> dict[str, object]:
-        """Remove the retired lane's slot (#2945 Slice 2).
+        """Remove the retired lane's slot, or record it kept (#2945, #3000).
 
         Runs only after the lane's own retirement succeeded and the
         pre-stop judgement found no blockers. A removal refusal is
@@ -8630,6 +8680,38 @@ class ManagedAgents:
         silently leaving its slot behind.
         """
 
+        if keep_slot:
+            # The existing records carry this, with no parallel state:
+            # the archived agent.json keeps slot/slot_project/cwd, the
+            # archive's stop.json records the slot awaiting a
+            # coordinator decision, and wrkslots' own active record is
+            # untouched (its owner identity stays, dead or released;
+            # agentctl never rewrites it to "unowned").
+            assert record.slot
+            kept: dict[str, object] = {
+                "slot": record.slot,
+                "project": record.slot_project or discovered_slot_project(record.cwd),
+                "kept": True,
+                "awaiting": "coordinator",
+            }
+            archive = Path(str(result["archive"]))
+            stop_record = archive / "stop.json"
+            try:
+                existing = (json.loads(stop_record.read_text(encoding="utf-8"))
+                            if stop_record.exists() else {})
+                if not isinstance(existing, dict):
+                    raise ValueError("archived stop.json is not an object")
+                existing.setdefault("stopped_at", time.time())
+                existing["slot_kept"] = kept
+                agent._atomic_json(str(stop_record), existing)
+            except (OSError, ValueError, HerdrRunError) as exc:
+                raise AgentDeliveryError(
+                    f"agent {record.name!r} retired and its wrkslots slot "
+                    f"{record.slot!r} was kept untouched, but recording that "
+                    f"in the archived stop.json failed: {exc}"
+                ) from exc
+            result["slot_kept"] = kept
+            return result
         if judgement is None:
             return result
         slot, project, executable, generation = judgement
@@ -8665,6 +8747,7 @@ class ManagedAgents:
         retire_dead_adoption: bool = False,
         retire_dead_native: bool = False,
         discard_queued_input: bool = False,
+        keep_slot: bool = False,
     ) -> dict[str, object]:
         """Retire one exact registered generation or recover an adopted runtime."""
         return self._stop(
@@ -8676,6 +8759,7 @@ class ManagedAgents:
             retire_dead_adoption=retire_dead_adoption,
             retire_dead_native=retire_dead_native,
             discard_queued_input=discard_queued_input,
+            keep_slot=keep_slot,
         )
 
     def _stop(
@@ -8686,6 +8770,36 @@ class ManagedAgents:
         retire_dead_adoption: bool = False,
         retire_dead_native: bool = False,
         discard_queued_input: bool = False,
+        keep_slot: bool = False,
+    ) -> dict[str, object]:
+        try:
+            return self._stop_locked(
+                name, expected_token=expected_token,
+                recover_legacy_adoption=recover_legacy_adoption,
+                expected_record_sha256=expected_record_sha256,
+                expected_token_explicit=expected_token_explicit,
+                retire_dead_adoption=retire_dead_adoption,
+                retire_dead_native=retire_dead_native,
+                discard_queued_input=discard_queued_input,
+                keep_slot=keep_slot,
+            )
+        except HerdrRunError as exc:
+            # A printed retry must not drop --keep-slot and re-hit the
+            # slot gate the caller explicitly set aside (#3000).
+            if keep_slot and exc.recovery_action is not None \
+                    and exc.recovery_action.command in ("stop", "retire-dead-adoption"):
+                exc.recovery_action = replace(exc.recovery_action, keep_slot=True)
+            raise
+
+    def _stop_locked(
+        self, name: str, *, expected_token: str | None,
+        recover_legacy_adoption: bool,
+        expected_record_sha256: str | None,
+        expected_token_explicit: bool,
+        retire_dead_adoption: bool = False,
+        retire_dead_native: bool = False,
+        discard_queued_input: bool = False,
+        keep_slot: bool = False,
     ) -> dict[str, object]:
         """Close only the owned single-pane tab and archive the complete record/queue.
 
@@ -8735,7 +8849,19 @@ class ManagedAgents:
                 raise _with_recovery(AgentDeliveryError(
                     f"refusing to stop {name!r}: move is incomplete"
                 ), RecoveryAction("move", name=name, token=record.token))
-            slot_judgement = self._assert_slot_retireable(record)
+            if keep_slot and not record.slot:
+                raise AgentDeliveryError(
+                    f"--keep-slot applies only to an agent that holds a wrkslots "
+                    f"slot; {name!r} holds none"
+                )
+            # --keep-slot (#3000) is the coordinator's explicit assertion
+            # that the slot stays, so wrkslots is not consulted at all:
+            # no slot-blockers judgement (which counts this lane's own
+            # pane as live-processes, tests only the structured finish
+            # handoff so write-handoff+release still reads no-handoff,
+            # and hard-blocks a successor's branch-changed checkout) and
+            # no removal. Every agentctl guard below still applies.
+            slot_judgement = None if keep_slot else self._assert_slot_retireable(record)
             if retire_dead_native:
                 assert expected_token is not None and expected_record_sha256 is not None
                 return self._remove_slot_after_retire(
@@ -8743,7 +8869,7 @@ class ManagedAgents:
                     self._retire_dead_native(
                         record, expected_token=expected_token,
                         expected_record_sha256=expected_record_sha256,
-                    ),
+                    ), keep_slot=keep_slot,
                 )
             if retire_dead_adoption:
                 assert expected_token is not None and expected_record_sha256 is not None
@@ -8752,7 +8878,7 @@ class ManagedAgents:
                     self._retire_dead_adoption(
                         record, expected_token=expected_token,
                         expected_record_sha256=expected_record_sha256,
-                    ),
+                    ), keep_slot=keep_slot,
                 )
             if recover_legacy_adoption:
                 return self._remove_slot_after_retire(
@@ -8761,7 +8887,7 @@ class ManagedAgents:
                         record, expected_token=expected_token,
                         expected_record_sha256=expected_record_sha256,
                         expected_token_explicit=expected_token_explicit,
-                    ),
+                    ), keep_slot=keep_slot,
                 )
             if expected_record_sha256 is not None:
                 raise AgentDeliveryError(
@@ -8775,7 +8901,7 @@ class ManagedAgents:
                         record, expected_token=expected_token,
                         expected_token_explicit=expected_token_explicit,
                         discard_queued_input=discard_queued_input,
-                    ),
+                    ), keep_slot=keep_slot,
                 )
             except HerdrRunError as exc:
                 if recovery is not None and exc.recovery_action is None:

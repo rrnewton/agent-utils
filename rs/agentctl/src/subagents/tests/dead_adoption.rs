@@ -578,6 +578,7 @@ fn dead_adoption_advice_is_captured_before_the_first_failing_runtime_probe() {
             name: "foreign".to_owned(),
             token: record.token.clone(),
             record_sha256: assertions.expected_record_sha256.clone().unwrap(),
+            keep_slot: false,
         }
     );
     assert_eq!(client.rpc_calls.load(Ordering::Relaxed), 1);

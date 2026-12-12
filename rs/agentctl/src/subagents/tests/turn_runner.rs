@@ -192,6 +192,7 @@ fn absent_runner_without_a_token_names_the_generation_bound_retry() {
             token: worker.token.clone(),
             record_sha256: None,
             skip_cloud_halt: false,
+            keep_slot: false,
         }
     );
     assert_eq!(worker.record(), before);

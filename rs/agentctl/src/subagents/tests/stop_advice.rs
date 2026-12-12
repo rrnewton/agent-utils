@@ -5,6 +5,7 @@ fn retry_options(recovery: &RecoveryAction) -> StopOptions {
         token,
         record_sha256,
         skip_cloud_halt,
+        keep_slot,
         ..
     } = recovery
     else {
@@ -18,6 +19,7 @@ fn retry_options(recovery: &RecoveryAction) -> StopOptions {
         expected_record_sha256: record_sha256.clone(),
         skip_cloud_halt: *skip_cloud_halt,
         discard_queued_input: false,
+        keep_slot: *keep_slot,
     }
 }
 
@@ -40,6 +42,7 @@ fn managed_dead_advice_is_bound_to_the_original_generation_and_can_be_executed()
             token: token.clone(),
             record_sha256: None,
             skip_cloud_halt: false,
+            keep_slot: false,
         }
     );
     assert_eq!(fs::read(&path).unwrap(), original);
@@ -150,6 +153,7 @@ fn legacy_advice_captures_exact_bytes_and_its_retry_preserves_the_foreign_runtim
             token,
             record_sha256: Some(digest.clone()),
             skip_cloud_halt: false,
+            keep_slot: false,
         }
     );
     assert_eq!(fs::read(&path).unwrap(), original);

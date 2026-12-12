@@ -20,6 +20,8 @@ pub enum RecoveryAction {
         record_sha256: Option<String>,
         /// Preserve the caller's request to retire an agentcloud viewer without halting.
         skip_cloud_halt: bool,
+        /// Preserve the caller's --keep-slot assertion (#3000).
+        keep_slot: bool,
     },
     /// Archive the captured adopted generation after independently proving its harness dead.
     RetireDeadAdoption {
@@ -29,6 +31,8 @@ pub enum RecoveryAction {
         token: String,
         /// SHA-256 of the original raw record bytes.
         record_sha256: String,
+        /// Preserve the caller's --keep-slot assertion (#3000).
+        keep_slot: bool,
     },
     /// Archive the captured native generation after Herdr reports its agent gone.
     RetireDeadNative {
@@ -38,6 +42,8 @@ pub enum RecoveryAction {
         token: String,
         /// SHA-256 of the original raw record bytes.
         record_sha256: String,
+        /// Preserve the caller's --keep-slot assertion (#3000).
+        keep_slot: bool,
     },
     /// Inspect the rename that reserves both names; its CLI cannot assert this token.
     Rename {
@@ -77,6 +83,20 @@ impl RecoveryAction {
         }
     }
 
+    /// A printed retry must not drop --keep-slot and re-hit the slot gate
+    /// the caller explicitly set aside (#3000).
+    pub(super) fn with_keep_slot(mut self, keep_slot: bool) -> Self {
+        if keep_slot {
+            match &mut self {
+                Self::Stop { keep_slot, .. }
+                | Self::RetireDeadAdoption { keep_slot, .. }
+                | Self::RetireDeadNative { keep_slot, .. } => *keep_slot = true,
+                _ => {}
+            }
+        }
+        self
+    }
+
     pub(super) fn for_assertions(self, options: &StopOptions) -> Self {
         if !self.valid_retirement_authority() {
             return Self::Doctor;
@@ -113,6 +133,7 @@ impl RecoveryAction {
                 token,
                 record_sha256,
                 skip_cloud_halt,
+                keep_slot,
             } => {
                 let mut arguments = vec![
                     "stop".to_owned(),
@@ -126,30 +147,47 @@ impl RecoveryAction {
                 if *skip_cloud_halt {
                     arguments.push("--skip-cloud-halt".to_owned());
                 }
+                if *keep_slot {
+                    arguments.push("--keep-slot".to_owned());
+                }
                 arguments
             }
             Self::RetireDeadAdoption {
                 name,
                 token,
                 record_sha256,
-            } => vec![
-                "stop".to_owned(),
-                name.clone(),
-                "--retire-dead-adoption".to_owned(),
-                format!("--expected-token={}", super::token_marker(token)),
-                format!("--expected-record-sha256={record_sha256}"),
-            ],
+                keep_slot,
+            } => {
+                let mut arguments = vec![
+                    "stop".to_owned(),
+                    name.clone(),
+                    "--retire-dead-adoption".to_owned(),
+                    format!("--expected-token={}", super::token_marker(token)),
+                    format!("--expected-record-sha256={record_sha256}"),
+                ];
+                if *keep_slot {
+                    arguments.push("--keep-slot".to_owned());
+                }
+                arguments
+            }
             Self::RetireDeadNative {
                 name,
                 token,
                 record_sha256,
-            } => vec![
-                "stop".to_owned(),
-                name.clone(),
-                "--retire-dead-native".to_owned(),
-                format!("--expected-token={}", super::token_marker(token)),
-                format!("--expected-record-sha256={record_sha256}"),
-            ],
+                keep_slot,
+            } => {
+                let mut arguments = vec![
+                    "stop".to_owned(),
+                    name.clone(),
+                    "--retire-dead-native".to_owned(),
+                    format!("--expected-token={}", super::token_marker(token)),
+                    format!("--expected-record-sha256={record_sha256}"),
+                ];
+                if *keep_slot {
+                    arguments.push("--keep-slot".to_owned());
+                }
+                arguments
+            }
             Self::Rename { .. } | Self::Move { .. } => vec!["doctor".to_owned()],
             Self::Revive { name, token } => vec![
                 "revive".to_owned(),
@@ -165,11 +203,13 @@ impl RecoveryAction {
                 name,
                 token,
                 record_sha256,
+                ..
             }
             | Self::RetireDeadNative {
                 name,
                 token,
                 record_sha256,
+                ..
             } => {
                 super::name_pattern(name)
                     && !token.is_empty()
@@ -275,7 +315,7 @@ pub(crate) fn stop_reason(error: &impl std::fmt::Display) -> String {
     }
 }
 
-fn shell_word(value: &str) -> String {
+pub(super) fn shell_word(value: &str) -> String {
     if !value.is_empty()
         && value
             .bytes()
@@ -303,6 +343,7 @@ mod tests {
             token: "-generation".to_owned(),
             record_sha256: Some(digest.clone()),
             skip_cloud_halt: true,
+            keep_slot: false,
         };
         assert_eq!(
             context.command(&recovery),
@@ -359,6 +400,7 @@ mod tests {
             token: "original".to_owned(),
             record_sha256: Some(digest.clone()),
             skip_cloud_halt: false,
+            keep_slot: false,
         };
         assert_eq!(
             recovery.clone().for_assertions(&StopOptions {
@@ -369,6 +411,7 @@ mod tests {
                 expected_record_sha256: Some(digest),
                 skip_cloud_halt: false,
                 discard_queued_input: false,
+                keep_slot: false,
             }),
             recovery
         );
@@ -381,6 +424,7 @@ mod tests {
                 expected_record_sha256: Some("b".repeat(64)),
                 skip_cloud_halt: false,
                 discard_queued_input: false,
+                keep_slot: false,
             }),
             RecoveryAction::Doctor
         );
@@ -393,6 +437,7 @@ mod tests {
             name: "foreign".to_owned(),
             token: "-generation".to_owned(),
             record_sha256: digest.clone(),
+            keep_slot: false,
         };
         let context = StopContext::new(Path::new("/work/registry"), Path::new("literal-herdr"));
         assert_eq!(
@@ -450,6 +495,7 @@ mod tests {
                 name: name.to_owned(),
                 token,
                 record_sha256: digest,
+                keep_slot: false,
             };
             assert_eq!(
                 context.command(&action),

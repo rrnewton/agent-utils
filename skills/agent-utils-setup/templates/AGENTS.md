@@ -59,8 +59,9 @@ call runs in (check with `ps -o pid,comm -p $PPID`).
    unless it needs delivery proof in that turn, so its turn never blocks on you and its harness
    cannot leave a backgrounded send counted as running (#2045 agentctl-muse-phantom-background-send).
 4. When it reports done: verify the work, `$WS read-handoff <slot> --coordinator-pid <pid>`,
-   `$AU/agentctl stop <name>`, then `$WS remove <slot> --coordinator-pid <pid>
-   --expected-generation <n>`.
+   `$AU/agentctl stop <name> --keep-slot` (keeps the slot untouched and
+   consults wrkslots not at all, #3000), then, when no successor uses it,
+   `$WS remove <slot> --coordinator-pid <pid> --expected-generation <n>`.
 
 Slot protocol for the brief ({{SLOT_PROTOCOL_MODE}}):
 

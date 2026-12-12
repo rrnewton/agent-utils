@@ -7742,6 +7742,9 @@ pub struct StopOptions {
     /// Explicitly discard the harness's queued UI inputs that closing the
     /// pane would drop (#2045); recorded in the stop report.
     pub discard_queued_input: bool,
+    /// Retire the lane while keeping its wrkslots slot untouched, awaiting a
+    /// coordinator decision: wrkslots is not consulted at all (#3000).
+    pub keep_slot: bool,
 }
 
 /// Non-reversible marker for a record token in printed output (#2743): the
@@ -13923,6 +13926,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             token: record.token.clone(),
             record_sha256: Some(format!("{:x}", Sha256::digest(&snapshot.content))),
             skip_cloud_halt: false,
+            keep_slot: false,
         }))
     }
 
@@ -14254,7 +14258,67 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if let Some(drift) = self.profile_drift(&record) {
             result["profile_drift"] = drift;
         }
+        self.add_dead_native_recovery(&record, &mut result);
         Ok(result)
+    }
+
+    /// Print the exact dead-native command for an unknown native (#3000).
+    ///
+    /// `--retire-dead-native` demands a token marker and the raw
+    /// `agent.json` digest, and neither was printed anywhere a coordinator
+    /// could copy them from. A single agent's status now carries both plus
+    /// the whole command (`--keep-slot` included when the record holds a
+    /// slot) whenever the probe could not judge the agent. The command is
+    /// not proof of death: it re-proves Herdr reports the agent gone (or
+    /// the previous-boot proof) and refuses, closing nothing, when it
+    /// cannot. Any record rewrite after this status invalidates the
+    /// digest, so rerun status rather than editing the command.
+    fn add_dead_native_recovery(&self, record: &AgentRecord, result: &mut Value) {
+        if result["agent_status"].as_str() != Some("unknown")
+            || result["move_pending"] == json!(true)
+            || Self::dead_native_anchor(record).is_err()
+        {
+            return;
+        }
+        let Ok(directory) = self.directory(&record.name) else {
+            return;
+        };
+        let Ok(content) = fs::read(directory.join("agent.json")) else {
+            return;
+        };
+        if !self
+            .load(&record.name)
+            .is_ok_and(|now| now.token == record.token)
+        {
+            return;
+        }
+        let marker = token_marker(&record.token);
+        let digest = format!("{:x}", Sha256::digest(&content));
+        let registry = if self.registry.is_absolute() {
+            self.registry.clone()
+        } else {
+            std::env::current_dir()
+                .map(|directory| directory.join(&self.registry))
+                .unwrap_or_else(|_| self.registry.clone())
+        };
+        let mut argv = vec![
+            "agentctl".to_owned(),
+            format!("--registry={}", registry.display()),
+            "stop".to_owned(),
+            record.name.clone(),
+            "--retire-dead-native".to_owned(),
+            format!("--expected-token={marker}"),
+            format!("--expected-record-sha256={digest}"),
+        ];
+        if record.slot.as_deref().is_some_and(|slot| !slot.is_empty()) {
+            argv.push("--keep-slot".to_owned());
+        }
+        result["dead_native_recovery"] = json!({
+            "expected_token": marker,
+            "expected_record_sha256": digest,
+            "command": argv.iter().map(|word| stop_advice::shell_word(word)).collect::<Vec<_>>().join(" "),
+            "note": "succeeds only when Herdr reports the agent gone or the previous-boot proof holds; it archives the record and closes no pane",
+        });
     }
 
     fn status_record_listed_showing(
@@ -20455,6 +20519,7 @@ its drain would also type, so it was not queued",
             name: record.name.clone(),
             token: record.token.clone(),
             record_sha256: format!("{:x}", Sha256::digest(&initial.content)),
+            keep_slot: false,
         }))
     }
 
@@ -20643,6 +20708,7 @@ its drain would also type, so it was not queued",
                 token: record.token.clone(),
                 record_sha256: None,
                 skip_cloud_halt: options.skip_cloud_halt,
+                keep_slot: false,
             };
         }
         self.retire_managed_dead_locked_with(
@@ -20992,7 +21058,50 @@ its drain would also type, so it was not queued",
         lane: &str,
         judgement: Option<(String, PathBuf, PathBuf, i64)>,
         mut result: Value,
+        kept_slot: Option<Value>,
     ) -> Result<Value> {
+        if let Some(kept) = kept_slot {
+            // The existing records carry this, with no parallel state: the
+            // archived agent.json keeps slot/slot_project/cwd, the archive's
+            // stop.json records the slot awaiting a coordinator decision,
+            // and wrkslots' own active record is untouched (its owner
+            // identity stays, dead or released; agentctl never rewrites it
+            // to "unowned").
+            let slot = kept["slot"].as_str().unwrap_or_default().to_owned();
+            let archive = PathBuf::from(result["archive"].as_str().unwrap_or_default());
+            let stop_record = archive.join("stop.json");
+            let recorded = (|| -> Result<()> {
+                let mut existing = if stop_record.exists() {
+                    serde_json::from_slice::<Value>(
+                        &fs::read(&stop_record).map_err(|e| fail(e.to_string()))?,
+                    )
+                    .map_err(|error| fail(error.to_string()))
+                    .and_then(|value| {
+                        value
+                            .is_object()
+                            .then_some(value)
+                            .ok_or_else(|| fail("archived stop.json is not an object"))
+                    })?
+                } else {
+                    json!({})
+                };
+                if existing.get("stopped_at").is_none() {
+                    existing["stopped_at"] = json!(unix_seconds());
+                }
+                existing["slot_kept"] = kept.clone();
+                agent::atomic_json(&stop_record, &existing)?;
+                Ok(())
+            })();
+            if let Err(error) = recorded {
+                return Err(fail(format!(
+                    "agent {lane:?} retired and its wrkslots slot {slot:?} was kept \
+                     untouched, but recording that in the archived stop.json \
+                     failed: {error}"
+                )));
+            }
+            result["slot_kept"] = kept;
+            return Ok(result);
+        }
         let Some((slot, project, executable, generation)) = judgement else {
             return Ok(result);
         };
@@ -21091,7 +21200,9 @@ its drain would also type, so it was not queued",
         self.stop_with_options_inner(agent_name, &options, &mut recovery)
             .map_err(|error| StopFailure {
                 error: Box::new(error),
-                recovery: recovery.for_assertions(&options),
+                recovery: recovery
+                    .for_assertions(&options)
+                    .with_keep_slot(options.keep_slot),
             })
     }
 
@@ -21113,6 +21224,13 @@ its drain would also type, so it was not queued",
         {
             return Err(fail(
                 "--retire-dead-native excludes --retire-dead-adoption and --recover-legacy-adoption",
+            ));
+        }
+        if options.keep_slot
+            && (record.adapter == turn_runner::ADAPTER || record.is_headless() || record.is_cloud())
+        {
+            return Err(fail(
+                "--keep-slot applies only to interactive herdr or tmux records, whose stop the slot gate covers; this runtime's stop never consults wrkslots, so there is no slot judgement to set aside",
             ));
         }
         if record.adapter == turn_runner::ADAPTER {
@@ -21170,7 +21288,32 @@ its drain would also type, so it was not queued",
                 "refusing to stop {agent_name:?}: move is incomplete"
             )));
         }
-        let slot_judgement = self.assert_slot_retireable(&record)?;
+        if options.keep_slot && record.slot.as_deref().is_none_or(str::is_empty) {
+            return Err(fail(format!(
+                "--keep-slot applies only to an agent that holds a wrkslots slot; {agent_name:?} holds none"
+            )));
+        }
+        // --keep-slot (#3000) is the coordinator's explicit assertion that
+        // the slot stays, so wrkslots is not consulted at all: no
+        // slot-blockers judgement (which counts this lane's own pane as
+        // live-processes, tests only the structured finish handoff so
+        // write-handoff+release still reads no-handoff, and hard-blocks a
+        // successor's branch-changed checkout) and no removal. Every
+        // agentctl guard below still applies.
+        let kept_slot = options.keep_slot.then(|| {
+            json!({
+                "slot": record.slot,
+                "project": record.slot_project.clone().map(PathBuf::from)
+                    .or_else(|| discovered_slot_project(Path::new(&record.cwd))),
+                "kept": true,
+                "awaiting": "coordinator",
+            })
+        });
+        let slot_judgement = if options.keep_slot {
+            None
+        } else {
+            self.assert_slot_retireable(&record)?
+        };
         let retirement = if options.retire_dead_adoption || options.retire_dead_native {
             let pinned = self.pinned_agent_directory(agent_name)?;
             let queue = self.retirement_queue_locks(&pinned)?;
@@ -21190,14 +21333,14 @@ its drain would also type, so it was not queued",
                 .as_ref()
                 .expect("retirement pins and locks are held");
             let result = self.retire_dead_adoption_locked(&record, pinned, queue, options)?;
-            return self.remove_slot_after_retire(&record.name, slot_judgement, result);
+            return self.remove_slot_after_retire(&record.name, slot_judgement, result, kept_slot);
         }
         if options.retire_dead_native {
             let (pinned, queue) = retirement
                 .as_ref()
                 .expect("retirement pins and locks are held");
             let result = self.retire_dead_native_locked(&record, pinned, queue, options)?;
-            return self.remove_slot_after_retire(&record.name, slot_judgement, result);
+            return self.remove_slot_after_retire(&record.name, slot_judgement, result, kept_slot);
         }
         if options.recover_legacy_adoption {
             let pane_id = record
@@ -21207,7 +21350,7 @@ its drain would also type, so it was not queued",
             let _pane_lock = self.pane_lock(pane_id)?;
             let pinned = self.pinned_agent_directory(agent_name)?;
             let result = self.recover_legacy_adoption_locked(&record, &pinned, options)?;
-            return self.remove_slot_after_retire(&record.name, slot_judgement, result);
+            return self.remove_slot_after_retire(&record.name, slot_judgement, result, kept_slot);
         }
         if options.expected_record_sha256.is_some() {
             return Err(fail(
@@ -21234,7 +21377,12 @@ its drain would also type, so it was not queued",
                     if let Some((missing, detail)) = self.closed_foreign_target(&record) {
                         let result =
                             self.archive_closed_foreign(agent_name, record, missing, &detail)?;
-                        return self.remove_slot_after_retire(agent_name, slot_judgement, result);
+                        return self.remove_slot_after_retire(
+                            agent_name,
+                            slot_judgement,
+                            result,
+                            kept_slot,
+                        );
                     }
                 }
             }
@@ -21303,7 +21451,7 @@ its drain would also type, so it was not queued",
                 "tab_closed": false,
                 "runtime_preserved": true,
             });
-            return self.remove_slot_after_retire(agent_name, slot_judgement, result);
+            return self.remove_slot_after_retire(agent_name, slot_judgement, result, kept_slot);
         }
         let panes = self.client.panes()?;
         if record.is_owned_native()
@@ -21325,7 +21473,12 @@ its drain would also type, so it was not queued",
                 let pinned = self.pinned_agent_directory(agent_name)?;
                 let result =
                     self.retire_managed_dead_locked(&record, &pinned, options, recovery)?;
-                return self.remove_slot_after_retire(&record.name, slot_judgement, result);
+                return self.remove_slot_after_retire(
+                    &record.name,
+                    slot_judgement,
+                    result,
+                    kept_slot,
+                );
             }
         }
         if panes.iter().any(|pane| {
@@ -21426,7 +21579,7 @@ its drain would also type, so it was not queued",
         if !discarded_queued_input.is_empty() {
             stopped["discarded_queued_input"] = json!(discarded_queued_input);
         }
-        self.remove_slot_after_retire(&record.name, slot_judgement, stopped)
+        self.remove_slot_after_retire(&record.name, slot_judgement, stopped, kept_slot)
     }
 }
 
@@ -26187,6 +26340,307 @@ fi
         std::env::remove_var("FAKE_BLOCKERS");
     }
 
+    /// #3000 fixture: a slotted worker whose fake wrkslots logs every call
+    /// and serves one canned blocker verdict (never an environment variable,
+    /// so parallel tests cannot cross-talk).
+    fn keep_slot_fixture(blockers: &str) -> Fixture {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let bin = fixture.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("wrkslots");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s' '{}'\n",
+                fixture.root.join("fake-wrkslots.log").display(),
+                blockers
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut permissions = fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&script, permissions).unwrap();
+        }
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.slot = Some("slot-a".to_owned());
+        record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+        manager.save(&record).unwrap();
+        fixture
+    }
+
+    fn blocked_json(kinds: &[&str]) -> String {
+        let blockers: Vec<Value> = kinds
+            .iter()
+            .map(|kind| json!({"kind": kind, "detail": format!("{kind} detail")}))
+            .collect();
+        json!({"slot": "slot-a", "generation": 1, "removable": false, "blockers": blockers})
+            .to_string()
+    }
+
+    fn keep_options() -> StopOptions {
+        StopOptions {
+            keep_slot: true,
+            ..StopOptions::default()
+        }
+    }
+
+    fn fake_calls(fixture: &Fixture) -> String {
+        fs::read_to_string(fixture.root.join("fake-wrkslots.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn keep_slot_live_no_handoff_closes_pane_and_records_awaiting() {
+        let fixture = keep_slot_fixture(&blocked_json(&["live-processes", "no-handoff"]));
+        let manager = fixture.manager();
+        manager
+            .queue_identified("worker", "undelivered prompt", None, None, Some("keep-1"))
+            .unwrap();
+        // No idle check: a working lane can be closed, as in any stop.
+        *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+        let error = manager.stop("worker").unwrap_err();
+        assert!(error.to_string().contains("no-handoff"), "{error}");
+        let before = fake_calls(&fixture);
+        let stopped = manager.stop_with_options("worker", keep_options()).unwrap();
+        assert_eq!(stopped["pane_closed"], true);
+        assert_eq!(
+            stopped["slot_kept"],
+            json!({"slot": "slot-a", "project": fixture.root, "kept": true,
+                   "awaiting": "coordinator"})
+        );
+        assert!(stopped.get("slot_removal").is_none());
+        assert_eq!(fake_calls(&fixture), before);
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let stop_record = agent::read_private_json(&archive.join("stop.json")).unwrap();
+        assert_eq!(stop_record["slot_kept"], stopped["slot_kept"]);
+        let aside: Value = serde_json::from_str(
+            &fs::read_to_string(archive.join("queue/cancelled/keep-1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(aside["cancel_reason"], "stranded-archived");
+        // A repeat is a refusal, not a second close.
+        assert!(manager.stop_with_options("worker", keep_options()).is_err());
+    }
+
+    #[test]
+    fn keep_slot_successor_branch_and_dirty_bytes_untouched() {
+        let fixture = keep_slot_fixture(&blocked_json(&[
+            "branch-changed",
+            "dirty-checkout",
+            "live-processes",
+        ]));
+        let manager = fixture.manager();
+        // A successor pane in its own tab; identity is the record's pane,
+        // never the shared slot directory.
+        fixture.client.panes.lock().unwrap().push(Pane {
+            pane_id: "successor".to_owned(),
+            tab_id: "other-tab".to_owned(),
+            workspace_id: "workspace".to_owned(),
+        });
+        let slot = fixture.root.join("slot-a");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("HEAD"), "ref: refs/heads/successor\n").unwrap();
+        fs::write(slot.join("dirty.txt"), b"successor work\0bytes").unwrap();
+        assert!(manager
+            .stop("worker")
+            .unwrap_err()
+            .to_string()
+            .contains("branch-changed"));
+        let before = fake_calls(&fixture);
+        let stopped = manager.stop_with_options("worker", keep_options()).unwrap();
+        assert_eq!(stopped["slot_kept"]["slot"], "slot-a");
+        assert_eq!(fake_calls(&fixture), before);
+        assert_eq!(
+            fixture
+                .client
+                .panes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|pane| pane.pane_id.as_str())
+                .collect::<Vec<_>>(),
+            ["successor"]
+        );
+        assert_eq!(
+            fs::read(slot.join("HEAD")).unwrap(),
+            b"ref: refs/heads/successor\n"
+        );
+        assert_eq!(
+            fs::read(slot.join("dirty.txt")).unwrap(),
+            b"successor work\0bytes"
+        );
+    }
+
+    #[test]
+    fn keep_slot_released_still_refused_by_default_then_kept() {
+        // RELEASED after write-handoff+release still reads no-handoff:
+        // slot-blockers tests only the structured finish handoff, while
+        // write-handoff publishes a prose sidecar and release appends an
+        // event. --keep-slot is the named bypass; agentctl learns no
+        // second handoff rule.
+        let fixture = keep_slot_fixture(&blocked_json(&[
+            "no-handoff",
+            "branch-changed",
+            "live-processes",
+        ]));
+        let manager = fixture.manager();
+        let error = manager.stop("worker").unwrap_err().to_string();
+        assert!(
+            error.contains("no-handoff") && error.contains("branch-changed"),
+            "{error}"
+        );
+        assert_eq!(
+            manager.stop_with_options("worker", keep_options()).unwrap()["pane_closed"],
+            true
+        );
+    }
+
+    #[test]
+    fn keep_slot_refuses_no_slot_and_non_interactive_and_guards_hold() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        assert!(manager
+            .stop_with_options("worker", keep_options())
+            .unwrap_err()
+            .to_string()
+            .contains("holds none"));
+        let mut record = manager.load("worker").unwrap();
+        record.slot = Some("slot-a".to_owned());
+        record.adapter = "harness-wrapper".to_owned();
+        manager.save(&record).unwrap();
+        assert!(manager
+            .stop_with_options("worker", keep_options())
+            .unwrap_err()
+            .to_string()
+            .contains("only to interactive"));
+
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        let manager = fixture.manager();
+        fixture
+            .client
+            .panes
+            .lock()
+            .unwrap()
+            .push(Fake::pane("human"));
+        assert!(manager
+            .stop_with_options("worker", keep_options())
+            .unwrap_err()
+            .to_string()
+            .contains("pane ownership changed"));
+        fixture
+            .client
+            .panes
+            .lock()
+            .unwrap()
+            .retain(|pane| pane.pane_id != "human");
+        *fixture.client.bottom_screen.lock().unwrap() =
+            Some("Queued follow-up inputs\n  ↳ later\n".to_owned());
+        assert!(manager
+            .stop_with_options("worker", keep_options())
+            .unwrap_err()
+            .to_string()
+            .contains("queued"));
+        assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+        assert!(fixture.client.closed.lock().unwrap().is_empty());
+        assert_eq!(fake_calls(&fixture), "");
+    }
+
+    #[test]
+    fn keep_slot_managed_dead_retry_carries_flag_then_closes() {
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        fixture.client.started.store(false, Ordering::Relaxed);
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        let manager = fixture.manager();
+        let failure = manager
+            .advised_stop_with_options("worker", keep_options())
+            .unwrap_err();
+        assert!(
+            failure.to_string().contains("requires --expected-token"),
+            "{failure}"
+        );
+        let RecoveryAction::Stop {
+            token, keep_slot, ..
+        } = &failure.recovery
+        else {
+            panic!("expected stop recovery, got {:?}", failure.recovery);
+        };
+        assert!(*keep_slot);
+        let stopped = manager
+            .stop_with_options(
+                "worker",
+                StopOptions {
+                    expected_token: Some(token_marker(token)),
+                    keep_slot: true,
+                    ..StopOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stopped["managed_dead"], true);
+        assert_eq!(stopped["pane_closed"], true);
+        assert_eq!(stopped["slot_kept"]["awaiting"], "coordinator");
+        assert_eq!(fake_calls(&fixture), "");
+    }
+
+    #[test]
+    fn unknown_native_status_prints_exact_dead_native_command() {
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        fixture.client.started.store(false, Ordering::Relaxed);
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        fixture
+            .client
+            .agent_get_missing
+            .store(true, Ordering::Relaxed);
+        let manager = fixture.manager();
+        let status = manager.status("worker").unwrap();
+        assert_eq!(status["agent_status"], "unknown", "{status}");
+        let recovery = &status["dead_native_recovery"];
+        let raw = fs::read(fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+        assert_eq!(
+            recovery["expected_record_sha256"],
+            format!("{:x}", Sha256::digest(&raw))
+        );
+        let command = recovery["command"].as_str().unwrap();
+        assert!(command.contains("--retire-dead-native"), "{command}");
+        assert!(command.contains("--expected-token=sha256:"), "{command}");
+        assert!(command.ends_with("--keep-slot"), "{command}");
+        // The printed path works; honestly, it closes no pane.
+        let stopped = manager
+            .stop_with_options(
+                "worker",
+                StopOptions {
+                    expected_token: recovery["expected_token"].as_str().map(str::to_owned),
+                    expected_record_sha256: recovery["expected_record_sha256"]
+                        .as_str()
+                        .map(str::to_owned),
+                    retire_dead_native: true,
+                    keep_slot: true,
+                    ..StopOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stopped["retired_dead_native"], true);
+        assert_eq!(stopped["pane_closed"], false);
+        assert!(!fixture.client.panes.lock().unwrap().is_empty());
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        assert_eq!(fs::read(archive.join("agent.json")).unwrap(), raw);
+        assert_eq!(
+            agent::read_private_json(&archive.join("stop.json")).unwrap()["slot_kept"]["kept"],
+            true
+        );
+        assert_eq!(fake_calls(&fixture), "");
+    }
+
     #[test]
     fn stopping_a_confirmed_dead_adopted_agent_only_archives_control_state() {
         let fixture = Fixture::new();
@@ -26367,6 +26821,7 @@ fi
                     expected_record_sha256: Some(digest.clone()),
                     skip_cloud_halt: false,
                     discard_queued_input: false,
+                    keep_slot: false,
                 },
             )
             .unwrap();
@@ -26431,6 +26886,7 @@ fi
                 }),
                 skip_cloud_halt: false,
                 discard_queued_input: false,
+                keep_slot: false,
             };
             assert!(fixture
                 .manager()
@@ -26496,6 +26952,7 @@ fi
                         expected_record_sha256: Some(digest),
                         skip_cloud_halt: false,
                         discard_queued_input: false,
+                        keep_slot: false,
                     },
                 )
                 .unwrap_err();
@@ -26543,6 +27000,7 @@ fi
                         expected_record_sha256: Some(digest),
                         skip_cloud_halt: false,
                         discard_queued_input: false,
+                        keep_slot: false,
                     },
                 )
                 .is_err());
@@ -26586,6 +27044,7 @@ fi
                         expected_record_sha256: Some(digest),
                         skip_cloud_halt: false,
                         discard_queued_input: false,
+                        keep_slot: false,
                     },
                 )
                 .unwrap_err();
@@ -26622,6 +27081,7 @@ fi
                     expected_record_sha256: Some(digest),
                     skip_cloud_halt: false,
                     discard_queued_input: false,
+                    keep_slot: false,
                 },
             )
             .unwrap_err();
@@ -26649,6 +27109,7 @@ fi
             expected_record_sha256: Some(digest),
             skip_cloud_halt: false,
             discard_queued_input: false,
+            keep_slot: false,
         };
 
         let error = manager
@@ -26688,6 +27149,7 @@ fi
                     expected_record_sha256: Some(digest),
                     skip_cloud_halt: false,
                     discard_queued_input: false,
+                    keep_slot: false,
                 },
             )
             .unwrap_err();
@@ -26725,6 +27187,7 @@ fi
                     expected_record_sha256: Some(digest),
                     skip_cloud_halt: false,
                     discard_queued_input: false,
+                    keep_slot: false,
                 },
             )
             .unwrap();
@@ -27632,6 +28095,7 @@ fi
                     expected_record_sha256: Some(digest),
                     skip_cloud_halt: false,
                     discard_queued_input: false,
+                    keep_slot: false,
                 },
             );
             fs::set_permissions(&active, fs::Permissions::from_mode(0o700)).unwrap();

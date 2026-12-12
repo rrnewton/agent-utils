@@ -174,8 +174,14 @@ that adds or removes support for one harness.
 
 - A subagent that finishes publishes its branch, writes a handoff with `wrkslots write-handoff`,
   and either runs `wrkslots finish` or gives the slot back with `wrkslots release`.
-- You read the handoff with `wrkslots read-handoff`, stop the agent with `agentctl stop`, and
-  remove the slot with `wrkslots remove`.
+- You read the handoff with `wrkslots read-handoff`, retire the lane with
+  `agentctl stop NAME --keep-slot` (#3000; a pane at its idle shell prints the exact
+  `--expected-token=... --keep-slot` retry, and an unknown native's
+  `agentctl status NAME` prints the whole `dead_native_recovery` command), and only then,
+  when no successor uses the slot, remove it with `wrkslots remove`. Plain `agentctl stop`
+  couples retirement to slot removal and refuses a handed-off, released, or
+  successor-held slot; `--keep-slot` consults wrkslots not at all, keeps every agentctl
+  guard, and has no idle check, so confirm the lane is done first.
 - Never move, delete, or reclaim a slot by hand, and never because it merely looks idle. Removal
   needs proof that no live process uses it; wrkslots does that check. If it refuses, report the
   refusal instead of working around it.
