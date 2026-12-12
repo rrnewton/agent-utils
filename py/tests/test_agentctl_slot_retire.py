@@ -24,7 +24,9 @@ from agentctl.stop_recovery import stop_refusal_message
 from typing import cast
 from agentctl.client import HerdrClient
 
-from agentctl.subagents import ManagedAgents, redact_token_values, token_marker
+from agentctl.subagents import (
+    ManagedAgents, _wrkslots_missing_subcommand, redact_token_values, token_marker,
+)
 
 from .test_herdr_subagents import FakeManagedClient, setup
 
@@ -91,6 +93,12 @@ def _fake_wrkslots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -
         "elif [ \"$mode\" = gone ]; then\n"
         "  echo 'REFUSED: slot slot-a is not an active slot on node-a' >&2\n"
         "  exit 3\n"
+        "elif [ \"$mode\" = old-wrkslots ]; then\n"
+        # #3004: a stale wrkslots, resolver line first, then argparse.
+        "  echo '[wrkslots] engine=python (tracked entrypoint: py/bin/wrkslots)' >&2\n"
+        "  echo \"wrkslots: error: argument command: invalid choice: "
+        "'slot-blockers' (choose from 'status', 'remove')\" >&2\n"
+        "  exit 2\n"
         "else\n"
         "  echo 'boom' >&2\n"
         "  exit 1\n"
@@ -188,7 +196,54 @@ def test_stop_refuses_when_judgement_fails(
     manager = _slotted_worker(tmp_path, monkeypatch)
     with pytest.raises(AgentDeliveryError) as caught:
         manager.stop("worker")
-    assert "judging wrkslots slot" in str(caught.value)
+    # #3004 leaves a generic failure's message exactly as it was.
+    assert str(caught.value) == (
+        "refusing to stop 'worker': judging wrkslots slot 'slot-a' failed: "
+        "boom; resolve the slot first, then stop"
+    )
+
+
+def test_wrkslots_missing_subcommand_reads_only_usage_errors() -> None:
+    assert _wrkslots_missing_subcommand(
+        2, "[wrkslots] engine=python\nerror: invalid choice: 'slot-blockers'",
+        "slot-blockers")
+    assert _wrkslots_missing_subcommand(
+        2, "error: unrecognized subcommand 'slot-blockers'", "slot-blockers")
+    # Another exit, another command, or a plain failure is not skew.
+    assert not _wrkslots_missing_subcommand(
+        1, "invalid choice: 'slot-blockers'", "slot-blockers")
+    assert not _wrkslots_missing_subcommand(
+        2, "invalid choice: 'remove'", "slot-blockers")
+    assert not _wrkslots_missing_subcommand(2, "boom", "slot-blockers")
+
+
+def test_stop_refuses_by_name_when_wrkslots_is_too_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = _fake_wrkslots(tmp_path, monkeypatch, "old-wrkslots")
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.stop("worker")
+    assert caught.value.exit_code == 75
+    # Verbatim in both editions: the executable, the missing command,
+    # and every remedy; no choose-from list.
+    assert str(caught.value) == (
+        f"refusing to stop 'worker': the wrkslots at {script} is too old "
+        "for this agentctl — it has no 'slot-blockers' command (#2945 "
+        "lane-retire-slot-coupling), so slot 'slot-a' cannot be judged; "
+        'nothing was changed. Update that wrkslots, re-pin "wrkslots" '
+        "in the project's .agentctl/profiles.json to a current one, or "
+        "set AGENTCTL_WRKSLOTS_BIN to a current one for this command; "
+        "`agentctl stop worker "
+        "--keep-slot` retires the lane without consulting wrkslots, "
+        "leaving the slot for a coordinator decision"
+    )
+    assert manager._load("worker").lifecycle == "running"
+    assert fake.closed == []
+    # The named escape hatch never calls the stale wrkslots again.
+    before = _calls(tmp_path)
+    assert manager.stop("worker", keep_slot=True)["pane_closed"] is True
+    assert _calls(tmp_path) == before
 
 
 def test_stop_without_slot_never_consults_wrkslots(

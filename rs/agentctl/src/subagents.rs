@@ -7807,6 +7807,19 @@ fn wrkslots_executable() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Whether wrkslots refused `subcommand` as unknown (#3004).
+///
+/// Agentctl and wrkslots are updated independently and wrkslots has no
+/// version that distinguishes a stale copy, so the capability is read
+/// from the call already made: exit 2 with argparse's or clap's
+/// unknown-subcommand error. Matched by substring, never anchored,
+/// because the engine resolver writes its own line to stderr first.
+fn wrkslots_missing_subcommand(code: Option<i32>, stderr: &str, subcommand: &str) -> bool {
+    code == Some(2)
+        && (stderr.contains(&format!("invalid choice: '{subcommand}'"))
+            || stderr.contains(&format!("unrecognized subcommand '{subcommand}'")))
+}
+
 /// Ask the slot manager for the exec-only command line that boxes a pane shell.
 ///
 /// Returns the command line, the slot directory (the agent's working directory), and the
@@ -21704,6 +21717,25 @@ its drain would also type, so it was not queued",
         })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if wrkslots_missing_subcommand(output.status.code(), &stderr, "slot-blockers") {
+                // Skew, not a slot problem (#3004): name the stale
+                // executable and the remedies, never the parser's
+                // choose-from list. Both editions say this verbatim.
+                return Err(fail(format!(
+                    "refusing to stop '{}': the wrkslots at {} is too old for this \
+                     agentctl — it has no 'slot-blockers' command (#2945 \
+                     lane-retire-slot-coupling), so slot '{slot}' cannot be judged; \
+                     nothing was changed. Update that wrkslots, re-pin \"wrkslots\" \
+                     in the project's .agentctl/profiles.json to a current one, or \
+                     set AGENTCTL_WRKSLOTS_BIN to a current one for this command; \
+                     `agentctl stop {} \
+                     --keep-slot` retires the lane without consulting wrkslots, \
+                     leaving the slot for a coordinator decision",
+                    record.name,
+                    executable.display(),
+                    record.name
+                )));
+            }
             if stderr.contains("is not an active slot") {
                 return Ok(None);
             }
@@ -27203,6 +27235,11 @@ fi
     /// and serves one canned blocker verdict (never an environment variable,
     /// so parallel tests cannot cross-talk).
     fn keep_slot_fixture(blockers: &str) -> Fixture {
+        slot_wrkslots_fixture(&format!("printf '%s' '{blockers}'\n"))
+    }
+
+    /// The same slotted worker, with `body` as the fake wrkslots' answer.
+    fn slot_wrkslots_fixture(body: &str) -> Fixture {
         let fixture = Fixture::new();
         fixture.start(None);
         let bin = fixture.root.join("bin");
@@ -27211,9 +27248,8 @@ fi
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s' '{}'\n",
-                fixture.root.join("fake-wrkslots.log").display(),
-                blockers
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{body}",
+                fixture.root.join("fake-wrkslots.log").display()
             ),
         )
         .unwrap();
@@ -27250,6 +27286,79 @@ fi
 
     fn fake_calls(fixture: &Fixture) -> String {
         fs::read_to_string(fixture.root.join("fake-wrkslots.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn stop_refuses_by_name_when_wrkslots_is_too_old() {
+        // #3004: the classifier reads only a usage error, either
+        // parser's, behind the engine resolver's own stderr line.
+        assert!(wrkslots_missing_subcommand(
+            Some(2),
+            "[wrkslots] engine=python\nerror: invalid choice: 'slot-blockers'",
+            "slot-blockers"
+        ));
+        assert!(wrkslots_missing_subcommand(
+            Some(2),
+            "error: unrecognized subcommand 'slot-blockers'",
+            "slot-blockers"
+        ));
+        assert!(!wrkslots_missing_subcommand(
+            Some(1),
+            "invalid choice: 'slot-blockers'",
+            "slot-blockers"
+        ));
+        assert!(!wrkslots_missing_subcommand(
+            Some(2),
+            "invalid choice: 'remove'",
+            "slot-blockers"
+        ));
+        assert!(!wrkslots_missing_subcommand(
+            Some(2),
+            "boom",
+            "slot-blockers"
+        ));
+        let fixture = slot_wrkslots_fixture(
+            "echo '[wrkslots] engine=python (tracked entrypoint: py/bin/wrkslots)' >&2\n\
+             echo \"wrkslots: error: argument command: invalid choice: \
+             'slot-blockers' (choose from 'status', 'remove')\" >&2\nexit 2\n",
+        );
+        let manager = fixture.manager();
+        let error = manager.stop("worker").unwrap_err();
+        assert_eq!(error.exit_code(), 75);
+        // Verbatim in both editions: the executable, the missing
+        // command, and every remedy; no choose-from list.
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "refusing to stop 'worker': the wrkslots at {} is too old for this \
+                 agentctl — it has no 'slot-blockers' command (#2945 \
+                 lane-retire-slot-coupling), so slot 'slot-a' cannot be judged; \
+                 nothing was changed. Update that wrkslots, re-pin \"wrkslots\" \
+                 in the project's .agentctl/profiles.json to a current one, or \
+                 set AGENTCTL_WRKSLOTS_BIN to a current one for this command; \
+                 `agentctl stop worker \
+                 --keep-slot` retires the lane without consulting wrkslots, \
+                 leaving the slot for a coordinator decision",
+                fixture.root.join("bin/wrkslots").display()
+            )
+        );
+        assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+        assert!(fixture.client.closed.lock().unwrap().is_empty());
+        // The named escape hatch never calls the stale wrkslots again.
+        let before = fake_calls(&fixture);
+        assert_eq!(
+            manager.stop_with_options("worker", keep_options()).unwrap()["pane_closed"],
+            true
+        );
+        assert_eq!(fake_calls(&fixture), before);
+        // A generic failure keeps its old message exactly.
+        let fixture = slot_wrkslots_fixture("echo boom >&2\nexit 1\n");
+        let error = fixture.manager().stop("worker").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "refusing to stop \"worker\": judging wrkslots slot \"slot-a\" failed: \
+             boom; resolve the slot first, then stop"
+        );
     }
 
     #[test]

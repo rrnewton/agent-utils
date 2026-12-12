@@ -8718,6 +8718,24 @@ class ManagedAgents:
                 f"failed: {exc}; resolve the slot first, then stop"
             ) from exc
         if judged.returncode != 0:
+            if _wrkslots_missing_subcommand(
+                judged.returncode, judged.stderr, "slot-blockers"
+            ):
+                # Skew, not a slot problem (#3004): name the stale
+                # executable and the remedies, never the parser's
+                # choose-from list. Both editions say this verbatim.
+                raise AgentDeliveryError(
+                    f"refusing to stop '{record.name}': the wrkslots at "
+                    f"{executable} is too old for this agentctl — it has no "
+                    "'slot-blockers' command (#2945 lane-retire-slot-coupling), "
+                    f"so slot '{slot}' cannot be judged; nothing was changed. "
+                    'Update that wrkslots, re-pin "wrkslots" in the '
+                    "project's .agentctl/profiles.json to a current one, or "
+                    "set AGENTCTL_WRKSLOTS_BIN to a current one for this "
+                    f"command; `agentctl stop {record.name} "
+                    "--keep-slot` retires the lane without consulting "
+                    "wrkslots, leaving the slot for a coordinator decision"
+                )
             if "is not an active slot" in judged.stderr:
                 return None
             raise AgentDeliveryError(
@@ -10554,6 +10572,21 @@ def wrkslots_executable(registry: str | Path | None = None) -> str | None:
     ``wrkslots``, then ``wrkslots`` on PATH."""
     configured = None if registry is None else wrkslots_for_registry(registry)
     return os.environ.get("AGENTCTL_WRKSLOTS_BIN") or configured or shutil.which("wrkslots")
+
+
+def _wrkslots_missing_subcommand(returncode: int, stderr: str, subcommand: str) -> bool:
+    """Whether wrkslots refused ``subcommand`` as unknown (#3004).
+
+    Agentctl and wrkslots are updated independently and wrkslots has no
+    version that distinguishes a stale copy, so the capability is read
+    from the call already made: exit 2 with argparse's or clap's
+    unknown-subcommand error. Matched by substring, never anchored,
+    because the engine resolver writes its own line to stderr first.
+    """
+    return returncode == 2 and (
+        f"invalid choice: '{subcommand}'" in stderr
+        or f"unrecognized subcommand '{subcommand}'" in stderr
+    )
 
 
 def _bind_launched_slot_owner(
