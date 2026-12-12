@@ -1,6 +1,6 @@
 ---
 title: 'tick-hub-placeholder-values-literal: placeholders expand only in the template, never inside substituted values'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-12-08T12:50:07+00:00
@@ -16,3 +16,5 @@ Placeholders must expand only in the template: the title and configured field va
 # Acceptance Criteria
 
 A brace-bearing captured filename (for example `data/{case}.json`) is delivered literally in the field and the title, in both editions. A captured value that spells another available key is not re-expanded. Unknown template placeholders still raise the named unresolved-placeholder error. Focused Python and Rust tests pass.
+
+Verified on main: code landed in 3c7e6cfa6; Rust literal and unresolved-placeholder tests and Python placeholder tests pass.
