@@ -4424,7 +4424,8 @@ included), `ugrep -r`, `find`/`bfs` and `du` (`-s` included), nested
 `sh -c` and the common wrappers included; a pattern, a known option's
 value and a `find` expression are not roots, no depth limit, prune,
 exclude or ignore form is a pass, a missing root is the hook cwd except
-that a piped `rg` search reads stdin, and only an existing directory
+that a piped `rg` or `ugrep -r` search reads stdin, and only an
+existing directory
 is a walk, so a named file passes. The same final bound applies, not a
 tool grammar: roots are lexical (another symlink spelling of one tree
 is not unified), and a `cd` earlier in the command, dynamic, glob or
