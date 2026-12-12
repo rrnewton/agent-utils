@@ -314,7 +314,7 @@ pub fn lock_exclusive(lock: &File, path: &Path, purpose: &str, waiter: &dyn Wait
 }
 
 /// Longest a waiter defers to higher-ranked waiters without a break before it tries the
-/// lock anyway: see [`lock_exclusive_ranked`]. Longer than a slow delivery.
+/// locks anyway: see [`lock_exclusive_ranked_all`]. Longer than a slow delivery.
 pub const PRIORITY_DEFERENCE: Duration = Duration::from_secs(300);
 
 /// One of the three ranks a waiter for a ranked lock can hold
@@ -367,6 +367,20 @@ pub struct LockGates<'a> {
     pub watcher: &'a File,
 }
 
+/// One lock and its gates, in a set taken in one ranked acquisition
+/// ([`lock_exclusive_ranked_all`]). The set's order is the order its locks
+/// are tried, so every caller that takes the same set names it in the same
+/// order.
+#[derive(Clone, Copy, Debug)]
+pub struct RankedLock<'a> {
+    /// The lock itself, taken exclusive.
+    pub lock: &'a File,
+    /// The lock's path, for errors.
+    pub path: &'a Path,
+    /// The gates that rank this lock's waiters.
+    pub gates: LockGates<'a>,
+}
+
 /// Take a blocking exclusive `flock` on `lock` and hold it in a [`HeldLock`], or, when
 /// this process already holds that lock, hold one more guard on it instead of waiting
 /// on itself (#1723). This is the acquisition lifecycle paths that hold a queue's
@@ -401,24 +415,27 @@ fn unlock_gates(gates: &[&File]) {
     }
 }
 
-/// Hold every gate above `rank` exclusive, in urgent, then watcher order, or
-/// `None` when one is held: a watcher attempt holds the urgent gate, an
-/// ordinary attempt holds both, and an urgent attempt holds neither. A gate
-/// taken before a later one refuses is released before this returns, so a
-/// failed attempt holds nothing while it sleeps (#2834).
+/// Hold every gate above `rank` exclusive, for every lock in `locks`, or
+/// `None` when one is held: a watcher attempt holds every urgent gate, an
+/// ordinary attempt those and then every watcher gate, and an urgent attempt
+/// neither. Urgent gates always come before watcher gates, and each rank's
+/// gates in the set's order, whatever subset of the set a caller takes. A
+/// gate taken before a later one refuses is released before this returns, so
+/// a failed attempt holds no exclusive gate while it sleeps (#2834).
 fn hold_higher_gates<'a>(
-    gates: LockGates<'a>,
+    locks: &[RankedLock<'a>],
     rank: LockRank,
-    path: &Path,
     purpose: &str,
 ) -> Result<Option<Vec<&'a File>>> {
-    let wanted: Vec<&File> = match rank {
+    let urgent = locks.iter().map(|lock| (lock.gates.urgent, lock.path));
+    let watcher = locks.iter().map(|lock| (lock.gates.watcher, lock.path));
+    let wanted: Vec<(&File, &Path)> = match rank {
         LockRank::Urgent => Vec::new(),
-        LockRank::Watcher => vec![gates.urgent],
-        LockRank::Ordinary => vec![gates.urgent, gates.watcher],
+        LockRank::Watcher => urgent.collect(),
+        LockRank::Ordinary => urgent.chain(watcher).collect(),
     };
     let mut held = Vec::new();
-    for gate in wanted {
+    for (gate, path) in wanted {
         match try_gate(gate, false, path, purpose) {
             Ok(true) => held.push(gate),
             Ok(false) => {
@@ -434,39 +451,29 @@ fn hold_higher_gates<'a>(
     Ok(Some(held))
 }
 
-/// [`lock_exclusive`], ranked by the two companion gates (private lock files,
-/// never held long): urgent work goes before watcher work, and watcher work
-/// before ordinary work (#2834 agentctl-delivery-lag).
-///
-/// A ranked waiter holds its own gate shared while it waits, and drops it once
-/// it has `lock`. Every other attempt holds the higher gates exclusive across
-/// its non-blocking attempt on `lock` — a watcher attempt the urgent gate, an
-/// ordinary attempt both gates, always tried in urgent, then watcher order —
-/// and a failed attempt releases them before sleeping. Holding the gates
-/// across the attempt closes the check-then-act race a check released first
-/// leaves open: no registered higher waiter on these files exists at the
-/// instant of a lower attempt, so a higher waiter that registers before the
-/// lock frees cannot be passed by a ranked lower waiter on the same files. An
-/// urgent waiter may try the lock before its shared gate is registered, while
-/// a lower attempt holds that gate for an instant; a watcher's registration is
-/// retried each poll the same way, and it attempts only under the urgent gate,
-/// or at the cap below. The guarantee starts at successful gate registration,
-/// covers only participants contending for the same lock and gate files, and
-/// promises no first-in-first-out order inside one rank: same-rank waiters
-/// race by polling. A caller that changes which files name one lock — a
-/// registry layout migration — can therefore pass a waiter still registered
-/// on the old files.
-///
-/// Plain [`lock_exclusive`] waiters and programs that flock the lock file
-/// directly are outside the guarantee, as is any participant that knows only
-/// one gate.
-///
-/// A higher waiter that keeps arriving (a busy chat bridge) can keep lower
-/// waiters waiting as long as it does; that is the point. But one that stops
-/// while it waits (a stopped or stuck process holding a gate) must not hold
-/// them off a free lock for ever, so a waiter that has deferred for
-/// [`PRIORITY_DEFERENCE`] without a break tries the lock again anyway. The
-/// cap is the one explicit exception to the rank rule on the same files.
+/// Try every lock in `locks` exclusive, in the set's order, without waiting:
+/// `true` when all are held. A lock taken before a later one refuses is
+/// unlocked before this returns, so no attempt holds one lock while it waits
+/// or defers on another (#2834).
+fn try_ranked_locks(locks: &[RankedLock<'_>], purpose: &str) -> Result<bool> {
+    let mut held = Vec::new();
+    for lock in locks {
+        match FileExt::try_lock_exclusive(lock.lock) {
+            Ok(()) => held.push(lock.lock),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                unlock_gates(&held);
+                return Ok(false);
+            }
+            Err(error) => {
+                unlock_gates(&held);
+                return Err(io_error(&format!("lock {purpose}"), lock.path, error));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// [`lock_exclusive_ranked_all`] for one lock.
 pub fn lock_exclusive_ranked(
     lock: &File,
     path: &Path,
@@ -475,63 +482,121 @@ pub fn lock_exclusive_ranked(
     gates: LockGates<'_>,
     rank: LockRank,
 ) -> Result<()> {
-    lock_exclusive_ranked_with_deference(
-        lock,
-        path,
-        purpose,
-        waiter,
-        gates,
-        rank,
-        PRIORITY_DEFERENCE,
-    )
+    lock_exclusive_ranked_all(&[RankedLock { lock, path, gates }], purpose, waiter, rank)
 }
 
-/// [`lock_exclusive_ranked`] with its deference cap named, so a test can
-/// prove the cap in milliseconds instead of five minutes.
-fn lock_exclusive_ranked_with_deference(
-    lock: &File,
-    path: &Path,
+/// [`lock_exclusive`], ranked by companion gates (private lock files, never
+/// held long) and taking every lock in `locks` in one acquisition: urgent
+/// work goes before watcher work, and watcher work before ordinary work
+/// (#2834 agentctl-delivery-lag).
+///
+/// A ranked waiter holds its own gate of every lock in its set shared while
+/// it waits, and drops them once it has every lock; registration is the
+/// moment the last of those gates is taken, a gate a lower attempt holds
+/// for an instant being retried on a later poll. Every other attempt holds
+/// the higher gates of its whole set exclusive across its non-blocking
+/// attempts on the locks — a watcher attempt every urgent gate, an ordinary
+/// attempt every urgent and then every watcher gate — and a failed attempt
+/// releases those gates and any lock it took before sleeping. Holding the
+/// gates across the attempts closes the check-then-act race a check released
+/// first leaves open: no registered higher waiter on a lock in the set
+/// exists at the instant of a lower attempt on it, so a higher waiter that
+/// registers before the locks free cannot be passed by a ranked lower waiter
+/// whose set shares a lock with it. Sets may differ, as a layout-1 agent's
+/// two lifecycle locks and the one lock it keeps after a migration do: the
+/// wider set registered on the narrower set's gates too. An urgent waiter
+/// may try the locks before its shared gates are all registered, while a
+/// lower attempt holds one for an instant; a watcher's registration is
+/// retried each poll the same way, and it attempts only under the urgent
+/// gates, or at the cap below. The guarantee starts at successful
+/// registration on every gate of the waiter's set, and promises no
+/// first-in-first-out order inside one rank: same-rank waiters race by
+/// polling.
+///
+/// One acquisition is also what keeps a set from deadlocking or stalling
+/// until the cap. Every flock here is non-blocking, a failed attempt holds
+/// no lock and no exclusive gate while it sleeps, and the only gates held
+/// across a sleep are the waiter's own, shared: a higher rank never waits
+/// for a lower gate, and same-rank shared gates are compatible. So a waiter
+/// that could take the first lock but not the second lets the first go
+/// instead of holding it against the registered waiter it defers to.
+///
+/// Plain [`lock_exclusive`] waiters and programs that flock a lock file
+/// directly are outside the guarantee, as is any participant that knows only
+/// one gate or registers on a set that shares no lock with the waiter's.
+///
+/// A higher waiter that keeps arriving (a busy chat bridge) can keep lower
+/// waiters waiting as long as it does; that is the point. But one that stops
+/// while it waits (a stopped or stuck process holding a gate) must not hold
+/// them off free locks for ever, so a waiter that has deferred for
+/// [`PRIORITY_DEFERENCE`] without a break tries the locks again anyway. The
+/// cap is the one explicit exception to the rank rule.
+pub fn lock_exclusive_ranked_all(
+    locks: &[RankedLock<'_>],
     purpose: &str,
     waiter: &dyn Waiter,
-    gates: LockGates<'_>,
+    rank: LockRank,
+) -> Result<()> {
+    lock_exclusive_ranked_all_with_deference(locks, purpose, waiter, rank, PRIORITY_DEFERENCE)
+}
+
+/// [`lock_exclusive_ranked_all`] with its deference cap named, so a test can
+/// prove the cap in milliseconds instead of five minutes.
+fn lock_exclusive_ranked_all_with_deference(
+    locks: &[RankedLock<'_>],
+    purpose: &str,
+    waiter: &dyn Waiter,
     rank: LockRank,
     deference: Duration,
 ) -> Result<()> {
+    let Some(first) = locks.first() else {
+        return Ok(());
+    };
     // No already-held shortcut here, unlike [`lock_exclusive`]: the ranked
     // lifecycle lock is how distinct operations in one thread (a sender
     // against a holder) exclude each other, and no lifecycle path re-takes
     // it while holding it — revive drops it before draining (#1723).
-    let own_gate = match rank {
-        LockRank::Urgent => Some(gates.urgent),
-        LockRank::Watcher => Some(gates.watcher),
-        LockRank::Ordinary => None,
+    let own_gates: Vec<(&File, &Path)> = match rank {
+        LockRank::Urgent => locks
+            .iter()
+            .map(|lock| (lock.gates.urgent, lock.path))
+            .collect(),
+        LockRank::Watcher => locks
+            .iter()
+            .map(|lock| (lock.gates.watcher, lock.path))
+            .collect(),
+        LockRank::Ordinary => Vec::new(),
     };
-    let release_own = |registered: bool| {
-        if registered {
-            unlock_gates(own_gate.as_slice());
+    let release_own = |registered: &[bool]| {
+        for ((gate, _), registered) in own_gates.iter().zip(registered) {
+            if *registered {
+                unlock_gates(&[gate]);
+            }
         }
     };
-    let mut registered = false;
+    let mut registered = vec![false; own_gates.len()];
     let mut deferring_since: Option<Instant> = None;
     loop {
-        // The higher gates first, in urgent, then watcher order, held across
-        // the attempt below; only then this waiter's own gate, so a watcher
-        // never tries its gate before the urgent one.
-        let held = match hold_higher_gates(gates, rank, path, purpose) {
+        // The higher gates first, every urgent gate before every watcher
+        // gate, held across the attempts below; only then this waiter's own
+        // gates, so a watcher never tries its gates before the urgent ones.
+        let held = match hold_higher_gates(locks, rank, purpose) {
             Ok(held) => held,
             Err(error) => {
-                release_own(registered);
+                release_own(&registered);
                 return Err(error);
             }
         };
-        if let Some(gate) = own_gate {
-            if !registered {
+        for index in 0..own_gates.len() {
+            if !registered[index] {
                 // A refusal means a lower attempt holds the gate for an
                 // instant; register on a later poll.
+                let (gate, path) = own_gates[index];
                 match try_gate(gate, true, path, purpose) {
-                    Ok(taken) => registered = taken,
+                    Ok(taken) => registered[index] = taken,
                     Err(error) => {
                         unlock_gates(held.as_deref().unwrap_or_default());
+                        release_own(&registered);
                         return Err(error);
                     }
                 }
@@ -546,28 +611,28 @@ fn lock_exclusive_ranked_with_deference(
         };
         let held = held.unwrap_or_default();
         if turn {
-            match FileExt::try_lock_exclusive(lock) {
-                Ok(()) => {
+            match try_ranked_locks(locks, purpose) {
+                Ok(true) => {
                     unlock_gates(&held);
-                    release_own(registered);
+                    release_own(&registered);
                     return Ok(());
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(false) => {}
                 Err(error) => {
                     unlock_gates(&held);
-                    release_own(registered);
-                    return Err(io_error(&format!("lock {purpose}"), path, error));
+                    release_own(&registered);
+                    return Err(error);
                 }
             }
         }
         unlock_gates(&held);
         if waiter.cancelled() {
-            release_own(registered);
+            release_own(&registered);
             return Err(Error::new(
                 ErrorKind::Cancelled,
                 format!(
                     "cancelled while waiting to lock {purpose}: {}",
-                    display_path(path)
+                    display_path(first.path)
                 ),
             ));
         }
@@ -575,30 +640,31 @@ fn lock_exclusive_ranked_with_deference(
     }
 }
 
-/// One ordinary attempt on a ranked lock, without waiting: `true` when
-/// `lock` is now held exclusive, `false` when the lock or either gate is
-/// held. Both gates are held exclusive across the attempt, in urgent, then
-/// watcher order, so a try-only caller defers to a registered urgent or
-/// watcher waiter on these files instead of racing it for a lock that has
-/// just freed
-/// (#2834 agentctl-delivery-lag). There is no deference cap here: a try-only
-/// caller is retried by its own caller, and each retry is a fresh attempt.
+/// [`try_lock_exclusive_ordinary_all`] for one lock.
 pub fn try_lock_exclusive_ordinary(
     lock: &File,
     path: &Path,
     purpose: &str,
     gates: LockGates<'_>,
 ) -> Result<bool> {
-    let Some(held) = hold_higher_gates(gates, LockRank::Ordinary, path, purpose)? else {
+    try_lock_exclusive_ordinary_all(&[RankedLock { lock, path, gates }], purpose)
+}
+
+/// One ordinary attempt on every lock in `locks`, without waiting: `true`
+/// when all are now held exclusive, `false` when a lock or a gate is held,
+/// with any lock taken first let go again. Every urgent gate and then every
+/// watcher gate is held exclusive across the attempts, so a try-only caller
+/// defers to a registered urgent or watcher waiter on any lock in its set
+/// instead of racing it for locks that have just freed
+/// (#2834 agentctl-delivery-lag). There is no deference cap here: a try-only
+/// caller is retried by its own caller, and each retry is a fresh attempt.
+pub fn try_lock_exclusive_ordinary_all(locks: &[RankedLock<'_>], purpose: &str) -> Result<bool> {
+    let Some(held) = hold_higher_gates(locks, LockRank::Ordinary, purpose)? else {
         return Ok(false);
     };
-    let taken = FileExt::try_lock_exclusive(lock);
+    let taken = try_ranked_locks(locks, purpose);
     unlock_gates(&held);
-    match taken {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-        Err(error) => Err(io_error(&format!("lock {purpose}"), path, error)),
-    }
+    taken
 }
 
 /// Replace `path` with pretty-printed `value` and a final newline: write a private temporary in
@@ -1275,15 +1341,17 @@ mod tests {
             let watcher = open_private_lock(&dir.join(".watcher"), "test gate").unwrap();
             let pace = PacedWaiter::parked();
             pace.pace(5);
-            lock_exclusive_ranked_with_deference(
-                &lock,
-                &lock_path,
+            lock_exclusive_ranked_all_with_deference(
+                &[RankedLock {
+                    lock: &lock,
+                    path: &lock_path,
+                    gates: LockGates {
+                        urgent: &urgent,
+                        watcher: &watcher,
+                    },
+                }],
                 "test lock",
                 &pace,
-                LockGates {
-                    urgent: &urgent,
-                    watcher: &watcher,
-                },
                 rank,
                 Duration::from_millis(40),
             )
@@ -1336,6 +1404,147 @@ mod tests {
         assert!(!attempt(), "a held lock");
         assert!(!flock_held(&dir.join(".urgent")));
         assert!(!flock_held(&dir.join(".watcher")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+    /// The two lock sets of one agent in two layouts, opened fresh.
+    fn opened_sets(dir: &Path) -> Vec<(File, PathBuf, File, File)> {
+        ["one", "two"]
+            .iter()
+            .map(|name| {
+                let path = dir.join(format!("{name}.lock"));
+                (
+                    open_private_lock(&path, "test lock").unwrap(),
+                    path,
+                    open_private_lock(&dir.join(format!("{name}.urgent")), "test gate").unwrap(),
+                    open_private_lock(&dir.join(format!("{name}.watcher")), "test gate").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn ranked_sets(sets: &[(File, PathBuf, File, File)]) -> Vec<RankedLock<'_>> {
+        sets.iter()
+            .map(|(lock, path, urgent, watcher)| RankedLock {
+                lock,
+                path,
+                gates: LockGates { urgent, watcher },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_acquisition_registers_every_gate_and_holds_no_partial_lock() {
+        // #2834: the second lock is held, so an ordinary attempt on the set
+        // can take the first lock and every gate, and a ranked attempt after
+        // it the first lock too. Neither may sleep holding the first lock:
+        // held, it would stall the registered waiter it defers to until the
+        // cap. The ranked waiter registers on both sets' gates, so it takes
+        // both locks first however fast the ordinary waiter then polls.
+        let dir = ranked_scratch("one-acquisition");
+        let holder = open_private_lock(&dir.join("two.lock"), "test lock").unwrap();
+        FileExt::try_lock_exclusive(&holder).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let spawn = |name: &'static str, rank, pace: PacedWaiter| {
+            let (dir, order) = (dir.clone(), Arc::clone(&order));
+            thread::spawn(move || {
+                let sets = opened_sets(&dir);
+                lock_exclusive_ranked_all(&ranked_sets(&sets), "test lock", &pace, rank).unwrap();
+                let _held: Vec<HeldLock> = sets
+                    .into_iter()
+                    .map(|(lock, ..)| HeldLock::unregistered(lock))
+                    .collect();
+                order.lock().unwrap().push(name);
+                thread::sleep(Duration::from_millis(30));
+            })
+        };
+
+        // Cancellation releases every gate of the set, and no lock with them.
+        let cancelled_pace = PacedWaiter::parked();
+        let cancelled = {
+            let (dir, pace) = (dir.clone(), cancelled_pace.clone());
+            thread::spawn(move || {
+                let sets = opened_sets(&dir);
+                lock_exclusive_ranked_all(
+                    &ranked_sets(&sets),
+                    "test lock",
+                    &pace,
+                    LockRank::Watcher,
+                )
+            })
+        };
+        cancelled_pace.wait_sleeps(1);
+        assert!(flock_held(&dir.join("one.watcher")));
+        assert!(flock_held(&dir.join("two.watcher")));
+        cancelled_pace.cancelled.store(true, Ordering::SeqCst);
+        cancelled_pace.pace(5);
+        assert_eq!(
+            cancelled.join().unwrap().unwrap_err().kind(),
+            ErrorKind::Cancelled
+        );
+        assert!(!flock_held(&dir.join("one.watcher")));
+        assert!(!flock_held(&dir.join("two.watcher")));
+        assert!(!flock_held(&dir.join("one.lock")));
+
+        let ordinary_pace = PacedWaiter::parked();
+        let ordinary = spawn("ordinary", LockRank::Ordinary, ordinary_pace.clone());
+        ordinary_pace.wait_sleeps(1);
+        assert!(
+            !flock_held(&dir.join("one.lock")),
+            "a failed attempt let the first lock go before sleeping"
+        );
+        for gate in ["one.urgent", "two.urgent", "one.watcher", "two.watcher"] {
+            assert!(!flock_held(&dir.join(gate)), "{gate} stayed held");
+        }
+
+        let urgent_pace = PacedWaiter::parked();
+        let urgent = spawn("urgent", LockRank::Urgent, urgent_pace.clone());
+        urgent_pace.wait_sleeps(1);
+        assert!(flock_held(&dir.join("one.urgent")), "the first gate");
+        assert!(flock_held(&dir.join("two.urgent")), "the second gate too");
+        assert!(
+            !flock_held(&dir.join("one.lock")),
+            "the registered waiter holds no partial lock either"
+        );
+
+        FileExt::unlock(&holder).unwrap();
+        ordinary_pace.pace(5);
+        urgent_pace.pace(50);
+        urgent.join().unwrap();
+        ordinary.join().unwrap();
+        assert_eq!(order.lock().unwrap().as_slice(), ["urgent", "ordinary"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_try_only_set_defers_to_a_later_gate_and_lets_an_earlier_lock_go() {
+        // #2834: a try-only attempt on both layouts checks every gate across
+        // both lock attempts, and a busy second lock leaves the first free.
+        let dir = ranked_scratch("try-only-set");
+        let attempt = || {
+            let sets = opened_sets(&dir);
+            let taken = try_lock_exclusive_ordinary_all(&ranked_sets(&sets), "test lock").unwrap();
+            if taken {
+                for (lock, ..) in &sets {
+                    FileExt::unlock(lock).unwrap();
+                }
+            }
+            taken
+        };
+        assert!(attempt(), "free locks and gates");
+        let registered = open_private_lock(&dir.join("two.watcher"), "test gate").unwrap();
+        FileExt::try_lock_shared(&registered).unwrap();
+        assert!(!attempt(), "a waiter on the second set is deferred to");
+        assert!(!flock_held(&dir.join("one.lock")));
+        assert!(!flock_held(&dir.join("one.urgent")), "no gate stays held");
+        FileExt::unlock(&registered).unwrap();
+
+        let holder = open_private_lock(&dir.join("two.lock"), "test lock").unwrap();
+        FileExt::try_lock_exclusive(&holder).unwrap();
+        assert!(!attempt(), "the second lock is held");
+        assert!(
+            !flock_held(&dir.join("one.lock")),
+            "the first lock was let go again"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

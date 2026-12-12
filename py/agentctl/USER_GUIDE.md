@@ -379,9 +379,9 @@ that off. Reads, dry runs, and the chat and inbox services never migrate.
 An agent stays where it is, and is listed under `left`, while another process
 works in its directory or holds a lock file there (a headless wrapper, a
 drain), while its record names a path inside that directory (a turn runner's
-runtime home), or when the migration's ordinary-rank attempts cannot take
-either lifecycle lock within `--wait` seconds (default 10); a later run moves
-it. The migration takes each lock file in the agent's
+runtime home), or when the migration's one ordinary-rank acquisition
+cannot take both lifecycle locks within `--wait` seconds (default 10); a
+later run moves it. The migration takes each lock file in the agent's
 directory itself, without waiting, and holds them all through the move: a
 headless wrapper or a drain that starts meanwhile is refused (a wrapper exits
 75) instead of running in a directory that is moving. Before it moves an
@@ -433,33 +433,34 @@ wait behind the jam they report. Ordinary covers everything else: child-done,
 batch, and status watcher notices, watcher drains, compact, restore, drains,
 lifecycle work apart from that request, and plain sends, including
 `--deliver-while-working` without `--urgent`. A console line takes no
-lifecycle lock, so it has no rank. So, on the same lock files and within the
-bounds below, a peer STOP no longer waits behind a watcher notice for the
-lock, and a watcher notice no longer waits behind ordinary sends. This ranks
+lifecycle lock, so it has no rank. So, within the bounds below, a peer STOP
+no longer waits behind a watcher notice for the lock, and a watcher notice
+no longer waits behind ordinary sends. This ranks
 the lock only; what an agent reads next is the queue's own order.
 
 `NAME.rank.lock` is the urgent gate, under its old name, and
-`NAME.watcher.lock` is the watcher gate. A ranked waiter holds its own gate
-shared while it waits. A watcher attempt holds the urgent gate exclusive
-across its lock attempt, and an ordinary attempt holds both gates exclusive
-across its attempt, always tried in urgent, then watcher order, so no
-registered higher waiter on those files exists at the instant of a lower
-attempt. The guarantee covers current ranked participants contending for the
-same lifecycle-lock and gate files, after gate registration, and before a
-deference cap of 300 s: a waiter that has deferred that long without a break
-tries the lock anyway, so a stopped gate holder cannot hold lower work off a
-free lock for ever. No first-in-first-out order is promised inside one rank.
-Layout migration is the named exception. A registered urgent or watcher
-waiter that resolved layout 1 first has not registered on the layout-2 gates
-until it takes the legacy lock, so a migration that moves the agent meanwhile,
-or a lower-ranked participant that resolves layout 2 after the move, can take
-the layout-2 lock before the stale waiter registers there or retakes the
-current lock. That loses rank order, not exclusion: the stale lock is detected
-and retaken before the waiter's work runs. A drain yields between probes only
-to a ranked waiter at or above its own rank, a try-only session follow or bind
-defers when either gate of a lock it tries is held and is retried at a
-later scan, and layout migration waits as ordinary work within its own
-`--wait`, removing the legacy watcher companion with the other legacy locks.
+`NAME.watcher.lock` is the watcher gate. Every participant takes its locks in
+one acquisition: both layouts' locks for a layout-1 agent, the layout-2 lock
+alone otherwise. A ranked waiter holds its own gate of every lock in its set
+shared while it waits. A watcher attempt holds every urgent gate exclusive
+across its lock attempts, and an ordinary attempt every urgent and then every
+watcher gate, so no registered higher waiter exists at the instant of a lower
+attempt; a failed attempt releases the gates and any lock it took before
+sleeping, so nobody holds one layout's lock while waiting on the other. The
+guarantee covers current ranked participants, after registration on every
+gate of the waiter's set and before a deference cap of 300 s: a waiter that
+has deferred that long without a break tries the locks anyway, so a stopped
+gate holder cannot hold lower work off free locks for ever. No
+first-in-first-out order is promised inside one rank. A layout migration is
+inside the rule, not an exception to it: a waiter that resolved layout 1 is
+registered on the layout-2 gates too, so neither the migration nor ordinary
+work that resolves layout 2 after the move can pass it before the cap, and
+when the move went first the waiter already holds the layout-2 lock, so there
+is no retake to slip into. A drain yields between probes only to a ranked
+waiter at or above its own rank, a try-only session follow or bind makes the
+same one ordinary attempt on the whole set and is retried at a later scan, and
+layout migration waits as ordinary work within its own `--wait`, removing the
+legacy watcher companion with the other legacy locks.
 
 A waiter record and every lock report name the waiter's `rank` (`urgent`,
 `watcher`, or `ordinary`); `priority` stays true only for urgent, and an

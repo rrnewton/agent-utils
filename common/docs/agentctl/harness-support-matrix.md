@@ -1066,7 +1066,7 @@ pinned is not. State additions are optional fields, with no new kind.
 ### Lifecycle-lock ranks (#2834)
 
 Harness-neutral Rust manager code, so no cell diverges by harness
-(`lock_exclusive_ranked` in `rs/agent-queue/src/fsio.rs`, the operation
+(`lock_exclusive_ranked_all` in `rs/agent-queue/src/fsio.rs`, the operation
 ranks in `rs/agentctl/src/subagents.rs`, waiter records in
 `rs/agentctl/src/lock_wait.rs`). Urgent covers the chat bridge and repoint,
 interactive `send --urgent`, and a headless send whose urgent flag is set —
@@ -1074,18 +1074,16 @@ including the handoff request of `turnover --interrupt`, which sets that flag
 for the request, so the request waits urgent and the rise ends with that send;
 watcher covers only the watch-agents urgent notices; child-done, batch, and
 status notices, drains, compact, restore, and lifecycle work apart from that
-request are ordinary, and a console line takes no lifecycle lock. One gate per
-ranked rank is held across a lower attempt, in both registry layouts; the
-guarantee covers current ranked participants contending for the same
-lifecycle-lock and gate files, after gate registration and before the 300 s
-deference cap, with no order inside one rank. Layout migration is the named
-exception: a registered urgent or watcher waiter that resolved layout 1 first
-has not registered on the layout-2 gates until it takes the legacy lock, so a
-migration that moves the agent meanwhile, or a lower-ranked participant that
-resolves layout 2 after the move, can take the layout-2 lock before the stale
-waiter registers there or retakes the current lock. That loses rank order, not
-exclusion. Try-only record locks and layout migration are ordinary
-participants on the files they try. This ranks the lock only: the
+request are ordinary, and a console line takes no lifecycle lock. Every
+participant takes its locks in one acquisition — both layouts' locks for a
+layout-1 agent, with one gate per ranked rank held across a lower attempt, a
+failed attempt holding no lock while it sleeps — so the guarantee covers
+current ranked participants after registration on every gate of the waiter's
+set and before the 300 s deference cap, across a layout migration too, with
+no order inside one rank: a waiter that resolved layout 1 is registered on
+the layout-2 gates as well, and when the move went first it already holds the
+layout-2 lock. Try-only record locks and layout migration are ordinary
+participants in the same one acquisition. This ranks the lock only: the
 headless wrapper's own urgent order and backlog are later slices of #2834,
 and the Python edition does not defer to the gates yet (see
 [The Python edition](#the-python-edition)).
@@ -1544,10 +1542,9 @@ differential lockstep for the interactive core, but it is not identical:
 - Lifecycle-lock ranks (#2834) are **Rust-only so far**: a Python lifecycle
   lock or layout migration does not defer to either gate, so a current
   Python send can race a registered Rust waiter and the guarantee is not
-  complete for both editions. Slice B adds Python ordinary deference only and
-  does not remove the layout-migration exception above; Python gains no urgent
-  or watcher sender. The watcher companion and the
-  waiter `rank` key need no Python reader.
+  complete for both editions. Slice B adds Python ordinary deference in the
+  same one acquisition only; Python gains no urgent or watcher sender. The
+  watcher companion and the waiter `rank` key need no Python reader.
 - Multi-agent chat bang commands (`!who`, `!@NAME`, `!end`) are
   **Rust-only**; Python chat remains a single-coordinator bridge.
 - Verified submission covers **Claude Code and Codex only**

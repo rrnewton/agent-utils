@@ -8593,9 +8593,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Wait for an agent's lifecycle lock at `rank` (#2834
     /// agentctl-delivery-lag): while this manager waits registered, lower
-    /// ranked Rust waiters on the same lock files stop competing for the lock
-    /// before the deference cap; a stale layout-1 waiter can still be passed
-    /// during a layout migration, before it registers on the layout-2 gates.
+    /// ranked Rust waiters stop competing for the lock before the deference
+    /// cap, across a layout migration too, because a layout-1 set registers
+    /// on both layouts' gates in one acquisition.
     /// Every managed send
     /// holds the lock from enqueue until its delivery is confirmed, and
     /// without a rank a chat bridge's request for a busy coordinator could
@@ -9142,7 +9142,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         agent_name: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> Result<LifecycleLock> {
-        use agent_queue::registry::Location;
         name(agent_name)?;
         // The lifecycle lock belongs to the agent: locking by a kept old
         // name locks the renamed agent (#1777).
@@ -9163,67 +9162,44 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             true,
         )?;
         // The lock follows the agent's directory (#593 registry-agents-subdir). A layout-1 agent
-        // is locked first where older builds lock it, so they still exclude each other, and then
-        // where layout 2 locks it, so an operation that moves it between layouts (a revive, a
-        // rename) still excludes every new build. A migration that moved the agent while this
-        // waited makes the lock stale, so take it again.
+        // is locked where older builds lock it, so they still exclude each other, and where
+        // layout 2 locks it, so an operation that moves it between layouts (a revive, a
+        // rename) still excludes every new build — both locks in one ranked acquisition
+        // (#2834), registering on or checking both layouts' gates at once and holding neither
+        // lock while it sleeps. A migration that moved the agent while this waited therefore
+        // leaves the layout-2 lock already held, with no retake a lower waiter could slip
+        // into; only a set no lock of which still guards the agent is taken again.
         for _ in 0..8 {
             let location = agent_queue::registry::locate(&self.registry, agent_name)
                 .map_err(|error| fail(error.to_string()))?;
-            let locations: &[Location] = match location {
-                Location::Legacy => &[Location::Legacy, Location::Current],
-                Location::Current => &[Location::Current],
-            };
+            let files =
+                crate::registry_layout::open_lifecycle_locks(&self.registry, agent_name, location)?;
+            // Every sender waits at its operation's rank (#2834), and one
+            // that has to wait at all says so, so status and the watcher
+            // can show it (#556 chat-delivery-latency).
             let waiting = std::cell::RefCell::new(None);
-            let mut files = Vec::new();
-            for &held in locations {
-                let paths = agent_queue::registry::lock_paths(&self.registry, agent_name, held);
-                let path = paths.lifecycle;
-                let file = agent::open_private_lock(&path, "agent lifecycle lock")?;
-                // Every sender waits at its operation's rank (#2834), and one
-                // that has to wait at all says so, so status and the watcher
-                // can show it (#556 chat-delivery-latency). A layout-1 agent
-                // is ranked on each layout's own gates, in lock order.
-                let urgent_gate =
-                    agent::open_private_lock(&paths.urgent_gate, "agent lifecycle rank lock")?;
-                let watcher_gate =
-                    agent::open_private_lock(&paths.watcher_gate, "agent lifecycle watcher lock")?;
-                let rank = self.lock_rank();
-                agent::lock_exclusive_ranked_with_runtime(
-                    &file,
-                    &path,
-                    "agent lifecycle",
-                    runtime,
-                    (
-                        agent_queue::fsio::LockGates {
-                            urgent: &urgent_gate,
-                            watcher: &watcher_gate,
-                        },
-                        rank,
-                    ),
-                    &|| {
-                        let mut waiting = waiting.borrow_mut();
-                        if waiting.is_none() {
-                            *waiting =
-                                Some(crate::lock_wait::register(&self.registry, agent_name, rank));
-                        }
-                    },
-                )?;
-                files.push((file, path));
-            }
-            let (first, first_path) = &files[0];
-            if crate::registry_layout::lock_still_current(
-                &self.registry,
-                agent_name,
-                location,
-                first,
-                first_path,
-            )? {
+            let rank = self.lock_rank();
+            agent::lock_exclusive_ranked_with_runtime(
+                &crate::registry_layout::ranked_lifecycle_locks(&files),
+                "agent lifecycle",
+                runtime,
+                rank,
+                &|| {
+                    let mut waiting = waiting.borrow_mut();
+                    if waiting.is_none() {
+                        *waiting =
+                            Some(crate::lock_wait::register(&self.registry, agent_name, rank));
+                    }
+                },
+            )?;
+            if let Some(files) =
+                crate::registry_layout::current_lifecycle_locks(&self.registry, agent_name, files)?
+            {
                 return Ok(LifecycleLock {
                     _files: HeldLocks(
                         files
                             .into_iter()
-                            .map(|(file, _)| agent_queue::fsio::HeldLock::new(file))
+                            .map(agent_queue::fsio::HeldLock::new)
                             .collect(),
                     ),
                 });

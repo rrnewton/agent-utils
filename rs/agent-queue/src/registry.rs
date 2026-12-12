@@ -34,9 +34,11 @@
 //! build had already moved can produce: neither copy is chosen silently.
 //!
 //! **Locks follow the directory.** A layout-1 agent is locked through its layout-1 lock files,
-//! the ones older builds use, so old and new builds still exclude each other on it; a layout-2
-//! agent is locked through `locks/`. A caller that takes a lock re-locates the agent afterwards
-//! and starts again if a migration moved it meanwhile.
+//! the ones older builds use, so old and new builds still exclude each other on it, and through
+//! its layout-2 files in the same one ranked acquisition (#2834); a layout-2 agent is locked
+//! through `locks/` alone. A caller that takes the set re-locates the agent afterwards: a
+//! migration that moved it meanwhile leaves the layout-2 lock already held, and only a set no
+//! lock of which still guards the agent is taken again.
 //!
 //! **The tripwires.** Two files make builds that know only layout 1 refuse a layout-2 registry
 //! instead of misreading it; they never write into `agents/`.

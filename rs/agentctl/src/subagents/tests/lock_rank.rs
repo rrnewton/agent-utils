@@ -62,6 +62,19 @@ fn flock_held(path: &Path) -> bool {
     }
 }
 
+/// Wait until the file at `path` exists and a fresh description finds it flocked.
+fn wait_flock_held(path: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !(path.exists() && flock_held(path)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} was never held",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Run `operation` behind `holder`, name the one waiter record it registers,
 /// then let it finish.
 fn observed_waiter_rank(
@@ -235,16 +248,118 @@ fn try_only_record_locks_defer_to_either_gate_in_both_layouts() {
     let old = registry.join("old");
     fs::create_dir(&old).unwrap();
     fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
-    let registered = agent::open_private_lock(&registry.join(".old.watcher.lock"), "lock").unwrap();
-    fs2::FileExt::try_lock_shared(&registered).unwrap();
-    let error = manager
-        .try_record_locks("old", "session follow")
-        .unwrap_err();
-    assert!(error.to_string().contains("lifecycle busy"), "{error}");
-    fs2::FileExt::unlock(&registered).unwrap();
+    // Either layout's gate refuses the one attempt on both locks.
+    for gate in [".old.watcher.lock", "locks/old.watcher.lock"] {
+        let registered = agent::open_private_lock(&registry.join(gate), "lock").unwrap();
+        fs2::FileExt::try_lock_shared(&registered).unwrap();
+        let error = manager
+            .try_record_locks("old", "session follow")
+            .unwrap_err();
+        assert!(error.to_string().contains("lifecycle busy"), "{error}");
+        assert!(!flock_held(&registry.join(".old.lock")), "{gate}");
+        fs2::FileExt::unlock(&registered).unwrap();
+    }
     drop(manager.try_record_locks("old", "session follow").unwrap());
     assert!(registry.join(".old.rank.lock").exists());
     assert!(registry.join("locks/old.watcher.lock").exists());
+}
+
+#[test]
+fn a_ranked_waiter_registered_during_migration_is_not_passed_after_the_move() {
+    // #2834: the migration is parked on the identity lock after taking both
+    // lifecycle locks, so the ranked waiter below provably resolves layout 1
+    // and registers during the move. One acquisition registers it on both
+    // layouts' gates, so ordinary work that resolves layout 2 after the
+    // rename defers to a free lock instead of passing it, however fast it
+    // then polls. Gate and lock state, with the parked sleep counts, is the
+    // synchronization; no elapsed time decides anything.
+    for (name, rank, gate) in [
+        ("old", LockRank::Urgent, "rank"),
+        ("late", LockRank::Watcher, "watcher"),
+    ] {
+        let fixture = Fixture::new();
+        let registry = fixture.root.join("registry");
+        fs::create_dir(&registry).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = registry.join(name);
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            directory.join("agent.json"),
+            json!({"name": name}).to_string(),
+        )
+        .unwrap();
+        for lock in [format!(".{name}.lock"), format!(".{name}.rank.lock")] {
+            agent::open_private_lock(&registry.join(lock), "lock").unwrap();
+        }
+        let identity = agent::open_private_lock(&registry.join(".identity.lock"), "lock").unwrap();
+        fs2::FileExt::try_lock_exclusive(&identity).unwrap();
+        let current_lock = registry.join(format!("locks/{name}.lock"));
+        let order = StdMutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let migration = {
+                let registry = &registry;
+                scope.spawn(move || {
+                    crate::registry_layout::migrate(
+                        registry,
+                        crate::registry_layout::MigrateOptions {
+                            apply: true,
+                            wait: Duration::from_secs(30),
+                        },
+                    )
+                    .unwrap()
+                })
+            };
+            wait_flock_held(&registry.join(format!(".{name}.lock")));
+            wait_flock_held(&current_lock);
+
+            let ranked_pace = Paced::parked();
+            {
+                let (fixture, order, pace) = (&fixture, &order, ranked_pace.clone());
+                scope.spawn(move || {
+                    let _lock = fixture
+                        .manager()
+                        .with_lock_rank(rank)
+                        .lock_with_runtime(name, &pace)
+                        .unwrap();
+                    order.lock().unwrap().push("ranked");
+                    std::thread::sleep(Duration::from_millis(30));
+                });
+            }
+            ranked_pace.wait_sleeps(1);
+            assert!(
+                flock_held(&registry.join(format!(".{name}.{gate}.lock"))),
+                "{rank:?} registered on the layout-1 gate"
+            );
+            assert!(
+                flock_held(&registry.join(format!("locks/{name}.{gate}.lock"))),
+                "{rank:?} registered on the layout-2 gate in the same acquisition"
+            );
+
+            fs2::FileExt::unlock(&identity).unwrap();
+            let report = migration.join().unwrap();
+            assert_eq!(report["moved"], json!([name]), "{report:#}");
+            assert!(registry.join("agents").join(name).is_dir());
+
+            let ordinary_pace = Paced::parked();
+            {
+                let (fixture, order, pace) = (&fixture, &order, ordinary_pace.clone());
+                scope.spawn(move || {
+                    let _lock = fixture.manager().lock_with_runtime(name, &pace).unwrap();
+                    order.lock().unwrap().push("ordinary");
+                });
+            }
+            ordinary_pace.wait_sleeps(1);
+            assert!(
+                !flock_held(&current_lock),
+                "ordinary work deferred to {rank:?} on a free layout-2 lock"
+            );
+            assert!(order.lock().unwrap().is_empty());
+            ordinary_pace.pace(5);
+            ranked_pace.pace(50);
+        });
+        assert_eq!(order.into_inner().unwrap(), ["ranked", "ordinary"]);
+    }
 }
 
 #[test]

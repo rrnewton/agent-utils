@@ -80,7 +80,7 @@ pub fn lock_path(registry: &Path, agent: &str) -> PathBuf {
 }
 
 /// The urgent gate for `agent`'s lifecycle lock, under the rank companion's
-/// old name: see the queue library's ranked lock (`lock_exclusive_ranked`).
+/// old name: see the queue library's ranked locks (`lock_exclusive_ranked_all`).
 #[must_use]
 pub fn urgent_gate_path(registry: &Path, agent: &str) -> PathBuf {
     agent_queue::registry::lock_paths(registry, agent, lock_location(registry, agent)).urgent_gate

@@ -19,16 +19,16 @@
 //! refused instead of running in a directory that is moving. A move first creates the lock files
 //! a starter would create itself (`headless.lock`, the queue's), inside the directory it moves.
 //!
-//! **Lock files.** The migration waits for each lifecycle lock as ordinary
-//! ranked work within its own wait (#2834 agentctl-delivery-lag), so a
-//! registered urgent or watcher waiter on the files an attempt tries is not
-//! raced on those files before the deference cap. This is the rank rule's
-//! named exception all the same:
-//! a waiter that resolved layout 1 first has not registered on the layout-2
-//! gates until it takes the legacy lock, so the migration, or a lower-ranked
-//! participant that resolves layout 2 after the move, can pass that stale
-//! waiter; its stale lock is then detected and retaken, so exclusion holds.
-//! The identity lock has no ranks. After an agent moves, its layout-1 lock files are deleted while they are held,
+//! **Lock files.** The migration takes both lifecycle locks in one
+//! acquisition as ordinary ranked work within its own wait
+//! (#2834 agentctl-delivery-lag), checking both layouts' gates across both
+//! lock attempts and holding neither lock while it sleeps. A waiter that
+//! resolved layout 1 registers on both layouts' gates in its one acquisition
+//! the same way, so neither this migration nor a lower-ranked participant
+//! that resolves layout 2 after the move can pass it before the deference
+//! cap; when the move went first, that waiter already holds the layout-2
+//! lock its set included, so there is no retake for a lower waiter to slip
+//! into. The identity lock has no ranks. After an agent moves, its layout-1 lock files are deleted while they are held,
 //! the watcher companion with the rest, and so are layout-1 lock files no agent uses any more.
 //! Only files that were there before the move count as removed. A lock file someone holds is kept. The
 //! registry-wide `.coordinator.lock` is always kept: layout 1 also used it for an agent named
@@ -72,7 +72,7 @@ pub struct MigrateOptions {
 
 /// After taking `location`'s lifecycle lock `file` at `path` for `agent`: is that still the lock
 /// that guards the agent? Not when a migration moved the agent meanwhile, or deleted the lock
-/// file this process was waiting on; the caller then takes the lock again.
+/// file this process was waiting on.
 ///
 /// # Errors
 ///
@@ -118,11 +118,134 @@ fn lock_within(file: &File, wait: Duration) -> bool {
     }
 }
 
-/// One lifecycle lock at ordinary rank within `wait` (#2834): the file, held
-/// exclusive, or `None` when the lock or a gate stayed busy for the whole
-/// wait the caller already allowed this lock. The ranked wait's own 300 s
-/// deference cap still applies inside a longer wait.
-fn lifecycle_lock_within(paths: &registry::LockPaths, wait: Duration) -> Result<Option<File>> {
+/// One layout's opened lifecycle lock and rank gates, in the set
+/// [`open_lifecycle_locks`] names for one acquisition (#2834).
+pub(crate) struct LifecycleLockFiles {
+    location: Location,
+    lock: File,
+    path: PathBuf,
+    urgent_gate: File,
+    watcher_gate: File,
+}
+
+impl LifecycleLockFiles {
+    fn ranked(&self) -> agent_queue::fsio::RankedLock<'_> {
+        agent_queue::fsio::RankedLock {
+            lock: &self.lock,
+            path: &self.path,
+            gates: agent_queue::fsio::LockGates {
+                urgent: &self.urgent_gate,
+                watcher: &self.watcher_gate,
+            },
+        }
+    }
+}
+
+/// The lifecycle locks an agent at `location` is taken through, opened in
+/// lock order: a layout-1 agent through its layout-1 lock, the one older
+/// builds take, and then its layout-2 lock; a layout-2 agent through that
+/// lock alone. Every current participant takes the set in one ranked
+/// acquisition, so a layout-1 waiter registers on, or checks, both layouts'
+/// gates at once instead of meeting the layout-2 gates only after the legacy
+/// lock (#2834). It creates the lock files, never `locks/` itself.
+pub(crate) fn open_lifecycle_locks(
+    registry: &Path,
+    agent: &str,
+    location: Location,
+) -> Result<Vec<LifecycleLockFiles>> {
+    let locations: &[Location] = match location {
+        Location::Legacy => &[Location::Legacy, Location::Current],
+        Location::Current => &[Location::Current],
+    };
+    locations
+        .iter()
+        .map(|&location| {
+            let paths = registry::lock_paths(registry, agent, location);
+            Ok(LifecycleLockFiles {
+                location,
+                lock: agent::open_private_lock(&paths.lifecycle, "agent lifecycle lock")?,
+                path: paths.lifecycle,
+                urgent_gate: agent::open_private_lock(
+                    &paths.urgent_gate,
+                    "agent lifecycle rank lock",
+                )?,
+                watcher_gate: agent::open_private_lock(
+                    &paths.watcher_gate,
+                    "agent lifecycle watcher lock",
+                )?,
+            })
+        })
+        .collect()
+}
+
+/// `files` as the ranked set the queue library takes in one acquisition.
+pub(crate) fn ranked_lifecycle_locks(
+    files: &[LifecycleLockFiles],
+) -> Vec<agent_queue::fsio::RankedLock<'_>> {
+    files.iter().map(LifecycleLockFiles::ranked).collect()
+}
+
+/// The held locks of `files` that still guard `agent`, or `None` when none
+/// of the set does and the caller must start again. A set whose first lock
+/// is still current is kept whole. A layout-1 set whose agent a migration
+/// moved meanwhile already holds the layout-2 lock, so only the stale
+/// legacy lock is let go: retaking the current lock would reopen exactly
+/// the window one acquisition closed, for a lower waiter to pass a ranked
+/// waiter whose gates the acquisition has just released (#2834). A lock let
+/// go here is unlocked explicitly, never by close alone.
+pub(crate) fn current_lifecycle_locks(
+    registry: &Path,
+    agent: &str,
+    files: Vec<LifecycleLockFiles>,
+) -> Result<Option<Vec<File>>> {
+    let still = |file: &LifecycleLockFiles| {
+        lock_still_current(registry, agent, file.location, &file.lock, &file.path)
+    };
+    let outcome = (|| -> Result<Option<usize>> {
+        if still(&files[0])? {
+            Ok(Some(0))
+        } else if files.len() > 1 && still(&files[1])? {
+            Ok(Some(1))
+        } else {
+            Ok(None)
+        }
+    })();
+    let unlock = |files: &[LifecycleLockFiles]| {
+        for file in files {
+            let _ = FileExt::unlock(&file.lock);
+        }
+    };
+    match outcome {
+        Ok(Some(start)) => {
+            unlock(&files[..start]);
+            Ok(Some(
+                files
+                    .into_iter()
+                    .skip(start)
+                    .map(|file| file.lock)
+                    .collect(),
+            ))
+        }
+        Ok(None) => {
+            unlock(&files);
+            Ok(None)
+        }
+        Err(error) => {
+            unlock(&files);
+            Err(error)
+        }
+    }
+}
+
+/// Both of a layout-1 agent's lifecycle locks in one acquisition at ordinary
+/// rank within `wait` (#2834): the files, held exclusive in lock order, or
+/// `None` when a lock or a gate stayed busy for the whole wait. The ranked
+/// wait's own 300 s deference cap still applies inside a longer wait.
+fn lifecycle_locks_within(
+    registry: &Path,
+    agent: &str,
+    wait: Duration,
+) -> Result<Option<Vec<File>>> {
     struct Until(Instant);
     impl agent_queue::fsio::Waiter for Until {
         fn cancelled(&self) -> bool {
@@ -132,22 +255,14 @@ fn lifecycle_lock_within(paths: &registry::LockPaths, wait: Duration) -> Result<
             thread::sleep(duration);
         }
     }
-    let lock = agent::open_private_lock(&paths.lifecycle, "agent lifecycle lock")?;
-    let urgent_gate = agent::open_private_lock(&paths.urgent_gate, "agent lifecycle rank lock")?;
-    let watcher_gate =
-        agent::open_private_lock(&paths.watcher_gate, "agent lifecycle watcher lock")?;
-    match agent_queue::fsio::lock_exclusive_ranked(
-        &lock,
-        &paths.lifecycle,
+    let files = open_lifecycle_locks(registry, agent, Location::Legacy)?;
+    match agent_queue::fsio::lock_exclusive_ranked_all(
+        &ranked_lifecycle_locks(&files),
         "agent lifecycle",
         &Until(Instant::now() + wait),
-        agent_queue::fsio::LockGates {
-            urgent: &urgent_gate,
-            watcher: &watcher_gate,
-        },
         agent_queue::fsio::LockRank::Ordinary,
     ) {
-        Ok(()) => Ok(Some(lock)),
+        Ok(()) => Ok(Some(files.into_iter().map(|file| file.lock).collect())),
         Err(error) if error.kind() == agent_queue::ErrorKind::Cancelled => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -480,15 +595,14 @@ fn move_agent(
     .filter(|path| fs::symlink_metadata(path).is_ok())
     .cloned()
     .collect();
-    let Some(legacy_lock) = lifecycle_lock_within(&legacy_paths, wait)? else {
+    // Both locks in one ordinary acquisition, so the move neither races a
+    // waiter registered on either layout's gates nor holds the legacy lock
+    // while it defers on the current one (#2834).
+    let Some(mut locks) = lifecycle_locks_within(registry, name, wait)? else {
         return Ok(Some("its lifecycle lock is busy".to_owned()));
     };
-    let legacy_lock = HeldLock::unregistered(legacy_lock);
-    let current_paths = registry::lock_paths(registry, name, Location::Current);
-    let Some(current_lock) = lifecycle_lock_within(&current_paths, wait)? else {
-        return Ok(Some("its lifecycle lock is busy".to_owned()));
-    };
-    let _current_lock = HeldLock::unregistered(current_lock);
+    let legacy_lock = HeldLock::unregistered(locks.remove(0));
+    let _current_lock = HeldLock::unregistered(locks.pop().expect("the layout-2 lock"));
     // Layout 1 gave an agent named `identity` the registry identity lock as its own lock, which
     // this process already holds.
     let identity_path = registry.join(".identity.lock");

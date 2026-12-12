@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(test)]
 pub(crate) use agent_queue::fsio::DIRECTORY_SYNC_HOOK;
-use agent_queue::fsio::{transition, LockGates, LockRank, Waiter};
+use agent_queue::fsio::{transition, LockRank, RankedLock, Waiter};
 #[cfg(test)]
 use agent_queue::queue::json_paths;
 pub use agent_queue::queue::CancelOutcome;
@@ -8965,15 +8965,14 @@ pub(crate) fn lock_exclusive_with_runtime(
     )?)
 }
 
-/// [`lock_exclusive_with_runtime`], at `rank` through the queue library's
-/// `lock_exclusive_ranked`, calling `waiting` before each pause: only a caller
-/// that finds the lock or a higher gate taken ever pauses.
+/// Every lock in `locks` in one acquisition at `rank`, through the queue
+/// library's `lock_exclusive_ranked_all`, calling `waiting` before each
+/// pause: only a caller that finds a lock or a higher gate taken ever pauses.
 pub(crate) fn lock_exclusive_ranked_with_runtime(
-    lock: &File,
-    path: &Path,
+    locks: &[RankedLock<'_>],
     purpose: &str,
     runtime: &dyn AgentRuntime,
-    (gates, rank): (LockGates<'_>, LockRank),
+    rank: LockRank,
     waiting: &dyn Fn(),
 ) -> AgentResult<()> {
     struct Noting<'a> {
@@ -8989,12 +8988,10 @@ pub(crate) fn lock_exclusive_ranked_with_runtime(
             self.runtime.sleep(duration);
         }
     }
-    Ok(agent_queue::fsio::lock_exclusive_ranked(
-        lock,
-        path,
+    Ok(agent_queue::fsio::lock_exclusive_ranked_all(
+        locks,
         purpose,
         &Noting { runtime, waiting },
-        gates,
         rank,
     )?)
 }

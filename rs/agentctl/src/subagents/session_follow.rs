@@ -122,69 +122,48 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(true)
     }
 
-    /// One try-only ordinary lifecycle attempt on `paths` (#2834).
-    fn try_lifecycle_lock(paths: &agent_queue::registry::LockPaths, what: &str) -> Result<File> {
-        let lock = agent::open_private_lock(&paths.lifecycle, "agent lifecycle lock")?;
-        let urgent_gate =
-            agent::open_private_lock(&paths.urgent_gate, "agent lifecycle rank lock")?;
-        let watcher_gate =
-            agent::open_private_lock(&paths.watcher_gate, "agent lifecycle watcher lock")?;
-        if !agent_queue::fsio::try_lock_exclusive_ordinary(
-            &lock,
-            &paths.lifecycle,
-            "agent lifecycle",
-            agent_queue::fsio::LockGates {
-                urgent: &urgent_gate,
-                watcher: &watcher_gate,
-            },
-        )? {
-            return Err(fail(format!("{what} deferred: lifecycle busy")));
-        }
-        Ok(lock)
-    }
-
     /// The agent's lifecycle lock (in both layouts for a layout-1 agent, as every new build
     /// locks it) and the registry's identity lock, taken without waiting: an observer never
     /// waits behind a sender or an identity writer. `what` names the caller in a refusal.
-    /// The lifecycle attempt is an ordinary ranked participant (#2834): it
-    /// defers when either gate of a lock it tries is held, whatever rank this
-    /// manager holds, so a session follow or bind never races a registered
-    /// urgent or watcher waiter on the same files for a lock that has just
-    /// freed. A stale layout-1 waiter can still be passed during a layout
-    /// migration, before it registers on the layout-2 gates. Its caller
-    /// retries at a later scan. The registry identity lock has no ranks and stays a plain try.
+    /// The lifecycle locks are one ordinary ranked attempt on the whole set
+    /// (#2834): it defers when a gate of either layout is held, whatever rank
+    /// this manager holds, so a session follow or bind never races a
+    /// registered urgent or watcher waiter — one that resolved layout 1 and
+    /// registered on both layouts' gates included — for a lock that has just
+    /// freed, and a busy second lock leaves the first free. A move that went
+    /// first leaves the layout-2 lock already held. Its caller retries a
+    /// refusal at a later scan. The registry identity lock has no ranks and
+    /// stays a plain try.
     pub(super) fn try_record_locks(&self, agent_name: &str, what: &str) -> Result<HeldLocks> {
         let location = agent_queue::registry::locate(&self.registry, agent_name)
             .map_err(|error| fail(error.to_string()))?;
-        let paths = agent_queue::registry::lock_paths(&self.registry, agent_name, location);
-        let lock_path = paths.lifecycle.clone();
-        // Each lock joins `held` as soon as it is taken, so a refusal below releases it.
-        let mut held = HeldLocks::default();
-        held.push(Self::try_lifecycle_lock(&paths, what)?);
         if location == agent_queue::registry::Location::Legacy {
-            let current = agent_queue::registry::lock_paths(
-                &self.registry,
-                agent_name,
-                agent_queue::registry::Location::Current,
-            );
             agent::create_private_directory(
                 &agent_queue::registry::locks_directory(&self.registry),
                 "agent lock collection",
                 false,
                 true,
             )?;
-            held.push(Self::try_lifecycle_lock(&current, what)?);
         }
-        if !crate::registry_layout::lock_still_current(
-            &self.registry,
-            agent_name,
-            location,
-            &held.0[0],
-            &lock_path,
+        let files =
+            crate::registry_layout::open_lifecycle_locks(&self.registry, agent_name, location)?;
+        if !agent_queue::fsio::try_lock_exclusive_ordinary_all(
+            &crate::registry_layout::ranked_lifecycle_locks(&files),
+            "agent lifecycle",
         )? {
+            return Err(fail(format!("{what} deferred: lifecycle busy")));
+        }
+        let Some(files) =
+            crate::registry_layout::current_lifecycle_locks(&self.registry, agent_name, files)?
+        else {
             return Err(fail(format!(
                 "{what} deferred: the agent moved between registry layouts"
             )));
+        };
+        // Each lock joins `held` as soon as it is kept, so a refusal below releases it.
+        let mut held = HeldLocks::default();
+        for file in files {
+            held.push(file);
         }
         let identity =
             agent::open_private_lock(&self.registry.join(".identity.lock"), "agent identity lock")?;
