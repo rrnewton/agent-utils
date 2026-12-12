@@ -73,6 +73,9 @@ pub use headless::{
 pub(crate) use stop_advice::{stop_reason, StopContext};
 pub use stop_advice::{RecoveryAction, StopFailure};
 
+/// A `stop.json` as (device, inode, bytes), or `None` when absent (#3000).
+type StopRecordState = Option<(u64, u64, Vec<u8>)>;
+
 const BRACKETED_PASTE_START: &str = "\u{1b}[200~";
 const BRACKETED_PASTE_END: &str = "\u{1b}[201~";
 const MAX_AGENT_RECORD_BYTES: usize = 1024 * 1024;
@@ -1232,6 +1235,15 @@ pub trait ManagedApi: AgentApi {
     fn record_backend(&self) -> &'static str {
         "herdr"
     }
+    /// The Herdr executable this client probes through, when it has one.
+    /// A printed dead-native command pins it beside the registry: copied
+    /// without it, the command could resolve the default binary and an
+    /// `agent_not_found` from the wrong Herdr would archive a possibly
+    /// live lane (#3000). Backends with no Herdr binary answer `None`,
+    /// and no exact command is printed for them.
+    fn herdr_bin(&self) -> Option<PathBuf> {
+        None
+    }
     /// The `adapter` spelling for an agent this client starts itself.
     fn start_adapter(&self, harness: &str, relay: bool) -> String {
         if relay {
@@ -1866,6 +1878,9 @@ pub trait ManagedApi: AgentApi {
 }
 
 impl ManagedApi for HerdrClient {
+    fn herdr_bin(&self) -> Option<PathBuf> {
+        Some(HerdrClient::executable(self).to_path_buf())
+    }
     fn agent_entry_gone(&self, name: &str, pane: &str) -> crate::error::Result<bool> {
         let entry = HerdrClient::agent_entry(self, name)?;
         Ok(entry.pane_id == pane
@@ -14283,42 +14298,47 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let Ok(directory) = self.directory(&record.name) else {
             return;
         };
-        let Ok(content) = fs::read(directory.join("agent.json")) else {
+        let path = directory.join("agent.json");
+        let Ok(content) = fs::read(&path) else {
             return;
         };
-        if !self
-            .load(&record.name)
-            .is_ok_and(|now| now.token == record.token)
+        // The digest must pin the record that was probed, not whatever
+        // holds the name now: the full loaded document must still equal
+        // the probed one (a same-token rewrite of slot, adapter or pane
+        // is a different record), and the bytes must still be the bytes
+        // digested (#3000).
+        let Ok(now) = self.load(&record.name) else {
+            return;
+        };
+        if !matches!((now.document(), record.document()), (Ok(now), Ok(probed)) if now == probed)
+            || fs::read(&path).ok().as_deref() != Some(content.as_slice())
         {
             return;
         }
         let marker = token_marker(&record.token);
         let digest = format!("{:x}", Sha256::digest(&content));
-        let registry = if self.registry.is_absolute() {
-            self.registry.clone()
-        } else {
-            std::env::current_dir()
-                .map(|directory| directory.join(&self.registry))
-                .unwrap_or_else(|_| self.registry.clone())
+        let Some(command) = self.printed_command(&RecoveryAction::RetireDeadNative {
+            name: record.name.clone(),
+            token: record.token.clone(),
+            record_sha256: digest.clone(),
+            keep_slot: record.slot.as_deref().is_some_and(|slot| !slot.is_empty()),
+        }) else {
+            return;
         };
-        let mut argv = vec![
-            "agentctl".to_owned(),
-            format!("--registry={}", registry.display()),
-            "stop".to_owned(),
-            record.name.clone(),
-            "--retire-dead-native".to_owned(),
-            format!("--expected-token={marker}"),
-            format!("--expected-record-sha256={digest}"),
-        ];
-        if record.slot.as_deref().is_some_and(|slot| !slot.is_empty()) {
-            argv.push("--keep-slot".to_owned());
-        }
         result["dead_native_recovery"] = json!({
             "expected_token": marker,
             "expected_record_sha256": digest,
-            "command": argv.iter().map(|word| stop_advice::shell_word(word)).collect::<Vec<_>>().join(" "),
+            "command": command,
             "note": "succeeds only when Herdr reports the agent gone or the previous-boot proof holds; it archives the record and closes no pane",
         });
+    }
+
+    /// One exact printed command for this registry and the Herdr this
+    /// client probed through, as stop recovery renders it (#3000):
+    /// `None` when the client has no Herdr binary or a path is not
+    /// UTF-8, so no caller prints a bare or lossy approximation.
+    fn printed_command(&self, recovery: &RecoveryAction) -> Option<String> {
+        StopContext::new(&self.registry, &self.client.herdr_bin()?).exact_command(recovery)
     }
 
     fn status_record_listed_showing(
@@ -20439,7 +20459,13 @@ its drain would also type, so it was not queued",
     /// Previous-boot proof (#1944) overrides a stale Herdr agent object when
     /// the recorded pane is gone: Herdr offers no agent-object deletion, so
     /// the stale object is ignored (it names no live pane).
-    fn require_dead_native(&self, record: &AgentRecord) -> Result<()> {
+    fn require_dead_native(
+        &self,
+        record: &AgentRecord,
+        record_sha256: &str,
+        keep_slot: bool,
+        recovery: &mut RecoveryAction,
+    ) -> Result<()> {
         Self::dead_native_anchor(record)?;
         match self.boot_override(record) {
             BootOverride::Applies => {
@@ -20463,14 +20489,34 @@ its drain would also type, so it was not queued",
                 Ok(())
             }
             Ok(_)
-                if self.recorded_pane_missing(record)
-                    || self.recorded_pane_gone_entry(record) =>
+                if self.recorded_pane_missing(record) || self.recorded_pane_gone_entry(record) =>
             {
+                // The retry is this caller's exact command -- registry,
+                // the Herdr probed, the digest already proved against
+                // the record, and --keep-slot when asserted -- never a
+                // bare spelling with a placeholder digest that could
+                // re-hit the slot gate or another Herdr (#3000). When no
+                // faithful command can be printed, say to rerun the one
+                // that was.
+                *recovery = RecoveryAction::RetireDeadNative {
+                    name: record.name.clone(),
+                    token: record.token.clone(),
+                    record_sha256: record_sha256.to_owned(),
+                    keep_slot,
+                };
+                let retry = self
+                    .printed_command(recovery)
+                    .map(|command| format!("retry `{command}`"))
+                    .unwrap_or_else(|| "retry the same --retire-dead-native command".to_owned());
+                let revive = self
+                    .printed_command(&RecoveryAction::Revive {
+                        name: record.name.clone(),
+                        token: record.token.clone(),
+                    })
+                    .map(|command| format!(", or revive it with `{command}`"))
+                    .unwrap_or_default();
                 Err(fail(format!(
-                    "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {} --retire-dead-native --expected-token {} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {}` once its process is gone",
-                    record.name,
-                    token_marker(&record.token),
-                    record.name
+                    "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then {retry}{revive} once its process is gone"
                 )))
             }
             Ok(_) => Err(fail("the recorded Herdr agent still exists")),
@@ -20621,6 +20667,7 @@ its drain would also type, so it was not queued",
         pinned: &PinnedAgentDirectory,
         queue: &RetirementQueue,
         options: &StopOptions,
+        recovery: &mut RecoveryAction,
     ) -> Result<Value> {
         let expected_token = options.expected_token.as_deref().ok_or_else(|| {
             fail("dead native retirement requires --expected-token and --expected-record-sha256")
@@ -20640,7 +20687,7 @@ its drain would also type, so it was not queued",
             return Err(fail("native record changed before dead native retirement"));
         }
         self.verify_retirement_queue(pinned, queue)?;
-        self.require_dead_native(&initial.record)?;
+        self.require_dead_native(&initial.record, expected_hash, options.keep_slot, recovery)?;
         let (_, destination) = self.archive_destination(&initial.record)?;
         let mut published = false;
         self.publish_pinned_directory_with_preflight(
@@ -20660,7 +20707,12 @@ its drain would also type, so it was not queued",
                         "native record generation changed before dead native retirement",
                     ));
                 }
-                self.require_dead_native(&final_snapshot.record)?;
+                self.require_dead_native(
+                    &final_snapshot.record,
+                    expected_hash,
+                    options.keep_slot,
+                    recovery,
+                )?;
                 self.verify_retirement_queue(pinned, queue)?;
                 if self.dead_adoption_snapshot(pinned, expected_token)? != initial {
                     return Err(fail(
@@ -21047,6 +21099,30 @@ its drain would also type, so it was not queued",
         Ok(Some((slot.to_owned(), project, executable, generation)))
     }
 
+    /// The `stop.json` at `path` as (device, inode, bytes), or `None`
+    /// when absent (#3000). Anything but a regular file refuses, so a
+    /// kept stop learns that before any side effect; malformed bytes
+    /// are captured as they are, because a stale record is replaced,
+    /// never parsed.
+    fn stop_record_state(path: &Path) -> Result<StopRecordState> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(fail(error.to_string())),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(fail(format!(
+                "stop.json is not a regular file: {}",
+                agent_queue::error::display_path(path)
+            )));
+        }
+        Ok(Some((
+            metadata.dev(),
+            metadata.ino(),
+            fs::read(path).map_err(|error| fail(error.to_string()))?,
+        )))
+    }
+
     /// Remove the retired lane's slot (#2945 Slice 2).
     ///
     /// Runs only after the lane's own retirement succeeded and the
@@ -21058,9 +21134,9 @@ its drain would also type, so it was not queued",
         lane: &str,
         judgement: Option<(String, PathBuf, PathBuf, i64)>,
         mut result: Value,
-        kept_slot: Option<Value>,
+        kept_slot: Option<(Value, StopRecordState)>,
     ) -> Result<Value> {
-        if let Some(kept) = kept_slot {
+        if let Some((kept, before)) = kept_slot {
             // The existing records carry this, with no parallel state: the
             // archived agent.json keeps slot/slot_project/cwd, the archive's
             // stop.json records the slot awaiting a coordinator decision,
@@ -21071,19 +21147,28 @@ its drain would also type, so it was not queued",
             let archive = PathBuf::from(result["archive"].as_str().unwrap_or_default());
             let stop_record = archive.join("stop.json");
             let recorded = (|| -> Result<()> {
-                let mut existing = if stop_record.exists() {
-                    serde_json::from_slice::<Value>(
-                        &fs::read(&stop_record).map_err(|e| fail(e.to_string()))?,
-                    )
-                    .map_err(|error| fail(error.to_string()))
-                    .and_then(|value| {
-                        value
-                            .is_object()
-                            .then_some(value)
-                            .ok_or_else(|| fail("archived stop.json is not an object"))
-                    })?
-                } else {
-                    json!({})
+                // Merge only a stop record this retirement freshly wrote
+                // (the closed-foreign archive writes one atomically, so
+                // its identity or bytes differ). A record unchanged from
+                // before the retirement is stale -- revive renames the
+                // archive back without clearing it -- so its stopped_at,
+                // source, detail and pane must not ride beside the new
+                // slot_kept, and a malformed stale record is replaced
+                // rather than losing slot_kept after the pane closed
+                // (#3000).
+                let after = Self::stop_record_state(&stop_record)?;
+                let mut existing = match &after {
+                    Some((_, _, content)) if after != before => {
+                        serde_json::from_slice::<Value>(content)
+                            .map_err(|error| fail(error.to_string()))
+                            .and_then(|value| {
+                                value
+                                    .is_object()
+                                    .then_some(value)
+                                    .ok_or_else(|| fail("archived stop.json is not an object"))
+                            })?
+                    }
+                    _ => json!({}),
                 };
                 if existing.get("stopped_at").is_none() {
                     existing["stopped_at"] = json!(unix_seconds());
@@ -21300,15 +21385,23 @@ its drain would also type, so it was not queued",
         // write-handoff+release still reads no-handoff, and hard-blocks a
         // successor's branch-changed checkout) and no removal. Every
         // agentctl guard below still applies.
-        let kept_slot = options.keep_slot.then(|| {
-            json!({
-                "slot": record.slot,
-                "project": record.slot_project.clone().map(PathBuf::from)
-                    .or_else(|| discovered_slot_project(Path::new(&record.cwd))),
-                "kept": true,
-                "awaiting": "coordinator",
-            })
-        });
+        // Captured before any retirement side effect, so an unusable
+        // stop.json refuses while the pane still stands and a stale one
+        // is recognisable afterwards (#3000).
+        let kept_slot = if options.keep_slot {
+            Some((
+                json!({
+                    "slot": record.slot,
+                    "project": record.slot_project.clone().map(PathBuf::from)
+                        .or_else(|| discovered_slot_project(Path::new(&record.cwd))),
+                    "kept": true,
+                    "awaiting": "coordinator",
+                }),
+                Self::stop_record_state(&self.directory(&record.name)?.join("stop.json"))?,
+            ))
+        } else {
+            None
+        };
         let slot_judgement = if options.keep_slot {
             None
         } else {
@@ -21339,7 +21432,8 @@ its drain would also type, so it was not queued",
             let (pinned, queue) = retirement
                 .as_ref()
                 .expect("retirement pins and locks are held");
-            let result = self.retire_dead_native_locked(&record, pinned, queue, options)?;
+            let result =
+                self.retire_dead_native_locked(&record, pinned, queue, options, recovery)?;
             return self.remove_slot_after_retire(&record.name, slot_judgement, result, kept_slot);
         }
         if options.recover_legacy_adoption {
@@ -21823,6 +21917,7 @@ pub(crate) mod tests {
                     swap_terminal_before_effect: AtomicBool::new(false),
                     fail_rename_tab: AtomicBool::new(false),
                     agent_get_missing: AtomicBool::new(false),
+                    herdr_bin: Mutex::new(PathBuf::from("herdr")),
                     herdr_closed: Mutex::new(BTreeSet::new()),
                     gone_entries: Mutex::new(BTreeSet::new()),
                     print_after: Mutex::new(None),
@@ -22443,6 +22538,8 @@ pub(crate) mod tests {
         fail_rename_tab: AtomicBool,
         /// Whether `agent get NAME` fails with agent_not_found, as after Herdr re-detects a pane.
         agent_get_missing: AtomicBool,
+        /// The Herdr binary printed commands pin (#3000).
+        herdr_bin: Mutex<PathBuf>,
         /// Workspaces and panes Herdr has closed: lookups fail with its not-found codes.
         pub(crate) herdr_closed: Mutex<BTreeSet<String>>,
         /// Panes Herdr restored as entries with no process behind them (#2662):
@@ -23066,6 +23163,9 @@ pub(crate) mod tests {
         }
     }
     impl ManagedApi for Fake {
+        fn herdr_bin(&self) -> Option<PathBuf> {
+            Some(self.herdr_bin.lock().unwrap().clone())
+        }
         fn muse_journal_path(&self, _pane: &str) -> Option<PathBuf> {
             self.muse_journal_path.lock().unwrap().clone()
         }
@@ -26601,6 +26701,7 @@ fi
             .client
             .agent_get_missing
             .store(true, Ordering::Relaxed);
+        *fixture.client.herdr_bin.lock().unwrap() = PathBuf::from("/custom/herdr-x");
         let manager = fixture.manager();
         let status = manager.status("worker").unwrap();
         assert_eq!(status["agent_status"], "unknown", "{status}");
@@ -26611,6 +26712,15 @@ fi
             format!("{:x}", Sha256::digest(&raw))
         );
         let command = recovery["command"].as_str().unwrap();
+        // The Herdr probed is pinned beside the registry: a copy must
+        // not prove death against the default binary (#3000).
+        assert!(
+            command.contains(&format!(
+                "--registry={} --herdr-bin=/custom/herdr-x stop worker",
+                fixture.root.join("registry").display()
+            )),
+            "{command}"
+        );
         assert!(command.contains("--retire-dead-native"), "{command}");
         assert!(command.contains("--expected-token=sha256:"), "{command}");
         assert!(command.ends_with("--keep-slot"), "{command}");
@@ -26639,6 +26749,156 @@ fi
             true
         );
         assert_eq!(fake_calls(&fixture), "");
+    }
+
+    #[test]
+    fn dead_native_status_refuses_a_same_token_rewrite_and_a_non_utf8_registry() {
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        let manager = fixture.manager();
+        let probed = manager.load("worker").unwrap();
+        let mut status = json!({"agent_status": "unknown"});
+        manager.add_dead_native_recovery(&probed, &mut status);
+        assert!(status.get("dead_native_recovery").is_some(), "{status}");
+        // Same token, different slot and pane: the digest would pin a
+        // record that was never probed, so no command is printed.
+        let mut rewritten = probed.clone();
+        rewritten.slot = Some("slot-b".to_owned());
+        rewritten.pane_id = Some("elsewhere".to_owned());
+        manager.save(&rewritten).unwrap();
+        let mut status = json!({"agent_status": "unknown"});
+        manager.add_dead_native_recovery(&probed, &mut status);
+        assert!(status.get("dead_native_recovery").is_none(), "{status}");
+        // A non-UTF-8 registry gets no lossy approximation.
+        use std::os::unix::ffi::OsStringExt as _;
+        let registry = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/reg-\xff".to_vec()));
+        let manager = ManagedAgents::new(&fixture.client, &registry).unwrap();
+        assert!(manager
+            .printed_command(&RecoveryAction::RetireDeadNative {
+                name: "worker".to_owned(),
+                token: probed.token.clone(),
+                record_sha256: "a".repeat(64),
+                keep_slot: true,
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn current_boot_dead_native_retry_is_the_exact_kept_command() {
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        *fixture.client.herdr_bin.lock().unwrap() = PathBuf::from("/custom/herdr-x");
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.harness_identity = None;
+        record.custom_process_identity = None;
+        manager.save(&record).unwrap();
+        fixture.client.panes.lock().unwrap().clear();
+        let raw = fs::read(fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&raw));
+        let failure = manager
+            .advised_stop_with_options(
+                "worker",
+                StopOptions {
+                    expected_token: Some(token_marker(&record.token)),
+                    expected_record_sha256: Some(digest.clone()),
+                    retire_dead_native: true,
+                    keep_slot: true,
+                    ..StopOptions::default()
+                },
+            )
+            .unwrap_err();
+        // The CLI recovery line is that command too, not doctor.
+        assert_eq!(
+            failure.recovery,
+            RecoveryAction::RetireDeadNative {
+                name: "worker".to_owned(),
+                token: record.token.clone(),
+                record_sha256: digest.clone(),
+                keep_slot: true,
+            }
+        );
+        let error = failure.to_string();
+        assert!(error.contains("current boot is not proof"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "retry `agentctl --registry={} --herdr-bin=/custom/herdr-x stop worker \
+                 --retire-dead-native --expected-token={} \
+                 --expected-record-sha256={digest} --keep-slot`",
+                fixture.root.join("registry").display(),
+                token_marker(&record.token)
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("<sha256-of-agent.json>"), "{error}");
+        assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+    }
+
+    #[test]
+    fn keep_slot_replaces_a_malformed_stale_stop_record_and_merges_a_fresh_one() {
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        let manager = fixture.manager();
+        fs::write(
+            fixture.root.join("registry/agents/worker/stop.json"),
+            b"{not json",
+        )
+        .unwrap();
+        let stopped = manager.stop_with_options("worker", keep_options()).unwrap();
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let record = agent::read_private_json(&archive.join("stop.json")).unwrap();
+        assert_eq!(record["slot_kept"], stopped["slot_kept"]);
+        assert!(record["stopped_at"].is_number(), "{record}");
+        assert_eq!(record.as_object().unwrap().len(), 2, "{record}");
+
+        // A record the retirement itself wrote (closed-foreign) merges.
+        let fresh = fixture.root.join("fresh-archive");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(
+            fresh.join("stop.json"),
+            br#"{"source":"pane-missing","detail":"gone","stopped_at":42}"#,
+        )
+        .unwrap();
+        let kept = json!({"slot": "slot-a", "kept": true, "awaiting": "coordinator"});
+        let result = manager
+            .remove_slot_after_retire(
+                "worker",
+                None,
+                json!({"archive": fresh}),
+                Some((kept.clone(), None)),
+            )
+            .unwrap();
+        assert_eq!(result["slot_kept"], kept);
+        let record = agent::read_private_json(&fresh.join("stop.json")).unwrap();
+        assert_eq!(record["source"], "pane-missing");
+        assert_eq!(record["stopped_at"], 42);
+        assert_eq!(record["slot_kept"], kept);
+
+        // An unchanged valid record is stale, however it got there: it
+        // is replaced, not merged.
+        let stale = fixture.root.join("stale-archive");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(
+            stale.join("stop.json"),
+            br#"{"source":"pane-missing","detail":"old","stopped_at":1,"pane_id":"old"}"#,
+        )
+        .unwrap();
+        let before = ManagedAgents::<Fake>::stop_record_state(&stale.join("stop.json")).unwrap();
+        manager
+            .remove_slot_after_retire(
+                "worker",
+                None,
+                json!({"archive": stale}),
+                Some((kept.clone(), before)),
+            )
+            .unwrap();
+        let record = agent::read_private_json(&stale.join("stop.json")).unwrap();
+        assert_eq!(record["slot_kept"], kept);
+        assert!(
+            record.get("source").is_none() && record.get("pane_id").is_none(),
+            "{record}"
+        );
+        assert!(
+            record["stopped_at"].as_f64().is_some_and(|at| at > 1.0),
+            "{record}"
+        );
     }
 
     #[test]

@@ -1621,6 +1621,64 @@ fn revive_archived_completes_while_this_process_already_holds_the_queue_locks() 
 }
 
 #[test]
+fn revive_then_kept_stop_writes_a_fresh_stop_record() {
+    // #3000: revive_archived renames the archive back without clearing
+    // stop.json, so the next kept stop must not merge the old
+    // stopped_at/source/detail/pane beside its new slot_kept.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    let stopped = fixture.manager().stop("worker").unwrap();
+    let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+    fs::write(
+        archive.join("stop.json"),
+        br#"{"source":"pane-missing","detail":"old","stopped_at":1,"pane_id":"old-pane"}"#,
+    )
+    .unwrap();
+    kill_owned(&fixture, &record);
+    let revived = fixture
+        .manager()
+        .revive_archived("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(revived["revived"], json!(true), "{revived}");
+    let manager = fixture.manager();
+    let mut record = manager.load("worker").unwrap();
+    record.slot = Some("slot-a".to_owned());
+    record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+    manager.save(&record).unwrap();
+    let stopped = manager.stop_with_options("worker", keep_options()).unwrap();
+    let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+    let record = agent::read_private_json(&archive.join("stop.json")).unwrap();
+    assert_eq!(record["slot_kept"], stopped["slot_kept"]);
+    assert!(
+        record["stopped_at"].as_f64().is_some_and(|at| at > 1.0),
+        "{record}"
+    );
+    assert!(
+        record.get("source").is_none()
+            && record.get("detail").is_none()
+            && record.get("pane_id").is_none(),
+        "{record}"
+    );
+}
+
+#[test]
 fn revive_preserves_producer_decimals_in_stopped_and_resumed_generations() {
     let timestamp = 1_791_594_983.664_875_7;
     let numbers = json!({

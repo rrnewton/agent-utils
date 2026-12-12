@@ -47,6 +47,8 @@ HOOKS_TRUST_DIALOG_TEXT = (
 
 class FakeManagedClient:
     def __init__(self) -> None:
+        #: The Herdr binary printed commands pin (#3000).
+        self.herdr_bin = "herdr"
         self.workspace: str | None = None
         self.infos: dict[str, AgentPaneInfo] = {}
         self.presentations: list[Pane] = []

@@ -3723,7 +3723,9 @@ class ManagedAgents:
                             f"refusing to retire or revive over it — remedy: stop process {pid} first")
         return None
 
-    def _require_dead_native(self, record: AgentRecord) -> None:
+    def _require_dead_native(
+        self, record: AgentRecord, *, record_sha256: str, keep_slot: bool,
+    ) -> None:
         """A native agent is gone only when Herdr says so, or boot proof (#1944) applies.
 
         Herdr offers no agent-object deletion, so a stale object naming a gone
@@ -3749,14 +3751,29 @@ class ManagedAgents:
                 return
             raise AgentDeliveryError(f"cannot prove the recorded Herdr agent is gone: {exc}") from exc
         if self._recorded_pane_missing(record) or self._recorded_pane_gone_entry(record):
-            raise AgentDeliveryError(
-                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {record.name} --retire-dead-native --expected-token {token_marker(record.token)} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {record.name}` once its process is gone"
-            )
+            # This caller's exact command -- registry, the Herdr probed,
+            # the digest already proved, and --keep-slot when asserted
+            # -- never a bare spelling with a placeholder digest that
+            # could re-hit the slot gate or another Herdr (#3000). When
+            # no faithful command can be printed, rerun the one that was.
+            command = self._dead_native_command(record, record_sha256, keep_slot)
+            retry = (f"retry `{command}`" if command is not None
+                     else "retry the same --retire-dead-native command")
+            prefix = self._printed_prefix()
+            revive = ("" if prefix is None else ", or revive it with `"
+                      + shlex.join([*prefix, "revive", record.name,
+                                    f"--expected-token={token_marker(record.token)}"])
+                      + "`")
+            raise _with_recovery(AgentDeliveryError(
+                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then {retry}{revive} once its process is gone"
+            ), RecoveryAction("retire-dead-native", name=record.name,
+                              token=record.token, record_sha256=record_sha256,
+                              keep_slot=keep_slot))
         raise AgentDeliveryError("the recorded Herdr agent still exists")
 
     def _retire_dead_native(
         self, record: AgentRecord, *, expected_token: str,
-        expected_record_sha256: str,
+        expected_record_sha256: str, keep_slot: bool = False,
     ) -> dict[str, object]:
         """Archive a native record whose Herdr agent is gone; closes nothing."""
         with self._identity_transaction():
@@ -3770,7 +3787,8 @@ class ManagedAgents:
                         raise AgentDeliveryError(
                             f"agent {record.name!r} record changed before dead-native retirement"
                         )
-                    self._require_dead_native(initial.record)
+                    self._require_dead_native(initial.record, record_sha256=expected_record_sha256,
+                                              keep_slot=keep_slot)
                     _archive, destination = self._archive_destination(initial.record)
 
                     def before_publish() -> None:
@@ -3781,7 +3799,8 @@ class ManagedAgents:
                             raise AgentDeliveryError(
                                 f"agent {record.name!r} record changed before dead-native publication"
                             )
-                        self._require_dead_native(final.record)
+                        self._require_dead_native(final.record, record_sha256=expected_record_sha256,
+                                          keep_slot=keep_slot)
                         if self._record_bytes(pinned) != initial.content:
                             raise AgentDeliveryError(
                                 f"agent {record.name!r} record changed during final death proof"
@@ -5568,6 +5587,43 @@ class ManagedAgents:
         self._add_dead_native_recovery(record, result)
         return result
 
+    def _printed_prefix(self) -> list[str] | None:
+        """``agentctl --registry=... --herdr-bin=...``, or ``None`` (#3000).
+
+        As stop recovery renders it: the Herdr this client probed
+        through is pinned beside the registry, because a copied bare
+        command could resolve the default binary and an
+        ``agent_not_found`` from the wrong Herdr would archive a
+        possibly live lane. A non-UTF-8, empty or NUL path, or a client
+        with no Herdr binary, prints nothing rather than a lossy or bare
+        approximation.
+        """
+        herdr_bin = getattr(self.client, "herdr_bin", None)
+        if not isinstance(herdr_bin, str):
+            return None
+        registry = os.path.abspath(self.registry)
+        for value in (registry, herdr_bin):
+            if not value or "\0" in value:
+                return None
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                return None
+        return ["agentctl", f"--registry={registry}", f"--herdr-bin={herdr_bin}"]
+
+    def _dead_native_command(
+        self, record: AgentRecord, digest: str, keep_slot: bool,
+    ) -> str | None:
+        prefix = self._printed_prefix()
+        if prefix is None:
+            return None
+        argv = [*prefix, "stop", record.name, "--retire-dead-native",
+                f"--expected-token={token_marker(record.token)}",
+                f"--expected-record-sha256={digest}"]
+        if keep_slot:
+            argv.append("--keep-slot")
+        return shlex.join(argv)
+
     def _add_dead_native_recovery(
         self, record: AgentRecord, result: dict[str, object],
     ) -> None:
@@ -5590,24 +5646,27 @@ class ManagedAgents:
                 or record.adapter not in ("herdr", "herdr-pane", "herdr-relay")):
             return
         try:
-            content = (self._directory(record.name) / "agent.json").read_bytes()
-            if self._load(record.name).token != record.token:
+            path = self._directory(record.name) / "agent.json"
+            content = path.read_bytes()
+            # The digest must pin the record that was probed, not
+            # whatever holds the name now: the full loaded document
+            # must still equal the probed one (a same-token rewrite of
+            # slot, adapter or pane is a different record), and the
+            # bytes must still be the bytes digested (#3000).
+            if (self._load(record.name).to_document() != record.to_document()
+                    or path.read_bytes() != content):
                 return
         except (OSError, HerdrRunError):
             return
         marker = token_marker(record.token)
         digest = hashlib.sha256(content).hexdigest()
-        argv = [
-            "agentctl", f"--registry={os.path.abspath(self.registry)}",
-            "stop", record.name, "--retire-dead-native",
-            f"--expected-token={marker}", f"--expected-record-sha256={digest}",
-        ]
-        if record.slot:
-            argv.append("--keep-slot")
+        command = self._dead_native_command(record, digest, bool(record.slot))
+        if command is None:
+            return
         result["dead_native_recovery"] = {
             "expected_token": marker,
             "expected_record_sha256": digest,
-            "command": shlex.join(argv),
+            "command": command,
             "note": ("succeeds only when Herdr reports the agent gone or the "
                      "previous-boot proof holds; it archives the record and "
                      "closes no pane"),
@@ -8663,6 +8722,28 @@ class ManagedAgents:
             )
         return slot, project, executable, generation
 
+    @staticmethod
+    def _stop_record_state(path: Path) -> tuple[int, int, bytes] | None:
+        """The ``stop.json`` at ``path`` as (device, inode, bytes) (#3000).
+
+        ``None`` when absent; anything but a regular file refuses, so a
+        kept stop learns that before any side effect. Malformed bytes
+        are captured as they are, because a stale record is replaced,
+        never parsed.
+        """
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise AgentDeliveryError(f"cannot inspect stop.json: {exc}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise AgentDeliveryError(f"stop.json is not a regular file: {path}")
+        try:
+            return info.st_dev, info.st_ino, path.read_bytes()
+        except OSError as exc:
+            raise AgentDeliveryError(f"cannot read stop.json: {exc}") from exc
+
     def _remove_slot_after_retire(
         self,
         record: AgentRecord,
@@ -8670,6 +8751,7 @@ class ManagedAgents:
         result: dict[str, object],
         *,
         keep_slot: bool = False,
+        stop_record_before: tuple[int, int, bytes] | None = None,
     ) -> dict[str, object]:
         """Remove the retired lane's slot, or record it kept (#2945, #3000).
 
@@ -8697,8 +8779,19 @@ class ManagedAgents:
             archive = Path(str(result["archive"]))
             stop_record = archive / "stop.json"
             try:
-                existing = (json.loads(stop_record.read_text(encoding="utf-8"))
-                            if stop_record.exists() else {})
+                # Merge only a stop record this retirement freshly wrote
+                # (the closed-foreign archive writes one atomically, so
+                # its identity or bytes differ). A record unchanged from
+                # before the retirement is stale -- revive renames the
+                # archive back without clearing it -- so its stopped_at,
+                # source, detail and pane must not ride beside the new
+                # slot_kept, and a malformed stale record is replaced
+                # rather than losing slot_kept after the pane closed
+                # (#3000).
+                after = self._stop_record_state(stop_record)
+                existing = (json.loads(after[2])
+                            if after is not None and after != stop_record_before
+                            else {})
                 if not isinstance(existing, dict):
                     raise ValueError("archived stop.json is not an object")
                 existing.setdefault("stopped_at", time.time())
@@ -8787,7 +8880,7 @@ class ManagedAgents:
             # A printed retry must not drop --keep-slot and re-hit the
             # slot gate the caller explicitly set aside (#3000).
             if keep_slot and exc.recovery_action is not None \
-                    and exc.recovery_action.command in ("stop", "retire-dead-adoption"):
+                    and exc.recovery_action.command in ("stop", "retire-dead-adoption", "retire-dead-native"):
                 exc.recovery_action = replace(exc.recovery_action, keep_slot=True)
             raise
 
@@ -8861,6 +8954,11 @@ class ManagedAgents:
             # handoff so write-handoff+release still reads no-handoff,
             # and hard-blocks a successor's branch-changed checkout) and
             # no removal. Every agentctl guard below still applies.
+            # Captured before any retirement side effect, so an unusable
+            # stop.json refuses while the pane still stands and a stale
+            # one is recognisable afterwards (#3000).
+            stop_record_before = (self._stop_record_state(
+                self._directory(record.name) / "stop.json") if keep_slot else None)
             slot_judgement = None if keep_slot else self._assert_slot_retireable(record)
             if retire_dead_native:
                 assert expected_token is not None and expected_record_sha256 is not None
@@ -8869,7 +8967,8 @@ class ManagedAgents:
                     self._retire_dead_native(
                         record, expected_token=expected_token,
                         expected_record_sha256=expected_record_sha256,
-                    ), keep_slot=keep_slot,
+                        keep_slot=keep_slot,
+                    ), keep_slot=keep_slot, stop_record_before=stop_record_before,
                 )
             if retire_dead_adoption:
                 assert expected_token is not None and expected_record_sha256 is not None
@@ -8878,7 +8977,7 @@ class ManagedAgents:
                     self._retire_dead_adoption(
                         record, expected_token=expected_token,
                         expected_record_sha256=expected_record_sha256,
-                    ), keep_slot=keep_slot,
+                    ), keep_slot=keep_slot, stop_record_before=stop_record_before,
                 )
             if recover_legacy_adoption:
                 return self._remove_slot_after_retire(
@@ -8887,7 +8986,7 @@ class ManagedAgents:
                         record, expected_token=expected_token,
                         expected_record_sha256=expected_record_sha256,
                         expected_token_explicit=expected_token_explicit,
-                    ), keep_slot=keep_slot,
+                    ), keep_slot=keep_slot, stop_record_before=stop_record_before,
                 )
             if expected_record_sha256 is not None:
                 raise AgentDeliveryError(
@@ -8901,7 +9000,7 @@ class ManagedAgents:
                         record, expected_token=expected_token,
                         expected_token_explicit=expected_token_explicit,
                         discard_queued_input=discard_queued_input,
-                    ), keep_slot=keep_slot,
+                    ), keep_slot=keep_slot, stop_record_before=stop_record_before,
                 )
             except HerdrRunError as exc:
                 if recovery is not None and exc.recovery_action is None:

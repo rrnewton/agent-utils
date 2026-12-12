@@ -24,7 +24,7 @@ from agentctl.stop_recovery import stop_refusal_message
 from typing import cast
 from agentctl.client import HerdrClient
 
-from agentctl.subagents import ManagedAgents, redact_token_values
+from agentctl.subagents import ManagedAgents, redact_token_values, token_marker
 
 from .test_herdr_subagents import FakeManagedClient, setup
 
@@ -348,6 +348,7 @@ def test_unknown_native_status_prints_exact_dead_native_command(
         raise HerdrUnavailable('agent get: {"error":{"code":"agent_not_found"}}')
 
     monkeypatch.setattr(fake, "agent_pane", gone)
+    fake.herdr_bin = "/custom/herdr-x"
     status = manager.status("worker")
     assert status["agent_status"] == "unknown"
     recovery = status["dead_native_recovery"]
@@ -358,7 +359,9 @@ def test_unknown_native_status_prints_exact_dead_native_command(
     raw = (manager._directory("worker") / "agent.json").read_bytes()
     assert recovery["expected_record_sha256"] == hashlib.sha256(raw).hexdigest()
     argv = shlex.split(str(recovery["command"]))
-    assert argv[:2] == ["agentctl", f"--registry={manager.registry}"]
+    # The Herdr probed is pinned beside the registry (#3000).
+    assert argv[:3] == ["agentctl", f"--registry={manager.registry}",
+                        "--herdr-bin=/custom/herdr-x"]
     assert "--retire-dead-native" in argv and "--keep-slot" in argv
     # The printed path works; honestly, it closes no pane.
     result = manager.stop(
@@ -399,3 +402,86 @@ def test_keep_slot_refuses_non_interactive_runtime(
     sessions = Sessions(cast(HerdrClient, fake), manager.registry)
     with pytest.raises(AgentDeliveryError, match="only to interactive"):
         sessions.stop("worker", keep_slot=True)
+
+
+def test_dead_native_status_refuses_a_same_token_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "blocked")
+    manager, _fake = _slotted(tmp_path, monkeypatch)
+    probed = manager._load("worker")
+    status: dict[str, object] = {"agent_status": "unknown"}
+    manager._add_dead_native_recovery(probed, status)
+    assert "dead_native_recovery" in status
+    rewritten = manager._load("worker")
+    rewritten.slot = "slot-b"
+    rewritten.pane_id = "elsewhere"
+    manager._save(rewritten)
+    status = {"agent_status": "unknown"}
+    manager._add_dead_native_recovery(probed, status)
+    assert "dead_native_recovery" not in status
+
+
+def test_current_boot_dead_native_retry_is_the_exact_kept_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "blocked")
+    manager, fake = _slotted(tmp_path, monkeypatch)
+    fake.herdr_bin = "/custom/herdr-x"
+    record = manager._load("worker")
+    record.harness_identity = None
+    record.custom_process_identity = None
+    manager._save(record)
+    fake.presentations = []
+    raw = (manager._directory("worker") / "agent.json").read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    with pytest.raises(AgentDeliveryError, match="current boot is not proof") as caught:
+        manager.stop("worker", retire_dead_native=True, keep_slot=True,
+                     expected_token=token_marker(record.token),
+                     expected_record_sha256=digest)
+    message = str(caught.value)
+    assert (f"retry `agentctl --registry={manager.registry} "
+            f"--herdr-bin=/custom/herdr-x stop worker --retire-dead-native "
+            f"--expected-token={token_marker(record.token)} "
+            f"--expected-record-sha256={digest} --keep-slot`") in message
+    assert "<sha256-of-agent.json>" not in message
+    # The CLI recovery line is that command too, not doctor.
+    printed = stop_refusal_message(
+        caught.value, prefix="agentctl", registry=str(manager.registry),
+        herdr_bin="/custom/herdr-x")
+    assert printed.rsplit("Recovery command: ", 1)[1].endswith(
+        f"--expected-record-sha256={digest} --keep-slot")
+    assert "--retire-dead-native" in printed.rsplit("Recovery command: ", 1)[1]
+    assert manager._load("worker").lifecycle == "running"
+
+
+def _kept_with_stale_stop_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes,
+) -> dict[str, object]:
+    _fake_wrkslots(tmp_path, monkeypatch, "blocked")
+    manager, _fake = _slotted(tmp_path, monkeypatch)
+    (manager._directory("worker") / "stop.json").write_bytes(content)
+    result = manager.stop("worker", keep_slot=True)
+    archive = Path(str(result["archive"]))
+    record = json.loads((archive / "stop.json").read_text(encoding="utf-8"))
+    assert isinstance(record, dict)
+    assert record["slot_kept"] == result["slot_kept"]
+    return record
+
+
+def test_keep_slot_revived_stale_stop_record_is_not_merged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Revive renames the archive back without clearing stop.json.
+    record = _kept_with_stale_stop_record(
+        tmp_path, monkeypatch,
+        b'{"source":"pane-missing","detail":"old","stopped_at":1,"pane_id":"old"}')
+    assert set(record) == {"stopped_at", "slot_kept"}
+    assert isinstance(record["stopped_at"], float) and record["stopped_at"] > 1
+
+
+def test_keep_slot_malformed_stale_stop_record_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _kept_with_stale_stop_record(tmp_path, monkeypatch, b"{not json")
+    assert set(record) == {"stopped_at", "slot_kept"}

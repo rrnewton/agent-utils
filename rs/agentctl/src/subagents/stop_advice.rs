@@ -289,6 +289,26 @@ impl StopContext {
         Self { prefix }
     }
 
+    /// The exact command, or `None` when no faithful one can be printed:
+    /// a non-UTF-8 or empty registry or Herdr binary, or retirement
+    /// authority that does not validate. Never a lossy path and never a
+    /// bare command that could resolve a different registry or Herdr
+    /// (#3000); callers print nothing rather than an approximation.
+    pub(super) fn exact_command(&self, recovery: &RecoveryAction) -> Option<String> {
+        let mut arguments = self.prefix.clone()?;
+        if !recovery.valid_retirement_authority() {
+            return None;
+        }
+        arguments.extend(recovery.arguments());
+        Some(
+            arguments
+                .iter()
+                .map(|argument| shell_word(argument))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
     pub(crate) fn command(&self, recovery: &RecoveryAction) -> String {
         let (mut arguments, recovery) = match &self.prefix {
             Some(prefix) => (prefix.clone(), recovery),

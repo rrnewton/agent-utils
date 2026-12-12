@@ -42,12 +42,13 @@ def stop_refusal_message(
                 and expected_record_sha256 != action.record_sha256)):
         action = RecoveryAction("doctor")
     argv = ["agentctl", "--registry=" + os.path.abspath(registry), "--herdr-bin=" + herdr_bin]
-    if (action.command == "retire-dead-adoption" and action.name and action.token
+    if (action.command in ("retire-dead-adoption", "retire-dead-native")
+            and action.name and action.token
             and "\0" not in action.name and "\0" not in action.token
             and action.record_sha256 is not None
             and re.fullmatch(r"[0-9a-f]{64}", action.record_sha256) is not None):
         argv.extend([
-            "stop", action.name, "--retire-dead-adoption",
+            "stop", action.name, f"--{action.command}",
             "--expected-token=" + token_marker(action.token),
             "--expected-record-sha256=" + action.record_sha256,
         ])

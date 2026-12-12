@@ -1943,6 +1943,12 @@ impl HerdrClient {
             snapshot: None,
         })
     }
+    /// The Herdr executable this client was configured with, exactly as
+    /// given: a printed command pins it so a copy cannot prove death
+    /// against a different Herdr (#3000).
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
     /// Answer read-only queries once per pass, each call bounded by `call_timeout`; see
     /// [`Self::begin_pass`]. Meant only for an observer such as `agentctl watch-agents`, which
     /// types into no pane through this client.

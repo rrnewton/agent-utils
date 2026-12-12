@@ -3877,7 +3877,7 @@ agentctl stop NAME --expected-token=sha256:<12 hex> --keep-slot
 # 3. Status is unknown. One agent's status prints dead_native_recovery:
 #    the token marker, the raw agent.json SHA-256, and this whole command.
 agentctl status NAME
-agentctl --registry=REGISTRY stop NAME --retire-dead-native \
+agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME --retire-dead-native \
   --expected-token=sha256:<12 hex> --expected-record-sha256=<64 hex> --keep-slot
 ```
 

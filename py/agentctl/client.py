@@ -1428,6 +1428,16 @@ class HerdrClient:
         self._environ = dict(os.environ if environ is None else environ)
         self._sleep = sleep
 
+    @property
+    def herdr_bin(self) -> str:
+        """The Herdr executable configured, exactly as given (#3000).
+
+        A printed command pins it beside the registry, so a copy cannot
+        resolve the default binary and prove death against the wrong
+        Herdr.
+        """
+        return self._bin
+
     # ---- plumbing ---------------------------------------------------------------------------
 
     def _executable(self) -> str:

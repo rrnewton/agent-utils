@@ -5321,6 +5321,16 @@ fn restore_teams_filters(raw: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
         .collect()
 }
 
+/// The live-designated-coordinator refusal (#721). Its printed handover
+/// retry carries the caller's `--keep-slot`, so copying it cannot re-hit
+/// the slot gate the caller set aside (#3000).
+fn coordinator_stop_refusal(name: &str, keep_slot: bool) -> String {
+    format!(
+        "refused: {name} is this registry's live designated coordinator; stopping it strands agent-teams delivery through this registry. Hand over first (`agentctl stop {name} --handover-to NEW{}`) or, if the loss is intended, add `--force-coordinator`. (A coordinator whose harness is gone, and the --retire-dead-adoption, --retire-dead-native and --recover-legacy-adoption paths, are not refused.)",
+        if keep_slot { " --keep-slot" } else { "" }
+    )
+}
+
 fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, Failure> {
     if args.userguide {
         print!("{}", crate::USER_GUIDE);
@@ -7554,9 +7564,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         value.agent.name
                     );
                 } else {
-                    return Err(Failure::Usage(format!(
-                        "refused: {} is this registry's live designated coordinator; stopping it strands agent-teams delivery through this registry. Hand over first (`agentctl stop {} --handover-to NEW`) or, if the loss is intended, add `--force-coordinator`. (A coordinator whose harness is gone, and the --retire-dead-adoption, --retire-dead-native and --recover-legacy-adoption paths, are not refused.)",
-                        value.agent.name, value.agent.name
+                    return Err(Failure::Usage(coordinator_stop_refusal(
+                        &value.agent.name,
+                        value.keep_slot,
                     )));
                 }
             }
@@ -12165,6 +12175,15 @@ mod tests {
         };
         assert!(stop.force_coordinator);
         assert_eq!(stop.handover_to, None);
+    }
+
+    /// #3000: the handover retry a kept stop is refused with carries
+    /// --keep-slot; an ordinary stop's does not invent it.
+    #[test]
+    fn coordinator_handover_retry_carries_keep_slot() {
+        assert!(coordinator_stop_refusal("coord", true)
+            .contains("`agentctl stop coord --handover-to NEW --keep-slot`"));
+        assert!(!coordinator_stop_refusal("coord", false).contains("--keep-slot"));
     }
 
     #[test]
