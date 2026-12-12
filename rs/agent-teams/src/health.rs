@@ -425,13 +425,32 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
 
-    fn fixture(agents: &[(&str, Option<&str>, bool)], designated: Option<&str>) -> PathBuf {
+    /// Claim the first absent `<base>-<n>` from `start`. Hardening only
+    /// (#2032's flakes were #2588's process-wide fake): pid+counter names
+    /// can repeat across sandboxed runs, and leftovers would matter in an
+    /// undesignated fixture.
+    fn claim_dir(base: &Path, start: u64) -> PathBuf {
+        for n in start.. {
+            let dir = PathBuf::from(format!("{}-{n}", base.display()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("fixture dir: {e}"),
+            }
+        }
+        unreachable!()
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "agent-teams-health-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
+        claim_dir(
+            &std::env::temp_dir().join(format!("agent-teams-health-{tag}-{}", std::process::id())),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    fn fixture(agents: &[(&str, Option<&str>, bool)], designated: Option<&str>) -> PathBuf {
+        let dir = fresh_dir("registry");
         let me = crate::proof::identity_of(u64::from(std::process::id())).expect("self identity");
         for (name, parent, live) in agents {
             let agent_dir = dir.join("agents").join(name);
@@ -593,12 +612,7 @@ mod tests {
     /// Registry holding one agentcloud coordinator (`coord7`, started by
     /// `coord6`) with no pinned process identity, as agentctl records it.
     fn cloud_fixture() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
-        let dir = std::env::temp_dir().join(format!(
-            "agent-teams-health-cloud-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
+        let dir = fresh_dir("cloud");
         let agent_dir = dir.join("agents").join("coord7");
         std::fs::create_dir_all(&agent_dir).expect("agent dir");
         let record = json!({
@@ -798,5 +812,16 @@ mod tests {
             health.flags
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn fixtures_are_fresh_and_distinct() {
+        let base = fresh_dir("claim").join("candidate");
+        let a = PathBuf::from(format!("{}-7", base.display()));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("stale"), "x").unwrap();
+        let b = claim_dir(&base, 7);
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read_dir(&b).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 }
