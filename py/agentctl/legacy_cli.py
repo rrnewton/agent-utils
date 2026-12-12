@@ -51,11 +51,49 @@ def _bounded_uint(value: str) -> int:
     return parsed
 
 
+def keep_slot_teardown(program: str) -> str:
+    """The exact #3000 keep-slot sequence, shared by both stop helps.
+
+    Only case 1 spells the invoking program: the printed recovery and
+    dead-native commands are agentctl commands pinning the registry and
+    Herdr they were proved against, whichever CLI printed them.
+    """
+    return (
+        "Keep-slot teardown (#3000), per case:\n"
+        "1. Live, handed-off, released, dirty, or successor-held slot "
+        "(read any handoff first):\n"
+        f"     {program} stop NAME --keep-slot\n"
+        "   Only the recorded pane closes; the slot stays awaiting a "
+        "coordinator decision.\n"
+        "2. Harness exited, its pane at the idle shell: that command "
+        "refuses asking for a token\n"
+        "   and prints the exact Recovery command; run it as printed "
+        "(it pins the registry and\n"
+        "   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n"
+        "   --expected-token=sha256:<12 hex> --keep-slot. "
+        "That closes the exact recorded pane.\n"
+        "3. Unknown native: `agentctl status NAME` prints "
+        "dead_native_recovery -- the token\n"
+        "   marker, the raw agent.json SHA-256, and the whole command; "
+        "run that command as\n"
+        "   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n"
+        "   --retire-dead-native --expected-token=sha256:<12 hex>\n"
+        "   --expected-record-sha256=<64 hex> --keep-slot. It re-proves "
+        "Herdr reports the agent\n"
+        "   gone (or the previous-boot proof), archives the pinned record "
+        "bytes, and closes no\n"
+        "   pane; an unknown or mismatched agent still in the pane "
+        "refuses identity."
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = StopRecoveryParser(
         prog="herdr-agent",
         description="Queue, submit, inspect, and read interactive agents hosted in Herdr panes.",
         allow_abbrev=False,
+        epilog=keep_slot_teardown("herdr-agent"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"herdr-agent {__version__}")
     parser.add_argument("--userguide", action="store_true", help="print the installed user guide and exit")

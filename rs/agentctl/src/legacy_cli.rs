@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::agent::{self, AgentError, DrainOptions, QueueOutcome, Target};
 use crate::client::HerdrClient;
@@ -69,6 +69,8 @@ struct Args {
     retire_dead_native: bool,
     expected_record_sha256: Option<String>,
     keep_slot: bool,
+    handover_to: Option<String>,
+    force_coordinator: bool,
 }
 
 impl Default for Args {
@@ -109,6 +111,8 @@ impl Default for Args {
             retire_dead_native: false,
             expected_record_sha256: None,
             keep_slot: false,
+            handover_to: None,
+            force_coordinator: false,
         }
     }
 }
@@ -251,6 +255,11 @@ fn run(args: Args) -> Result<i32, CliError> {
     if args.retire_dead_native && command != "stop" {
         return Err(CliError::Usage(
             "--retire-dead-native is valid only with stop".to_owned(),
+        ));
+    }
+    if (args.handover_to.is_some() || args.force_coordinator) && command != "stop" {
+        return Err(CliError::Usage(
+            "--handover-to and --force-coordinator are valid only with stop".to_owned(),
         ));
     }
     if args.name.is_some()
@@ -396,7 +405,9 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
             || args.retire_dead_adoption
             || args.retire_dead_native
             || args.expected_record_sha256.is_some()
-            || args.keep_slot)
+            || args.keep_slot
+            || args.handover_to.is_some()
+            || args.force_coordinator)
     {
         return Err(CliError::Usage(
             "legacy recovery options are valid only with stop".to_owned(),
@@ -539,19 +550,7 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
             };
             write_json(&manager.start(name, cwd, options)?)?;
         }
-        "stop" => write_json(&manager.advised_stop_with_options(
-            name,
-            StopOptions {
-                expected_token: args.expected_token.clone(),
-                recover_legacy_adoption: args.recover_legacy_adoption,
-                retire_dead_adoption: args.retire_dead_adoption,
-                retire_dead_native: args.retire_dead_native,
-                expected_record_sha256: args.expected_record_sha256.clone(),
-                skip_cloud_halt: false,
-                discard_queued_input: false,
-                keep_slot: args.keep_slot,
-            },
-        )?)?,
+        "stop" => write_json(&stop_managed(&manager, name, &args)?)?,
         "list" => {
             if positional.is_some() || args.name.is_some() {
                 return Err(CliError::Usage(
@@ -612,6 +611,51 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
         }
     }
     Ok(0)
+}
+
+/// The legacy stop, behind the same designated-coordinator guard as
+/// `agentctl stop` (#721/#3000): this CLI used to call the manager
+/// directly, so a live designated coordinator -- kept slot or not --
+/// could be stopped here with no handover, stranding team delivery the
+/// main CLI protects. Handover, force, and the dead-record paths mean
+/// exactly what they mean there.
+fn stop_managed<A: crate::subagents::ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    args: &Args,
+) -> Result<Value, CliError> {
+    let handed_over = crate::cli::guard_designated_coordinator_stop(
+        manager,
+        name,
+        args.handover_to.as_deref(),
+        args.force_coordinator,
+        args.retire_dead_adoption || args.retire_dead_native || args.recover_legacy_adoption,
+        args.keep_slot,
+    )
+    .map_err(|error| match error {
+        crate::cli::CoordinatorStopError::Usage(message) => CliError::Usage(message),
+        crate::cli::CoordinatorStopError::Agent(error) => CliError::Agent(error),
+    })?;
+    manager
+        .advised_stop_with_options(
+            name,
+            StopOptions {
+                expected_token: args.expected_token.clone(),
+                recover_legacy_adoption: args.recover_legacy_adoption,
+                retire_dead_adoption: args.retire_dead_adoption,
+                retire_dead_native: args.retire_dead_native,
+                expected_record_sha256: args.expected_record_sha256.clone(),
+                skip_cloud_halt: false,
+                discard_queued_input: false,
+                keep_slot: args.keep_slot,
+            },
+        )
+        .map_err(|failure| {
+            if handed_over {
+                crate::cli::note_handover_kept_after_failed_stop(name, args.handover_to.as_deref());
+            }
+            CliError::Stop(failure)
+        })
 }
 
 fn print_stop_recovery(context: &StopContext, recovery: &RecoveryAction) {
@@ -799,6 +843,7 @@ where
                 "--retire-dead-adoption" => args.retire_dead_adoption = true,
                 "--retire-dead-native" => args.retire_dead_native = true,
                 "--keep-slot" => args.keep_slot = true,
+                "--force-coordinator" => args.force_coordinator = true,
                 option if value_option(option).is_some() => {
                     let value = raw
                         .get(index + 1)
@@ -861,6 +906,7 @@ fn value_option(option: &str) -> Option<()> {
             | "--goal-command-json"
             | "--expected-token"
             | "--expected-record-sha256"
+            | "--handover-to"
     )
     .then_some(())
 }
@@ -900,6 +946,7 @@ fn assign(args: &mut Args, option: &str, value: String) -> Result<(), String> {
         "--goal-command-json" => args.goal_command_json = Some(value),
         "--expected-token" => args.expected_token = Some(value),
         "--expected-record-sha256" => args.expected_record_sha256 = Some(value),
+        "--handover-to" => args.handover_to = Some(value),
         _ => return Err(format!("unsupported option {option}")),
     }
     Ok(())
@@ -1002,10 +1049,14 @@ fn usage_line() -> &'static str {
 }
 
 fn print_help() {
-    println!(
-        "usage: {}\n\nQueue, submit, inspect, and read interactive agents hosted in Herdr panes.\n\npositional arguments:\n  {{start,stop,list,wait,goal,bind-session,send,drain,status,read,userguide}}\n  text\n\noptions:\n  -h, --help\n  --version\n  --userguide\n  --file FILE\n  --pane PANE\n  --session-agent SESSION_AGENT\n  --session SESSION\n  --agent AGENT\n  --workspace WORKSPACE\n  --cwd CWD\n  --queue QUEUE\n  --ready-timeout READY_TIMEOUT\n  --working-timeout WORKING_TIMEOUT\n  --max-attempts MAX_ATTEMPTS\n  --lines LINES\n  --herdr-bin HERDR_BIN\n  --term-backend BACKEND\n  --tmux-bin TMUX_BIN\n  --tmux-socket NAME\n  --name NAME\n  --registry REGISTRY\n  --workspace-id WORKSPACE_ID\n  --harness HARNESS\n  --model MODEL\n  --resume SESSION\n  --harness-arg ARGUMENT\n  --brief TEXT\n  --startup-timeout SECONDS\n  --goal-command-json ARGV_JSON\n  --expected-token TOKEN\n  --recover-legacy-adoption\n  --retire-dead-adoption\n  --retire-dead-native\n  --expected-record-sha256 SHA256\n  --keep-slot\n\n--keep-slot (stop only) retires the harness and its recorded pane while keeping its\nwrkslots slot untouched, awaiting a coordinator decision; wrkslots is not consulted,\nevery agentctl guard still applies, and there is no idle check (#3000).\nRecovery applies only to stop. Select exactly one recovery flag and supply\n--expected-token TOKEN and the lowercase 64-hex SHA-256 of the raw agent.json bytes.\n--retire-dead-adoption archives a running adopted record with a dead pinned harness\nwithout querying Herdr. --retire-dead-native archives a running or launch-failed native record whose\nHerdr agent is gone, closing nothing. Example: herdr-agent stop reviewer --retire-dead-adoption\n  --expected-token TOKEN --expected-record-sha256 SHA256",
+    println!("{}", help_text());
+}
+
+fn help_text() -> String {
+    format!(
+        "usage: {}\n\nQueue, submit, inspect, and read interactive agents hosted in Herdr panes.\n\npositional arguments:\n  {{start,stop,list,wait,goal,bind-session,send,drain,status,read,userguide}}\n  text\n\noptions:\n  -h, --help\n  --version\n  --userguide\n  --file FILE\n  --pane PANE\n  --session-agent SESSION_AGENT\n  --session SESSION\n  --agent AGENT\n  --workspace WORKSPACE\n  --cwd CWD\n  --queue QUEUE\n  --ready-timeout READY_TIMEOUT\n  --working-timeout WORKING_TIMEOUT\n  --max-attempts MAX_ATTEMPTS\n  --lines LINES\n  --herdr-bin HERDR_BIN\n  --term-backend BACKEND\n  --tmux-bin TMUX_BIN\n  --tmux-socket NAME\n  --name NAME\n  --registry REGISTRY\n  --workspace-id WORKSPACE_ID\n  --harness HARNESS\n  --model MODEL\n  --resume SESSION\n  --harness-arg ARGUMENT\n  --brief TEXT\n  --startup-timeout SECONDS\n  --goal-command-json ARGV_JSON\n  --expected-token TOKEN\n  --recover-legacy-adoption\n  --retire-dead-adoption\n  --retire-dead-native\n  --expected-record-sha256 SHA256\n  --keep-slot\n  --handover-to NEW\n  --force-coordinator\n\n--keep-slot (stop only) retires the harness and its recorded pane while keeping its\nwrkslots slot untouched, awaiting a coordinator decision; wrkslots is not consulted,\nevery agentctl guard still applies, and there is no idle check (#3000) -- including, in\nthis Rust edition, the designated-coordinator guard `agentctl stop` runs: stopping the\nlive designated coordinator is refused without --handover-to NEW (the designation moves\nfirst and stays on NEW even if the stop then fails) or an explicit --force-coordinator,\nwhich warns; a coordinator whose harness is gone and the dead-record paths are not refused.\nKeep-slot teardown, per case:\n1. Live, handed-off, released, dirty, or successor-held slot (read any handoff first):\n     herdr-agent stop NAME --keep-slot\n   Only the recorded pane closes; the slot stays awaiting a coordinator decision.\n2. Harness exited, its pane at the idle shell: that command refuses asking for a token\n   and prints the exact Recovery command; run it as printed (it pins the registry and\n   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --expected-token=sha256:<12 hex> --keep-slot. That closes the exact recorded pane.\n3. Unknown native: `agentctl status NAME` prints dead_native_recovery -- the token\n   marker, the raw agent.json SHA-256, and the whole command; run that command as\n   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --retire-dead-native --expected-token=sha256:<12 hex>\n   --expected-record-sha256=<64 hex> --keep-slot. It re-proves Herdr reports the agent\n   gone (or the previous-boot proof), archives the pinned record bytes, and closes no\n   pane; an unknown or mismatched agent still in the pane refuses identity.\nRecovery applies only to stop. Select exactly one recovery flag and supply\n--expected-token TOKEN and the lowercase 64-hex SHA-256 of the raw agent.json bytes.\n--retire-dead-adoption archives a running adopted record with a dead pinned harness\nwithout querying Herdr. --retire-dead-native archives a running or launch-failed native record whose\nHerdr agent is gone, closing nothing. Example: herdr-agent stop reviewer --retire-dead-adoption\n  --expected-token TOKEN --expected-record-sha256 SHA256",
         usage_line()
-    );
+    )
 }
 
 #[cfg(test)]
@@ -1014,6 +1065,188 @@ mod tests {
 
     fn strings(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    /// #3000: the legacy stop was the one Rust surface with no
+    /// designated-coordinator guard, kept slot or not.
+    #[test]
+    fn legacy_stop_refuses_the_live_designated_coordinator() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        manager
+            .coordinator_set_in("worker", &fixture.root.join("none"))
+            .unwrap();
+        let record = fixture.root.join("registry/agents/worker/agent.json");
+        for keep_slot in [true, false] {
+            let args = Args {
+                keep_slot,
+                ..Args::default()
+            };
+            let Err(CliError::Usage(message)) = stop_managed(&manager, "worker", &args) else {
+                panic!("live designated coordinator was not refused (keep_slot={keep_slot})");
+            };
+            assert!(message.contains("live designated coordinator"), "{message}");
+            assert_eq!(
+                message.contains("`agentctl stop worker --handover-to NEW --keep-slot`"),
+                keep_slot,
+                "{message}"
+            );
+            assert!(record.exists(), "a refused stop changes nothing");
+        }
+        // A handover to itself is a usage refusal, not a designation write.
+        let args = Args {
+            handover_to: Some("worker".to_owned()),
+            ..Args::default()
+        };
+        assert!(matches!(
+            stop_managed(&manager, "worker", &args),
+            Err(CliError::Usage(message)) if message.contains("different agent")
+        ));
+        // The dead-record paths are not refused by the guard: this one
+        // reaches the manager and fails on its own token assertion.
+        let args = Args {
+            retire_dead_native: true,
+            keep_slot: true,
+            expected_token: Some("bogus-generation".to_owned()),
+            expected_record_sha256: Some("a".repeat(64)),
+            ..Args::default()
+        };
+        assert!(
+            matches!(
+                stop_managed(&manager, "worker", &args),
+                Err(CliError::Stop(_))
+            ),
+            "dead path must reach the manager"
+        );
+        assert!(record.exists());
+        // An explicit force warns and stops, exactly as the main CLI.
+        let args = Args {
+            force_coordinator: true,
+            ..Args::default()
+        };
+        assert_eq!(
+            stop_managed(&manager, "worker", &args).unwrap()["pane_closed"],
+            true
+        );
+    }
+
+    /// The guard judges the agent, not the spelling: a rename alias of
+    /// the designated coordinator is refused too (#3000).
+    #[test]
+    fn legacy_stop_refuses_the_designated_coordinator_by_alias() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        manager
+            .coordinator_set_in("worker", &fixture.root.join("none"))
+            .unwrap();
+        manager
+            .rename_keep_alias("worker", "reviewer", Some("14d"))
+            .unwrap();
+        let Err(CliError::Usage(message)) = stop_managed(
+            &manager,
+            "worker",
+            &Args {
+                keep_slot: true,
+                ..Args::default()
+            },
+        ) else {
+            panic!("alias slipped past the coordinator guard");
+        };
+        assert!(
+            message.contains("`agentctl stop reviewer --handover-to NEW --keep-slot`"),
+            "{message}"
+        );
+        assert!(fixture
+            .root
+            .join("registry/agents/reviewer/agent.json")
+            .exists());
+    }
+
+    /// A legacy handover moves the designation first and keeps it on the
+    /// new coordinator when the stop then fails.
+    #[test]
+    fn legacy_handover_stays_on_the_new_coordinator_after_a_failed_stop() {
+        use std::os::unix::fs::DirBuilderExt;
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        manager
+            .coordinator_set_in("worker", &fixture.root.join("none"))
+            .unwrap();
+        let mut document =
+            agent::read_private_json(&fixture.root.join("registry/agents/worker/agent.json"))
+                .unwrap();
+        document["name"] = json!("coord-new");
+        document["token"] = json!("coord-new-generation");
+        document["pane_id"] = json!("coord-new-pane");
+        document["tab_id"] = json!("coord-new-tab");
+        document["terminal_id"] = Value::Null;
+        document["native_session"] = Value::Null;
+        document["session_value"] = Value::Null;
+        let directory = fixture.root.join("registry/agents/coord-new");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        agent::atomic_json(&directory.join("agent.json"), &document).unwrap();
+        // The worker holds no slot, so the kept stop fails after the move.
+        let args = Args {
+            keep_slot: true,
+            handover_to: Some("coord-new".to_owned()),
+            ..Args::default()
+        };
+        assert!(matches!(
+            stop_managed(&manager, "worker", &args),
+            Err(CliError::Stop(_))
+        ));
+        assert_eq!(
+            manager.designated_coordinator().unwrap().as_deref(),
+            Some("coord-new")
+        );
+    }
+
+    #[test]
+    fn legacy_parser_and_help_carry_the_handover_and_keep_slot_sequence() {
+        let ParseResult::Args(args) = parse(strings(&[
+            "stop",
+            "coord",
+            "--handover-to",
+            "coord-new",
+            "--keep-slot",
+        ]))
+        .unwrap() else {
+            panic!("unexpected early exit");
+        };
+        assert_eq!(args.handover_to.as_deref(), Some("coord-new"));
+        let ParseResult::Args(args) =
+            parse(strings(&["stop", "coord", "--force-coordinator"])).unwrap()
+        else {
+            panic!("unexpected early exit");
+        };
+        assert!(args.force_coordinator);
+        let stray = Args {
+            positional: vec!["list".to_owned()],
+            force_coordinator: true,
+            ..Args::default()
+        };
+        assert!(matches!(
+            run(stray),
+            Err(CliError::Usage(message)) if message.contains("valid only with stop")
+        ));
+        let help = help_text().split_whitespace().collect::<Vec<_>>().join(" ");
+        for exact in [
+            "1. Live, handed-off, released, dirty, or successor-held slot",
+            "herdr-agent stop NAME --keep-slot",
+            "2. Harness exited, its pane at the idle shell",
+            "agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME --expected-token=sha256:<12 hex> --keep-slot",
+            "3. Unknown native: `agentctl status NAME` prints dead_native_recovery",
+            "--retire-dead-native --expected-token=sha256:<12 hex> --expected-record-sha256=<64 hex> --keep-slot",
+            "archives the pinned record bytes, and closes no pane",
+        ] {
+            assert!(help.contains(exact), "legacy help lacks {exact:?}: {help}");
+        }
     }
 
     #[test]

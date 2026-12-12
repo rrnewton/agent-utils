@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-stop-keep-slot: retire a lane''s process and tab while keeping its slot'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:

@@ -248,7 +248,7 @@ enum Commands {
     RetireStaleRegistration(RetireStaleRegistration),
     /// Stop an owned runtime, or safely unregister an adopted one, and archive state
     #[command(
-        after_help = "Examples:\n  agentctl stop reviewer\n  agentctl stop sub-cloud-worker\n  agentctl stop reviewer --retire-dead-adoption --expected-token TOKEN --expected-record-sha256 SHA256\n\nFor an agentcloud agent, stop runs `agentcloudctl halt` (the open run is interrupted and no new\nrun starts), closes the recorded agentterm pane, runs `agentcloudctl archive`, and archives the\nregistry record. A halt failure changes nothing locally. stop does not release the node\nreservation; the orchestrator releases it on its own schedule after the halted session goes\nidle (check `agentcloudctl inspect -s SESSION_ID`).\n\nA headless turn-runner worker is retired only when every process its runtime recorded has\nprovably exited: stop --expected-token then archives the record with its runtime home and leaves\nthe tmux window or Herdr tab in place. A live or unprovable runner exits 69 and changes nothing.\n\nA headless (run-headless) agent's stop signals nothing itself: it asks the wrapper over its control\nsocket to stop, waits for it to exit, and archives the record; the wrapper ends its harness's process\ngroup and leftover writers of the session in its own Linux session only. stop refuses, changing\nnothing, when that would end the process running it (the agent's own harness or its session, or a\ncaller that runs the session while an older wrapper still ends every writer on the host). It does not\nstop or disable a systemd unit; the result notes the unit to disable."
+        after_help = "Examples:\n  agentctl stop reviewer\n  agentctl stop sub-cloud-worker\n  agentctl stop reviewer --retire-dead-adoption --expected-token TOKEN --expected-record-sha256 SHA256\n\nFor an agentcloud agent, stop runs `agentcloudctl halt` (the open run is interrupted and no new\nrun starts), closes the recorded agentterm pane, runs `agentcloudctl archive`, and archives the\nregistry record. A halt failure changes nothing locally. stop does not release the node\nreservation; the orchestrator releases it on its own schedule after the halted session goes\nidle (check `agentcloudctl inspect -s SESSION_ID`).\n\nA headless turn-runner worker is retired only when every process its runtime recorded has\nprovably exited: stop --expected-token then archives the record with its runtime home and leaves\nthe tmux window or Herdr tab in place. A live or unprovable runner exits 69 and changes nothing.\n\nA headless (run-headless) agent's stop signals nothing itself: it asks the wrapper over its control\nsocket to stop, waits for it to exit, and archives the record; the wrapper ends its harness's process\ngroup and leftover writers of the session in its own Linux session only. stop refuses, changing\nnothing, when that would end the process running it (the agent's own harness or its session, or a\ncaller that runs the session while an older wrapper still ends every writer on the host). It does not\nstop or disable a systemd unit; the result notes the unit to disable.\n\nKeep-slot teardown (#3000), per case:\n1. Live, handed-off, released, dirty, or successor-held slot (read any handoff first):\n     agentctl stop NAME --keep-slot\n   Only the recorded pane closes; the slot stays awaiting a coordinator decision.\n2. Harness exited, its pane at the idle shell: that command refuses asking for a token\n   and prints the exact Recovery command; run it as printed (it pins the registry and\n   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --expected-token=sha256:<12 hex> --keep-slot. That closes the exact recorded pane.\n3. Unknown native: `agentctl status NAME` prints dead_native_recovery -- the token\n   marker, the raw agent.json SHA-256, and the whole command; run that command as\n   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --retire-dead-native --expected-token=sha256:<12 hex>\n   --expected-record-sha256=<64 hex> --keep-slot. It re-proves Herdr reports the agent\n   gone (or the previous-boot proof), archives the pinned record bytes, and closes no\n   pane; an unknown or mismatched agent still in the pane refuses identity."
     )]
     Stop(Stop),
     /// Signal one PID only when its command line and start time match what you recorded, and never the user manager, a user@ service, the Herdr server, another unit's main process, or a process this team cannot prove it owns. Use this instead of a raw kill
@@ -5398,6 +5398,84 @@ fn coordinator_stop_refusal(name: &str, keep_slot: bool) -> String {
     )
 }
 
+/// Why the designated-coordinator stop guard refused: a usage refusal, or
+/// the designation write's own error. Each CLI maps it to its error type.
+pub(crate) enum CoordinatorStopError {
+    Usage(String),
+    Agent(AgentError),
+}
+
+/// #721/#3000: the designated-coordinator guard every Rust stop surface
+/// runs -- `agentctl stop` and the legacy `herdr-agent stop` alike, so the
+/// legacy CLI cannot stop (kept slot or not) a coordinator the main CLI
+/// refuses. Stopping the designated coordinator without a handover strands
+/// every agent-teams declaration delivering through this registry; refuse
+/// unless the designation moves first. Retiring a dead record (the
+/// --retire-dead-* and --recover-legacy-adoption paths, `dead_path`) or a
+/// coordinator whose harness is positively gone loses nothing more, so
+/// those go ahead with a warning, as does an explicit force. The name is
+/// judged through a rename alias, so an old name cannot slip past the
+/// designation that followed the agent. Answers whether the designation
+/// was handed over.
+pub(crate) fn guard_designated_coordinator_stop<A: crate::subagents::ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    handover_to: Option<&str>,
+    force_coordinator: bool,
+    dead_path: bool,
+    keep_slot: bool,
+) -> std::result::Result<bool, CoordinatorStopError> {
+    let name = manager
+        .canonical_name(name)
+        .map_err(CoordinatorStopError::Agent)?;
+    let is_coordinator = manager
+        .designated_coordinator()
+        .ok()
+        .flatten()
+        .is_some_and(|designated| designated == name);
+    if !is_coordinator {
+        return Ok(false);
+    }
+    if let Some(new) = handover_to {
+        if manager
+            .canonical_name(new)
+            .map_err(CoordinatorStopError::Agent)?
+            == name
+        {
+            return Err(CoordinatorStopError::Usage(
+                "--handover-to must name a different agent than the one being stopped".to_owned(),
+            ));
+        }
+        // Designation first, so team delivery never resolves to the stopped
+        // agent. It stays on NEW even if the stop fails: a failed stop may have
+        // closed the old pane already, and NEW is live either way.
+        manager
+            .coordinator_set(new)
+            .map_err(CoordinatorStopError::Agent)?;
+        eprintln!(
+            "agentctl stop: handed the coordinator designation over to {new} before stopping {name}"
+        );
+        Ok(true)
+    } else if force_coordinator || dead_path || manager.harness_dead(&name) {
+        eprintln!(
+            "agentctl stop: WARNING: stopping designated coordinator {name} without a handover; inter-team delivery through this registry has no live target until `agentctl coordinator set NEW` runs"
+        );
+        Ok(false)
+    } else {
+        Err(CoordinatorStopError::Usage(coordinator_stop_refusal(
+            &name, keep_slot,
+        )))
+    }
+}
+
+/// The note a stop that failed after a handover prints, on either CLI.
+pub(crate) fn note_handover_kept_after_failed_stop(name: &str, new: Option<&str>) {
+    eprintln!(
+        "agentctl stop: the stop failed; the coordinator designation stays on {} (handing it back could give team delivery to a coordinator the failed stop half-closed). If {name} should keep coordinating, run `agentctl coordinator set {name}`",
+        new.unwrap_or("NEW")
+    );
+}
+
 fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, Failure> {
     if args.userguide {
         print!("{}", crate::USER_GUIDE);
@@ -7595,53 +7673,22 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     "--expected-record-sha256 requires --recover-legacy-adoption, --retire-dead-adoption, or --retire-dead-native".to_owned(),
                 ));
             }
-            // #721: stopping the designated coordinator without a handover
-            // strands every agent-teams declaration delivering through this
-            // registry; refuse unless the designation moves first. Retiring a
-            // dead record (the --retire-dead-* and --recover-legacy-adoption
-            // paths) or a coordinator whose harness is positively gone loses
-            // nothing more, so those go ahead with a warning.
-            let is_coordinator = manager
-                .designated_coordinator()
-                .ok()
-                .flatten()
-                .is_some_and(|name| name == value.agent.name);
-            let mut handed_over = false;
-            if is_coordinator {
-                let dead_path = value.retire_dead_adoption
+            // The shared #721/#3000 guard: the legacy herdr-agent stop runs
+            // it too, so neither Rust surface can strand team delivery.
+            let handed_over = guard_designated_coordinator_stop(
+                &manager,
+                &value.agent.name,
+                value.handover_to.as_deref(),
+                value.force_coordinator,
+                value.retire_dead_adoption
                     || value.retire_dead_native
-                    || value.recover_legacy_adoption;
-                if let Some(new) = &value.handover_to {
-                    if new == &value.agent.name {
-                        return Err(Failure::Usage(
-                            "--handover-to must name a different agent than the one being stopped"
-                                .to_owned(),
-                        ));
-                    }
-                    // Designation first, so team delivery never resolves to the stopped
-                    // agent. It stays on NEW even if the stop fails: a failed stop may have
-                    // closed the old pane already, and NEW is live either way.
-                    manager.coordinator_set(new)?;
-                    handed_over = true;
-                    eprintln!(
-                        "agentctl stop: handed the coordinator designation over to {new} before stopping {}",
-                        value.agent.name
-                    );
-                } else if value.force_coordinator
-                    || dead_path
-                    || manager.harness_dead(&value.agent.name)
-                {
-                    eprintln!(
-                        "agentctl stop: WARNING: stopping designated coordinator {} without a handover; inter-team delivery through this registry has no live target until `agentctl coordinator set NEW` runs",
-                        value.agent.name
-                    );
-                } else {
-                    return Err(Failure::Usage(coordinator_stop_refusal(
-                        &value.agent.name,
-                        value.keep_slot,
-                    )));
-                }
-            }
+                    || value.recover_legacy_adoption,
+                value.keep_slot,
+            )
+            .map_err(|error| match error {
+                CoordinatorStopError::Usage(message) => Failure::Usage(message),
+                CoordinatorStopError::Agent(error) => Failure::Agent(error),
+            })?;
             let stopped = manager.advised_stop_with_options(
                 &value.agent.name,
                 StopOptions {
@@ -7659,11 +7706,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 Ok(report) => report,
                 Err(error) => {
                     if handed_over {
-                        eprintln!(
-                            "agentctl stop: the stop failed; the coordinator designation stays on {} (handing it back could give team delivery to a coordinator the failed stop half-closed). If {} should keep coordinating, run `agentctl coordinator set {}`",
-                            value.handover_to.as_deref().unwrap_or("NEW"),
-                            value.agent.name,
-                            value.agent.name
+                        note_handover_kept_after_failed_stop(
+                            &value.agent.name,
+                            value.handover_to.as_deref(),
                         );
                     }
                     return Err(error.into());
@@ -12446,6 +12491,30 @@ mod tests {
         assert!(coordinator_stop_refusal("coord", true)
             .contains("`agentctl stop coord --handover-to NEW --keep-slot`"));
         assert!(!coordinator_stop_refusal("coord", false).contains("--keep-slot"));
+    }
+
+    /// #3000: stop help itself carries the exact keep-slot sequence --
+    /// live, dead shell token retry, unknown native status command.
+    #[test]
+    fn stop_help_carries_the_exact_keep_slot_sequence() {
+        let help = Cli::try_parse_from(["agentctl", "stop", "--help"])
+            .err()
+            .unwrap()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for exact in [
+            "1. Live, handed-off, released, dirty, or successor-held slot",
+            "agentctl stop NAME --keep-slot",
+            "2. Harness exited, its pane at the idle shell",
+            "agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME --expected-token=sha256:<12 hex> --keep-slot",
+            "3. Unknown native: `agentctl status NAME` prints dead_native_recovery",
+            "--retire-dead-native --expected-token=sha256:<12 hex> --expected-record-sha256=<64 hex> --keep-slot",
+            "archives the pinned record bytes, and closes no pane",
+        ] {
+            assert!(help.contains(exact), "stop help lacks {exact:?}: {help}");
+        }
     }
 
     #[test]

@@ -1182,15 +1182,45 @@ are unchanged.
 
 ### Stop keeping the slot (`--keep-slot`, #3000)
 
-Harness-agnostic and in both editions: `agentctl stop NAME --keep-slot`
-retires an interactive record's harness and recorded pane without
-consulting wrkslots, recording the slot awaiting a coordinator decision
+Harness-agnostic and in both editions, legacy `herdr-agent stop`
+included: `agentctl stop NAME --keep-slot` retires an interactive
+record's harness and recorded pane without consulting wrkslots,
+recording the slot awaiting a coordinator decision
 (`rs/agentctl/src/subagents.rs`, `py/agentctl/subagents.py`). The guards
 are record and pane identity, never a harness screen, except the queued
-UI input refusal each harness already has. Headless, turn-runner, and
+UI input refusal each harness already has. In the Rust edition both stop
+surfaces also run the designated-coordinator guard
+(`guard_designated_coordinator_stop`, `rs/agentctl/src/cli.rs`, called by
+`rs/agentctl/src/legacy_cli.rs`): a live designated coordinator, judged
+through a rename alias, is refused without `--handover-to NEW` or an
+explicit `--force-coordinator`, kept slot or not, while a gone harness
+and the dead-record paths warn and proceed. The designation and handover
+are Rust-only: the Python edition refuses the `coordinator` command and
+has no handover guard in either of its CLIs. Headless, turn-runner, and
 cloud stops never consulted wrkslots, so the flag refuses there by name
-rather than no-opping. An unknown native's single-agent status prints
-the exact dead-native command in both editions.
+rather than no-opping.
+
+The exact teardown sequence, per case, in both editions (and in stop
+help):
+
+1. Live, handed-off, released, dirty, or successor-held slot (read any
+   handoff first): `agentctl stop NAME --keep-slot`. Only the recorded
+   pane closes; the slot stays awaiting a coordinator decision.
+2. Harness exited, its pane at the idle shell: that command refuses
+   asking for a token and prints the exact Recovery command; run it as
+   printed (it pins the registry and Herdr):
+   `agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME
+   --expected-token=sha256:<12 hex> --keep-slot`. That closes the exact
+   recorded pane.
+3. Unknown native: `agentctl status NAME` prints `dead_native_recovery`
+   — the token marker, the raw `agent.json` SHA-256, and the whole
+   command; run that command as printed:
+   `agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME
+   --retire-dead-native --expected-token=sha256:<12 hex>
+   --expected-record-sha256=<64 hex> --keep-slot`. It re-proves Herdr
+   reports the agent gone (or the previous-boot proof), archives the
+   pinned record bytes, and closes no pane; an unknown or mismatched
+   agent still in the pane refuses identity.
 
 ### Boxed launch (`--slot`, userns)
 

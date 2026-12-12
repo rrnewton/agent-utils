@@ -559,3 +559,40 @@ def test_keep_slot_malformed_stale_stop_record_is_replaced(
 ) -> None:
     record = _kept_with_stale_stop_record(tmp_path, monkeypatch, b"{not json")
     assert set(record) == {"stopped_at", "slot_kept"}
+
+
+def test_stop_help_carries_the_exact_keep_slot_sequence() -> None:
+    """#3000: both Python stop helps spell live / dead-shell / unknown.
+
+    The coordinator designation and handover guard are Rust-only (this
+    edition refuses the coordinator command), so neither Python CLI has
+    handover flags; the sequence itself is the same.
+    """
+    import argparse
+
+    from agentctl import cli, legacy_cli
+
+    root = cli.parser()
+    subparsers = next(
+        action for action in root._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    helps = {
+        "agentctl": subparsers.choices["stop"].format_help(),
+        "herdr-agent": legacy_cli._parser().format_help(),
+    }
+    for program, text in helps.items():
+        flat = " ".join(text.split())
+        for exact in (
+            "1. Live, handed-off, released, dirty, or successor-held slot",
+            f"{program} stop NAME --keep-slot",
+            "2. Harness exited, its pane at the idle shell",
+            "agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME "
+            "--expected-token=sha256:<12 hex> --keep-slot",
+            "3. Unknown native: `agentctl status NAME` prints dead_native_recovery",
+            "--retire-dead-native --expected-token=sha256:<12 hex> "
+            "--expected-record-sha256=<64 hex> --keep-slot",
+            "archives the pinned record bytes, and closes no pane",
+        ):
+            assert exact in flat, f"{program} help lacks {exact!r}"
+        assert "--handover-to" not in flat
