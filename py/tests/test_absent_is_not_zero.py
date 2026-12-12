@@ -175,7 +175,7 @@ def test_uncontained_cpu_failure_reason_is_reported_once(
             if stage == "registration":
                 raise Unavailable("injected registration descriptor reserve")
 
-        def seconds(self) -> float:
+        def reading(self, budget_seconds: float) -> tuple[float, str | None]:
             raise Unavailable("injected observation member bound")
 
         def close(self) -> None:

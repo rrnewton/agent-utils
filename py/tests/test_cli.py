@@ -3182,12 +3182,18 @@ def test_unboxed_run_enforces_a_lower_bound_and_exposes_its_escape() -> None:
             "an unboxed breach must NAME the degraded accounting that produced it, so a reader can "
             f"weigh its known blind spots:\n{breach_out}"
         )
+        assert "true CPU use. procfs breach breakdown: clk_tck=" in breach_out, (
+            "an unboxed breach must record the member PIDs and ticks behind the crossing "
+            f"sample (#1597 proccpu-breach-breakdown), not a bare number:\n{breach_out}"
+        )
+        assert " own_ticks=" in breach_out and " waited_ticks=" in breach_out, breach_out
 
         parallel = _run(multi, "multi")
         parallel_out = parallel.stdout + parallel.stderr
         assert parallel.returncode == 1, parallel_out
         assert parallel_out.count("CPU-TIMEOUT >3s cpu") == 2, parallel_out
         assert parallel_out.count("PROCFS SUBTREE") == 2, parallel_out
+        assert parallel_out.count("procfs breach breakdown:") == 2, parallel_out
 
         escaped = _run(escapee, "escape")
         idle = idle_future.result()

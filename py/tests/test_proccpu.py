@@ -4,6 +4,7 @@ import ctypes
 import errno
 import json
 import os
+import re
 import resource
 import select
 import shutil
@@ -61,10 +62,10 @@ class _Files:
 
 def _synthetic_seconds(pgid: int, root: Path) -> float | None:
     try:
-        totals = cpu._scan(_Files(root), {pgid}, cpu._deadline())
+        groups = cpu._scan(_Files(root), {pgid}, cpu._deadline())
     except (OSError, cpu.Unavailable):
         return None
-    return None if pgid not in totals else totals[pgid] / os.sysconf("SC_CLK_TCK")
+    return None if pgid not in groups else groups[pgid].total_ticks / os.sysconf("SC_CLK_TCK")
 
 
 def test_sums_only_the_named_group_and_includes_reaped_children(tmp_path: Path) -> None:
@@ -118,7 +119,10 @@ def test_shared_canonical_lifecycle_corpus() -> None:
             assert case.get("error"), case["name"]
         else:
             assert not case.get("error"), case["name"]
-            assert result.get(100) == case["expected"], case["name"]
+            group = result.get(100)
+            assert (None if group is None else group.total_ticks) == case["expected"], case["name"]
+            if group is not None:
+                assert sum(member.own_ticks + member.waited_ticks for member in group.members) == group.total_ticks, case["name"]
         assert all(row.closed for row in rows), case["name"]
 
 
@@ -136,7 +140,9 @@ def test_scan_samples_all_members_before_validating() -> None:
                 events.append(f"sample:{index}")
                 rows.append(Row(cpu._Stat(100 + index, 100, "R", 1)))
             return rows
-    assert cpu._scan(Source(), {100}, cpu._deadline()) == {100: 3}
+    assert cpu._scan(Source(), {100}, cpu._deadline()) == {
+        100: cpu._GroupCpu(3, (cpu._MemberTicks(100, 1, 0), cpu._MemberTicks(101, 1, 0), cpu._MemberTicks(102, 1, 0)))
+    }
     assert events == ["sample:0", "sample:1", "sample:2", "validate", "validate", "validate"]
 
 
@@ -566,7 +572,7 @@ def test_a_snapshot_over_either_budget_is_refused() -> None:
         def reading(spent: float, took: float) -> float | str:
             with cpu._lock:
                 cpu._snapshot_keys = {reader.key}
-                cpu._snapshot = {reader.key: 0}
+                cpu._snapshot = {reader.key: cpu._GroupCpu(0, ())}
                 cpu._snapshot_error = None
                 cpu._snapshot_spent = spent
                 cpu._snapshot_took = took
@@ -583,6 +589,53 @@ def test_a_snapshot_over_either_budget_is_refused() -> None:
             assert reading(cpu._SCAN_SECONDS + over, 0.0) == "scan deadline"
             assert reading(0.0, cpu._SCAN_WALL_SECONDS + over) == "scan wall deadline"
             assert reading(cpu._SCAN_SECONDS, cpu._SCAN_WALL_SECONDS) == 0.0
+        finally:
+            reader.close()
+            with cpu._lock:
+                cpu._snapshot_at = float("-inf")
+            child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
+
+
+def test_a_crossing_reading_names_every_member_and_a_non_crossing_one_nothing_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1597 proccpu-breach-breakdown: a fixture snapshot served through a real owner
+    and the shared cache. A non-crossing reading surfaces nothing extra; the same
+    snapshot, crossed at exactly the budget, names every contributing PID with its
+    own (utime+stime) and waited (cutime+cstime) ticks, summing to the reported
+    total. The record is spelled as the Rust edition spells it. _Files reads pid 100
+    before pid 99 (path order), so pid 99 first proves the record sorts by pid, and
+    the stranger's ticks appear nowhere."""
+    with subprocess.Popen(["/bin/sleep", "30"], start_new_session=True) as child:
+        _write_stat(tmp_path, 100, "leader", child.pid, (10, 5, 20, 5))
+        _write_stat(tmp_path, 99, "child", child.pid, (30, 0, 25, 5))
+        _write_stat(tmp_path, 200, "stranger", child.pid + 999999, (9999, 9999, 9999, 9999))
+        reader = cpu.ProcessGroupCpu(child.pid)
+        scans = 0
+
+        def fixture(source: cpu._KernelSource, groups: set[int], deadline: cpu._Deadline) -> list[cpu._Observation]:
+            nonlocal scans
+            scans += 1
+            return _Files(tmp_path).samples(groups, deadline)
+
+        try:
+            monkeypatch.setattr(cpu._KernelSource, "samples", fixture)
+            monkeypatch.setattr(cpu, "_clk_tck", lambda: 100.0)
+            with cpu._lock:
+                cpu._snapshot_at = float("-inf")
+            assert reader.reading(2.0) == (1.0, None)
+            # Dated in the future, so the crossing reading must explain the cached
+            # snapshot itself, however long a loaded host delays this thread.
+            with cpu._lock:
+                cpu._snapshot_at = time.monotonic() + 3600
+            seconds, breakdown = reader.reading(1.0)
+            assert scans == 1
+            assert seconds == reader.seconds() == 1.0
+            assert breakdown is not None
+            assert breakdown == (
+                "procfs breach breakdown: clk_tck=100 total_ticks=100 "
+                "pid=99 own_ticks=30 waited_ticks=30; pid=100 own_ticks=15 waited_ticks=25"
+            )
+            member_ticks = [int(value) for value in re.findall(r"(?:own|waited)_ticks=(\d+)", breakdown)]
+            assert sum(member_ticks) == 100
         finally:
             reader.close()
             with cpu._lock:

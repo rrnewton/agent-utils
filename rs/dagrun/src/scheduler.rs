@@ -4358,21 +4358,24 @@ fn run_step(ctx: StepCtx) {
                         continue;
                     }
 
-                    let (measured, source, unavailable_reason) = if boxed {
+                    let (measured, source, unavailable_reason, breach_breakdown) = if boxed {
                         (
                             stats.as_ref().and_then(cpu_seconds_from_stats),
                             CPU_SOURCE_CGROUP,
                             None,
+                            None,
                         )
                     } else {
-                        let (measured, reason) = match process_cpu.as_ref() {
-                            Some(reader) => match reader.seconds() {
-                                Ok(value) => (Some(value), None),
-                                Err(error) => (None, Some(format!("observation failed: {error}"))),
+                        let (measured, reason, breakdown) = match process_cpu.as_ref() {
+                            Some(reader) => match reader.reading(cpu_timeout as f64) {
+                                Ok((value, breakdown)) => (Some(value), None, breakdown),
+                                Err(error) => {
+                                    (None, Some(format!("observation failed: {error}")), None)
+                                }
                             },
-                            None => (None, process_cpu_registration_error.clone()),
+                            None => (None, process_cpu_registration_error.clone(), None),
                         };
-                        (measured, CPU_SOURCE_PROCFS, reason)
+                        (measured, CPU_SOURCE_PROCFS, reason, breakdown)
                     };
 
                     let Some(cpu_used_s) = measured else {
@@ -4400,12 +4403,18 @@ fn run_step(ctx: StepCtx) {
 
                     cpu_flag.store(true, Ordering::Relaxed);
                     if source == CPU_SOURCE_PROCFS {
+                        // The members behind this very reading (#1597
+                        // proccpu-breach-breakdown), so a charge no workload explains
+                        // still names the PIDs and ticks that composed it.
+                        let detail = breach_breakdown
+                            .map(|breakdown| format!(" {breakdown}"))
+                            .unwrap_or_default();
                         eprintln!(
                             "[scheduler] \u{26a0} step {t:?} exceeded its CPU budget \
                              ({cpu_used_s:.1}s observed >= {cpu_timeout}s) measured by PROCFS \
                              SUBTREE accounting because cgroup boxing is not established; this \
                              misses processes that leave the group and activity between observations, so \
-                             it is a floor on true CPU use."
+                             it is a floor on true CPU use.{detail}"
                         );
                     }
                     let culprit = capture_termination_evidence(

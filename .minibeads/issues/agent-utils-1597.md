@@ -25,3 +25,20 @@ Record, with each procfs CPU sample that crosses a step's budget, the member PID
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #234 proccpu-breach-breakdown (https://github.com/rrnewton/agent-utils/issues/234) during Request 098 triage. Distinct from #1595 proccpu-malformed-stat-skip (scan aborts, not over-charging).
+
+[spacecraft-preview] Implemented 2026-12-12 ET, both editions: a crossing
+procfs reading names every member PID with own and waited-child ticks,
+summing to the total; non-crossing surfaces nothing extra. The scheduler
+breach warning carries the record.
+
+Audit: neither suspect path can add ticks on the scheduler path. The owned
+reader authenticates its held pidfd before and after every snapshot, so a
+detached owner or same-number replacement refuses or is omitted (cached-owner
+and pairing-reuse tests). The session cache stores only PID-to-session and
+can only skip a PID; ticks come only from a fresh, generation-paired stat
+whose group is checked, so stale cache state can omit or refuse, never
+overcount (session-cache corpus and native cache tests). Caveat: the numeric
+compatibility helpers bind by group number when they (re)bind and can bind a later
+occupant; no scheduler caller uses them, and this issue does not claim they
+cannot misattribute. The original cause stays unestablished; the next breach
+is diagnosable.

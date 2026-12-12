@@ -5,6 +5,10 @@
 //! excluded. A terminal pidfd alone is insufficient because an unreaped zombie still owns
 //! its CPU. Only a fresh Z state from the *same paired stat FD* preserves that saved row.
 //!
+//! A snapshot keeps each counted member's PID and own/waited-child split beside its
+//! group's total, so a cached snapshot that crosses a budget can explain itself
+//! (#1597 proccpu-breach-breakdown). Only a crossing reading surfaces that breakdown.
+//!
 //! This is not cgroup accounting: escaped groups and activity between samples can be
 //! missed. Ambiguous, missing or resource-limited evidence is unavailable, never zero.
 //! One shared observation retains at most 1024 members across 256 registered groups,
@@ -118,16 +122,16 @@ fn check(deadline: Deadline) -> Result<(), Unavailable> {
         Ok(())
     }
 }
-fn checked_clk_tck(value: libc::c_long) -> Result<f64, Unavailable> {
+fn checked_clk_tck(value: libc::c_long) -> Result<libc::c_long, Unavailable> {
     if value > 0 {
-        Ok(value as f64)
+        Ok(value)
     } else {
         Err(unavailable(&format!(
             "SC_CLK_TCK unavailable: nonpositive value {value}"
         )))
     }
 }
-fn clk_tck() -> Result<f64, Unavailable> {
+fn clk_tck() -> Result<libc::c_long, Unavailable> {
     // SAFETY: sysconf is a query with no pointer arguments.
     let value = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     checked_clk_tck(value)
@@ -216,7 +220,16 @@ struct Stat {
     group: u32,
     session: u32,
     state: char,
-    ticks: u64,
+    /// `utime + stime`: the task's own live-stat ticks.
+    own_ticks: u64,
+    /// `cutime + cstime`: waited-child rollup ticks.
+    waited_ticks: u64,
+}
+impl Stat {
+    /// Own plus waited-child ticks. [`stat`] refuses a record whose total overflows.
+    fn ticks(&self) -> u64 {
+        self.own_ticks.saturating_add(self.waited_ticks)
+    }
 }
 fn stat(text: &str) -> Result<Stat, Unavailable> {
     let bad = || unavailable("malformed stat");
@@ -239,18 +252,25 @@ fn stat(text: &str) -> Result<Stat, Unavailable> {
     }
     let group = fields[2].parse::<u32>().map_err(|_| bad())?;
     let session = fields[3].parse::<u32>().map_err(|_| bad())?;
-    let mut ticks = 0_u64;
-    for index in [11, 12, 13, 14] {
-        ticks = ticks
-            .checked_add(fields[index].parse::<u64>().map_err(|_| bad())?)
-            .ok_or_else(|| unavailable("CPU overflow"))?;
-    }
+    let pair = |first: usize| -> Result<u64, Unavailable> {
+        fields[first]
+            .parse::<u64>()
+            .map_err(|_| bad())?
+            .checked_add(fields[first + 1].parse::<u64>().map_err(|_| bad())?)
+            .ok_or_else(|| unavailable("CPU overflow"))
+    };
+    let own_ticks = pair(11)?;
+    let waited_ticks = pair(13)?;
+    let _ = own_ticks
+        .checked_add(waited_ticks)
+        .ok_or_else(|| unavailable("CPU overflow"))?;
     Ok(Stat {
         pid,
         group,
         session,
         state: fields[0].chars().next().ok_or_else(bad)?,
-        ticks,
+        own_ticks,
+        waited_ticks,
     })
 }
 fn fd_pid(text: &str) -> Result<i64, Unavailable> {
@@ -783,22 +803,67 @@ impl Source for KernelSource<'_> {
         Ok(rows)
     }
 }
+/// One counted member of a group: its PID and the split of the ticks it contributed.
+#[derive(Debug)]
+struct MemberTicks {
+    pid: u32,
+    own_ticks: u64,
+    waited_ticks: u64,
+}
+/// A group's counted ticks and every member row behind them. The live source bounds
+/// the rows of one snapshot across all groups ([`MAX_MEMBERS`]), so retaining the
+/// counted subset adds no new bound to enforce.
+#[derive(Debug, Default)]
+struct GroupTicks {
+    total_ticks: u64,
+    members: Vec<MemberTicks>,
+}
+/// The breach record for `group`, members sorted by PID. The own and waited ticks of
+/// the named members sum to `total_ticks`, because [`scan`] adds a row to both or neither.
+fn breach_breakdown(rate: libc::c_long, group: &GroupTicks) -> String {
+    let mut members: Vec<_> = group.members.iter().collect();
+    members.sort_by_key(|member| member.pid);
+    let rows: Vec<_> = members
+        .iter()
+        .map(|member| {
+            format!(
+                "pid={} own_ticks={} waited_ticks={}",
+                member.pid, member.own_ticks, member.waited_ticks
+            )
+        })
+        .collect();
+    let mut text = format!(
+        "procfs breach breakdown: clk_tck={rate} total_ticks={}",
+        group.total_ticks
+    );
+    if !rows.is_empty() {
+        text.push(' ');
+        text.push_str(&rows.join("; "));
+    }
+    text
+}
 fn scan<S: Source>(
     source: &S,
     groups: &HashSet<u32>,
     deadline: Deadline,
-) -> Result<HashMap<u32, u64>, Unavailable> {
+) -> Result<HashMap<u32, GroupTicks>, Unavailable> {
     let rows = source.samples(groups, deadline)?;
     // Global phase barrier: never validate a chunk before later original samples.
-    let mut totals = HashMap::<u32, u64>::new();
+    let mut totals = HashMap::<u32, GroupTicks>::new();
     for row in rows {
         check(deadline)?;
         if row.valid(deadline)? {
             let original = row.original();
             let value = totals.entry(original.group).or_default();
-            *value = value
-                .checked_add(original.ticks)
+            value.total_ticks = value
+                .total_ticks
+                .checked_add(original.ticks())
                 .ok_or_else(|| unavailable("aggregate overflow"))?;
+            value.members.push(MemberTicks {
+                pid: original.pid,
+                own_ticks: original.own_ticks,
+                waited_ticks: original.waited_ticks,
+            });
         }
     }
     Ok(totals)
@@ -870,7 +935,8 @@ struct Snapshot {
     #[cfg(test)]
     read_pids: Vec<u32>,
     keys: HashSet<u64>,
-    values: Result<HashMap<u64, u64>, Unavailable>,
+    /// Shared by `Arc`, so owners of one group retain its member rows once.
+    values: Result<HashMap<u64, Arc<GroupTicks>>, Unavailable>,
 }
 #[derive(Default)]
 struct Registry {
@@ -940,6 +1006,22 @@ impl Registry {
         Ok(owner)
     }
     fn seconds(&mut self, owner: &Owner) -> Result<f64, Unavailable> {
+        Ok(self.sample(owner, None)?.0)
+    }
+    fn reading(
+        &mut self,
+        owner: &Owner,
+        budget_seconds: f64,
+    ) -> Result<(f64, Option<String>), Unavailable> {
+        self.sample(owner, Some(budget_seconds))
+    }
+    /// One reading, with the member breakdown formatted only when `budget_seconds`
+    /// is given and the reading reaches it.
+    fn sample(
+        &mut self,
+        owner: &Owner,
+        budget_seconds: Option<f64>,
+    ) -> Result<(f64, Option<String>), Unavailable> {
         let deadline = Deadline::scan();
         owner.authenticate(deadline)?;
         let fresh = self.snapshot.as_ref().is_some_and(|snapshot| {
@@ -964,12 +1046,16 @@ impl Registry {
             let started = thread_cpu();
             let started_wall = Instant::now();
             let values = scan(&source, &groups, deadline).map(|totals| {
+                let totals: HashMap<_, _> = totals
+                    .into_iter()
+                    .map(|(pgid, group)| (pgid, Arc::new(group)))
+                    .collect();
                 let mut values = HashMap::new();
                 for entry in active {
                     // Authenticate again: the root may have detached during the scan.
                     if entry.authenticate(deadline).is_ok() {
-                        if let Some(ticks) = totals.get(&entry.pgid) {
-                            values.insert(entry.key, *ticks);
+                        if let Some(group) = totals.get(&entry.pgid) {
+                            values.insert(entry.key, Arc::clone(group));
                         }
                     }
                 }
@@ -1004,13 +1090,18 @@ impl Registry {
         if snapshot.took > SCAN_WALL_TIME {
             return Err(unavailable("scan wall deadline"));
         }
-        let ticks = snapshot
+        let group = snapshot
             .values
             .as_ref()
             .map_err(Clone::clone)?
             .get(&owner.key)
             .ok_or_else(|| unavailable("no measured members"))?;
-        Ok(*ticks as f64 / clk_tck()?)
+        let rate = clk_tck()?;
+        let seconds = group.total_ticks as f64 / rate as f64;
+        let breakdown = budget_seconds
+            .filter(|budget| seconds >= *budget)
+            .map(|_| breach_breakdown(rate, group));
+        Ok((seconds, breakdown))
     }
 }
 
@@ -1035,6 +1126,15 @@ impl ProcessGroupCpu {
             .lock()
             .map_err(|_| unavailable("poisoned CPU registry"))?
             .seconds(&self.owner)
+    }
+    /// Checked CPU seconds and, only when they reach `budget_seconds`, the breach
+    /// breakdown naming every counted member's PID and own/waited-child ticks, which
+    /// sum to the reported total. A non-crossing reading surfaces no breakdown.
+    pub fn reading(&self, budget_seconds: f64) -> Result<(f64, Option<String>), Unavailable> {
+        registry()
+            .lock()
+            .map_err(|_| unavailable("poisoned CPU registry"))?
+            .reading(&self.owner, budget_seconds)
     }
 }
 
@@ -1147,7 +1247,7 @@ mod tests {
         let got = synthetic_seconds(100, root).unwrap();
         // (10+5+20+5) + (30) = 70 ticks
         assert!(
-            (got - 70.0 / clk_tck().unwrap()).abs() < 1e-9,
+            (got - 70.0 / clk_tck().unwrap() as f64).abs() < 1e-9,
             "expected the two group members' own+reaped CPU and nothing from the stranger, got {got}"
         );
     }
@@ -1218,7 +1318,83 @@ mod tests {
         scan(&Files(root), &HashSet::from([pgid]), Deadline::scan())
             .ok()?
             .get(&pgid)
-            .and_then(|ticks| clk_tck().ok().map(|rate| *ticks as f64 / rate))
+            .and_then(|group| {
+                clk_tck()
+                    .ok()
+                    .map(|rate| group.total_ticks as f64 / rate as f64)
+            })
+    }
+
+    /// #1597 proccpu-breach-breakdown: a fixture scan planted as the cached snapshot
+    /// explains a crossing reading with every counted PID and its own/waited split,
+    /// while the same snapshot under a larger budget surfaces no breakdown. The
+    /// stranger in another group is in neither the total nor the record.
+    #[test]
+    fn a_crossing_cached_snapshot_names_every_member_and_a_non_crossing_one_does_not() {
+        use std::os::unix::process::CommandExt;
+        let tmp = TmpRoot::new("breach-breakdown");
+        write_stat(tmp.path(), 101, "child", 100, [30, 0, 7, 3]);
+        write_stat(tmp.path(), 100, "leader", 100, [10, 5, 20, 5]);
+        write_stat(tmp.path(), 200, "stranger", 200, [9999, 9999, 9999, 9999]);
+        let mut group = scan(&Files(tmp.path()), &HashSet::from([100]), Deadline::scan())
+            .unwrap()
+            .remove(&100)
+            .unwrap();
+        // (10+5 own, 20+5 waited) + (30 own, 7+3 waited) = 80 ticks.
+        assert_eq!(group.total_ticks, 80);
+        assert_eq!(
+            group
+                .members
+                .iter()
+                .map(|member| member.own_ticks + member.waited_ticks)
+                .sum::<u64>(),
+            group.total_ticks
+        );
+        // Planted PID-descending, so the record's PID order is the formatter's doing.
+        group
+            .members
+            .sort_by_key(|member| std::cmp::Reverse(member.pid));
+        let rate = clk_tck().unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut registry = Registry::default();
+        let readings = registry
+            .create(child.id(), Path::new("/proc"))
+            .map(|owner| {
+                registry.snapshot = Some(Snapshot {
+                    spent: Duration::ZERO,
+                    took: Duration::ZERO,
+                    // Dated in the future, so it stays inside the freshness window
+                    // however long a loaded host delays this thread.
+                    captured: Instant::now() + Duration::from_secs(3600),
+                    reads: 0,
+                    read_pids: Vec::new(),
+                    keys: HashSet::from([owner.key]),
+                    values: Ok(HashMap::from([(owner.key, Arc::new(group))])),
+                });
+                (
+                    registry.reading(&owner, 80.0 / rate as f64),
+                    registry.reading(&owner, 81.0 / rate as f64),
+                )
+            });
+        let _ = child.kill();
+        let _ = child.wait();
+        let (crossing, below) = readings.unwrap();
+        assert_eq!(
+            crossing.unwrap(),
+            (
+                80.0 / rate as f64,
+                Some(format!(
+                    "procfs breach breakdown: clk_tck={rate} total_ticks=80 \
+                     pid=100 own_ticks=15 waited_ticks=25; \
+                     pid=101 own_ticks=30 waited_ticks=10"
+                ))
+            )
+        );
+        assert_eq!(below.unwrap(), (80.0 / rate as f64, None));
     }
 
     #[test]
@@ -1242,7 +1418,8 @@ mod tests {
                             group: raw["group"].as_u64().unwrap() as u32,
                             session: 0,
                             state: 'R',
-                            ticks: raw["ticks"].as_u64().unwrap(),
+                            own_ticks: raw["ticks"].as_u64().unwrap(),
+                            waited_ticks: 0,
                         };
                         let fresh = if let Some(error) = raw["error"].as_str() {
                             Err(unavailable(error))
@@ -1255,7 +1432,8 @@ mod tests {
                                 group: original.group,
                                 session: 0,
                                 state: raw["state"].as_str().unwrap().chars().next().unwrap(),
-                                ticks: raw["fresh_ticks"].as_u64().unwrap_or(0),
+                                own_ticks: raw["fresh_ticks"].as_u64().unwrap_or(0),
+                                waited_ticks: 0,
                             }))
                         };
                         Ok(Row {
@@ -1276,7 +1454,7 @@ mod tests {
                 assert!(result.is_err(), "{}", case["name"]);
             } else {
                 assert_eq!(
-                    result.unwrap().get(&100).copied(),
+                    result.unwrap().get(&100).map(|group| group.total_ticks),
                     case["expected"].as_u64(),
                     "{}",
                     case["name"]
@@ -1319,7 +1497,8 @@ mod tests {
                                 group: 100,
                                 session: 0,
                                 state: 'R',
-                                ticks: 1,
+                                own_ticks: 1,
+                                waited_ticks: 0,
                             },
                             events: Rc::clone(&self.0),
                         }
@@ -1334,7 +1513,8 @@ mod tests {
                 &HashSet::from([100]),
                 Deadline::scan()
             )
-            .unwrap()[&100],
+            .unwrap()[&100]
+                .total_ticks,
             3
         );
         assert_eq!(
@@ -1381,7 +1561,7 @@ mod tests {
         );
         let parsed = stat(&whole_stat()).unwrap();
         assert_eq!(
-            (parsed.pid, parsed.group, parsed.session, parsed.ticks),
+            (parsed.pid, parsed.group, parsed.session, parsed.ticks()),
             (4242, 4242, 4242, 8)
         );
     }
@@ -1403,7 +1583,7 @@ mod tests {
         );
         (
             verdict
-                .map(|found| (found.pid, found.ticks))
+                .map(|found| (found.pid, found.ticks()))
                 .map_err(|error| error.0),
             read_count,
             poll_count,
@@ -1609,10 +1789,10 @@ mod tests {
             .map_err(Unavailable::from)
             .unwrap();
         assert_eq!(pair.original.state, 'Z');
-        assert!(pair.original.ticks > 0);
+        assert!(pair.original.ticks() > 0);
         assert!(pair.valid(Deadline::scan()).unwrap());
         let before = reader.seconds().unwrap();
-        assert!(before >= pair.original.ticks as f64 / clk_tck().unwrap());
+        assert!(before >= pair.original.ticks() as f64 / clk_tck().unwrap() as f64);
         child.send(b'r');
         assert_eq!(child.line(), "reaped");
         assert!(!pair.valid(Deadline::scan()).unwrap());
@@ -1847,7 +2027,7 @@ mod tests {
                         reads: 0,
                         read_pids: Vec::new(),
                         keys: HashSet::from([owner.key]),
-                        values: Ok(HashMap::from([(owner.key, 0)])),
+                        values: Ok(HashMap::from([(owner.key, Arc::default())])),
                     });
                     registry.seconds(&owner)
                 };
@@ -1991,7 +2171,8 @@ mod tests {
                     group: 100,
                     session: 0,
                     state: 'Z',
-                    ticks: 999,
+                    own_ticks: 999,
+                    waited_ticks: 0,
                 })
             },
             |_| {
@@ -2076,7 +2257,7 @@ mod tests {
             fields[13].parse::<u64>().unwrap() + fields[14].parse::<u64>().unwrap()
         };
         assert_eq!(pair.original.state, 'Z');
-        assert!(pair.original.ticks > 0);
+        assert!(pair.original.ticks() > 0);
         assert!(pair.valid(Deadline::scan()).unwrap());
         assert!(fs::read_to_string(format!("/proc/{tracee}/status"))
             .unwrap()
@@ -2106,15 +2287,15 @@ mod tests {
         registry().lock().unwrap().snapshot = None;
         let after = reader.seconds().unwrap();
         assert!(after >= before);
-        println!("native ptrace reparent pid={} tracee={tracee} zombie_ticks={} ptracer_waited={before_waited} before_cpu={before} after_cpu={after}", child.child.id(), pair.original.ticks);
+        println!("native ptrace reparent pid={} tracee={tracee} zombie_ticks={} ptracer_waited={before_waited} before_cpu={before} after_cpu={after}", child.child.id(), pair.original.ticks());
         child.send(b'x');
         assert!(child.child.wait().unwrap().success());
     }
 
     #[test]
     fn positive_clock_rate_and_namespace_metadata_are_required() {
-        assert_eq!(checked_clk_tck(100).unwrap(), 100.0);
-        assert_eq!(checked_clk_tck(250).unwrap(), 250.0);
+        assert_eq!(checked_clk_tck(100).unwrap(), 100);
+        assert_eq!(checked_clk_tck(250).unwrap(), 250);
         for value in [0, -1] {
             assert!(checked_clk_tck(value)
                 .unwrap_err()

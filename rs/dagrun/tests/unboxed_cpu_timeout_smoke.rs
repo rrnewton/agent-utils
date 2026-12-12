@@ -114,6 +114,15 @@ fn unboxed_cpu_timeout_enforces_a_lower_bound_and_exposes_its_escape() {
         "an unboxed breach must NAME the degraded accounting that produced it, so a reader can \
          weigh its known blind spots:\n{out}"
     );
+    assert!(
+        out.contains("true CPU use. procfs breach breakdown: clk_tck="),
+        "an unboxed breach must record the member PIDs and ticks behind the crossing \
+         sample (#1597 proccpu-breach-breakdown), not a bare number:\n{out}"
+    );
+    assert!(
+        out.contains(" own_ticks=") && out.contains(" waited_ticks="),
+        "{out}"
+    );
 
     // Two simultaneous breaches prove active monitors share the procfs snapshot without losing
     // either step's enforcement result.
@@ -125,6 +134,11 @@ fn unboxed_cpu_timeout_enforces_a_lower_bound_and_exposes_its_escape() {
     );
     assert_eq!(
         parallel_out.matches("PROCFS SUBTREE").count(),
+        2,
+        "{parallel_out}"
+    );
+    assert_eq!(
+        parallel_out.matches("procfs breach breakdown:").count(),
         2,
         "{parallel_out}"
     );

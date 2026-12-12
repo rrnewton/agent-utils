@@ -2248,15 +2248,18 @@ class Runner:
                     and (lane is Lane.UNCONTAINED or is_enforced("cpu_timeout", lane))
                 ):
                     unavailable_reason: str | None = None
+                    breach_breakdown: str | None = None
                     if boxed:
                         cs = self.cgroups.cpu_stats(step.tag)
                         measured = None if cs is None else _cpu_seconds_from_stats(cs)
                         source = CPU_SOURCE_CGROUP
                     else:
                         try:
-                            measured = None if process_cpu is None else process_cpu.seconds()
                             if process_cpu is None:
+                                measured = None
                                 unavailable_reason = process_cpu_registration_error
+                            else:
+                                measured, breach_breakdown = process_cpu.reading(cpu_budget)
                         except Unavailable as exc:
                             measured = None
                             unavailable_reason = f"observation failed: {exc}"
@@ -2294,6 +2297,7 @@ class Runner:
                             "PROCFS SUBTREE accounting because cgroup boxing is not "
                             "established; this misses processes that leave the group and "
                             "activity between observations, so it is a floor on true CPU use."
+                            + (f" {breach_breakdown}" if breach_breakdown else "")
                         )
                     termination_culprit = self._capture_termination_evidence(
                         sink=sink,

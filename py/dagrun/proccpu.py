@@ -13,6 +13,9 @@ with a one-second budget of the scanning thread's CPU time (and a ten-second wal
 backstop) and 64 descriptors reserved below the soft limit.
 Descriptor pressure can lower this ceiling. A shared refusal affects all readers
 of that snapshot; it does not permit a partial population to be reported.
+Each group keeps its bounded member rows (pid, own ticks, waited ticks) beside its
+total, so a cached snapshot can explain itself, but that breakdown is surfaced only
+for a reading that crosses the caller's budget (#1597 proccpu-breach-breakdown).
 """
 
 from __future__ import annotations
@@ -163,8 +166,14 @@ class _Stat:
     pid: int
     group: int
     state: str
-    ticks: int
+    # utime+stime, then cutime+cstime: live stat told apart from waited-child rollup.
+    own_ticks: int
+    waited_ticks: int = 0
     session: int = 0
+
+    @property
+    def ticks(self) -> int:
+        return self.own_ticks + self.waited_ticks
 
 
 def _stat(text: str) -> _Stat:
@@ -187,7 +196,7 @@ def _stat(text: str) -> _Stat:
             raise ValueError("identity")
         if any(value < 0 or value > _U64_MAX for value in cpu) or sum(cpu) > _U64_MAX:
             raise ValueError("CPU overflow")
-        return _Stat(pid, group, fields[0], sum(cpu), session)
+        return _Stat(pid, group, fields[0], cpu[0] + cpu[1], cpu[2] + cpu[3], session)
     except (ValueError, IndexError) as exc:
         raise Unavailable("malformed stat") from exc
 
@@ -630,21 +639,57 @@ class _KernelSource:
             raise
 
 
-def _scan(source: _Source, groups: set[int], deadline: _Deadline) -> dict[int, int]:
+class _MemberTicks(NamedTuple):
+    pid: int
+    own_ticks: int
+    waited_ticks: int
+
+
+@dataclass(frozen=True)
+class _GroupCpu:
+    """One group's total and the member rows that composed it, sorted by pid.
+
+    The rows are the validated originals the total was summed from, so their own
+    plus waited ticks sum to the total by construction. Their count is bounded by
+    the scan's member cap.
+    """
+
+    total_ticks: int
+    members: tuple[_MemberTicks, ...]
+
+
+def _breach_breakdown(group: _GroupCpu, clk_tck: float) -> str:
+    """The #1597 proccpu-breach-breakdown record, spelled as the Rust edition spells it."""
+    members = "; ".join(
+        f"pid={member.pid} own_ticks={member.own_ticks} waited_ticks={member.waited_ticks}"
+        for member in sorted(group.members)
+    )
+    return f"procfs breach breakdown: clk_tck={int(clk_tck)} total_ticks={group.total_ticks} {members}"
+
+
+def _scan(source: _Source, groups: set[int], deadline: _Deadline) -> dict[int, _GroupCpu]:
     rows = source.samples(groups, deadline)
     try:
+        if len(rows) > _MAX_MEMBERS:
+            raise Unavailable("member bound")
         # This barrier is global to the whole aggregate. Do not validate chunks while
         # later members' original counters can still be sampled after CPU transfer.
         totals: dict[int, int] = {}
+        members: dict[int, list[_MemberTicks]] = {}
         for row in rows:
             _check(deadline)
             if row.valid(deadline):
-                group = row.original.group
-                value = totals.get(group, 0) + row.original.ticks
+                original = row.original
+                value = totals.get(original.group, 0) + original.ticks
                 if value > _U64_MAX:
                     raise Unavailable("aggregate overflow")
-                totals[group] = value
-        return totals
+                totals[original.group] = value
+                members.setdefault(original.group, []).append(
+                    _MemberTicks(original.pid, original.own_ticks, original.waited_ticks)
+                )
+        return {
+            group: _GroupCpu(total, tuple(sorted(members[group]))) for group, total in totals.items()
+        }
     finally:
         for row in rows:
             row.close()
@@ -657,7 +702,7 @@ _compat: dict[int, tuple[ProcessGroupCpu, float]] = {}
 _clock: Callable[[], float] = time.monotonic
 _next_owner = 0
 _snapshot_at = float("-inf")
-_snapshot: dict[int, int] = {}
+_snapshot: dict[int, _GroupCpu] = {}
 _snapshot_keys: set[int] = set()
 _snapshot_error: str | None = None
 # The scanning thread's CPU time, and the wall time, the last snapshot took.
@@ -680,8 +725,8 @@ def _expire_compatibility(now: float) -> None:
 class ProcessGroupCpu:
     """Owned invocation identity. Create at spawn and close after its monitor stops.
 
-    ``seconds`` returns a measurement or raises ``Unavailable``. The object never
-    rebinds to a later occupant of the same PID/process-group number.
+    ``seconds`` and ``reading`` return a measurement or raise ``Unavailable``. The
+    object never rebinds to a later occupant of the same PID/process-group number.
     """
 
     def __init__(self, pgid: int, *, proc_root: Path = Path("/proc")) -> None:
@@ -746,6 +791,21 @@ class ProcessGroupCpu:
 
     def seconds(self) -> float:
         """Return checked own+waited CPU seconds from one authenticated observation."""
+        return self._observation().total_ticks / _clk_tck()
+
+    def reading(self, budget_seconds: float) -> tuple[float, str | None]:
+        """CPU seconds, with the member breakdown only when they cross the budget.
+
+        A non-crossing reading surfaces nothing extra. A crossing one names every
+        member of the very observation (cached or fresh) whose total crossed, so a
+        breach is diagnosable instead of a bare number (#1597).
+        """
+        group = self._observation()
+        clk_tck = _clk_tck()
+        seconds = group.total_ticks / clk_tck
+        return seconds, _breach_breakdown(group, clk_tck) if seconds >= budget_seconds else None
+
+    def _observation(self) -> _GroupCpu:
         global _snapshot_at, _snapshot, _snapshot_keys, _snapshot_error, _snapshot_spent, _snapshot_took, _snapshot_reads, _snapshot_read_pids
         try:
             with _lock:
@@ -753,11 +813,11 @@ class ProcessGroupCpu:
                 self._authenticate(deadline)
                 assert self.proc is not None
                 if not self.shared:
-                    totals = _scan(_KernelSource(self.proc), {self.pgid}, deadline)
+                    groups = _scan(_KernelSource(self.proc), {self.pgid}, deadline)
                     self._authenticate(deadline)
-                    if self.pgid not in totals:
+                    if self.pgid not in groups:
                         raise Unavailable("no measured members")
-                    return totals[self.pgid] / _clk_tck()
+                    return groups[self.pgid]
                 if self.key not in _snapshot_keys or time.monotonic() - _snapshot_at > _SNAPSHOT_TTL_S:
                     owners = list(_owners.values())
                     active: list[ProcessGroupCpu] = []
@@ -772,19 +832,19 @@ class ProcessGroupCpu:
                     _snapshot_keys = {owner.key for owner in owners}
                     source = _KernelSource(self.proc, {owner.session for owner in active}, _census)
                     try:
-                        totals = _scan(source, {owner.pgid for owner in active}, deadline)
+                        groups = _scan(source, {owner.pgid for owner in active}, deadline)
                     except (OSError, Unavailable) as exc:
                         _snapshot = {}
                         _snapshot_error = str(exc)
                     else:
-                        values: dict[int, int] = {}
+                        values: dict[int, _GroupCpu] = {}
                         for owner in active:
                             try:
                                 owner._authenticate(deadline)
                             except (OSError, Unavailable):
                                 continue
-                            if owner.pgid in totals:
-                                values[owner.key] = totals[owner.pgid]
+                            if owner.pgid in groups:
+                                values[owner.key] = groups[owner.pgid]
                         _snapshot = values
                         _snapshot_error = None
                     _snapshot_reads = source.reads
@@ -801,7 +861,7 @@ class ProcessGroupCpu:
                     raise Unavailable(_snapshot_error)
                 if self.key not in _snapshot:
                     raise Unavailable("no measured members")
-                return _snapshot[self.key] / _clk_tck()
+                return _snapshot[self.key]
         except OSError as exc:
             raise Unavailable(str(exc)) from exc
 
