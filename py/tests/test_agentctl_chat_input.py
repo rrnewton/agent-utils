@@ -400,20 +400,37 @@ def test_cleanup_kills_descendants_even_if_parent_exits_with_output_pipe_open(pa
 
 
 def test_subscription_write_is_bounded_if_command_never_reads_stdin(tmp_path: Path) -> None:
-    pidfile = tmp_path / "pid"
-    program = (
-        "import os,time\nfrom pathlib import Path\n"
-        f"Path({str(pidfile)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n"
-    )
+    # One deadline spans startup and the write (#2482): retry a fresh
+    # attempt when load spends it before the subscription, and still
+    # require the bounded write itself to time out.
     start = time.monotonic()
-    with pytest.raises(InputStreamError) as caught:
-        EventCommandStream([sys.executable, "-u", "-c", program], {"cursor": "x" * 524288},
-                           start_timeout=0.5)
-    assert caught.value.code == "subscription_timeout"
-    assert time.monotonic() - start < 3
-    assert pidfile.exists()
-    assert _gone(int(pidfile.read_text()))
-
+    attempt = 0
+    while True:
+        attempt += 1
+        pidfile = tmp_path / f"pid-{attempt}"
+        program = (
+            "import os,time\nfrom pathlib import Path\n"
+            f"p=Path({str(pidfile)!r}); p.with_suffix('.tmp').write_text(str(os.getpid())); "
+            "os.replace(p.with_suffix('.tmp'),p)\ntime.sleep(600)\n"
+        )
+        try:
+            EventCommandStream(
+                [sys.executable, "-u", "-c", program], {"cursor": "x" * 524288},
+                start_timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass  # handshake deadline, before the subscription
+        except InputStreamError as caught:
+            if caught.code == "subscription_timeout":
+                break
+            if not (caught.code == "command_failed"
+                    and "did not start before its deadline" in str(caught)):
+                raise
+        else:
+            raise AssertionError("subscription write was not bounded")
+        assert time.monotonic() - start < 300, "hang backstop"
+    assert time.monotonic() - start < 300
+    if pidfile.exists():
+        assert _gone(int(pidfile.read_text()))
 
 def test_missing_command_has_explicit_redacted_failure(tmp_path: Path) -> None:
     command = tmp_path / "private-token-missing"

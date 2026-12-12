@@ -48,3 +48,5 @@ The product behaviour under test, a bounded subscription write against a command
 Reported 2026-11-28 from the #2465 gate on 7582169c (12:18 PM ET) as an off-path red; number allocated by the lead coordinator the same hour, unassigned. Seen again in the #2458 and #2484 gates the same afternoon.
 
 - Related: #2447 (the same exists-before-written pidfile race in run-agent-prompt's signal test).
+
+[spacecraft-preview] 2026-12-12: atomic pidfile, absent allowed, 300s hang backstop below child sleep. Five runs pass at load about 34; 20 above 237 remain, open.
