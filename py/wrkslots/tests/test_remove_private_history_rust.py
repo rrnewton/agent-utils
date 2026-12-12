@@ -70,7 +70,7 @@ def _dead_identity() -> dict[str, object]:
         proc.wait()
 
 
-def _fixture(base: Path, *, cover_with_tag: bool) -> Path:
+def _fixture(base: Path, *, cover_with_tag: bool, dangling: bool = False) -> Path:
     leaf = base / "leaf-repo"
     leaf.mkdir(parents=True)
     _git(leaf, "init", "-q", "-b", "main")
@@ -115,6 +115,13 @@ def _fixture(base: Path, *, cover_with_tag: bool) -> Path:
     side_head = _commit(sub, "side2.txt", "side2\n")
     _git(sub, "tag", "-a", "kept", "-m", "kept", side_head)
     _git(sub, "checkout", "-q", "main")
+    if dangling:
+        # Named by no ref or reflog: only the every-object listing
+        # can find it (#3007).
+        _git(
+            sub, "commit-tree", f"{leaf_head}^{{tree}}", "-p", leaf_head,
+            "-m", "dangling",
+        )
     if cover_with_tag:
         _git(sub, "push", "-q", "origin", "refs/tags/kept")
     dead = _dead_identity()
@@ -160,9 +167,13 @@ def _fixture(base: Path, *, cover_with_tag: bool) -> Path:
     return root
 
 
-def _rust_remove(root: Path) -> subprocess.CompletedProcess[str]:
+def _rust_remove(
+    root: Path, *, path_prefix: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
+    if path_prefix is not None:
+        env["PATH"] = f"{path_prefix}{os.pathsep}{env['PATH']}"
     return subprocess.run(
         [
             str(rust_wrkslotsd()), "remove", "slot-a",
@@ -234,3 +245,26 @@ def test_remove_advertised_tag_cover_skips_private_history_refusal(
     assert result.returncode == 1
     assert "unpushed private history" not in result.stderr
     assert "submodule salvage stays with the Python edition" in result.stderr
+
+
+def test_remove_private_history_without_cat_file_filter(tmp_path: Path) -> None:
+    """Rust remove on a git whose cat-file has no --filter (#3007).
+
+    The dangling commit is required: the ref-named side commits are
+    positives anyway, and this edition's unchecked ``log --stdin``
+    would otherwise hide leaked trees, blobs or tags. Counting all
+    three commits, one unreferenced, proves the client-side type
+    filter kept exactly the commits.
+    """
+
+    from wrkslots.tests.test_audit_cost import _cat_file_filter_rejecting_git
+
+    rust_root = _fixture(tmp_path / "rust", cover_with_tag=False, dangling=True)
+    fake_bin, log = _cat_file_filter_rejecting_git(tmp_path)
+    result = _rust_remove(rust_root, path_prefix=fake_bin)
+    assert result.returncode == 1
+    assert "unpushed private history in submodule repo/leaf" in result.stderr
+    assert "3 commits" in result.stderr
+    assert "1 of those commits only a reflog entry or no name" in result.stderr
+    assert (rust_root / "worktrees" / "slot-a").is_dir()
+    assert "--batch-all-objects" in log.read_text()

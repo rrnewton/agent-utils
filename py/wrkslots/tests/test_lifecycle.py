@@ -36901,6 +36901,38 @@ def _nested_clone(remote: Path, destination: Path) -> str:
     return git(destination, "rev-parse", "HEAD").stdout.strip()
 
 
+def test_nested_judgment_without_cat_file_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nested judging on a git whose cat-file has no --filter (#3007).
+
+    A clean clone carrying an annotated tag is disposable; the same
+    clone plus a dangling commit refuses naming it, which also proves
+    the rebuilt commit list joins the ``^negatives`` rev-list stdin
+    with its trailing newline.
+    """
+
+    from wrkslots.tests.test_audit_cost import _cat_file_filter_rejecting_git
+
+    upstream = _bare_upstream(tmp_path, "dependency", {"file.txt": "one\n"})
+    clone = tmp_path / "clone"
+    head = _nested_clone(upstream, clone)
+    git(clone, "tag", "-a", "annotated", "-m", "annotated", head)
+    fake_bin, log = _cat_file_filter_rejecting_git(tmp_path)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    judged = wrkslots._judge_nested_git_repository(clone / ".git", ())
+    assert judged.head == head
+    assert "--batch-all-objects" in log.read_text(encoding="utf-8")
+
+    dangling = git(
+        clone, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "dangling"
+    ).stdout.strip()
+    with pytest.raises(wrkslots.Refusal) as refused:
+        wrkslots._judge_nested_git_repository(clone / ".git", ())
+    assert f"commit {dangling} is named by no ref" in str(refused.value)
+
+
 def _prepare_removable_agent_slot(project: Path) -> None:
     handed_off = finish(project)
     assert handed_off.returncode == 0, handed_off.stderr

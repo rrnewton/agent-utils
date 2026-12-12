@@ -3394,6 +3394,65 @@ fn is_sha(text: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// The commits of a type-first `cat-file --batch-all-objects`
+/// listing, in output order, mirroring Python
+/// `_parse_commit_objects` (#3007): `cat-file --filter` is newer
+/// than gits wrkslots must run on (2.43 refuses it), so the type is
+/// filtered client-side. Type first is load-bearing -- a missing or
+/// corrupt object is emitted as `<oid> missing` ignoring the custom
+/// format, so validating the second field as a SHA refuses it
+/// instead of silently dropping it. Blank lines only are ignored;
+/// every other line must be exactly a known object type and a
+/// 40-hex name. Tags are excluded by type, never peeled.
+fn parse_commit_objects(text: &str) -> Result<Vec<&str>> {
+    let mut commits = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed = line.split_once(' ').filter(|(kind, oid)| {
+            matches!(*kind, "commit" | "tree" | "blob" | "tag") && is_sha(oid)
+        });
+        let Some((kind, oid)) = parsed else {
+            return Err("Git returned a malformed object list while listing every \
+                 object, so its commits cannot be known"
+                .to_string());
+        };
+        if kind == "commit" {
+            commits.push(oid);
+        }
+    }
+    Ok(commits)
+}
+
+#[cfg(test)]
+mod commit_object_tests {
+    use super::parse_commit_objects;
+
+    #[test]
+    fn filters_in_order_and_refuses_malformed() {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let listing = format!("\ncommit {b}\ntree {c}\nblob {c}\ntag {c}\ncommit {a}\n\n");
+        assert_eq!(
+            parse_commit_objects(&listing).unwrap(),
+            vec![b.as_str(), a.as_str()]
+        );
+        assert!(parse_commit_objects("").unwrap().is_empty());
+        for malformed in [
+            format!("{a} missing\n"),
+            "garbage\n".to_string(),
+            format!("unknown {a}\n"),
+            format!("commit {a} extra\n"),
+            format!("commit {}\n", &a[..39]),
+            format!("commit {}\n", "A".repeat(40)),
+            format!(" commit {a}\n"),
+        ] {
+            let error = parse_commit_objects(&malformed).unwrap_err();
+            assert!(error.contains("malformed object list"), "{error}");
+        }
+    }
+}
+
 /// Declared submodules of one checkout: (name, relative path)
 /// from `.gitmodules`, initialized ones only (a `.git` entry).
 fn declared_submodules(checkout_path: &Path) -> Vec<(String, PathBuf)> {
@@ -3862,14 +3921,11 @@ fn submodule_private_history(
             "cat-file",
             "--batch-all-objects",
             "--unordered",
-            "--batch-check=%(objectname)",
-            "--filter=object:type=commit",
+            "--batch-check=%(objecttype) %(objectname)",
         ],
     )?;
-    let commit_list: Vec<&str> = all_commits
-        .lines()
-        .filter(|line| is_sha(line.trim()))
-        .collect();
+    // Malformed refuses rather than dropping, as in Python (#3007).
+    let commit_list: Vec<&str> = parse_commit_objects(&all_commits)?;
     // Decisive early exit (#1794): the full scan's positives are the
     // ref/reflog roots above plus every commit object, and its remote
     // answer can only shrink the tips, so when neither root set

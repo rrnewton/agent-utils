@@ -10,6 +10,9 @@ fold. Temporary fixture registries only.
 from __future__ import annotations
 
 import json
+import os
+import shlex
+import shutil
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
@@ -669,3 +672,136 @@ def test_audit_grouped_publications_isolate_a_bad_generation(tmp_path: Path) -> 
     assert (bad.slot, bad.generation) in errors
     with pytest.raises(wrkslots_cli.StateError):
         wrkslots_cli._handoff_write_publication(bad, events)
+
+
+def _cat_file_filter_rejecting_git(base: Path) -> tuple[Path, Path]:
+    """A PATH git like 2.43 for cat-file: its ``--filter`` is unknown (#3007).
+
+    Only ``cat-file`` is scoped, so a legitimate ``fetch --filter=``
+    still works; every ``--batch-all-objects`` call is logged so a
+    test can prove it reached the shim, and everything else execs
+    the git captured before the shim went on PATH, stdin untouched.
+    """
+
+    real = shutil.which("git")
+    assert real is not None
+    fake_bin = base / "old-git-bin"
+    fake_bin.mkdir(parents=True)
+    log = base / "batch-all-objects.log"
+    script = fake_bin / "git"
+    script.write_text(
+        "#!/bin/bash\n"
+        "cat_file=0; filter=0; batch=0\n"
+        'for value in "$@"; do\n'
+        '  case "$value" in\n'
+        "    cat-file) cat_file=1 ;;\n"
+        "    --filter|--filter=*) filter=1 ;;\n"
+        "    --batch-all-objects) batch=1 ;;\n"
+        "  esac\n"
+        "done\n"
+        f'if [ "$batch" = 1 ]; then printf \'%s\\n\' "$*" >> {shlex.quote(str(log))}; fi\n'
+        'if [ "$cat_file" = 1 ] && [ "$filter" = 1 ]; then\n'
+        '  echo "error: unknown option \'filter\'" >&2; exit 129\n'
+        "fi\n"
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
+    script.chmod(0o755)
+    return fake_bin, log
+
+
+def _objects_repo(
+    repo: Path, *, blob_tag: bool = False, pack_head: bool = False
+) -> tuple[str, str]:
+    """Reachable and dangling commits among trees, blobs and tags."""
+
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "file.txt").write_text("one\n")
+    _git(repo, "add", "file.txt")
+    _git(repo, "commit", "-q", "-m", "one")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "-a", "annotated", "-m", "annotated", head)
+    (repo / "blob.txt").write_text("blob\n")
+    blob = _git(repo, "hash-object", "-w", "blob.txt")
+    if blob_tag:
+        _git(repo, "tag", "-a", "blob-tag", "-m", "blob", blob)
+    dangling = _git(
+        repo, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "dangling"
+    )
+    if pack_head:
+        # The head commit both loose and packed: git presents it once.
+        subprocess.run(
+            ["git", "-C", str(repo), "pack-objects", "-q", ".git/objects/pack/pack"],
+            input=f"{head}\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        assert (repo / ".git" / "objects" / head[:2] / head[2:]).is_file()
+        assert list((repo / ".git" / "objects" / "pack").glob("*.pack"))
+    return head, dangling
+
+
+def test_commit_objects_parser_filters_in_order_and_refuses_malformed() -> None:
+    """Type-first, fail closed: a missing line never silently drops (#3007)."""
+
+    first, second, other = "a" * 40, "b" * 40, "c" * 40
+    assert wrkslots_cli._parse_commit_objects(
+        f"\ncommit {second}\ntree {other}\nblob {other}\n"
+        f"tag {other}\ncommit {first}\n\n",
+        wrkslots_cli.Refusal,
+    ) == [second, first]
+    assert wrkslots_cli._parse_commit_objects("", wrkslots_cli.Refusal) == []
+    for malformed in (
+        f"{first} missing\n",
+        "garbage\n",
+        f"unknown {first}\n",
+        f"commit {first} extra\n",
+        f"commit {first[:39]}\n",
+        f"commit {'A' * 40}\n",
+        f" commit {first}\n",
+    ):
+        with pytest.raises(wrkslots_cli.Refusal, match="malformed object list"):
+            wrkslots_cli._parse_commit_objects(malformed, wrkslots_cli.Refusal)
+
+
+def test_commit_object_ids_without_cat_file_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """commit_object_ids on a git whose cat-file has no --filter (#3007)."""
+
+    repo = tmp_path / "repo"
+    head, dangling = _objects_repo(repo, blob_tag=True, pack_head=True)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    _git(empty, "init", "-q", "-b", "main")
+    fake_bin, log = _cat_file_filter_rejecting_git(tmp_path)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    found = wrkslots_cli._GitVcs().commit_object_ids(repo)
+    assert set(found) == {head, dangling}
+    assert len(found) == 2, "a loose-and-packed commit is presented once"
+    assert wrkslots_cli._GitVcs().commit_object_ids(empty) == ()
+    assert "--batch-all-objects" in log.read_text()
+
+
+def test_submodule_private_history_without_cat_file_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fresh submodule scan keeps its dangling commit (#3007).
+
+    A leaked tree, blob or tag would break the scan's checked
+    ``log --stdin``, so keeping exactly the dangling tip proves the
+    client-side type filter as well as the missing flag.
+    """
+
+    repo = tmp_path / "repo"
+    head, dangling = _objects_repo(repo)
+    fake_bin, log = _cat_file_filter_rejecting_git(tmp_path)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    history = wrkslots_cli._submodule_private_history(
+        wrkslots_cli._GitVcs(), repo, head, ()
+    )
+    assert history is not None
+    assert history.tips == (dangling,)
+    assert "--batch-all-objects" in log.read_text()

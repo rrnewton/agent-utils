@@ -25323,6 +25323,51 @@ def _remove_shared_submodule_admin(shared_admin: Sequence[tuple[Path, Path]]) ->
             )
 
 
+#: Every object in a store, type first. ``cat-file --filter`` is
+#: newer than gits wrkslots must run on (2.43 refuses it), so the
+#: type is filtered client-side by _parse_commit_objects (#3007).
+_ALL_OBJECTS_ARGS = (
+    "cat-file",
+    "--batch-all-objects",
+    "--unordered",
+    "--batch-check=%(objecttype) %(objectname)",
+)
+
+
+def _parse_commit_objects(text: str, refuse: Callable[[str], Refusal]) -> list[str]:
+    """The commits of an _ALL_OBJECTS_ARGS listing, in output order.
+
+    Type first is load-bearing: a missing or corrupt object is
+    emitted as ``<oid> missing`` ignoring the custom format, so
+    validating the second field as a SHA refuses it, where oid-first
+    plus a type test would silently drop it. Blank lines only are
+    ignored; every other line must be exactly a known object type
+    and a 40-hex name, else ``refuse`` words the failure in the
+    caller's own idiom. ``--batch-all-objects`` enumerates only
+    present objects, so an absent ref or reflog object never appears
+    here and stays the caller's unresolvable handling; tags are
+    excluded by type, never peeled.
+    """
+
+    commits: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        kind, space, oid = line.partition(" ")
+        if (
+            not space
+            or kind not in ("commit", "tree", "blob", "tag")
+            or SHA_RE.fullmatch(oid) is None
+        ):
+            raise refuse(
+                "Git returned a malformed object list while listing every "
+                "object, so its commits cannot be known"
+            )
+        if kind == "commit":
+            commits.append(oid)
+    return commits
+
+
 class _GitVcs:
     """The small Git boundary used by slot operations."""
 
@@ -25600,18 +25645,9 @@ class _GitVcs:
         """Every commit object in ``path``'s store, in one Git process (#1794)."""
 
         return tuple(
-            line.strip()
-            for line in self._run(
-                path,
-                [
-                    "cat-file",
-                    "--batch-all-objects",
-                    "--unordered",
-                    "--batch-check=%(objectname)",
-                    "--filter=object:type=commit",
-                ],
-            ).stdout.splitlines()
-            if line.strip()
+            _parse_commit_objects(
+                self._run(path, _ALL_OBJECTS_ARGS).stdout, Refusal
+            )
         )
 
     def linked_worktree_git_directory(self, checkout: Path) -> tuple[Path, Path]:
@@ -43034,20 +43070,13 @@ def _submodule_private_history_uncached(
     # commits salvage itself writes here (committer wrkslots@localhost) are
     # left out, so a recheck derives the same salvage commit; whatever they
     # keep is reached from the commit's other roots.
-    every_commit = [] if shared_submodule else [
-        line.strip()
-        for line in vcs._run(
-            path,
-            [
-                "cat-file",
-                "--batch-all-objects",
-                "--unordered",
-                "--batch-check=%(objectname)",
-                "--filter=object:type=commit",
-            ],
-        ).stdout.splitlines()
-        if line.strip()
-    ]
+    # Fresh, never vcs.commit_object_ids: that may be the audit
+    # cache, and a removal scan must see the store as it is now.
+    every_commit = (
+        []
+        if shared_submodule
+        else _parse_commit_objects(vcs._run(path, _ALL_OBJECTS_ARGS).stdout, Refusal)
+    )
     if every_commit:
         for line in vcs._run(
             path,
@@ -68241,14 +68270,13 @@ def _judge_nested_git_repository_unchecked(
         else:
             local_tips.append((refname, sha))
     negatives = "".join(f"^{sha}\n" for sha in sorted(set(counted_refs.values())))
-    commit_objects = output(
-        [
-            "cat-file",
-            "--batch-all-objects",
-            "--unordered",
-            "--batch-check=%(objectname)",
-            "--filter=object:type=commit",
-        ]
+    # Through this fence, never _run: budget and config scrubbing
+    # are the judgment's. The trailing newline is required, as the
+    # ^negatives are concatenated straight after this string; an
+    # empty store stays "".
+    commit_objects = "".join(
+        f"{oid}\n"
+        for oid in _parse_commit_objects(output(_ALL_OBJECTS_ARGS), refuse)
     )
 
     def uncontained(flags: Sequence[str], positives: str) -> int:
