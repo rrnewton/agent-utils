@@ -21,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -391,6 +392,20 @@ def _native_session(agent_kind: str, value: str, source: str) -> dict[str, str]:
             "value": value, "source": source}
 
 
+def _effective_native_session(record: AgentRecord) -> str | None:
+    """The record's native session, or the one its launch spec recorded
+    when the top-level field is empty, as the Rust edition's
+    ``effective_native_session``: anchor wrote only the spec, so a
+    reader that stops at the top-level field calls a recorded session
+    none."""
+    if record.native_session is not None:
+        return record.native_session.get("value")
+    spec = record.launch_spec
+    native = None if spec is None else spec.get("native_session")
+    value = native.get("value") if isinstance(native, dict) else None
+    return value if isinstance(value, str) else None
+
+
 def _capture_native_session(record: AgentRecord, info: AgentPaneInfo) -> None:
     """Keep a supplied conversation and reject contradictory harness reports."""
     if (info.session_agent is None) != (info.session_value is None):
@@ -463,6 +478,152 @@ def _transcript_model(harness: str, lines: list[bytes]) -> str | None:
     return None
 
 
+def _latest_transcript_model(harness: str, lines: list[bytes]) -> str | None:
+    """The newest model a transcript tail names (#2838
+    agentctl-model-failure-idle), mirroring the Rust Activity readers:
+    Muse's last per-run model configuration, Claude Code's last
+    non-sidechain, non-synthetic assistant model, Codex's last
+    turn-context model. Launch capture's first model is unchanged."""
+    latest: str | None = None
+
+    def note(candidate: object) -> None:
+        nonlocal latest
+        if (isinstance(candidate, str) and candidate and "\0" not in candidate
+                and len(candidate) <= 256):
+            latest = candidate
+
+    for raw in lines:
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if harness == "muse":
+            records: list[object] = []
+            children = entry.get("children")
+            if isinstance(children, list):
+                for child in children:
+                    if isinstance(child, dict) and isinstance(child.get("record_json"), str):
+                        try:
+                            records.append(json.loads(child["record_json"]))
+                        except ValueError:
+                            pass
+            if "payload_type" in entry:
+                records.append(entry)
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                at = record.get("recorded_at")
+                if not isinstance(at, (int, float)) or isinstance(at, bool):
+                    continue
+                if record.get("payload_type") != "run.model.configured":
+                    continue
+                payload = record.get("payload")
+                inner = payload.get("record") if isinstance(payload, dict) else None
+                note(inner.get("model_id") if isinstance(inner, dict) else None)
+        elif not isinstance(entry.get("timestamp"), str):
+            continue
+        elif harness == "claude":
+            if (entry.get("type") == "assistant" and entry.get("isSidechain") is not True
+                    and entry.get("isApiErrorMessage") is not True):
+                message = entry.get("message")
+                model = message.get("model") if isinstance(message, dict) else None
+                if model != "<synthetic>":
+                    note(model)
+        elif harness == "codex" and entry.get("type") == "turn_context":
+            payload = entry.get("payload")
+            note(payload.get("model") if isinstance(payload, dict) else None)
+    return latest
+
+
+#: Most bytes read from the end of a transcript, as the Rust edition.
+_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
+
+
+def _transcript_tail_lines(path: Path, limit: int = _TRANSCRIPT_TAIL_BYTES) -> list[bytes]:
+    """The complete lines of the last ``limit`` bytes of ``path``: a first
+    line cut by the limit is dropped, and so is an unfinished last one."""
+    with path.open("rb") as handle:
+        length = handle.seek(0, os.SEEK_END)
+        start = max(0, length - limit - 1)
+        handle.seek(start)
+        data = handle.read(length - start)
+    if start:
+        cut = data.find(b"\n")
+        data = b"" if cut < 0 else data[cut + 1:]
+    end = data.rfind(b"\n")
+    return [line for line in data[:end + 1].split(b"\n") if line] if end >= 0 else []
+
+
+def _transcript_path(record: AgentRecord, session: str, home: Path,
+                     *, use_env: bool) -> Path | None:
+    """The transcript of ``record``'s own ``session`` under ``home``;
+    environment roots count only without a recorded runtime home."""
+    if not session or any(c in session for c in "/*?["):
+        return None
+    env = os.environ.get if use_env else lambda _key: None
+    if record.harness == "claude":
+        config = Path(env("CLAUDE_CONFIG_DIR") or home / ".claude")
+        direct = config / "projects" / _chat_project_name(record.cwd) / f"{session}.jsonl"
+        if direct.is_file():
+            return direct
+        return next(iter(sorted((config / "projects").glob(f"*/{session}.jsonl"))), None)
+    if record.harness == "codex":
+        base = Path(env("CODEX_HOME") or home / ".codex") / "sessions"
+        return next(iter(sorted(base.glob(f"*/*/*/*-{session}.jsonl"))), None)
+    if record.harness == "muse":
+        data = Path(env("XDG_DATA_HOME") or home / ".local" / "share")
+        return next(iter(sorted(
+            (data / "muse" / "sessions").glob(f"*/*/*/{session}/session.jsonl"))), None)
+    return None
+
+
+def _with_model_override(arguments: list[str], model: str) -> list[str]:
+    """``arguments`` with a recorded model override applied (#2838): the
+    first ``--model`` substituted in place, later ones dropped, and a
+    vector naming no model gains one before a trailing ``resume <id>``."""
+    out: list[str] = []
+    seen = False
+    items = iter(arguments)
+    for argument in items:
+        if argument == "--model":
+            next(items, None)
+            if not seen:
+                out.extend(["--model", model])
+                seen = True
+        elif argument.startswith("--model="):
+            if not seen:
+                out.append(f"--model={model}")
+                seen = True
+        else:
+            out.append(argument)
+    if not seen:
+        at = len(out) - 2 if len(out) >= 2 and out[-2] == "resume" else len(out)
+        out[at:at] = ["--model", model]
+    return out
+
+
+def _declared_headless_arguments(record: AgentRecord) -> list[str]:
+    """The headless wrapper relaunch's declared vector, as the Rust
+    edition composes it: recorded effort, then model, each replacing
+    any setting already present."""
+    arguments = list(record.arguments)
+    for flag, value in (("--effort", record.reasoning_effort),
+                        ("--model", record.model_override or record.model)):
+        if value is None:
+            continue
+        kept: list[str] = []
+        items = iter(arguments)
+        for argument in items:
+            if argument == flag:
+                next(items, None)
+            elif not argument.startswith(f"{flag}="):
+                kept.append(argument)
+        arguments = [*kept, flag, value]
+    return arguments
+
+
 def _capture_resolved_model(record: AgentRecord) -> None:
     """Read the model the harness recorded in its own transcript, once
     (#1340): best-effort, never re-read once held, never a launch refusal."""
@@ -472,33 +633,10 @@ def _capture_resolved_model(record: AgentRecord) -> None:
     if record.native_session is not None:
         session = record.native_session.get("value")
     session = session or record.session_value
-    if not session or "/" in session:
+    if not session:
         return
-    home = Path.home()
-    path: Path | None = None
     try:
-        if record.harness == "claude":
-            config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
-            direct = config / "projects" / _chat_project_name(record.cwd) / f"{session}.jsonl"
-            if direct.is_file():
-                path = direct
-            else:
-                for candidate in sorted((config / "projects").glob(f"*/{session}.jsonl")):
-                    path = candidate
-                    break
-        elif record.harness == "codex":
-            base = Path(os.environ.get("CODEX_HOME") or home / ".codex") / "sessions"
-            for candidate in sorted(base.glob(f"*/*/*/*-{session}.jsonl")):
-                path = candidate
-                break
-        elif record.harness == "muse":
-            data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share")
-            for candidate in sorted((data / "muse" / "sessions").glob("*/*/*/*/session.jsonl")):
-                if candidate.parent.name == session:
-                    path = candidate
-                    break
-        else:
-            return
+        path = _transcript_path(record, session, Path.home(), use_env=True)
         if path is None:
             return
         with path.open("rb") as handle:
@@ -2768,6 +2906,10 @@ class ManagedAgents:
         # through, for JSON output (#1777 agentctl-rename-keep-alias).
         self._alias_noted = False
         self.alias_used: dict[str, object] | None = None
+        # Latest transcript models by path, stamp-cached (#2838): a pass
+        # rereads only transcripts whose length or mtime changed.
+        self._latest_models: dict[Path, tuple[tuple[int, int], str | None]] = {}
+        self._latest_models_lock = threading.Lock()
 
     def _project_launch_env(self) -> LaunchEnv | None:
         """The registry's ``launch_env``, refusing one whose file or directories are missing."""
@@ -6466,8 +6608,16 @@ class ManagedAgents:
                 profile = available.get(record.profile)
             except (AgentDeliveryError, OSError, ValueError):
                 profile = None
-        if record.mode == "headless" or record.args_override is None:
-            arguments = list(record.arguments)
+        if record.mode == "headless":
+            # The wrapper relaunch's own declared vector (#2838).
+            arguments = _declared_headless_arguments(record)
+        elif record.args_override is None:
+            # #2838: set-model records the override alone, so the stored
+            # vector still names the launched model.
+            arguments = (list(record.arguments) if record.model_override is None
+                         or record.adapter == "agentcloud"
+                         else _with_model_override(list(record.arguments),
+                                                   record.model_override))
         else:
             effort = record.reasoning_effort or (
                 profile.reasoning_effort if profile is not None else None)
@@ -6587,6 +6737,41 @@ class ManagedAgents:
         result["masked_paths_override"] = record.masked_paths_override
         return result
 
+    def _latest_model(self, record: AgentRecord, live_session: str | None) -> str | None:
+        """The latest model the bounded tail of the record's own pinned
+        session names (#2838), stamp-cached on this manager. ``None``
+        for headless, agentcloud, an unknown harness, no session, or
+        no readable transcript; the caller keeps the stored fields
+        then. The session is the verified pane's, else the record's
+        effective native session (its launch spec's when the
+        top-level field is empty), else its recorded session, as the
+        Rust edition."""
+        if (record.mode != "interactive" or record.adapter == "agentcloud"
+                or record.harness not in ("claude", "codex", "muse")):
+            return None
+        session = live_session or _effective_native_session(record) or record.session_value
+        if not session:
+            return None
+        try:
+            path = _transcript_path(
+                record, session,
+                Path(record.runtime_home) if record.runtime_home else Path.home(),
+                use_env=record.runtime_home is None)
+            if path is None:
+                return None
+            info = path.stat()
+            stamp = (info.st_size, info.st_mtime_ns)
+            with self._latest_models_lock:
+                cached = self._latest_models.get(path)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            model = _latest_transcript_model(record.harness, _transcript_tail_lines(path))
+        except OSError:
+            return None
+        with self._latest_models_lock:
+            self._latest_models[path] = (stamp, model)
+        return model
+
     def _status_record(self, record: AgentRecord, *, show_argv: bool = False,
                        children: int | None = None,
                        deadline: float | None = None,
@@ -6628,6 +6813,17 @@ class ManagedAgents:
             if result.get("herdr_agent_status") not in (None, result.get("agent_status")):
                 result["status_disagreement"] = True
             result["probe_error"] = None
+            # #2838: the transcript tail's latest model, only on a probe
+            # inside its deadline, in the row only -- no record write,
+            # model_source still names the declared model's source, and
+            # no readable latest model keeps the stored fields.
+            if deadline is None or time.monotonic() < deadline:
+                live = result.get("session_value")
+                model = self._latest_model(record, live if isinstance(live, str) and live
+                    and result.get("session_agent") in (None, record.harness) else None)
+                if model is not None:
+                    result["resolved_model"] = model
+                    result["effective_model"] = model
         except HerdrRunError as exc:
             result["agent_status"], result["probe_error"] = "unknown", str(exc)
         problem = self._queue_binding_problem(record)

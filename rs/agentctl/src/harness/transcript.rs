@@ -198,6 +198,13 @@ pub struct Activity {
     /// Whether transcript order shows a turn open after the newest end.
     #[serde(skip)]
     pub turn_open: bool,
+    /// The newest model the tail names (#2838 agentctl-model-failure-idle):
+    /// Muse's last per-run model configuration, Claude Code's last
+    /// non-sidechain, non-synthetic assistant model, Codex's last
+    /// turn-context model. Not serialized in activity: a probed status
+    /// row reports it through the existing model fields.
+    #[serde(skip)]
+    pub latest_model: Option<String>,
 }
 
 /// One harness-recorded turn end (#2990 agentctl-idle-measurement).
@@ -221,7 +228,8 @@ pub struct TurnError {
     /// The harness's short name for the error (`rate_limit`, `server_error`), when it gives one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// Whether the harness called it transient, when it says.
+    /// Whether the harness called it transient, when it says (Muse's
+    /// run terminal `failure_retryable`, Claude Code's transient flag).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transient: Option<bool>,
     /// What the harness said about it: its first line, at most 200 characters.

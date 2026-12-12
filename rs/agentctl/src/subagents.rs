@@ -1092,6 +1092,42 @@ fn valid_metadata_text(value: &str) -> bool {
     !value.is_empty() && !value.contains('\0')
 }
 
+/// `arguments` with a recorded model override applied (#2838
+/// agentctl-model-failure-idle): the first `--model` setting is
+/// substituted in place, any later one dropped, and a vector naming no
+/// model gains one before a trailing `resume <id>` subcommand, never
+/// after it. Everything else keeps its order.
+fn with_model_override(arguments: &[String], model: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = false;
+    let mut iter = arguments.iter();
+    while let Some(argument) = iter.next() {
+        if argument == "--model" {
+            let _ = iter.next();
+            if !seen {
+                out.extend(["--model".to_owned(), model.to_owned()]);
+                seen = true;
+            }
+        } else if argument.starts_with("--model=") {
+            if !seen {
+                out.push(format!("--model={model}"));
+                seen = true;
+            }
+        } else {
+            out.push(argument.clone());
+        }
+    }
+    if !seen {
+        let at = if out.len() >= 2 && out[out.len() - 2] == "resume" {
+            out.len() - 2
+        } else {
+            out.len()
+        };
+        out.splice(at..at, ["--model".to_owned(), model.to_owned()]);
+    }
+    out
+}
+
 fn valid_environment_name(value: &str) -> bool {
     value
         .as_bytes()
@@ -13902,7 +13938,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // A vector the next launch would refuse is an error, never the
         // recorded vector passed off as the next one (round-12 NIT).
         let arguments = if record.is_headless() {
-            record.arguments.clone()
+            // The wrapper relaunch's own declared vector (#2838), so a
+            // recorded model override is visible before it applies.
+            headless::declared_arguments(record)
         } else if let Some(base) = &record.args_override {
             let profile = self.profile_for_record(record);
             let effort = record
@@ -13916,6 +13954,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .declared_model()
                 .or_else(|| profile.as_ref().and_then(|p| p.model.clone()));
             harness_arguments(&record.harness, declared_model.as_deref(), None, &composed)?
+        } else if let Some(model) = record
+            .model_override
+            .as_deref()
+            .filter(|_| !record.is_cloud())
+        {
+            // #2838: set-model records the override alone, so the stored
+            // vector still names the launched model; the relaunch paths
+            // substitute the override, and status names that vector.
+            with_model_override(&record.arguments, model)
         } else {
             record.arguments.clone()
         };
@@ -14843,15 +14890,27 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 // #2990: the transcript clock, only on a probe that
                 // finished inside its deadline; a late row keeps nulls
                 // rather than paying a transcript read past the bound.
+                // The same stamp-cached tail names the latest model
+                // (#2838): when it does, the row's `resolved_model` and
+                // `effective_model` are that model, in the row only --
+                // a probe writes no record, `model_source` still names
+                // the declared model's source, and no readable latest
+                // model keeps the stored fields record_row composed.
                 if measure && !expired(deadline) {
-                    self.idle_measurement(
-                        record,
-                        &live_status,
+                    let activity = self.transcript_activity(record, live_session.as_deref());
+                    crate::idle::Measurement::from_activity(
                         idle_rows::now_seconds(),
-                        true,
-                        live_session.as_deref(),
+                        &live_status,
+                        activity.as_ref(),
                     )
                     .apply_to(&mut result);
+                    if let Some(model) = activity
+                        .and_then(|activity| activity.latest_model)
+                        .filter(|model| valid_metadata_text(model) && model.len() <= 256)
+                    {
+                        result["resolved_model"] = json!(model);
+                        result["effective_model"] = json!(model);
+                    }
                 }
                 if let Some(view) = (turn && !expired(deadline))
                     .then(|| self.turn_view(record, &pane))
@@ -16151,6 +16210,10 @@ its drain would also type, so it was not queued",
         let mut arguments = before;
         arguments.extend(record.arguments.iter().cloned());
         arguments.extend(after);
+        // #2838: a recorded override wins on this relaunch too, once.
+        if let Some(model) = record.model_override.as_deref() {
+            arguments = with_model_override(&arguments, model);
+        }
         // Render and validate before ending anything: a refusal here
         // leaves the running lane untouched.
         let arguments = self.render_relaunch_arguments(&record, arguments, true)?;
@@ -16276,6 +16339,12 @@ its drain would also type, so it was not queued",
             )?;
         }
         let _ = pinned;
+        // #2838: the previous generation's resolved model does not
+        // survive; capture reads the harness's own record again.
+        let mut relaunched = self.load(agent_name)?;
+        relaunched.resolved_model = None;
+        relaunched.capture_resolved_model();
+        self.save(&relaunched)?;
         // Re-anchor here, then in every sibling registry pinning this pane.
         let mut anchored = vec![self.registry.display().to_string()];
         self.anchor(agent_name, true, session.as_deref())?;

@@ -914,6 +914,26 @@ their pickers are proved here. Headless, relay, and adopted foreign records
 refuse too. Plain and live `set-model` refuse AgentCloud, because recording
 and restart do not patch the cloud session model.
 
+A probed interactive row also reports the model the harness runs now
+(#2838). `status` and `list` read the bounded, stamp-cached tail of the
+agent's own session transcript — the same read as the idle clock in the
+Rust edition — and report its latest model as `resolved_model` and
+`effective_model`: Muse's last per-run model configuration, Claude
+Code's last assistant model of its own (never a sidechain or the
+synthetic error entry), Codex's last turn-context model. So a lane
+switched by an in-session `/model` shows the new model on the next probe.
+The probe writes no record, `model_source` still names where the
+*declared* model comes from (`override`, `profile`, or `none`), and the
+stored fields stand when the transcript cannot be read, the tail names no
+model, the probe timed out or was skipped, and for cloud, headless, and
+unknown agents. A recorded `set-model` override is visible before it
+applies: `effective_args` carries it (launch values stay redacted without
+`--show-argv`), the relaunch launches it, and the stale resolved model is
+cleared before launch capture reads the harness's record again. A failed
+Muse run's turn error also carries the HTTP status its task status
+record named, correlated by run id, and the terminal's retryable flag, so
+the watcher names the status.
+
 ### The sender header on every prompt
 
 Every prompt `agentctl send` delivers opens with one line naming who sent it

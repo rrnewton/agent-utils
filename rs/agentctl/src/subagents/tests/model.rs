@@ -423,3 +423,166 @@ fn a_live_model_answer_bound_to_another_request_is_uncertain() {
     assert!(error.to_string().contains("uncertain"), "{error}");
     assert_eq!(manager.load("worker").unwrap().model_override, None);
 }
+
+#[test]
+fn probed_rows_report_the_transcript_latest_model_and_write_no_record() {
+    // #2838 agentctl-model-failure-idle: an in-session switch shows on
+    // the next probed status and list row, for every harness; the stored
+    // fields stand when no transcript can be read or nothing is probed,
+    // and a probe never writes the record it read.
+    for harness in ["claude", "codex", "muse"] {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        manager
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    harness: harness.to_owned(),
+                    model: Some(format!("{harness}-first-1")),
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let mut record = manager.load("worker").unwrap();
+        let session = record
+            .effective_native_session()
+            .map(|native| native.value)
+            .or_else(|| record.session_value.clone())
+            .unwrap_or_else(|| {
+                record.session_agent = Some(harness.to_owned());
+                record.session_value = Some("sess-1".to_owned());
+                "sess-1".to_owned()
+            });
+        let home = fixture.root.join("model-home");
+        record.runtime_home = Some(home.display().to_string());
+        record.resolved_model = Some(format!("{harness}-first-1"));
+        manager.save(&record).unwrap();
+        let (path, first, latest) = match harness {
+            "claude" => {
+                let project: String = fixture
+                    .root
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                (
+                    home.join(".claude/projects")
+                        .join(project)
+                        .join(format!("{session}.jsonl")),
+                    r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"model":"claude-first-1","content":[]}}"#.to_owned(),
+                    r#"{"type":"assistant","timestamp":"2026-01-01T00:01:00.000Z","message":{"model":"claude-second-2","content":[]}}"#.to_owned(),
+                )
+            }
+            "codex" => (
+                home.join(".codex/sessions/2026/01/01")
+                    .join(format!("rollout-2026-01-01-{session}.jsonl")),
+                r#"{"timestamp":"2026-01-01T00:00:00Z","type":"turn_context","payload":{"model":"codex-first-1"}}"#.to_owned(),
+                r#"{"timestamp":"2026-01-01T00:01:00Z","type":"turn_context","payload":{"model":"codex-second-2"}}"#.to_owned(),
+            ),
+            _ => (
+                home.join(".local/share/muse/sessions/2026/01/01")
+                    .join(&session)
+                    .join("session.jsonl"),
+                r#"{"recorded_at":1767225600000000,"payload_type":"run.model.configured","payload":{"kind":"run_model","record":{"model_id":"muse-first-1"}}}"#.to_owned(),
+                r#"{"recorded_at":1767225660000000,"payload_type":"run.model.configured","payload":{"kind":"run_model","record":{"model_id":"muse-second-2"}}}"#.to_owned(),
+            ),
+        };
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("{first}\n{latest}\n")).unwrap();
+        let record_path = fixture.root.join("registry/agents/worker/agent.json");
+        let before = fs::read(&record_path).unwrap();
+        for row in [
+            manager.status("worker").unwrap(),
+            manager.list().unwrap()[0].clone(),
+        ] {
+            assert!(row["probe_error"].is_null(), "{harness}: {row}");
+            assert_eq!(
+                row["effective_model"],
+                format!("{harness}-second-2"),
+                "{harness}"
+            );
+            assert_eq!(
+                row["resolved_model"],
+                format!("{harness}-second-2"),
+                "{harness}"
+            );
+            assert_eq!(
+                row["declared_model"],
+                format!("{harness}-first-1"),
+                "{harness}"
+            );
+            assert_eq!(row["model_source"], "profile", "{harness}");
+        }
+        assert_eq!(
+            fs::read(&record_path).unwrap(),
+            before,
+            "{harness}: a probe wrote"
+        );
+        // Unprobed, and with the transcript gone: the stored fields.
+        let rows = manager.list_showing_no_probe(false).unwrap();
+        assert_eq!(
+            rows[0]["effective_model"],
+            format!("{harness}-first-1"),
+            "{harness}"
+        );
+        fs::remove_file(&path).unwrap();
+        let row = manager.status("worker").unwrap();
+        assert_eq!(
+            row["effective_model"],
+            format!("{harness}-first-1"),
+            "{harness}: {row}"
+        );
+        assert_eq!(
+            row["resolved_model"],
+            format!("{harness}-first-1"),
+            "{harness}"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_model_override_is_the_next_launch_vector() {
+    // #2838: set-model alone makes status name the override in
+    // effective_args, not the launched model the stored vector holds.
+    let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        with_model_override(
+            &strings(&["--model=old", "--model", "older", "--yolo"]),
+            "new"
+        ),
+        strings(&["--model=new", "--yolo"])
+    );
+    assert_eq!(
+        with_model_override(&strings(&["--yolo", "resume", "sess-1"]), "new"),
+        strings(&["--yolo", "--model", "new", "resume", "sess-1"])
+    );
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "claude".to_owned(),
+                model: Some("claude-first-1".to_owned()),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    manager.set_model("worker", "claude-second-2").unwrap();
+    let row = manager.status_showing("worker", true).unwrap();
+    let args: Vec<String> = serde_json::from_value(row["effective_args"].clone()).unwrap();
+    let at = args.iter().position(|arg| arg == "--model").unwrap();
+    assert_eq!(args[at + 1], "claude-second-2", "{args:?}");
+    assert!(
+        !args.iter().any(|arg| arg.contains("claude-first-1")),
+        "{args:?}"
+    );
+    assert_eq!(row["model_source"], "override");
+    // The human-facing row keeps launch values redacted (#1937).
+    let shown = manager.status("worker").unwrap();
+    assert!(!shown["effective_args"]
+        .to_string()
+        .contains("claude-second-2"));
+}

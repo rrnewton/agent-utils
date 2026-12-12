@@ -895,6 +895,18 @@ mid-turn agent is never interrupted for it without `--urgent`.
   structured model, and validation refuses it.
 - **Headless**: supported for Claude Code, applied at the next wrapper
   launch or turn boundary. `--live` refuses headless records by name.
+- **Latest model on a probed row (#2838 agentctl-model-failure-idle)**:
+  interactive Claude Code, Codex and Muse supported in both editions.
+  The stamp-cached transcript tail's latest model (Muse's last per-run
+  `run.model.configured`, Claude Code's last non-sidechain,
+  non-synthetic assistant model, Codex's last turn-context model) is the
+  row's `resolved_model` and `effective_model`, with no record write;
+  `model_source` keeps naming the declared model's source. Cloud,
+  headless, agy and unknown TUIs, timed-out and unprobed rows, and an
+  unreadable or model-free tail keep the stored fields. A recorded
+  override is in status `effective_args` and the relaunch vector, and
+  the relaunch clears the stale resolved model before capture; launch
+  capture itself still keeps the transcript's first model.
 
 ### Launch failure hints
 
@@ -1052,8 +1064,12 @@ whose verified status still says working.
   local rollouts). The screen recognizers (`stuck::classify`, the retry
   banner) still apply.
 - **Muse**: supported — the run's `terminal` event with `terminal:
-  "failed"` and its `reason`; a reason naming `API error NNN` gives the
-  status (`read_transcript` in `rs/agentctl/src/harness/muse.rs`).
+  "failed"` and its `reason`. The HTTP status is correlated by run id
+  from that run's task status record (its external-attempt facet's
+  `http_status`, #2838), else a reason naming `API error NNN`; the
+  terminal's `failure_retryable` is the transient flag
+  (`read_transcript` in `rs/agentctl/src/harness/muse.rs`). The Python
+  edition has no watcher or turn-error surface.
 - **Unknown TUI**: none — no transcript adapter.
 - **Headless**: none — the watcher skips headless agents by record.
 

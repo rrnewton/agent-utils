@@ -67,6 +67,49 @@ fn live_muse_worker() -> (Fixture, AgentRecord) {
 }
 
 #[test]
+fn restart_launches_the_recorded_override_and_clears_the_stale_resolved_model() {
+    // #2838 agentctl-model-failure-idle: the override is visible in
+    // effective_args before the restart, the relaunched vector names it,
+    // and the withdrawn resolved model does not survive capture (no
+    // journal is readable here, so the declared model stands).
+    let (fixture, mut old) = live_muse_worker();
+    old.resolved_model = Some("model-a".to_owned());
+    fixture.manager().save(&old).unwrap();
+    TEST_HARNESS_HOME.with(|slot| *slot.borrow_mut() = Some(fixture.root.join("empty-home")));
+    let manager = fixture.manager();
+    manager.set_model("worker", "model-second").unwrap();
+    let row = manager.status_showing("worker", true).unwrap();
+    let args: Vec<String> = serde_json::from_value(row["effective_args"].clone()).unwrap();
+    let at = args
+        .iter()
+        .position(|arg| arg == "--model")
+        .expect("override in effective_args");
+    assert_eq!(args[at + 1], "model-second", "{args:?}");
+    let result = manager
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    let record = manager.load("worker").unwrap();
+    let at = record
+        .arguments
+        .iter()
+        .position(|arg| arg == "--model")
+        .unwrap();
+    assert_eq!(
+        record.arguments[at + 1],
+        "model-second",
+        "{:?}",
+        record.arguments
+    );
+    assert_eq!(record.resolved_model, None);
+    assert_eq!(
+        manager.status("worker").unwrap()["effective_model"],
+        "model-second"
+    );
+    TEST_HARNESS_HOME.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
 fn restart_refuses_before_exit_when_the_recorded_cwd_is_gone() {
     let (fixture, mut old) = recoverable("muse", false);
     old.session_agent = Some("muse".to_owned());

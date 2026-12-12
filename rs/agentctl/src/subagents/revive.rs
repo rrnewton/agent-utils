@@ -5659,6 +5659,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         candidate.pane_reported_by_agentctl = false;
         candidate.startup_warning = None;
         candidate.effective_reasoning_effort = None;
+        // #2838: no previous generation's resolved model survives the
+        // relaunch; launch capture reads the harness's own record again.
+        candidate.resolved_model = None;
         candidate.error = None;
         candidate.goal_delivery = None;
         candidate.goal_session_id = None;

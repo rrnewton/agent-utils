@@ -24,7 +24,8 @@ from agentctl.profiles import LaunchProfile, check_required_env, check_stored_ov
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256,
     _PinnedAgentDirectory, _WorkspaceClient, _missing_target, _name, _native_session,
-    _rename_directory_noreplace_at, _slot_shell_command, discovered_slot_project,
+    _rename_directory_noreplace_at, _slot_shell_command, _with_model_override,
+    discovered_slot_project,
     display_token_shapes, expected_token_shape, harness_arguments,
     token_marker, token_matches, wrkslots_executable,
 )
@@ -281,15 +282,29 @@ def _revived_adapter(record: AgentRecord) -> str:
     return "herdr" if record.adapter == "herdr-foreign" else record.adapter
 
 
-def _expected_arguments(record: AgentRecord) -> tuple[str, ...]:
-    """The exact harness arguments a revive of ``record`` launches."""
+def _recorded_arguments(record: AgentRecord) -> tuple[str, ...]:
+    """The harness arguments ``record`` itself recorded, replayed for
+    its conversation: the vector a revive launched before a recorded
+    model override was applied to it (#2838)."""
     spec = record.launch_spec
     if spec is not None:
-        return launch_spec.replay_arguments(
+        return tuple(launch_spec.replay_arguments(
             record.harness, cast(list[str], spec["argv"]), _revive_conversation(record),
-        )
-    return harness_arguments(record.harness, model=record.model, resume=_conversation(record),
-        extra=(*reasoning_arguments(record.harness, record.reasoning_effort), *_extras(record)))
+        ))
+    return tuple(harness_arguments(
+        record.harness, model=record.model, resume=_conversation(record),
+        extra=(*reasoning_arguments(record.harness, record.reasoning_effort),
+               *_extras(record))))
+
+
+def _expected_arguments(record: AgentRecord) -> tuple[str, ...]:
+    """The exact harness arguments a revive of ``record`` launches."""
+    arguments = _recorded_arguments(record)
+    # #2838: a set-model override recorded after launch wins over the
+    # replayed vector, as in the Rust edition.
+    if record.model_override is not None:
+        return tuple(_with_model_override(list(arguments), record.model_override))
+    return arguments
 
 
 _ULTRA_GATE = "MUSE_EXPERIMENTAL_ULTRA_REASONING_EFFORT"
@@ -957,7 +972,9 @@ def _write_journal(manager: ManagedAgents, journal: dict[str, object]) -> None:
 def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> AgentRecord:
     conversation = _revive_conversation(old)
     slot_project = policy.healed_slot_project or old.slot_project
-    candidate = replace(old, token=token, created_at=time.time(), lifecycle="starting",
+    # #2838: no previous generation's resolved model survives the
+    # relaunch; launch capture reads the harness's own record again.
+    candidate = replace(old, resolved_model=None, token=token, created_at=time.time(), lifecycle="starting",
         slot_project=slot_project,
         adapter=_revived_adapter(old),
         model=policy.model, reasoning_effort=policy.reasoning_effort,
@@ -1009,7 +1026,7 @@ def _same_policy(candidate: AgentRecord, old: AgentRecord,
 
 def _same_policy_recorded(candidate: AgentRecord, old: AgentRecord,
                           refresh: _ProfileRefresh | None = None) -> bool:
-    return not (candidate.name != old.name
+    if (candidate.name != old.name
             or candidate.token == old.token or candidate.harness != old.harness
             or candidate.cwd != old.cwd or candidate.adapter != _revived_adapter(old)
             or candidate.mode != old.mode or candidate.backend != old.backend
@@ -1020,8 +1037,16 @@ def _same_policy_recorded(candidate: AgentRecord, old: AgentRecord,
             or candidate.slot != old.slot or not _slot_project_matches(candidate, old)
             or candidate.slot_isolation != old.slot_isolation or candidate.paused != old.paused
             or candidate.resume != _revive_conversation(old)
-            or _conversation(candidate) != _revive_conversation(old)
-            or candidate.arguments != list(_expected_arguments(old) if refresh is None else refresh.arguments))
+            or _conversation(candidate) != _revive_conversation(old)):
+        return False
+    # Candidate verification only (#2838): a candidate journalled before
+    # a recorded model override was applied to the revive vector
+    # carries the recorded vector alone, and finishing its journal
+    # must not strand it. A fresh revive launches the override vector
+    # only, through _policy, and no other arguments verify.
+    allowed = ((refresh.arguments,) if refresh is not None
+               else (_recorded_arguments(old), _expected_arguments(old)))
+    return tuple(candidate.arguments) in allowed
 
 
 class _SessionCensusClient:

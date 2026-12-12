@@ -9755,10 +9755,20 @@ mod tests {
         };
         let mut row = observation("lane", "idle", Some("\u{276f} \n"));
         row.harness = Some("muse".to_owned());
-        row.transcript = Some(activity(7));
+        // A truncated window: the model request scrolled out, the task
+        // stream failure and the terminal remain (#2838 P1d).
+        let all: Vec<&[u8]> = JOURNAL.lines().map(str::as_bytes).collect();
+        let mut truncated = Activity::default();
+        adapter.read_transcript(&all[1..7], &mut truncated);
+        row.transcript = Some(truncated);
         let found = turn_error_finding(&row, 1_797_000_100.0)
             .expect("the withdrawn-model failure is raised");
         assert_eq!(found.kind, EpisodeKind::ApiError);
+        assert!(
+            found.detail.contains("API error (404 failed)"),
+            "{}",
+            found.detail
+        );
         assert!(
             found.detail.contains("model `model-a` does not exist"),
             "{}",

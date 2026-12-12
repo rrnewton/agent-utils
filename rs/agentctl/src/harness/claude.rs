@@ -547,6 +547,15 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                     });
                     continue;
                 }
+                // #2838: sidechains returned above and the synthetic API
+                // error entry continued, so this is the agent's own model.
+                if let Some(model) = entry
+                    .pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty() && *model != "<synthetic>")
+                {
+                    activity.latest_model = Some(model.to_owned());
+                }
                 let mut label = "assistant";
                 for block in &blocks {
                     match block["type"].as_str() {
@@ -862,6 +871,22 @@ mod tests {
         ];
         assert_eq!(transcript_model(&lines).as_deref(), Some("claude-first-1"));
         assert_eq!(transcript_model(&lines[..1]), None);
+    }
+
+    #[test]
+    fn the_latest_model_is_the_last_own_assistant_model() {
+        // #2838: a sidechain and the synthetic API-error entry after the
+        // switch name no model of this agent's.
+        let lines: Vec<&[u8]> = vec![
+            br#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"model":"claude-first-1","content":[]}}"#,
+            br#"{"type":"assistant","timestamp":"2026-01-01T00:01:00.000Z","message":{"model":"claude-second-2","content":[]}}"#,
+            br#"{"type":"assistant","timestamp":"2026-01-01T00:02:00.000Z","isSidechain":true,"message":{"model":"claude-side-3","content":[]}}"#,
+            br#"{"type":"assistant","timestamp":"2026-01-01T00:03:00.000Z","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error"}]}}"#,
+        ];
+        assert_eq!(transcript_model(&lines).as_deref(), Some("claude-first-1"));
+        let mut activity = Activity::default();
+        read_transcript(&lines, &mut activity);
+        assert_eq!(activity.latest_model.as_deref(), Some("claude-second-2"));
     }
 
     #[test]

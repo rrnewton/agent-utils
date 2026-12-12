@@ -1445,6 +1445,137 @@ def test_transcript_model_reads_each_harness_record() -> None:
     assert _transcript_model("muse", muse) == "muse-first-1"
 
 
+def test_latest_transcript_model_reads_each_harness_tail() -> None:
+    # #2838: the last per-run configuration / own assistant model / turn
+    # context, never a route id, sidechain, synthetic entry, or another
+    # entry kind's model.
+    from agentctl.subagents import _latest_transcript_model, _with_model_override
+
+    claude = [
+        b'{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"model":"claude-first-1","content":[]}}',
+        b'{"type":"assistant","timestamp":"2026-01-01T00:01:00.000Z","message":{"model":"claude-second-2","content":[]}}',
+        b'{"type":"assistant","timestamp":"2026-01-01T00:02:00.000Z","isSidechain":true,"message":{"model":"claude-side-3","content":[]}}',
+        b'{"type":"assistant","timestamp":"2026-01-01T00:03:00.000Z","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[]}}',
+    ]
+    assert _latest_transcript_model("claude", claude) == "claude-second-2"
+    codex = [
+        b'{"timestamp":"2026-01-01T00:00:00Z","type":"turn_context","payload":{"model":"codex-first-1"}}',
+        b'{"timestamp":"2026-01-01T00:01:00Z","type":"turn_context","payload":{"model":"codex-second-2"}}',
+        b'{"timestamp":"2026-01-01T00:02:00Z","type":"event_msg","payload":{"type":"token_count","model":"codex-other-3"}}',
+    ]
+    assert _latest_transcript_model("codex", codex) == "codex-second-2"
+    configured = ('{"recorded_at":%d,"payload_type":"run.model.configured",'
+                  '"payload":{"kind":"run_model","record":{"model_id":"%s"}}}')
+    muse = [
+        (configured % (1767225600000000, "muse-first-1")).encode(),
+        json.dumps({"children": [{"record_json": configured % (
+            1767225660000000, "muse-second-2")}]}).encode(),
+        b'{"recorded_at":1767225720000000,"payload_type":"runtime.session","payload":{"record":{"model_id":"route-999"}}}',
+    ]
+    assert _latest_transcript_model("muse", muse) == "muse-second-2"
+    assert _with_model_override(["--model=old", "--model", "older", "--yolo"], "new") == [
+        "--model=new", "--yolo"]
+    assert _with_model_override(["--yolo", "resume", "sess-1"], "new") == [
+        "--yolo", "--model", "new", "resume", "sess-1"]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "muse"])
+def test_probed_rows_report_the_transcript_latest_model(
+    harness: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838: an in-session switch shows on the next probed status and
+    # list row; stored fields stand unprobed or without a transcript,
+    # and a probe writes no record.
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness=harness, model=f"{harness}-first-1")
+    record = manager.get("worker")
+    session = ((record.native_session or {}).get("value") or record.session_value)
+    if not session:
+        session = "sess-1"
+        record.native_session = subagents_module._native_session(harness, session, "asserted")
+    home = tmp_path / "model-home"
+    record.runtime_home = str(home)
+    record.resolved_model = f"{harness}-first-1"
+    manager._save(record)
+    lines = {
+        "claude": [
+            b'{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"model":"claude-first-1","content":[]}}',
+            b'{"type":"assistant","timestamp":"2026-01-01T00:01:00.000Z","message":{"model":"claude-second-2","content":[]}}'],
+        "codex": [
+            b'{"timestamp":"2026-01-01T00:00:00Z","type":"turn_context","payload":{"model":"codex-first-1"}}',
+            b'{"timestamp":"2026-01-01T00:01:00Z","type":"turn_context","payload":{"model":"codex-second-2"}}'],
+        "muse": [
+            b'{"recorded_at":1767225600000000,"payload_type":"run.model.configured","payload":{"kind":"run_model","record":{"model_id":"muse-first-1"}}}',
+            b'{"recorded_at":1767225660000000,"payload_type":"run.model.configured","payload":{"kind":"run_model","record":{"model_id":"muse-second-2"}}}'],
+    }[harness]
+    project = "".join(c if c.isascii() and c.isalnum() else "-" for c in record.cwd)
+    path = {
+        "claude": home / ".claude/projects" / project / f"{session}.jsonl",
+        "codex": home / ".codex/sessions/2026/01/01" / f"rollout-2026-01-01-{session}.jsonl",
+        "muse": home / ".local/share/muse/sessions/2026/01/01" / session / "session.jsonl",
+    }[harness]
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\n".join(lines) + b"\n")
+    record_path = manager.registry / "agents" / "worker" / "agent.json"
+    before = record_path.read_bytes()
+    for row in (manager.status("worker"), manager.list()[0]):
+        assert row["probe_error"] is None, row
+        assert row["effective_model"] == row["resolved_model"] == f"{harness}-second-2"
+        assert row["declared_model"] == f"{harness}-first-1"
+        assert row["model_source"] == "profile"
+    assert record_path.read_bytes() == before
+    assert manager.list(no_probe=True)[0]["effective_model"] == f"{harness}-first-1"
+    path.unlink()
+    row = manager.status("worker")
+    assert row["effective_model"] == row["resolved_model"] == f"{harness}-first-1"
+    # A recorded override is the next-launch vector status names.
+    record = manager.get("worker")
+    record.model_override = f"{harness}-second-2"
+    manager._save(record)
+    args = cast(list[str], manager.status("worker", show_argv=True)["effective_args"])
+    assert args[args.index("--model") + 1] == f"{harness}-second-2"
+    assert not any(f"{harness}-first-1" in arg for arg in args)
+
+
+def test_probed_muse_row_reads_the_launch_spec_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838: a Muse record whose session only its launch spec holds
+    # (no top-level native session, no recorded or live session)
+    # still reports its journal's latest model, as the Rust
+    # edition's effective native session; a top-level session wins
+    # over the spec, and an agentcloud record reads no transcript.
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="muse", model="muse-first-1")
+    record = manager.get("worker")
+    spec = record.launch_spec
+    assert spec is not None
+    record.set_launch_spec({**spec, "native_session": {
+        "agent": "muse", "value": "spec-session", "source": "asserted"}})
+    record.native_session = None
+    record.session_agent = record.session_value = None
+    home = tmp_path / "model-home"
+    record.runtime_home = str(home)
+    record.resolved_model = "muse-first-1"
+    manager._save(record)
+    path = (home / ".local/share/muse/sessions/2026/01/01/spec-session"
+            / "session.jsonl")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(
+        b'{"recorded_at":1767225600000000,"payload_type":"run.model.configured",'
+        b'"payload":{"kind":"run_model","record":{"model_id":"muse-second-2"}}}\n')
+    row = manager.status("worker")
+    assert row["probe_error"] is None, row
+    assert row["effective_model"] == row["resolved_model"] == "muse-second-2"
+    record = manager.get("worker")
+    record.native_session = subagents_module._native_session(
+        "muse", "other-session", "asserted")
+    assert manager._latest_model(record, None) is None
+    record.native_session = None
+    record.adapter = "agentcloud"
+    assert manager._latest_model(record, None) is None
+
+
 def test_nested_launch_rejects_nonnull_interactive_permission_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

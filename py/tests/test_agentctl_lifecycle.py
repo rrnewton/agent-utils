@@ -2072,6 +2072,31 @@ def test_restart_names_a_live_subagent_and_fails_closed_on_unknown_rows(
         "worker", wait_timeout=5, stop_background_tasks=True)
     assert result["stopped_background_items"] == items, result
 
+
+def test_restart_launches_the_recorded_override_and_clears_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838: the override is visible before the restart, the relaunched
+    # vector names it, and the withdrawn resolved model does not survive
+    # capture (no journal is readable, so the declared model stands).
+    manager, _fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    old.resolved_model = "model-a"
+    old.model_override = "model-second"
+    old.runtime_home = str(tmp_path / "empty-home")
+    manager._save(old)
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "empty-home" / ".local" / "share"))
+    args = cast(list[str], manager.status("worker", show_argv=True)["effective_args"])
+    assert args[args.index("--model") + 1] == "model-second"
+    result = manager.restart(
+        "worker", when_idle=True, wait_timeout=5, stop_background_tasks=True)
+    assert result["action"] == "restarted", result
+    record = manager.get("worker")
+    assert record.arguments[record.arguments.index("--model") + 1] == "model-second"
+    assert record.resolved_model is None
+    assert manager.status("worker")["effective_model"] == "model-second"
+
+
 def test_restart_refuses_a_live_pane_with_a_queued_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2903,6 +2928,36 @@ def test_same_policy_accepts_the_recorded_generation_beside_a_drifted_refresh(
     neither = recovery._new_candidate(old, "b" * 32, policy)
     neither.arguments = ["--resume", "other-session", "--bogus"]
     assert not recovery._same_policy(neither, old, drifted)
+
+
+def test_same_policy_accepts_a_pre_override_journalled_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838: a non-profile candidate journalled before the revive
+    # vector applied a recorded model override carries the recorded
+    # vector alone and still verifies, so its journal is not
+    # stranded; a fresh revive launches the override only, and no
+    # other arguments verify.
+    from agentctl import revive as recovery
+
+    manager, _fake, old = prepare_revive(tmp_path, monkeypatch, model="model-first")
+    assert old.profile is None
+    old.model_override = "model-second"
+    manager._save(old)
+    policy = recovery._policy(manager, old)
+    assert "model-second" in policy.arguments
+    assert "model-first" not in policy.arguments
+    fresh = recovery._new_candidate(old, "a" * 32, policy)
+    assert recovery._same_policy(fresh, old)
+    earlier = recovery._new_candidate(old, "b" * 32, policy)
+    earlier.arguments = [
+        "model-first" if argument == "model-second" else argument
+        for argument in earlier.arguments]
+    assert earlier.arguments != fresh.arguments
+    assert recovery._same_policy(earlier, old)
+    neither = recovery._new_candidate(old, "c" * 32, policy)
+    neither.arguments = [*earlier.arguments, "--bogus"]
+    assert not recovery._same_policy(neither, old)
 
 
 def test_revive_cli_dry_run_and_batch_blocked_exit_are_reviewable_json(

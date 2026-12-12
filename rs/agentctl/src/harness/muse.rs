@@ -333,6 +333,10 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
     let mut calls: BTreeMap<String, (String, Value)> = BTreeMap::new();
     let mut background: BTreeSet<String> = BTreeSet::new();
     let mut open: Vec<(ToolCall, String)> = Vec::new();
+    // #2838: the HTTP status a run's newest stream failure named, by
+    // the run it belongs to, for that run's failed terminal -- until
+    // the run moves on past it, below.
+    let mut task_status: BTreeMap<String, u64> = BTreeMap::new();
     for line in lines {
         for record in records(line) {
             let Some(at) = record["recorded_at"].as_f64().map(|micros| micros / 1e6) else {
@@ -340,6 +344,34 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
             };
             let payload_type = record["payload_type"].as_str().unwrap_or_default();
             let payload = &record["payload"];
+            // A new request, model output, or a tool effect in the same
+            // run means an earlier stream failure was retried past:
+            // its status must not name a later failure of that run.
+            // Bookkeeping and the failure's own records
+            // (`model_failure_terminal_intent`, the task's `failed`,
+            // usage samples) clear nothing.
+            let progress = match payload_type {
+                "tool_batch.effect.started" | "tool_batch.effect.terminal" => true,
+                "runtime.session" if payload["kind"] == "run" => matches!(
+                    payload["event"]["kind"].as_str().unwrap_or_default(),
+                    "provider_request_options_configured"
+                        | "model_request_configured"
+                        | "model_response_created"
+                        | "model_completed"
+                        | "reasoning_summary_delta"
+                        | "reasoning_committed"
+                        | "reasoning_summary_committed"
+                        | "assistant_message_committed"
+                        | "assistant_tool_calls_committed"
+                        | "top_level_turn_started"
+                ),
+                _ => false,
+            };
+            if progress {
+                if let Some(run) = payload["run_id"].as_str() {
+                    task_status.remove(run);
+                }
+            }
             match payload_type {
                 "runtime.session" if payload["kind"] == "run" => {
                     let event = &payload["event"];
@@ -383,16 +415,26 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                         "terminal" if event["terminal"] == "failed" => {
                             open.clear();
                             let reason = event["reason"].as_str().unwrap_or_default();
+                            // #2838: the task status record of this run
+                            // names the HTTP status its reason may not;
+                            // another run's status never correlates, and
+                            // a status the terminal itself names wins.
+                            let correlated = payload["run_id"]
+                                .as_str()
+                                .and_then(|run| task_status.remove(run));
                             activity.turn_failed(super::transcript::TurnError {
                                 at,
-                                status: api_error_status(reason),
+                                status: api_error_status(reason).or(correlated),
                                 kind: Some("failed".to_owned()),
-                                transient: None,
+                                transient: event["failure_retryable"].as_bool(),
                                 detail: super::transcript::TurnError::short(reason),
                             });
                         }
                         "terminal" => {
                             open.clear();
+                            if let Some(run) = payload["run_id"].as_str() {
+                                task_status.remove(run);
+                            }
                             let outcome = event["terminal"]
                                 .as_str()
                                 .filter(|v| !v.is_empty())
@@ -402,6 +444,56 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                         }
                         _ => activity.bookkeeping(at, if kind.is_empty() { "run" } else { kind }),
                     }
+                }
+                // #2838: a `stream_failed` task status record's
+                // external-attempt facet carries the HTTP status of
+                // that failure, keyed by the payload's run id for the
+                // run terminal that follows. Only that phase records
+                // one: a facet on any other phase is no failure, a
+                // reopened stream is a retry past the last failure,
+                // and a newer stream failure naming no status leaves
+                // no status to report.
+                "runtime.session" if payload["kind"] == "task" => {
+                    let event = &payload["event"];
+                    if event["kind"] == "status" {
+                        if let Some(run) = payload["run_id"].as_str() {
+                            match event["details"]["phase"].as_str() {
+                                Some("stream_failed") => {
+                                    let status = event["details"]["facets"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|facet| facet["kind"] == "external_attempt")
+                                        .filter_map(|facet| facet["http_status"].as_u64())
+                                        .rfind(|status| (100..=599).contains(status));
+                                    match status {
+                                        Some(status) => {
+                                            task_status.insert(run.to_owned(), status);
+                                        }
+                                        None => {
+                                            task_status.remove(run);
+                                        }
+                                    }
+                                }
+                                Some("opening_stream") => {
+                                    task_status.remove(run);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    activity.bookkeeping(at, payload_type);
+                }
+                // #2838: the per-run model configuration, never a provider
+                // route id another record kind names.
+                "run.model.configured" => {
+                    if let Some(model) = payload["record"]["model_id"]
+                        .as_str()
+                        .filter(|model| !model.is_empty())
+                    {
+                        activity.latest_model = Some(model.to_owned());
+                    }
+                    activity.bookkeeping(at, payload_type);
                 }
                 "runtime.user_intent.accepted" => activity.prompt(at),
                 "tool_batch.effect.started" => {
@@ -990,6 +1082,11 @@ mod tests {
             .turn_error
             .expect("the failed run terminal ends the turn on an error");
         assert_eq!(error.at, 1_797_000_001.552);
+        // #2838 P1d: the HTTP status comes from run-a's task status
+        // record (its reason names none), the retryable flag from the
+        // run terminal.
+        assert_eq!(error.status, Some(404));
+        assert_eq!(error.transient, Some(false));
         assert_eq!(error.kind.as_deref(), Some("failed"));
         assert!(
             error
@@ -1003,6 +1100,185 @@ mod tests {
         let recovered = read_text(JOURNAL, 12);
         assert_eq!(recovered.turn_error, None);
         assert_eq!(recovered.prompt_at, Some(1_797_000_010.2));
+        // Another run's task status never correlates: the same window
+        // with the task records under run-b leaves the status unnamed.
+        let other = JOURNAL.replace(
+            r#""kind":"task","run_id":"run-a""#,
+            r#""kind":"task","run_id":"run-b""#,
+        );
+        let error = read_text(&other, 7).turn_error.unwrap();
+        assert_eq!(error.status, None);
+        assert_eq!(error.transient, Some(false));
+        // A truncated window that lost the task record still ends the
+        // turn on the terminal alone.
+        let lines: Vec<&str> = JOURNAL.lines().collect();
+        let tail = read_text(&lines[6..7].join("\n"), 10);
+        assert_eq!(tail.turn_error.unwrap().status, None);
+        assert_eq!(tail.request_since, None);
+    }
+
+    #[test]
+    fn a_retried_stream_failure_never_names_a_later_failure() {
+        // #2838: only a `stream_failed` phase records a status, the
+        // run moving on past it drops it, and the terminal's own
+        // `API error NNN` wins over a correlated one.
+        let at = |step: u64| 1_797_000_000_000_000 + step * 1_000_000;
+        let run = |step: u64, event: serde_json::Value| {
+            serde_json::json!({"recorded_at": at(step),
+                "payload_type": "runtime.session",
+                "payload": {"kind": "run", "run_id": "run-a", "event": event}})
+            .to_string()
+        };
+        let task = |step: u64, phase: &str, status: Option<u64>| {
+            let facets: Vec<serde_json::Value> = status
+                .map(|status| {
+                    serde_json::json!({"kind": "external_attempt",
+                        "operation": "open_stream", "http_status": status})
+                })
+                .into_iter()
+                .collect();
+            serde_json::json!({"recorded_at": at(step),
+                "payload_type": "runtime.session",
+                "payload": {"kind": "task", "run_id": "run-a", "task_id": "task-a",
+                    "event": {"kind": "status", "task_id": "task-a",
+                        "details": {"phase": phase, "facets": facets}}}})
+            .to_string()
+        };
+        let failed = |step: u64, reason: &str| {
+            run(
+                step,
+                serde_json::json!({"kind": "terminal", "terminal": "failed",
+                    "reason": reason}),
+            )
+        };
+        let status = |lines: Vec<String>| {
+            read_text(&lines.join("\n"), 10)
+                .turn_error
+                .expect("the run ended failed")
+                .status
+        };
+        let unnamed = "transport error: error sending request";
+        // A facet on a phase that is no failure records nothing.
+        for phase in ["opening_stream", "waiting"] {
+            assert_eq!(
+                status(vec![task(0, phase, Some(429)), failed(1, unnamed)]),
+                None,
+                "{phase}"
+            );
+        }
+        // The terminal's own status beats the correlated 429, a
+        // newer stream failure replaces it, and one naming no
+        // status leaves none.
+        assert_eq!(
+            status(vec![
+                task(0, "stream_failed", Some(429)),
+                failed(1, "model failed: API error 500 [request_id=r1]"),
+            ]),
+            Some(500)
+        );
+        assert_eq!(
+            status(vec![
+                task(0, "stream_failed", Some(429)),
+                task(1, "stream_failed", Some(500)),
+                failed(2, unnamed),
+            ]),
+            Some(500)
+        );
+        assert_eq!(
+            status(vec![
+                task(0, "stream_failed", Some(429)),
+                task(1, "stream_failed", None),
+                failed(2, unnamed),
+            ]),
+            None
+        );
+        // A reopened stream, a new request, model output, or a tool
+        // effect is the run moving on: a later unnamed failure
+        // reports no status, not the retried 429.
+        assert_eq!(
+            status(vec![
+                task(0, "stream_failed", Some(429)),
+                task(1, "opening_stream", None),
+                failed(2, unnamed),
+            ]),
+            None
+        );
+        for kind in [
+            "provider_request_options_configured",
+            "model_request_configured",
+            "model_response_created",
+            "model_completed",
+            "reasoning_summary_delta",
+            "reasoning_committed",
+            "reasoning_summary_committed",
+            "assistant_message_committed",
+            "assistant_tool_calls_committed",
+            "top_level_turn_started",
+        ] {
+            assert_eq!(
+                status(vec![
+                    task(0, "stream_failed", Some(429)),
+                    run(1, serde_json::json!({"kind": kind})),
+                    failed(2, unnamed),
+                ]),
+                None,
+                "{kind}"
+            );
+        }
+        let tool = serde_json::json!({"recorded_at": at(1),
+            "payload_type": "tool_batch.effect.started",
+            "payload": {"kind": "tool_batch_effect", "run_id": "run-a",
+                "record": {"call_id": "call-1", "task_id": "task-b",
+                    "tool_name": "shell"}}})
+        .to_string();
+        assert_eq!(
+            status(vec![
+                task(0, "stream_failed", Some(429)),
+                tool,
+                failed(2, unnamed),
+            ]),
+            None
+        );
+        // The failure's own records clear nothing, as the fixture's
+        // 404 above also shows.
+        for kind in ["model_failure_terminal_intent", "resource_usage_sampled"] {
+            assert_eq!(
+                status(vec![
+                    task(0, "stream_failed", Some(429)),
+                    run(1, serde_json::json!({"kind": kind})),
+                    failed(2, unnamed),
+                ]),
+                Some(429),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_latest_model_is_the_last_per_run_configuration() {
+        // #2838: launch capture keeps the first model; the tail's latest
+        // is the last run.model.configured, framed or not, and a
+        // provider route id in another record kind never replaces it.
+        let configured = |micros: u64, model: &str| {
+            format!(
+                r#"{{"recorded_at":{micros},"payload_type":"run.model.configured","payload":{{"kind":"run_model","record":{{"model_id":"{model}"}}}}}}"#
+            )
+        };
+        let framed = serde_json::json!({"children": [
+            {"record_json": configured(1_797_000_002_000_000, "muse-second-2")}]});
+        let text = [
+            configured(1_797_000_000_000_000, "muse-first-1"),
+            framed.to_string(),
+            r#"{"recorded_at":1797000003000000,"payload_type":"runtime.session","payload":{"record":{"model_id":"route-999"}}}"#.to_owned(),
+        ]
+        .join("\n");
+        let lines: Vec<&[u8]> = text.lines().map(str::as_bytes).collect();
+        assert_eq!(transcript_model(&lines).as_deref(), Some("muse-first-1"));
+        assert_eq!(
+            read_text(&text, 10).latest_model.as_deref(),
+            Some("muse-second-2")
+        );
+        assert_eq!(read_text("", 10).latest_model, None);
     }
 
     #[test]

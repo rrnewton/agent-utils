@@ -907,6 +907,14 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                 | "exec_command_output_delta"
                 | "exec_command_end",
             ) => activity.event(at, item),
+            // #2838: only a turn context names the model a turn runs; a
+            // model another entry kind carries never replaces it.
+            ("turn_context", _) => {
+                if let Some(model) = payload["model"].as_str().filter(|model| !model.is_empty()) {
+                    activity.latest_model = Some(model.to_owned());
+                }
+                activity.bookkeeping(at, if item.is_empty() { kind } else { item });
+            }
             _ => activity.bookkeeping(at, if item.is_empty() { kind } else { item }),
         }
     }
@@ -996,6 +1004,15 @@ mod tests {
         ];
         assert_eq!(transcript_model(&lines).as_deref(), Some("codex-first-1"));
         assert_eq!(transcript_model(&lines[..1]), None);
+        // #2838: the tail's latest is the last turn context; a model
+        // another entry kind carries never replaces it.
+        let mut lines = lines;
+        lines.push(
+            br#"{"timestamp":"2026-10-27T10:00:03Z","type":"event_msg","payload":{"type":"token_count","model":"codex-other-3"}}"#,
+        );
+        let mut activity = Activity::default();
+        read_transcript(&lines, &mut activity);
+        assert_eq!(activity.latest_model.as_deref(), Some("codex-second-2"));
     }
 
     #[test]

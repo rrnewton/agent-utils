@@ -4,7 +4,7 @@
 //! agent's exact event log. No persisted timeline is added.
 
 use super::*;
-use crate::harness::transcript::TurnEnd;
+use crate::harness::transcript::{Activity, TurnEnd};
 use crate::headless::events::{self, Event};
 use crate::idle::Measurement;
 
@@ -110,18 +110,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if !probed {
             return Measurement::default();
         }
-        let Some(adapter) = crate::harness::adapter(&record.harness) else {
-            return Measurement::default();
-        };
+        let activity = self.transcript_activity(record, live_session);
+        Measurement::from_activity(now, status, activity.as_ref())
+    }
+
+    /// The stamp-cached transcript activity of an interactive record's
+    /// own pinned session, shared by the idle clock and the probed
+    /// row's latest model (#2838 agentctl-model-failure-idle), so a
+    /// status probe reads the bounded tail at most once and an unchanged
+    /// transcript is not reread. `None` for a harness agentctl does not
+    /// know, no recorded session, or no transcript found; no process
+    /// hint is passed, as [`Self::idle_measurement`] says.
+    pub(super) fn transcript_activity(
+        &self,
+        record: &AgentRecord,
+        live_session: Option<&str>,
+    ) -> Option<Activity> {
+        let adapter = crate::harness::adapter(&record.harness)?;
         // The verified pane's own session wins over the record's.
-        let Some(session) = live_session
+        let session = live_session
             .map(str::to_owned)
             .or_else(|| record.effective_native_session().map(|native| native.value))
             .or_else(|| record.session_value.clone())
-            .filter(|session| !session.is_empty())
-        else {
-            return Measurement::default();
-        };
+            .filter(|session| !session.is_empty())?;
         #[cfg(test)]
         let test_home = TEST_HARNESS_HOME.with(|home| home.borrow().clone());
         #[cfg(not(test))]
@@ -129,7 +140,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let home = test_home
             .or_else(|| record.runtime_home.clone().map(PathBuf::from))
             .or_else(crate::harness::home);
-        let activity = crate::harness::transcript::read_cached(
+        crate::harness::transcript::read_cached(
             adapter,
             &crate::harness::transcript::Hints {
                 session: Some(&session),
@@ -139,8 +150,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 proc: None,
             },
             Some(&self.idle_transcripts),
-        );
-        Measurement::from_activity(now, status, activity.as_ref())
+        )
     }
 }
 
