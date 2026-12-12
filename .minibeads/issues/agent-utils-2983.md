@@ -1,6 +1,6 @@
 ---
 title: 'misroute-notice-flood: watch-agents posts one probable-misroute notice per stale filing into the coordinator composer'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -63,3 +63,5 @@ Diagnosis (code cites at filing time):
 - Owner chat requests keep their distinct resend wording inside
   the digest; check-only passes report due rows without sending.
 - Both editions behave alike (Python mirror of the watch report).
+
+Verified on main: digest landed in 9f9fbbe6e; misroute tests pass. Python has no watcher.
