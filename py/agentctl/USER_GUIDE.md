@@ -4279,8 +4279,9 @@ to `failed/` as `possibly_submitted`. An input cancelled before it started goes
 back to its lane.
 The next item is written only after the previous one started. Effective
 `deliver: now` items are written mid-turn and start between tool calls; the
-default, `turn-boundary`, waits for the running turn to end. Urgent rank and
-the child-done demotion are under **Delivery, interrupts and cancelled
+default, `turn-boundary`, waits for the running turn to end unless an urgent
+head carries it in its bounded backlog. Urgent rank, that backlog, and the
+child-done demotion are under **Delivery, interrupts and cancelled
 inputs** below. On start, an `inflight/` item that was written before a crash is
 looked up in the harness transcript: one the model received moves to
 `processed/` with `recovered: transcript`; one the harness exited before
@@ -4521,8 +4522,10 @@ stored file changes and an older build reads the same queue. Owner shape
 wins first. An exact watch-agents child-done notice — its hashed id,
 supersede key, and verdict line all agreeing, the 4-hour, 12-hour, and
 red notices included — counts as normal and turn-boundary whatever it
-stored, so a finish never blocks a peer STOP and is never written
-mid-turn as an urgent input; its file and its `input.queued` event keep the stored
+stored, so a finish never blocks a peer STOP, is never a mid-turn head, and
+never goes mid-turn alone except by the fairness release below; it does ride
+an urgent batch as normal work. Its file and, when it is the primary item,
+its `input.queued` event keep the stored
 urgent `now` fields. Other watcher notices are the enumerated producer
 shapes, each needing its id shape and its text: `agent-watch-` notices,
 status-request pages, recovery attempts, the recovery-ladder, stale-draft,
@@ -4532,22 +4535,58 @@ field proves nothing, and restore notices, chat reminders, revive and
 restart work, turnover, and unknown internal items stay peer items, so a
 future watcher family ranks as peer until it is added.
 
-While a turn runs, an urgent `now` input goes before normal and low `now`
-inputs: owner urgent first, then peer urgent, then watcher urgent, in
-queue order inside a rank. Each still goes as its own write; an urgent
-input does not carry the backlog behind it. A non-owner urgent input
-waits for an older unexpired urgent input of its own or a higher rank, so
-it never jumps a same-rank turn-boundary input, and a non-owner normal or
-low input waits for an older unexpired one of its own effective priority.
-Owner inputs, normal and low included, are exempt from this older-item
-barrier. The fairness backstop stays: after an urgent-only boundary or
-three mid-turn urgent starts, the oldest aged batchable normal input, a
-child-done notice included, goes unless an owner urgent `now` input is
-pending, and an aged slash command or handoff holds non-owner inputs until
-its boundary. Low inputs have no fairness bound. At an idle boundary the
-combined input keeps owner items first by priority, then peer urgent,
-watcher urgent, normal in queue order, and low, with a special item alone
-as before.
+Dead inputs are filed before scheduling. In each scheduling scan an
+expired, tombstoned, already-retired, or invalid-deadline input moves to
+`cancelled/` under the delivery lock, so it is no head, backlog, or barrier
+and takes no size capacity; consumed approval messages settle first. This
+is filing before scheduling, not a reaper: a held or paused wrapper, or an
+input in flight, defers the filing to the next scheduling scan.
+
+While a turn runs, the head is an effective urgent `now` input: owner
+urgent first, then peer urgent, then watcher urgent, in queue order inside
+a rank. A turn-boundary urgent input is never the head, and a special head
+(a console slash line, an urgent turnover handoff) goes alone. A batchable
+head carries bounded backlog in one combined input, itself first for
+reading and for size: every other live batchable urgent input, `now` or
+turn-boundary, by rank then queue order, passing a fresh special item;
+then live batchable non-urgent inputs before the first live special item
+in queue order — owner inputs by priority, then normal in queue order, a
+child-done notice and a normal `now` input included, then low. Nothing
+non-urgent at or after that special item rides past it, and a special
+urgent input never rides. There is no older-urgent barrier: an older
+batchable turn-boundary urgent input rides behind the head or, when the
+size group cannot fit it, stays in the tail while the head goes. The group
+stops at the first input that does not fit the harness input limit, with
+no skipping to fit smaller later inputs; an oversized head goes alone, and
+the tail stays pending, so a size tail can wait past the running turn. If
+the head dies between the scan and the delivery lock, nothing from its
+group is written and the wrapper scans again; a backlog input that dies in
+that race is skipped, with no backfill. Members share one `batch_id`, each
+stored text appears verbatim under its heading, and the events are:
+one `input.queued` for the primary input, one `input.started` per member.
+With no urgent head, the normal and low loop applies: only `now` normal and low inputs
+go, a non-owner one waiting for an older live input of its own effective
+priority, owner inputs exempt, and a normal `now` input carries nothing.
+
+The fairness backstop uses its own counters: a combined mid-turn urgent
+input counts once, and a normal member marks the turn's normal work without
+discharging the debt. After an urgent-only boundary or three mid-turn
+urgent starts, the oldest aged batchable normal input, a child-done notice
+included, goes alone unless an owner urgent `now` input is pending; that
+backstop single can pass a special item that is not the oldest normal
+input. When the oldest normal input is special, non-owner inputs wait for
+its boundary and an owner urgent input goes strictly alone, carrying
+neither the held urgents nor other owner work. A size tail is bounded by
+this backstop, not by the turn it queued in, and a normal member riding
+one batch can make a tail behind it need one more cycle. Continuous owner
+urgent inputs can still delay normal work; low inputs and urgent special
+inputs have no fairness bound, and a normal special input is bounded only
+to its next boundary, where an owner input goes first. At an idle boundary
+the combined input keeps owner items first by priority, then peer urgent,
+watcher urgent, normal in queue order, and low; an aged normal special
+input goes alone before non-owner work, an owner input still beats it and
+may carry urgents in the batchable prefix, and a fresh special input can
+be overtaken by that one batch.
 
 `agentctl interrupt` ends the running turn (`turn N interrupted`) and
 holds delivery for 30 s. Inputs still queued stay queued. An input that

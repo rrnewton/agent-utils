@@ -1,6 +1,7 @@
 //! The wrapper against a scripted stream-json peer: the conformance table of the design note
 //! (section 6.3), each property with the case that would break it.
 
+use super::selection::{facts, idle_order, overtakes_older, PendingItem};
 use super::*;
 use std::cell::RefCell;
 use std::fs;
@@ -608,55 +609,65 @@ fn a_reply_command_is_logged_with_its_file_text_and_tool_output_is_previewed() {
 }
 
 #[test]
-fn a_now_item_starts_mid_turn_and_a_turn_boundary_item_waits() {
+fn a_turn_boundary_item_rides_an_urgent_mid_turn_in_one_input() {
+    // #2834 Slice D, replacing the old waits-for-its-own-turn case: the
+    // urgent head carries the turn-boundary backlog mid-turn, in one
+    // turn in total. A turn-boundary item with no urgent head still
+    // waits, in the pure busy table and the child-done scan below.
     let fixture = Fixture::new("mid", "normal");
     let handle = fixture.start();
     fixture.enqueue("slow", "SLOW work", json!({}));
     fixture.wait("tool running", || {
         fixture.has_event("tool.started", |_| true)
     });
-    fixture.enqueue("later", "after the turn", json!({}));
-    fixture.enqueue("urgent", "owner question", json!({"priority": "urgent"}));
-    fixture.wait("urgent processed", || {
-        fixture.state("urgent") == Some(queue::MessageState::Processed)
-    });
+    fixture.enqueue(
+        "later",
+        "LATER-MARKER after the turn",
+        json!({"queued_at": 1}),
+    );
+    fixture.enqueue(
+        "urgent",
+        "URGENT-MARKER owner question",
+        json!({"priority": "urgent", "queued_at": 2}),
+    );
     fixture.wait("later processed", || {
         fixture.state("later") == Some(queue::MessageState::Processed)
     });
-    fixture.wait("two turns", || {
+    fixture.wait("one turn", || {
         fixture
             .events()
             .iter()
             .filter(|event| event.kind == "turn.completed")
             .count()
-            == 2
+            == 1
     });
-    let events = fixture.events();
-    let started = |id: &str| {
-        events
-            .iter()
-            .find(|event| event.kind == "input.started" && event.data["queue_id"] == id)
-            .unwrap()
-            .clone()
-    };
-    let first_turn_end = events
-        .iter()
-        .find(|event| event.kind == "turn.completed")
-        .unwrap()
-        .seq;
-    let urgent = started("urgent");
+    let urgent = started_event(&fixture, "urgent");
+    let later = started_event(&fixture, "later");
     assert_eq!(urgent.data["mid_turn"], true);
-    assert!(urgent.seq < first_turn_end);
-    assert_eq!(urgent.turn, started("slow").turn);
-    let later = started("later");
-    assert_eq!(later.data["mid_turn"], false);
-    assert!(later.seq > first_turn_end);
+    assert_eq!(later.data["mid_turn"], true);
+    assert_eq!(later.data["batched"], true);
+    assert_eq!(later.turn, urgent.turn);
+    assert_eq!(urgent.turn, started_event(&fixture, "slow").turn);
+    let batch = batch_id_of(&fixture, "urgent");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "later"), batch);
+    assert!(
+        !fixture.has_event("input.queued", |data| data["queue_id"] == "later"),
+        "no queued event for a batch member"
+    );
+    let echo = echoed_text(&fixture);
+    assert!(echo.contains("URGENT-MARKER owner question"), "{echo}");
+    assert!(echo.contains("LATER-MARKER after the turn"), "{echo}");
     fixture.stop(handle);
 }
 
-/// #2590: continuous urgent inputs whose starts the harness defers to the
-/// next boundary must not starve a normal item: it is queued within two
-/// turn boundaries of the first urgent-only boundary (counted in turns).
+/// #2590 with #2834 Slice D, defermid: the normal item rides the first
+/// urgent instead of waiting out a continuous urgent stream, so this
+/// no longer proves the fairness backstop. The size-tail tests below do,
+/// where no urgent group can fit the normal item. The harness defers
+/// the mid-turn write to the next turn, so it starts one boundary on,
+/// with the boundary counter, not the three-start counter, carrying
+/// that case.
 fn aged_normal_survives_continuous_urgents(label: &str, compact: bool, owner_boundary: bool) {
     let fixture = Fixture::new(label, "defermid");
     let handle = fixture.start();
@@ -669,54 +680,51 @@ fn aged_normal_survives_continuous_urgents(label: &str, compact: bool, owner_bou
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue("n1", "NORMAL-MARKER one", json!({"queued_at": 1}));
     if owner_boundary {
         // A plain terminal send: an owner item by its `human@` header,
         // but turn-boundary, so it cannot go mid-turn itself.
         fixture.enqueue(
             "zzown",
-            "[from human@host-a via agentctl]\nowner note",
-            json!({"from": "agentctl", "priority": "normal", "deliver": "turn-boundary"}),
+            "[from human@host-a via agentctl]\nOWNER-MARKER note",
+            json!({"from": "agentctl", "priority": "normal",
+                   "deliver": "turn-boundary", "queued_at": 2}),
         );
     }
     fixture.enqueue(
         "u1",
-        "SLOW urgent one",
-        json!({"priority": "urgent", "deliver": "now"}),
+        "urgent one",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 3}),
     );
-    fixture.wait("u1 started", || {
-        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    fixture.wait("n1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n1")
     });
-    fixture.enqueue(
-        "u2",
-        "SLOW urgent two",
-        json!({"priority": "urgent", "deliver": "now"}),
+    let n1 = started_event(&fixture, "n1");
+    let boundaries = fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "turn.completed" && event.seq < n1.seq)
+        .count();
+    assert_eq!(boundaries, 1, "n1 rode the first urgent");
+    assert_eq!(n1.data["batched"], true);
+    let batch = batch_id_of(&fixture, "u1");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "n1"), batch);
+    assert!(
+        !fixture.has_event("input.queued", |data| data["queue_id"] == "n1"),
+        "no queued event for a batch member"
     );
-    fixture.wait("u2 started", || {
-        fixture.has_event("input.started", |data| data["queue_id"] == "u2")
-    });
-    fixture.enqueue(
-        "u3",
-        "SLOW urgent three",
-        json!({"priority": "urgent", "deliver": "now"}),
-    );
-    fixture.wait("n1 queued within two boundaries", || {
-        let events = fixture.events();
-        let queued = events
-            .iter()
-            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == "n1");
-        let Some(queued) = queued else { return false };
-        events
-            .iter()
-            .filter(|event| event.kind == "turn.completed" && event.seq < queued.seq)
-            .count()
-            <= 2
-    });
-    fixture.wait("n1 processed", || {
-        fixture.state("n1") == Some(queue::MessageState::Processed)
-    });
     if compact {
         assert!(fixture.has_event("compact.completed", |_| true));
+    }
+    if owner_boundary {
+        assert_eq!(batch_id_of(&fixture, "zzown"), batch);
+        fixture.wait("echo", || echoed_text(&fixture).contains("NORMAL-MARKER"));
+        let echo = echoed_text(&fixture);
+        assert!(
+            echo.find("OWNER-MARKER").unwrap() < echo.find("NORMAL-MARKER").unwrap(),
+            "owner section before normal: {echo}"
+        );
     }
     fixture.stop(handle);
 }
@@ -733,9 +741,8 @@ fn aged_normal_is_not_starved_across_a_compaction() {
 
 #[test]
 fn a_turn_boundary_owner_item_does_not_starve_the_aged_normal() {
-    // #2590: only an owner item that can go mid-turn goes before the aged
-    // normal. A pending `human@` turn-boundary item behind it held the
-    // fairness path shut while deferred urgents kept taking every turn.
+    // #2590 with #2834: a pending `human@` turn-boundary item rides the
+    // urgent batch too, its section before the normal item.
     aged_normal_survives_continuous_urgents("starveowner", false, true);
 }
 
@@ -802,6 +809,13 @@ fn a_slash_command_waits_for_a_boundary_even_when_aged() {
         }),
         "n2 must not jump the older slash command mid-turn"
     );
+    // #2834 Slice D: the owner ender went strictly alone in the special
+    // hold, carrying neither the held urgent nor the normal behind the
+    // slash command, and the held urgent started only after it.
+    assert_eq!(batch_id_of(&fixture, "end1"), Value::Null);
+    let u3 = started_event(&fixture, "u3");
+    assert_eq!(u3.data["mid_turn"], false, "u3 never started mid-turn");
+    assert!(started_event(&fixture, "compact1").seq < u3.seq);
     fixture.stop(handle);
 }
 
@@ -834,8 +848,7 @@ fn a_turnover_timer_notice_is_batchable_and_a_real_handoff_is_not() {
 fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
     // #2590: one urgent arrives per turn for five turns while a slash
     // command heads the normal queue: the command (and the normal
-    // behind it) still starts within a bounded number of boundaries,
-    // and a held urgent never jumps it.
+    // behind it) still starts within a bounded number of boundaries.
     let fixture = Fixture::new("special-stream", "defermid");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
@@ -860,8 +873,11 @@ fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
     fixture.wait("u2 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "u2")
     });
-    // Three more urgent turns; from here fairness is due, so each
-    // non-owner urgent is held and an owner line ends the turn instead.
+    // Three more urgent turns; from here fairness is due, so the first
+    // owner ender goes alone while the non-owner urgents are held.
+    // Owner items still pending at the idle boundary may then carry the
+    // held urgents in the delivery-order prefix before compact1, which
+    // is why this bound stays loose; the pure tables pin the exact rules.
     for (urgent, ender) in [("u3", "end3"), ("u4", "end4"), ("u5", "end5")] {
         fixture.enqueue(
             urgent,
@@ -904,28 +920,35 @@ fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
 
 #[test]
 fn an_aged_normal_that_starts_discharges_the_fairness_debt() {
-    // SHOULD2: after an aged normal starts, the next urgent goes before
-    // the next normal (the counters alternate, not latch).
+    // SHOULD2 with #2834 Slice D, defermid, as a size tail: each urgent
+    // group stops at the large n1, so n1 never rides and the small n2
+    // behind it is not skipped to. Fairness releases n1 alone, and its
+    // start discharges the debt: a small urgent after it carries n2,
+    // urgent first. Without the discharge n2 would go alone before it.
     let fixture = Fixture::new("alternate", "defermid");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    fixture.enqueue("n1", "SLOW normal one", json!({}));
-    fixture.enqueue("n2", "normal two", json!({}));
+    fixture.enqueue(
+        "n1",
+        &large_text("SLOW normal one", 70_000),
+        json!({"queued_at": 1}),
+    );
+    fixture.enqueue("n2", "normal two", json!({"queued_at": 2}));
     fixture.enqueue(
         "u1",
-        "SLOW urgent one",
-        json!({"priority": "urgent", "deliver": "now"}),
+        &large_text("SLOW urgent one", 70_000),
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 3}),
     );
     fixture.wait("u1 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "u1")
     });
     fixture.enqueue(
         "u2",
-        "SLOW urgent two",
-        json!({"priority": "urgent", "deliver": "now"}),
+        &large_text("SLOW urgent two", 70_000),
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 4}),
     );
     fixture.wait("n1 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "n1")
@@ -933,34 +956,33 @@ fn an_aged_normal_that_starts_discharges_the_fairness_debt() {
     fixture.enqueue(
         "u4",
         "urgent four",
-        json!({"priority": "urgent", "deliver": "now"}),
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 5}),
     );
-    fixture.wait("both queued", || {
-        fixture.has_event("input.queued", |data| data["queue_id"] == "u4")
-            && fixture.has_event("input.queued", |data| data["queue_id"] == "n2")
+    fixture.wait("n2 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n2")
     });
-    let events = fixture.events();
-    let queued_seq = |id: &str| {
-        events
-            .iter()
-            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == id)
-            .unwrap()
-            .seq
-    };
+    assert_eq!(
+        started_ids(&fixture),
+        ["start1", "u1", "u2", "n1", "u4", "n2"]
+    );
+    assert_eq!(batch_id_of(&fixture, "n1"), Value::Null, "n1 went alone");
+    let batch = batch_id_of(&fixture, "u4");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "n2"), batch);
     assert!(
-        queued_seq("u4") < queued_seq("n2"),
-        "urgent must go before the next normal once the debt is discharged"
+        !fixture.has_event("input.queued", |data| data["queue_id"] == "n2"),
+        "no queued event for a batch member"
     );
     fixture.stop(handle);
 }
 
 #[test]
 fn an_owner_urgent_goes_before_the_aged_normal() {
-    // #2590 SHOULD4: fairness is due from the urgent starter's boundary,
-    // and the owner item is provably pending before the due turn's first
-    // scan (the gated fake holds the turn while both items land). While
-    // it is pending, the aged normal must not take the harness first;
-    // removing the owner check queues the aged normal first here.
+    // #2590 SHOULD4 with #2834 Slice D, gated defermid, as a size tail:
+    // the large n1 cannot ride the large u1 and is aged and due in u1's
+    // turn, with the owner item provably pending before that turn's
+    // first scan. The owner head then carries the small u2 and n1, its
+    // section first; removing the owner check would send n1 alone first.
     let fixture = Fixture::new("owner-first", "defermidgated");
     let handle = fixture.start();
     fixture.enqueue(
@@ -971,11 +993,15 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue(
+        "n1",
+        &large_text("normal one", 70_000),
+        json!({"queued_at": 1}),
+    );
     fixture.enqueue(
         "u1",
-        "SLOW urgent one",
-        json!({"priority": "urgent", "deliver": "now"}),
+        &large_text("SLOW urgent one", 70_000),
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 2}),
     );
     fixture.wait("u1 queued", || {
         fixture.has_event("input.queued", |data| data["queue_id"] == "u1")
@@ -983,36 +1009,31 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
     fixture.enqueue(
         "own1",
         "owner urgent",
-        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
+        json!({"from": "owner", "priority": "urgent", "deliver": "now", "queued_at": 3}),
     );
     fixture.enqueue(
         "u2",
-        "SLOW urgent two",
-        json!({"priority": "urgent", "deliver": "now"}),
+        "urgent two",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 4}),
     );
     fs::write(fixture.root.join("start-gate"), "").unwrap();
-    fixture.wait("both queued", || {
-        fixture.has_event("input.queued", |data| data["queue_id"] == "own1")
-            && fixture.has_event("input.queued", |data| data["queue_id"] == "n1")
+    fixture.wait("n1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n1")
     });
-    let events = fixture.events();
-    let queued_seq = |id: &str| {
-        events
-            .iter()
-            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == id)
-            .unwrap()
-            .seq
-    };
-    assert!(queued_seq("own1") < queued_seq("n1"));
+    assert_eq!(started_ids(&fixture), ["start1", "u1", "own1", "u2", "n1"]);
+    let batch = batch_id_of(&fixture, "own1");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "u2"), batch);
+    assert_eq!(batch_id_of(&fixture, "n1"), batch);
     fixture.stop(handle);
 }
 
 #[test]
 fn an_owner_console_line_goes_before_the_aged_normal() {
-    // #2590: a console line (from "console:<user>", urgent+now, no chat
-    // id or human@ header) is an owner item for the fairness check. The
-    // gated fake holds the due turn while the line lands, so it is
-    // provably pending at the due scan and must go first.
+    // #2590 with #2834 Slice D: a console line is an owner item for the
+    // fairness check, in the same gated size-tail shape as the owner
+    // urgent above. The console head carries the small u2 and the large
+    // aged n1; removing the owner check would send n1 alone first.
     let fixture = Fixture::new("console-first", "defermidgated");
     let handle = fixture.start();
     fixture.enqueue(
@@ -1023,11 +1044,15 @@ fn an_owner_console_line_goes_before_the_aged_normal() {
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue(
+        "n1",
+        &large_text("normal one", 70_000),
+        json!({"queued_at": 1}),
+    );
     fixture.enqueue(
         "u1",
-        "SLOW urgent one",
-        json!({"priority": "urgent", "deliver": "now"}),
+        &large_text("SLOW urgent one", 70_000),
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 2}),
     );
     fixture.wait("u1 queued", || {
         fixture.has_event("input.queued", |data| data["queue_id"] == "u1")
@@ -1042,23 +1067,21 @@ fn an_owner_console_line_goes_before_the_aged_normal() {
     let console_id = answer["queue_id"].as_str().unwrap().to_owned();
     fixture.enqueue(
         "u2",
-        "SLOW urgent two",
-        json!({"priority": "urgent", "deliver": "now"}),
+        "urgent two",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 3}),
     );
     fs::write(fixture.root.join("start-gate"), "").unwrap();
-    fixture.wait("both queued", || {
-        fixture.has_event("input.queued", |data| data["queue_id"] == console_id)
-            && fixture.has_event("input.queued", |data| data["queue_id"] == "n1")
+    fixture.wait("n1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n1")
     });
-    let events = fixture.events();
-    let queued_seq = |id: &str| {
-        events
-            .iter()
-            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == id)
-            .unwrap()
-            .seq
-    };
-    assert!(queued_seq(&console_id) < queued_seq("n1"));
+    assert_eq!(
+        started_ids(&fixture),
+        ["start1", "u1", console_id.as_str(), "u2", "n1"]
+    );
+    let batch = batch_id_of(&fixture, &console_id);
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "u2"), batch);
+    assert_eq!(batch_id_of(&fixture, "n1"), batch);
     fixture.stop(handle);
 }
 
@@ -1108,93 +1131,78 @@ fn a_special_head_item_holds_non_owner_urgents_until_a_boundary() {
         }),
         "u4 must not start mid-turn while the special item is held"
     );
+    // #2834 Slice D: the owner line carried nothing, and u4 went only
+    // after the slash command.
+    assert_eq!(batch_id_of(&fixture, "end1"), Value::Null);
+    fixture.wait("u4 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u4")
+    });
+    assert!(started_event(&fixture, "compact1").seq < started_event(&fixture, "u4").seq);
     fixture.stop(handle);
 }
 
 #[test]
 fn a_now_normal_does_not_overtake_an_older_normal() {
-    // #2590 SHOULD3: FIFO within a priority — a deliver-now normal item
-    // waits behind an older turn-boundary normal item.
-    let fixture = Fixture::new("fifo-normal", "defermid");
+    // #2590 SHOULD3 with #2834 Slice D, manystream: with no urgent head
+    // a proved busy scan leaves the deliver-now normal behind the older
+    // turn-boundary one; an urgent head then carries both, in queue
+    // order. The pure busy table owns the rest of the barrier.
+    let fixture = Fixture::new("fifo-normal", "manystream");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    fixture.enqueue("a1", "older normal", json!({}));
-    fixture.enqueue("b1", "newer now normal", json!({"deliver": "now"}));
+    fixture.enqueue("a1", "older normal", json!({"queued_at": 1}));
+    fixture.enqueue(
+        "b1",
+        "newer now normal",
+        json!({"deliver": "now", "queued_at": 2}),
+    );
+    // A status answer is read only after the wake tick finished its
+    // scan, so a busy scan with b1 pending has provably run.
+    assert_eq!(fixture.request("status")["busy"], true);
+    assert_eq!(fixture.state("b1"), Some(queue::MessageState::Pending));
+    assert!(!fixture.has_event("input.started", |data| data["queue_id"] == "b1"));
     fixture.enqueue(
         "u1",
-        "urgent one",
-        json!({"priority": "urgent", "deliver": "now"}),
+        "ENDTURN urgent one",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 3}),
     );
-    // Force a full busy scan in the next turn (u2's delivery proves one
-    // ran with b1 pending): on the old logic b1 is written in that scan.
-    fixture.wait("u1 started", || {
-        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    fixture.wait("b1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "b1")
     });
-    // Wait out u1's whole turn first: enqueueing u2 mid-turn could let
-    // its wake land before the result line and change the interleaving.
-    fixture.wait("two turns completed", || {
-        fixture
-            .events()
-            .iter()
-            .filter(|event| event.kind == "turn.completed")
-            .count()
-            >= 2
-    });
-    fixture.enqueue(
-        "u2",
-        "urgent two",
-        json!({"priority": "urgent", "deliver": "now"}),
-    );
-    fixture.wait("u2 queued in the next turn", || {
-        fixture.has_event("input.queued", |data| data["queue_id"] == "u2")
-    });
-    assert!(
-        !fixture.has_event("input.queued", |data| data["queue_id"] == "b1"),
-        "b1 was written mid-turn ahead of the older a1"
-    );
-    fixture.wait("b1 started at a boundary", || {
-        fixture.has_event("input.started", |data| {
-            data["queue_id"] == "b1" && data["mid_turn"] == false
-        })
-    });
-    assert!(
-        !fixture.has_event("input.started", |data| {
-            data["queue_id"] == "b1" && data["mid_turn"] == true
-        }),
-        "b1 must not start mid-turn ahead of a1"
-    );
-    // b1 arrived in the same boundary batch turn as a1, not in a1's turn.
-    let events = fixture.events();
-    let turn_of = |id: &str| {
-        events
-            .iter()
-            .find(|event| event.kind == "input.started" && event.data["queue_id"] == id)
-            .map(|event| event.turn)
-    };
-    assert_eq!(turn_of("a1"), turn_of("b1"));
-    assert_ne!(turn_of("a1"), turn_of("start1"));
+    assert_eq!(started_ids(&fixture), ["start1", "u1", "a1", "b1"]);
+    let batch = batch_id_of(&fixture, "u1");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "a1"), batch);
+    assert_eq!(batch_id_of(&fixture, "b1"), batch);
+    assert_eq!(started_event(&fixture, "b1").data["mid_turn"], true);
     fixture.stop(handle);
 }
 
 #[test]
 fn an_urgent_stream_inside_one_turn_releases_the_normal() {
-    // #2590 SHOULD6: three urgent starts inside one turn trip the
-    // fairness rule even though no boundary passes.
+    // #2590 SHOULD6 with #2834 Slice D, manystream, as a size tail:
+    // each large urgent is alone because the large normal does not fit,
+    // and three mid-turn urgent starts trip the fairness rule even
+    // though no boundary passes. Started, not written, is what counts.
     let fixture = Fixture::new("in-turn", "manystream");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    fixture.enqueue("n1", "normal one", json!({}));
-    for id in ["u1", "u2", "u3"] {
+    fixture.enqueue(
+        "n1",
+        &large_text("normal one", 70_000),
+        json!({"queued_at": 1}),
+    );
+    for (at, id) in [(2, "u1"), (3, "u2"), (4, "u3")] {
         fixture.enqueue(
             id,
-            "urgent",
-            json!({"priority": "urgent", "deliver": "now"}),
+            &large_text("urgent", 70_000),
+            json!({"priority": "urgent", "deliver": "now", "queued_at": at}),
         );
         fixture.wait("urgent started mid-turn", || {
             fixture.has_event("input.started", |data| {
@@ -1216,10 +1224,13 @@ fn an_urgent_stream_inside_one_turn_releases_the_normal() {
                 .filter(|event| event.kind == "turn.completed")
                 .all(|event| event.seq > started.seq)
     });
+    for id in ["u1", "u2", "u3", "n1"] {
+        assert_eq!(batch_id_of(&fixture, id), Value::Null, "{id} went alone");
+    }
     fixture.enqueue(
         "end1",
         "ENDTURN urgent",
-        json!({"priority": "urgent", "deliver": "now"}),
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 5}),
     );
     fixture.wait("n1 processed", || {
         fixture.state("n1") == Some(queue::MessageState::Processed)
@@ -1229,26 +1240,29 @@ fn an_urgent_stream_inside_one_turn_releases_the_normal() {
 
 #[test]
 fn a_turn_boundary_owner_item_does_not_hold_the_in_turn_release() {
-    // #2590: the three-urgent in-turn backstop, with a `human@`
-    // turn-boundary owner item behind the normal. The owner item cannot
-    // go mid-turn, so it must not keep the normal from going either.
+    // #2590 with #2834 Slice D, manystream: the three-urgent in-turn
+    // backstop, with a large `human@` turn-boundary owner item as the
+    // size barrier. Each large urgent group stops at the owner section,
+    // so the small oldest normal behind it is a tail item; after three
+    // starts it goes alone, and the owner item has not started mid-turn.
     let fixture = Fixture::new("in-turn-owner", "manystream");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue("n1", "normal one", json!({"queued_at": 1}));
     fixture.enqueue(
         "zzown",
-        "[from human@host-a via agentctl]\nowner note",
-        json!({"from": "agentctl", "priority": "normal", "deliver": "turn-boundary"}),
+        &large_text("[from human@host-a via agentctl]\nowner note", 70_000),
+        json!({"from": "agentctl", "priority": "normal",
+               "deliver": "turn-boundary", "queued_at": 2}),
     );
-    for id in ["u1", "u2", "u3"] {
+    for (at, id) in [(3, "u1"), (4, "u2"), (5, "u3")] {
         fixture.enqueue(
             id,
-            "urgent",
-            json!({"priority": "urgent", "deliver": "now"}),
+            &large_text("urgent", 70_000),
+            json!({"priority": "urgent", "deliver": "now", "queued_at": at}),
         );
         fixture.wait("urgent started mid-turn", || {
             fixture.has_event("input.started", |data| {
@@ -1274,16 +1288,23 @@ fn a_turn_boundary_owner_item_does_not_hold_the_in_turn_release() {
         !fixture.has_event("input.started", |data| {
             data["queue_id"] == "zzown" && data["mid_turn"] == true
         }),
-        "the turn-boundary owner item must not start mid-turn"
+        "the turn-boundary owner item must not start mid-turn by itself"
     );
+    assert_eq!(batch_id_of(&fixture, "n1"), Value::Null);
+    // A small ENDTURN urgent after the release does carry zzown, which
+    // is why the assertion above comes first.
     fixture.enqueue(
         "end1",
         "ENDTURN urgent",
-        json!({"priority": "urgent", "deliver": "now"}),
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 6}),
     );
-    fixture.wait("n1 processed", || {
-        fixture.state("n1") == Some(queue::MessageState::Processed)
+    fixture.wait("zzown started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "zzown")
     });
+    assert_eq!(
+        batch_id_of(&fixture, "zzown"),
+        batch_id_of(&fixture, "end1")
+    );
     fixture.stop(handle);
 }
 
@@ -1338,6 +1359,232 @@ const CHILD_ID: &str = "agent-watch-done-0123456789abcdef";
 
 fn child_done_extra(key: &str) -> Value {
     json!({"supersede_key": key})
+}
+
+/// Boundary 2, so a normal first seen at 1 is aged and one seen at 2 is
+/// fresh (#2834 Slice D pure cases).
+fn sel_state(urgent_only_boundaries: u32, turn_mid_urgent_starts: u32) -> SelectionState {
+    SelectionState {
+        boundary: 2,
+        urgent_only_boundaries,
+        turn_mid_urgent_starts,
+    }
+}
+
+fn seen_at(ids: &[(&str, u64)]) -> HashMap<String, u64> {
+    ids.iter()
+        .map(|(id, boundary)| ((*id).to_owned(), *boundary))
+        .collect()
+}
+
+/// A selection as its kind and ids in order: `single`, `mandatory` for a
+/// busy combined input, or `combined` for an idle one.
+fn selected(selection: Option<Selection>) -> Option<(&'static str, Vec<String>)> {
+    let ids = |items: &[PendingItem]| -> Vec<String> {
+        items
+            .iter()
+            .map(|(_, document)| document["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    match selection? {
+        Selection::Single(item) => Some(("single", ids(&[item]))),
+        Selection::Combined {
+            items,
+            mandatory_head,
+        } => Some((
+            if mandatory_head {
+                "mandatory"
+            } else {
+                "combined"
+            },
+            ids(&items),
+        )),
+    }
+}
+
+fn busy_at(
+    items: Vec<PendingItem>,
+    state: SelectionState,
+    seen: &[(&str, u64)],
+) -> Option<(&'static str, Vec<String>)> {
+    selected(select_busy(items, state, &seen_at(seen)))
+}
+
+fn busy(items: Vec<PendingItem>) -> Option<(&'static str, Vec<String>)> {
+    busy_at(items, sel_state(0, 0), &[])
+}
+
+fn idle_at(
+    items: Vec<PendingItem>,
+    state: SelectionState,
+    seen: &[(&str, u64)],
+) -> Option<(&'static str, Vec<String>)> {
+    selected(select_idle(items, state, &seen_at(seen)))
+}
+
+fn plain_item(id: &str, priority: &str, deliver: &str) -> PendingItem {
+    rank_item(
+        id,
+        &format!("text {id}"),
+        json!({"priority": priority, "deliver": deliver}),
+    )
+}
+
+fn owner_item(id: &str, priority: &str, deliver: &str) -> PendingItem {
+    rank_item(
+        id,
+        &format!("text {id}"),
+        json!({"from": "owner", "priority": priority, "deliver": deliver}),
+    )
+}
+
+fn watcher_item(id: &str, priority: &str, deliver: &str) -> PendingItem {
+    rank_item(
+        id,
+        "[agentctl watch-agents] 1 agent(s) need attention:",
+        json!({"priority": priority, "deliver": deliver}),
+    )
+}
+
+fn slash_item(id: &str, priority: &str, deliver: &str) -> PendingItem {
+    rank_item(
+        id,
+        "/compact",
+        json!({"priority": priority, "deliver": deliver}),
+    )
+}
+
+fn child_item() -> PendingItem {
+    rank_item(
+        CHILD_ID,
+        &child_done_text("lane", None, "DONE: x"),
+        child_done_extra("child-done:lane:child-done:1760000000"),
+    )
+}
+
+/// An item whose stored text is `size` bytes of `x`.
+fn sized_item(id: &str, priority: &str, deliver: &str, size: usize) -> PendingItem {
+    rank_item(
+        id,
+        &"x".repeat(size),
+        json!({"priority": priority, "deliver": deliver}),
+    )
+}
+
+fn owner_sized_item(id: &str, priority: &str, deliver: &str, size: usize) -> PendingItem {
+    rank_item(
+        id,
+        &"x".repeat(size),
+        json!({"from": "owner", "priority": priority, "deliver": deliver}),
+    )
+}
+
+/// A large fixture text opening with `marker`. About 70,000 bytes is the
+/// useful unit: two never share a size group and one leaves room for
+/// small items. Never print one in an assertion message.
+fn large_text(marker: &str, size: usize) -> String {
+    format!("{marker} {}", "x".repeat(size))
+}
+
+fn processed_doc(fixture: &Fixture, id: &str) -> Map<String, Value> {
+    queue::load_message(&fixture.queue().join(format!("processed/{id}.json"))).unwrap()
+}
+
+fn batch_id_of(fixture: &Fixture, id: &str) -> Value {
+    processed_doc(fixture, id)
+        .get("batch_id")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Every assistant echo, joined; one combined input is one echo inside it.
+fn echoed_text(fixture: &Fixture) -> String {
+    fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "assistant.text")
+        .filter_map(|event| event.data["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn started_event(fixture: &Fixture, id: &str) -> events::Event {
+    fixture
+        .events()
+        .into_iter()
+        .find(|event| event.kind == "input.started" && event.data["queue_id"] == id)
+        .unwrap_or_else(|| panic!("{id} never started"))
+}
+
+/// A wrapper with no harness, for the delivery races a fixture cannot
+/// time (#2834 Slice D): `deliver_batch` still claims the group and sets
+/// `current`. A field added to `Wrapper` breaks this at compile time,
+/// not silently.
+fn bare_wrapper(fixture: &Fixture) -> Wrapper {
+    let queue_root = fixture.queue();
+    let directories = prepare(&queue_root).unwrap();
+    queue::prepare_lane(&queue_root, &directories.inbox_v2).unwrap();
+    let queue_identity = directory_identity(&queue_root).unwrap();
+    let writer = EventWriter::open(&events::directory(&fixture.agent_directory), "agent").unwrap();
+    Wrapper {
+        config: fixture.config.clone(),
+        writer,
+        queue_root,
+        directories,
+        queue_identity,
+        sender: mpsc::channel().0,
+        harness: None,
+        next_instance: 0,
+        busy: true,
+        turn_causation: None,
+        turn_started: None,
+        current: None,
+        started_inputs: HashMap::new(),
+        tools: HashMap::new(),
+        approvals: Vec::new(),
+        consume: HashMap::new(),
+        denials: HashMap::new(),
+        pending_controls: HashMap::new(),
+        next_request: 0,
+        interrupt_requested: false,
+        stop_requested: Arc::new(AtomicBool::new(false)),
+        stopping: None,
+        stop_deadline: None,
+        held: false,
+        interrupt_hold_until: None,
+        status: "idle",
+        rescan: false,
+        last_scan: Instant::now(),
+        pause_until: None,
+        restarts: Vec::new(),
+        restart_at: None,
+        restart_notice: false,
+        pending_relaunch: None,
+        relaunching: false,
+        idle_since: Instant::now(),
+        pin_pid: None,
+        pin_identity: None,
+        pin_pending: false,
+        pin_hook_failed: false,
+        pin_last_attempt: Instant::now(),
+        boundary: 2,
+        turn_had_normal: false,
+        urgent_only_boundaries: 0,
+        normal_seen_at: HashMap::new(),
+        turn_mid_urgent_starts: 0,
+    }
+}
+
+/// A tombstone written the way `queue::cancel` writes it, without its
+/// lock-free set-aside, so the pending item stays for the drain to meet.
+fn plant_tombstone(fixture: &Fixture, id: &str) {
+    let cancel = fixture.queue().join("cancel");
+    fs::create_dir_all(&cancel).unwrap();
+    atomic_json(
+        &cancel.join(format!("{id}.json")),
+        &json!({"id": id, "reason": "test tombstone", "cancelled_at": unix_seconds()}),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1780,19 +2027,28 @@ fn headless_classification_names_every_watcher_family_and_no_spoof() {
     // in memory.
     let (path, document) = rank_item(CHILD_ID, &child, child_done_extra(child_key));
     assert_eq!(effective_priority(&path, &document), Priority::Normal);
-    assert!(!effective_delivers_now(&path, &document));
+    assert!(!effective_delivers_now(
+        classify(&path, &document),
+        &document
+    ));
     assert_eq!(document["priority"], "urgent");
     assert_eq!(document["deliver"], "now");
     let (path, document) = rank_item(CHILD_ID, &child, json!({}));
     assert_eq!(effective_priority(&path, &document), Priority::Urgent);
-    assert!(effective_delivers_now(&path, &document));
+    assert!(effective_delivers_now(
+        classify(&path, &document),
+        &document
+    ));
 }
 
 #[test]
 fn headless_rank_order_and_the_older_item_barrier() {
-    // #2834 Slice C, from queue order: busy urgents rank before the
-    // normal and low loop, idle owners keep the front, and the barrier
-    // is by effective priority and urgent rank.
+    // #2834: from queue order, the Slice C nine items now select one
+    // busy batch in the same order the separate writes took, idle
+    // owners keep the front, and the barrier binds non-owner normal and
+    // low items only. The urgent barrier is gone: older urgents ride, in
+    // the pure busy table. Expired and cleared older items are covered
+    // by dead filing and the rescan loop, not by selection.
     let watcher = |id: &str, extra: Value| {
         rank_item(
             id,
@@ -1800,11 +2056,7 @@ fn headless_rank_order_and_the_older_item_barrier() {
             extra,
         )
     };
-    let child = rank_item(
-        CHILD_ID,
-        &child_done_text("lane", None, "DONE: x"),
-        child_done_extra("child-done:lane:child-done:1760000000"),
-    );
+    let child = child_item();
     let pending = vec![
         watcher("agent-watch-1111111111111111", json!({})), // 0 watcher urgent
         child.clone(),                                      // 1 child-done
@@ -1824,98 +2076,936 @@ fn headless_rank_order_and_the_older_item_barrier() {
         ), // 7
         watcher("agent-watch-2222222222222222", json!({})), // 8 watcher urgent
     ];
-    assert_eq!(busy_order(&pending), vec![5, 2, 0, 8, 3, 7, 1, 4, 6]);
-    assert_eq!(idle_order(&pending), vec![5, 3, 7, 2, 0, 8, 1, 4, 6]);
+    assert_eq!(
+        idle_order(&facts(&pending)),
+        vec![5, 3, 7, 2, 0, 8, 1, 4, 6]
+    );
+    assert_eq!(
+        busy(pending),
+        Some((
+            "mandatory",
+            vec![
+                "own-urgent",
+                "peer-1",
+                "agent-watch-1111111111111111",
+                "agent-watch-2222222222222222",
+                "own-normal",
+                "own-low",
+                CHILD_ID,
+                "normal-1",
+                "low-1",
+            ]
+        )),
+        "head 5, then 2, 0, 8, 3, 7, 1, 4, 6"
+    );
 
-    let barrier = |items: Vec<(PathBuf, Map<String, Value>)>, cleared: &[usize]| {
-        overtakes_older(&items, items.len() - 1, cleared, 2_000)
-    };
+    let barrier = |items: Vec<PendingItem>| overtakes_older(&facts(&items), items.len() - 1);
     let boundary = json!({"deliver": "turn-boundary"});
-    // A peer STOP passes an older watcher, turn-boundary or not, and an
-    // older child-done notice never blocks it.
-    assert!(!barrier(
-        vec![
-            watcher("agent-watch-1111111111111111", boundary.clone()),
-            rank_item("peer-1", "STOP", json!({}))
-        ],
-        &[]
-    ));
-    assert!(!barrier(
-        vec![child.clone(), rank_item("peer-1", "STOP", json!({}))],
-        &[]
-    ));
-    // Same or higher urgent rank holds, owner included; an expired or
-    // already cleared older item does not.
-    assert!(barrier(
-        vec![
-            rank_item("peer-0", "first", boundary.clone()),
-            rank_item("peer-1", "STOP", json!({}))
-        ],
-        &[]
-    ));
-    assert!(barrier(
-        vec![
-            rank_item("peer-0", "first", boundary.clone()),
-            watcher("agent-watch-1111111111111111", json!({}))
-        ],
-        &[]
-    ));
-    assert!(barrier(
-        vec![
-            rank_item(
-                "own-0",
-                "first",
-                json!({"from": "owner", "deliver": "turn-boundary"})
-            ),
-            rank_item("peer-1", "STOP", json!({}))
-        ],
-        &[]
-    ));
-    assert!(!barrier(
-        vec![
-            rank_item(
-                "peer-0",
-                "first",
-                json!({"deliver": "turn-boundary", "not_after": 2000})
-            ),
-            rank_item("peer-1", "STOP", json!({}))
-        ],
-        &[]
-    ));
-    assert!(!barrier(
-        vec![
-            rank_item("peer-0", "first", boundary.clone()),
-            rank_item("peer-1", "STOP", json!({}))
-        ],
-        &[0]
-    ));
+    // No urgent barrier at any rank, and an older child-done notice
+    // never blocks an urgent item.
+    assert!(!barrier(vec![
+        watcher("agent-watch-1111111111111111", boundary.clone()),
+        rank_item("peer-1", "STOP", json!({}))
+    ]));
+    assert!(!barrier(vec![
+        child.clone(),
+        rank_item("peer-1", "STOP", json!({}))
+    ]));
+    assert!(!barrier(vec![
+        rank_item("peer-0", "first", boundary),
+        rank_item("peer-1", "STOP", json!({}))
+    ]));
+    assert!(!barrier(vec![
+        rank_item(
+            "own-0",
+            "first",
+            json!({"from": "owner", "deliver": "turn-boundary"})
+        ),
+        watcher("agent-watch-1111111111111111", json!({}))
+    ]));
     // A normal now item waits for the older child-done notice, a low one
     // for an older low one, and the owner is exempt.
-    assert!(barrier(
-        vec![
-            child,
-            rank_item("normal-1", "now", json!({"priority": "normal"}))
-        ],
-        &[]
-    ));
-    assert!(barrier(
-        vec![
-            rank_item(
-                "low-0",
-                "first",
-                json!({"priority": "low", "deliver": "turn-boundary"})
+    assert!(barrier(vec![
+        child,
+        rank_item("normal-1", "now", json!({"priority": "normal"}))
+    ]));
+    assert!(barrier(vec![
+        rank_item(
+            "low-0",
+            "first",
+            json!({"priority": "low", "deliver": "turn-boundary"})
+        ),
+        rank_item("low-1", "now", json!({"priority": "low"}))
+    ]));
+    assert!(!barrier(vec![
+        rank_item(
+            "normal-0",
+            "first",
+            json!({"priority": "normal", "deliver": "turn-boundary"})
+        ),
+        rank_item(
+            "own-1",
+            "now",
+            json!({"from": "owner", "priority": "normal"})
+        )
+    ]));
+}
+
+#[test]
+fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
+    // #2834 Slice D P1: the head by rank, the bounded backlog in
+    // reading order, the special barrier, a special head alone, and the
+    // unchanged no-urgent-head loop. Vector order is queue order.
+    let (u, n, l, now, tb) = ("urgent", "normal", "low", "now", "turn-boundary");
+    let w1 = "agent-watch-1111111111111111";
+    let w2 = "agent-watch-2222222222222222";
+    // One full batch. A peer head is followed by an owner turn-boundary
+    // urgent, owner low precedes peer normal, child-done keeps its
+    // normal queue place, and a normal `now` item is in its place too.
+    assert_eq!(
+        busy(vec![
+            child_item(),
+            watcher_item(w1, u, tb),
+            plain_item("low-1", l, tb),
+            plain_item("peer-tb", u, tb),
+            owner_item("own-urgent-tb", u, tb),
+            plain_item("n1", n, tb),
+            plain_item("peer-head", u, now),
+            owner_item("own-low", l, tb),
+            watcher_item(w2, u, now),
+            owner_item("own-normal", n, tb),
+            plain_item("n-now", n, now),
+            plain_item("peer-now", u, now),
+            plain_item("low-2", l, now),
+        ]),
+        Some((
+            "mandatory",
+            vec![
+                "peer-head",
+                "own-urgent-tb",
+                "peer-tb",
+                "peer-now",
+                w1,
+                w2,
+                "own-normal",
+                "own-low",
+                CHILD_ID,
+                "n1",
+                "n-now",
+                "low-1",
+                "low-2",
+            ]
+        ))
+    );
+    // Head by rank then queue order; a watcher head carries backlog; a
+    // turn-boundary urgent alone is not a head.
+    assert_eq!(
+        busy(vec![
+            watcher_item(w1, u, now),
+            plain_item("peer-1", u, now),
+            owner_item("own-1", u, now),
+        ]),
+        Some(("mandatory", vec!["own-1", "peer-1", w1]))
+    );
+    assert_eq!(
+        busy(vec![watcher_item(w1, u, now), plain_item("n1", n, tb)]),
+        Some(("mandatory", vec![w1, "n1"]))
+    );
+    assert_eq!(busy(vec![plain_item("peer-tb", u, tb)]), None);
+    assert_eq!(
+        busy(vec![plain_item("peer-tb", u, tb), plain_item("n1", n, tb)]),
+        None
+    );
+    // The deleted older-urgent barrier: older turn-boundary urgents of
+    // the same and a higher rank ride behind the head, and a watcher
+    // head carries an older peer one.
+    assert_eq!(
+        busy(vec![
+            plain_item("peer-tb", u, tb),
+            owner_item("own-tb", u, tb),
+            plain_item("peer-head", u, now),
+        ]),
+        Some(("mandatory", vec!["peer-head", "own-tb", "peer-tb"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("peer-tb", u, tb),
+            watcher_item(w1, u, tb),
+            watcher_item(w2, u, now),
+        ]),
+        Some(("mandatory", vec![w2, "peer-tb", w1]))
+    );
+    // A special before and after the head: non-urgent work before it
+    // rides, work behind it does not, and batchable urgents pass it.
+    assert_eq!(
+        busy(vec![
+            plain_item("n0", n, tb),
+            slash_item("compact-1", n, tb),
+            plain_item("n1", n, tb),
+            plain_item("head", u, now),
+            watcher_item(w1, u, now),
+        ]),
+        Some(("mandatory", vec!["head", w1, "n0"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("n0", n, tb),
+            plain_item("head", u, now),
+            slash_item("compact-1", n, tb),
+            plain_item("n1", n, tb),
+            plain_item("peer-tb", u, tb),
+        ]),
+        Some(("mandatory", vec!["head", "peer-tb", "n0"]))
+    );
+    // A special urgent never rides; an urgent or low special is still
+    // the first special; of two specials the first bounds the backlog.
+    let handoff = |id: &str, deliver: &str| {
+        rank_item(
+            id,
+            "handoff body",
+            json!({"priority": "urgent", "deliver": deliver}),
+        )
+    };
+    assert_eq!(
+        busy(vec![
+            plain_item("n0", n, tb),
+            handoff("turnover-nonce1", tb),
+            plain_item("head", u, now),
+            plain_item("n1", n, tb),
+        ]),
+        Some(("mandatory", vec!["head", "n0"]))
+    );
+    for priority in [u, l] {
+        assert_eq!(
+            busy(vec![
+                plain_item("n0", n, tb),
+                slash_item("compact-1", priority, tb),
+                plain_item("n1", n, tb),
+                plain_item("head", u, now),
+            ]),
+            Some(("mandatory", vec!["head", "n0"])),
+            "{priority} special"
+        );
+    }
+    assert_eq!(
+        busy(vec![
+            plain_item("n0", n, tb),
+            slash_item("compact-1", n, tb),
+            plain_item("n1", n, tb),
+            slash_item("compact-2", n, tb),
+            plain_item("head", u, now),
+        ]),
+        Some(("mandatory", vec!["head", "n0"]))
+    );
+    // A special head goes alone, with backlog waiting: a console slash
+    // line and an urgent turnover handoff.
+    let console_slash = rank_item(
+        "console-1",
+        "/compact",
+        json!({"from": "console:alice", "origin": {"kind": "console"},
+               "priority": "urgent", "deliver": "now"}),
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("n1", n, tb),
+            plain_item("peer-1", u, now),
+            console_slash,
+        ]),
+        Some(("single", vec!["console-1"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("n1", n, tb),
+            watcher_item(w1, u, now),
+            handoff("turnover-nonce1", now),
+        ]),
+        Some(("single", vec!["turnover-nonce1"]))
+    );
+    // No urgent head: turn-boundary work still waits, the older-item
+    // barrier binds non-owner normal and low items, a blocked normal
+    // leaves an eligible low item, and the owner is exempt in priority
+    // order. A normal `now` item carries nothing.
+    assert_eq!(busy(vec![plain_item("n1", n, tb)]), None);
+    assert_eq!(busy(vec![child_item()]), None);
+    assert_eq!(
+        busy(vec![plain_item("a1", n, tb), plain_item("b1", n, now)]),
+        None
+    );
+    assert_eq!(busy(vec![child_item(), plain_item("b1", n, now)]), None);
+    assert_eq!(
+        busy(vec![
+            plain_item("low-0", l, tb),
+            plain_item("low-1", l, now)
+        ]),
+        None
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("a1", n, tb),
+            plain_item("b1", n, now),
+            plain_item("low-1", l, now),
+        ]),
+        Some(("single", vec!["low-1"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("a1", n, tb),
+            owner_item("own-low", l, now),
+            owner_item("own-normal", n, now),
+        ]),
+        Some(("single", vec!["own-normal"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("low-0", l, tb),
+            owner_item("own-low", l, now)
+        ]),
+        Some(("single", vec!["own-low"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("peer-tb", u, tb),
+            plain_item("n-now", n, now)
+        ]),
+        Some(("single", vec!["n-now"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("n-now", n, now),
+            plain_item("n1", n, tb),
+            plain_item("low-1", l, tb),
+        ]),
+        Some(("single", vec!["n-now"]))
+    );
+    assert_eq!(
+        busy(vec![
+            plain_item("low-1", l, now),
+            plain_item("n-now", n, now)
+        ]),
+        Some(("single", vec!["n-now"]))
+    );
+}
+
+#[test]
+fn busy_selection_size_head_first_stop_at_first_non_fit() {
+    // #2834 Slice D P2: real text sizes against the real limit, the
+    // existing batch_groups arithmetic exactly. No true-length bound is
+    // asserted: a group at the limit can pass it by the count heading.
+    let (u, n, l, now, tb) = ("urgent", "normal", "low", "now", "turn-boundary");
+    // The head is first even when owner and normal items are large. The
+    // group stops at the owner normal item that does not fit, a small
+    // later item is not skipped to, and the tail is exactly the rest.
+    let queue = vec![
+        plain_item("small-n", n, tb),
+        owner_sized_item("own-normal", n, tb, 70_000),
+        owner_sized_item("own-urgent-tb", u, tb, 70_000),
+        plain_item("head", u, now),
+        plain_item("small-low", l, tb),
+    ];
+    let group = busy(queue.clone());
+    assert_eq!(
+        group,
+        Some(("mandatory", vec!["head", "own-urgent-tb"])),
+        "head first, then the owner urgent; the owner normal does not fit"
+    );
+    let chosen: Vec<String> = group.map(|(_, ids)| ids).unwrap_or_default();
+    let tail: Vec<&str> = queue
+        .iter()
+        .map(|(_, document)| document["id"].as_str().unwrap())
+        .filter(|id| !chosen.iter().any(|chosen| chosen == id))
+        .collect();
+    assert_eq!(tail, vec!["small-n", "own-normal", "small-low"]);
+    // An oversized head is single, and so is a head whose first backlog
+    // item does not fit, so no batch_id is stamped.
+    assert_eq!(
+        busy(vec![
+            sized_item("head", u, now, 130_000),
+            plain_item("n1", n, tb),
+        ]),
+        Some(("single", vec!["head"]))
+    );
+    assert_eq!(
+        busy(vec![
+            sized_item("head", u, now, 70_000),
+            sized_item("peer-tb", u, tb, 70_000),
+            plain_item("n1", n, tb),
+        ]),
+        Some(("single", vec!["head"]))
+    );
+    // Exact fit and one byte over, with the section heading counted by
+    // computing batch_section rather than restating the heading.
+    let head = plain_item("head", u, now);
+    let probe = sized_item("n1", n, tb, 0);
+    let room = crate::agent::MAX_TYPED_PROMPT_BYTES
+        - (batch_section(&head.1).len() + 2)
+        - (batch_section(&probe.1).len() + 2);
+    assert_eq!(
+        busy(vec![head.clone(), sized_item("n1", n, tb, room)]),
+        Some(("mandatory", vec!["head", "n1"]))
+    );
+    assert_eq!(
+        busy(vec![head, sized_item("n1", n, tb, room + 1)]),
+        Some(("single", vec!["head"]))
+    );
+}
+
+#[test]
+fn busy_selection_fairness_release_and_special_hold() {
+    // #2834 Slice D P3, with #2590: the counters and their precedence.
+    let (u, n, l, now, tb) = ("urgent", "normal", "low", "now", "turn-boundary");
+    // A boundary-due aged batchable normal goes alone before a peer
+    // urgent; the same normal fresh rides; three mid-turn starts release
+    // it fresh; child-done can be the oldest normal.
+    let queue = || vec![plain_item("n1", n, tb), plain_item("peer-1", u, now)];
+    assert_eq!(
+        busy_at(queue(), sel_state(1, 0), &[("n1", 1)]),
+        Some(("single", vec!["n1"]))
+    );
+    assert_eq!(
+        busy_at(queue(), sel_state(1, 0), &[("n1", 2)]),
+        Some(("mandatory", vec!["peer-1", "n1"]))
+    );
+    assert_eq!(
+        busy_at(queue(), sel_state(0, 3), &[("n1", 2)]),
+        Some(("single", vec!["n1"]))
+    );
+    assert_eq!(
+        busy_at(
+            vec![
+                child_item(),
+                plain_item("n1", n, tb),
+                plain_item("peer-1", u, now)
+            ],
+            sel_state(0, 3),
+            &[],
+        ),
+        Some(("single", vec![CHILD_ID]))
+    );
+    // A newer batchable normal never replaces an older special, and the
+    // release can pass a special that is not the oldest normal (the
+    // backstop single, kept openly).
+    assert_eq!(
+        busy_at(
+            vec![
+                slash_item("compact-1", n, tb),
+                plain_item("n1", n, tb),
+                plain_item("peer-1", u, now),
+            ],
+            sel_state(1, 0),
+            &[("compact-1", 1), ("n1", 1)],
+        ),
+        None
+    );
+    assert_eq!(
+        busy_at(
+            vec![slash_item("compact-1", u, tb), plain_item("n1", n, tb)],
+            sel_state(1, 0),
+            &[("n1", 1)],
+        ),
+        Some(("single", vec!["n1"]))
+    );
+    // An owner urgent `now` item suppresses the release and carries the
+    // aged normal. An owner turn-boundary urgent and an owner normal
+    // `now` item do not.
+    assert_eq!(
+        busy_at(
+            vec![
+                plain_item("n1", n, tb),
+                plain_item("peer-1", u, now),
+                owner_item("own-1", u, now),
+            ],
+            sel_state(1, 0),
+            &[("n1", 1)],
+        ),
+        Some(("mandatory", vec!["own-1", "peer-1", "n1"]))
+    );
+    for owner in [owner_item("own-1", u, tb), owner_item("own-1", n, now)] {
+        assert_eq!(
+            busy_at(
+                vec![plain_item("n1", n, tb), owner, plain_item("peer-1", u, now)],
+                sel_state(1, 0),
+                &[("n1", 1)],
             ),
-            rank_item("low-1", "now", json!({"priority": "low"}))
-        ],
-        &[]
-    ));
-    assert!(!barrier(
+            Some(("single", vec!["n1"]))
+        );
+    }
+    // The special hold: every non-owner item is held, low included; an
+    // owner urgent goes strictly alone; an owner normal `now` item may
+    // still go. Fairness-due, not seen-age, makes the hold.
+    let held = || {
         vec![
-            rank_item("peer-0", "first", boundary),
-            rank_item("own-1", "now", json!({"from": "owner"}))
-        ],
-        &[]
-    ));
+            slash_item("compact-1", n, tb),
+            plain_item("peer-1", u, now),
+            plain_item("n-now", n, now),
+            plain_item("low-1", l, now),
+        ]
+    };
+    assert_eq!(busy_at(held(), sel_state(0, 3), &[("compact-1", 2)]), None);
+    let mut with_owner = held();
+    with_owner.push(owner_item("own-normal", n, tb));
+    with_owner.push(owner_item("own-1", u, now));
+    assert_eq!(
+        busy_at(with_owner, sel_state(0, 3), &[("compact-1", 2)]),
+        Some(("single", vec!["own-1"]))
+    );
+    let mut owner_normal = held();
+    owner_normal.push(owner_item("own-normal", n, now));
+    assert_eq!(
+        busy_at(owner_normal, sel_state(0, 3), &[("compact-1", 2)]),
+        Some(("single", vec!["own-normal"]))
+    );
+    // Low alone is never released by fairness.
+    assert_eq!(
+        busy_at(vec![plain_item("low-1", l, tb)], sel_state(1, 3), &[]),
+        None
+    );
+}
+
+#[test]
+fn idle_selection_preserves_owner_first_special_and_prefix() {
+    // #2834 Slice D P4: idle rules unchanged, dead filing aside.
+    let (u, n, l, now, tb) = ("urgent", "normal", "low", "now", "turn-boundary");
+    let w1 = "agent-watch-1111111111111111";
+    assert_eq!(idle_at(Vec::new(), sel_state(0, 0), &[]), None);
+    assert_eq!(
+        idle_at(
+            vec![
+                watcher_item(w1, u, tb),
+                child_item(),
+                plain_item("low-1", l, tb),
+                plain_item("peer-1", u, tb),
+                owner_item("own-low", l, tb),
+                plain_item("n1", n, tb),
+                owner_item("own-1", u, now),
+            ],
+            sel_state(0, 0),
+            &[],
+        ),
+        Some((
+            "combined",
+            vec!["own-1", "own-low", "peer-1", w1, CHILD_ID, "n1", "low-1"]
+        ))
+    );
+    // An aged special alone before non-owner work, by seen-age or by an
+    // urgent-only boundary.
+    let queue = || {
+        vec![
+            plain_item("peer-1", u, tb),
+            slash_item("compact-1", n, tb),
+            plain_item("n1", n, tb),
+        ]
+    };
+    assert_eq!(
+        idle_at(queue(), sel_state(0, 0), &[("compact-1", 1)]),
+        Some(("single", vec!["compact-1"]))
+    );
+    assert_eq!(
+        idle_at(queue(), sel_state(1, 0), &[("compact-1", 2)]),
+        Some(("single", vec!["compact-1"]))
+    );
+    // An owner item beats the aged special and may carry urgents in the
+    // delivery-order prefix, unlike the busy special hold.
+    assert_eq!(
+        idle_at(
+            vec![
+                slash_item("compact-1", n, tb),
+                plain_item("peer-1", u, tb),
+                owner_item("own-normal", n, tb),
+            ],
+            sel_state(1, 0),
+            &[("compact-1", 1)],
+        ),
+        Some(("combined", vec!["own-normal", "peer-1"]))
+    );
+    // A fresh special can be overtaken by one prefix batch, by design.
+    assert_eq!(
+        idle_at(
+            vec![
+                plain_item("n0", n, tb),
+                slash_item("compact-1", n, tb),
+                plain_item("peer-1", u, tb),
+            ],
+            sel_state(0, 0),
+            &[("compact-1", 2)],
+        ),
+        Some(("combined", vec!["peer-1", "n0"]))
+    );
+    // A special first item goes alone.
+    assert_eq!(
+        idle_at(
+            vec![slash_item("compact-1", n, tb), plain_item("n1", n, tb)],
+            sel_state(0, 0),
+            &[("compact-1", 2)],
+        ),
+        Some(("single", vec!["compact-1"]))
+    );
+    // Only the first size group, no skip-to-fit.
+    assert_eq!(
+        idle_at(
+            vec![
+                plain_item("n1", n, tb),
+                sized_item("n2", n, tb, 70_000),
+                sized_item("n3", n, tb, 70_000),
+                plain_item("n4", n, tb),
+            ],
+            sel_state(0, 0),
+            &[],
+        ),
+        Some(("combined", vec!["n1", "n2"]))
+    );
+}
+
+#[test]
+fn pending_files_every_dead_item_before_scheduling() {
+    // #2834 Slice D I1: expired, tombstoned, and already-retired items
+    // are cancelled in the scheduling scan itself, beside live work, so
+    // selection never sees them and a dead normal holds no age.
+    let fixture = Fixture::new("dead-pending", "normal");
+    for id in ["dead-urgent-tb", "dead-large"] {
+        // Cancel before the enqueue, which leaves a waiting tombstone;
+        // cancelling a pending item with the lock free would set it
+        // aside itself and prove nothing about the scan.
+        queue::cancel(&fixture.queue(), id, "test tombstone").unwrap();
+    }
+    fixture.enqueue(
+        "dead-owner",
+        "expired owner urgent",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now",
+               "queued_at": 1, "not_after": 1}),
+    );
+    fixture.enqueue(
+        "dead-urgent-tb",
+        "tombstoned turn-boundary urgent",
+        json!({"priority": "urgent", "deliver": "turn-boundary", "queued_at": 2}),
+    );
+    fixture.enqueue("n1", "live normal", json!({"queued_at": 3}));
+    fixture.enqueue(
+        "dead-slash",
+        "/compact",
+        json!({"queued_at": 4, "not_after": 1}),
+    );
+    fixture.enqueue(
+        "dead-large",
+        &large_text("tombstoned large normal", 70_000),
+        json!({"queued_at": 5}),
+    );
+    fixture.enqueue("retired-1", "already retired", json!({"queued_at": 6}));
+    // A copy already in cancelled/, planted by copying the pending
+    // file, since enqueue refuses a duplicate id.
+    let mut retired =
+        queue::load_message(&fixture.queue().join("inbox.v2/retired-1.json")).unwrap();
+    retired.insert("cancel_reason".to_owned(), json!("cancelled"));
+    fs::create_dir_all(fixture.queue().join("cancelled")).unwrap();
+    atomic_json(
+        &fixture.queue().join("cancelled/retired-1.json"),
+        &Value::Object(retired),
+    )
+    .unwrap();
+    fixture.enqueue("n2", "live normal two", json!({"queued_at": 7}));
+    let mut wrapper = bare_wrapper(&fixture);
+    let live = wrapper.pending().unwrap();
+    let ids: Vec<&str> = live
+        .iter()
+        .map(|(_, document)| document["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["n1", "n2"]);
+    for (id, reason) in [
+        ("dead-owner", "expired"),
+        ("dead-urgent-tb", "cancelled"),
+        ("dead-slash", "expired"),
+        ("dead-large", "cancelled"),
+        ("retired-1", "cancelled"),
+    ] {
+        assert_eq!(
+            fixture.state(id),
+            Some(queue::MessageState::Cancelled),
+            "{id}"
+        );
+        let cancelled =
+            queue::load_message(&fixture.queue().join(format!("cancelled/{id}.json"))).unwrap();
+        assert_eq!(cancelled["cancel_reason"], reason, "{id}");
+        assert!(
+            !wrapper.normal_seen_at.contains_key(id),
+            "{id} holds no age"
+        );
+    }
+    assert_eq!(wrapper.normal_seen_at.len(), 2);
+}
+
+#[test]
+fn a_dead_mandatory_head_writes_nothing_and_a_dead_backlog_member_is_skipped() {
+    // #2834 Slice D I2: the delivery race, direct, with no harness
+    // timing and no timeout as proof. A mandatory head that dies after
+    // the snapshot answers false before any backlog file is touched, so
+    // the caller rescans; a dead backlog member is skipped, with no
+    // backfill from the tail.
+    for case in ["tombstoned", "removed", "expired", "consumed"] {
+        let fixture = Fixture::new(&format!("dead-head-{case}"), "normal");
+        fixture.enqueue(
+            "head",
+            "urgent head",
+            json!({"priority": "urgent", "deliver": "now", "queued_at": 1}),
+        );
+        fixture.enqueue("n1", "normal one", json!({"queued_at": 2}));
+        fixture.enqueue("n2", "normal two", json!({"queued_at": 3}));
+        let mut wrapper = bare_wrapper(&fixture);
+        let mut group = wrapper.pending().unwrap();
+        let backlog: Vec<Vec<u8>> = group[1..]
+            .iter()
+            .map(|(path, _)| fs::read(path).unwrap())
+            .collect();
+        match case {
+            "tombstoned" => plant_tombstone(&fixture, "head"),
+            "removed" => fs::remove_file(&group[0].0).unwrap(),
+            // Time passing between the scan and the delivery lock: the
+            // snapshot document is what delivery rechecks, with a fresh
+            // clock.
+            "expired" => {
+                group[0].1.insert("not_after".to_owned(), json!(1));
+            }
+            _ => {
+                wrapper
+                    .consume
+                    .insert("head".to_owned(), ("approval-1".to_owned(), Instant::now()));
+            }
+        }
+        let paths: Vec<PathBuf> = group[1..].iter().map(|(path, _)| path.clone()).collect();
+        assert!(!wrapper.deliver_batch(group, true).unwrap(), "{case}");
+        assert!(wrapper.current.is_none(), "{case}");
+        for (path, bytes) in paths.iter().zip(&backlog) {
+            assert_eq!(&fs::read(path).unwrap(), bytes, "{case}: backlog unchanged");
+        }
+        assert_eq!(
+            fixture.state("n1"),
+            Some(queue::MessageState::Pending),
+            "{case}"
+        );
+        assert_eq!(
+            fixture.state("n2"),
+            Some(queue::MessageState::Pending),
+            "{case}"
+        );
+    }
+    // A dead backlog member is skipped, the head and the rest are
+    // claimed, and a tail item outside the group is not backfilled.
+    let fixture = Fixture::new("dead-backlog", "normal");
+    fixture.enqueue(
+        "head",
+        "urgent head",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 1}),
+    );
+    fixture.enqueue("n1", "normal one", json!({"queued_at": 2}));
+    fixture.enqueue("n2", "normal two", json!({"queued_at": 3}));
+    fixture.enqueue("tail", "tail item", json!({"queued_at": 4}));
+    let mut wrapper = bare_wrapper(&fixture);
+    let mut group = wrapper.pending().unwrap();
+    group.truncate(3);
+    plant_tombstone(&fixture, "n1");
+    assert!(wrapper.deliver_batch(group, true).unwrap());
+    let current = wrapper.current.as_ref().expect("head claimed");
+    assert_eq!(current.queue_id, "head");
+    let members: Vec<&str> = current
+        .batch
+        .iter()
+        .map(|member| member.queue_id.as_str())
+        .collect();
+    assert_eq!(members, vec!["n2"]);
+    assert_eq!(fixture.state("n1"), Some(queue::MessageState::Cancelled));
+    assert_eq!(fixture.state("tail"), Some(queue::MessageState::Pending));
+    // An idle group with a dead first member still claims the rest.
+    let fixture = Fixture::new("dead-idle-first", "normal");
+    fixture.enqueue("n1", "normal one", json!({"queued_at": 1}));
+    fixture.enqueue("n2", "normal two", json!({"queued_at": 2}));
+    fixture.enqueue("n3", "normal three", json!({"queued_at": 3}));
+    let mut wrapper = bare_wrapper(&fixture);
+    let group = wrapper.pending().unwrap();
+    plant_tombstone(&fixture, "n1");
+    assert!(wrapper.deliver_batch(group, false).unwrap());
+    let current = wrapper.current.as_ref().expect("prefix claimed");
+    assert_eq!(current.queue_id, "n2");
+    assert_eq!(current.batch.len(), 1);
+    assert_eq!(current.batch[0].queue_id, "n3");
+}
+
+#[test]
+fn two_child_done_notices_and_a_peer_urgent_make_one_mid_turn_input() {
+    // #2834 Slice D acceptance, manystream: one held scan, one combined
+    // input, STOP first, both notices verbatim, one batch_id, and one
+    // queued event for the peer only (#2834 decision 14).
+    let fixture = Fixture::new("backlog-acceptance", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    assert_eq!(fixture.request("hold")["ok"], true);
+    let other_id = "agent-watch-done-fedcba9876543210";
+    let first = child_done_text("lane", None, "DONE: FIRST-CHILD complete");
+    let second = child_done_text("other", None, "DONE: SECOND-CHILD complete");
+    fixture.enqueue(
+        CHILD_ID,
+        &first,
+        json!({"from": "watcher-lane", "priority": "urgent", "deliver": "now",
+               "queued_at": 1,
+               "supersede_key": "child-done:lane:child-done:1760000000"}),
+    );
+    fixture.enqueue(
+        other_id,
+        &second,
+        json!({"from": "watcher-lane", "priority": "urgent", "deliver": "now",
+               "queued_at": 2,
+               "supersede_key": "child-done:other:child-done:1760000001"}),
+    );
+    fixture.enqueue(
+        "peer-1",
+        "STOP-MARKER ENDTURN",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 3}),
+    );
+    assert_eq!(fixture.request("release")["ok"], true);
+    fixture.wait("second notice started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == other_id)
+    });
+    fixture.wait("one turn in total", || {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "turn.completed")
+            .count()
+            == 1
+    });
+    assert_eq!(
+        started_ids(&fixture),
+        ["start1", "peer-1", CHILD_ID, other_id]
+    );
+    let batch = batch_id_of(&fixture, "peer-1");
+    assert!(batch.is_string(), "{batch}");
+    assert_eq!(batch_id_of(&fixture, CHILD_ID), batch);
+    assert_eq!(batch_id_of(&fixture, other_id), batch);
+    for id in ["peer-1", CHILD_ID, other_id] {
+        assert_eq!(started_event(&fixture, id).data["mid_turn"], true, "{id}");
+    }
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "input.queued")
+            .count(),
+        2,
+        "the starter and the peer head only"
+    );
+    let echo = echoed_text(&fixture);
+    assert!(echo.contains(&first), "first notice verbatim");
+    assert!(echo.contains(&second), "second notice verbatim");
+    let stop = echo.find("STOP-MARKER").unwrap();
+    assert!(stop < echo.find("FIRST-CHILD").unwrap());
+    assert!(stop < echo.find("SECOND-CHILD").unwrap());
+    fixture.stop(handle);
+}
+
+#[test]
+fn dead_items_are_filed_in_the_busy_scan_that_delivers_the_live_batch() {
+    // #2834 Slice D H2, manystream: a hold plus explicit queued_at
+    // proves one scan. No dead item is a head, barrier, or capacity, and
+    // the normal behind the dead slash command rides.
+    let fixture = Fixture::new("dead-busy", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    assert_eq!(fixture.request("hold")["ok"], true);
+    for id in ["dead-large", "dead-urgent-tb"] {
+        queue::cancel(&fixture.queue(), id, "test tombstone").unwrap();
+    }
+    fixture.enqueue(
+        "dead-owner",
+        "expired owner urgent",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now",
+               "queued_at": 1, "not_after": 1}),
+    );
+    fixture.enqueue("n1", "live normal one", json!({"queued_at": 2}));
+    fixture.enqueue(
+        "dead-slash",
+        "/compact",
+        json!({"queued_at": 3, "not_after": 1}),
+    );
+    fixture.enqueue(
+        "dead-large",
+        &large_text("tombstoned large normal", 130_000),
+        json!({"queued_at": 4}),
+    );
+    fixture.enqueue("n2", "live normal two", json!({"queued_at": 5}));
+    fixture.enqueue(
+        "dead-urgent-tb",
+        "tombstoned turn-boundary urgent",
+        json!({"priority": "urgent", "deliver": "turn-boundary", "queued_at": 6}),
+    );
+    fixture.enqueue(
+        "agent-watch-1111111111111111",
+        "[agentctl watch-agents] 1 agent(s) need attention: ENDTURN",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 7}),
+    );
+    assert_eq!(fixture.request("release")["ok"], true);
+    fixture.wait("live normal two started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n2")
+    });
+    assert_eq!(
+        started_ids(&fixture),
+        ["start1", "agent-watch-1111111111111111", "n1", "n2"]
+    );
+    let batch = batch_id_of(&fixture, "agent-watch-1111111111111111");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "n1"), batch);
+    assert_eq!(batch_id_of(&fixture, "n2"), batch);
+    for (id, reason) in [
+        ("dead-owner", "expired"),
+        ("dead-slash", "expired"),
+        ("dead-large", "cancelled"),
+        ("dead-urgent-tb", "cancelled"),
+    ] {
+        assert_eq!(
+            fixture.state(id),
+            Some(queue::MessageState::Cancelled),
+            "{id}"
+        );
+        let cancelled =
+            queue::load_message(&fixture.queue().join(format!("cancelled/{id}.json"))).unwrap();
+        assert_eq!(cancelled["cancel_reason"], reason, "{id}");
+    }
+    fixture.stop(handle);
+}
+
+#[test]
+fn dead_items_do_not_take_the_idle_front_or_stop_the_prefix() {
+    // #2834 Slice D H3: pending() is shared, and I1 covers the roles;
+    // this is the idle wiring.
+    let fixture = Fixture::new("dead-idle", "normal");
+    queue::cancel(&fixture.queue(), "dead-slash", "test tombstone").unwrap();
+    fixture.enqueue(
+        "dead-owner",
+        "expired owner item",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now",
+               "queued_at": 1, "not_after": 1}),
+    );
+    fixture.enqueue("dead-slash", "/compact", json!({"queued_at": 2}));
+    fixture.enqueue("n1", "live normal one", json!({"queued_at": 3}));
+    fixture.enqueue("n2", "live normal two", json!({"queued_at": 4}));
+    let handle = fixture.start();
+    fixture.wait("live normal two started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n2")
+    });
+    assert_eq!(started_ids(&fixture), ["n1", "n2"]);
+    assert!(batch_id_of(&fixture, "n1").is_string());
+    assert_eq!(batch_id_of(&fixture, "n1"), batch_id_of(&fixture, "n2"));
+    assert_eq!(
+        fixture.state("dead-owner"),
+        Some(queue::MessageState::Cancelled)
+    );
+    assert_eq!(
+        fixture.state("dead-slash"),
+        Some(queue::MessageState::Cancelled)
+    );
+    fixture.stop(handle);
 }
 
 fn started_ids(fixture: &Fixture) -> Vec<String> {
@@ -1928,10 +3018,11 @@ fn started_ids(fixture: &Fixture) -> Vec<String> {
 }
 
 #[test]
-fn busy_urgents_go_owner_peer_watcher_in_queue_order_as_separate_writes() {
-    // #2834 Slice C: the short-lived separate-write rank test. Slice D
-    // makes the head carry this backlog in one combined input instead.
-    // The hold proves every item is pending at one scan.
+fn busy_urgents_go_owner_peer_watcher_in_one_combined_input() {
+    // #2834 Slice D: the short-lived separate-write rank test becomes
+    // one combined input, same hold, same items, same started order,
+    // because the primary starts first and members follow in group
+    // order. The hold proves every item is pending at one scan.
     let fixture = Fixture::new("rank-busy", "manystream");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
@@ -1968,70 +3059,82 @@ fn busy_urgents_go_owner_peer_watcher_in_queue_order_as_separate_writes() {
             data["queue_id"] == "agent-watch-2222222222222222"
         })
     });
-    assert_eq!(
-        started_ids(&fixture),
-        [
-            "start1",
-            "own-1",
-            "own-2",
-            "peer-1",
-            "peer-2",
-            "agent-watch-1111111111111111",
-            "agent-watch-2222222222222222"
-        ]
-    );
-    let events = fixture.events();
-    for event in events
-        .iter()
-        .filter(|e| e.kind == "input.started" && e.data["queue_id"] != "start1")
-    {
-        assert_eq!(event.data["mid_turn"], true, "{event:?}");
-        assert!(event.data.get("batched").is_none(), "{event:?}");
+    let expected = [
+        "start1",
+        "own-1",
+        "own-2",
+        "peer-1",
+        "peer-2",
+        "agent-watch-1111111111111111",
+        "agent-watch-2222222222222222",
+    ];
+    assert_eq!(started_ids(&fixture), expected);
+    for id in &expected[1..] {
+        assert_eq!(started_event(&fixture, id).data["mid_turn"], true, "{id}");
+    }
+    assert!(started_event(&fixture, "own-1")
+        .data
+        .get("batched")
+        .is_none());
+    for id in &expected[2..] {
+        assert_eq!(started_event(&fixture, id).data["batched"], true, "{id}");
+    }
+    let batch = batch_id_of(&fixture, "own-1");
+    assert!(batch.is_string());
+    for id in &expected[2..] {
+        assert_eq!(batch_id_of(&fixture, id), batch, "{id}");
     }
     assert_eq!(
-        events.iter().filter(|e| e.kind == "input.queued").count(),
-        7,
-        "one write per item in this slice"
+        fixture
+            .events()
+            .iter()
+            .filter(|e| e.kind == "input.queued")
+            .count(),
+        2,
+        "the starter and the owner head only"
     );
+    fixture.wait("echo", || echoed_text(&fixture).contains("watcher two"));
+    let echo = echoed_text(&fixture);
+    let markers = [
+        "owner one",
+        "owner two",
+        "peer one",
+        "peer two",
+        "watcher one",
+        "watcher two",
+    ];
+    let positions: Vec<usize> = markers
+        .iter()
+        .map(|marker| echo.find(marker).unwrap())
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{echo}");
     fixture.stop(handle);
 }
 
 #[test]
 fn an_older_child_done_notice_neither_blocks_a_stop_nor_goes_mid_turn_alone() {
-    // #2834 Slice C: the stored urgent `now` notice counts as normal and
-    // turn-boundary in memory only, so a later peer STOP goes first, the
-    // notice stays pending through a proved busy scan of its own, and
-    // its file and queued event keep the stored fields.
+    // #2834, manystream: the stored urgent `now` notice counts as normal
+    // and turn-boundary in memory only. Alone in a proved busy scan it
+    // stays pending, byte-identical; a peer STOP then carries an earlier
+    // watcher urgent and the notice, STOP section first. The notice has
+    // no queued event as a member; the fairness test below, where it is
+    // the primary item, keeps the stored-fields queued assertion.
     let fixture = Fixture::new("rank-child-stop", "manystream");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
-    assert_eq!(fixture.request("hold")["ok"], true);
     let text = child_done_text("lane", None, "DONE: CHILD-MARKER complete");
     fixture.enqueue(
         CHILD_ID,
         &text,
         json!({"from": "watcher-lane", "priority": "urgent", "deliver": "now",
-                           "queued_at": 1,
-                           "supersede_key": "child-done:lane:child-done:1760000000"}),
-    );
-    fixture.enqueue(
-        "peer-1",
-        "STOP now",
-        json!({"priority": "urgent", "deliver": "now", "queued_at": 2}),
+               "queued_at": 2,
+               "supersede_key": "child-done:lane:child-done:1760000000"}),
     );
     let stored_path = fixture.queue().join(format!("inbox.v2/{CHILD_ID}.json"));
     let stored = fs::read(&stored_path).unwrap();
-    assert_eq!(fixture.request("release")["ok"], true);
-    fixture.wait("STOP started mid-turn", || {
-        fixture.has_event("input.started", |data| {
-            data["queue_id"] == "peer-1" && data["mid_turn"] == true
-        })
-    });
-    // A status answer is read only after the started tick finished its
-    // rescan, so a busy scan with the notice alone has provably run.
     assert_eq!(fixture.request("status")["busy"], true);
     assert_eq!(fixture.state(CHILD_ID), Some(queue::MessageState::Pending));
     assert_eq!(
@@ -2040,24 +3143,39 @@ fn an_older_child_done_notice_neither_blocks_a_stop_nor_goes_mid_turn_alone() {
         "stored document unchanged"
     );
     assert!(!fixture.has_event("input.started", |data| data["queue_id"] == CHILD_ID));
+    assert_eq!(fixture.request("hold")["ok"], true);
     fixture.enqueue(
-        "end1",
-        "ENDTURN owner line",
-        json!({"from": "owner", "priority": "urgent", "deliver": "now", "queued_at": 3}),
+        "agent-watch-1111111111111111",
+        "[agentctl watch-agents] WATCHER-MARKER need attention",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 1}),
     );
-    fixture.wait("child started at the boundary", || {
-        fixture.has_event("input.started", |data| {
-            data["queue_id"] == CHILD_ID && data["mid_turn"] == false
-        })
+    fixture.enqueue(
+        "peer-1",
+        "STOP-MARKER ENDTURN",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 3}),
+    );
+    assert_eq!(fixture.request("release")["ok"], true);
+    fixture.wait("child started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == CHILD_ID)
     });
-    assert!(
-        fixture.has_event("input.queued", |data| {
-            data["queue_id"] == CHILD_ID && data["priority"] == "urgent" && data["deliver"] == "now"
-        }),
-        "the queued event keeps the stored fields"
+    assert_eq!(
+        started_ids(&fixture),
+        ["start1", "peer-1", "agent-watch-1111111111111111", CHILD_ID]
     );
-    let processed =
-        queue::load_message(&fixture.queue().join(format!("processed/{CHILD_ID}.json"))).unwrap();
+    for id in ["peer-1", CHILD_ID] {
+        assert_eq!(started_event(&fixture, id).data["mid_turn"], true, "{id}");
+    }
+    let batch = batch_id_of(&fixture, "peer-1");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, CHILD_ID), batch);
+    assert!(!fixture.has_event("input.queued", |data| data["queue_id"] == CHILD_ID));
+    fixture.wait("echo", || echoed_text(&fixture).contains("CHILD-MARKER"));
+    let echo = echoed_text(&fixture);
+    let stop = echo.find("STOP-MARKER").unwrap();
+    let watcher = echo.find("WATCHER-MARKER").unwrap();
+    let child = echo.find("CHILD-MARKER").unwrap();
+    assert!(stop < watcher && watcher < child, "{echo}");
+    let processed = processed_doc(&fixture, CHILD_ID);
     assert_eq!(processed["text"], text);
     assert_eq!(processed["priority"], "urgent");
     assert_eq!(processed["deliver"], "now");
@@ -2066,10 +3184,12 @@ fn an_older_child_done_notice_neither_blocks_a_stop_nor_goes_mid_turn_alone() {
 
 #[test]
 fn a_child_done_notice_counts_as_the_fairness_normal_and_discharges_it() {
-    // #2834 with #2590: three mid-turn urgents release the aged
-    // child-done notice as the oldest normal, an owner normal `now`
-    // item behind it holding nothing back, and its start discharges
-    // the debt, so the fourth urgent goes before the next normal.
+    // #2834 with #2590, manystream, one held queue of large urgents:
+    // each group stops at the next urgent, so the notice is a size tail
+    // without any sequencing. Three mid-turn starts release it alone as
+    // the oldest normal, an owner normal `now` item behind it holding
+    // nothing back, and its start discharges the debt, so the fourth
+    // urgent carries the owner normal and the next normal mid-turn.
     let fixture = Fixture::new("rank-child-fair", "manystream");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
@@ -2081,24 +3201,24 @@ fn a_child_done_notice_counts_as_the_fairness_normal_and_discharges_it() {
         CHILD_ID,
         &child_done_text("lane", None, "DONE: x"),
         json!({"from": "watcher-lane", "priority": "urgent", "deliver": "now",
-                           "queued_at": 1,
-                           "supersede_key": "child-done:lane:child-done:1760000000"}),
+               "queued_at": 1,
+               "supersede_key": "child-done:lane:child-done:1760000000"}),
     );
     fixture.enqueue(
         "own-normal",
         "owner normal now",
         json!({"from": "owner", "priority": "normal", "deliver": "now", "queued_at": 2}),
     );
-    fixture.enqueue("n1", "normal one", json!({"queued_at": 2}));
-    for (at, id, text) in [
-        (3, "u1", "urgent one"),
-        (4, "u2", "urgent two"),
-        (5, "u3", "urgent three"),
-        (6, "u4", "ENDTURN urgent four"),
+    fixture.enqueue("n1", "normal one", json!({"queued_at": 3}));
+    for (at, id, marker) in [
+        (4, "u1", "urgent one"),
+        (5, "u2", "urgent two"),
+        (6, "u3", "urgent three"),
+        (7, "u4", "ENDTURN urgent four"),
     ] {
         fixture.enqueue(
             id,
-            text,
+            &large_text(marker, 70_000),
             json!({"priority": "urgent", "deliver": "now", "queued_at": at}),
         );
     }
@@ -2119,12 +3239,23 @@ fn a_child_done_notice_counts_as_the_fairness_normal_and_discharges_it() {
             "n1"
         ]
     );
-    assert!(fixture.has_event("input.started", |data| {
-        data["queue_id"] == CHILD_ID && data["mid_turn"] == true
-    }));
-    assert!(fixture.has_event("input.started", |data| {
-        data["queue_id"] == "n1" && data["mid_turn"] == false
-    }));
+    assert_eq!(started_event(&fixture, CHILD_ID).data["mid_turn"], true);
+    assert_eq!(started_event(&fixture, "n1").data["mid_turn"], true);
+    assert_eq!(
+        batch_id_of(&fixture, CHILD_ID),
+        Value::Null,
+        "the notice went alone"
+    );
+    let batch = batch_id_of(&fixture, "u4");
+    assert!(batch.is_string());
+    assert_eq!(batch_id_of(&fixture, "own-normal"), batch);
+    assert_eq!(batch_id_of(&fixture, "n1"), batch);
+    assert!(
+        fixture.has_event("input.queued", |data| {
+            data["queue_id"] == CHILD_ID && data["priority"] == "urgent" && data["deliver"] == "now"
+        }),
+        "the primary notice keeps the stored fields in its queued event"
+    );
     fixture.stop(handle);
 }
 
@@ -2866,7 +3997,7 @@ fn an_unacknowledged_batch_is_quarantined_together() {
 }
 
 #[test]
-fn a_second_wrapper_is_refused_while_one_runs_and_tombstoned_items_are_not_written() {
+fn a_second_wrapper_is_refused_while_one_runs_and_expired_items_are_not_written() {
     let fixture = Fixture::new("lock", "normal");
     let handle = fixture.start();
     assert!(try_lock(&fixture.agent_directory).unwrap().is_none());

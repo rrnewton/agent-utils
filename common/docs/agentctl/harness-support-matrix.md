@@ -446,7 +446,8 @@ Code is the harness observed here. Muse goes through the same queue code.
 without it count as `now` when their priority is `urgent`.
 
 - `turn-boundary`, the default for `agentctl send`. The item waits until
-  the agent is idle. Idle items go to the harness as one combined input:
+  the agent is idle, unless a busy urgent head carries it in its bounded
+  backlog below. Idle items go to the harness as one combined input:
   owner items first by priority, then peer urgent, watcher urgent, normal
   in queue order, and low (#2834). A raw item whose text starts with `/`
   (owner raw or console input; an attributed `send` starts with its header) or a turnover
@@ -454,7 +455,7 @@ without it count as `now` when their priority is `urgent`.
 - `now`, from `send --urgent` to a headless agent, or the chat bridge's
   `--deliver-while-working`. This applies to every bridged owner message
   when the bridge runs with that option. The item is written into the
-  running turn, one at a time, and Claude Code starts it at the next tool
+  running turn, and Claude Code starts it at the next tool
   boundary (`tail`: `↳ started [ID] mid-turn`). This is **not** an
   interrupt. A tool call that is running keeps running, so its length
   bounds how long a `now` item waits. For a headless agent, `send
@@ -464,22 +465,31 @@ without it count as `now` when their priority is `urgent`.
 Either way, only one input is in flight at a time, and the queue settles
 an item when the harness reports that the model started it.
 
-**Urgent rank and child-done (#2834), the same wrapper code for Claude
-Code and Muse.** Rank comes from existing queue fields in memory; no
-stored file changes. Owner shape wins first. An exact watch-agents
-child-done notice (hashed id, supersede key, and verdict line agreeing,
-red included) counts as normal and turn-boundary, with its file and
-`input.queued` event keeping the stored fields. Other watcher notices
-are the enumerated producer id-and-text shapes (`agent-watch-`,
-status-request, recovery attempt, ladder, draft, and backstop colon
-families, and restore watch alerts); `from` proves nothing, and unknown
-internal work stays peer. Busy urgent `now` inputs go owner, peer, then
-watcher, in queue order inside a rank, each as its own write for now. A
-non-owner urgent input stays behind an older unexpired urgent input of the
-same or a higher rank; an owner urgent input is exempt from that barrier.
-The #2590 fairness backstop counts effective priority, so an aged child-done
-notice can be the released normal; low inputs have no fairness bound.
-Interactive, unknown-TUI, and cloud delivery gain no such rank here.
+**Urgent rank, child-done, and backlog (#2834), the same wrapper code
+for Claude Code and Muse.** Rank comes from existing queue fields in
+memory; no stored file changes. Owner shape wins first. An exact
+watch-agents child-done notice (hashed id, supersede key, and verdict line
+agreeing, red included) counts as normal and turn-boundary, with its file
+and, as the primary item, its `input.queued` event keeping the stored
+fields. Other watcher notices are the enumerated producer id-and-text
+shapes (`agent-watch-`, status-request, recovery attempt, ladder, draft,
+and backstop colon families, and restore watch alerts); `from` proves
+nothing, and unknown internal work stays peer. Dead inputs are filed to
+`cancelled/` in the scheduling scan, before selection. A busy urgent
+`now` head, owner, peer, then watcher in queue order inside a rank,
+carries bounded live backlog in one combined input, head first for reading
+and size: other batchable urgents past a fresh special item, then owner,
+normal, and low work before the first live special item, stopping at the
+first size non-fit with the tail pending. A special item always goes
+alone; there is no older-urgent barrier, and the older-item barrier binds
+only the no-urgent-head normal and low loop. A head that dies in the
+delivery race writes nothing from its group and the wrapper rescans. The
+#2590 fairness backstop keeps its counters and counts effective priority,
+so an aged child-done notice can be the released normal, an owner urgent
+input in the special hold goes strictly alone, and low inputs and urgent
+specials have no fairness bound. Idle selection is preserved, owner first
+with the batchable delivery-order prefix. Interactive, unknown-TUI, and
+cloud delivery gain no such rank or backlog here.
 
 **What an interrupt does.** The triggers are `agentctl interrupt NAME`,
 or `/interrupt` in `agentctl console`.
@@ -1133,8 +1143,9 @@ layout-2 lock. Rust try-only record locks and layout migration in either
 edition are ordinary participants in the same one acquisition, and so is
 every Python lifecycle lock, so the guarantee is complete for both current
 editions within those bounds (see [The Python edition](#the-python-edition)
-for its ordinary-only shape). This ranks the lock only: the headless
-wrapper's own urgent order and backlog are later slices of #2834.
+for its ordinary-only shape). This ranks the lock only; the headless
+wrapper's own urgent order and backlog are in the headless delivery row
+above.
 
 - **Claude Code, Codex, Muse, Unknown TUI**: supported — the same manager
   lock, whatever screen the send then types into.

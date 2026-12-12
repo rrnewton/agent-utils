@@ -20,8 +20,10 @@
 //! (owner chat, `send --urgent`) are written mid-turn and start between tool calls;
 //! `turn-boundary` items (the default) wait until the running turn ends. An exact
 //! watch-agents child-done notice counts in memory as normal and turn-boundary, whatever
-//! it stored (#2834). Busy urgent items rank owner, peer, then watcher, in queue order
-//! inside a rank; an idle batch keeps owner items first, then that urgent rank, normal,
+//! it stored (#2834). Dead items are filed before scheduling. A busy urgent head, ranked
+//! owner, peer, then watcher, carries bounded live backlog in one combined input, a
+//! special item always goes alone, and the #2590 fairness backstop keeps its precedence
+//! ([`selection`]); an idle batch keeps owner items first, then that urgent rank, normal,
 //! and low.
 //!
 //! On start, before draining, an `inflight/` item with `paste_started_at` is looked up in the
@@ -68,6 +70,10 @@ use super::control;
 use super::events::{self, EventWriter};
 use super::reply::{self, ReplyCall};
 use super::stderr_tail;
+
+mod selection;
+
+use selection::{select_busy, select_idle, Selection, SelectionState};
 
 /// File name of the lock a running wrapper holds in the agent directory.
 pub const LOCK_FILE: &str = "headless.lock";
@@ -675,7 +681,11 @@ fn delivers_now(document: &Map<String, Value>) -> bool {
 /// The priority ordering and fairness use (#2834): a child-done notice is
 /// normal in memory only. Events keep the stored fields.
 fn effective_priority(path: &Path, document: &Map<String, Value>) -> Priority {
-    if classify(path, document) == ItemClass::ChildDone {
+    effective_priority_of(classify(path, document), document)
+}
+
+fn effective_priority_of(class: ItemClass, document: &Map<String, Value>) -> Priority {
+    if class == ItemClass::ChildDone {
         Priority::Normal
     } else {
         priority_of(document)
@@ -685,8 +695,8 @@ fn effective_priority(path: &Path, document: &Map<String, Value>) -> Priority {
 /// Whether ordering may write the item mid-turn: a child-done notice is
 /// turn-boundary in memory only, apart from the fairness release an aged
 /// normal item can win.
-fn effective_delivers_now(path: &Path, document: &Map<String, Value>) -> bool {
-    classify(path, document) != ItemClass::ChildDone && delivers_now(document)
+fn effective_delivers_now(class: ItemClass, document: &Map<String, Value>) -> bool {
+    class != ItemClass::ChildDone && delivers_now(document)
 }
 
 fn priority_rank(priority: Priority) -> u8 {
@@ -705,90 +715,6 @@ fn urgent_rank(class: ItemClass) -> u8 {
         ItemClass::Peer => 1,
         ItemClass::Watcher | ItemClass::ChildDone => 2,
     }
-}
-
-/// Busy candidates in the order one scan tries them, from `pending` in
-/// queue order (#2834). An effective urgent `now` item is the head, by
-/// owner, peer, then watcher rank and queue order inside a rank. With no
-/// urgent head the current normal and low loop stays: owner items, then
-/// the rest, by priority. Turn-boundary items keep their places here and
-/// are skipped by the caller, so the barrier below can still see them.
-fn busy_order(pending: &[(PathBuf, Map<String, Value>)]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..pending.len()).collect();
-    order.sort_by_key(|index| {
-        let (path, document) = &pending[*index];
-        let class = classify(path, document);
-        let priority = if class == ItemClass::ChildDone {
-            Priority::Normal
-        } else {
-            priority_of(document)
-        };
-        match priority {
-            Priority::Urgent => (0, urgent_rank(class)),
-            _ if class == ItemClass::Owner => (1, priority_rank(priority)),
-            _ => (2, priority_rank(priority)),
-        }
-    });
-    order
-}
-
-/// Whether the non-owner candidate at `index` would pass an older
-/// unexpired item it must wait for. `pending` is in queue order and
-/// `cleared` names items this scan already filed or consumed. An urgent
-/// item waits for an older urgent item of its own or a higher rank, so a
-/// peer STOP passes an older watcher notice but no urgent `now` item
-/// jumps a same-rank turn-boundary one; a normal or low item waits for an
-/// older item of its own effective priority, a child-done notice
-/// included. Dead items are not filed before scheduling yet, so an
-/// unexpired tombstoned turn-boundary item can still hold this barrier
-/// until a delivery meets it; that is Slice D's dead-item work.
-fn overtakes_older(
-    pending: &[(PathBuf, Map<String, Value>)],
-    index: usize,
-    cleared: &[usize],
-    now_millis: u64,
-) -> bool {
-    let (path, document) = &pending[index];
-    let class = classify(path, document);
-    if class == ItemClass::Owner {
-        return false;
-    }
-    let priority = effective_priority(path, document);
-    pending[..index]
-        .iter()
-        .enumerate()
-        .any(|(older_index, (older_path, older))| {
-            !cleared.contains(&older_index)
-                && effective_priority(older_path, older) == priority
-                && (priority != Priority::Urgent
-                    || urgent_rank(classify(older_path, older)) <= urgent_rank(class))
-                && !matches!(older.get("not_after").and_then(Value::as_u64),
-                             Some(deadline) if deadline <= now_millis)
-        })
-}
-
-/// Idle items in delivery order, from `pending` in queue order (#2834):
-/// owner items first by priority, then peer urgent, watcher urgent,
-/// normal (a child-done notice in its queue place), and low, in queue
-/// order inside each group.
-fn idle_order(pending: &[(PathBuf, Map<String, Value>)]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..pending.len()).collect();
-    order.sort_by_key(|index| {
-        let (path, document) = &pending[*index];
-        let class = classify(path, document);
-        let priority = if class == ItemClass::ChildDone {
-            Priority::Normal
-        } else {
-            priority_of(document)
-        };
-        match (class, priority) {
-            (ItemClass::Owner, _) => (0, priority_rank(priority)),
-            (_, Priority::Urgent) => (1 + urgent_rank(class), 0),
-            (_, Priority::Normal) => (4, 0),
-            (_, Priority::Low) => (5, 0),
-        }
-    });
-    order
 }
 
 /// An input written to the harness that has not started yet.
@@ -1420,11 +1346,17 @@ impl Wrapper {
         Ok(())
     }
 
-    /// The pending items in queue order, each with its document. Ordering
-    /// derives busy and idle delivery order from that order (#2834).
-    /// Unreadable items are quarantined as `invalid_message`.
+    /// The live pending items in queue order, each with its document.
+    /// Ordering derives busy and idle delivery order from that order
+    /// (#2834). Unreadable items are quarantined as `invalid_message`.
+    /// Scheduling scans only:
+    /// this runs when `maybe_deliver` passes its gates, so dead filing
+    /// below is filing before scheduling, not a reaper, and an item that
+    /// expires while an input is in flight is filed at the next scan.
     fn pending(&mut self) -> Result<Vec<(PathBuf, Map<String, Value>)>> {
+        let scan_now = queue::now_millis();
         let mut items = Vec::new();
+        let mut dead: Vec<(PathBuf, Map<String, Value>, &'static str, String)> = Vec::new();
         for path in pending_in_queue_order(&self.directories)? {
             let loaded = queue::load_message(&path);
             // #2838: a proved bare slash command needs an interactive
@@ -1474,7 +1406,24 @@ impl Wrapper {
                             .and_then(Value::as_str)
                             .is_some_and(|text| !text.is_empty()) =>
                 {
-                    items.push((path, document));
+                    // #2834 Slice D: a valid, deliverable item that is
+                    // dead at the scan instant (a tombstone, a copy
+                    // already in `cancelled/`, a passed or invalid
+                    // `not_after`, by the queue's one test) is no head,
+                    // backlog, or barrier and takes no size capacity.
+                    // Raw-slash and invalid filing above keep their
+                    // precedence, so a tombstoned invalid item still
+                    // files as invalid. Consumed approvals were settled
+                    // before scheduling, in `maybe_deliver`.
+                    let reason = queue::message_id_from_path(&path)
+                        .ok()
+                        .and_then(|identifier| {
+                            set_aside_reason(&self.directories, &identifier, &document, scan_now)
+                        });
+                    match reason {
+                        Some((reason, detail)) => dead.push((path, document, reason, detail)),
+                        None => items.push((path, document)),
+                    }
                 }
                 Ok(_) | Err(_) => {
                     let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
@@ -1499,8 +1448,33 @@ impl Wrapper {
                 }
             }
         }
+        if !dead.is_empty() {
+            // One delivery lock for the scan's dead, from the scan
+            // snapshot: the reason is not rechecked under the lock,
+            // because dead at the scan instant is the rule. A vanished
+            // path was filed by the canceller, and `set_aside` must
+            // never be called on it, because it writes the document
+            // before it moves it and would recreate the item. No new
+            // event: the cancelled file, with `cancel_reason` and
+            // `cancel_detail`, is the report, and it lands in this scan.
+            let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+            for (path, document, reason, detail) in dead {
+                if path.exists() {
+                    set_aside(
+                        &self.queue_root,
+                        &self.directories,
+                        &path,
+                        document,
+                        reason,
+                        &detail,
+                    )?;
+                }
+            }
+        }
         // #2590: remember when each pending normal item was first seen, in
         // turn boundaries, so an aged one can win against urgent items.
+        // The live list only, so a dead normal holds no age and a dead
+        // slash command holds no fairness hold (#2834).
         // A child-done notice counts as normal here too (#2834).
         let present: std::collections::HashSet<String> = items
             .iter()
@@ -1543,149 +1517,43 @@ impl Wrapper {
             return Ok(());
         }
         self.pause_until = None;
-        let pending = self.pending()?;
-        if self.busy {
-            // #2590: fairness, counted in turn boundaries and mid-turn
-            // starts, never seconds. No two consecutive boundaries may both
-            // be urgent-only while a normal item older than one boundary
-            // waits, and three urgent starts inside one turn trip the same
-            // rule: the oldest aged batchable normal item goes mid-turn.
-            // Special items (slash commands, turnover handoffs) never go
-            // mid-turn, and an owner urgent item that can itself go
-            // mid-turn goes first. A turn-boundary owner item (a plain
-            // `human@` send) cannot go mid-turn, so it must not hold the
-            // aged normal back either; nor may an owner normal `now`
-            // item (#2834), which ranks behind the urgent head and would
-            // otherwise let a continuous urgent stream starve them both.
-            // It is a normal item itself, so this backstop bounds it.
-            let fairness_due = self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3;
-            let owner_urgent_now = pending.iter().any(|(path, document)| {
-                is_owner_item(path, document)
-                    && effective_priority(path, document) == Priority::Urgent
-                    && effective_delivers_now(path, document)
-            });
-            if fairness_due && !owner_urgent_now {
-                // Only the OLDEST normal item may go mid-turn: a newer one
-                // never jumps an older slash command or handoff, which
-                // itself waits for the boundary.
-                let oldest_normal = pending.iter().find(|(path, document)| {
-                    effective_priority(path, document) == Priority::Normal
-                });
-                let aged = oldest_normal.filter(|(path, document)| {
-                    is_batchable(path, document)
-                        && queue::message_id_from_path(path).is_ok_and(|identifier| {
-                            self.normal_seen_at
-                                .get(&identifier)
-                                .is_some_and(|seen| self.boundary.saturating_sub(*seen) >= 1)
-                                || self.turn_mid_urgent_starts >= 3
-                        })
-                });
-                if let Some((path, document)) = aged.cloned() {
-                    if self.deliver(&path, document)? {
-                        return Ok(());
-                    }
-                }
-            }
-            // When fairness is due but the head normal item is special
-            // (a slash command or handoff that must wait for a boundary),
-            // non-owner urgents are held too: letting them keep starting
-            // mid-turn would starve everything behind the special item
-            // exactly as before. Owner items still go at once.
-            let head_special = fairness_due
-                && pending
-                    .iter()
-                    .find(|(path, document)| effective_priority(path, document) == Priority::Normal)
-                    .is_some_and(|(path, document)| !is_batchable(path, document));
-            // Mid-turn only effective `now` items go, one at a time in
-            // this slice (#2834 Slice C; an urgent head carries backlog
-            // in Slice D): urgent owner, peer, then watcher, and a
-            // non-owner item never overtakes an older unexpired item
-            // [`overtakes_older`] makes it wait for.
-            let mut cleared: Vec<usize> = Vec::new();
-            for index in busy_order(&pending) {
-                let (path, document) = &pending[index];
-                if !effective_delivers_now(path, document) {
-                    continue;
-                }
-                if head_special && !is_owner_item(path, document) {
-                    continue;
-                }
-                if overtakes_older(&pending, index, &cleared, queue::now_millis()) {
-                    continue;
-                }
-                let delivered = self.deliver(path, document.clone())?;
-                cleared.push(index);
-                if delivered {
-                    return Ok(());
-                }
-            }
-            return Ok(());
-        }
-        // At an idle turn boundary, deliver ALL queued items in one prompt
-        // (#1479): each item keeps its own sender header, owner items first
-        // and individually headed (#698), then peer urgent, watcher
-        // urgent, normal, and low (#2834). Only the harness input limit
-        // splits the queue, into as few prompts as fit, never truncating an
-        // item; later groups wait for the next boundary.
-        let oldest_normal = pending
-            .iter()
-            .find(|(path, document)| effective_priority(path, document) == Priority::Normal)
-            .cloned();
-        let order = idle_order(&pending);
-        let mut slots: Vec<Option<_>> = pending.into_iter().map(Some).collect();
-        let mut items: Vec<_> = order
-            .into_iter()
-            .map(|index| slots[index].take().expect("each index once"))
-            .collect();
-        // #2590: when fairness is due and the oldest normal item is
-        // special, it goes alone at this boundary ahead of non-owner
-        // urgents (owner items still first, above): otherwise every
-        // boundary would spend itself on the batchable urgents ahead of
-        // it and it (and everything behind it) would starve.
-        if let Some((special_path, special_document)) = oldest_normal {
-            let aged = queue::message_id_from_path(&special_path).is_ok_and(|identifier| {
-                self.normal_seen_at
-                    .get(&identifier)
-                    .is_some_and(|seen| self.boundary.saturating_sub(*seen) >= 1)
-            });
-            let owner_first = items
-                .first()
-                .is_some_and(|(path, document)| is_owner_item(path, document));
-            if !is_batchable(&special_path, &special_document)
-                && (aged || self.urgent_only_boundaries >= 1)
-                && !owner_first
-            {
-                self.deliver(&special_path, special_document)?;
+        // Selection is pure and live-only ([`selection`]); delivery can
+        // still lose a race with a tombstone or an expiry, so a delivery
+        // that settles nothing for the harness rescans instead of
+        // continuing down a stale snapshot. The loop needs no cap: a
+        // false delivery always settles something, because the item
+        // vanished, was set aside, or left the consume map, in which
+        // case the next `pending()` files the raw-slash or invalid file
+        // that `consume_item` refused, and a non-mandatory batch answers
+        // false only when every member settled that way. Busy cannot
+        // change inside the loop, because harness lines are read by the
+        // same thread between ticks.
+        loop {
+            let pending = self.pending()?;
+            let state = SelectionState {
+                boundary: self.boundary,
+                urgent_only_boundaries: self.urgent_only_boundaries,
+                turn_mid_urgent_starts: self.turn_mid_urgent_starts,
+            };
+            let selection = if self.busy {
+                select_busy(pending, state, &self.normal_seen_at)
+            } else {
+                select_idle(pending, state, &self.normal_seen_at)
+            };
+            let Some(selection) = selection else {
+                return Ok(());
+            };
+            let delivered = match selection {
+                Selection::Single((path, document)) => self.deliver(&path, document)?,
+                Selection::Combined {
+                    items,
+                    mandatory_head,
+                } => self.deliver_batch(items, mandatory_head)?,
+            };
+            if delivered {
                 return Ok(());
             }
         }
-        // A special item (a turnover handoff, a slash command) always goes
-        // alone, in order, ahead of any batch behind it.
-        if items
-            .first()
-            .is_some_and(|(path, document)| !is_batchable(path, document))
-        {
-            let (path, document) = items.into_iter().next().expect("first item");
-            self.deliver(&path, document)?;
-            return Ok(());
-        }
-        // Batch only the batchable prefix; a special item behind it waits
-        // for its own delivery at the next boundary.
-        let prefix_len = items
-            .iter()
-            .take_while(|(path, document)| is_batchable(path, document))
-            .count();
-        let _rest = items.split_off(prefix_len);
-        let Some(group) = batch_groups(items).into_iter().next() else {
-            return Ok(());
-        };
-        if group.len() == 1 {
-            let (path, document) = group.into_iter().next().expect("one item");
-            self.deliver(&path, document)?;
-            return Ok(());
-        }
-        self.deliver_batch(group)?;
-        Ok(())
     }
 
     /// Hand one pending item to the harness. Returns false when it was set aside or vanished.
@@ -1776,12 +1644,30 @@ impl Wrapper {
         Ok(true)
     }
 
-    /// Hand one combined turn-boundary group to the harness as one input
-    /// (#1479). Every member moves behind the inflight barrier under its own
-    /// claim lock and shares the group's harness input ID; Started settles
-    /// them all, Cancelled returns them all, and a crash recovers each by
-    /// the usual per-item rules, never retyping the combined text.
-    fn deliver_batch(&mut self, group: Vec<(PathBuf, Map<String, Value>)>) -> Result<bool> {
+    /// Hand one combined group to the harness as one input (#1479, and a
+    /// busy urgent head with its backlog in #2834). Every member moves
+    /// behind the inflight barrier under its own claim lock and shares the
+    /// group's harness input ID; Started settles them all, Cancelled
+    /// returns them all, and a crash recovers each by the usual per-item
+    /// rules, never retyping the combined text.
+    ///
+    /// The dead check follows the move to `inflight/`, so a tombstone
+    /// written while the item was pending is always seen. A mandatory
+    /// head that is missing, consumed, or dead answers false before any
+    /// other member is touched, so the caller rescans and the backlog
+    /// needs a live head of its own. (Approvals are answered on this
+    /// thread, so a consumed head is defence for a reused id; a tombstone
+    /// written without a lock and an expiry are the real race.) A backlog
+    /// member that dies in the race is skipped with no backfill from the
+    /// tail, because the group is fixed; if every backlog member dies,
+    /// the head goes alone with the `batch_id` already stamped, as an idle
+    /// race does. An idle group is not mandatory: a dead first member does
+    /// not stop a batchable prefix that is still valid.
+    fn deliver_batch(
+        &mut self,
+        group: Vec<(PathBuf, Map<String, Value>)>,
+        mandatory_head: bool,
+    ) -> Result<bool> {
         let lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
         let uuid = self
             .config
@@ -1790,13 +1676,20 @@ impl Wrapper {
             .map_err(|error| io_fail("make an input ID", error))?;
         let mut members: Vec<BatchMember> = Vec::new();
         let mut claims: Vec<agent_queue::fsio::HeldLock> = Vec::new();
-        for (path, mut document) in group {
+        for (index, (path, mut document)) in group.into_iter().enumerate() {
+            let mandatory = mandatory_head && index == 0;
             if !path.exists() {
+                if mandatory {
+                    return Ok(false);
+                }
                 continue;
             }
             let queue_id = queue::message_id_from_path(&path)?;
             if self.consume.contains_key(&queue_id) {
                 self.consume_item(&path, &queue_id)?;
+                if mandatory {
+                    return Ok(false);
+                }
                 continue;
             }
             let filename = path
@@ -1816,6 +1709,9 @@ impl Wrapper {
                     reason,
                     &detail,
                 )?;
+                if mandatory {
+                    return Ok(false);
+                }
                 continue;
             }
             let lane = if path.starts_with(&self.directories.inbox_v2) {
