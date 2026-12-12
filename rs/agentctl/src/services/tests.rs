@@ -4516,6 +4516,13 @@ fn turnover_global_failure_after_clean_refreshes_names_the_global_binary() {
 fn turnover_interrupted_refresh_names_the_unit_it_did_not_attempt() {
     // #3010: an interrupt is a named cause, not a blank-unit exit 1.
     let (world, mut options, _old, _new) = turnover_skip_mix();
+    // One registry: registry order is sorted by canonical path, so which
+    // registry is first depends on where the fixture temp directory sits.
+    world
+        .fake
+        .units
+        .borrow_mut()
+        .retain(|name, _| name != "other-team.service" && name != "inactive-watch.service");
     options.interrupted = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
         true,
     )));
@@ -4523,10 +4530,10 @@ fn turnover_interrupted_refresh_names_the_unit_it_did_not_attempt() {
     assert_eq!(report.exit_code, 1, "{}", report.text);
     let failed = turnover_notifies(&world, "run-failed");
     assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0]["TURNOVER_UNIT"], "other-team.service");
+    assert_eq!(failed[0]["TURNOVER_UNIT"], "watch.service");
     assert!(
         failed[0]["TURNOVER_VERDICT"]
-            .contains("exit-1: other-team.service: not-attempted: the refresh was interrupted"),
+            .contains("exit-1: watch.service: not-attempted: the refresh was interrupted"),
         "{failed:?}"
     );
 }
