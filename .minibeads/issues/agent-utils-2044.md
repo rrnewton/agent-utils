@@ -25,7 +25,7 @@ Refuse to run from a directory that hosts nested lane worktrees unless --allow-s
 
 Filed by the coordinator so the issue link resolves on main; the owning lane refines this file as it works.
 
-[spacecraft-preview] Closed: a top-level full gate prints checkout head
-and branch, and refuses a checkout hosting nested linked worktrees unless
+[spacecraft-preview] Closed: a top-level full gate and direct validate print checkout
+head and branch, and refuse a checkout hosting nested linked worktrees unless
 `--allow-slot-root` is given. Nested phases and non-full commands are
 untouched. Focused tests passed.

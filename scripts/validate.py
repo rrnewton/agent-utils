@@ -2695,6 +2695,8 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         "slot root is refused, because its own branch may be stale",
     )
     args = parser.parse_args(argv)
+    # The gate's allowance is for this process only; steps must not inherit it.
+    allowed_by_gate = os.environ.pop("AGENT_UTILS_ALLOW_SLOT_ROOT", None) == "1"
 
     if args.self_test:
         return self_test()
@@ -2702,7 +2704,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         print(f"validate: checkout {REPO_ROOT} at {slot_root.checkout_head(REPO_ROOT)}", flush=True)
         problem = slot_root.slot_root_problem(
             REPO_ROOT,
-            allow=args.allow_slot_root or os.environ.get("AGENT_UTILS_ALLOW_SLOT_ROOT") == "1",
+            allow=args.allow_slot_root or allowed_by_gate,
         )
         if problem:
             print(f"validate: refusing a slot root: {problem}", flush=True)

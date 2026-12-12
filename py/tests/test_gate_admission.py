@@ -4292,3 +4292,14 @@ def test_a_full_gate_refuses_a_slot_root_with_nested_worktrees(
     monkeypatch.setattr(validate, "REPO_ROOT", repo)
     assert validate._main(["--all"], None) == 2
     assert "refusing a slot root" in capsys.readouterr().out
+
+    # A fake validate elsewhere is not this checkout's gate, and the
+    # gate allowance never reaches validation steps.
+    monkeypatch.setattr(gate, "_wait_for_hold", lambda _args: 99)
+    assert gate.run_admitted(args, [PY, str(tmp_path / "validate.py"), "--all"]) == 99
+    monkeypatch.setattr(validate, "REPO_ROOT", GATE.parents[1])
+    monkeypatch.setenv("AGENT_UTILS_ALLOW_SLOT_ROOT", "1")
+    assert validate._main(["--self-test"], None) == 0
+    assert "AGENT_UTILS_ALLOW_SLOT_ROOT" not in os.environ
+    shutil.rmtree(repo / "nested/lane")
+    assert gate._slot_root_problem(repo) is None  # prunable only
