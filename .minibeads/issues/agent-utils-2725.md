@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-ttl-report-generation: ttl-report --json carries the slot generation so ttl-teardown can pin it without printing command lines'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: unassigned
@@ -28,3 +28,10 @@ updated_at: 2026-12-03T20:13:00-05:00
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed. Small.
+
+[spacecraft-preview] Closed: `ttl-report --format json` (the command's
+JSON form; the issue's `--json` was shorthand) rows carry the registry
+`generation`. It is output only. Focused tests prove distinct
+generations in JSON, teardown succeeding with the reported value, and
+a stale pin refusing before rescue (report, teardown, and guard suites:
+25 passed).

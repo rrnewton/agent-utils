@@ -18,7 +18,9 @@ from wrkslots.tests.test_census_cost import _config
 NOW = dt.datetime(2026, 11, 14, 12, 0, tzinfo=dt.timezone.utc)
 
 
-def _record(slot: str, heartbeat_at: str, *, branch: str | None = None) -> cli.ActiveRecord:
+def _record(
+    slot: str, heartbeat_at: str, *, branch: str | None = None, generation: int = 1
+) -> cli.ActiveRecord:
     coordinator = cli.ProcessIdentity(1, 1, "boot", "host", "/fixture")
     checkouts: tuple[cli.Checkout, ...] = ()
     if branch is not None:
@@ -42,7 +44,7 @@ def _record(slot: str, heartbeat_at: str, *, branch: str | None = None) -> cli.A
         purpose="ttl report fixture",
         slot_type="agent",
         machine="testhost",
-        generation=1,
+        generation=generation,
         created_at="2026-11-01T00:00:00+00:00",
         heartbeat_at=heartbeat_at,
         heartbeat_ttl_seconds=3600,
@@ -78,8 +80,8 @@ def _report(
         machine="testhost",
         revision=1,
         slots=(
-            _record("fresh", "2026-11-14T11:30:00+00:00"),
-            _record("stale", "2026-11-10T00:00:00+00:00", branch="feat/x"),
+            _record("fresh", "2026-11-14T11:30:00+00:00", generation=3),
+            _record("stale", "2026-11-10T00:00:00+00:00", branch="feat/x", generation=7),
         ),
     )
     monkeypatch.setattr(cli, "_load_config", lambda *_args: config)
@@ -106,6 +108,10 @@ def test_report_names_rescue_ref_bundle_and_teardown_time(
     rows = {row["slot"]: row for row in payload["slots"]}
     assert sorted(rows) == ["fresh", "stale"]
     assert rows["fresh"]["stage"] == "current"
+    # #2725: JSON carries the registry generation, so a consumer can pin
+    # ttl-teardown without reading a command-line-bearing status row.
+    assert rows["fresh"]["generation"] == 3
+    assert rows["stale"]["generation"] == 7
     stale = rows["stale"]
     # Heartbeat 2026-11-10T00:00Z + 1 h TTL expired 2026-11-10T01:00Z;
     # at the fixed now it is past the T+3 d teardown rung.

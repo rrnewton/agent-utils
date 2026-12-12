@@ -35376,6 +35376,7 @@ class _TtlCheckoutRow(TypedDict):
 class _TtlReportRow(TypedDict, total=False):
     slot: str
     agent: str
+    generation: int
     stage: str
     next_action: str
     heartbeat_at: str
@@ -35515,6 +35516,9 @@ def _ttl_report_rows(
             {
                 "slot": record.slot,
                 "agent": record.agent,
+                # #2725: output only, so ttl-teardown can be pinned from
+                # this report instead of a command-line-bearing status row.
+                "generation": record.generation,
                 "stage": stage,
                 "next_action": report_next,
                 "blocked": blocked_label,
@@ -116406,7 +116410,8 @@ usage or audit gate unknown, 3 fail-closed refusal.
     ttl_report = subparsers.add_parser(
         "ttl-report",
         description=(
-            "read-only TTL escalation dry run (#1293): each slot's ladder stage, "
+            "read-only TTL escalation dry run (#1293): each slot's generation "
+            "(in JSON rows, for ttl-teardown --expected-generation), ladder stage, "
             "planned rescue refs, fallback bundle and teardown time; acts on nothing"
         ),
         help="show the TTL escalation dry-run report (acts on nothing)",

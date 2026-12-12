@@ -178,7 +178,10 @@ def test_cmd_ttl_teardown_rescues_lock_free_then_commits_under_locks(
     import datetime as dt
 
     config = _config(tmp_path)
-    record = _slot_record(config, config.worktrees / "slot-f" / "repo", tmp_path / "r.git")
+    record = dataclasses.replace(
+        _slot_record(config, config.worktrees / "slot-f" / "repo", tmp_path / "r.git"),
+        generation=7,
+    )
     state = cli.ActiveState(machine="testhost", revision=7, slots=(record,))
     order: list[str] = []
 
@@ -230,15 +233,28 @@ def test_cmd_ttl_teardown_rescues_lock_free_then_commits_under_locks(
     slot_dir = config.worktrees / "slot-f"
     slot_dir.mkdir(parents=True, exist_ok=True)
 
-    result = cli._cmd_ttl_teardown(
-        argparse.Namespace(
-            project_root=None, machine=None, slot="slot-f", expected_generation=1,
-            now=dt.datetime(2026, 11, 14, tzinfo=dt.timezone.utc).isoformat(),
+    # #2725 chain: the generation ttl-report prints is the pin teardown
+    # accepts; a stale pin refuses before any rescue.
+    now = dt.datetime(2026, 11, 14, tzinfo=dt.timezone.utc)
+    reported = cli._ttl_report_rows(
+        config, state, now, cli._ttl_thresholds(0, 86_400, 172_800, 259_200)
+    )[0]["generation"]
+    assert reported == 7
+
+    def teardown_args(expected_generation: int) -> argparse.Namespace:
+        return argparse.Namespace(
+            project_root=None, machine=None, slot="slot-f",
+            expected_generation=expected_generation,
+            now=now.isoformat(),
             rescue_hook_command=None, warn_after_seconds=0,
             alarm_after_seconds=86_400, stop_after_seconds=172_800,
             teardown_after_seconds=259_200, wait_lock=0.0,
         )
-    )
+
+    with pytest.raises(cli.Refusal, match="does not match --expected-generation"):
+        cli._cmd_ttl_teardown(teardown_args(reported - 1))
+    assert order == []
+    result = cli._cmd_ttl_teardown(teardown_args(reported))
 
     assert result == 0, capsys.readouterr().err
     assert order == ["rescue", "locks"]  # slow work first, locks only for the commit
