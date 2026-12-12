@@ -68675,28 +68675,35 @@ def test_remote_url_spellings_still_refuse_other_repositories(
 
 
 def test_tearing_down_pidns_is_counted_not_narrated_unless_verbose(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#908: a tearing-down PID-namespace init is summarised, not narrated per PID."""
+    """#908, #1605: a torn-down init is summarised once, not narrated per pass."""
+    monkeypatch.delenv("WRKSLOTS_CENSUS_DIAGNOSTICS", raising=False)
     pid_dir = tmp_path / "4242"
     pid_dir.mkdir()
     (pid_dir / "wchan").write_text("zap_pid_ns_processes", encoding="ascii")
     (pid_dir / "status").write_text(
         "Name:\texec_test\nNSpid:\t4242\t1\nThreads:\t1\n", encoding="utf-8"
     )
-    collected: list[str] = []
-    wrkslots._TEARING_DOWN_PIDNS.set(collected)
-    wrkslots._VERBOSE_DIAGNOSTICS.set(False)
-    assert wrkslots._process_is_exiting_namespace_init(pid_dir) is True
-    assert collected == ["PID 4242 (exec_test)"]
-    assert capsys.readouterr().err == ""
-    wrkslots._VERBOSE_DIAGNOSTICS.set(True)
-    assert wrkslots._process_is_exiting_namespace_init(pid_dir) is True
-    assert "PID 4242 (exec_test) is a PID-namespace init being torn down" in (
-        capsys.readouterr().err
+    (pid_dir / "stat").write_bytes(
+        b"4242 (exec_test) S 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345"
     )
-    wrkslots._TEARING_DOWN_PIDNS.set(None)
-    wrkslots._VERBOSE_DIAGNOSTICS.set(False)
+    generation = wrkslots._ProcessStat(start_ticks=12345, flags=4194560, state="S")
+    with wrkslots._tearing_down_pidns_scope():
+        for _ in range(2):
+            assert wrkslots._mount_namespace_reprobed(pid_dir, generation) == (None, [])
+        assert capsys.readouterr().err == ""
+    assert capsys.readouterr().err == (
+        "wrkslots: 1 tearing-down PID namespaces ignored\n"
+    )
+    with wrkslots._tearing_down_pidns_scope(verbose=True):
+        for _ in range(2):
+            assert wrkslots._mount_namespace_reprobed(pid_dir, generation) == (None, [])
+    assert capsys.readouterr().err.count(
+        "PID 4242 (exec_test) is a PID-namespace init being torn down"
+    ) == 1
+    assert wrkslots._TEARING_DOWN_PIDNS.get() is None
 
 
 def test_mount_namespace_reprobe_proves_a_tearing_down_init(tmp_path: Path) -> None:

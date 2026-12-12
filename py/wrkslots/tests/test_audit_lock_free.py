@@ -530,10 +530,9 @@ def test_event_appended_after_the_prewarm_is_still_read(
 def test_status_leaves_no_context_behind_for_its_caller(tmp_path: Path) -> None:
     root = _fixture(tmp_path / "case")
     _cli(root, "status", "--format", "json")
-    # A later process observation in this process must report, not collect into
-    # the finished status's list.
+    # A later process observation in this process must not collect into the
+    # finished command's torn-down-init scope (#1605).
     assert wrkslots_cli._TEARING_DOWN_PIDNS.get() is None
-    assert wrkslots_cli._VERBOSE_DIAGNOSTICS.get() is False
 
 
 def _liveness_hook(

@@ -2370,6 +2370,10 @@ def _end_run(host: _RealHost, run: _RunProcess) -> None:
 _MOUNT_NAMESPACE_TRANSIENT = re.compile(
     r"mount namespace is indeterminate for live PID (?P<pid>[0-9]+):"
 )
+# The command's one torn-down-init line (#1605).
+_TORN_DOWN_SUMMARY = re.compile(
+    r"^wrkslots: [0-9]+ tearing-down PID namespaces ignored$", re.MULTILINE
+)
 
 
 def _teardown_transient(text: str, run_pid: int | None) -> bool:
@@ -2381,10 +2385,13 @@ def _teardown_transient(text: str, run_pid: int | None) -> bool:
     init waiting in zap_pid_ns_processes (#389 gate-flakes), and a process whose
     mount-namespace link is gone before it is proven exited (#1120
     batch-seal-remove-retry).  A refusal that names the run's own process
-    (``run_pid``) is never one of them.
+    (``run_pid``) is never one of them.  The init is named by the command's
+    one summary line, or by its per-PID line under verbose diagnostics
+    (#1605); it is ignored by the census that proved it, so the line beside
+    a refusal still only says a teardown was in the way of some census.
     """
 
-    if "zap_pid_ns_processes" in text:
+    if "zap_pid_ns_processes" in text or _TORN_DOWN_SUMMARY.search(text):
         return True
     named = {int(match["pid"]) for match in _MOUNT_NAMESPACE_TRANSIENT.finditer(text)}
     return bool(named) and run_pid not in named
@@ -2457,6 +2464,11 @@ def test_only_named_teardown_transients_of_other_processes_are_retried() -> None
     assert _teardown_transient(
         "wrkslots: PID 77 (sh) is a PID-namespace init being torn down "
         "(wchan zap_pid_ns_processes; ...)", run_pid=1000,
+    )
+    # #1605: ordinary output carries the summary, not the per-PID line.
+    assert _teardown_transient(
+        "wrkslots: 3 tearing-down PID namespaces ignored\n"
+        "REFUSED: something a census could not prove", run_pid=1000,
     )
     assert not _teardown_transient(
         "REFUSED: validation-run authority reports the run may still use slot slot01",

@@ -1147,10 +1147,12 @@ _ABSENT_PROCESS_CENSUS_SECONDS = 60.0
 # whole capture until a wall window ends only multiplies that budget on a
 # busy host, where churn is likeliest, and still ends fail-closed.
 # Per-process stderr allowance for the all-process census: privileged
-# helpers run per observed process and each may note a line (for example a
-# PID-namespace teardown), so a fixed 64 KiB budget overflows on busy
-# hosts (https://github.com/rrnewton/agent-utils/issues/297). The floor
-# keeps small hosts at the historical bound.
+# helpers run per observed process and each may note a line, as find does
+# for a process that exits during the scan, so a fixed 64 KiB budget
+# overflows on busy hosts
+# (https://github.com/rrnewton/agent-utils/issues/297). The floor keeps
+# small hosts at the historical bound. Only helper output is charged;
+# this process's own notes, torn-down inits included, never were (#1605).
 _ABSENT_CENSUS_STDERR_FLOOR_BYTES = 64 * 1024
 _ABSENT_CENSUS_STDERR_PER_PROCESS_BYTES = 256
 
@@ -24428,14 +24430,90 @@ _CREATED_SHARED_SALVAGE_BUNDLES: contextvars.ContextVar[set[str] | None] = (
     contextvars.ContextVar("wrkslots_created_shared_salvage_bundles", default=None)
 )
 
-#: Tearing-down PID-namespace inits met by a census (#908): counted, not
-#: narrated per PID, unless verbose diagnostics are on for this command.
-_TEARING_DOWN_PIDNS: contextvars.ContextVar[list[str] | None] = (
+@dataclasses.dataclass
+class _TearingDownPidns:
+    """One command's proven tearing-down PID-namespace inits (#1605).
+
+    ``labels`` is both the verdict cache and the report, keyed by the
+    process directory and its start ticks: the directory keeps another
+    proc root's same PID apart, and the ticks keep a reused PID apart.
+    Threads that copied the context share it, so the dictionary is locked.
+    """
+
+    verbose: bool = False
+    labels: dict[tuple[Path, int], str] = dataclasses.field(default_factory=dict)
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+
+
+#: Tearing-down PID-namespace inits met by this command's censuses (#908,
+#: #1605): counted once, not narrated per PID on every pass, unless verbose
+#: diagnostics are on for this command.
+_TEARING_DOWN_PIDNS: contextvars.ContextVar[_TearingDownPidns | None] = (
     contextvars.ContextVar("wrkslots_tearing_down_pidns", default=None)
 )
-_VERBOSE_DIAGNOSTICS: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "wrkslots_verbose_diagnostics", default=False
-)
+
+
+def _flush_tearing_down_pidns(scope: _TearingDownPidns) -> None:
+    """Print this command's torn-down inits: one line, or one per init.
+
+    The lines go to this process's stderr.  They were never charged to a
+    census output bound, which pays only for helper subprocess output, so
+    collapsing them removes noise and repeated probes, not refusals.
+    """
+
+    with scope.lock:
+        verbose = scope.verbose
+        labels = list(scope.labels.values())
+    if not labels:
+        return
+    if not verbose:
+        print(
+            f"wrkslots: {len(labels)} tearing-down PID namespaces ignored",
+            file=sys.stderr,
+        )
+        return
+    for label in labels:
+        print(
+            f"wrkslots: {label} is a PID-namespace "
+            "init being torn down (wchan zap_pid_ns_processes; cwd, root and mount namespace "
+            "already released), so it cannot hold a checkout; not counted as an occupant",
+            file=sys.stderr,
+        )
+
+
+@contextlib.contextmanager
+def _tearing_down_pidns_scope(
+    *, verbose: bool = False
+) -> Iterator[_TearingDownPidns]:
+    """Count torn-down inits for one command, flushing as it ends (#1605).
+
+    Reentrant, as ``_event_memo_scope`` is: ``main`` opens the command's
+    scope, and a handler that also asks for one shares it rather than
+    flushing early, though it may turn verbose on.  ``status --verbose``
+    is the only verbose flag; every other census caller gets the same
+    per-PID lines from ``WRKSLOTS_CENSUS_DIAGNOSTICS=1``.  The flush runs
+    on success and on a refusal, so in ``main`` the summary precedes
+    ``REFUSED``; an unexpected error gets no summary beside its traceback.
+    """
+
+    verbose = verbose or os.environ.get("WRKSLOTS_CENSUS_DIAGNOSTICS") == "1"
+    existing = _TEARING_DOWN_PIDNS.get()
+    if existing is not None:
+        with existing.lock:
+            existing.verbose = existing.verbose or verbose
+        yield existing
+        return
+    scope = _TearingDownPidns(verbose=verbose)
+    token = _TEARING_DOWN_PIDNS.set(scope)
+    try:
+        yield scope
+    except Refusal:
+        _flush_tearing_down_pidns(scope)
+        raise
+    else:
+        _flush_tearing_down_pidns(scope)
+    finally:
+        _TEARING_DOWN_PIDNS.reset(token)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76843,23 +76921,25 @@ def _scoped_slot_hold(
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    # Run in a copy of the caller's context: status sets _VERBOSE_DIAGNOSTICS and
-    # _TEARING_DOWN_PIDNS for itself, and an in-process caller (tests, a reader
-    # run twice by one process) must not inherit them afterwards, or later
-    # process observations would be collected into a finished status's list
-    # instead of reported. The memory limit likewise applies inside the
-    # copy and is restored here, so an in-process caller keeps its own.
+    # Run in a copy of the caller's context, so what status sets for itself
+    # does not leak to an in-process caller (tests, a reader run twice by one
+    # process). The torn-down-init scope opens first, so the copy shares it:
+    # the command's own scope under main, which this entry only makes verbose,
+    # and a fresh one for a direct caller (#1605). Its distinct generations
+    # mean the before and after tables neither count an init twice nor lose
+    # it on a phased-read retry. The memory limit is restored here, so an
+    # in-process caller keeps its own.
     restore_memory_limit = _apply_scan_memory_limit(args)
     try:
-        return contextvars.copy_context().run(_cmd_status_in_context, args)
+        with _tearing_down_pidns_scope(
+            verbose=bool(getattr(args, "verbose", False))
+        ):
+            return contextvars.copy_context().run(_cmd_status_in_context, args)
     finally:
         restore_memory_limit()
 
 
 def _cmd_status_in_context(args: argparse.Namespace) -> int:
-    _VERBOSE_DIAGNOSTICS.set(bool(getattr(args, "verbose", False)))
-    tearing_down: list[str] = []
-    _TEARING_DOWN_PIDNS.set(tearing_down)
     config = _load_config(args.project_root, args.machine)
     scoped_slot: str | None = (
         args.slot
@@ -77013,7 +77093,6 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
         # Outside the lock (#1172): holds and releases come from the snapshot's
         # event chain, the rest observes processes, disks and Git.
         all_states, _journals, journal_inconsistencies = taken
-        tearing_down.clear()
         storage_inconsistencies = (
             *cache.storage_inconsistencies(config, all_states),
             *journal_inconsistencies,
@@ -77123,11 +77202,6 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
     journal_reports = _interrupted_journal_reports(
         config, [config.control / name for name in journals]
     )
-    if tearing_down and not _VERBOSE_DIAGNOSTICS.get():
-        print(
-            f"wrkslots: {len(tearing_down)} tearing-down PID namespaces ignored",
-            file=sys.stderr,
-        )
     if args.format == "json":
         print(
             json.dumps(
@@ -108606,8 +108680,8 @@ def _process_start_ticks(pid_dir: Path) -> int | None:
     return None if process_stat is None else process_stat.start_ticks
 
 
-def _process_is_exiting_namespace_init(pid_dir: Path) -> bool:
-    """Is this process a PID-namespace init being torn down, holding nothing?
+def _exiting_namespace_init_label(pid_dir: Path) -> str | None:
+    """This process's label if it is a torn-down PID-namespace init, else None.
 
     The kernel's exit path (do_exit) releases a task's files, its
     filesystem context and its namespaces (exit_files, exit_fs,
@@ -108620,43 +108694,73 @@ def _process_is_exiting_namespace_init(pid_dir: Path) -> bool:
     Required, each from /proc: the wait channel is zap_pid_ns_processes;
     the innermost NSpid is 1; Threads is 1; and cwd, root and ns/mnt each read as ENOENT
     (released), not as a permission error. Anything else is not exempt.
+    Silent: the command scope reports it once (#1605).
     """
     try:
         wchan = (pid_dir / "wchan").read_text(encoding="ascii", errors="replace").strip()
         status = _read_process_status(pid_dir)
     except (OSError, UnicodeError, Refusal):
-        return False
+        return None
     if wchan != "zap_pid_ns_processes":
-        return False
+        return None
     nspid = [line.split()[1:] for line in status.split("\n") if line.startswith("NSpid:")]
     if not nspid or not nspid[0] or nspid[0][-1] != "1":
-        return False
+        return None
     # One thread: a multi-threaded init whose leader exits keeps running
     # threads that may still hold files; only a lone exiting task is proven.
     threads = [line.split()[1:] for line in status.split("\n") if line.startswith("Threads:")]
     if not threads or threads[0] != ["1"]:
-        return False
+        return None
     for released in ("cwd", "root", "ns/mnt"):
         try:
             os.readlink(pid_dir / released)
         except FileNotFoundError:
             continue
         except OSError:
-            return False
-        return False
+            return None
+        return None
     names = [line.split(":", 1)[1].strip() for line in status.split("\n")
              if line.startswith("Name:")]
-    label = f"PID {pid_dir.name} ({names[0] if names else '?'})"
-    collected = _TEARING_DOWN_PIDNS.get()
-    if collected is not None:
-        collected.append(label)
-    if collected is None or _VERBOSE_DIAGNOSTICS.get():
-        print(
-            f"wrkslots: {label} is a PID-namespace "
-            "init being torn down (wchan zap_pid_ns_processes; cwd, root and mount namespace "
-            "already released), so it cannot hold a checkout; not counted as an occupant",
-            file=sys.stderr,
-        )
+    return f"PID {pid_dir.name} ({names[0] if names else '?'})"
+
+
+def _process_is_exiting_namespace_init(pid_dir: Path) -> bool:
+    return _exiting_namespace_init_label(pid_dir) is not None
+
+
+def _tearing_down_pidns_proven(pid_dir: Path, generation: _ProcessStat) -> bool:
+    """Is this generation a torn-down init, by this command's cache (#1605)?
+
+    A cached generation is not classified again; the stat read that formed
+    ``generation`` is the one read a later census still pays.  Only a proof
+    is cached, because a live process may yet tear down, and only once the
+    generation still matches on re-read, so no verdict crosses a reused
+    PID.  A proof whose generation moved, vanished or stopped reading still
+    exempts this pass, as it did before the cache, but is not kept.  With
+    no command scope the classifier runs silently and caches nothing.
+    """
+
+    scope = _TEARING_DOWN_PIDNS.get()
+    if scope is None:
+        return _process_is_exiting_namespace_init(pid_dir)
+    key = (pid_dir, generation.start_ticks)
+    with scope.lock:
+        if key in scope.labels:
+            return True
+    # Outside the lock: a bounded scan abandoned in a /proc read must not
+    # keep the command's flush waiting on it.  Two threads meeting one init
+    # at the same moment may both classify it; the dictionary still keeps
+    # and reports it once.
+    label = _exiting_namespace_init_label(pid_dir)
+    if label is None:
+        return False
+    try:
+        current = _read_process_stat(pid_dir)
+    except Refusal:
+        return True
+    if current is not None and current.start_ticks == generation.start_ticks:
+        with scope.lock:
+            scope.labels.setdefault(key, label)
     return True
 
 
@@ -108922,7 +109026,7 @@ def _proven_exited_thread_entries(
         return None
     if not released_context:
         return None
-    if _process_is_exiting_namespace_init(pid_dir):
+    if _tearing_down_pidns_proven(pid_dir, generation):
         return []
     if _process_context_released(pid_dir, generation):
         return []
@@ -109013,9 +109117,9 @@ def _mount_namespace_reprobed(
             if namespace is not None:
                 return namespace, None
             # A tearing-down namespace init proves itself directly from
-            # /proc, without the generation stat that a concurrent exit
-            # can race (#906).
-            if _process_is_exiting_namespace_init(pid_dir):
+            # /proc (#906); this command's cache keeps the proof, so a later
+            # census does not classify the same generation again (#1605).
+            if _tearing_down_pidns_proven(pid_dir, generation):
                 return None, []
             exited = _proven_exited_thread_entries(
                 pid_dir, generation, released_context=True
@@ -109037,7 +109141,7 @@ def _mount_namespace_reprobed(
         if remaining <= 0:
             # Re-check the exit conditions after the last re-probe, before
             # refusing: the process may have exited during the final wait.
-            if absent and _process_is_exiting_namespace_init(pid_dir):
+            if absent and _tearing_down_pidns_proven(pid_dir, generation):
                 return None, []
             exited = _proven_exited_thread_entries(
                 pid_dir, generation, released_context=absent
@@ -123564,7 +123668,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             getattr(args, "scan_seconds", None)
         )
         try:
-            with _event_memo_scope():
+            # One torn-down-init scope for the whole command (#1605): every
+            # census it takes shares the cache, and the scope flushes before
+            # a refusal is printed below.
+            with _event_memo_scope(), _tearing_down_pidns_scope(
+                verbose=bool(getattr(args, "verbose", False))
+            ):
                 result = handler(args)
         finally:
             _UNDECLARED_SCAN_SECONDS.reset(_scan_token)

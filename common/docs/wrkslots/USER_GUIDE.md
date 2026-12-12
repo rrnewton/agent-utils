@@ -947,8 +947,11 @@ refuses, naming the process and how long it was waited for. To see which process
 this way, set `WRKSLOTS_CENSUS_DIAGNOSTICS=1`: each time the scan skips one, it names it on
 standard error as `census: process PID exited during the census (/proc/PID/ENTRY: ERRNO); skipped`,
 and a process still exiting after the wait as
-`census: process PID still exiting after N ms (/proc/PID/ENTRY: ERRNO); indeterminate`. The
-variable changes nothing else, and without it the scan prints nothing about skipped processes.
+`census: process PID still exiting after N ms (/proc/PID/ENTRY: ERRNO); indeterminate`.
+Without it the scan prints nothing about skipped processes. The Python edition also uses the
+variable for PID-namespace inits being torn down, which hold nothing: one command otherwise
+prints one `wrkslots: N tearing-down PID namespaces ignored` line however many censuses it takes,
+and the variable, like `status --verbose`, names each distinct init once instead.
 
 The scan reads each process's working directory, root, executable, descriptors and mapped files. An
 entry the invoking user may not read is answered by whose process it is. A process of the invoking

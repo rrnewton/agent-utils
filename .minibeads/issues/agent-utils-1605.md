@@ -10,18 +10,23 @@ updated_at: 2026-11-15T17:47:04.000000000+00:00
 
 # Description
 
-Several wrkslots operations (remove, recover-absent-validate-rows, and validate/sweep cleanup) first take a read-only process census under an operation-wide time bound (120 s) and an output bound. For every PID-namespace init being torn down, the census prints a full line, again on each pass. On a host with several such inits stuck for days, operations then fail on the time/output bounds rather than on a real finding. The classification itself is right (such a process cannot hold a checkout); only the reporting, and possibly repeated probing of the same pids, costs the budget. Status output was already quieted (#908 wrkslots-status-quiet-pidns, closed), but the shared narrator still prints per PID for the other census callers, and bounds were raised instead of the repetition removed.
+Several wrkslots operations (remove, recover-absent-validate-rows, and validate/sweep cleanup) first take a read-only process census. For every PID-namespace init being torn down, the Python census prints a full line, again on each pass, and classifies it again because an ignored init is in no inventory to remember. Status output was already quieted (#908 wrkslots-status-quiet-pidns, closed), but its list counted an init once per table, and a phased-read retry could lose it entirely.
+
+Corrected bound claim: this issue first said the repeated lines made operations fail on the census time and output bounds. They cannot. The lines go directly to this process's stderr, while the output bound charges only helper subprocess output, such as `find` noting a process that exited during its scan. The classifier also runs before the shared exit wait, so a torn-down init triggers no wait. Its cost is the repeated cheap `/proc` probes and the stderr noise. The scaled helper bounds stay, because helper churn independently justifies them, and there can be no honest fixture that previously refused on the output bound for these lines. The real stderr-bound and recovery-completion problems remain open #792 wrkslots-recover-census-refusals.
 
 # Design
 
-Classify each torn-down init once per operation, cache the verdict by (pid, start time), and do not re-probe it on later passes. Print one summary line (count plus one example pid), with the full pid list behind a verbose flag, for every census caller, and do not count these lines toward the output bound. Optionally report how long the oldest has been stuck, so a health check can flag a host that needs attention.
+Python only. One reentrant command scope in `main()` caches each proven torn-down init by process directory and start ticks, in a locked dictionary, and flushes on success and on a refusal, before `REFUSED` is printed. A cached generation gets no classifier reprobe. The `stat` read that forms the key remains, so literal no-reprobe is impossible. Only a proof is cached, and only if the generation still matches on re-read, so no verdict crosses a reused PID. With no command scope, the classifier runs silently and caches nothing.
+
+Print the landed summary line, `wrkslots: N tearing-down PID namespaces ignored`, with no example PID. `status --verbose` or `WRKSLOTS_CENSUS_DIAGNOSTICS=1` prints each distinct per-PID line once instead. No new verbose flag goes on the other commands. Drop the optional stuck-age report, because start ticks are the process start, not the teardown start. Rust has no such classifier. Porting one could change slot-use verdicts, so it stays a separate decision, not part of this slice.
 
 # Acceptance Criteria
 
-- A census over several torn-down inits prints one summary line per operation (full list only when verbose), for remove/recover/validate-cleanup censuses as well as status.
-- Repeated passes in one operation do not re-probe a cached (pid, start time) verdict.
-- Summary lines do not consume the operation output bound; a busy-host fixture that previously refused on the bound now completes or refuses on a real finding.
+- A census over several torn-down inits prints one summary line per Python command, for remove, recover and validate-cleanup censuses as well as status. The full list appears only under `status --verbose` or `WRKSLOTS_CENSUS_DIAGNOSTICS=1`, once per distinct init.
+- Repeated passes in one command do not classify a cached directory and start-ticks verdict again. A new generation at the same PID is probed and judged again.
+- The summary flushes on success and on a refusal, before `REFUSED`.
+- A fixture with a tiny census stderr limit shows the limit unchanged. That proves these lines never consumed the bound. It does not claim they once refused on it.
 
 # Notes
 
-[watermelon-full-preview] Filed from GitHub #302 wrkslots-census-collapse (https://github.com/rrnewton/agent-utils/issues/302) during Request 098 triage. Related: #908 (status only, closed) and open #792 wrkslots-recover-census-refusals (stderr bound and recovery completion).
+[watermelon-full-preview] Filed from GitHub #302 wrkslots-census-collapse (https://github.com/rrnewton/agent-utils/issues/302) during Request 098 triage. Related: #908 wrkslots-status-quiet-pidns (status only, closed) and open #792 wrkslots-recover-census-refusals (stderr bound and recovery completion).

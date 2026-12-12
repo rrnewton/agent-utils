@@ -1308,8 +1308,118 @@ def test_an_exiting_namespace_init_holds_no_checkout(
     budget = cli._ReadOnlyCommandBudget.start(timeout_seconds=30, stdout_limit=1 << 20,
                                               stderr_limit=1 << 20)
     assert cli._same_uid_process_observations(budget, proc_root) == ()
+    # #1605: with no command scope there is nowhere to count it, so the
+    # classifier is silent rather than narrating per PID.
+    assert capsys.readouterr().err == ""
+
+
+def test_command_scope_collapses_torn_down_inits_across_censuses(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1605: one summary per command, however many censuses it takes."""
+    monkeypatch.delenv("WRKSLOTS_CENSUS_DIAGNOSTICS", raising=False)
+    proc_root = tmp_path / "proc"
+    for pid in (2991810, 2991811, 2991812, 2991813):
+        exiting_init_proc(proc_root, pid, nspid=f"{pid}\t1")
+    # The same PID and generation under another root is another directory,
+    # so the cache key must not collapse the two.
+    other_root = tmp_path / "other-proc"
+    exiting_init_proc(other_root, 2991810, nspid="2991810\t1")
+    # A one-byte stderr limit: these lines go to this process's stderr, not
+    # through a helper, so they never consumed the census output bound.
+    budget = cli._ReadOnlyCommandBudget.start(
+        timeout_seconds=30, stdout_limit=1, stderr_limit=1)
+    with cli._tearing_down_pidns_scope():
+        for _ in range(3):
+            assert cli._absent_validate_process_snapshot(proc_root) == ()
+            assert cli._same_uid_process_observations(budget, proc_root) == ()
+        assert cli._absent_validate_process_snapshot(other_root) == ()
+        # Reentrant: an inner scope neither flushes nor recounts.
+        with cli._tearing_down_pidns_scope():
+            assert cli._absent_validate_process_snapshot(proc_root) == ()
+        assert capsys.readouterr().err == ""
+    assert (budget.stdout_remaining, budget.stderr_remaining) == (1, 1)
+    assert capsys.readouterr().err == (
+        "wrkslots: 5 tearing-down PID namespaces ignored\n")
+
+
+def test_cached_torn_down_init_is_not_reprobed_until_its_generation_moves(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WRKSLOTS_CENSUS_DIAGNOSTICS", raising=False)
+    proc_root = tmp_path / "proc"
+    pid_dir = exiting_init_proc(proc_root)
+    with cli._tearing_down_pidns_scope():
+        assert cli._absent_validate_process_snapshot(proc_root) == ()
+        # A near miss now: only a cached verdict can still exempt it, so a
+        # success here proves the classifier did not run again.  The stat
+        # read that forms the key is the one read that remains.
+        (pid_dir / "wchan").write_text("do_wait", encoding="ascii")
+        assert cli._absent_validate_process_snapshot(proc_root) == ()
+        # A reused PID is a new generation: probed again, and refused.
+        (pid_dir / "stat").write_bytes(
+            opaque_stat(2991802, 1, flags=0, start_ticks=100))
+        fake = _FakeClock()
+        with pytest.raises(
+                cli.Refusal,
+                match="mount namespace is indeterminate for live PID 2991802"):
+            cli._absent_validate_process_snapshot(
+                proc_root, clock=fake.clock, sleep=fake.sleep)
+    assert capsys.readouterr().err == (
+        "wrkslots: 1 tearing-down PID namespaces ignored\n")
+
+
+def test_a_proof_whose_generation_moved_is_not_cached(tmp_path: Path) -> None:
+    """#1605: caching needs the generation to still match on re-read."""
+    pid_dir = exiting_init_proc(tmp_path / "proc")
+    stale = cli._ProcessStat(start_ticks=98, flags=0, state="S")
+    with cli._tearing_down_pidns_scope():
+        assert cli._tearing_down_pidns_proven(pid_dir, stale)
+        (pid_dir / "wchan").write_text("do_wait", encoding="ascii")
+        assert not cli._tearing_down_pidns_proven(pid_dir, stale)
+
+
+@pytest.mark.parametrize("via_env", [False, True], ids=["verbose", "diagnostics-env"])
+def test_verbose_torn_down_inits_are_named_once_each(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch, via_env: bool) -> None:
+    if via_env:
+        monkeypatch.setenv("WRKSLOTS_CENSUS_DIAGNOSTICS", "1")
+    else:
+        monkeypatch.delenv("WRKSLOTS_CENSUS_DIAGNOSTICS", raising=False)
+    proc_root = tmp_path / "proc"
+    for pid in (2991810, 2991811):
+        exiting_init_proc(proc_root, pid, nspid=f"{pid}\t1")
+    with cli._tearing_down_pidns_scope(verbose=not via_env):
+        for _ in range(3):
+            assert cli._absent_validate_process_snapshot(proc_root) == ()
     err = capsys.readouterr().err
-    assert "PID 2991802 (pidns_recheck) is a PID-namespace init being torn down" in err
+    for pid in (2991810, 2991811):
+        assert err.count(
+            f"PID {pid} (pidns_recheck) is a PID-namespace init being torn down"
+            " (wchan zap_pid_ns_processes;") == 1
+    assert "tearing-down PID namespaces ignored" not in err
+
+
+def test_main_flushes_the_torn_down_summary_before_a_refusal(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1605: the scope is the command's, and a refusal still gets its line."""
+    monkeypatch.delenv("WRKSLOTS_CENSUS_DIAGNOSTICS", raising=False)
+    proc_root = tmp_path / "proc"
+    exiting_init_proc(proc_root)
+
+    def refuse(_args: object) -> int:
+        assert cli._absent_validate_process_snapshot(proc_root) == ()
+        raise cli.Refusal("a real finding")
+
+    monkeypatch.setattr(cli, "_cmd_status", refuse)
+    assert cli.main(["status"]) == 3
+    err = capsys.readouterr().err
+    summary = "wrkslots: 1 tearing-down PID namespaces ignored\n"
+    assert err.count(summary) == 1
+    assert err.index(summary) < err.index("REFUSED: a real finding")
+    assert cli._TEARING_DOWN_PIDNS.get() is None
 
 
 class _NearMiss(TypedDict, total=False):
