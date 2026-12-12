@@ -2988,7 +2988,6 @@ impl HerdrClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn start_pane_agent_boxed(
         &self,
         _name: &str,

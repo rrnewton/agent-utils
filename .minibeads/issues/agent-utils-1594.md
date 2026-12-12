@@ -72,3 +72,10 @@ proves their union is the whole DAG. Vibe-talk page is a subset of vibe-talk,
 so it is not duplicated as a ninth job. Shared dependencies and overlapping
 selection triggers may repeat. No dispatch has measured these jobs yet, the
 90-minute limit is unchanged, and nightly is not green.
+
+Hosted-red slice, 2026-12-12 ET: the duplicated clippy allow, multicall
+`sleep` basename, and nested-dagrun hosted flag are fixed. Two Cargo 1.100
+layout reds stay open with the gate/launcher owner: untaggable target rebuild
+and prune target discovery. Both pass on the local toolchain, and Rust 1.99
+still shows `debug/.fingerprint`. Hosted green still needs a Cargo 1.100
+layout probe; these are not blind-fixed.

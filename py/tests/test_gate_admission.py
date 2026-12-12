@@ -3462,9 +3462,13 @@ def test_a_real_dagrun_step_fills_the_kept_log_directory(tmp_path: Path) -> None
     ledger = tmp_path / "ledger.jsonl"
     env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
     repo = Path(GATE).parents[1]
+    # Hosted CI skips cgroup scope setup by policy and dagrun then
+    # refuses to run unboxed unless told; mirror the workflow flag
+    # there only, so local runs stay strict.
+    unboxed = ["--allow-cgroup-failure"] if env.get("GITHUB_ACTIONS") else []
     result = subprocess.run(
         [PY, str(GATE), "--rerun", "--", str(repo / "common/bin/dagrun"), "run",
-         "--dag", "validation.dag.yaml", "--keep-going",
+         "--dag", "validation.dag.yaml", "--keep-going", *unboxed,
          "--selected", "repository.hygiene.site"],
         env=env, capture_output=True, text=True, timeout=300, cwd=repo)
     assert result.returncode == 0, result.stdout[-2000:]

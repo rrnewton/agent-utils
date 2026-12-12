@@ -480,7 +480,9 @@ def test_node_tap_file_is_loaded_and_plan_checked(tmp_path: Path) -> None:
 def test_leftover_test_binaries_finds_a_running_artifact(tmp_path: Path) -> None:
     # #923: the end-of-suite check names a test binary that is still
     # running, and goes quiet once it is gone.
-    sleeper = tmp_path / "agentctl-fake-test-binary"
+    # Keep the basename: hosted coreutils is a multicall binary that
+    # refuses an unknown program name.
+    sleeper = tmp_path / "sleep"
     shutil.copy("/bin/sleep", sleeper)
     process = subprocess.Popen([sleeper, "60"])
     try:
