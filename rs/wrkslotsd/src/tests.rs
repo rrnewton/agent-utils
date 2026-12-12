@@ -46,13 +46,65 @@ fn repository_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// The real Python interpreter for a namespaced fixture, or why this
-/// host cannot create the namespace.  Mirrors the Makefile's test
-/// target: probe unshare once, and resolve the interpreter before
-/// entering the namespace, because a launcher that forks cannot serve
-/// as the namespace init that reaps adopted children.
-fn namespaced_python() -> Result<PathBuf, String> {
-    static RESOLVED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+/// The two interpreters a namespaced fixture needs.  The namespace
+/// init must be the real interpreter: a launcher that forks cannot
+/// serve as the init that reaps adopted children.  The payload must
+/// stay unresolved (`sys.executable` as reported): resolving a venv's
+/// `python3` to the base binary drops the venv from `sys.prefix`, so
+/// venv-only packages such as `pytest` disappear (#2811).  Unresolved
+/// `sys.executable` is still past any forking `python3` launcher, so
+/// the payload stays the init's direct child.
+#[derive(Clone)]
+struct NamespacedPython {
+    init: PathBuf,
+    payload: PathBuf,
+}
+
+/// Ask `python3` for both interpreter paths (see [`NamespacedPython`]),
+/// NUL-separated because a path may contain a newline but never a NUL.
+fn resolve_python(python3: &Path) -> Result<NamespacedPython, String> {
+    let resolved = Command::new(python3)
+        .args([
+            "-c",
+            "import os, sys; \
+             sys.stdout.write(os.path.realpath(sys.executable) + '\\0' + sys.executable)",
+        ])
+        .output()
+        .map_err(|error| format!("python3 interpreter probe could not start: {error}"))?;
+    if !resolved.status.success() {
+        return Err(format!(
+            "python3 interpreter probe exited {}: {}",
+            resolved.status,
+            String::from_utf8_lossy(&resolved.stderr).trim()
+        ));
+    }
+    let printed = String::from_utf8(resolved.stdout)
+        .map_err(|_| "python3 interpreter probe printed non-UTF-8 output".to_owned())?;
+    let Some((init, payload)) = printed.split_once('\0') else {
+        return Err(format!(
+            "python3 interpreter probe printed no NUL separator: {printed:?}"
+        ));
+    };
+    let python = NamespacedPython {
+        init: PathBuf::from(init),
+        payload: PathBuf::from(payload),
+    };
+    for (role, path) in [("init", &python.init), ("payload", &python.payload)] {
+        if !path.is_file() {
+            return Err(format!(
+                "{role} interpreter {} is not a file",
+                path.display()
+            ));
+        }
+    }
+    Ok(python)
+}
+
+/// The interpreters for a namespaced fixture, or why this host cannot
+/// create the namespace.  Mirrors the Makefile's test target: probe
+/// unshare once, and resolve the interpreters before entering it.
+fn namespaced_python() -> Result<NamespacedPython, String> {
+    static RESOLVED: OnceLock<Result<NamespacedPython, String>> = OnceLock::new();
     RESOLVED
         .get_or_init(|| {
             let probe = Command::new("unshare")
@@ -74,36 +126,104 @@ fn namespaced_python() -> Result<PathBuf, String> {
                     String::from_utf8_lossy(&probe.stderr).trim()
                 ));
             }
-            let resolved = Command::new("python3")
-                .args([
-                    "-c",
-                    "import os, sys; print(os.path.realpath(sys.executable))",
-                ])
-                .output()
-                .map_err(|error| format!("python3 realpath probe could not start: {error}"))?;
-            if !resolved.status.success() {
-                return Err(format!(
-                    "python3 realpath probe exited {}: {}",
-                    resolved.status,
-                    String::from_utf8_lossy(&resolved.stderr).trim()
-                ));
-            }
-            let python = PathBuf::from(
-                String::from_utf8(resolved.stdout)
-                    .map_err(|_| "python3 realpath probe printed non-UTF-8 output".to_owned())?
-                    .trim()
-                    .to_owned(),
-            );
-            if python.is_file() {
-                Ok(python)
-            } else {
-                Err(format!(
-                    "resolved interpreter {} is not a file",
-                    python.display()
-                ))
-            }
+            resolve_python(Path::new("python3"))
         })
         .clone()
+}
+
+/// The `unshare` command running the namespace init on the real
+/// interpreter and the fixture on the unresolved payload.
+fn namespaced_fixture_command(python: &NamespacedPython) -> Command {
+    let mut command = Command::new("unshare");
+    command
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--kill-child",
+            "--mount-proc",
+        ])
+        .arg(&python.init)
+        .arg(repository_root().join("scripts/pid_namespace_init.py"))
+        .arg("--")
+        .arg(&python.payload)
+        .env("WRKSLOTS_INIT_REPRESENTATION", "worktree");
+    command
+}
+
+#[test]
+fn namespaced_fixture_keeps_the_callers_venv() {
+    // #2811: a venv layout (pyvenv.cfg plus a python3 link to the base
+    // binary) is enough for the interpreter to report the venv as its
+    // prefix; resolving the payload would lose exactly that.
+    let base = resolve_python(Path::new("python3")).expect("resolve host python3");
+    let scratch = Scratch::new();
+    let venv = fs::canonicalize(&scratch.0)
+        .expect("canonical scratch")
+        .join("venv");
+    fs::create_dir_all(venv.join("bin")).expect("create venv bin");
+    fs::write(
+        venv.join("pyvenv.cfg"),
+        format!(
+            "home = {}\ninclude-system-site-packages = false\n",
+            base.init.parent().expect("interpreter directory").display()
+        ),
+    )
+    .expect("write pyvenv.cfg");
+    let venv_python = venv.join("bin/python3");
+    std::os::unix::fs::symlink(&base.init, &venv_python).expect("link venv python3");
+
+    let python = resolve_python(&venv_python).expect("resolve venv python3");
+    assert_eq!(python.init, base.init, "init is the real interpreter");
+    assert_eq!(python.payload, venv_python, "payload stays unresolved");
+    let prefix = Command::new(&python.payload)
+        .args(["-c", "import sys; print(sys.prefix)"])
+        .output()
+        .expect("payload prefix probe");
+    assert!(prefix.status.success(), "payload prefix probe: {prefix:?}");
+    assert_eq!(
+        Path::new(String::from_utf8_lossy(&prefix.stdout).trim()),
+        venv,
+        "payload keeps the venv prefix"
+    );
+    let mut command = namespaced_fixture_command(&python);
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        &args[args.len() - 4..],
+        [
+            base.init.to_string_lossy().into_owned(),
+            repository_root()
+                .join("scripts/pid_namespace_init.py")
+                .to_string_lossy()
+                .into_owned(),
+            "--".to_owned(),
+            venv_python.to_string_lossy().into_owned(),
+        ],
+        "init runs the namespace init, payload runs the fixture"
+    );
+    if namespaced_python().is_ok() {
+        // End to end: inside the namespace the payload is still the
+        // init's direct child and still sees the venv prefix.
+        let output = command
+            .args([
+                "-c",
+                "import os, sys; print(os.getppid()); print(sys.prefix)",
+            ])
+            .output()
+            .expect("namespaced venv fixture");
+        assert!(
+            output.status.success(),
+            "namespaced venv fixture: {output:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("1\n{}\n", venv.display())
+        );
+    }
 }
 
 #[test]
@@ -124,6 +244,88 @@ fn real_python_fixtures_run_in_a_pid_namespace() {
     }
 }
 
+/// Create the system-git redirect directory under `parent`, or
+/// `None` when it cannot be created.  The name is predictable and the
+/// parent may be shared temp (plain `make test`, the MSRV job on
+/// `/tmp`), so only a directory this call exclusively created is ever
+/// used: a pre-created one -- even with a `git` link already pointing
+/// at the system git, which its owner could swap after any check --
+/// is skipped for a fresh name, never accepted (#2811).  0700 keeps
+/// the link unswappable whatever the umask.
+fn create_system_git_redirect(
+    parent: &Path,
+    system_git: &Path,
+    first_sequence: u64,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut sequence = first_sequence;
+    loop {
+        let directory = parent.join(format!(
+            "wrkslotsd-test-system-git-{}-{sequence}",
+            std::process::id()
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => {
+                return match std::os::unix::fs::symlink(system_git, directory.join("git")) {
+                    Ok(()) => Some(directory),
+                    Err(_) => {
+                        let _ = fs::remove_dir(&directory);
+                        None
+                    }
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                sequence = sequence.checked_add(1)?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[test]
+fn system_git_redirect_never_accepts_a_pre_created_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new();
+    let system_git = scratch.0.join("system-git");
+    fs::write(&system_git, "").expect("write system git stand-in");
+    let hostile = scratch.0.join("hostile-git");
+    fs::write(&hostile, "").expect("write hostile git stand-in");
+    // Pre-create the first two predictable names: one whose link
+    // already points at the system git (swappable after a check) and
+    // one pointing elsewhere.  Neither may be accepted.
+    for (sequence, target) in [(7, &system_git), (8, &hostile)] {
+        let directory = scratch.0.join(format!(
+            "wrkslotsd-test-system-git-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).expect("pre-create redirect directory");
+        std::os::unix::fs::symlink(target, directory.join("git")).expect("pre-create git link");
+    }
+    let directory =
+        create_system_git_redirect(&scratch.0, &system_git, 7).expect("fresh redirect directory");
+    assert_eq!(
+        directory,
+        scratch.0.join(format!(
+            "wrkslotsd-test-system-git-{}-9",
+            std::process::id()
+        )),
+        "a fresh name past every pre-created one"
+    );
+    assert_eq!(
+        fs::read_link(directory.join("git")).expect("redirect link"),
+        system_git
+    );
+    assert_eq!(
+        fs::metadata(&directory)
+            .expect("redirect metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "only the owner can swap the link"
+    );
+}
+
 /// A PATH whose first entry redirects only `git` to the system git,
 /// when one exists.  Host git wrappers may detach telemetry after
 /// their foreground Git exits; such a child correctly counts as live
@@ -138,19 +340,11 @@ fn system_git_path() -> Option<String> {
             if !system_git.is_file() {
                 return None;
             }
-            let directory = std::env::temp_dir()
-                .join(format!("wrkslotsd-test-system-git-{}", std::process::id()));
-            fs::create_dir_all(&directory).ok()?;
-            let link = directory.join("git");
-            match std::os::unix::fs::symlink(system_git, &link) {
-                Ok(()) => Some(directory),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // A stale redirect from a reused PID still pins git
-                    // when it already points at the system git.
-                    (fs::read_link(&link).ok()?.as_path() == system_git).then_some(directory)
-                }
-                Err(_) => None,
-            }
+            create_system_git_redirect(
+                &std::env::temp_dir(),
+                system_git,
+                SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+            )
         })
         .clone()?;
     let inherited = std::env::var("PATH").unwrap_or_default();
@@ -169,24 +363,7 @@ fn system_git_path() -> Option<String> {
 /// availability changes cost, never coverage.
 fn python_fixture_command() -> Command {
     let mut command = match namespaced_python() {
-        Ok(python) => {
-            let mut command = Command::new("unshare");
-            command
-                .args([
-                    "--user",
-                    "--map-root-user",
-                    "--pid",
-                    "--fork",
-                    "--kill-child",
-                    "--mount-proc",
-                ])
-                .arg(&python)
-                .arg(repository_root().join("scripts/pid_namespace_init.py"))
-                .arg("--")
-                .arg(&python)
-                .env("WRKSLOTS_INIT_REPRESENTATION", "worktree");
-            command
-        }
+        Ok(python) => namespaced_fixture_command(&python),
         Err(_) => python_command(),
     };
     if namespaced_python().is_ok() {

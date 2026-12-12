@@ -1105,6 +1105,38 @@ def test_standalone_scenario_fails_without_namespace_or_opt_out(
     assert ran == []
 
 
+def test_standalone_probe_timeout_is_no_result_and_denial_is_hard_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Through the real probe and runner: a timeout answered nothing,
+    # so it is NoResultError, never the unavailable FAIL; a denial is
+    # an answer and keeps that named hard red (#2811).
+    module = _load_check_standalone()
+    ran: list[str] = []
+    monkeypatch.delenv("WRKSLOTS_TEST_ALLOW_HOST_CENSUS", raising=False)
+    monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/bin/unshare")
+
+    def timed_out(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    monkeypatch.setattr(module.subprocess, "run", timed_out)
+    with pytest.raises(module.NoResultError, match="no result within the 60s"):
+        module._run_scenario(
+            module.Sandbox(tmp_path, tmp_path, {}), _probe_subset(module, ran)
+        )
+
+    def denied(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="denied\n")
+
+    monkeypatch.setattr(module.subprocess, "run", denied)
+    with pytest.raises(module.CheckError, match="PID namespace unavailable.*denied") as caught:
+        module._run_scenario(
+            module.Sandbox(tmp_path, tmp_path, {}), _probe_subset(module, ran)
+        )
+    assert not isinstance(caught.value, module.NoResultError)
+    assert ran == []
+
+
 def test_standalone_scenario_falls_back_visibly_with_opt_out(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

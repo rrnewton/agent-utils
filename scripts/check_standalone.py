@@ -425,13 +425,19 @@ def _sandbox_env(root: Path) -> dict[str, str]:
 
 
 def _namespace_probe(venv_python: Path) -> tuple[Path, Path] | str:
-    """The unshare command and real interpreter, or why namespaces are unavailable."""
+    """The unshare command and real interpreter, or why namespaces are unavailable.
+
+    A returned reason is a genuine answer (no unshare, a denial, a
+    missing interpreter) and stays the caller's named hard red; a
+    probe that times out raises NoResultError instead, because it
+    answered nothing.
+    """
 
     unshare = shutil.which("unshare")
     if unshare is None:
         return "unshare is not on PATH"
     try:
-        # A backstop only: a probe that cannot answer is unavailable,
+        # A backstop only: a probe that cannot answer is no result,
         # never a verdict (owner rule 346).
         probe = subprocess.run(
             [unshare, "--user", "--map-root-user", "--pid", "--fork", "--kill-child",
@@ -441,8 +447,10 @@ def _namespace_probe(venv_python: Path) -> tuple[Path, Path] | str:
             check=False,
             timeout=60,
         )
-    except subprocess.TimeoutExpired:
-        return "unshare probe timed out after 60s"
+    except subprocess.TimeoutExpired as exc:
+        raise NoResultError(
+            "unshare probe produced no result within the 60s backstop (#2811)"
+        ) from exc
     if probe.returncode != 0:
         return f"unshare probe exited {probe.returncode}: {probe.stderr.strip()}"
     real_python = Path(os.path.realpath(venv_python))
