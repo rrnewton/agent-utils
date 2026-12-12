@@ -77,6 +77,7 @@ from typing import NamedTuple
 
 import case_timings
 import private_tmp
+import slot_root
 from run_component_tests import (
     Manifest,
     components_for_paths,
@@ -2688,10 +2689,24 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         "first failure, for fast feedback while editing",
     )
     parser.add_argument("--self-test", action="store_true", help="check the mapping offline, then exit")
+    parser.add_argument(
+        "--allow-slot-root", action="store_true",
+        help="run from a checkout hosting nested worktrees (#2044); without it that "
+        "slot root is refused, because its own branch may be stale",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
         return self_test()
+    if not args.list:
+        print(f"validate: checkout {REPO_ROOT} at {slot_root.checkout_head(REPO_ROOT)}", flush=True)
+        problem = slot_root.slot_root_problem(
+            REPO_ROOT,
+            allow=args.allow_slot_root or os.environ.get("AGENT_UTILS_ALLOW_SLOT_ROOT") == "1",
+        )
+        if problem:
+            print(f"validate: refusing a slot root: {problem}", flush=True)
+            return 2
 
     selected: frozenset[str]
     because: dict[str, str]

@@ -386,6 +386,7 @@
         "scripts/resource_sampler.py",
         "scripts/run_component_tests.py",
         "scripts/run_pytest_shard.py",
+        "scripts/slot_root.py",
         "scripts/sweep_test_mounts.py",
         "scripts/validate.py",
         "scripts/with-private-tmp",

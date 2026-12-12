@@ -4455,54 +4455,24 @@ def run_preflight(slice_name: str | None = None,
     return False, seconds, failed, shown or lines[-40:]
 
 
+def _slot_root_module() -> ModuleType:
+    import importlib.util
+    path = Path(__file__).with_name("slot_root.py")
+    spec = importlib.util.spec_from_file_location("agent_utils_slot_root", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _checkout_head(root: Path) -> str:
-    """Head and branch of *root*, for the gate's opening line (#2044)."""
-
-    def git(*words: str) -> str:
-        try:
-            done = subprocess.run(
-                ["git", "-C", str(root), *words],
-                capture_output=True, text=True, timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return "unknown"
-        return done.stdout.strip() or "unknown" if done.returncode == 0 else "unknown"
-
-    return f"{git('rev-parse', '--short=12', 'HEAD')} on {git('branch', '--show-current') or 'detached'}"
+    return str(_slot_root_module().checkout_head(root))
 
 
 def _slot_root_problem(root: Path, *, allow: bool = False) -> str | None:
-    """Why a full gate must not run from *root* (#2044), or None.
-
-    A checkout hosting nested linked worktrees is a slot root whose own
-    branch is usually stale; the lane's change is in a nested tree.
-    """
-
-    if allow:
-        return None
-    try:
-        done = subprocess.run(
-            ["git", "-C", str(root), "worktree", "list", "--porcelain"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if done.returncode != 0:
-        return None
-    resolved = root.resolve()
-    nested = [
-        Path(line.removeprefix("worktree ")).resolve()
-        for line in done.stdout.splitlines()
-        if line.startswith("worktree ")
-    ]
-    nested = [path for path in nested if path != resolved and path.is_relative_to(resolved)]
-    if not nested:
-        return None
-    return (
-        f"{resolved} hosts nested worktrees ({', '.join(str(p) for p in nested)}), "
-        "so its own branch may be stale; run the gate in the lane worktree, "
-        "or pass --allow-slot-root"
-    )
+    problem = _slot_root_module().slot_root_problem(root, allow=allow)
+    return None if problem is None else str(problem)
 
 
 def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
@@ -4519,8 +4489,14 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     # alone also leaks into unrelated children of a running gate (tests,
     # shells), and those are fresh starts the blackout still refuses.
     nested = bool(parent_run) and (state_dir() / "runs" / f"{parent_run}.json").is_file()
-    if not nested and _is_full_gate(command):
+    if (
+        not nested
+        and _is_full_gate(command)
+        and any(Path(word).resolve() == _repo_root() / "scripts/validate.py" for word in command)
+    ):
         root = _repo_root()
+        if getattr(args, "allow_slot_root", False):
+            os.environ["AGENT_UTILS_ALLOW_SLOT_ROOT"] = "1"
         print(f"gate: checkout {root} at {_checkout_head(root)}", flush=True)
         problem = _slot_root_problem(root, allow=getattr(args, "allow_slot_root", False))
         if problem:

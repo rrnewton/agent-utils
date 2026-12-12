@@ -4274,6 +4274,21 @@ def test_a_full_gate_refuses_a_slot_root_with_nested_worktrees(
     monkeypatch.setattr(gate, "_repo_root", lambda: repo)
     monkeypatch.delenv("GATE_ADMISSION_RUN_ID", raising=False)
     args = type("A", (), {"allow_slot_root": False, "blackout_config": None})()
-    assert gate.run_admitted(args, [PY, "scripts/validate.py", "--all"]) == 2
+    assert gate.run_admitted(args, [PY, str(repo / "scripts/validate.py"), "--all"]) == 2
     out = capsys.readouterr().out
     assert " on main" in out and "refusing a slot root" in out and "--allow-slot-root" in out
+
+    # Direct validate refuses the same root; detached head is named.
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--detach"],
+                   env=env, check=True, capture_output=True)
+    assert gate._checkout_head(repo).endswith(" on detached")
+    monkeypatch.syspath_prepend(str(GATE.parent))
+    spec = importlib.util.spec_from_file_location(
+        "validate_slot_test", GATE.with_name("validate.py"))
+    assert spec is not None and spec.loader is not None
+    validate = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = validate
+    spec.loader.exec_module(validate)
+    monkeypatch.setattr(validate, "REPO_ROOT", repo)
+    assert validate._main(["--all"], None) == 2
+    assert "refusing a slot root" in capsys.readouterr().out
