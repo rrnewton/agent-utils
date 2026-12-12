@@ -1408,6 +1408,11 @@ def test_the_nightly_notifier_survives_a_job_timeout() -> None:
     everything = _job(workflow, "everything")
     notify = _job(workflow, "notify")
     assert notify["needs"] == "everything"
+    assert notify["permissions"] == {
+        "actions": "read",
+        "contents": "read",
+        "issues": "write",
+    }
     condition = " ".join(str(notify["if"]).split())
     assert condition == (
         "always() && github.event_name == 'schedule' && "
