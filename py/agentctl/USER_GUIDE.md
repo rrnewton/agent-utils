@@ -3903,7 +3903,7 @@ Chat bindings (#2818 agentctl-rename-binding-guard) are guarded in both
 editions, although the bindings and their bridge are the Rust edition's.
 Before writing its journal, rename scans the bridges registered for discovery
 in the registry, plus any repeatable `--bridge-state DIR`, for active thread
-bindings for the agent's generation token (current or former), or a legacy
+bindings for the agent's generation token (current or former), or an
 empty-token binding naming OLD. With
 any found it refuses by default, listing each thread and the two flags, and
 renames nothing; `--keep-alias` does not waive the refusal, because the binding
