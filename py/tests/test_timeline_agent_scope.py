@@ -365,26 +365,25 @@ def test_week_level_items_are_labelled_by_the_day_week_or_month_holding_them() -
     day = _period("daily", datetime(2026, 11, 4, tzinfo=zone), datetime(2026, 11, 5, tzinfo=zone))
 
     # A weekly page: the local day holding the item.
-    assert _rollup_item_stamp(ms(2026, 11, 4), week, tz, True) == "2026-11-04 Wed"
+    assert _rollup_item_stamp(ms(2026, 11, 4), week, tz) == "2026-11-04 Wed"
     # A monthly page: the ISO week holding the item, by that week's first day in the month,
     # whatever day of the week the item itself falls on...
-    assert _rollup_item_stamp(ms(2026, 11, 2), month, tz, True) == "Week 45 · Nov 2"
-    assert _rollup_item_stamp(ms(2026, 11, 4, 15), month, tz, True) == "Week 45 · Nov 2"
-    assert _rollup_item_stamp(ms(2026, 10, 29, 14), october, tz, True) == "Week 44 · Oct 26"
-    assert _rollup_item_stamp(ms(2026, 11, 30), month, tz, True) == "Week 49 · Nov 30"
+    assert _rollup_item_stamp(ms(2026, 11, 2), month, tz) == "Week 45 · Nov 2"
+    assert _rollup_item_stamp(ms(2026, 11, 4, 15), month, tz) == "Week 45 · Nov 2"
+    assert _rollup_item_stamp(ms(2026, 10, 29, 14), october, tz) == "Week 44 · Oct 26"
+    assert _rollup_item_stamp(ms(2026, 11, 30), month, tz) == "Week 49 · Nov 30"
     # ...clipped to the month when the week began before it...
-    assert _rollup_item_stamp(ms(2026, 11, 1, 10, 30), month, tz, True) == "Week 44 · Nov 1"
+    assert _rollup_item_stamp(ms(2026, 11, 1, 10, 30), month, tz) == "Week 44 · Nov 1"
     # ...and in local time: Sunday evening in New York is already Monday in UTC.
-    assert _rollup_item_stamp(ms(2026, 11, 8, 20), month, tz, True) == "Week 45 · Nov 2"
+    assert _rollup_item_stamp(ms(2026, 11, 8, 20), month, tz) == "Week 45 · Nov 2"
     # A quarterly page: the local month holding the item.
-    assert _rollup_item_stamp(ms(2026, 11, 1), quarter, tz, True) == "November 2026"
-    assert _rollup_item_stamp(ms(2026, 12, 1), quarter, tz, True) == "December 2026"
-    assert _rollup_item_stamp(ms(2026, 12, 31, 19, 30), quarter, tz, True) == "December 2026"
-    # Daily items, and every page outside a narrowed scope, keep the time the item carries.
+    assert _rollup_item_stamp(ms(2026, 11, 1), quarter, tz) == "November 2026"
+    assert _rollup_item_stamp(ms(2026, 12, 1), quarter, tz) == "December 2026"
+    assert _rollup_item_stamp(ms(2026, 12, 31, 19, 30), quarter, tz) == "December 2026"
+    # Daily items keep the time the item carries; site pages above daily
+    # use the same date-only stamps as narrowed scopes (#1076).
     at = ms(2026, 11, 4, 14, 5)
-    assert _rollup_item_stamp(at, day, tz, True) == _local_time(at, tz)
-    for period in (week, month, quarter):
-        assert _rollup_item_stamp(at, period, tz, False) == _local_time(at, tz)
+    assert _rollup_item_stamp(at, day, tz) == _local_time(at, tz)
 
 
 def test_week_level_labels_east_of_utc_use_the_local_calendar() -> None:
@@ -395,6 +394,6 @@ def test_week_level_labels_east_of_utc_use_the_local_calendar() -> None:
 
     # Each of these Tokyo times is still the previous day in UTC: Nov 1 00:00 and 01:00 JST are
     # October 31, and Nov 2 00:00 JST is Sunday Nov 1, in the previous ISO week.
-    assert _rollup_item_stamp(_ms(zone, 2026, 11, 1), quarter, tz, True) == "November 2026"
-    assert _rollup_item_stamp(_ms(zone, 2026, 11, 2), month, tz, True) == "Week 45 · Nov 2"
-    assert _rollup_item_stamp(_ms(zone, 2026, 11, 1, 1), month, tz, True) == "Week 44 · Nov 1"
+    assert _rollup_item_stamp(_ms(zone, 2026, 11, 1), quarter, tz) == "November 2026"
+    assert _rollup_item_stamp(_ms(zone, 2026, 11, 2), month, tz) == "Week 45 · Nov 2"
+    assert _rollup_item_stamp(_ms(zone, 2026, 11, 1, 1), month, tz) == "Week 44 · Nov 1"

@@ -2552,7 +2552,6 @@ fn write_scoped_rollup_markdown(
                 &stats,
                 audience,
                 Some(crate::agent_scope::COORDINATOR_SCOPE_NOTE),
-                true,
             )?,
         )? {
             changed += 1;

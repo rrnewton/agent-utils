@@ -197,24 +197,46 @@ fn bullet_line(at_ms: i64, text: &str, tz: &str) -> Result<String, String> {
 }
 
 /// Rollup kinds whose inputs are whole days or longer: a work item's time
-/// of day there is invented, so opted-in pages give the local date instead.
+/// of day there is invented, so every page gives the local date instead.
 const DATE_ONLY_ROLLUP_KINDS: [&str; 3] = ["weekly", "monthly", "quarterly"];
 
 fn rollup_item_stamp(
     at_ms: i64,
     period: &Period,
     display_timezone: &str,
-    date_only: bool,
 ) -> Result<String, String> {
-    if !date_only || !DATE_ONLY_ROLLUP_KINDS.contains(&period.kind.as_str()) {
+    if !DATE_ONLY_ROLLUP_KINDS.contains(&period.kind.as_str()) {
         return local_time(at_ms, display_timezone);
     }
-    use chrono::TimeZone as _;
+    use chrono::{Datelike as _, TimeZone as _};
     let zone = display_timezone
         .parse::<chrono_tz::Tz>()
         .map_err(|_| format!("No time zone found with key {display_timezone}"))?;
-    let utc = chrono::Utc.timestamp_millis_opt(at_ms).single().unwrap();
-    Ok(utc.with_timezone(&zone).format("%Y-%m-%d %a").to_string())
+    let local = |ms: i64| {
+        chrono::Utc
+            .timestamp_millis_opt(ms)
+            .single()
+            .unwrap()
+            .with_timezone(&zone)
+    };
+    let at = local(at_ms);
+    Ok(match period.kind.as_str() {
+        "weekly" => at.format("%Y-%m-%d %a").to_string(),
+        "quarterly" => at.format("%B %Y").to_string(),
+        _ => {
+            let day = at.date_naive();
+            let period_start = local(period.start_ms).date_naive();
+            let first = (day
+                - chrono::Duration::days(i64::from(day.weekday().num_days_from_monday())))
+            .max(period_start);
+            format!(
+                "Week {} · {} {}",
+                day.iso_week().week(),
+                first.format("%b"),
+                first.day()
+            )
+        }
+    })
 }
 
 fn rstrip(text: &str) -> String {
@@ -570,12 +592,12 @@ fn rollup_markdown(
     stats: &PhaseStats,
     audience: &str,
 ) -> Result<String, String> {
-    rollup_markdown_scoped(team, period, summary, stats, audience, None, false)
+    rollup_markdown_scoped(team, period, summary, stats, audience, None)
 }
 
 /// One calendar rollup page; *scope_note*, when given, labels a narrowed
-/// agent scope. With *date_only_above_daily*, a weekly or longer page
-/// stamps its items with the local date only.
+/// agent scope. A weekly or longer page stamps its items with the
+/// local date only (#1076).
 pub(crate) fn rollup_markdown_scoped(
     team: &TeamData,
     period: &Period,
@@ -583,7 +605,6 @@ pub(crate) fn rollup_markdown_scoped(
     stats: &PhaseStats,
     audience: &str,
     scope_note: Option<&str>,
-    date_only_above_daily: bool,
 ) -> Result<String, String> {
     let tz = &team.display_timezone;
     let mut lines: Vec<String> = vec![format!(
@@ -612,7 +633,7 @@ pub(crate) fn rollup_markdown_scoped(
                 .map(|item| {
                     Ok(format!(
                         "- **{}** — {}",
-                        rollup_item_stamp(item.at_ms, period, tz, date_only_above_daily)?,
+                        rollup_item_stamp(item.at_ms, period, tz)?,
                         item.text
                     ))
                 })
@@ -2499,4 +2520,51 @@ pub fn render_archive(archive: &Path, inputs: RenderInputs) -> Result<BuildRepor
             (report.compressed_bytes + report.index_bytes) as i64
         }),
     })
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    fn period(kind: &str, start_ms: i64) -> Period {
+        Period {
+            kind: kind.into(),
+            key: kind.into(),
+            label: kind.into(),
+            start_ms,
+            end_ms: start_ms + 1,
+            relative_path: String::new(),
+            partial: false,
+        }
+    }
+
+    #[test]
+    fn above_daily_stamps_match_python() {
+        use chrono::TimeZone as _;
+        let zone: chrono_tz::Tz = "America/New_York".parse().expect("zone");
+        let ms = |m: u32, d: u32| {
+            zone.with_ymd_and_hms(2026, m, d, 0, 0, 0)
+                .single()
+                .expect("time")
+                .timestamp_millis()
+        };
+        let tz = "America/New_York";
+        assert_eq!(
+            rollup_item_stamp(ms(11, 4), &period("weekly", ms(11, 2)), tz).expect("stamp"),
+            "2026-11-04 Wed"
+        );
+        assert_eq!(
+            rollup_item_stamp(ms(11, 4), &period("monthly", ms(11, 1)), tz).expect("stamp"),
+            "Week 45 · Nov 2"
+        );
+        assert_eq!(
+            rollup_item_stamp(ms(11, 1), &period("quarterly", ms(10, 1)), tz).expect("stamp"),
+            "November 2026"
+        );
+        assert!(
+            rollup_item_stamp(ms(11, 4), &period("daily", ms(11, 4)), tz)
+                .expect("stamp")
+                .contains("00:00:00")
+        );
+    }
 }

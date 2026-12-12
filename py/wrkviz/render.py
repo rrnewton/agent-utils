@@ -181,13 +181,12 @@ def _phase_markdown(
 
 #: Rollup kinds whose inputs are whole days or longer. A work item in one of them is anchored at
 #: the start of the lower period it came from (the model sees each input tagged with that start),
-#: so a time of day there is invented. Pages that opt in give the local date instead; the site's
-#: own pages keep their established format, which the other edition renders identically.
+#: so a time of day there is invented. Every page gives the local date instead (#1076).
 _DATE_ONLY_ROLLUP_KINDS = frozenset({"weekly", "monthly", "quarterly"})
 
 
 def _rollup_item_stamp(
-    at_ms: int, period: Period, display_timezone: str, date_only: bool
+    at_ms: int, period: Period, display_timezone: str
 ) -> str:
     """Label a rollup item by the local day, week or month holding it, not by a time of day.
 
@@ -197,7 +196,7 @@ def _rollup_item_stamp(
     Nov 2``); a quarterly page gives the month (``November 2026``).
     """
 
-    if not date_only or period.kind not in _DATE_ONLY_ROLLUP_KINDS:
+    if period.kind not in _DATE_ONLY_ROLLUP_KINDS:
         return _local_time(at_ms, display_timezone)
     zone = ZoneInfo(display_timezone)
     local = datetime.fromtimestamp(at_ms / 1000, tz=timezone.utc).astimezone(zone)
@@ -220,12 +219,10 @@ def rollup_markdown(
     stats: PhaseStats,
     audience: str,
     scope_note: str | None = None,
-    *,
-    date_only_above_daily: bool = False,
 ) -> str:
     """One calendar rollup page; *scope_note*, when given, labels a narrowed agent scope.
 
-    With *date_only_above_daily*, a weekly or longer page labels its items by the local day, week
+    A weekly or longer page labels its items by the local day, week
     or month holding them (see :func:`_rollup_item_stamp`), since their times are normally
     input-period starts rather than when the work happened.
     """
@@ -242,7 +239,7 @@ def rollup_markdown(
     ]
     if summary.work_summary:
         lines.extend(
-            f"- **{_rollup_item_stamp(item.at_ms, period, team.display_timezone, date_only_above_daily)}**"
+            f"- **{_rollup_item_stamp(item.at_ms, period, team.display_timezone)}**"
             f" — {item.text}"
             for item in summary.work_summary
         )

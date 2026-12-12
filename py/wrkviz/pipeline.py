@@ -4895,7 +4895,6 @@ def _write_scoped_rollup_markdown(
                     stats,
                     audience,
                     COORDINATOR_SCOPE_NOTE,
-                    date_only_above_daily=True,
                 ),
             )
         )
