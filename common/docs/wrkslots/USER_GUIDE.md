@@ -284,8 +284,8 @@ A per-slot disk image has no composition with the root: image state stays in the
 directory, while the root is meant to be another filesystem, so `create` of a validate slot with
 the image representation (flagged or configured) and `image convert` in either direction for a row
 recorded under the root refuse by name — `validate_root cannot combine with a per-slot image; no
-composition is defined` — before any journal or mutation. A legacy validate row, which records no
-root, and agent slots keep their images; any other conversion whose slot parent and image tree are
+composition is defined` — before any journal or mutation. A validate row that records no root,
+and agent slots keep their images; any other conversion whose slot parent and image tree are
 on different filesystems or mounts likewise refuses before mutating, rather than failing its closing
 rename. The disk floors judge the filesystem a new slot will live on, so a validate create under the
 root is refused or admitted by that filesystem's free space, not the project's (audit's disk row

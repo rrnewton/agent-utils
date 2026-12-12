@@ -191,7 +191,7 @@ def candidate_record_pairs(
 ) -> list[tuple[AgentRecord, AgentRecord]]:
     """Each pending revive's (old, staged) generations, digest-checked.
 
-    Identity claims pass ``registry_scan`` (#2731), so a Rust tmux or
+    Identity claims pass ``registry_scan`` (#2731), so a tmux or
     nested-tmux journal binds its sessions and pane instead of
     breaking the scan. Revive itself never does: this edition drives
     Herdr only, and its ordinary loader still refuses those rows.
