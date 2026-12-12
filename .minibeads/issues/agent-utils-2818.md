@@ -56,3 +56,13 @@ enumerated: the result lists `bridges/` entries discovery could not inspect as u
 (also on standard error) and states that unregistered bridges were not checked. Notices
 post as `[agentctl chat bridge] NOTICE` through the central flush. Unverified: no live
 bridge or registry was touched; tests and the identity differential use scratch state only.
+
+[spacecraft-preview] Review fix, superseding the matching sentence above: a nonempty
+generation token is a binding's identity, so rename owns current/former-token rows and
+legacy empty-token rows naming OLD, never another generation naming OLD. One registry
+`.chat-binding.lock` serialises binds, the dead sweep, and both renames (chat-binding,
+then sorted names, identity, queue/pane, then one bridge state lock); a crashed rename's
+journal defers binds and sweep endings. Journals carry a chosen action even when empty,
+explicit scope, and exact scanned rows; notices are durable on their row, so chained and
+crashed renames notice only their own row. Skipped registry/index bridges are unchecked,
+and `{}` is corrupt in both editions.

@@ -888,12 +888,30 @@ struct RenameJournal {
     /// the rename starts, so a rerun finishes the same binding step.
     bindings_action: Option<String>,
     /// The bridge state directories the binding scan checked, as
-    /// canonical paths; written with `bindings_action`.
+    /// canonical paths; written with a binding action or an explicit
+    /// `--bridge-state`, so a rerun reports the same scope.
     binding_bridges: Vec<String>,
     /// Bridge state directories the binding scan could not check,
-    /// reported prominently in the result; written with
-    /// `bindings_action`.
+    /// reported prominently in the result; written with the scope.
     bindings_unchecked: Vec<String>,
+    /// Whether the journal carries that scope at all. A plain rename
+    /// (no flag, no explicit bridge) writes no binding key, so its
+    /// journal stays byte-identical to one both editions wrote before
+    /// the guard; its fresh completion uses the scan still in hand.
+    binding_scope: bool,
+    /// The exact bindings the scan matched, written with an action:
+    /// completion acts on those rows only, so a chained rename never
+    /// re-notices an earlier rename's row and a crash rerun still
+    /// knows its rows after their names or states changed. `None` on
+    /// a journal written before targets were recorded.
+    binding_targets: Option<Vec<JournalBindingTarget>>,
+}
+
+/// One scanned binding in a rename journal, with its bridge.
+#[derive(Clone, Debug, PartialEq)]
+struct JournalBindingTarget {
+    bridge: String,
+    target: crate::chat_runtime::RenameBindingTarget,
 }
 
 impl RenameJournal {
@@ -964,6 +982,38 @@ impl RenameJournal {
         };
         let binding_bridges = path_list("binding_bridges")?;
         let bindings_unchecked = path_list("bindings_unchecked")?;
+        let binding_scope = object.contains_key("binding_bridges");
+        let binding_targets = match object.get("binding_targets") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .map(|item| {
+                        let row = item.as_object().ok_or_else(invalid)?;
+                        let word = |key: &str| {
+                            row.get(key)
+                                .and_then(Value::as_str)
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_owned)
+                                .ok_or_else(invalid)
+                        };
+                        Ok(JournalBindingTarget {
+                            bridge: word("bridge")?,
+                            target: crate::chat_runtime::RenameBindingTarget {
+                                channel_id: word("channel_id")?,
+                                thread_id: word("thread_id")?,
+                                root_message_id: word("root_message_id")?,
+                                opened_at_millis: row
+                                    .get("opened_at_millis")
+                                    .and_then(Value::as_u64)
+                                    .ok_or_else(invalid)?,
+                            },
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            Some(_) => return Err(invalid()),
+        };
         if text("schema") != Some(RENAME_JOURNAL_SCHEMA)
             || path.file_name().and_then(|name| name.to_str()) != Some(&format!("{token}.json"))
             || token.is_empty()
@@ -996,6 +1046,8 @@ impl RenameJournal {
             bindings_action,
             binding_bridges,
             bindings_unchecked,
+            binding_scope,
+            binding_targets,
         })
     }
 
@@ -1003,7 +1055,7 @@ impl RenameJournal {
         // `keep_alias_until` appears only when a rename keeps the old name,
         // so a plain rename's journal is byte-for-byte the document both
         // editions have always written. The binding keys appear only
-        // when a binding action was chosen, on the same terms.
+        // when an action was chosen or a bridge was named explicitly.
         let mut document = json!({
             "schema": RENAME_JOURNAL_SCHEMA,
             "token": self.token,
@@ -1022,8 +1074,22 @@ impl RenameJournal {
         }
         if let Some(action) = &self.bindings_action {
             document["bindings_action"] = json!(action);
+        }
+        if self.binding_scope {
             document["binding_bridges"] = json!(self.binding_bridges);
             document["bindings_unchecked"] = json!(self.bindings_unchecked);
+        }
+        if let Some(targets) = &self.binding_targets {
+            document["binding_targets"] = json!(targets
+                .iter()
+                .map(|row| json!({
+                    "bridge": row.bridge,
+                    "channel_id": row.target.channel_id,
+                    "thread_id": row.target.thread_id,
+                    "root_message_id": row.target.root_message_id,
+                    "opened_at_millis": row.target.opened_at_millis,
+                }))
+                .collect::<Vec<_>>());
         }
         document
     }
@@ -1031,6 +1097,108 @@ impl RenameJournal {
     fn names(&self, candidates: &[&str]) -> bool {
         candidates.contains(&self.old.as_str()) || candidates.contains(&self.new.as_str())
     }
+}
+
+/// Hold the registry's chat-binding lock (#2818
+/// agentctl-rename-binding-guard, #2839 agentctl-bind-guard), the
+/// one lock that serialises creating a chat binding against a
+/// rename in either edition. A registry-wide lock, not a name lock:
+/// one admission batch can bind several agents (a mention bind's
+/// target is known only inside the batch), and a bridge rename did
+/// not scan must still exclude it, so per-name locks would need a
+/// sorted set known before the batch starts.
+///
+/// Lock order, everywhere: this lock first; then, in a rename only,
+/// the sorted agent name locks, the identity lock, and the queue
+/// and pane locks; then one bridge state lock at a time. Binds take
+/// this lock and then their bridge's state lock and no name lock;
+/// the dead-binding sweep does the same; delivery takes a name lock
+/// and no bridge or chat-binding lock inside it. No path takes them
+/// in the other order, and no path holds two bridge state locks, so
+/// the order cannot cycle. A crashed rename holds no flock, so the
+/// journal gate below covers that window: no new binding and no
+/// dead-binding ending while a rename journal stands.
+pub(crate) fn chat_binding_lock(registry: &Path) -> Result<agent_queue::fsio::HeldLock> {
+    agent::create_private_directory(registry, "agent registry", true, true)?;
+    let path = registry.join(".chat-binding.lock");
+    let file = agent::open_private_lock(&path, "chat binding lock")?;
+    agent_queue::fsio::lock_exclusive_blocking(file, &path, "chat binding lock")
+        .map_err(|error| fail(error.to_string()))
+}
+
+/// Read every pending rename journal in `registry`; an unreadable
+/// one refuses.
+fn rename_journals_at(registry: &Path) -> Result<Vec<RenameJournal>> {
+    let directory = registry.join(".renames");
+    if !directory.exists() {
+        return Ok(Vec::new());
+    }
+    agent::validate_private_directory(&directory, "rename journal directory", false)?;
+    let mut paths = fs::read_dir(&directory)
+        .map_err(|error| fail(error.to_string()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| fail(error.to_string()))?;
+    paths.sort();
+    let mut journals = Vec::new();
+    for path in paths {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if file_name.starts_with('.') {
+            continue; // an atomic writer's temporary file
+        }
+        if file_name == agent_queue::registry::RENAMES_TRIPWIRE {
+            continue; // stops builds older than registry layout 2, not this one
+        }
+        if !file_name.ends_with(".json") {
+            return Err(fail(format!(
+                "unexpected entry in rename journal directory: {}",
+                agent_queue::error::display_path(&path)
+            )));
+        }
+        let value = agent::read_private_json(&path)?;
+        journals.push(RenameJournal::parse(&value, &path)?);
+    }
+    Ok(journals)
+}
+
+/// One pending rename, as binding paths need it: its two names.
+pub(crate) struct PendingRename {
+    /// Name the rename leaves.
+    pub old: String,
+    /// Name the rename takes.
+    pub new: String,
+}
+
+/// Every rename journal standing in `registry`; an unreadable one
+/// refuses, as a rename's own reading does.
+pub(crate) fn pending_renames(registry: &Path) -> Result<Vec<PendingRename>> {
+    Ok(rename_journals_at(registry)?
+        .into_iter()
+        .map(|journal| PendingRename {
+            old: journal.old,
+            new: journal.new,
+        })
+        .collect())
+}
+
+/// Refuse a chat-binding change while a rename journal stands.
+/// Registry-wide, like the lock: the renamed record may be
+/// unreadable in its old directory, a mention bind's candidates are
+/// read from that registry, and a binding's former token or earlier
+/// name need not appear in the journal, so no narrower test proves
+/// a bind or an ending is unrelated. The rerun is exact and short.
+pub(crate) fn refuse_pending_rename_for_bindings(registry: &Path) -> Result<()> {
+    if let Some(journal) = pending_renames(registry)?.first() {
+        return Err(fail(format!(
+            "rename of '{}' to '{}' is incomplete; rerun `agentctl rename {} {}` \
+             before changing chat bindings",
+            journal.old, journal.new, journal.old, journal.new
+        )));
+    }
+    Ok(())
 }
 
 /// What a rename does with the agent's active chat bindings (#2818
@@ -10481,39 +10649,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Read every pending rename journal; an unreadable one refuses.
     fn rename_journals(&self) -> Result<Vec<RenameJournal>> {
-        let directory = self.renames_directory();
-        if !directory.exists() {
-            return Ok(Vec::new());
-        }
-        agent::validate_private_directory(&directory, "rename journal directory", false)?;
-        let mut paths = fs::read_dir(&directory)
-            .map_err(|error| fail(error.to_string()))?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|error| fail(error.to_string()))?;
-        paths.sort();
-        let mut journals = Vec::new();
-        for path in paths {
-            let file_name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if file_name.starts_with('.') {
-                continue; // an atomic writer's temporary file
-            }
-            if file_name == agent_queue::registry::RENAMES_TRIPWIRE {
-                continue; // stops builds older than registry layout 2, not this one
-            }
-            if !file_name.ends_with(".json") {
-                return Err(fail(format!(
-                    "unexpected entry in rename journal directory: {}",
-                    agent_queue::error::display_path(&path)
-                )));
-            }
-            let value = agent::read_private_json(&path)?;
-            journals.push(RenameJournal::parse(&value, &path)?);
-        }
-        Ok(journals)
+        rename_journals_at(&self.registry)
     }
 
     /// Why `agent_name`'s generation is unsure now, so its queued prompts are held untyped
@@ -11646,16 +11782,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// `name`/`tokens` (#2818 agentctl-rename-binding-guard): bridges
     /// registered for discovery in this registry, plus `explicit`
     /// state directories. A bridge whose bindings cannot be read
-    /// refuses the scan; a `bridges/` entry discovery cannot inspect
-    /// is reported unchecked, never as empty.
+    /// refuses the scan; a registered bridge discovery cannot inspect
+    /// (a `bridges/` entry or an index entry naming this registry) is
+    /// reported unchecked, never as empty.
     fn scan_chat_bindings(
         &self,
         name: &str,
         tokens: &[String],
         explicit: &[PathBuf],
     ) -> Result<BindingScan> {
-        let registry_canonical =
-            fs::canonicalize(&self.registry).unwrap_or_else(|_| self.registry.clone());
+        let discovery = crate::chat_lookup::discovery_for_registry(&self.registry);
         let mut bridges: Vec<PathBuf> = Vec::new();
         let push_bridge = |path: PathBuf, bridges: &mut Vec<PathBuf>| {
             let canonical = fs::canonicalize(&path).unwrap_or(path);
@@ -11663,12 +11799,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 bridges.push(canonical);
             }
         };
-        for candidate in crate::chat_lookup::candidates(&self.registry) {
-            if fs::canonicalize(&candidate.registry).unwrap_or_else(|_| candidate.registry.clone())
-                == registry_canonical
-            {
-                push_bridge(candidate.state, &mut bridges);
-            }
+        for candidate in discovery.candidates {
+            push_bridge(candidate.state, &mut bridges);
         }
         for state in explicit {
             let canonical = fs::canonicalize(state).map_err(|error| {
@@ -11679,40 +11811,57 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             })?;
             push_bridge(canonical, &mut bridges);
         }
-        let mut unchecked: Vec<PathBuf> = Vec::new();
-        if let Ok(listing) = fs::read_dir(self.registry.join(crate::chat_lookup::BRIDGES)) {
-            let mut entries: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
-            entries.sort();
-            for entry in entries {
-                let canonical = fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
-                if !bridges.contains(&canonical) {
-                    unchecked.push(entry);
-                }
-            }
-        }
+        let unchecked = discovery
+            .unchecked
+            .into_iter()
+            .filter(|entry| {
+                !bridges.contains(&fs::canonicalize(entry).unwrap_or_else(|_| entry.clone()))
+            })
+            .collect();
+        let matched = Self::read_rename_bindings(&bridges, &[name], tokens)?;
+        Ok(BindingScan {
+            bridges,
+            unchecked,
+            matched,
+        })
+    }
+
+    /// The active rename-owned bindings in exactly `bridges`, each
+    /// read under that bridge's state lock alone. A bridge that cannot
+    /// be inspected or read refuses, naming it.
+    fn read_rename_bindings(
+        bridges: &[PathBuf],
+        names: &[&str],
+        tokens: &[String],
+    ) -> Result<Vec<(PathBuf, crate::chat_runtime::bang::ThreadBinding)>> {
         let mut matched = Vec::new();
-        for bridge in &bridges {
+        for bridge in bridges {
             let state = crate::chat_runtime::BridgeState::inspect(bridge).map_err(|error| {
                 refused(format!(
                     "rename refused: cannot read chat bindings in {}: {error}",
                     bridge.display()
                 ))
             })?;
-            let bindings = state.thread_bindings().map_err(|error| {
+            let bindings = (|| {
+                let _state_lock = state.lock_state()?;
+                state.thread_bindings()
+            })()
+            .map_err(|error| {
                 refused(format!(
                     "rename refused: cannot read chat bindings in {}: {error}",
                     bridge.join("thread-bindings.json").display()
                 ))
             })?;
-            for binding in crate::chat_runtime::blocking_bindings(&bindings, name, tokens) {
+            for binding in bindings.into_iter().filter(|binding| {
+                binding.is_active()
+                    && names.iter().any(|name| {
+                        crate::chat_runtime::rename_binding_matches(binding, name, tokens)
+                    })
+            }) {
                 matched.push((bridge.clone(), binding));
             }
         }
-        Ok(BindingScan {
-            bridges,
-            unchecked,
-            matched,
-        })
+        Ok(matched)
     }
 
     fn rename_record(
@@ -11729,6 +11878,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if old == new {
             return Err(fail("rename needs two different names"));
         }
+        // The chat-binding lock first, before the sorted name locks:
+        // the one order binds, the sweep, and both editions' renames
+        // share (see `chat_binding_lock`). It stands from the binding
+        // scan through completion, so no bind can land unscanned.
+        let _binding_lock = chat_binding_lock(&self.registry)?;
         let (first, second) = if old < new { (old, new) } else { (new, old) };
         let _first = self.lock(first)?;
         let _second = self.lock(second)?;
@@ -11763,7 +11917,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     found.old, found.new, found.old, found.new, flag
                 )));
             }
-            return self.finish_rename(found, true);
+            return self.finish_rename(found, true, bridge_states);
         }
         // Renaming through an alias would move the wrong record: name the
         // agent itself. A live alias on the new name likewise refuses, as a
@@ -11820,11 +11974,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if !scan.matched.is_empty() && bindings == RenameBindings::Refuse {
             return Err(refused(rename_bindings_refusal(old, new, &scan)));
         }
-        let bindings_action = if scan.matched.is_empty() {
-            None
-        } else {
-            bindings.journal_action()
-        };
+        // A chosen action is journalled even when nothing matched,
+        // with its scope and exact rows: a crash rerun must report the
+        // bridges this rename checked, explicit ones included, not
+        // rediscover a different set. Only a plain rename writes no
+        // binding key.
+        let bindings_action = bindings.journal_action();
+        let binding_scope = bindings_action.is_some() || !bridge_states.is_empty();
         let started_at = unix_seconds();
         let journal = RenameJournal {
             token: record.token.clone(),
@@ -11839,7 +11995,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             started_at,
             keep_alias_until: keep_alias_seconds.map(|seconds| started_at + seconds),
             bindings_action: bindings_action.map(|action| action.as_str().to_owned()),
-            binding_bridges: if bindings_action.is_some() {
+            binding_bridges: if binding_scope {
                 scan.bridges
                     .iter()
                     .map(|path| path.display().to_string())
@@ -11847,7 +12003,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             } else {
                 Vec::new()
             },
-            bindings_unchecked: if bindings_action.is_some() {
+            bindings_unchecked: if binding_scope {
                 scan.unchecked
                     .iter()
                     .map(|path| path.display().to_string())
@@ -11855,6 +12011,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             } else {
                 Vec::new()
             },
+            binding_scope,
+            binding_targets: bindings_action.map(|_| {
+                scan.matched
+                    .iter()
+                    .map(|(bridge, binding)| JournalBindingTarget {
+                        bridge: bridge.display().to_string(),
+                        target: crate::chat_runtime::RenameBindingTarget::of(binding),
+                    })
+                    .collect()
+            }),
         };
         let _queue_locks = self.queue_locks(old)?;
         let _pane_lock = self.pane_lock(&pane)?;
@@ -11884,11 +12050,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
         }
         self.write_rename_journal(&journal)?;
-        self.complete_rename(&journal, old, record, false)
+        self.complete_rename(&journal, old, record, false, Some(&scan), bridge_states)
     }
 
     /// Complete a journalled rename after a crash, refusing any state it did not create.
-    fn finish_rename(&self, journal: &RenameJournal, recovered: bool) -> Result<Value> {
+    fn finish_rename(
+        &self,
+        journal: &RenameJournal,
+        recovered: bool,
+        bridge_states: &[PathBuf],
+    ) -> Result<Value> {
         let old_exists = fs::symlink_metadata(self.directory(&journal.old)?).is_ok();
         let new_exists = fs::symlink_metadata(self.directory(&journal.new)?).is_ok();
         if old_exists == new_exists {
@@ -11931,7 +12102,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         record.validate_loaded(&path, raw_name)?;
         let _queue_locks = self.queue_locks(current)?;
         let _pane_lock = self.pane_lock(&journal.pane_id)?;
-        self.complete_rename(journal, current, record, recovered)
+        self.complete_rename(journal, current, record, recovered, None, bridge_states)
     }
 
     /// Run the remaining rename steps; every step checks its own state first.
@@ -11941,6 +12112,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         current: &str,
         mut record: AgentRecord,
         recovered: bool,
+        fresh_scan: Option<&BindingScan>,
+        bridge_states: &[PathBuf],
     ) -> Result<Value> {
         let (old, new) = (journal.old.as_str(), journal.new.as_str());
         let (pane, tab) = (journal.pane_id.as_str(), journal.tab_id.as_str());
@@ -12080,8 +12253,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // inside the journal, after the directory move: a failure
         // leaves the journal in place and the rerun finishes it, and
         // the token-keyed rewrite makes that finish idempotent.
-        let (chat_bindings, chat_bindings_unchecked, bridges_checked) =
-            self.complete_rename_bindings(journal, &Self::binding_tokens(&record))?;
+        let (chat_bindings, chat_bindings_unchecked, bridges_checked) = self
+            .complete_rename_bindings(
+                journal,
+                &Self::binding_tokens(&record),
+                fresh_scan,
+                bridge_states,
+            )?;
         self.remove_rename_journal(journal)?;
         let mut result = json!({
             "name": new,
@@ -12110,15 +12288,21 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     /// The binding step of a completing rename (#2818
-    /// agentctl-rename-binding-guard): apply the journal's action in
-    /// each scanned bridge, or — with no action journalled — rescan
-    /// so the result reports the checked scope, any bindings that
-    /// appeared during the rename, and the unchecked bridges
-    /// prominently. Returns `(chat_bindings, unchecked, checked)`.
+    /// agentctl-rename-binding-guard): apply the journal's action to
+    /// its exact scanned rows in each scanned bridge, or — with no
+    /// action — rescan exactly the scope this rename checked (the
+    /// journal's, else the fresh scan still in hand, else discovery
+    /// plus any bridge the rerun names), so the result reports that
+    /// scope, any bindings that appeared during the rename, and the
+    /// unchecked bridges prominently. Explicit bridges never vanish
+    /// from a no-action completion. Returns
+    /// `(chat_bindings, unchecked, checked)`.
     fn complete_rename_bindings(
         &self,
         journal: &RenameJournal,
         tokens: &[String],
+        fresh_scan: Option<&BindingScan>,
+        bridge_states: &[PathBuf],
     ) -> Result<(Value, Vec<String>, usize)> {
         let (old, new) = (journal.old.as_str(), journal.new.as_str());
         if let Some(action) = journal
@@ -12136,8 +12320,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         ))
                     },
                 )?;
+                let targets = journal.binding_targets.as_ref().map(|targets| {
+                    targets
+                        .iter()
+                        .filter(|row| &row.bridge == bridge)
+                        .map(|row| row.target.clone())
+                        .collect::<Vec<_>>()
+                });
                 let affected = state
-                    .apply_rename_bindings(tokens, old, new, action)
+                    .apply_rename_bindings(
+                        tokens,
+                        old,
+                        new,
+                        action,
+                        &journal.journal_id,
+                        targets.as_deref(),
+                    )
                     .map_err(|error| {
                         fail(format!(
                             "rename incomplete: cannot apply chat bindings in {bridge}: \
@@ -12152,10 +12350,45 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 journal.binding_bridges.len(),
             ));
         }
-        match self.scan_chat_bindings(new, tokens, &[]) {
-            Ok(scan) => {
-                let late: Vec<String> = scan
-                    .matched
+        let scoped = if journal.binding_scope {
+            Some((
+                journal
+                    .binding_bridges
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
+                journal.bindings_unchecked.clone(),
+            ))
+        } else {
+            fresh_scan.map(|scan| {
+                (
+                    scan.bridges.clone(),
+                    scan.unchecked
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect(),
+                )
+            })
+        };
+        let rescanned = match scoped {
+            Some((bridges, unchecked)) => Self::read_rename_bindings(&bridges, &[old, new], tokens)
+                .map(|matched| (matched, unchecked, bridges.len())),
+            None => self
+                .scan_chat_bindings(new, tokens, bridge_states)
+                .and_then(|scan| {
+                    let checked = scan.bridges.len();
+                    let unchecked = scan
+                        .unchecked
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect();
+                    Self::read_rename_bindings(&scan.bridges, &[old, new], tokens)
+                        .map(|matched| (matched, unchecked, checked))
+                }),
+        };
+        match rescanned {
+            Ok((matched, unchecked, checked)) => {
+                let late: Vec<String> = matched
                     .iter()
                     .map(|(_, binding)| binding.thread_id.clone())
                     .collect();
@@ -12163,14 +12396,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 if !late.is_empty() {
                     chat_bindings["late_threads"] = json!(late);
                 }
-                Ok((
-                    chat_bindings,
-                    scan.unchecked
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect(),
-                    scan.bridges.len(),
-                ))
+                Ok((chat_bindings, unchecked, checked))
             }
             Err(error) => Ok((
                 json!({"action": "none", "threads": []}),

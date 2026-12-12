@@ -43,8 +43,9 @@ URGENT_ROUTE = "agentctl --urgent"
 SEPARATOR = " · "
 
 #: Harness programs whose process, found among the caller's ancestors, names an unregistered
-#: agent as the sender.
-_HARNESSES = ("claude", "codex", "muse")
+#: agent as the sender. Every supported pane harness, ``agy`` included: an ancestor this
+#: list misses could pass an owner-terminal proof.
+_HARNESSES = ("claude", "codex", "muse", "agy")
 _AGENT_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _RESERVED = ("archive", "agents", "locks", "bridges")
 _FIELD_KEY = re.compile(r"[a-z-]+")

@@ -339,20 +339,47 @@ pub fn candidates(registry: &Path) -> Vec<Candidate> {
 /// [`candidates`] with the index directory given, so tests need not move
 /// the process environment.
 fn candidates_with_index(registry: &Path, index: Option<&Path>) -> Vec<Candidate> {
+    discovery_with_index(registry, index).0
+}
+
+/// One registered bridge discovery could not inspect, with the
+/// registry its registration names.
+struct SkippedBridge {
+    state: PathBuf,
+    registry: PathBuf,
+}
+
+/// Discovery with its skipped bridges kept: a `bridges/` entry or a
+/// valid index entry whose state cannot be canonicalised or inspected
+/// is skipped, never silently dropped, so a caller that must report
+/// what it did not check (a rename's binding scan, #2818
+/// agentctl-rename-binding-guard) can name it. Each state appears
+/// once, found or skipped, by canonical path when it has one.
+fn discovery_with_index(
+    registry: &Path,
+    index: Option<&Path>,
+) -> (Vec<Candidate>, Vec<SkippedBridge>) {
     let mut found: Vec<Candidate> = Vec::new();
+    let mut skipped: Vec<SkippedBridge> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
     let mut add = |state: PathBuf, registry: PathBuf, source: &'static str| {
-        let Ok(state) = fs::canonicalize(&state) else {
-            return;
-        };
-        if found.iter().any(|candidate| candidate.state == state) {
+        let canonical = fs::canonicalize(&state).ok();
+        let key = canonical.clone().unwrap_or_else(|| state.clone());
+        if seen.contains(&key) {
             return;
         }
-        let Ok(bridge) = BridgeState::inspect(&state) else {
+        seen.push(key);
+        let Some(canonical) = canonical else {
+            skipped.push(SkippedBridge { state, registry });
+            return;
+        };
+        let Ok(bridge) = BridgeState::inspect(&canonical) else {
+            skipped.push(SkippedBridge { state, registry });
             return;
         };
         let agent = bridge.config().agent_name.clone();
         found.push(Candidate {
-            state,
+            state: canonical,
             registry,
             source,
             agent,
@@ -373,7 +400,7 @@ fn candidates_with_index(registry: &Path, index: Option<&Path>) -> Vec<Candidate
             add(entry.state, entry.registry, "index");
         }
     }
-    found
+    (found, skipped)
 }
 
 /// Whether two registry paths name the same registry: canonical
@@ -392,6 +419,38 @@ fn same_registry(left: &Path, right: &Path) -> bool {
 #[must_use]
 pub fn candidates_for_registry(registry: &Path) -> Vec<Candidate> {
     serving_registry(candidates(registry), registry)
+}
+
+/// The bridges serving `registry`, with the registered bridges of
+/// this registry that discovery could not inspect (#2818
+/// agentctl-rename-binding-guard): a `bridges/` entry or an index
+/// entry naming this registry whose state is gone or unreadable is
+/// unchecked, while another registry's skipped bridge is not this
+/// registry's to report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryDiscovery {
+    /// Inspectable bridges serving the registry.
+    pub candidates: Vec<Candidate>,
+    /// Registered state directories of this registry not inspected.
+    pub unchecked: Vec<PathBuf>,
+}
+
+/// [`RegistryDiscovery`] for `registry`.
+#[must_use]
+pub fn discovery_for_registry(registry: &Path) -> RegistryDiscovery {
+    discovery_for_registry_with_index(registry, index_directory().as_deref())
+}
+
+fn discovery_for_registry_with_index(registry: &Path, index: Option<&Path>) -> RegistryDiscovery {
+    let (found, skipped) = discovery_with_index(registry, index);
+    RegistryDiscovery {
+        candidates: serving_registry(found, registry),
+        unchecked: skipped
+            .into_iter()
+            .filter(|bridge| same_registry(&bridge.registry, registry))
+            .map(|bridge| bridge.state)
+            .collect(),
+    }
 }
 
 /// The candidates in `found` that serve `registry`.
@@ -1114,6 +1173,45 @@ mod tests {
         assert!(same_registry(&alias, &own));
         assert!(!same_registry(&other, &own));
         assert_eq!(serving_registry(found, &alias).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skipped_bridges_of_this_registry_are_unchecked_never_dropped() {
+        // #2818: a bridges/ entry and an index entry naming this
+        // registry that discovery cannot inspect both stand unchecked;
+        // another registry's skipped bridge is not this one's.
+        let root =
+            std::env::temp_dir().join(format!("agentctl-lookup-skipped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let own = root.join("own/.agentctl");
+        let other = root.join("other/.agentctl");
+        let index = root.join("index");
+        fs::create_dir_all(own.join("bridges/broken")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        for (state, registry) in [
+            (root.join("own-indexed"), &own),
+            (root.join("other-indexed"), &other),
+        ] {
+            fs::create_dir_all(&state).unwrap();
+            fs::write(state.join("bridge.json"), "{}").unwrap();
+            register_in(&index, &state, registry).unwrap();
+        }
+        let discovery = discovery_for_registry_with_index(&own, Some(&index));
+        assert!(discovery.candidates.is_empty(), "{discovery:?}");
+        assert_eq!(discovery.unchecked.len(), 2, "{discovery:?}");
+        assert!(discovery
+            .unchecked
+            .iter()
+            .any(|path| path.ends_with("bridges/broken")));
+        assert!(discovery
+            .unchecked
+            .iter()
+            .any(|path| path.ends_with("own-indexed")));
+        assert!(!discovery
+            .unchecked
+            .iter()
+            .any(|path| path.ends_with("other-indexed")));
         let _ = fs::remove_dir_all(&root);
     }
 

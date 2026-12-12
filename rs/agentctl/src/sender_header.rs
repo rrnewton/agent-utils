@@ -42,8 +42,9 @@ pub const URGENT_ROUTE: &str = "agentctl --urgent";
 pub const SEPARATOR: &str = " · ";
 
 /// Harness programs whose process, found among the caller's ancestors, names an unregistered
-/// agent as the sender.
-const HARNESSES: [&str; 3] = ["claude", "codex", "muse"];
+/// agent as the sender. Every supported pane harness, `agy` included: an
+/// ancestor this list misses could pass an owner-terminal proof.
+const HARNESSES: [&str; 4] = ["claude", "codex", "muse", "agy"];
 
 /// Who sent a prompt.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -536,6 +537,8 @@ mod tests {
             (30, 20, "bash"),
             (20, 10, "claude"),
             (10, 1, "codex"),
+            (50, 45, "agentctl"),
+            (45, 1, "agy"),
         ] {
             let directory = root.join(pid.to_string());
             std::fs::create_dir_all(&directory).unwrap();
@@ -550,6 +553,8 @@ mod tests {
         // The caller itself does not count, only its ancestors.
         assert_eq!(harness_ancestor(&root, 20), Some(("codex".to_owned(), 10)));
         assert_eq!(harness_ancestor(&root, 10), None);
+        // Every supported pane harness counts, agy included (#2839).
+        assert_eq!(harness_ancestor(&root, 50), Some(("agy".to_owned(), 45)));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

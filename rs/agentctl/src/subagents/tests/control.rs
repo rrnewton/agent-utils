@@ -1342,6 +1342,7 @@ fn list_order_matches_tab_order_under_the_owner_policy() {
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: None,
+            pending_notice: None,
         }
     };
     state

@@ -616,6 +616,7 @@ fn bound_bridge(fixture: &Fixture) -> PathBuf {
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: Some("owner-bang".to_owned()),
+            pending_notice: None,
         }])
         .unwrap();
     state_dir
@@ -795,6 +796,155 @@ fn an_interrupted_binding_move_reruns_exactly_once_and_plain_journals_carry_no_b
     assert!(journal.get("binding_bridges").is_none(), "{journal}");
     assert!(journal.get("bindings_unchecked").is_none(), "{journal}");
     fixture.manager().rename("worker", "reviewer").unwrap();
+}
+
+#[test]
+fn explicit_bridges_stay_in_scope_and_corrupt_or_foreign_rows_are_honest() {
+    // #2818: a no-action crash rerun without the flag still checks
+    // the explicit bridge its journal scoped and reports a late row;
+    // a chosen action with no rows keeps its scope; `{}` refuses; a
+    // binding under another generation is not this rename's.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let explicit = fixture.root.join("explicit-bridge");
+    let state = crate::chat_runtime::BridgeState::initialize(
+        &explicit,
+        crate::chat_runtime::tests::config(),
+    )
+    .unwrap();
+    let token = record(&fixture, "worker")["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture.client.fail_rename_tab.store(true, Ordering::SeqCst);
+    fixture
+        .manager()
+        .rename_with_bindings(
+            "worker",
+            "reviewer",
+            None,
+            RenameBindings::Refuse,
+            std::slice::from_ref(&explicit),
+        )
+        .expect_err("injected crash");
+    fixture
+        .client
+        .fail_rename_tab
+        .store(false, Ordering::SeqCst);
+    let mut late = bridge_bindings(&bound_bridge(&fixture))[0].clone();
+    late.agent_token = token;
+    state.save_thread_bindings(&[late]).unwrap();
+    fs::remove_dir_all(registry(&fixture).join("bridges")).unwrap();
+    let result = fixture.manager().rename("worker", "reviewer").unwrap();
+    assert_eq!(
+        result["chat_bindings"]["late_threads"],
+        json!(["spaces/example/threads/t1"]),
+        "{result}"
+    );
+    assert!(
+        result["external_references"]
+            .as_str()
+            .unwrap()
+            .contains("checked in 1 bridge(s)"),
+        "{result}"
+    );
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let explicit = fixture.root.join("explicit-bridge");
+    crate::chat_runtime::BridgeState::initialize(&explicit, crate::chat_runtime::tests::config())
+        .unwrap();
+    fixture.client.fail_rename_tab.store(true, Ordering::SeqCst);
+    fixture
+        .manager()
+        .rename_with_bindings(
+            "worker",
+            "reviewer",
+            None,
+            RenameBindings::Move,
+            std::slice::from_ref(&explicit),
+        )
+        .expect_err("injected crash");
+    fixture
+        .client
+        .fail_rename_tab
+        .store(false, Ordering::SeqCst);
+    let result = fixture
+        .manager()
+        .rename_with_bindings("worker", "reviewer", None, RenameBindings::Move, &[])
+        .unwrap();
+    assert_eq!(result["chat_bindings"]["action"], "move");
+    assert_eq!(result["chat_bindings"]["threads"], json!([]));
+    assert!(
+        result["external_references"]
+            .as_str()
+            .unwrap()
+            .contains("checked in 1 bridge(s)"),
+        "{result}"
+    );
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let explicit = fixture.root.join("explicit-bridge");
+    crate::chat_runtime::BridgeState::initialize(&explicit, crate::chat_runtime::tests::config())
+        .unwrap();
+    fs::write(explicit.join("thread-bindings.json"), "{}").unwrap();
+    let error = fixture
+        .manager()
+        .rename_with_bindings(
+            "worker",
+            "reviewer",
+            None,
+            RenameBindings::Refuse,
+            std::slice::from_ref(&explicit),
+        )
+        .expect_err("empty document refuses");
+    assert!(
+        error.to_string().contains("bindings is not a list"),
+        "{error}"
+    );
+    assert_eq!(journal_count(&fixture), 0);
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let state_dir = bound_bridge(&fixture);
+    let mut bindings = bridge_bindings(&state_dir);
+    bindings[0].agent_token = "t-other-generation".to_owned();
+    crate::chat_runtime::BridgeState::inspect(&state_dir)
+        .unwrap()
+        .save_thread_bindings(&bindings)
+        .unwrap();
+    let result = fixture.manager().rename("worker", "reviewer").unwrap();
+    assert_eq!(result["chat_bindings"]["action"], "none");
+    assert!(
+        result["chat_bindings"].get("late_threads").is_none(),
+        "{result}"
+    );
+    assert_eq!(bridge_bindings(&state_dir)[0].agent_name, "worker");
+}
+
+#[test]
+fn rename_waits_on_the_chat_binding_lock() {
+    // #2818: a bind holding the chat-binding lock excludes the whole
+    // rename, scan included; the rename reads only after it ends.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let lock = chat_binding_lock(&registry(&fixture)).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = fixture
+                .manager()
+                .rename("worker", "reviewer")
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            sender.send(result).unwrap();
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(lock);
+        assert_eq!(receiver.recv().unwrap(), Ok(()));
+    });
+    assert!(registry(&fixture).join("agents/reviewer").exists());
 }
 
 #[test]

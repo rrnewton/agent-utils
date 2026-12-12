@@ -71,6 +71,24 @@ pub(crate) enum Bang {
     End,
 }
 
+/// One bridge notice saved with the binding change that owes it
+/// (#2818 agentctl-rename-binding-guard, #2839 agentctl-bind-guard).
+/// The binding file is replaced atomically, so a crash between that
+/// save and queueing the post cannot lose the notice: every flush
+/// regenerates the exact post from this source, and the source is
+/// cleared only after the provider accepts it. `key` names the
+/// transaction that owed it (a rename journal, or one ending), so a
+/// later rename never mistakes an earlier rename's notice for its own.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingBindingNotice {
+    /// Transaction identity, such as `rename:<journal id>`.
+    pub key: String,
+    /// Deterministic outbound operation ID of the notice post.
+    pub operation_id: String,
+    /// Exact stored notice body, before the central bridge tag.
+    pub body: String,
+}
+
 /// One Slack thread bound to an agent (#917). Stored in `thread-bindings.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ThreadBinding {
@@ -117,6 +135,12 @@ pub struct ThreadBinding {
     /// written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened_by: Option<String>,
+    /// The notice this binding's latest rename or ending still owes,
+    /// saved in the same atomic rewrite as that change. An older
+    /// reader ignores the key and an older writer drops it on rewrite,
+    /// exactly as for the replaced-notice source above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_notice: Option<PendingBindingNotice>,
 }
 
 /// Whether `body` is a #2713 replaced-thread notice (the one post a
@@ -1763,6 +1787,7 @@ mod tests {
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: None,
+            pending_notice: None,
         };
         state
             .save_thread_bindings(&[

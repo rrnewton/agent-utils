@@ -350,7 +350,7 @@ files stay easy to find however many agents have come and gone (layout 2):
 ```text
 REGISTRY/
   profiles.json  settings.json  coordinator.json  restore.json  landing-queue.json
-  .identity.lock  .coordinator.lock  .restore.lock
+  .identity.lock  .coordinator.lock  .restore.lock  .chat-binding.lock
   agents/NAME/           one directory per active agent: agent.json, queue/, logs
   agents/agent.json      the layout tripwire; not an agent
   locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock,
@@ -1017,7 +1017,7 @@ names one:
 1. the registered agent whose pinned harness is the nearest ancestor of the
    `agentctl` process (its registry identity);
 2. `$AGENTCTL_AGENT`, when it is a valid agent name;
-3. the nearest `claude`, `codex` or `muse` ancestor, as `claude:PID@HOST`;
+3. the nearest `claude`, `codex`, `muse` or `agy` ancestor, as `claude:PID@HOST`;
 4. `human@HOST` when standard input is a terminal, else `unknown@HOST`.
 
 `reply: agentctl send NAME` appears only for the first two, which can be
@@ -3903,7 +3903,8 @@ Chat bindings (#2818 agentctl-rename-binding-guard) are guarded in both
 editions, although the bindings and their bridge are the Rust edition's.
 Before writing its journal, rename scans the bridges registered for discovery
 in the registry, plus any repeatable `--bridge-state DIR`, for active thread
-bindings naming OLD or the agent's generation token (current or former). With
+bindings for the agent's generation token (current or former), or a legacy
+empty-token binding naming OLD. With
 any found it refuses by default, listing each thread and the two flags, and
 renames nothing; `--keep-alias` does not waive the refusal, because the binding
 file would strand again at expiry. `--move-bindings` carries each binding to
@@ -4203,8 +4204,8 @@ agentctl stop coordinator                   # clean stop, archive record, queue 
 `agentctl console NAME` is the owner's seat at a headless agent: the
 `tail --follow` rendering above a raw-mode input line. It runs only for
 the owner at a terminal (both standard streams are terminals in the
-foreground, `AGENTCTL_AGENT` is unset, and no coding-agent harness is
-an ancestor), and only for local headless agents. Enter queues the line
+foreground, `AGENTCTL_AGENT` and `AGENTCLOUD_SESSION_ID` are unset, and
+no coding-agent harness is an ancestor), and only for local headless agents. Enter queues the line
 through the wrapper as a plain user turn — byte for byte as typed, with
 no sender framing — logged with its origin (`from console:USER`); a
 bracketed paste is one message, and `approve aN` / `deny aN [reason]`

@@ -6521,6 +6521,91 @@ pub fn blocking_bindings(
         .collect()
 }
 
+/// Whether a rename of `agent_name`/`tokens` owns `binding`. A
+/// nonempty generation token is the binding's identity, exactly as
+/// at admission: a binding naming the old name under another or an
+/// unknown generation routes to that generation or the coordinator,
+/// never to the renamed agent, so a move must not claim it and
+/// promise its thread follows. Only a legacy empty-token binding is
+/// matched by its stored name, as admission routes it by name. The
+/// bind guard stays wider ([`binding_matches`]): opening a second
+/// thread beside a name-reused one is still a displacement risk.
+#[must_use]
+pub fn rename_binding_matches(
+    binding: &bang::ThreadBinding,
+    agent_name: &str,
+    tokens: &[String],
+) -> bool {
+    if binding.agent_token.is_empty() {
+        binding.agent_name == agent_name
+    } else {
+        tokens.contains(&binding.agent_token)
+    }
+}
+
+/// The active bindings a rename of `agent_name`/`tokens` owns.
+#[must_use]
+pub fn rename_bindings(
+    bindings: &[bang::ThreadBinding],
+    agent_name: &str,
+    tokens: &[String],
+) -> Vec<bang::ThreadBinding> {
+    bindings
+        .iter()
+        .filter(|binding| {
+            binding.is_active() && rename_binding_matches(binding, agent_name, tokens)
+        })
+        .cloned()
+        .collect()
+}
+
+/// One binding a rename journal scanned, named exactly enough that
+/// completion acts on that row and no other: a chained rename's
+/// earlier ended row, a newer binding of the same thread, and a
+/// binding that appeared after the scan are all different rows.
+/// No generation token is recorded here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenameBindingTarget {
+    /// Provider channel the thread lives in.
+    pub channel_id: String,
+    /// Provider thread ID.
+    pub thread_id: String,
+    /// The message that opened the binding.
+    pub root_message_id: String,
+    /// When the binding opened, Unix milliseconds.
+    pub opened_at_millis: u64,
+}
+
+impl RenameBindingTarget {
+    /// The exact row `binding` is.
+    #[must_use]
+    pub fn of(binding: &bang::ThreadBinding) -> Self {
+        Self {
+            channel_id: binding.channel_id.clone(),
+            thread_id: binding.thread_id.clone(),
+            root_message_id: binding.root_message_id.clone(),
+            opened_at_millis: binding.opened_at_millis,
+        }
+    }
+
+    /// Whether `binding` is this row.
+    #[must_use]
+    pub fn matches(&self, binding: &bang::ThreadBinding) -> bool {
+        self.channel_id == binding.channel_id
+            && self.thread_id == binding.thread_id
+            && self.root_message_id == binding.root_message_id
+            && self.opened_at_millis == binding.opened_at_millis
+    }
+}
+
+/// What one dead-binding sweep did.
+pub(crate) struct DeadBindingSweep {
+    /// Exact binding rows the sweep ended.
+    pub ended: Vec<bang::ThreadBinding>,
+    /// Why endings were deferred, when a rename journal stands.
+    pub deferred: Option<String>,
+}
+
 /// The refusal a restricted bind returns (#2839 agentctl-bind-guard):
 /// every blocking binding with its exact unbind command, and the
 /// owner's reminder to end one only when the user asked.
@@ -9780,6 +9865,48 @@ impl BridgeState {
         batch: &DeliveryBatch,
         expected_senders: Option<&[SenderId]>,
     ) -> Result<BatchAdmission> {
+        // A batch that may create a binding (an owner's `!@NAME` or a
+        // mention bind in an owner channel) holds the registry's
+        // chat-binding lock from before the bridge state lock until
+        // the batch saves, in the one lock order (see
+        // `subagents::chat_binding_lock`): a rename in either edition
+        // either scans this binding or finishes before the snapshot
+        // that binds it, even in a bridge rename did not scan, and the
+        // first request never keeps a name the rename just took. A
+        // crashed rename's journal defers the batch unacknowledged,
+        // so the provider offers it again after the rerun; batches
+        // that cannot bind take no binding lock at all.
+        let may_bind = self.config.outbound_enabled
+            && batch.events().iter().any(|event| {
+                let CommittableEvent::MessageCreated(message) = event else {
+                    return false;
+                };
+                self.config
+                    .channel_ids
+                    .iter()
+                    .any(|channel| channel == message.channel_id().as_str())
+                    && !self.config.is_relay_channel(message.channel_id().as_str())
+                    && self
+                        .config
+                        .allowed_senders
+                        .iter()
+                        .any(|sender| sender == message.sender_id().as_str())
+                    && match bang::parse_bang(message.text()) {
+                        Some(bang::Bang::At(..)) => true,
+                        Some(bang::Bang::Help) => {
+                            bang::parse_mention_bind(message.text()).is_some()
+                        }
+                        _ => false,
+                    }
+            });
+        let _binding_lock = match (may_bind, self.latency_registry.as_deref()) {
+            (true, Some(registry)) => {
+                let lock = crate::subagents::chat_binding_lock(registry)?;
+                crate::subagents::refuse_pending_rename_for_bindings(registry)?;
+                Some(lock)
+            }
+            _ => None,
+        };
         let state_lock =
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
@@ -10701,6 +10828,7 @@ impl BridgeState {
                                             replaced_by: None,
                                             replaced_notice_body: None,
                                             opened_by: Some("owner-bang".to_owned()),
+                                            pending_notice: None,
                                         };
                                         binding_candidates.push(binding);
                                         // #2713: one active direct thread per
@@ -18387,6 +18515,17 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 }
             }
         }
+        // Rename and ending notices carry the same kind of durable
+        // source (#2818, #2839): regenerate any lost between the
+        // binding save and its queueing, and keep each by operation
+        // ID so a corrupt queue file heals below.
+        let mut pending_notices: BTreeMap<String, BangPost> = BTreeMap::new();
+        for binding in &bindings {
+            if let Some(post) = Self::pending_post(binding) {
+                let _ = self.queue_bang_post(&post);
+                pending_notices.insert(post.operation_id.clone(), post);
+            }
+        }
         let directory = self.root.join("bang-posts");
         let mut posts: Vec<(PathBuf, BangPost)> = Vec::new();
         match fs::read_dir(&directory) {
@@ -18419,12 +18558,14 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                             let healed = path
                                 .file_stem()
                                 .and_then(|stem| stem.to_str())
-                                .and_then(|op| replaced_notices.get(op))
+                                .and_then(|op| {
+                                    replaced_notices.get(op).or_else(|| pending_notices.get(op))
+                                })
                                 .filter(|notice| write_document(&path, notice).is_ok());
                             match healed {
                                 Some(notice) => {
                                     eprintln!(
-                                        "agentctl: chat bang: regenerated corrupt replaced \
+                                        "agentctl: chat bang: regenerated corrupt binding \
                                          notice {} from its binding",
                                         path.display()
                                     );
@@ -18526,6 +18667,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 // deterministic operation ID, which the helper dedupes.
                 self.clear_replaced_source(&post.channel_id, &post.thread_id, root_id);
             }
+            // The same for a rename or ending notice: clear only the
+            // source that names this exact operation, under the lock.
+            self.clear_pending_notice(&post);
         }
         if sent > 0 {
             let _ = agent::sync_directory(&directory);
@@ -18643,7 +18787,50 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
     }
 
-    /// Every thread binding (#917), oldest first; an absent file is no bindings.
+    /// Clear the durable source of one sent rename or ending notice,
+    /// by exact channel, thread, operation, and body, under the state
+    /// lock; best-effort, as a crash before the clear replays the same
+    /// deterministic operation and the helper dedupes it.
+    fn clear_pending_notice(&self, post: &BangPost) {
+        let Ok(_state_lock) = self.lock_state() else {
+            return;
+        };
+        if let Ok(mut current) = self.thread_bindings() {
+            let mut changed = false;
+            for binding in &mut current {
+                if binding.channel_id == post.channel_id
+                    && binding.thread_id == post.thread_id
+                    && binding.pending_notice.as_ref().is_some_and(|notice| {
+                        notice.operation_id == post.operation_id && notice.body == post.body
+                    })
+                {
+                    binding.pending_notice = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.save_thread_bindings(&current);
+            }
+        }
+    }
+
+    /// Hold this bridge's state lock. The last lock in the binding
+    /// order (see `subagents::chat_binding_lock`): callers that also
+    /// need the registry's chat-binding lock take that first, and no
+    /// caller holds two bridge state locks.
+    pub(crate) fn lock_state(&self) -> Result<agent_queue::fsio::HeldLock> {
+        let path = self.root.join(".state.lock");
+        let file = agent::open_private_lock(&path, "chat state lock")?;
+        Ok(
+            agent_queue::fsio::lock_exclusive_blocking(file, &path, "chat state lock")
+                .map_err(agent::AgentError::from)?,
+        )
+    }
+
+    /// Every thread binding (#917), oldest first; an absent file is
+    /// no bindings. A present file that is not an object with a
+    /// `bindings` list refuses, in both editions: `{}` is a corrupt
+    /// document, never an empty bridge a guard may call checked.
     pub fn thread_bindings(&self) -> Result<Vec<bang::ThreadBinding>> {
         let path = self.root.join("thread-bindings.json");
         match fs::read(&path) {
@@ -18652,9 +18839,13 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     ChatRuntimeError::invalid(format!("thread bindings: {error}"))
                 })?;
                 let bindings = document
-                    .get("bindings")
+                    .as_object()
+                    .and_then(|document| document.get("bindings"))
+                    .filter(|bindings| bindings.is_array())
                     .cloned()
-                    .unwrap_or(Value::Array(Vec::new()));
+                    .ok_or_else(|| {
+                        ChatRuntimeError::invalid("thread bindings: bindings is not a list")
+                    })?;
                 serde_json::from_value(bindings)
                     .map_err(|error| ChatRuntimeError::invalid(format!("thread bindings: {error}")))
             }
@@ -18713,26 +18904,71 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         Ok(())
     }
 
-    /// End one active binding and queue the thread notice for it (#917 auto-unbind).
-    pub fn end_binding(&self, thread_id: &str, reason: &str, notice: BangPost) -> Result<bool> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
-        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
-        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+    /// The post a binding's durable pending notice regenerates.
+    fn pending_post(binding: &bang::ThreadBinding) -> Option<BangPost> {
+        binding.pending_notice.as_ref().map(|notice| BangPost {
+            operation_id: notice.operation_id.clone(),
+            channel_id: binding.channel_id.clone(),
+            thread_id: binding.thread_id.clone(),
+            body: notice.body.clone(),
+        })
+    }
+
+    /// Queue a binding's pending notice, when it owes one. Called
+    /// before a change replaces that source, so the earlier notice
+    /// stands as its own queued post.
+    fn queue_pending_notice(&self, binding: &bang::ThreadBinding) -> Result<()> {
+        match Self::pending_post(binding) {
+            Some(post) => self.queue_bang_post(&post),
+            None => Ok(()),
+        }
+    }
+
+    /// Record `notice` as the notice `binding` owes, under transaction
+    /// `key`; whether the source changed.
+    fn set_pending_notice(binding: &mut bang::ThreadBinding, key: &str, notice: &BangPost) -> bool {
+        let pending = bang::PendingBindingNotice {
+            key: key.to_owned(),
+            operation_id: notice.operation_id.clone(),
+            body: notice.body.clone(),
+        };
+        if binding.pending_notice.as_ref() == Some(&pending) {
+            false
+        } else {
+            binding.pending_notice = Some(pending);
+            true
+        }
+    }
+
+    /// End exactly the active binding row `expected` names and queue
+    /// its thread notice (#917 auto-unbind). Channel, thread, root,
+    /// and opening time are rechecked under the state lock, so a
+    /// newer binding of the same thread admitted since the caller
+    /// read it is never ended in its place. The notice source is
+    /// saved with the ending, so a crash before its queueing loses
+    /// nothing: the next flush regenerates it.
+    pub fn end_binding(
+        &self,
+        expected: &bang::ThreadBinding,
+        reason: &str,
+        notice: BangPost,
+    ) -> Result<bool> {
+        let _state_lock = self.lock_state()?;
         let mut bindings = self.thread_bindings()?;
-        let mut ended = false;
-        for binding in &mut bindings {
-            if binding.thread_id == thread_id && binding.is_active() {
-                binding.state = "ended".to_owned();
-                binding.ended_reason = Some(reason.to_owned());
-                ended = true;
-            }
-        }
-        if ended {
-            self.save_thread_bindings(&bindings)?;
-            self.queue_bang_post(&notice)?;
-        }
-        Ok(ended)
+        let target = RenameBindingTarget::of(expected);
+        let Some(binding) = bindings
+            .iter_mut()
+            .find(|binding| target.matches(binding) && binding.is_active())
+        else {
+            return Ok(false);
+        };
+        self.queue_pending_notice(binding)?;
+        binding.state = "ended".to_owned();
+        binding.ended_reason = Some(reason.to_owned());
+        Self::set_pending_notice(binding, &format!("end:{}", notice.operation_id), &notice);
+        self.save_thread_bindings(&bindings)?;
+        self.queue_bang_post(&notice)?;
+        Ok(true)
     }
 
     /// The active bindings that would block a restricted bind of
@@ -18776,93 +19012,119 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     }
 
     /// Carry out one rename's binding action in this state (#2818
-    /// agentctl-rename-binding-guard): `Move` rewrites the stored name
-    /// of every active matched binding (generation `tokens`, current
-    /// plus former, or still naming `old`); `End` ends the same set.
-    /// Each affected thread gets one bridge notice (stored with the
-    /// interim `[agentctl] ` lead the bang flush tags centrally, #2817)
-    /// whose operation id is deterministic, and token matching makes
-    /// the rewrite idempotent, so a rename rerun finishes the move
-    /// without posting twice. Returns the affected thread ids.
+    /// agentctl-rename-binding-guard) on exactly the rows its journal
+    /// scanned (`targets`): `Move` rewrites each still-active row's
+    /// stored name, `End` ends it with reason `renamed`. A row someone
+    /// else ended since the scan is left alone; a row this rename
+    /// already applied (its pending notice names `journal_id`, or an
+    /// ended target of an `End`) is reported again with the same
+    /// deterministic notice, so a crash rerun finishes exactly once
+    /// and a chained rename never re-notices an earlier rename's row.
+    /// A journal written before targets were recorded falls back to
+    /// the active rows this rename owns plus its own pending rows.
+    /// The notice source is saved in the same atomic rewrite as the
+    /// change, so a crash before queueing loses nothing. Returns the
+    /// affected thread ids.
     pub fn apply_rename_bindings(
         &self,
         tokens: &[String],
         old: &str,
         new: &str,
         action: RenameBindingsAction,
+        journal_id: &str,
+        targets: Option<&[RenameBindingTarget]>,
     ) -> Result<Vec<String>> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
-        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
-        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let _state_lock = self.lock_state()?;
         let mut bindings = self.thread_bindings()?;
+        let key = format!("rename:{journal_id}");
+        let indices: Vec<usize> = match targets {
+            Some(targets) => targets
+                .iter()
+                .map(|target| {
+                    bindings
+                        .iter()
+                        .position(|binding| target.matches(binding))
+                        .ok_or_else(|| {
+                            ChatRuntimeError::invalid(format!(
+                                "scanned chat binding {} no longer stands in this bridge",
+                                target.thread_id
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => bindings
+                .iter()
+                .enumerate()
+                .filter(|(_, binding)| {
+                    (binding.is_active() && rename_binding_matches(binding, old, tokens))
+                        || binding
+                            .pending_notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.key == key)
+                })
+                .map(|(index, _)| index)
+                .collect(),
+        };
         let mut affected: Vec<String> = Vec::new();
         let mut notices: Vec<BangPost> = Vec::new();
         let mut changed = false;
-        for binding in &mut bindings {
-            if !binding_matches(binding, old, tokens) {
+        for index in indices {
+            let binding = &mut bindings[index];
+            let already = binding
+                .pending_notice
+                .as_ref()
+                .is_some_and(|notice| notice.key == key)
+                || (action == RenameBindingsAction::End
+                    && targets.is_some()
+                    && binding.ended_reason.as_deref() == Some("renamed"));
+            if !binding.is_active() && !already {
                 continue;
             }
-            match action {
+            if binding
+                .pending_notice
+                .as_ref()
+                .is_some_and(|notice| notice.key != key)
+            {
+                self.queue_pending_notice(binding)?;
+            }
+            let body = match action {
                 RenameBindingsAction::Move => {
-                    if !binding.is_active() {
-                        continue;
-                    }
-                    affected.push(binding.thread_id.clone());
-                    if binding.agent_name != new {
+                    if binding.is_active() && binding.agent_name != new {
                         binding.agent_name = new.to_owned();
                         changed = true;
                     }
-                    // Queued on every application: the deterministic
-                    // operation id makes a rerun's copy a no-op at
-                    // the helper, and a crash between the save and
-                    // the queue still gets its notice.
-                    let body = format!(
+                    format!(
                         "[agentctl] {old} was renamed to {new}. This thread is now \
                          bound to {new}; messages here go to {new}."
-                    );
-                    notices.push(BangPost {
-                        operation_id: relay_receipt_operation_id(
-                            &binding.channel_id,
-                            &binding.thread_id,
-                            &binding.root_message_id,
-                            &body,
-                        ),
-                        channel_id: binding.channel_id.clone(),
-                        thread_id: binding.thread_id.clone(),
-                        body,
-                    });
+                    )
                 }
                 RenameBindingsAction::End => {
-                    let already_ended =
-                        !binding.is_active() && binding.ended_reason.as_deref() == Some("renamed");
-                    if !binding.is_active() && !already_ended {
-                        continue;
-                    }
-                    affected.push(binding.thread_id.clone());
                     if binding.is_active() {
                         binding.state = "ended".to_owned();
                         binding.ended_reason = Some("renamed".to_owned());
                         changed = true;
                     }
-                    let body = format!(
+                    format!(
                         "[agentctl] {old} was renamed to {new} and this thread's \
                          binding to {old} ended with the rename. Messages in this \
                          thread now go to the coordinator."
-                    );
-                    notices.push(BangPost {
-                        operation_id: relay_receipt_operation_id(
-                            &binding.channel_id,
-                            &binding.thread_id,
-                            &binding.root_message_id,
-                            &body,
-                        ),
-                        channel_id: binding.channel_id.clone(),
-                        thread_id: binding.thread_id.clone(),
-                        body,
-                    });
+                    )
                 }
-            }
+            };
+            let notice = BangPost {
+                operation_id: relay_receipt_operation_id(
+                    &binding.channel_id,
+                    &binding.thread_id,
+                    &binding.root_message_id,
+                    &body,
+                ),
+                channel_id: binding.channel_id.clone(),
+                thread_id: binding.thread_id.clone(),
+                body,
+            };
+            changed |= Self::set_pending_notice(binding, &key, &notice);
+            affected.push(binding.thread_id.clone());
+            notices.push(notice);
         }
         if changed {
             self.save_thread_bindings(&bindings)?;
@@ -18871,6 +19133,98 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             self.queue_bang_post(notice)?;
         }
         Ok(affected)
+    }
+
+    /// End this bridge's dead bindings (#917 auto-unbind), decided
+    /// and written under the registry's chat-binding lock and then
+    /// this bridge's state lock, in that order. A live rename excludes
+    /// the sweep by the first lock; a crashed rename's journal defers
+    /// every ending, because its record may be unreadable in the old
+    /// directory and no token owner would answer for a live binding.
+    /// The registry snapshot is read only after both locks stand, and
+    /// the exact rows it judged are the rows saved, so a binding
+    /// admitted or ended since an earlier read can never be ended by
+    /// thread alone on a stale decision. Token first: a renamed agent
+    /// whose old name was reused still answers to its generation; a
+    /// legacy empty-token binding is judged by its stored name, as
+    /// admission routes it. Each notice source is saved with its
+    /// ending.
+    pub(crate) fn end_dead_bindings(&self, registry: &Path) -> Result<DeadBindingSweep> {
+        let _binding_lock = crate::subagents::chat_binding_lock(registry)?;
+        let _state_lock = self.lock_state()?;
+        let mut bindings = self.thread_bindings()?;
+        if bindings.iter().all(|binding| !binding.is_active()) {
+            return Ok(DeadBindingSweep {
+                ended: Vec::new(),
+                deferred: None,
+            });
+        }
+        if let Some(journal) = crate::subagents::pending_renames(registry)?.first() {
+            return Ok(DeadBindingSweep {
+                ended: Vec::new(),
+                deferred: Some(format!(
+                    "rename of '{}' to '{}' is incomplete",
+                    journal.old, journal.new
+                )),
+            });
+        }
+        let snapshot = bang::snapshot(registry);
+        let dead: Vec<usize> = bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| {
+                binding.is_active()
+                    && !snapshot.agents.iter().any(|agent| {
+                        matches!(agent.lifecycle.as_str(), "running" | "starting")
+                            && if binding.agent_token.is_empty() {
+                                agent.name == binding.agent_name
+                            } else {
+                                agent.token == binding.agent_token
+                                    || agent.former_tokens.contains(&binding.agent_token)
+                            }
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut notices = Vec::new();
+        let mut ended = Vec::new();
+        for index in dead {
+            let binding = &mut bindings[index];
+            self.queue_pending_notice(binding)?;
+            let body = bridge_post_text(
+                BridgeLevel::Warning,
+                &format!(
+                    "Binding to {} ended: the agent stopped. Messages in this thread now go to the coordinator.",
+                    binding.agent_name
+                ),
+            );
+            let notice = BangPost {
+                operation_id: relay_receipt_operation_id(
+                    &binding.channel_id,
+                    &binding.thread_id,
+                    &binding.root_message_id,
+                    &body,
+                ),
+                channel_id: binding.channel_id.clone(),
+                thread_id: binding.thread_id.clone(),
+                body,
+            };
+            binding.state = "ended".to_owned();
+            binding.ended_reason = Some("agent-stopped".to_owned());
+            Self::set_pending_notice(binding, &format!("end:{}", notice.operation_id), &notice);
+            ended.push(binding.clone());
+            notices.push(notice);
+        }
+        if !ended.is_empty() {
+            self.save_thread_bindings(&bindings)?;
+            for notice in &notices {
+                self.queue_bang_post(notice)?;
+            }
+        }
+        Ok(DeadBindingSweep {
+            ended,
+            deferred: None,
+        })
     }
 
     /// Open a fresh thread bound to `agent_name` (#1334 chat-thread-bind), the
@@ -18942,6 +19296,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: policy.opened_by.clone(),
+            pending_notice: None,
         };
         // #2713: one active direct thread per agent, as for `!@NAME`: this
         // opener ends the agent's other active bindings in the same locked
@@ -19046,38 +19401,40 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
     }
 
-    /// Whether a replaced binding's notice can be regenerated from its
-    /// durable source (#2713): the newest binding of its thread, ended as
-    /// replaced, with `replaced_by` still recorded. This mirrors the
-    /// regeneration condition in [`Self::send_pending_bang_posts`]; a
+    /// Whether a binding notice can be regenerated from its durable
+    /// source: a replaced notice (#2713, the newest binding of its
+    /// thread with `replaced_by` still recorded) or a rename or ending
+    /// notice still pending on its row (#2818, #2839). This mirrors the
+    /// regeneration conditions in [`Self::send_pending_bang_posts`]; a
     /// notice lost between the binding save and its queueing leaves no
     /// post file, so the file check alone would strand it.
-    fn has_regenerable_replaced_notice(&self) -> bool {
+    fn has_regenerable_binding_notice(&self) -> bool {
         let Ok(bindings) = self.thread_bindings() else {
             return false;
         };
         bindings.iter().enumerate().any(|(index, binding)| {
-            binding.ended_reason.as_deref() == Some("replaced")
-                && binding.replaced_by.is_some()
-                && !bindings[index + 1..]
-                    .iter()
-                    .any(|later| later.thread_id == binding.thread_id)
+            binding.pending_notice.is_some()
+                || (binding.ended_reason.as_deref() == Some("replaced")
+                    && binding.replaced_by.is_some()
+                    && !bindings[index + 1..]
+                        .iter()
+                        .any(|later| later.thread_id == binding.thread_id))
         })
     }
 
     /// [`Self::send_pending_bang_posts`] with this state's configured outbound transport;
-    /// `Ok(0)` when no post is pending and no replaced notice is
+    /// `Ok(0)` when no post is pending and no binding notice is
     /// regenerable, or no helper is configured (posts stay pending).
     /// The pending files, not any admission's return value, drive the flush: a guard-matched
     /// replay admission returns no posts, yet the post files its original admission wrote
     /// before the checkpoint may still be waiting here after a crash before their first
     /// flush, and they send under their original operation IDs exactly as a first flush
-    /// would send them. A regenerable replaced notice (#2713) counts as
+    /// would send them. A regenerable binding notice counts as
     /// pending work for the same reason: its binding save is durable
     /// even when its post file never landed, and every flush trigger
     /// (provider, pane sweep, headless sweep) reaches it through here.
     pub fn flush_bang_posts(&self) -> std::result::Result<usize, String> {
-        if !self.has_pending_bang_posts() && !self.has_regenerable_replaced_notice() {
+        if !self.has_pending_bang_posts() && !self.has_regenerable_binding_notice() {
             return Ok(0);
         }
         match self.outbound_transport() {
@@ -32113,6 +32470,7 @@ fi"#
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: None,
+            pending_notice: None,
         });
         state.save_thread_bindings(&bindings).unwrap();
         drop(state);
@@ -32294,6 +32652,7 @@ fi"#
             replaced_by: Some(replaced_by.to_owned()),
             replaced_notice_body: None,
             opened_by: None,
+            pending_notice: None,
         };
         state
             .save_thread_bindings(&[
@@ -32402,6 +32761,7 @@ fi"#
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: None,
+            pending_notice: None,
         };
         state.save_thread_bindings(&[old_binding]).unwrap();
         let snapshot = bang::snapshot(&registry);
@@ -32768,6 +33128,7 @@ fi"#
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: None,
+            pending_notice: None,
         };
         state.save_thread_bindings(&[old_binding]).unwrap();
         let second = state
@@ -33155,6 +33516,7 @@ fi"#
             replaced_by: Some("C0123ABCD/threads/1700000000.000200".to_owned()),
             replaced_notice_body: Some(stored_body.clone()),
             opened_by: None,
+            pending_notice: None,
         };
         state.save_thread_bindings(&[binding]).unwrap();
         drop(state);
@@ -33622,16 +33984,11 @@ fi"#
             thread_id: "spaces/example/threads/bang1".to_owned(),
             body: "Binding to worker ended: the agent stopped.".to_owned(),
         };
+        let bound = state.thread_bindings().unwrap()[0].clone();
         assert!(state
-            .end_binding(
-                "spaces/example/threads/bang1",
-                "agent-stopped",
-                notice.clone()
-            )
+            .end_binding(&bound, "agent-stopped", notice.clone())
             .unwrap());
-        assert!(!state
-            .end_binding("spaces/example/threads/bang1", "agent-stopped", notice)
-            .unwrap());
+        assert!(!state.end_binding(&bound, "agent-stopped", notice).unwrap());
         assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
         let mut transport = FakeReplyTransport::default();
         state.send_pending_bang_posts(&mut transport).unwrap();
@@ -34101,6 +34458,7 @@ fi"#
             replaced_by: None,
             replaced_notice_body: None,
             opened_by: opened_by.map(str::to_owned),
+            pending_notice: None,
         }
     }
 
@@ -34158,12 +34516,9 @@ fi"#
             thread_id: "spaces/example/threads/bang1".to_owned(),
             body: "[agentctl] Binding to worker ended by agentctl chat unbind.".to_owned(),
         };
+        let bound = state.thread_bindings().unwrap()[0].clone();
         assert!(state
-            .end_binding(
-                "spaces/example/threads/bang1",
-                "cli-end:agent:other",
-                notice
-            )
+            .end_binding(&bound, "cli-end:agent:other", notice)
             .unwrap());
         let opened = state
             .open_bound_thread(
@@ -34451,12 +34806,15 @@ fi"#
             4
         );
         // Move: names follow the token; the ended row is untouched.
+        let targets: Vec<_> = bindings[..4].iter().map(RenameBindingTarget::of).collect();
         let moved = state
             .apply_rename_bindings(
                 &["t-w".to_owned()],
                 "worker",
                 "reviewer",
                 RenameBindingsAction::Move,
+                "journal-move",
+                Some(&targets),
             )
             .unwrap();
         assert_eq!(moved.len(), 4);
@@ -34477,6 +34835,8 @@ fi"#
                 "worker",
                 "reviewer",
                 RenameBindingsAction::Move,
+                "journal-move",
+                Some(&targets),
             )
             .unwrap();
         assert_eq!(moved_again.len(), 4);
@@ -34491,6 +34851,8 @@ fi"#
                 "worker",
                 "reviewer",
                 RenameBindingsAction::End,
+                "journal-end",
+                Some(&targets),
             )
             .unwrap();
         assert_eq!(ended_threads.len(), 4);
@@ -34508,10 +34870,13 @@ fi"#
     }
 
     #[test]
-    fn former_token_blocks_a_restricted_open_and_name_only_bindings_move() {
+    fn former_token_blocks_a_restricted_open_and_rename_owns_only_its_generation() {
         // #2713 adaptation: replacement displaces former generations, so
-        // the guard blocks on them too; a rename move rewrites a
-        // name-only matched binding, not only token-matched ones.
+        // the guard blocks on them too. A rename owns a nonempty token
+        // only when it is the agent's: a binding naming the old name
+        // under another generation routes there or to the coordinator,
+        // so no move may claim it; a legacy empty-token row is matched
+        // by name, as admission routes it.
         let root = temporary("bind-guard-former");
         let state = BridgeState::initialize(&root, config()).unwrap();
         state
@@ -34544,18 +34909,289 @@ fi"#
         assert!(refusal.to_string().contains("old1"), "{refusal}");
         assert!(transport.submissions.is_empty());
         state
-            .save_thread_bindings(&[seeded_binding("worker", "t-unrelated", "t1", 1_000, None)])
+            .save_thread_bindings(&[
+                seeded_binding("worker", "t-unrelated", "t1", 1_000, None),
+                seeded_binding("worker", "", "t2", 2_000, None),
+            ])
             .unwrap();
+        let owned = rename_bindings(
+            &state.thread_bindings().unwrap(),
+            "worker",
+            &["t-w".to_owned()],
+        );
+        assert_eq!(owned.len(), 1);
+        assert!(owned[0].thread_id.ends_with("/t2"));
         let moved = state
             .apply_rename_bindings(
                 &["t-w".to_owned()],
                 "worker",
                 "reviewer",
                 RenameBindingsAction::Move,
+                "journal-legacy",
+                Some(&[RenameBindingTarget::of(&owned[0])]),
             )
             .unwrap();
         assert_eq!(moved.len(), 1);
+        let after = state.thread_bindings().unwrap();
+        assert_eq!(after[0].agent_name, "worker");
+        assert_eq!(after[0].agent_token, "t-unrelated");
+        assert!(after[0].pending_notice.is_none());
+        assert_eq!(after[1].agent_name, "reviewer");
+        assert_eq!(fs::read_dir(root.join("bang-posts")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn chained_end_renames_notice_only_their_own_row_and_crash_notices_flush() {
+        // #2818: the first rename crashes between its binding save and
+        // its notice queue (the post directory is obstructed); the
+        // durable source flushes the notice. A chained rename then
+        // ends only the newer row and notices only it.
+        let root = temporary("rename-bindings-chained");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let first = seeded_binding("alpha", "t-w", "t1", 1_000, None);
+        state
+            .save_thread_bindings(std::slice::from_ref(&first))
+            .unwrap();
+        fs::remove_dir_all(root.join("bang-posts")).unwrap();
+        fs::write(root.join("bang-posts"), "obstructed").unwrap();
+        assert!(state
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "alpha",
+                "beta",
+                RenameBindingsAction::End,
+                "journal-first",
+                Some(&[RenameBindingTarget::of(&first)]),
+            )
+            .is_err());
+        let crashed = state.thread_bindings().unwrap();
+        assert_eq!(crashed[0].ended_reason.as_deref(), Some("renamed"));
+        assert_eq!(
+            crashed[0]
+                .pending_notice
+                .as_ref()
+                .map(|notice| notice.key.as_str()),
+            Some("rename:journal-first")
+        );
+        fs::remove_file(root.join("bang-posts")).unwrap();
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert!(transport.submissions[0]
+            .2
+            .contains("alpha was renamed to beta"));
+        assert!(state.thread_bindings().unwrap()[0].pending_notice.is_none());
+        let second = seeded_binding("beta", "t-w", "t2", 2_000, None);
+        let mut bindings = state.thread_bindings().unwrap();
+        bindings.push(second.clone());
+        state.save_thread_bindings(&bindings).unwrap();
+        let ended = state
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "beta",
+                "gamma",
+                RenameBindingsAction::End,
+                "journal-second",
+                Some(&[RenameBindingTarget::of(&second)]),
+            )
+            .unwrap();
+        assert_eq!(ended, vec![second.thread_id.clone()]);
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert_eq!(transport.submissions[0].1, second.thread_id);
+        assert!(transport.submissions[0]
+            .2
+            .contains("beta was renamed to gamma"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn move_and_unbind_notices_survive_a_crash_before_queueing() {
+        // #2818/#2839: an empty-token row moved past recognition by
+        // name still reruns by its journal row, and an unbind whose
+        // notice queue failed flushes from its durable source.
+        let root = temporary("rename-bindings-crash-notice");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let legacy = seeded_binding("worker", "", "t1", 1_000, None);
+        state
+            .save_thread_bindings(std::slice::from_ref(&legacy))
+            .unwrap();
+        let targets = [RenameBindingTarget::of(&legacy)];
+        fs::remove_dir_all(root.join("bang-posts")).unwrap();
+        fs::write(root.join("bang-posts"), "obstructed").unwrap();
+        assert!(state
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "worker",
+                "reviewer",
+                RenameBindingsAction::Move,
+                "journal-move",
+                Some(&targets),
+            )
+            .is_err());
         assert_eq!(state.thread_bindings().unwrap()[0].agent_name, "reviewer");
+        fs::remove_file(root.join("bang-posts")).unwrap();
+        let moved = state
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "worker",
+                "reviewer",
+                RenameBindingsAction::Move,
+                "journal-move",
+                Some(&targets),
+            )
+            .unwrap();
+        assert_eq!(moved, vec![legacy.thread_id.clone()]);
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert!(transport.submissions[0]
+            .2
+            .contains("worker was renamed to reviewer"));
+        fs::remove_dir_all(root.join("bang-posts")).unwrap();
+        fs::write(root.join("bang-posts"), "obstructed").unwrap();
+        let bound = state.thread_bindings().unwrap()[0].clone();
+        let notice = BangPost {
+            operation_id: bang::bang_operation_id("spaces/example", "unbind-crash"),
+            channel_id: bound.channel_id.clone(),
+            thread_id: bound.thread_id.clone(),
+            body: "[agentctl] Binding to reviewer ended by agentctl chat unbind.".to_owned(),
+        };
+        assert!(state
+            .end_binding(&bound, "cli-end:owner-terminal", notice)
+            .is_err());
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        fs::remove_file(root.join("bang-posts")).unwrap();
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert!(transport.submissions[0].2.contains("chat unbind"));
+        assert!(state.thread_bindings().unwrap()[0].pending_notice.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Write one valid pending rename journal for the bang fixture.
+    pub(crate) fn write_rename_journal_fixture(registry: &Path) {
+        let directory = registry.join(".renames");
+        fs::create_dir_all(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("t-w.json");
+        fs::write(
+            &path,
+            json!({
+                "schema": "agentctl-rename/v1", "token": "t-w", "old": "worker",
+                "new": "reviewer", "adapter": "herdr", "pane_id": "pane-1",
+                "tab_id": "tab-1", "terminal_id": null, "workspace_id": null,
+                "journal_id": "0123456789abcdef0123456789abcdef", "started_at": 1.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn a_rename_journal_defers_the_sweep_and_bind_admission() {
+        // #2818: mid-rename the record names the new agent in the old
+        // directory, so no token owner answers; the sweep must defer,
+        // and a `!@` batch stays unacknowledged until the rerun.
+        let registry = bang_registry("rename-journal-registry");
+        let root = temporary("rename-journal");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .save_thread_bindings(&[seeded_binding("worker", "t-w", "t1", 1_000, None)])
+            .unwrap();
+        let record_path = registry.join("agents/worker/agent.json");
+        let mut record: Value =
+            serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+        record["name"] = json!("reviewer");
+        fs::write(&record_path, record.to_string()).unwrap();
+        write_rename_journal_fixture(&registry);
+        let sweep = state.end_dead_bindings(&registry).unwrap();
+        assert!(sweep.ended.is_empty());
+        assert!(sweep.deferred.is_some());
+        assert!(state.thread_bindings().unwrap()[0].is_active());
+        let failure = state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap_err();
+        assert!(failure.to_string().contains("incomplete"), "{failure}");
+        assert_eq!(state.thread_bindings().unwrap().len(), 1);
+        // The rerun finished: journal gone, record readable again, and
+        // the same batch binds instead of having been consumed.
+        fs::remove_dir_all(registry.join(".renames")).unwrap();
+        record["name"] = json!("worker");
+        fs::write(&record_path, record.to_string()).unwrap();
+        state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap();
+        assert_eq!(state.thread_bindings().unwrap().len(), 2);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn binds_and_the_sweep_wait_on_the_chat_binding_lock_and_decide_fresh() {
+        // #2818/#2839: while a rename holds the chat-binding lock a
+        // `!@` admission cannot land unscanned, and the sweep cannot
+        // decide; both read the world only after it stands down.
+        let registry = bang_registry("binding-lock-registry");
+        let root = temporary("binding-lock");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let lock = crate::subagents::chat_binding_lock(&registry).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let admitting = state.clone();
+        let thread = std::thread::spawn(move || {
+            let result = admitting
+                .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+                .map(|admission| admission.new_request_keys.len())
+                .map_err(|error| error.to_string());
+            sender.send(result).unwrap();
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(lock);
+        assert_eq!(receiver.recv().unwrap(), Ok(1));
+        thread.join().unwrap();
+        assert_eq!(state.thread_bindings().unwrap().len(), 1);
+        // A dead row replaced by a live one while the lock stands is
+        // the row the sweep judges: no stale thread-only ending.
+        state
+            .save_thread_bindings(&[seeded_binding("pinned-one", "t-p", "t1", 1_000, None)])
+            .unwrap();
+        let lock = crate::subagents::chat_binding_lock(&registry).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let sweeping = state.clone();
+        let swept_registry = registry.clone();
+        let thread = std::thread::spawn(move || {
+            let result = sweeping
+                .end_dead_bindings(&swept_registry)
+                .map(|sweep| sweep.ended.len())
+                .map_err(|error| error.to_string());
+            sender.send(result).unwrap();
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
+        state
+            .save_thread_bindings(&[seeded_binding("worker", "t-w", "t1", 2_000, None)])
+            .unwrap();
+        drop(lock);
+        assert_eq!(receiver.recv().unwrap(), Ok(0));
+        thread.join().unwrap();
+        assert!(state.thread_bindings().unwrap()[0].is_active());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn an_empty_bindings_document_is_corrupt_not_an_empty_bridge() {
+        let root = temporary("bindings-empty-document");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        fs::write(root.join("thread-bindings.json"), "{}").unwrap();
+        let failure = state.thread_bindings().unwrap_err();
+        assert!(
+            failure.to_string().contains("bindings is not a list"),
+            "{failure}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -34598,11 +35234,17 @@ fi"#
         }
         let mut current = bindings[0].clone();
         current.opened_by = Some("owner-bang".to_owned());
+        current.pending_notice = Some(bang::PendingBindingNotice {
+            key: "rename:journal".to_owned(),
+            operation_id: "operation".to_owned(),
+            body: "[agentctl] notice".to_owned(),
+        });
         let written = serde_json::to_value(&current).unwrap();
         let older: OlderThreadBinding = serde_json::from_value(written).unwrap();
         assert_eq!(older.agent_name, "worker");
         let rewritten = serde_json::to_value(&older).unwrap();
         assert!(rewritten.get("opened_by").is_none());
+        assert!(rewritten.get("pending_notice").is_none());
         assert_eq!(rewritten["agent_token"], "t-w");
     }
 

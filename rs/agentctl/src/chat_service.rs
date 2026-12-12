@@ -1087,6 +1087,15 @@ pub fn open_thread(
     text: &str,
     proof: &BindCallerProof,
 ) -> Result<Value, ChatServiceError> {
+    // The registry's chat-binding lock from before the agent snapshot
+    // through the root post, binding, and first request, then the
+    // bridge state lock inside `open_bound_thread`: the one lock
+    // order (see `subagents::chat_binding_lock`). A rename in either
+    // edition either scans this binding or finishes first, even in a
+    // bridge it did not scan; a crashed rename's journal refuses the
+    // open before anything posts.
+    let _binding_lock = crate::subagents::chat_binding_lock(registry)?;
+    crate::subagents::refuse_pending_rename_for_bindings(registry)?;
     let state = BridgeState::inspect(state_root)?;
     let configuration = state.config();
     if !configuration.outbound_enabled {
@@ -1193,21 +1202,33 @@ pub fn open_thread(
     }))
 }
 
+/// One bindings listing in both forms. The document is a value, not
+/// rendered text, so the CLI prints it through its normal JSON path
+/// and generation tokens are redacted there unless tokens were
+/// explicitly shown.
+pub struct BindingsListing {
+    /// Schema `agentctl-chat-bindings/v1` document.
+    pub document: Value,
+    /// Human listing, oldest first.
+    pub text: String,
+}
+
 /// List one agent's chat bindings (#2839 agentctl-bind-guard),
 /// read-only: active bindings oldest first, plus ended ones when
 /// `all`. With `state_root` the listing covers that one bridge;
-/// without it, every bridge registered for discovery in `registry`.
-/// A bridge whose bindings cannot be read fails the listing naming
-/// its path — a check-first command never reports "none" from an
-/// unreadable file. Matching is by name or generation token, so a
-/// binding stranded under a pre-rename name lists under its agent.
+/// without it, every bridge registered for discovery in `registry`,
+/// with any registered bridge discovery could not inspect named
+/// unchecked. A bridge whose bindings cannot be read fails the
+/// listing naming its path — a check-first command never reports
+/// "none" from an unreadable file. Matching is by name or generation
+/// token, so a binding stranded under a pre-rename name lists under
+/// its agent.
 pub fn bindings(
     registry: &Path,
     state_root: Option<&Path>,
     agent_name: &str,
     all: bool,
-    json_output: bool,
-) -> Result<String, ChatServiceError> {
+) -> Result<BindingsListing, ChatServiceError> {
     let snapshot = chat_runtime::bang::snapshot(registry);
     let agent_tokens: Vec<String> = snapshot
         .agents
@@ -1220,28 +1241,23 @@ pub fn bindings(
             tokens
         })
         .unwrap_or_default();
-    let states: Vec<PathBuf> = match state_root {
-        Some(state) => vec![state.to_path_buf()],
+    let (states, unchecked): (Vec<PathBuf>, Vec<PathBuf>) = match state_root {
+        Some(state) => (vec![state.to_path_buf()], Vec::new()),
         None => {
-            let registry_canonical =
-                std::fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
-            let found: Vec<PathBuf> = crate::chat_lookup::candidates(registry)
+            let discovery = crate::chat_lookup::discovery_for_registry(registry);
+            let found: Vec<PathBuf> = discovery
+                .candidates
                 .into_iter()
-                .filter(|candidate| {
-                    std::fs::canonicalize(&candidate.registry)
-                        .unwrap_or_else(|_| candidate.registry.clone())
-                        == registry_canonical
-                })
                 .map(|candidate| candidate.state)
                 .collect();
-            if found.is_empty() {
+            if found.is_empty() && discovery.unchecked.is_empty() {
                 return Err(ChatServiceError::Generation(
                     "no chat bridge is registered for discovery in this registry; \
                      pass --bridge-state DIR to name one"
                         .to_owned(),
                 ));
             }
-            found
+            (found, discovery.unchecked)
         }
     };
     let mut rows: Vec<(PathBuf, chat_runtime::bang::ThreadBinding)> = Vec::new();
@@ -1273,37 +1289,36 @@ pub fn bindings(
             .then_with(|| left.1.thread_id.cmp(&right.1.thread_id))
             .then_with(|| left.0.cmp(&right.0))
     });
-    if json_output {
-        let document = json!({
-            "schema": "agentctl-chat-bindings/v1",
-            "agent": agent_name,
-            "bindings": rows.iter().map(|(state_path, binding)| json!({
-                "bridge_state": state_path.display().to_string(),
-                "channel_id": binding.channel_id,
-                "thread_id": binding.thread_id,
-                "agent_name": binding.agent_name,
-                "agent_token": binding.agent_token,
-                "root_message_id": binding.root_message_id,
-                "opened_at_millis": binding.opened_at_millis,
-                "opened_at": chat_runtime::rfc3339_from_millis(binding.opened_at_millis),
-                "opened_by": binding.opened_by,
-                "state": binding.state,
-                "ended_reason": binding.ended_reason,
-            })).collect::<Vec<_>>(),
-        });
-        let mut text = serde_json::to_string_pretty(&document)
-            .map_err(|error| ChatServiceError::Generation(error.to_string()))?;
-        text.push('\n');
-        return Ok(text);
-    }
+    let unchecked: Vec<String> = unchecked
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let document = json!({
+        "schema": "agentctl-chat-bindings/v1",
+        "agent": agent_name,
+        "bindings": rows.iter().map(|(state_path, binding)| json!({
+            "bridge_state": state_path.display().to_string(),
+            "channel_id": binding.channel_id,
+            "thread_id": binding.thread_id,
+            "agent_name": binding.agent_name,
+            "agent_token": binding.agent_token,
+            "root_message_id": binding.root_message_id,
+            "opened_at_millis": binding.opened_at_millis,
+            "opened_at": chat_runtime::rfc3339_from_millis(binding.opened_at_millis),
+            "opened_by": binding.opened_by,
+            "state": binding.state,
+            "ended_reason": binding.ended_reason,
+        })).collect::<Vec<_>>(),
+        "unchecked_bridges": unchecked.clone(),
+    });
+    let mut text = String::new();
     if rows.is_empty() {
-        return Ok(if all {
+        text.push_str(&if all {
             format!("no bindings for {agent_name}\n")
         } else {
             format!("no active bindings for {agent_name}\n")
         });
     }
-    let mut text = String::new();
     for (state_path, binding) in &rows {
         text.push_str(&format!(
             "{} agent={} opened={} opened_by={} bridge={} state={}",
@@ -1319,7 +1334,13 @@ pub fn bindings(
         }
         text.push('\n');
     }
-    Ok(text)
+    if !unchecked.is_empty() {
+        text.push_str(&format!(
+            "unchecked bridges (bindings not checked there): {}\n",
+            unchecked.join(", ")
+        ));
+    }
+    Ok(BindingsListing { document, text })
 }
 
 /// End one active binding by thread (#2839 agentctl-bind-guard, the
@@ -1375,7 +1396,7 @@ pub fn unbind(
         Some(words) => format!("cli-end:{}: {words}", proof.actor_label()),
         None => format!("cli-end:{}", proof.actor_label()),
     };
-    if !state.end_binding(thread_id, &reason, notice)? {
+    if !state.end_binding(&binding, &reason, notice)? {
         return Err(ChatServiceError::Generation(format!(
             "thread {thread_id} has no active binding"
         )));
@@ -7205,70 +7226,30 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
             "agentctl: chat bang: answer post failed, will retry: {error}"
         ));
     }
-    let Ok(bindings) = state.thread_bindings() else {
-        return;
+    // The endings themselves are decided and written under the
+    // chat-binding and bridge state locks, and deferred whole while a
+    // rename journal stands (see `BridgeState::end_dead_bindings`).
+    let sweep = match state.end_dead_bindings(manager.registry()) {
+        Ok(sweep) => sweep,
+        Err(error) => {
+            service_log(format_args!(
+                "agentctl: chat bang: auto-unbind failed: {error}"
+            ));
+            return;
+        }
     };
-    if bindings.iter().all(|binding| !binding.is_active()) {
+    if let Some(deferred) = &sweep.deferred {
+        service_log(format_args!(
+            "agentctl: chat bang: auto-unbind deferred: {deferred}"
+        ));
         return;
     }
-    let mut queued_notice = false;
-    let snapshot = chat_runtime::bang::snapshot(manager.registry());
-    for binding in bindings.iter().filter(|binding| binding.is_active()) {
-        // Token first (#2818): a renamed agent whose old name was
-        // reused still answers to the binding's generation, so the
-        // sweep must not judge it by the new holder of the stored
-        // name. The name stands only for an empty-token binding.
-        let agent = if binding.agent_token.is_empty() {
-            snapshot
-                .agents
-                .iter()
-                .find(|agent| agent.name == binding.agent_name)
-        } else {
-            snapshot.agents.iter().find(|agent| {
-                agent.token == binding.agent_token
-                    || agent.former_tokens.contains(&binding.agent_token)
-            })
-        };
-        let alive = agent.is_some_and(|agent| {
-            (agent.token == binding.agent_token
-                || agent.former_tokens.contains(&binding.agent_token))
-                && matches!(agent.lifecycle.as_str(), "running" | "starting")
-        });
-        if alive {
-            continue;
-        }
-        let body = chat_runtime::bridge_post_text(
-            chat_runtime::BridgeLevel::Warning,
-            &format!(
-                "Binding to {} ended: the agent stopped. Messages in this thread now go to the coordinator.",
-                binding.agent_name
-            ),
-        );
-        let notice = chat_runtime::BangPost {
-            operation_id: chat_runtime::relay_receipt_operation_id(
-                &binding.channel_id,
-                &binding.thread_id,
-                &binding.root_message_id,
-                &body,
-            ),
-            channel_id: binding.channel_id.clone(),
-            thread_id: binding.thread_id.clone(),
-            body,
-        };
-        match state.end_binding(&binding.thread_id, "agent-stopped", notice) {
-            Ok(true) => {
-                queued_notice = true;
-                service_log(format_args!(
-                    "agentctl: chat bang: unbound thread {} ({} stopped)",
-                    binding.thread_id, binding.agent_name
-                ))
-            }
-            Ok(false) => {}
-            Err(error) => service_log(format_args!(
-                "agentctl: chat bang: auto-unbind of {} failed: {error}",
-                binding.thread_id
-            )),
-        }
+    let queued_notice = !sweep.ended.is_empty();
+    for binding in &sweep.ended {
+        service_log(format_args!(
+            "agentctl: chat bang: unbound thread {} ({} stopped)",
+            binding.thread_id, binding.agent_name
+        ));
     }
     // Notices queued by this sweep flush now, in the same sweep that queued them; with
     // none queued, the flush at the top already retried every older pending post.
@@ -16106,6 +16087,7 @@ arrive after it; chat provider worker panicked"
             replaced_by: (state_name == "ended").then(|| "spaces/example/threads/bang2".to_owned()),
             replaced_notice_body: (state_name == "ended").then(|| body.clone()),
             opened_by: None,
+            pending_notice: None,
         };
         fixture
             .state
@@ -21489,6 +21471,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
                 replaced_by: None,
                 replaced_notice_body: None,
                 opened_by: by.map(str::to_owned),
+                pending_notice: None,
             }
         };
         state
@@ -21498,20 +21481,27 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             ])
             .expect("seed bindings");
         // The pre-rename name lists under the agent by token.
-        let listing =
-            bindings(&registry, Some(&state_root), "worker", false, false).expect("list bindings");
+        let listed =
+            bindings(&registry, Some(&state_root), "worker", false).expect("list bindings");
+        let listing = &listed.text;
         assert!(listing.contains("spaces/example/threads/t1"), "{listing}");
         assert!(listing.contains("opened_by=not recorded"), "{listing}");
         assert!(listing.contains("opened_by=owner-bang"), "{listing}");
-        let document: Value = serde_json::from_str(
-            &bindings(&registry, Some(&state_root), "worker", false, true).expect("json listing"),
-        )
-        .expect("json parses");
+        let document = &listed.document;
         assert_eq!(document["schema"], "agentctl-chat-bindings/v1");
         assert_eq!(document["bindings"].as_array().unwrap().len(), 2);
+        // The CLI's normal JSON path redacts the synthetic generation
+        // token; only an explicit show-tokens rendering carries it.
+        let rendered = crate::cli::render_json(document, false).expect("render json");
+        assert!(!rendered.contains("\"t-w\""), "{rendered}");
+        assert!(rendered.contains("sha256:"), "{rendered}");
+        assert!(crate::cli::render_json(document, true)
+            .expect("render shown")
+            .contains("\"t-w\""));
         // No bridge named: every bridge registered for discovery.
-        let discovered =
-            bindings(&registry, None, "worker", false, false).expect("discovered listing");
+        let discovered = bindings(&registry, None, "worker", false)
+            .expect("discovered listing")
+            .text;
         assert!(
             discovered.contains("spaces/example/threads/t1"),
             "{discovered}"
@@ -21555,10 +21545,13 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect_err("second unbind refuses");
         assert!(again.to_string().contains("no active binding"), "{again}");
         // The ended binding lists only with --all.
-        let active =
-            bindings(&registry, Some(&state_root), "worker", false, false).expect("active listing");
+        let active = bindings(&registry, Some(&state_root), "worker", false)
+            .expect("active listing")
+            .text;
         assert!(!active.contains("/t2"), "{active}");
-        let all = bindings(&registry, Some(&state_root), "worker", true, false).expect("all");
+        let all = bindings(&registry, Some(&state_root), "worker", true)
+            .expect("all")
+            .text;
         assert!(all.contains("ended_reason=cli-end:agent:other"), "{all}");
         fs::remove_dir_all(&root).expect("cleanup");
         fs::remove_dir_all(&registry).expect("cleanup registry");
@@ -21577,8 +21570,9 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         BridgeState::initialize(&state_root, crate::chat_runtime::tests::config())
             .expect("initialize state");
         fs::write(state_root.join("thread-bindings.json"), "not json").expect("corrupt");
-        let failure = bindings(&root, Some(&state_root), "worker", false, false)
-            .expect_err("unreadable bindings fail the listing");
+        let Err(failure) = bindings(&root, Some(&state_root), "worker", false) else {
+            panic!("unreadable bindings fail the listing");
+        };
         assert!(
             failure.to_string().contains(
                 &state_root
@@ -21589,6 +21583,56 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             "{failure}"
         );
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn open_thread_waits_on_the_binding_lock_and_refuses_a_rename_journal() {
+        // #2818/#2839: the CLI bind takes the chat-binding lock before
+        // its snapshot or any post, and a crashed rename's journal
+        // refuses it outright.
+        let registry = crate::chat_runtime::tests::bang_registry("open-lock-registry");
+        let state_root = registry.join("bridges/bridge-a");
+        BridgeState::initialize(&state_root, crate::chat_runtime::tests::config())
+            .expect("initialize state");
+        let lock = crate::subagents::chat_binding_lock(&registry).expect("binding lock");
+        let (sender, receiver) = mpsc::channel();
+        let opening_state = state_root.clone();
+        let opening_registry = registry.clone();
+        let thread = thread::spawn(move || {
+            let result = open_thread(
+                &opening_state,
+                &opening_registry,
+                None,
+                "worker",
+                "hello",
+                &BindCallerProof::OwnerTerminal,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+            sender.send(result).expect("send result");
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(lock);
+        // The fixture has no outbound helper, so the open stops there,
+        // after the lock and before any post.
+        let failure = receiver
+            .recv()
+            .expect("open result")
+            .expect_err("no helper");
+        assert!(failure.contains("outbound_command"), "{failure}");
+        thread.join().expect("open thread");
+        crate::chat_runtime::tests::write_rename_journal_fixture(&registry);
+        let failure = open_thread(
+            &state_root,
+            &registry,
+            None,
+            "worker",
+            "hello",
+            &BindCallerProof::OwnerTerminal,
+        )
+        .expect_err("journal refuses the open");
+        assert!(failure.to_string().contains("incomplete"), "{failure}");
+        fs::remove_dir_all(&registry).expect("cleanup registry");
     }
 
     #[test]

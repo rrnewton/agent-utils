@@ -1020,6 +1020,8 @@ fn dead_adoption_retirement_respects_pending_name_and_move_reservations() {
                     bindings_action: None,
                     binding_bridges: Vec::new(),
                     bindings_unchecked: Vec::new(),
+                    binding_scope: false,
+                    binding_targets: None,
                 })
                 .unwrap(),
             "move" => manager

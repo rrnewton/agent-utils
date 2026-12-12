@@ -736,6 +736,18 @@ def _validate_rename_journal(value: object, path: Path) -> dict[str, object]:
                                   or not all(isinstance(item, str) for item in paths)):
             raise AgentDeliveryError(
                 f"invalid rename journal: {display_token_shapes(str(path))}")
+    targets = journal.get("binding_targets")
+    if targets is not None and (
+            not isinstance(targets, list)
+            or not all(
+                isinstance(row, dict)
+                and all(isinstance(row.get(key), str) and bool(row.get(key))
+                        for key in ("bridge", "channel_id", "thread_id", "root_message_id"))
+                and isinstance(row.get("opened_at_millis"), int)
+                and not isinstance(row.get("opened_at_millis"), bool)
+                and 0 <= cast(int, row["opened_at_millis"]) <= 2**64 - 1
+                for row in targets)):
+        raise AgentDeliveryError(f"invalid rename journal: {display_token_shapes(str(path))}")
     return journal
 
 
@@ -808,7 +820,12 @@ def _chat_bindings_document(bridge: Path) -> dict[str, object] | None:
         raise AgentDeliveryError("thread bindings: bindings is not a list")
     for binding in bindings:
         opened = binding.get("opened_at_millis") if isinstance(binding, dict) else None
+        pending = binding.get("pending_notice") if isinstance(binding, dict) else None
         if (not isinstance(binding, dict)
+                or (pending is not None and not (
+                    isinstance(pending, dict)
+                    and all(isinstance(pending.get(key), str)
+                            for key in ("key", "operation_id", "body"))))
                 or any(not isinstance(binding.get(key), str)
                        for key in _CHAT_BINDING_STRINGS)
                 or isinstance(opened, bool) or not isinstance(opened, int)
@@ -826,12 +843,26 @@ def _chat_binding_rows(document: dict[str, object]) -> list[dict[str, object]]:
 
 
 def _chat_binding_matches(binding: dict[str, object], name: str, tokens: set[str]) -> bool:
-    """Whether ``binding`` belongs to ``name`` with generation
-    ``tokens`` (current plus former): a token match catches a binding
-    left under a pre-rename name, a name match a name-reused one."""
+    """Whether a rename of ``name``/``tokens`` owns ``binding``, as the
+    Rust edition decides it: a nonempty generation token is the
+    binding's identity, so a binding naming the old name under another
+    or an unknown generation is never claimed; only a legacy
+    empty-token binding is matched by its stored name."""
     token = binding["agent_token"]
-    return binding["agent_name"] == name or (
-        isinstance(token, str) and bool(token) and token in tokens)
+    if isinstance(token, str) and token:
+        return token in tokens
+    return binding["agent_name"] == name
+
+
+def _binding_target(binding: dict[str, object]) -> dict[str, object]:
+    """The exact row one binding is, for a rename journal."""
+    return {key: binding[key] for key in
+            ("channel_id", "thread_id", "root_message_id", "opened_at_millis")}
+
+
+def _binding_is_target(binding: dict[str, object], target: dict[str, object]) -> bool:
+    return all(binding.get(key) == target.get(key) for key in
+               ("channel_id", "thread_id", "root_message_id", "opened_at_millis"))
 
 
 def _rename_bindings_refusal(old: str, new: str, scan: _RenameBindingScan) -> str:
@@ -3395,6 +3426,26 @@ class ManagedAgents:
         raise AgentDeliveryError(
             f"agent {name!r} kept moving between registry layouts while its lifecycle lock was taken"
         )
+
+    @contextmanager
+    def _chat_binding_lock(self) -> Iterator[None]:
+        """Hold the registry's chat-binding lock (#2818, #2839), the
+        same flock the Rust binds, sweep, and rename hold. Lock order,
+        everywhere: this lock first; then, in a rename only, the sorted
+        agent name locks, the identity lock, and the queue and pane
+        locks; then one bridge state lock at a time. No path takes them
+        in the other order, so the order cannot cycle."""
+        self._prepare()
+        descriptor = agent._open_private_lock(
+            str(self.registry / ".chat-binding.lock"), "chat binding lock"
+        )
+        took = False
+        try:
+            took = agent._acquire_flock(descriptor)
+            yield
+        finally:
+            agent._release_flock(descriptor, took)
+            os.close(descriptor)
 
     @contextmanager
     def _identity_transaction(self) -> Iterator[None]:
@@ -7001,14 +7052,21 @@ class ManagedAgents:
         return self._bridge_config_agent(document)
 
     def _bridge_candidates(self) -> list[tuple[Path, str]]:
+        return self._bridge_discovery()[0]
+
+    def _bridge_discovery(self) -> tuple[list[tuple[Path, str]], list[Path]]:
         """Discovered bridges serving this registry, as (state
-        directory, target agent): the registry's bridges/ entries,
-        then the per-user index's, each state once, skipping any the
-        Rust edition's inspection rejects — and, as the Rust ordering
-        facts filter, only bridges whose recorded registry is this
-        one (canonical equality), so a bridge serving another
-        registry cannot mark or pin a same-named local agent."""
+        directory, target agent), with the registered bridges of this
+        registry discovery could not inspect: the registry's bridges/
+        entries, then the per-user index's, each state once, found or
+        skipped — and, as the Rust ordering facts filter, only bridges
+        whose recorded registry is this one (canonical equality), so a
+        bridge serving another registry cannot mark or pin a
+        same-named local agent. A skipped bridge is unchecked, never
+        silently dropped (#2818)."""
         found: list[tuple[Path, str, str]] = []
+        skipped: list[tuple[Path, str]] = []
+        seen: list[Path] = []
 
         def add(state: Path, registry: str) -> None:
             try:
@@ -7017,12 +7075,18 @@ class ManagedAgents:
                 # A state path that cannot be canonicalised (a NUL
                 # byte in an index entry) is skipped, as the Rust
                 # lookup skips a state it cannot canonicalise.
+                if state not in seen:
+                    seen.append(state)
+                    skipped.append((state, registry))
                 return
-            if any(known == canonical for known, _agent, _reg in found):
+            if canonical in seen:
                 return
+            seen.append(canonical)
             target = self._bridge_agent(canonical)
             if target is not None:
                 found.append((canonical, target, registry))
+            else:
+                skipped.append((state, registry))
 
         bridges = self.registry / "bridges"
         if bridges.is_dir():
@@ -7061,10 +7125,12 @@ class ManagedAgents:
                         and entry["updated_at_millis"] >= 0:
                     add(Path(entry["state"]), entry["registry"])
         own = self._realpath_or_spelled(self.registry)
-        return [
-            (Path(state), target) for state, target, registry in found
-            if self._realpath_or_spelled(registry) == own
-        ]
+        return (
+            [(Path(state), target) for state, target, registry in found
+             if self._realpath_or_spelled(registry) == own],
+            [state for state, registry in skipped
+             if self._realpath_or_spelled(registry) == own],
+        )
 
     def _thread_pinned_names(
             self, states: list[Path],
@@ -10267,10 +10333,12 @@ class ManagedAgents:
         agent ``name``/``tokens`` (#2818 agentctl-rename-binding-guard):
         bridges registered for discovery in this registry, plus
         ``explicit`` state directories. A bridge whose bindings cannot
-        be read refuses the scan; a ``bridges/`` entry discovery cannot
-        inspect is reported unchecked, never as empty. The chat
+        be read refuses the scan; a registered bridge discovery cannot
+        inspect (a ``bridges/`` entry or an index entry naming this
+        registry) is reported unchecked, never as empty. The chat
         bindings themselves are the Rust bridge's; this edition only
         guards its rename against stranding them."""
+        candidates, skipped = self._bridge_discovery()
         bridges: list[Path] = []
 
         def push(path: Path) -> None:
@@ -10278,7 +10346,7 @@ class ManagedAgents:
             if canonical not in bridges:
                 bridges.append(canonical)
 
-        for state, _target in self._bridge_candidates():
+        for state, _target in candidates:
             push(state)
         for named in explicit:
             try:
@@ -10288,12 +10356,16 @@ class ManagedAgents:
                     f"rename refused: --bridge-state {agent.display_path(str(named))} "
                     f"cannot be read: {agent._shown_error(exc)}") from exc
             push(canonical)
-        try:
-            entries = sorted((self.registry / "bridges").iterdir())
-        except OSError:
-            entries = []
-        unchecked = [entry for entry in entries
+        unchecked = [entry for entry in skipped
                      if Path(self._realpath_or_spelled(entry)) not in bridges]
+        matched = self._read_rename_bindings(bridges, (name,), tokens)
+        return _RenameBindingScan(bridges=bridges, unchecked=unchecked, matched=matched)
+
+    def _read_rename_bindings(
+        self, bridges: builtins.list[Path], names: tuple[str, ...], tokens: set[str],
+    ) -> builtins.list[tuple[Path, dict[str, object]]]:
+        """The active rename-owned bindings in exactly ``bridges``, each
+        read under that bridge's state lock alone."""
         matched: list[tuple[Path, dict[str, object]]] = []
         for bridge in bridges:
             if self._bridge_agent(bridge) is None:
@@ -10301,7 +10373,8 @@ class ManagedAgents:
                     "rename refused: cannot read chat bindings in "
                     f"{agent.display_path(str(bridge))}: bridge state cannot be inspected")
             try:
-                document = _chat_bindings_document(bridge)
+                with _chat_state_lock(bridge):
+                    document = _chat_bindings_document(bridge)
             except AgentDeliveryError as exc:
                 raise AgentRefused(
                     "rename refused: cannot read chat bindings in "
@@ -10312,46 +10385,78 @@ class ManagedAgents:
             matched.extend(
                 (bridge, binding) for binding in _chat_binding_rows(document)
                 if binding["state"] == "active"
-                and _chat_binding_matches(binding, name, tokens))
-        return _RenameBindingScan(bridges=bridges, unchecked=unchecked, matched=matched)
+                and any(_chat_binding_matches(binding, name, tokens) for name in names))
+        return matched
 
     def _apply_rename_bindings(
         self, bridge: Path, tokens: set[str], old: str, new: str, action: str,
+        journal_id: str, targets: builtins.list[dict[str, object]] | None,
     ) -> builtins.list[str]:
-        """Carry out one rename's binding action in one bridge, as the
-        Rust bridge applies it: ``move`` rewrites the stored name of
-        every active matched binding (generation ``tokens``, or still
-        naming ``old``), ``end`` ends the same set with reason
-        ``renamed``. Each affected thread gets one notice, stored with
-        the interim ``[agentctl]`` lead the bridge tags centrally when
-        it posts, under a deterministic operation id; token matching
-        makes the step idempotent, so a rename rerun finishes it
-        without posting twice. Returns the affected thread ids."""
+        """Carry out one rename's binding action in one bridge on exactly
+        the rows its journal scanned, as the Rust bridge applies it:
+        ``move`` rewrites each still-active row's stored name, ``end``
+        ends it with reason ``renamed``. A row someone else ended is
+        left alone; a row this rename already applied is reported again
+        with the same deterministic notice, so a chained rename never
+        re-notices an earlier row. A journal written before targets
+        were recorded falls back to active owned rows plus this
+        journal's pending rows. The notice source is saved in the same
+        atomic rewrite as the change. Returns the affected thread ids."""
         if self._bridge_agent(bridge) is None:
             raise AgentDeliveryError("bridge state cannot be inspected")
         with _chat_state_lock(bridge):
             document = _chat_bindings_document(bridge)
             if document is None:
+                if targets:
+                    raise AgentDeliveryError(
+                        f"scanned chat binding {targets[0]['thread_id']} "
+                        "no longer stands in this bridge")
                 return []
+            key = f"rename:{journal_id}"
+            rows = _chat_binding_rows(document)
+            if targets is not None:
+                selected = []
+                for target in targets:
+                    row = next((binding for binding in rows
+                                if _binding_is_target(binding, target)), None)
+                    if row is None:
+                        raise AgentDeliveryError(
+                            f"scanned chat binding {target['thread_id']} "
+                            "no longer stands in this bridge")
+                    selected.append(row)
+            else:
+                selected = [
+                    binding for binding in rows
+                    if (binding["state"] == "active"
+                        and _chat_binding_matches(binding, old, tokens))
+                    or (isinstance(binding.get("pending_notice"), dict)
+                        and cast(dict[str, object], binding["pending_notice"]).get("key") == key)]
             affected: list[str] = []
             notices: list[dict[str, object]] = []
             changed = False
-            for binding in _chat_binding_rows(document):
-                if not _chat_binding_matches(binding, old, tokens):
+            for binding in selected:
+                pending = binding.get("pending_notice")
+                pending = cast(dict[str, object], pending) if isinstance(pending, dict) else None
+                already = (
+                    (pending is not None and pending.get("key") == key)
+                    or (action == "end" and targets is not None
+                        and binding.get("ended_reason") == "renamed"))
+                if binding["state"] != "active" and not already:
                     continue
+                if pending is not None and pending.get("key") != key:
+                    _queue_bang_post(bridge, {
+                        "operation_id": pending["operation_id"],
+                        "channel_id": binding["channel_id"],
+                        "thread_id": binding["thread_id"],
+                        "body": pending["body"],
+                    })
                 if action == "move":
-                    if binding["state"] != "active":
-                        continue
-                    if binding["agent_name"] != new:
+                    if binding["state"] == "active" and binding["agent_name"] != new:
                         binding["agent_name"] = new
                         changed = True
                     body = (f"[agentctl] {old} was renamed to {new}. This thread is now "
                             f"bound to {new}; messages here go to {new}.")
                 else:
-                    already_ended = (binding["state"] != "active"
-                                     and binding.get("ended_reason") == "renamed")
-                    if binding["state"] != "active" and not already_ended:
-                        continue
                     if binding["state"] == "active":
                         binding["state"] = "ended"
                         binding["ended_reason"] = "renamed"
@@ -10359,18 +10464,20 @@ class ManagedAgents:
                     body = (f"[agentctl] {old} was renamed to {new} and this thread's "
                             f"binding to {old} ended with the rename. Messages in this "
                             "thread now go to the coordinator.")
-                # Queued on every application: the deterministic id
-                # makes a rerun's copy a no-op, and a crash between
-                # the save and the queue still gets its notice.
-                affected.append(str(binding["thread_id"]))
-                notices.append({
+                notice: dict[str, object] = {
                     "operation_id": _relay_receipt_operation_id(
                         str(binding["channel_id"]), str(binding["thread_id"]),
                         str(binding["root_message_id"]), body),
                     "channel_id": binding["channel_id"],
                     "thread_id": binding["thread_id"],
                     "body": body,
-                })
+                }
+                source = {"key": key, "operation_id": notice["operation_id"], "body": body}
+                if binding.get("pending_notice") != source:
+                    binding["pending_notice"] = source
+                    changed = True
+                affected.append(str(binding["thread_id"]))
+                notices.append(notice)
             if changed:
                 document["schema"] = "agentctl-chat-bindings/v1"
                 agent._atomic_json(str(bridge / "thread-bindings.json"), document)
@@ -10380,12 +10487,14 @@ class ManagedAgents:
 
     def _complete_rename_bindings(
         self, journal: dict[str, object], record: AgentRecord,
+        fresh_scan: _RenameBindingScan | None = None,
+        bridge_states: Sequence[str | Path] = (),
     ) -> tuple[dict[str, object], builtins.list[str], int]:
-        """The binding step of a completing rename: apply the
-        journal's action in each scanned bridge, or — with no action
-        journalled — rescan so the result reports the checked scope,
-        any bindings that appeared during the rename, and the
-        unchecked bridges prominently. Returns ``(chat_bindings,
+        """The binding step of a completing rename: apply the journal's
+        action to its exact scanned rows, or — with no action — rescan
+        exactly the scope this rename checked (the journal's, else the
+        fresh scan, else discovery plus any bridge the rerun names), so
+        explicit bridges never vanish. Returns ``(chat_bindings,
         unchecked, checked)``."""
         old, new = str(journal["old"]), str(journal["new"])
         tokens = {token for token in self._record_tokens(record.to_document()) if token}
@@ -10395,29 +10504,49 @@ class ManagedAgents:
         action = journal.get("bindings_action")
         if isinstance(action, str) and action in ("move", "end"):
             bridges = _journal_strings(journal, "binding_bridges")
+            journal_targets = journal.get("binding_targets")
             threads: list[str] = []
             for bridge in bridges:
+                targets = (
+                    [cast(dict[str, object], row) for row in journal_targets
+                     if isinstance(row, dict) and row.get("bridge") == bridge]
+                    if isinstance(journal_targets, list) else None)
                 try:
                     threads.extend(self._apply_rename_bindings(
-                        Path(bridge), tokens, old, new, action))
+                        Path(bridge), tokens, old, new, action,
+                        str(journal["journal_id"]), targets))
                 except Exception as exc:
                     raise AgentDeliveryError(
                         "rename incomplete: cannot apply chat bindings in "
                         f"{agent.display_path(bridge)}: {exc}; rerun the rename") from exc
             return ({"action": action, "threads": threads},
                     _journal_strings(journal, "bindings_unchecked"), len(bridges))
+        if "binding_bridges" in journal:
+            scoped: tuple[builtins.list[Path], builtins.list[str]] | None = (
+                [Path(path) for path in _journal_strings(journal, "binding_bridges")],
+                _journal_strings(journal, "bindings_unchecked"))
+        elif fresh_scan is not None:
+            scoped = (fresh_scan.bridges, [str(path) for path in fresh_scan.unchecked])
+        else:
+            scoped = None
         try:
-            scan = self._scan_chat_bindings(new, tokens)
+            if scoped is not None:
+                scoped_bridges, unchecked = scoped
+            else:
+                scan = self._scan_chat_bindings(new, tokens, bridge_states)
+                scoped_bridges = scan.bridges
+                unchecked = [str(path) for path in scan.unchecked]
+            matched = self._read_rename_bindings(scoped_bridges, (old, new), tokens)
         except Exception as exc:
             # The rename itself is complete; a scan that cannot be
             # made is reported unchecked, never as no bindings.
             return ({"action": "none", "threads": []},
                     [f"binding scan at completion failed: {exc}"], 0)
         chat_bindings: dict[str, object] = {"action": "none", "threads": []}
-        late = [str(binding["thread_id"]) for _bridge, binding in scan.matched]
+        late = [str(binding["thread_id"]) for _bridge, binding in matched]
         if late:
             chat_bindings["late_threads"] = late
-        return chat_bindings, [str(path) for path in scan.unchecked], len(scan.bridges)
+        return chat_bindings, unchecked, len(scoped_bridges)
 
     def rename(
         self, old: str, new: str, keep_alias: str | None = None, *,
@@ -10443,7 +10572,10 @@ class ManagedAgents:
         if old == new:
             raise AgentDeliveryError("rename needs two different names")
         first, second = sorted((old, new))
-        with self._lock(first), self._lock(second):
+        # The chat-binding lock first, before the sorted name locks:
+        # it stands from the binding scan through completion, so no
+        # bind in either edition can land unscanned.
+        with self._chat_binding_lock(), self._lock(first), self._lock(second):
             with self._identity_transaction():
                 pending = [journal for journal in self._rename_journals()
                            if {journal["old"], journal["new"]} & {old, new}]
@@ -10467,7 +10599,8 @@ class ManagedAgents:
                             f"rename of {found['old']!r} to {found['new']!r} is incomplete; "
                             f"rerun exactly `agentctl rename {found['old']} "
                             f"{found['new']}{flag}`")
-                    return self._finish_rename(found, recovered=True)
+                    return self._finish_rename(
+                        found, recovered=True, bridge_states=bridge_states)
                 alias = self._read_alias(old)
                 if alias is not None:
                     if time.time() >= _alias_time(alias, "expires"):
@@ -10516,7 +10649,7 @@ class ManagedAgents:
                     bridge_states)
                 if scan.matched and bindings == "refuse":
                     raise AgentRefused(_rename_bindings_refusal(old, new, scan))
-                bindings_action = bindings if scan.matched else None
+                bindings_action = None if bindings == "refuse" else bindings
                 started_at = time.time()
                 journal: dict[str, object] = {
                     "schema": "agentctl-rename/v1", "token": record.token,
@@ -10527,11 +10660,16 @@ class ManagedAgents:
                 }
                 if keep_alias_seconds is not None:
                     journal["keep_alias_until"] = started_at + keep_alias_seconds
-                # The binding keys appear only when an action was chosen
-                # for matched bindings, so a plain rename's journal is
-                # byte-for-byte the document both editions have written.
+                # A chosen action is journalled even when nothing
+                # matched, with its scope and exact rows; an explicit
+                # bridge scopes the journal too. Only a plain rename
+                # writes no binding key, byte-for-byte as before.
                 if bindings_action is not None:
                     journal["bindings_action"] = bindings_action
+                    journal["binding_targets"] = [
+                        {"bridge": str(bridge), **_binding_target(binding)}
+                        for bridge, binding in scan.matched]
+                if bindings_action is not None or bridge_states:
                     journal["binding_bridges"] = [str(path) for path in scan.bridges]
                     journal["bindings_unchecked"] = [str(path) for path in scan.unchecked]
                 with self._queue_locks(old), self._pane_lock(record.pane_id):
@@ -10549,9 +10687,14 @@ class ManagedAgents:
                             and new in self.client.tab_labels(record.workspace_id).values()):
                         raise AgentDeliveryError(f"a tab in the workspace is already labelled {new!r}")
                     self._write_rename_journal(journal)
-                    return self._complete_rename(journal, old, record, recovered=False)
+                    return self._complete_rename(
+                        journal, old, record, recovered=False,
+                        fresh_scan=scan, bridge_states=bridge_states)
 
-    def _finish_rename(self, journal: dict[str, object], *, recovered: bool) -> dict[str, object]:
+    def _finish_rename(
+        self, journal: dict[str, object], *, recovered: bool,
+        bridge_states: Sequence[str | Path] = (),
+    ) -> dict[str, object]:
         """Complete a journalled rename after a crash, refusing any state it did not create."""
         old, new = str(journal["old"]), str(journal["new"])
         old_exists = os.path.lexists(self._directory(old))
@@ -10573,10 +10716,14 @@ class ManagedAgents:
             )
         record = AgentRecord._from_value(raw, path, str(raw["name"]))
         with self._queue_locks(current), self._pane_lock(str(journal["pane_id"])):
-            return self._complete_rename(journal, current, record, recovered=recovered)
+            return self._complete_rename(
+                journal, current, record, recovered=recovered,
+                bridge_states=bridge_states)
 
     def _complete_rename(
         self, journal: dict[str, object], current: str, record: AgentRecord, *, recovered: bool,
+        fresh_scan: _RenameBindingScan | None = None,
+        bridge_states: Sequence[str | Path] = (),
     ) -> dict[str, object]:
         """Run the remaining rename steps; every step checks its own state first."""
         old, new = str(journal["old"]), str(journal["new"])
@@ -10663,7 +10810,7 @@ class ManagedAgents:
         # the journal in place and the rerun finishes it, and the
         # token-keyed rewrite makes that finish idempotent.
         chat_bindings, chat_bindings_unchecked, bridges_checked = (
-            self._complete_rename_bindings(journal, record))
+            self._complete_rename_bindings(journal, record, fresh_scan, bridge_states))
         self._remove_rename_journal(journal)
         result: dict[str, object] = {
             "name": new, "previous_name": old, "token": record.token, "pane_id": pane_id,

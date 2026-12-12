@@ -431,6 +431,10 @@ pub(crate) struct OwnerTerminalFacts {
     pub foreground: bool,
     /// `AGENTCTL_AGENT` is set to a non-empty value.
     pub agent_env_set: bool,
+    /// `AGENTCLOUD_SESSION_ID` is set to a non-empty value: this
+    /// process runs in an agent's cloud session, matched to a registry
+    /// record or not, so it can never be the owner at a terminal.
+    pub cloud_session_set: bool,
     /// The nearest coding-agent harness ancestor, as `(program, pid)`.
     pub harness_ancestor: Option<(String, u32)>,
 }
@@ -451,6 +455,8 @@ pub(crate) fn owner_terminal_facts() -> OwnerTerminalFacts {
         stdout_terminal,
         foreground,
         agent_env_set: std::env::var("AGENTCTL_AGENT").is_ok_and(|value| !value.is_empty()),
+        cloud_session_set: std::env::var("AGENTCLOUD_SESSION_ID")
+            .is_ok_and(|value| !value.is_empty()),
         harness_ancestor: crate::sender_header::harness_ancestor(
             Path::new("/proc"),
             std::process::id(),
@@ -460,16 +466,18 @@ pub(crate) fn owner_terminal_facts() -> OwnerTerminalFacts {
 
 /// Whether `facts` positively prove the owner at a terminal: both
 /// standard streams are terminals, standard input is the controlling
-/// terminal in its foreground group, `AGENTCTL_AGENT` is unset, and
-/// no coding-agent harness is an ancestor. Every other combination
-/// is unproved, so a caller reached through a pane runner, `setsid`,
-/// or a service unit never passes.
+/// terminal in its foreground group, `AGENTCTL_AGENT` and
+/// `AGENTCLOUD_SESSION_ID` are unset, and no coding-agent harness is
+/// an ancestor. Every other combination is unproved, so a caller
+/// reached through a pane runner, `setsid`, a service unit, or a
+/// cloud session no record matches never passes.
 #[must_use]
 pub(crate) fn owner_terminal_proof(facts: &OwnerTerminalFacts) -> bool {
     facts.stdin_terminal
         && facts.stdout_terminal
         && facts.foreground
         && !facts.agent_env_set
+        && !facts.cloud_session_set
         && facts.harness_ancestor.is_none()
 }
 
@@ -494,6 +502,11 @@ pub(crate) fn authenticate() -> Result<(String, String), String> {
     if facts.agent_env_set {
         return Err(
             "console answers for the owner, not an agent (AGENTCTL_AGENT is set)".to_owned(),
+        );
+    }
+    if facts.cloud_session_set {
+        return Err(
+            "console answers for the owner, not an agent (AGENTCLOUD_SESSION_ID is set)".to_owned(),
         );
     }
     if let Some((program, pid)) = &facts.harness_ancestor {
@@ -1030,6 +1043,7 @@ mod tests {
             stdout_terminal: true,
             foreground: true,
             agent_env_set: false,
+            cloud_session_set: false,
             harness_ancestor: None,
         };
         assert!(owner_terminal_proof(&owner));
@@ -1065,6 +1079,18 @@ mod tests {
             // not.
             OwnerTerminalFacts {
                 agent_env_set: true,
+                ..owner.clone()
+            },
+            // An agy pane, the supported harness the ancestry list
+            // once missed.
+            OwnerTerminalFacts {
+                harness_ancestor: Some(("agy".to_owned(), 42)),
+                ..owner.clone()
+            },
+            // A cloud session no registry record matches, with every
+            // terminal fact in its favour.
+            OwnerTerminalFacts {
+                cloud_session_set: true,
                 ..owner.clone()
             },
         ];

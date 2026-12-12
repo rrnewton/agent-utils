@@ -70,3 +70,9 @@ interim lead and posted as `[agentctl chat bridge] NOTICE` by the central bang f
 Python recheck: the Python edition has no chat binding path, but its rename is interactive
 core, so the rename guard is mirrored there (see #2818); the chat commands stay Rust-only.
 Unverified: no live bridge or registry was touched; tests use scratch state only.
+
+[spacecraft-preview] Review fix: CLI and owner binds hold the registry chat-binding lock
+before bridge state and refuse or defer on a rename journal; the dead sweep decides fresh
+under both locks and defers on a journal. Unbind ends an exact row with a durable notice.
+`chat bindings --json` uses normal token redaction and names unchecked bridges. Agy is a
+harness ancestor in both editions, and any `AGENTCLOUD_SESSION_ID` fails the owner proof.

@@ -145,7 +145,7 @@ enum Commands {
     Move(Named),
     /// Rename a running native or adopted agent: registry entry, Herdr agent name, and tab label together. Use it when an agent's warm context is still useful but its purpose changed; prefer a new agent otherwise. An interrupted rename refuses both names until the same command is rerun
     #[command(
-        after_help = "Examples:\n  agentctl rename reviewer release-reviewer\n  agentctl rename reviewer release-reviewer --keep-alias 14d\n  agentctl rename reviewer release-reviewer --move-bindings\n  agentctl rename reviewer release-reviewer --end-bindings --bridge-state DIR\n\nWith --keep-alias DURATION the old name stays as an alias (REGISTRY/aliases/OLD.json) until\nit expires: commands addressed to OLD reach the same agent, printing one note on standard\nerror, and no new agent may register as OLD while the alias lives. Without it the old name\nis gone at once, as before. `agentctl alias list` shows live aliases, `agentctl alias rm\nOLD` removes one early; an expired alias is removed the next time it is met.\n\nChat bindings (#2818 agentctl-rename-binding-guard): rename scans the bridges registered\nfor discovery in the registry, plus any --bridge-state DIR (repeatable), for active thread\nbindings naming the old name or the agent's generation token. With any found it refuses,\nlisting each thread and the two flags, unless one is given: --move-bindings carries each\nbinding to the new name inside the rename journal and posts an [agentctl chat bridge] notice in each\nthread; --end-bindings ends each binding with reason renamed and posts an [agentctl chat bridge]\nnotice saying later messages there go to the coordinator. --keep-alias does not waive the\nrefusal. The result reports the bindings handled and lists any bridge the scan could not\ncheck prominently (also on standard error); bridges not registered for discovery are\nreported as unchecked, never as empty. A bridge whose bindings cannot be read refuses\nthe rename. Exit status: 0 on success; 1 when the binding guard refuses; 69 when Herdr is unavailable; 75 for another rename failure; 2 for a usage error."
+        after_help = "Examples:\n  agentctl rename reviewer release-reviewer\n  agentctl rename reviewer release-reviewer --keep-alias 14d\n  agentctl rename reviewer release-reviewer --move-bindings\n  agentctl rename reviewer release-reviewer --end-bindings --bridge-state DIR\n\nWith --keep-alias DURATION the old name stays as an alias (REGISTRY/aliases/OLD.json) until\nit expires: commands addressed to OLD reach the same agent, printing one note on standard\nerror, and no new agent may register as OLD while the alias lives. Without it the old name\nis gone at once, as before. `agentctl alias list` shows live aliases, `agentctl alias rm\nOLD` removes one early; an expired alias is removed the next time it is met.\n\nChat bindings (#2818 agentctl-rename-binding-guard): rename scans the bridges registered\nfor discovery in the registry, plus any --bridge-state DIR (repeatable), for active thread\nbindings for the agent's generation token (current or former), or a legacy empty-token binding naming the old name. With any found it refuses,\nlisting each thread and the two flags, unless one is given: --move-bindings carries each\nbinding to the new name inside the rename journal and posts an [agentctl chat bridge] notice in each\nthread; --end-bindings ends each binding with reason renamed and posts an [agentctl chat bridge]\nnotice saying later messages there go to the coordinator. --keep-alias does not waive the\nrefusal. The result reports the bindings handled and lists any bridge the scan could not\ncheck prominently (also on standard error); bridges not registered for discovery are\nreported as unchecked, never as empty. A bridge whose bindings cannot be read refuses\nthe rename. Exit status: 0 on success; 1 when the binding guard refuses; 69 when Herdr is unavailable; 75 for another rename failure; 2 for a usage error."
     )]
     Rename(Rename),
     /// Show or remove the old names kept by `rename --keep-alias`
@@ -289,7 +289,7 @@ enum Commands {
     Idle(IdleArgs),
     /// Persist and deliver a prompt when the agent is ready
     #[command(
-        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex or muse\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
+        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex, muse or agy\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
     )]
     Send(Send),
     /// Deliver queued prompts that are known not to have been submitted
@@ -314,7 +314,7 @@ enum Commands {
     Tail(Tail),
     /// Follow a local headless agent and type to it: the tail --follow rendering above an owner input line, each line queued by the wrapper as a plain user turn with its origin logged
     #[command(
-        after_help = "Examples:\n  agentctl console coordinator\n  agentctl console coordinator --last 50 --types assistant.text,turn.\n\nLocal headless agents only, and only for the owner at a terminal: standard input and output must be terminals in the foreground, AGENTCTL_AGENT must be unset, and no coding-agent harness may be an ancestor; the wrapper re-checks the peer of every line. Enter sends the line as a plain user turn (no sender framing); a bracketed paste is one message; approve aN and deny aN [reason] answer a headless approval and are never sent as messages; /help lists the console commands locally and any other /command is refused locally (neither is ever queued); /effort LEVEL and /model NAME record the override and relaunch the wrapper at the next turn boundary (bare /effort or /model shows a numbered local menu first); /interrupt (or Ctrl-C twice on an empty line) interrupts the running turn; Ctrl-D or /quit leaves, printing a disconnected notice. Leaving never touches the agent. `tail` stays the read-only follower."
+        after_help = "Examples:\n  agentctl console coordinator\n  agentctl console coordinator --last 50 --types assistant.text,turn.\n\nLocal headless agents only, and only for the owner at a terminal: standard input and output must be terminals in the foreground, AGENTCTL_AGENT and AGENTCLOUD_SESSION_ID must be unset, and no coding-agent harness may be an ancestor; the wrapper re-checks the peer of every line. Enter sends the line as a plain user turn (no sender framing); a bracketed paste is one message; approve aN and deny aN [reason] answer a headless approval and are never sent as messages; /help lists the console commands locally and any other /command is refused locally (neither is ever queued); /effort LEVEL and /model NAME record the override and relaunch the wrapper at the next turn boundary (bare /effort or /model shows a numbered local menu first); /interrupt (or Ctrl-C twice on an empty line) interrupts the running turn; Ctrl-D or /quit leaves, printing a disconnected notice. Leaving never touches the agent. `tail` stays the read-only follower."
     )]
     Console(Console),
     /// List the harness sessions an agent name has run, oldest first: how each began (start, adopt, resume, fresh, rebound, takeover, handback), how it ended, and its transcript; read-only
@@ -2794,7 +2794,7 @@ enum ChatCommand {
     OpenThread(ChatOpenThread),
     /// List one agent's chat thread bindings, read-only (#2839 agentctl-bind-guard)
     #[command(
-        after_help = "Examples:\n  agentctl chat bindings museli-lt\n  agentctl chat bindings museli-lt --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat bindings museli-lt --all --json\n\nLists the agent's active bindings, oldest first: thread, agent, when the binding opened (UTC), who opened it (`not recorded` for bindings written before openers were recorded), the bridge state directory, and the binding state. --all adds ended bindings with their ended reasons. With --bridge-state DIR or --bridge NAME it covers that one bridge; without either it covers every bridge registered for discovery in the registry, so an agent can check everywhere before it binds anywhere. --json prints one document (schema agentctl-chat-bindings/v1) with the same fields, times also as Unix milliseconds. A bridge whose bindings cannot be read fails the command naming its path. Read-only; never contacts Herdr or the provider. Exit status: 0 on success (including no bindings); 1 when a bindings file cannot be read or no bridge is registered for discovery; 2 for a usage error."
+        after_help = "Examples:\n  agentctl chat bindings museli-lt\n  agentctl chat bindings museli-lt --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat bindings museli-lt --all --json\n\nLists the agent's active bindings, oldest first: thread, agent, when the binding opened (UTC), who opened it (`not recorded` for bindings written before openers were recorded), the bridge state directory, and the binding state. --all adds ended bindings with their ended reasons. With --bridge-state DIR or --bridge NAME it covers that one bridge; without either it covers every bridge registered for discovery in the registry, so an agent can check everywhere before it binds anywhere. A registered bridge discovery cannot inspect is named unchecked. --json prints one document (schema agentctl-chat-bindings/v1) with the same fields, times also as Unix milliseconds, and generation tokens redacted unless --show-tokens is given. A bridge whose bindings cannot be read fails the command naming its path. Read-only; never contacts Herdr or the provider. Exit status: 0 on success (including no bindings); 1 when a bindings file cannot be read or no bridge is registered for discovery; 2 for a usage error."
     )]
     Bindings(ChatBindings),
     /// End one thread's chat binding (#2839 agentctl-bind-guard)
@@ -4637,16 +4637,23 @@ fn tabs_health_path(state_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-fn write_json(value: &impl Serialize) -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    if tokens_shown() {
-        serde_json::to_writer_pretty(&mut output, value)?;
+/// One JSON document as the CLI prints it: pretty, with generation
+/// tokens redacted unless `--show-tokens` was given. Every `--json`
+/// command routes through here, so none can leak a token by rendering
+/// its own text.
+pub(crate) fn render_json(value: &impl Serialize, show_tokens: bool) -> io::Result<String> {
+    if show_tokens {
+        Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
     } else {
         let mut tree = serde_json::to_value(value)?;
         redact_token_value_tree(&mut tree);
-        output.write_all(serde_json::to_string_pretty(&tree)?.as_bytes())?;
+        Ok(format!("{}\n", serde_json::to_string_pretty(&tree)?))
     }
-    output.write_all(b"\n")
+}
+
+fn write_json(value: &impl Serialize) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(render_json(value, tokens_shown())?.as_bytes())
 }
 
 fn write_text(text: &str) -> io::Result<()> {
@@ -9097,8 +9104,9 @@ fn chat_target(
 /// agentctl-bind-guard): the ancestry-proved agent caller (or the
 /// agentcloud session's agent, which names the caller where no local
 /// harness exists), else the approve-style owner terminal proof.
-/// Anything that cannot be gathered proves nothing: the proof fails
-/// closed to restricted.
+/// That proof refuses any `AGENTCLOUD_SESSION_ID`, so a cloud session
+/// no record matches is restricted, never the owner. Anything that
+/// cannot be gathered proves nothing: the proof fails closed.
 fn bind_caller_proof(registry: &Path, herdr_bin: &Path) -> crate::chat_service::BindCallerProof {
     // A registry that cannot be opened proves no absence of a
     // registered ancestor, so it never reaches the terminal proof.
@@ -9746,15 +9754,14 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 (None, Some(name)) => Some(crate::chat_lookup::named_state(&registry, name)),
                 (None, None) => None,
             };
-            let output = crate::chat_service::bindings(
-                &registry,
-                state.as_deref(),
-                &value.agent,
-                value.all,
-                value.json,
-            )
-            .map_err(Failure::Chat)?;
-            write_text(&output).map_err(Failure::Output)?;
+            let listing =
+                crate::chat_service::bindings(&registry, state.as_deref(), &value.agent, value.all)
+                    .map_err(Failure::Chat)?;
+            if value.json {
+                write_json(&listing.document).map_err(Failure::Output)?;
+            } else {
+                write_text(&listing.text).map_err(Failure::Output)?;
+            }
             Ok(0)
         }
         ChatCommand::Unbind(value) => {

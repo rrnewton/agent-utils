@@ -1050,13 +1050,14 @@ restricted `chat open-thread` refuses while an active binding exists,
 owner paths replace it (one live thread per agent), admission routes a
 bound thread by generation token, and `chat bindings` / `chat unbind`
 list and end bindings. The one per-harness fact is the caller proof:
-the console's owner-terminal proof recognises Claude Code, Codex, and
-Muse ancestors by program name (`sender_header::harness_ancestor`),
+the console's owner-terminal proof recognises Claude Code, Codex, Muse,
+and agy ancestors by program name (`sender_header::harness_ancestor`),
 plus any registered agent whose pinned acting process is an ancestor
 (unknown-TUI agents included; a headless caller has no foreground
-terminal and is restricted regardless); an unregistered unknown harness at a
-foreground terminal with no `AGENTCTL_AGENT` is the console proof's
-existing limit. `rename`'s binding guard is mirrored in the Python
+terminal and is restricted regardless), and any `AGENTCLOUD_SESSION_ID`
+restricts, matched to a record or not; an unregistered unknown harness
+at a foreground terminal with neither variable set is the console
+proof's existing limit. `rename`'s binding guard is mirrored in the Python
 edition; the chat commands themselves stay Rust-only (below).
 
 ### Watcher notices (DONE / BLOCKED / idle / stalled)

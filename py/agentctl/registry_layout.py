@@ -6,7 +6,7 @@ however many agents have come and gone (layout 2)::
 
     REGISTRY/
       profiles.json, coordinator.json, restore.json, landing-queue.json    fixed
-      .identity.lock, .coordinator.lock, .restore.lock                     fixed, registry-wide
+      .identity.lock, .coordinator.lock, .restore.lock, .chat-binding.lock fixed, registry-wide
       agents/<name>/            one directory per active agent
       agents/agent.json         the layout tripwire; never an agent
       locks/<name>.lock         the agent's lifecycle lock
@@ -76,7 +76,7 @@ ALIASES = "aliases"
 #: into ``agents/`` as if it were an agent.
 RESERVED_NAMES = ("archive", AGENTS, LOCKS, BRIDGES, ALIASES, "turnover-pins", "restore", "restore-reports", "lean-settings")
 #: Registry-wide ``.<stem>.lock`` files that are fixed items, not agents' layout-1 locks.
-FIXED_LOCK_STEMS = ("identity", "coordinator", "restore")
+FIXED_LOCK_STEMS = ("identity", "coordinator", "restore", "chat-binding")
 LEGACY_SUPPORT_ENDS = "2026-11-26"
 REMOVAL_ISSUE = "#597 registry-old-layout-removal"
 AUTO_MIGRATE_VARIABLE = "AGENTCTL_LAYOUT_AUTO_MIGRATE"
