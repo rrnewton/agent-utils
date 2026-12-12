@@ -622,6 +622,7 @@ pub(crate) fn image_trim_cli(
         control: &control,
         slot_path: &slot_path,
         tools: &tools,
+        fuse_servers: &crate::imagecmd::fuse_servers,
     };
     Ok(crate::imagecmd::image_trim(
         &ctx,
@@ -800,6 +801,7 @@ pub(crate) fn image_mount_cli(
         control: &control,
         slot_path: &slot_path,
         tools: &tools,
+        fuse_servers: &crate::imagecmd::fuse_servers,
     };
     let backend_for =
         |record: &crate::image_record::ImageRecord| resolve_backend(&record.backend, &tools, kind);
@@ -842,6 +844,7 @@ pub(crate) fn image_unmount_cli(
         control: &control,
         slot_path: &slot_path,
         tools: &tools,
+        fuse_servers: &crate::imagecmd::fuse_servers,
     };
     Ok(crate::imagecmd::image_unmount(
         &ctx,
@@ -874,6 +877,7 @@ pub(crate) fn image_grow_cli(
         control: &control,
         slot_path: &slot_path,
         tools: &tools,
+        fuse_servers: &crate::imagecmd::fuse_servers,
     };
     Ok(crate::imagecmd::image_grow(
         &ctx,

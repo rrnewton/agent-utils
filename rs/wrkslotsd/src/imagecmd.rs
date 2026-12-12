@@ -379,11 +379,102 @@ pub(crate) fn image_set_default(
     )
 }
 
+/// `os.path.abspath` semantics: absolute against this process's
+/// directory, then `.`/`..` folded lexically (no symlink resolution).
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// PIDs of fuse2fs processes serving `image_file`, mirroring Python
+/// `slotimage._fuse_servers` (#2965 restore-drill-fuse-teardown): one
+/// scan of the process table, matching a `fuse2fs*` argv[0] basename
+/// and any later argument that resolves — against that process's own
+/// directory — to the image. Non-empty after an unmount means a lazy
+/// detach left the server alive for its readers, with its cached
+/// superblock unwritten.
+fn fuse_servers_in(proc_root: &Path, image_file: &Path) -> Vec<u32> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let target = lexical_absolute(image_file);
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let argv: Vec<std::ffi::OsString> = raw
+            .split(|byte| *byte == 0)
+            .map(|part| std::ffi::OsString::from_vec(part.to_vec()))
+            .collect();
+        let Some(program) = argv.first() else {
+            continue;
+        };
+        let is_fuse2fs = Path::new(program)
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("fuse2fs"));
+        if !is_fuse2fs {
+            continue;
+        }
+        let cwd = std::fs::read_link(entry.path().join("cwd")).unwrap_or_default();
+        if argv[1..]
+            .iter()
+            .any(|arg| !arg.is_empty() && lexical_absolute(&cwd.join(arg)) == target)
+        {
+            found.push(pid);
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Production [`fuse_servers_in`] over `/proc`.
+pub(crate) fn fuse_servers(image_file: &Path) -> Vec<u32> {
+    fuse_servers_in(Path::new("/proc"), image_file)
+}
+
+/// Python `_refuse_while_fuse_servers_linger`'s refusal text.
+fn fuse_linger_message(servers: &[u32], image_file: &Path, action: &str) -> String {
+    let pids: Vec<String> = servers.iter().map(u32::to_string).collect();
+    format!(
+        "a fuse2fs process ({}) still serves {} after its unmount (a reader holds the file system after a lazy detach); refusing to {action} until those readers close and the server exits; retry then",
+        pids.join(", "),
+        image_file.display()
+    )
+}
+
 /// Shared handler inputs for the mount family.
 pub(crate) struct MountCtx<'a> {
     pub(crate) control: &'a Path,
     pub(crate) slot_path: &'a dyn Fn(&str, &str) -> PathBuf,
     pub(crate) tools: &'a crate::image_ops::ToolPaths,
+    /// fuse2fs PIDs serving an image ([`fuse_servers`] in
+    /// production); injected so tests never need a real server.
+    pub(crate) fuse_servers: &'a dyn Fn(&Path) -> Vec<u32>,
 }
 
 /// `wrkslots image trim` (#1116): one line per mounted image,
@@ -464,6 +555,29 @@ pub(crate) fn image_grow(
     } else {
         crate::image_ops::GrowMode::Offline
     };
+    // #2965 restore-drill-fuse-teardown: no truncate under a fuse2fs
+    // superblock. Python unmounts a mounted FUSE image first and then
+    // refuses while a lazy detach's server lingers; the Rust grow
+    // does not wire that unmount/remount yet (#1116), so a serving
+    // fuse2fs — mounted or lingering — refuses here instead of
+    // being resized under its cached metadata.
+    let servers = (ctx.fuse_servers)(&image_file);
+    if slot_backend.as_deref() == Some("fuse") || !servers.is_empty() {
+        let action = match mode {
+            crate::image_ops::GrowMode::Offline => "change it offline (e2fsck/resize2fs)",
+            crate::image_ops::GrowMode::OnlineKernel => "grow it online",
+        };
+        if servers.is_empty() {
+            return refusal(
+                &format!(
+                    "slot image {} is mounted through FUSE but no fuse2fs server is visible; refusing to {action} until it is unmounted",
+                    image_file.display()
+                ),
+                "image",
+            );
+        }
+        return refusal(&fuse_linger_message(&servers, &image_file, action), "image");
+    }
     // Python truncates before the resize steps in both modes.
     let file = match std::fs::OpenOptions::new().write(true).open(&image_file) {
         Ok(file) => file,
@@ -539,10 +653,10 @@ fn discard_hold_message(record: &ImageRecord, held: &[String]) -> String {
     )
 }
 
-fn run_or_refusal(
+fn run_command(
     runner: &dyn PrivilegedRunner,
     spec: &crate::image_ops::CommandSpec,
-) -> Result<RunOutcome, HandlerOutcome> {
+) -> Result<RunOutcome, String> {
     match runner.run(spec) {
         Ok(outcome) if outcome.returncode == 0 => Ok(outcome),
         Ok(outcome) => {
@@ -551,13 +665,224 @@ fn run_or_refusal(
             } else {
                 outcome.stderr.trim()
             };
-            Err(refusal(
-                &format!("{} failed: {detail}", spec.argv.join(" ")),
-                "image",
-            ))
+            Err(format!("{} failed: {detail}", spec.argv.join(" ")))
         }
-        Err(message) => Err(refusal(&message, "image")),
+        Err(message) => Err(message),
     }
+}
+
+fn run_or_refusal(
+    runner: &dyn PrivilegedRunner,
+    spec: &crate::image_ops::CommandSpec,
+) -> Result<RunOutcome, HandlerOutcome> {
+    run_command(runner, spec).map_err(|message| refusal(&message, "image"))
+}
+
+/// Bounded waits for a FUSE unmount (#2965
+/// restore-drill-fuse-teardown), mirroring Python `slotimage.unmount`:
+/// the mount-table read-back grace, and how long the servers found
+/// before the unmount get to exit. Python spends a first 10 s of each
+/// server wait before releasing mount-point copies, a step the Rust
+/// handler does not wire yet, so these are the totals (10+120 plain,
+/// 10+10 lazy).
+#[derive(Clone, Copy)]
+struct FuseWaits {
+    readback: std::time::Duration,
+    plain_server: std::time::Duration,
+    lazy_server: std::time::Duration,
+}
+
+const FUSE_WAITS: FuseWaits = FuseWaits {
+    readback: std::time::Duration::from_secs(60),
+    plain_server: std::time::Duration::from_secs(130),
+    lazy_server: std::time::Duration::from_secs(20),
+};
+
+fn wait_until(timeout: std::time::Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if condition() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Wait until every PID in `pids` has exited; false on timeout.
+/// Each process is pinned by a pidfd, so a reused PID is never
+/// mistaken for the old server (Python `_wait_for_exit`); a PID
+/// already gone counts exited, and one no pidfd can be opened for
+/// counts exited only when it is absent from `/proc`.
+fn wait_for_exit(pids: &[u32], timeout: std::time::Duration) -> bool {
+    let mut handles: Vec<(u32, Option<std::os::fd::OwnedFd>)> = Vec::new();
+    for pid in pids {
+        let Some(process) = i32::try_from(*pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            continue;
+        };
+        match rustix::process::pidfd_open(process, rustix::process::PidfdFlags::empty()) {
+            Ok(descriptor) => handles.push((*pid, Some(descriptor))),
+            Err(rustix::io::Errno::SRCH) => {}
+            Err(_) => handles.push((*pid, None)),
+        }
+    }
+    wait_until(timeout, || {
+        handles.retain(|(pid, descriptor)| match descriptor {
+            Some(descriptor) => {
+                let mut pollfds = [rustix::event::PollFd::new(
+                    descriptor,
+                    rustix::event::PollFlags::IN,
+                )];
+                let zero = rustix::time::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                !matches!(rustix::event::poll(&mut pollfds, Some(&zero)), Ok(ready) if ready > 0)
+            }
+            None => Path::new(&format!("/proc/{pid}")).exists(),
+        });
+        handles.is_empty()
+    })
+}
+
+/// One `fusermount` attempt, mirroring Python `_fusermount_unmount`:
+/// plain (`-u`) or lazy (`-uz`, detaching the mount at once while
+/// existing readers keep the file system). A caller sealed with
+/// `no_new_privs` strips fusermount's setuid privilege and is refused
+/// EPERM even for its own mount, so an EPERM refusal retries the same
+/// attempt through the user manager, whose children carry no seal.
+/// (The coordinator-box host routing stays Python: the Rust mount
+/// table is unverifiable there, so no FUSE unmount is reached.)
+fn fusermount_attempt(
+    ctx: &MountCtx<'_>,
+    mount_point: &Path,
+    lazy: bool,
+    runner: &dyn PrivilegedRunner,
+) -> Result<(), String> {
+    let argv = vec![
+        ctx.tools.fusermount.clone(),
+        if lazy { "-uz" } else { "-u" }.to_string(),
+        mount_point.to_string_lossy().into_owned(),
+    ];
+    // fusermount can stall for minutes on a loaded host while the
+    // server flushes, and returns only when the unmount completes.
+    let timeout = std::time::Duration::from_secs(600);
+    match run_command(
+        runner,
+        &crate::image_ops::CommandSpec::new(argv.clone(), timeout),
+    ) {
+        Ok(_) => Ok(()),
+        Err(message) => {
+            let Some(systemd_run) = &ctx.tools.systemd_run else {
+                return Err(message);
+            };
+            if !message.to_lowercase().contains("operation not permitted") {
+                return Err(message);
+            }
+            let mut routed: Vec<String> = [
+                systemd_run.as_str(),
+                "--user",
+                "--quiet",
+                "--collect",
+                "--wait",
+                "--pipe",
+                "--service-type=exec",
+                "--",
+            ]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+            routed.extend(argv);
+            run_command(runner, &crate::image_ops::CommandSpec::new(routed, timeout))?;
+            Ok(())
+        }
+    }
+}
+
+/// Unmount one FUSE image (#2965 restore-drill-fuse-teardown),
+/// mirroring the FUSE arm of Python `slotimage.unmount`: a mount a
+/// plain unmount cannot release because a reader still holds it is
+/// detached lazily, so teardown is never refused by a lingering
+/// reader. Success is decided by the mount leaving the table — the
+/// injected state is read back after every attempt, so a failed or
+/// timed-out call whose mount is gone has succeeded, and a call that
+/// reports success while the mount remains has not. After a lazy
+/// detach the server may outlive the unmount for its readers;
+/// [`mount_one`] and [`image_grow`] refuse for exactly as long, so no
+/// write races its flush.
+fn fuse_unmount(
+    ctx: &MountCtx<'_>,
+    image_file: &Path,
+    mount_point: &Path,
+    state: &MountStateFn<'_>,
+    runner: &dyn PrivilegedRunner,
+    waits: FuseWaits,
+) -> Result<(), String> {
+    // The kernel detaches the mount before the server has written its
+    // cached metadata back, so the servers found now are waited on.
+    let servers = (ctx.fuse_servers)(image_file);
+    // fstrim first; its result is not fatal in the oracle.
+    let _ = runner.run(&crate::image_ops::CommandSpec::new(
+        vec![
+            "fstrim".to_string(),
+            mount_point.to_string_lossy().into_owned(),
+        ],
+        std::time::Duration::from_secs(120),
+    ));
+    let mounted = || state(image_file, mount_point).2.is_some();
+    // A busy refusal stays mounted until its readers close, so it
+    // gets one immediate read-back instead of the grace wait a
+    // timed-out call (whose mount may still be leaving) keeps.
+    let grace = |error: &str| {
+        if error.to_lowercase().contains("busy") {
+            std::time::Duration::ZERO
+        } else {
+            waits.readback
+        }
+    };
+    let mut lazy_detached = false;
+    if let Err(plain_error) = fusermount_attempt(ctx, mount_point, false, runner) {
+        wait_until(grace(&plain_error), || !mounted());
+        if mounted() {
+            if let Err(lazy_error) = fusermount_attempt(ctx, mount_point, true, runner) {
+                wait_until(grace(&lazy_error), || !mounted());
+                if mounted() {
+                    return Err(format!(
+                        "unmounting {} failed ({plain_error}); the lazy-detach fallback failed too ({lazy_error})",
+                        mount_point.display()
+                    ));
+                }
+            }
+            lazy_detached = true;
+        }
+    }
+    wait_until(waits.readback, || !mounted());
+    let exited = wait_for_exit(
+        &servers,
+        if lazy_detached {
+            waits.lazy_server
+        } else {
+            waits.plain_server
+        },
+    );
+    if !exited && (!lazy_detached || mounted()) {
+        return Err(format!(
+            "fuse2fs for {} did not exit after unmount",
+            image_file.display()
+        ));
+    }
+    if mounted() {
+        return Err(format!(
+            "{} is still mounted after unmount",
+            mount_point.display()
+        ));
+    }
+    Ok(())
 }
 
 /// `wrkslots image mount [--coordinator-authorized]` (#1116):
@@ -759,6 +1084,15 @@ fn mount_one(
         ));
     }
     let backend = backend_for(record)?;
+    // #2965 restore-drill-fuse-teardown: a fuse2fs a lazy detach left
+    // serving its readers still holds the cached superblock, so no
+    // backend mounts the image again until it exits.
+    if !(ctx.fuse_servers)(image_file).is_empty() {
+        return Err(format!(
+            "a fuse2fs process still serves {}; refusing a second mount",
+            image_file.display()
+        ));
+    }
     if backend == "kernel" {
         let mut args = vec![
             image_file.to_string_lossy().into_owned(),
@@ -817,6 +1151,10 @@ fn mount_one(
 /// `wrkslots image unmount` (#1116): unmount state then slot, and
 /// refuse while a copy in another namespace still holds the image
 /// (the residual labels the caller's facts report after unmount).
+/// A busy FUSE mount is detached lazily (#2965
+/// restore-drill-fuse-teardown, [`fuse_unmount`]); a server still
+/// serving its readers afterwards refuses the remount promise, as
+/// Python `_cmd_image_unmount` does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn image_unmount(
     ctx: &MountCtx<'_>,
@@ -826,6 +1164,29 @@ pub(crate) fn image_unmount(
     state: &MountStateFn<'_>,
     held_after: &dyn Fn(&Path) -> Vec<String>,
     runner: &dyn PrivilegedRunner,
+) -> HandlerOutcome {
+    image_unmount_with_waits(
+        ctx,
+        slot_type,
+        slot,
+        discard_stale,
+        state,
+        held_after,
+        runner,
+        FUSE_WAITS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_unmount_with_waits(
+    ctx: &MountCtx<'_>,
+    slot_type: &str,
+    slot: &str,
+    discard_stale: bool,
+    state: &MountStateFn<'_>,
+    held_after: &dyn Fn(&Path) -> Vec<String>,
+    runner: &dyn PrivilegedRunner,
+    waits: FuseWaits,
 ) -> HandlerOutcome {
     let record = match load_image(ctx.control, ctx.slot_path, slot_type, slot) {
         Ok(record) => record,
@@ -868,30 +1229,37 @@ pub(crate) fn image_unmount(
                 return outcome;
             }
             residual.extend(held_after(&image_file));
-        } else {
-            // FUSE: fstrim first (its result is reported, not fatal
-            // in the oracle), then fusermount -u through the host.
-            let _ = runner.run(&crate::image_ops::CommandSpec::new(
-                vec![
-                    "fstrim".to_string(),
-                    mount_point.to_string_lossy().into_owned(),
-                ],
-                std::time::Duration::from_secs(120),
-            ));
-            if let Err(outcome) = run_or_refusal(
-                runner,
-                &crate::image_ops::CommandSpec::new(
-                    vec![
-                        ctx.tools.fusermount.clone(),
-                        "-u".to_string(),
-                        mount_point.to_string_lossy().into_owned(),
-                    ],
-                    std::time::Duration::from_secs(120),
-                ),
-            ) {
-                return outcome;
-            }
+        } else if let Err(message) =
+            fuse_unmount(ctx, &image_file, &mount_point, state, runner, waits)
+        {
+            return refusal(&message, "image");
         }
+    }
+    // Python checks both images (slot, then state) even when one was
+    // already absent: a lazy detach by an earlier command leaves the
+    // same lingering server this command must not promise past.
+    let lingering: Vec<String> = [record.image_file(), record.state_image()]
+        .iter()
+        .filter_map(|image_file| {
+            let servers = (ctx.fuse_servers)(image_file);
+            (!servers.is_empty()).then(|| {
+                let pids: Vec<String> = servers.iter().map(u32::to_string).collect();
+                format!(
+                    "fuse2fs ({}) still serves {}",
+                    pids.join(", "),
+                    image_file.display()
+                )
+            })
+        })
+        .collect();
+    if !lingering.is_empty() {
+        return refusal(
+            &format!(
+                "unmounted {slot_type}/{slot} on this host, but {} for readers that hold it after a lazy detach (#2965 restore-drill-fuse-teardown). Do not copy or change the image file until those readers close and the server exits; the next wrkslots command refuses to remount it until then",
+                lingering.join("; ")
+            ),
+            "image",
+        );
     }
     if !residual.is_empty() {
         return refusal(
@@ -1362,6 +1730,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             control: &control,
             slot_path: &slot_path,
             tools: &tools,
+            fuse_servers: &|_: &Path| Vec::new(),
         };
         let outcome = image_trim(&ctx, "agent", "slot-a", &no_facts, &fake);
         assert_eq!(
@@ -1461,6 +1830,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             control: &control,
             slot_path: &slot_path,
             tools: &tools,
+            fuse_servers: &|_: &Path| Vec::new(),
         };
         let absent = |_: &Path, _: &Path| {
             (
@@ -1517,6 +1887,350 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             "{}",
             outcome.stderr
         );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn fuse_servers_scan_matches_only_fuse2fs_serving_the_image() {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("wrkslotsd-fuse-servers-{}-{n}", std::process::id()));
+        let proc_root = root.join("proc");
+        let images = root.join("images");
+        std::fs::create_dir_all(&images).expect("images");
+        let image = images.join("slot.img");
+        let process = |pid: u32, argv: &[&str], cwd: Option<&Path>| {
+            let dir = proc_root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).expect("proc entry");
+            let mut raw = Vec::new();
+            for arg in argv {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            std::fs::write(dir.join("cmdline"), raw).expect("cmdline");
+            if let Some(cwd) = cwd {
+                std::os::unix::fs::symlink(cwd, dir.join("cwd")).expect("cwd");
+            }
+        };
+        let absolute = image.to_string_lossy().into_owned();
+        process(11, &["/usr/sbin/fuse2fs", "-f", &absolute, "/mnt"], None);
+        // A relative image argument resolves against the server's cwd.
+        process(12, &["fuse2fs", "slot.img", "/mnt"], Some(&images));
+        process(13, &["/usr/bin/cat", &absolute], None);
+        process(14, &["fuse2fs", "/elsewhere/slot.img"], None);
+        process(15, &["fuse2fs", ""], None);
+        assert_eq!(fuse_servers_in(&proc_root, &image), vec![11, 12]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// #2965 restore-drill-fuse-teardown, Rust mirror. Fake runner,
+    /// fake mount table, fake server scan: no real mount is made (the
+    /// real busy-reader mount is proven by the Python
+    /// `test_fuse_unmount_with_an_open_reader_detaches_lazily`), so
+    /// this pins the attempt order, the read-back, and the guards,
+    /// not fusermount's own behaviour. The lingering server is this
+    /// test process's PID, so the pidfd wait sees a live process.
+    #[test]
+    fn fuse_unmount_lazy_fallback_readback_and_lingering_guards() {
+        use crate::image_ops::{CommandSpec, ToolPaths};
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+
+        // One scripted fusermount/manager result: exit, stderr, and
+        // whether the mount leaves the fake table on that call.
+        type Step = (i32, &'static str, bool);
+        struct Fake {
+            calls: RefCell<Vec<Vec<String>>>,
+            script: RefCell<VecDeque<Step>>,
+            mounted: Rc<Cell<bool>>,
+        }
+        impl PrivilegedRunner for Fake {
+            fn run(&self, spec: &CommandSpec) -> Result<RunOutcome, String> {
+                self.calls.borrow_mut().push(spec.argv.clone());
+                if spec.argv[0] == "fstrim" {
+                    return Ok(RunOutcome {
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                let (returncode, stderr, unmounts) = self
+                    .script
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or((0, "", false));
+                if unmounts {
+                    self.mounted.set(false);
+                }
+                Ok(RunOutcome {
+                    returncode,
+                    stdout: String::new(),
+                    stderr: stderr.to_string(),
+                })
+            }
+        }
+        let tools = ToolPaths {
+            sudo: "sudo".to_string(),
+            python: "/usr/bin/python3".to_string(),
+            helper: PathBuf::from("/opt/imagehelper.py"),
+            systemd_run: Some("/usr/bin/systemd-run".to_string()),
+            fusermount: "fusermount".to_string(),
+        };
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "wrkslotsd-fuse-teardown-{}-{n}",
+            std::process::id()
+        ));
+        let control = root.join("control");
+        let record = ImageRecord {
+            directory: image_directory(&control, "agent", "slot-a"),
+            slot: "slot-a".to_string(),
+            slot_type: "agent".to_string(),
+            location: root.join("slots").join("slot-a"),
+            ceiling_bytes: 2 * 1_073_741_824,
+            state_ceiling_bytes: 1_073_741_824,
+            backend: "fuse".to_string(),
+            created_at: "2026-11-07T00:00:00+00:00".to_string(),
+            phase: "ready".to_string(),
+        };
+        std::fs::create_dir_all(&record.directory).expect("dir");
+        std::fs::create_dir_all(&record.location).expect("mount point");
+        std::fs::create_dir_all(record.state_mount()).expect("state point");
+        write_record(&record).expect("record");
+        for (file, size) in [
+            (record.image_file(), 2 * 1_073_741_824_u64),
+            (record.state_image(), 1_073_741_824),
+        ] {
+            std::fs::File::create(&file)
+                .expect("img")
+                .set_len(size)
+                .expect("size");
+        }
+        let mounted = Rc::new(Cell::new(true));
+        let lingering = Rc::new(Cell::new(false));
+        let fake = Fake {
+            calls: RefCell::new(Vec::new()),
+            script: RefCell::new(VecDeque::new()),
+            mounted: Rc::clone(&mounted),
+        };
+        let state_mounted = Rc::clone(&mounted);
+        let state_mount = record.state_mount();
+        let state = move |_: &Path, mount_point: &Path| {
+            if mount_point == state_mount || !state_mounted.get() {
+                (
+                    "absent".to_string(),
+                    "nothing is mounted there".to_string(),
+                    None,
+                )
+            } else {
+                (
+                    "fuse".to_string(),
+                    "fuse.ext4 slot.img".to_string(),
+                    Some("fuse".to_string()),
+                )
+            }
+        };
+        let servers_lingering = Rc::clone(&lingering);
+        let slot_image = record.image_file();
+        let servers = move |image_file: &Path| {
+            if servers_lingering.get() && image_file == slot_image {
+                vec![std::process::id()]
+            } else {
+                Vec::new()
+            }
+        };
+        let slot_root = root.clone();
+        let slot_path = move |_: &str, slot: &str| slot_root.join("slots").join(slot);
+        let ctx = MountCtx {
+            control: &control,
+            slot_path: &slot_path,
+            tools: &tools,
+            fuse_servers: &servers,
+        };
+        let no_held = |_: &Path| Vec::new();
+        let waits = FuseWaits {
+            readback: std::time::Duration::ZERO,
+            plain_server: std::time::Duration::ZERO,
+            lazy_server: std::time::Duration::ZERO,
+        };
+        let reset = |is_mounted: bool, lingers: bool, script: &[Step]| {
+            mounted.set(is_mounted);
+            lingering.set(lingers);
+            fake.calls.borrow_mut().clear();
+            *fake.script.borrow_mut() = script.iter().copied().collect();
+        };
+        let unmount = || {
+            image_unmount_with_waits(
+                &ctx, "agent", "slot-a", false, &state, &no_held, &fake, waits,
+            )
+        };
+        let flags = || -> Vec<String> {
+            fake.calls
+                .borrow()
+                .iter()
+                .filter(|argv| argv[0] != "fstrim")
+                .filter_map(|argv| {
+                    argv.iter()
+                        .find(|arg| *arg == "-u" || *arg == "-uz")
+                        .cloned()
+                })
+                .collect()
+        };
+        const BUSY: &str = "fusermount: failed to unmount: Device or resource busy";
+
+        // Busy plain unmount, lazy detach, server lingers for its
+        // reader: the mount is gone (status would report absent) but
+        // the command refuses the remount promise, naming the server.
+        reset(true, true, &[(1, BUSY, false), (0, "", true)]);
+        let outcome = unmount();
+        assert_eq!(flags(), vec!["-u", "-uz"]);
+        assert_eq!(state(&record.image_file(), &record.location).0, "absent");
+        assert_eq!(outcome.exit, 3, "{}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("for readers that hold it after a lazy detach"),
+            "{}",
+            outcome.stderr
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains(&format!("fuse2fs ({})", std::process::id())),
+            "{}",
+            outcome.stderr
+        );
+
+        // The same lingering server refuses a remount and a grow,
+        // the grow before any truncate or command.
+        let kernel = |_: &ImageRecord| Ok("kernel".to_string());
+        let fuse_unit = |_: &Path| ("unit".to_string(), "slice".to_string());
+        reset(false, true, &[]);
+        let outcome = image_mount(&ctx, false, &state, &no_held, &kernel, &fuse_unit, &fake);
+        assert_eq!(outcome.exit, 3, "{}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("refusing a second mount"),
+            "{}",
+            outcome.stderr
+        );
+        assert!(fake.calls.borrow().is_empty());
+        let no_facts = |_: &Path, _: &Path| (None, None);
+        let outcome = image_grow(&ctx, "agent", "slot-a", 4, &no_facts, &fake);
+        assert_eq!(outcome.exit, 3, "{}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("refusing to change it offline (e2fsck/resize2fs)"),
+            "{}",
+            outcome.stderr
+        );
+        assert_eq!(
+            std::fs::metadata(record.image_file()).expect("meta").len(),
+            2 * 1_073_741_824
+        );
+        assert!(fake.calls.borrow().is_empty());
+        // Mounted FUSE with no visible server still refuses grow.
+        reset(true, false, &[]);
+        let fuse_facts = |_: &Path, _: &Path| (Some("fuse".to_string()), None);
+        let outcome = image_grow(&ctx, "agent", "slot-a", 4, &fuse_facts, &fake);
+        assert_eq!(outcome.exit, 3, "{}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("no fuse2fs server is visible"),
+            "{}",
+            outcome.stderr
+        );
+        assert_eq!(
+            std::fs::metadata(record.image_file()).expect("meta").len(),
+            2 * 1_073_741_824
+        );
+        // Pidfd wait: an exited child counts exited.
+        let mut child = std::process::Command::new("sleep")
+            .arg("0.1")
+            .spawn()
+            .expect("sleep");
+        let pid = child.id();
+        assert!(wait_for_exit(&[pid], std::time::Duration::from_secs(5)));
+        child.wait().expect("wait");
+
+        // Plain success never detaches lazily.
+        reset(true, false, &[(0, "", true)]);
+        let outcome = unmount();
+        assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
+        assert_eq!(flags(), vec!["-u"]);
+
+        // A failed call whose mount is already gone has succeeded:
+        // the read-back decides, with no lazy attempt.
+        reset(true, false, &[(1, "fusermount timed out", true)]);
+        let outcome = unmount();
+        assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
+        assert_eq!(flags(), vec!["-u"]);
+
+        // A lazy call that reports success while the mount remains
+        // has not succeeded.
+        reset(true, false, &[(1, BUSY, false), (0, "", false)]);
+        let outcome = unmount();
+        assert_eq!(outcome.exit, 3, "{}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("is still mounted after unmount"),
+            "{}",
+            outcome.stderr
+        );
+
+        // Both attempts refused: both failures are named.
+        reset(
+            true,
+            false,
+            &[
+                (1, "plain unmount busy", false),
+                (1, "lazy detach busy refusal", false),
+            ],
+        );
+        let outcome = unmount();
+        assert_eq!(outcome.exit, 3, "{}", outcome.stderr);
+        for text in [
+            "plain unmount busy",
+            "lazy detach busy refusal",
+            "lazy-detach fallback failed too",
+        ] {
+            assert!(outcome.stderr.contains(text), "{}", outcome.stderr);
+        }
+
+        // A plain unmount whose server does not exit is not success;
+        // only a lazy detach may leave it serving readers.
+        reset(true, true, &[(0, "", true)]);
+        let outcome = unmount();
+        assert_eq!(outcome.exit, 3, "{}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("did not exit after unmount"),
+            "{}",
+            outcome.stderr
+        );
+
+        // EPERM (no_new_privs seal) retries the same attempt through
+        // the user manager.
+        reset(
+            true,
+            false,
+            &[
+                (1, "fusermount: Operation not permitted", false),
+                (0, "", true),
+            ],
+        );
+        let outcome = unmount();
+        assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
+        assert_eq!(flags(), vec!["-u", "-u"]);
+        let calls = fake.calls.borrow();
+        assert_eq!(calls[2][0], "/usr/bin/systemd-run");
+        assert_eq!(calls[2][1], "--user");
+        drop(calls);
+
+        // Already unmounted is a no-op success: teardown may
+        // unmount unconditionally.
+        reset(false, false, &[]);
+        let outcome = unmount();
+        assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
+        assert!(fake.calls.borrow().is_empty());
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }

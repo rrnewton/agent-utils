@@ -3864,10 +3864,17 @@ open. wrkslots handles such copies as follows.
   mount on the removed directory entry, in every namespace (lazily: a copy still in use keeps
   working until it is left). `image unmount` exits 3 when a device still holds the image afterwards,
   because the image file is then still open: do not copy it yet.
+- **A busy FUSE mount is detached lazily, never left behind.** When a reader still holds a FUSE
+  slot image, the plain unmount is refused and wrkslots falls back to a lazy detach (`fusermount
+  -uz`); success is the mount leaving the mount table on read-back, so the image then reports not
+  mounted while the reader keeps a live file system until it closes. The fuse2fs server outlives
+  the unmount for exactly those readers, so `image unmount` exits 3 naming it instead of promising
+  a remount, and mounting, growing, moving, or deleting the image refuses until the readers close
+  and the server exits; retry then.
 - **Offline image tools refuse while a device holds the image.** A kernel image grows online only:
   `image grow` mounts it first (reusing a held device) and never runs `e2fsck` or `resize2fs` on the
   image file. A FUSE image is resized offline only when no loop device provably holds it, and not at
-  all while an unidentifiable loop device exists.
+  all while an unidentifiable loop device exists or a fuse2fs still serves it.
 
 **An image attached twice** (left by versions that attached a new loop device on every mount) holds
 two independent ext4 file systems on one file. Doctor reports `image-attached-twice` with both
