@@ -1,6 +1,6 @@
 ---
 title: 'chat-subscription-slack-shared-deadline-race: the rejection deadline test intermittently reports a known outcome'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 created_at: 2026-11-07T21:20:00.000000000+00:00
@@ -50,3 +50,7 @@ outcome, or the test's timing margin is too small under host load.
 Backlog item reported 2026-11-07; not to be fixed by the reporting
 lane. Failing outputs are quoted in the description; do not treat a
 single passing run as evidence either way.
+
+[spacecraft-preview] Closed: six-second lookup and write against a
+ten-second deadline leave seconds of margin on both sides, and the expired
+quarantine helper is gone. Three passes at load about 29 to 43; clippy clean.
