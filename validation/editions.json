@@ -272,6 +272,18 @@
       "rust_entrypoint": null,
       "python_entrypoint": "py/bin/agent-scratch",
       "note": "Python-only standalone tool (#2940 scratch-ttl-reservations): TTL btrfs scratch reservations through a checking root helper; no Rust edition."
+    },
+    {
+      "name": "farmd",
+      "primary": "rust",
+      "mirror": {
+        "edition": "python",
+        "state": "absent"
+      },
+      "parity_check": null,
+      "rust_entrypoint": null,
+      "python_entrypoint": null,
+      "note": "Rust-only crate (rs/farmd, publish = false, #3008 job-farm-prototype); no tracked bin symlink and no Python edition. Listed so the inventory is complete."
     }
   ],
   "formats": [

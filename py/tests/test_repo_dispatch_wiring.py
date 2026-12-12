@@ -47,6 +47,7 @@ NON_PUBLISHED_RUST_BINARIES = (
     "change-classify",
     "chat-subscription-fake-plugin",
     "dirsize",
+    "farmd",
     "gh-paced",
     "local-ci-hub",
     "local-ci-hub-test-seam",

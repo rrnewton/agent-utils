@@ -69,6 +69,7 @@ project's own rules, and reports substance back to the owner.
 | Merge queue | `merge-queue` | experimental | Runs locally: changes marked ready are ordered by priority and the exact conflict graph, chunked into batches, validated as combined trees with per-test results, and landed only when green. |
 | Change classification | `change-classify` | experimental | Classifies a change's paths against one test-footprint policy (skip, selective or full, with components), so test selection and the merge queue read the same buckets. |
 | Disk audits | `dirsize` | experimental | Total bytes and newest and oldest modification times per subtree, in parallel, so a live cache and an abandoned one of the same size read differently. |
+| Job farm | `farmd` | experimental | A loopback-only pull-worker prototype: workers dial out and claim whole exact-commit runs only when the local box admits them, with fenced leases, durable logs, and declared artifacts. No second machine or wide-area safety yet. |
 
 **Task trackers are a la carte too.** The suite's convention is two tiers:
 GitHub Issues for serious bugs and reports from outside, and a local tracker
@@ -181,16 +182,18 @@ These tools are independently installable and follow the same package
 documentation and artifact checks. They are explicit exceptions to the
 two-language implementation and behavioral-differential contract.
 
-`gh-paced`, `agent-usage`, `merge-queue`, `change-classify` and `dirsize` are Rust-only
-tools. They are built from `rs/gh-paced`, `rs/agent-usage`, `rs/merge-queue`,
-`rs/change-classifier` and `rs/dirsize` and ship in no package index. `dirsize` also has
-the tracked checkout launcher (`common/bin/dirsize`, built through Cargo on first use;
+`gh-paced`, `agent-usage`, `merge-queue`, `change-classify`, `dirsize` and `farmd` are
+Rust-only tools. They are built from `rs/gh-paced`, `rs/agent-usage`, `rs/merge-queue`,
+`rs/change-classifier`, `rs/dirsize` and `rs/farmd` and ship in no package index.
+`dirsize` also has the tracked checkout launcher (`common/bin/dirsize`, built through
+Cargo on first use;
 an explicit Python engine request refuses, as it has no Python edition); see the
 [gh-paced quickstart](common/docs/gh-paced/QUICKSTART.md), the
 [agent-usage quickstart](common/docs/agent-usage/QUICKSTART.md), the
 [merge-queue quickstart](common/docs/merge-queue/QUICKSTART.md), the
-[change-classifier quickstart](common/docs/change-classifier/QUICKSTART.md) and the
-[dirsize quickstart](common/docs/dirsize/QUICKSTART.md).
+[change-classifier quickstart](common/docs/change-classifier/QUICKSTART.md), the
+[dirsize quickstart](common/docs/dirsize/QUICKSTART.md) and the
+[farmd quickstart](common/docs/farmd/QUICKSTART.md).
 
 ## Persistent coding agents
 

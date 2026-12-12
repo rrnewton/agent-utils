@@ -1,6 +1,6 @@
 # agent-utils: related work for the suite
 
-Checked 2026-10-18; per-tool index updated 2026-11-21. This document does two things. It indexes the per-tool comparisons, each of
+Checked 2026-10-18; per-tool index updated 2026-12-12. This document does two things. It indexes the per-tool comparisons, each of
 which compares one tool with the public systems closest to it. It then compares the suite as a
 whole with other systems that orchestrate a team of coding agents, along the axis that matters most
 when choosing one: **what runs where**.
@@ -22,6 +22,7 @@ documentation link the page. Claims that could not be confirmed for this review 
 | `agent-usage` | [common/docs/agent-usage/RELATED_WORK.md](common/docs/agent-usage/RELATED_WORK.md) | The harnesses' own `/status` screens, ccusage, Claude Code Usage Monitor, and status-line scripts. |
 | `agent-scratch` | [common/docs/agent-scratch/RELATED_WORK.md](common/docs/agent-scratch/RELATED_WORK.md) | tmpfiles age deletion, btrfs and ZFS quotas, cluster TTL storage, and temporary-directory libraries. |
 | `dirsize` | [common/docs/dirsize/RELATED_WORK.md](common/docs/dirsize/RELATED_WORK.md) | Subtree size reporting: dust, dua, diskus, gdu, and GNU `du` including its `--time` newest-time option. |
+| `farmd` | [common/docs/farmd/RELATED_WORK.md](common/docs/farmd/RELATED_WORK.md) | Rootless whole-run placement over a few owned machines: HTCondor, Slurm, Nomad, Kubernetes, BOINC, Buildbot, Jenkins, Buildkite, and hosted runners. |
 | `vibe-talk` | [vibe-talk/RELATED_WORK.md](vibe-talk/RELATED_WORK.md) | Happy Coder, Claude mobile voice mode with a Discord connector, ElevenLabs Agents with a phone number, Discord bots, and voice frameworks. |
 | `dagrun` | [common/docs/dagrun/PLANNER_DESIGN.md, section 3](common/docs/dagrun/PLANNER_DESIGN.md#3-related-work) | Scheduling literature (speedup models, moldable-task allocation) only. There is no comparison with other CI runners or build schedulers yet. |
 | `minibeads` (submodule) | [ai_docs/transient/2026-10-28-task-tracker-adapters/README.md, section 6](ai_docs/transient/2026-10-28-task-tracker-adapters/README.md#6-trackers-surveyed) | A working comparison, not yet a settled document: upstream beads, GitHub Issues through `gh`, and Gas Town's task layer, by storage, states, dependencies, claims and closing. minibeads' own repository describes it as a lighter replacement for upstream beads. |
