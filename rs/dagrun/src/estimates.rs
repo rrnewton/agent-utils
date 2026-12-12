@@ -2875,6 +2875,7 @@ mod tests {
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: 1800,
             cpu_timeout: 0,
             priority: 0,
@@ -2905,6 +2906,7 @@ mod tests {
         step.timeout = 123;
         step.cpu_timeout = 7;
         step.jobs_flag = Some("-J".into());
+        step.pid_namespace_opt_out_reason = Some("needs host pids".into());
         let cfg = DagConfig {
             steps: vec![step],
             ..Default::default()
@@ -2930,6 +2932,10 @@ mod tests {
         assert!(out.networkonly);
         assert!(out.engine_only);
         assert_eq!(out.jobs_flag.as_deref(), Some("-J"));
+        assert_eq!(
+            out.pid_namespace_opt_out_reason.as_deref(),
+            Some("needs host pids")
+        );
         assert_eq!(out.cmd, "while :; do :; done");
         assert_eq!(out.env.get("K").map(String::as_str), Some("V"));
     }
@@ -4057,6 +4063,7 @@ t,m,affinity16_cpu-max-max,a,1,a,u,l,m.heavy,cpu-bound,8,5.0,0,True,False,0,1000
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: 1800,
             cpu_timeout: 0,
             priority: 0,

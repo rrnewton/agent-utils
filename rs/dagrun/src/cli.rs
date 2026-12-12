@@ -292,7 +292,7 @@ dagrun --help\n\n\
 {store}\n  {store_dir}\n  {store_note}\n\n\
 {planning}\n  {pl1}\n  {pl2}\n  {pl3}\n  {plan_note}\n\n\
 {schema}  {schema_note}\n  \
-step:   group, job, desc, description, labels[], cmd, cmdtype, manifest{{lane,category,test?,mode?,backend?}}, result_manifests[], deps[], env{{}}, timeout, priority, jobs_flag, jobs_env, networkonly, engine_only, delegated_children, hint{{}}\n  \
+step:   group, job, desc, description, labels[], cmd, cmdtype, manifest{{lane,category,test?,mode?,backend?}}, result_manifests[], deps[], env{{}}, timeout, priority, jobs_flag, jobs_env, networkonly, engine_only, delegated_children, pid_namespace_opt_out_reason, hint{{}}\n  \
 hint:   resources{{name:int}}, est_duration_s, rss_baseline_bytes, hard_mem_max_bytes,\n          classification(\"cpu-bound\"|\"latency-bound\"|\"light\"), preferred_inner_jobs\n  \
 top:    include[{{path,namespace,after[]?}}], description, resource_caps{{name:int}}, mem_cap_factor, mem_cap_floor_bytes,\n          outer_mem_safety_factor, default_step_timeout, default_jobs_flag, default_jobs_env\n  \
 desc = short label; description = long-form docs (often multi-line, great in YAML)\n  \
@@ -303,7 +303,8 @@ jobs_env: environment variable receiving the same admitted width; absent inherit
           (normally resolved from ${JOBS_ENV_ENV})\n  \
 yaml: --dag also accepts .yaml/.yml (isomorphic to JSON; allows comments + multi-line block-scalar descriptions); the `yaml` subcommand emits YAML\n  \
 include: load-time namespaced file composition; optional after[] wires outer prerequisites\n\n\
-delegated_children: opt into child dagrun; preserves cgroups or names an unboxed fallback\n\n\
+delegated_children: opt into child dagrun; preserves cgroups or names an unboxed fallback\n  \
+--pid-namespaces (run only, default off): each step in its own user+pid+mount namespace behind a dagrun PID 1; pid_namespace_opt_out_reason keeps a step on the host, reported; unavailable namespaces refuse the run; the reported pid is the wrapper host pid\n\n\
 {what}\n  \
 - concurrent scheduling honoring deps + resource caps, ordered by the chosen --planner\n  \
   ({maxsteps} bounds active DAG steps; {maxcpus} caps each width + outer CPU bandwidth)\n  \
@@ -576,6 +577,10 @@ fn run_help(c: &Palette) -> String {
             (
                 "--unsafe-no-cgroups",
                 "DELIBERATELY skip cgroup boxing entirely (unsafe)",
+            ),
+            (
+                "--pid-namespaces",
+                "OPT-IN, run only (default off): each step runs in its own user+pid+mount namespace behind a dagrun PID 1 (the command is not PID 1; adoptees are reaped), with a fresh /proc and only its own processes addressable by PID. A step may stay on the host only by declaring pid_namespace_opt_out_reason, reported at run start and in the journal. Availability is probed before any step starts and an unavailable namespace refuses the run, never degrading to host processes. The reported per-step pid is the wrapper (unshare parent) host pid. Accident containment, not a security boundary: filesystem, sockets, network and cgroupfs stay shared; see the user guide for the uid/gid map, signal and setuid limits",
             ),
             (
                 "--allow-unwise-nest-dagruns",
@@ -1073,6 +1078,7 @@ fn box_config(
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: timeout_s,
             // THE CPU CEILING IS DERIVED, NOT DEFAULTED. Left unset, the step would inherit the
             // deliberately tiny 10-second per-step CPU floor, which exists as a forcing function
@@ -1308,6 +1314,8 @@ struct RunArgs {
     resource_caps_path: Option<String>,
     allow_cgroup_failure: bool,
     unsafe_no_cgroups: bool,
+    /// Opt-in per-step pid namespaces (`run` only; default off).
+    pid_namespaces: bool,
     allow_unwise_nest_dagruns: bool,
     small_default_cap: bool,
     cpu_timeout_multiplier: Option<f64>,
@@ -1377,6 +1385,7 @@ fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
         resource_caps_path: None,
         allow_cgroup_failure: false,
         unsafe_no_cgroups: false,
+        pid_namespaces: false,
         allow_unwise_nest_dagruns: false,
         small_default_cap: false,
         cpu_timeout_multiplier: None,
@@ -1542,6 +1551,12 @@ fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
             }
             "--allow-cgroup-failure" => a.allow_cgroup_failure = true,
             "--unsafe-no-cgroups" => a.unsafe_no_cgroups = true,
+            "--pid-namespaces" => {
+                if inline.is_some() {
+                    return Err(format!("unrecognized argument: {arg}"));
+                }
+                a.pid_namespaces = true;
+            }
             "--allow-unwise-nest-dagruns" => a.allow_unwise_nest_dagruns = true,
             "--small-default-cap" => a.small_default_cap = true,
             "--cpu-timeout-multiplier" => {
@@ -4999,6 +5014,7 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         // inherited budget, so runtime packing reads the floor static
         // sizing read. Absent or unparseable without a parent stays None.
         effective_max_mem_bytes,
+        a.pid_namespaces,
     );
     if custody {
         crate::orphan_custody::stop_custody();
@@ -6454,6 +6470,7 @@ mod tests {
             // wrong subcommand advertises a flag that subcommand will reject.
             "--admission",
             "--resource-caps-path",
+            "--pid-namespaces",
         ] {
             assert!(help.contains(flag), "missing {flag} from run help");
         }
@@ -6485,6 +6502,35 @@ mod tests {
         assert!(help.contains("$DAGRUN_EXTRA_ARGS"));
 
         assert!(help.contains("--profile-timeseries"));
+        assert!(help.contains("pid_namespace_opt_out_reason"));
+        assert!(help.contains("wrapper (unshare parent) host pid"));
+        assert!(!box_help(&palette).contains("--pid-namespaces"));
+        assert!(!sweep_help(&palette).contains("--pid-namespaces"));
+        let quick = quickstart(&palette);
+        assert!(quick.contains("--pid-namespaces"), "{quick}");
+        assert!(quick.contains("pid_namespace_opt_out_reason"), "{quick}");
+    }
+
+    #[test]
+    fn pid_namespaces_is_run_only_and_takes_no_value() {
+        assert!(!parse_run_args(&[]).unwrap().pid_namespaces);
+        assert!(
+            parse_run_args(&["--pid-namespaces".into()])
+                .unwrap()
+                .pid_namespaces
+        );
+        assert_eq!(
+            parse_run_args(&["--pid-namespaces=true".into()]).err(),
+            Some("unrecognized argument: --pid-namespaces=true".to_string())
+        );
+        assert_eq!(
+            parse_box_args(&["--pid-namespaces".into()]).unwrap_err(),
+            "unrecognized argument: --pid-namespaces"
+        );
+        assert_eq!(
+            parse_sweep_args(&["--pid-namespaces".into()]).unwrap_err(),
+            "unrecognized argument: --pid-namespaces"
+        );
     }
 
     #[test]

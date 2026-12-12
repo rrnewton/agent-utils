@@ -30,6 +30,7 @@ pub mod memory_feedback;
 pub mod model;
 pub mod orphan_custody;
 pub mod perflog;
+pub mod pid_namespace;
 pub use testrun_core::proccpu;
 #[cfg(test)]
 mod proccpu_fallback_tests;

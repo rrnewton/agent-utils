@@ -401,6 +401,7 @@ mod tests {
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: 0,
             cpu_timeout: 0,
             priority: 0,

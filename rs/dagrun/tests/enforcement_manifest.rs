@@ -27,6 +27,7 @@ const CONTAINED: &[(&str, bool)] = &[
     ("cpu_timeout", true),
     ("memory_max", true),
     ("oom_detection", true),
+    ("pid_namespace", true),
     ("pids_guard", false),
     ("run_timeout", true),
     ("wall_timeout", true),
@@ -41,6 +42,8 @@ const UNCONTAINED: &[(&str, bool)] = &[
     ("cpu_timeout", false),
     ("memory_max", false),
     ("oom_detection", false),
+    // Namespaces need no cgroup and the preflight refuses when unavailable.
+    ("pid_namespace", true),
     ("pids_guard", false),
     // Scheduler-side wall bounds and a pre-execution declaration check: no cgroup needed.
     ("run_timeout", true),

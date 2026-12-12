@@ -118,3 +118,18 @@ reason = "owner pid recorded by the wrkslots owner process this script started, 
 file = "py/wrkslots/tests/test_unit_proof_teardown.py"
 pattern = "os.kill(bootstrap,"
 reason = "bootstrap pid published by the fixture's own stopped bootstrap child in its private stop file; SIGCONT cleanup of that recorded child"
+
+[[allow]]
+file = "py/dagrun/pid_namespace_init.py"
+pattern = "os.kill(-1"
+reason = "namespace-wide signal sent only as that pid namespace's PID 1 (guarded by a getpid() == 1 check), confined by the kernel to the namespace"
+
+[[allow]]
+file = "rs/dagrun/src/pid_namespace.rs"
+pattern = "libc::kill(-1"
+reason = "namespace-wide signal sent only as that pid namespace's PID 1 (guarded by a getpid() == 1 check), confined by the kernel to the namespace"
+
+[[allow]]
+file = "py/tests/test_pid_namespaces.py"
+pattern = "os.kill(sentinel,"
+reason = "stray-kill control: guest first proves in-band confinement (own pid namespace inode, parent chain to PID 1, sentinel absent from /proc, exit 97 otherwise), then signals the test's own sentinel host pid, which must read ESRCH inside"

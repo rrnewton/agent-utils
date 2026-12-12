@@ -140,7 +140,7 @@ pub fn err(msg: impl Into<String>) -> DagJsonError {
 /// `cmds`, `timeouts`, `env_vars`, `description` vs `desc`. Silently ignored, the instruction is
 /// simply not carried out and the document still says it was: the step runs with no timeout, no
 /// dependency, no environment, and nothing anywhere reports it.
-const STEP_KEYS: [&str; 29] = [
+const STEP_KEYS: [&str; 30] = [
     "artifact_deps",
     "cmd",
     "cmdtype",
@@ -161,6 +161,7 @@ const STEP_KEYS: [&str; 29] = [
     "jobs_flag",
     "labels",
     "networkonly",
+    "pid_namespace_opt_out_reason",
     "priority",
     "publishes",
     "skip_reason",
@@ -922,6 +923,17 @@ pub fn dag_from_value(raw: &Value) -> Result<DagConfig, DagJsonError> {
         {
             return Err(err(format!("{where_}.fail_fast_family: must be non-empty")));
         }
+        // Preserved untrimmed: only a blank reason is refused, because an opt-out nobody
+        // explained is the silent case the reported-reason rule exists to prevent.
+        let pid_namespace_opt_out_reason = opt_str_or_none(sm, "pid_namespace_opt_out_reason")?;
+        if pid_namespace_opt_out_reason
+            .as_ref()
+            .is_some_and(|reason| reason.trim().is_empty())
+        {
+            return Err(err(format!(
+                "{where_}.pid_namespace_opt_out_reason: must be non-empty"
+            )));
+        }
         steps.push(Step {
             group: req_str(sm, "group", &where_)?,
             job: req_str(sm, "job", &where_)?,
@@ -942,6 +954,7 @@ pub fn dag_from_value(raw: &Value) -> Result<DagConfig, DagJsonError> {
             networkonly: opt_bool(sm, "networkonly", false)?,
             engine_only: opt_bool(sm, "engine_only", false)?,
             delegated_children: opt_bool(sm, "delegated_children", false)?,
+            pid_namespace_opt_out_reason,
             timeout: opt_int(sm, "timeout", default_step_timeout)?,
             cpu_timeout: opt_int(sm, "cpu_timeout", 0)?,
             priority: opt_int(sm, "priority", 0)?,
@@ -1504,6 +1517,15 @@ fn emit_step(s: &mut String, step: &Step, base: usize) {
     if step.delegated_children {
         s.push_str(&key);
         s.push_str("\"delegated_children\": true,\n");
+    }
+    // Emitted only when set, immediately after `delegated_children`, in the same position as
+    // the Python serializer: a graph that does not opt out stays byte-identical.
+    if let Some(reason) = &step.pid_namespace_opt_out_reason {
+        s.push_str(&key);
+        s.push_str(&format!(
+            "\"pid_namespace_opt_out_reason\": {},\n",
+            json_str(reason)
+        ));
     }
     // Both timeout fields are emitted only when SET. 0 is the "derive it" sentinel, and writing
     // it out would read as "no wall bound" — the opposite of what it means.
@@ -2119,6 +2141,54 @@ mod tests {
         .to_string();
         assert!(error.contains("delegated_children"), "{error}");
         assert!(error.contains("boolean"), "{error}");
+    }
+
+    #[test]
+    fn pid_namespace_opt_out_roundtrips_untrimmed_and_refuses_blank_or_wrong_type() {
+        let doc = r#"{"steps":[
+            {"group":"g","job":"host","cmd":"true","delegated_children":true,
+             "pid_namespace_opt_out_reason":" needs host pids "},
+            {"group":"g","job":"null","cmd":"true","pid_namespace_opt_out_reason":null},
+            {"group":"g","job":"ordinary","cmd":"true"}]}"#;
+        let cfg = dag_from_json(doc).unwrap();
+        assert_eq!(
+            cfg.steps[0].pid_namespace_opt_out_reason.as_deref(),
+            Some(" needs host pids ")
+        );
+        assert_eq!(cfg.steps[1].pid_namespace_opt_out_reason, None);
+        assert_eq!(cfg.steps[2].pid_namespace_opt_out_reason, None);
+        let encoded = dag_to_json(&cfg);
+        assert_eq!(
+            encoded.matches("\"pid_namespace_opt_out_reason\"").count(),
+            1
+        );
+        let delegated = encoded.find("\"delegated_children\"").unwrap();
+        let opt_out = encoded.find("\"pid_namespace_opt_out_reason\"").unwrap();
+        let jobs_flag = encoded.find("\"jobs_flag\"").unwrap();
+        assert!(delegated < opt_out && opt_out < jobs_flag, "{encoded}");
+        assert_eq!(dag_to_json(&dag_from_json(&encoded).unwrap()), encoded);
+
+        for value in [r#""""#, r#""   ""#] {
+            let error = dag_from_json(&format!(
+                r#"{{"steps":[{{"group":"g","job":"bad","cmd":"true","pid_namespace_opt_out_reason":{value}}}]}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("steps[0].pid_namespace_opt_out_reason: must be non-empty"),
+                "{error}"
+            );
+        }
+        let error = dag_from_json(
+            r#"{"steps":[{"group":"g","job":"bad","cmd":"true",
+                "pid_namespace_opt_out_reason":true}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("field 'pid_namespace_opt_out_reason' must be a string or null"),
+            "{error}"
+        );
     }
 
     #[test]

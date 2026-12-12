@@ -45,6 +45,7 @@ fn step(timeout: i64, cpu_timeout: i64) -> Step {
         networkonly: false,
         engine_only: false,
         delegated_children: false,
+        pid_namespace_opt_out_reason: None,
         timeout,
         cpu_timeout,
         jobs_flag: None,

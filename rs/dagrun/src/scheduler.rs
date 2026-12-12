@@ -552,7 +552,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DESCENDANT_KILL_SWEEPS: usize = 4;
 /// Grace after SIGTERM so an inner runner can identify the test it was executing before SIGKILL.
 /// The behavioral differential pins this duration across package implementations.
-const REAP_TERM_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const REAP_TERM_GRACE: Duration = Duration::from_secs(5);
 const REAP_TERM_POLL: Duration = Duration::from_millis(100);
 /// Latches once the unboxed-teardown warning has been emitted, so it is stated once per run
 /// instead of once per step.
@@ -1784,6 +1784,11 @@ struct Runner {
     /// within. `None` leaves admission exactly as it was. Only the
     /// crate-only CLI path sets it; public library wrappers pass `None`.
     max_mem_bytes: Option<i64>,
+    /// Opt-in `--pid-namespaces`. Only the crate-only CLI path sets it, with
+    /// the wrapper its preflight proved; public library wrappers leave both
+    /// off, so a library run is never namespaced by surprise.
+    pid_namespaces: bool,
+    pid_namespace_wrapper: Option<crate::pid_namespace::PidNamespaceWrapper>,
     /// Run-level modeled footprint floor, as static sizing read it.
     mem_cap_floor_bytes: i64,
     /// Run-level modeled footprint safety factor, as static sizing read it.
@@ -1940,6 +1945,8 @@ impl Runner {
             cgroups,
             mem_cap_factor: capped.mem_cap_factor,
             max_mem_bytes: None,
+            pid_namespaces: false,
+            pid_namespace_wrapper: None,
             mem_cap_floor_bytes: capped.mem_cap_floor_bytes,
             outer_mem_safety_factor: capped.outer_mem_safety_factor,
             default_step_mem_cap_bytes: capped.default_step_mem_cap_bytes,
@@ -2635,6 +2642,8 @@ impl Runner {
                 let cpu_timeout_platform = self.cpu_timeout_platform.clone();
                 let profile_timeseries_interval = self.profile_timeseries_interval;
                 let loadavg_path = self.loadavg_path.clone();
+                let pid_namespaces = self.pid_namespaces;
+                let pid_namespace_wrapper = self.pid_namespace_wrapper.clone();
                 let recovery = SupervisorRecovery {
                     step: step.clone(),
                     shared: Arc::clone(&shared),
@@ -2680,6 +2689,8 @@ impl Runner {
                                 cpu_timeout_platform,
                                 profile_timeseries_interval,
                                 loadavg_path,
+                                pid_namespaces,
+                                pid_namespace_wrapper,
                                 run_origin: wall_start,
                                 resource_reservation,
                                 artifact_ready_dir,
@@ -3636,6 +3647,9 @@ struct StepCtx {
     profile_timeseries_interval: Option<Duration>,
     /// Loadavg source for the journal's per-step host-load fields (#2747).
     loadavg_path: PathBuf,
+    /// Whether the run requested `--pid-namespaces`, and the proved wrapper.
+    pid_namespaces: bool,
+    pid_namespace_wrapper: Option<crate::pid_namespace::PidNamespaceWrapper>,
     /// Monotonic origin every profiled step measures its start/finish offset from, so two rows of
     /// one run can be tested for OVERLAP. Monotonic, not wall clock: a clock step mid-run must not
     /// make one step appear to precede another.
@@ -3917,6 +3931,8 @@ fn run_step(ctx: StepCtx) {
         cpu_timeout_platform,
         profile_timeseries_interval,
         loadavg_path,
+        pid_namespaces,
+        pid_namespace_wrapper,
         run_origin,
         resource_reservation,
         artifact_ready_dir,
@@ -3979,6 +3995,18 @@ fn run_step(ctx: StepCtx) {
         // configured CARGO_BUILD_JOBS channel cannot be overwritten by that outer default. The
         // name was validated before any node could spawn and the value is a decimal integer.
         base_cmd = format!("{}{base_cmd}", checked_jobs_env_export(name, value));
+    }
+    // The namespace wrapper goes around the finished base command (jobs-env
+    // export included, so it runs inside) and before cgroup preparation, so
+    // the bash leader still self-moves into the step cgroup from the host and
+    // then `exec`s the wrapper: the reported PID is the wrapper host PID.
+    // A reported opt-out is the only step a requested run leaves on the host.
+    if let (true, None, Some(wrapper)) = (
+        pid_namespaces,
+        &step.pid_namespace_opt_out_reason,
+        &pid_namespace_wrapper,
+    ) {
+        base_cmd = wrapper.wrap(&base_cmd);
     }
     // cpu.max core cap. `inner_jobs` (declared width) still keys the command's `-j` flag above;
     // the cgroup core cap falls back to the small default so an undeclared step is 1-core-boxed
@@ -4204,10 +4232,24 @@ fn run_step(ctx: StepCtx) {
         let mut fields: Vec<(&str, JournalValue)> = vec![
             ("step", JournalValue::Text(tag.clone())),
             ("pid", JournalValue::Text(pid.to_string())),
+            (
+                "pid_namespace",
+                JournalValue::Text(
+                    crate::pid_namespace::step_state(pid_namespaces, &step).to_string(),
+                ),
+            ),
+        ];
+        if let (true, Some(reason)) = (pid_namespaces, &step.pid_namespace_opt_out_reason) {
+            fields.push((
+                "pid_namespace_opt_out_reason",
+                JournalValue::Text(reason.clone()),
+            ));
+        }
+        fields.extend([
             ("priority", JournalValue::Text(step.priority.to_string())),
             ("timeout_s", JournalValue::Text(wall_budget.to_string())),
             ("cmd", JournalValue::Text(run_cmd.clone())),
-        ];
+        ]);
         fields.extend(load_journal_fields("start", load_start));
         e.record_values("step_start", &fields);
     }
@@ -5500,6 +5542,7 @@ pub fn run_dag_boxed_deadline_limited_with_cpu(
         None,
         Vec::new(),
         None,
+        false,
     )
 }
 
@@ -5530,14 +5573,15 @@ pub fn run_dag_boxed_deadline_limited_with_resource_caps(
         None,
         Vec::new(),
         None,
+        false,
     )
 }
 
-/// CLI-only deepest scheduler path, carrying the effective memory budget
-/// and an opt-in cgroup time-series interval.
+/// CLI-only deepest scheduler path, carrying the effective memory budget,
+/// an opt-in cgroup time-series interval and opt-in pid namespaces.
 ///
 /// Public library wrappers intentionally retain their existing signatures
-/// and pass no budget or interval, so library admission is unchanged.
+/// and pass no budget, interval or namespaces, so library runs are unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
     cfg: &DagConfig,
@@ -5552,6 +5596,7 @@ pub(crate) fn run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
     profile_timeseries_interval: Option<Duration>,
     runtime_skips: Vec<(String, String)>,
     max_mem_bytes: Option<i64>,
+    pid_namespaces: bool,
 ) -> RunResult {
     run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
         cfg,
@@ -5567,6 +5612,7 @@ pub(crate) fn run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
         profile_timeseries_interval,
         runtime_skips,
         max_mem_bytes,
+        pid_namespaces,
     )
 }
 
@@ -5595,6 +5641,7 @@ pub(crate) fn run_dag_boxed_limited_with_timeseries(
         profile_timeseries_interval,
         Vec::new(),
         None,
+        false,
     )
 }
 
@@ -5613,6 +5660,7 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
     profile_timeseries_interval: Option<Duration>,
     runtime_skips: Vec<(String, String)>,
     max_mem_bytes: Option<i64>,
+    pid_namespaces: bool,
 ) -> RunResult {
     if let Some(interval) = profile_timeseries_interval {
         if !(Duration::from_millis(50)..=Duration::from_secs(10)).contains(&interval) {
@@ -5759,6 +5807,33 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
             };
         }
     }
+    // Opt-in pid namespaces are proven ONCE, here, after every graph refusal
+    // and before a runner (or any step) exists. Unavailable is a hard refusal:
+    // degrading to host processes would run exactly what the flag was asked
+    // to prevent, under a log that still says the flag was given.
+    let pid_namespace_wrapper = if pid_namespaces {
+        let lane =
+            crate::capabilities::Lane::of_boxed(matches!(&cgroups, Some(cg) if cg.enabled()));
+        let proved = if crate::capabilities::is_enforced("pid_namespace", lane) {
+            crate::pid_namespace::preflight(None)
+        } else {
+            Err(format!(
+                "pid_namespace is not enforced on the {} lane",
+                lane.as_str()
+            ))
+        };
+        match proved {
+            Ok(wrapper) => Some(wrapper),
+            Err(detail) => {
+                eprintln!(
+                    "[scheduler] ERROR: REFUSING to run before any node starts: --pid-namespaces was requested but pid namespaces are unavailable: {detail}; no step was started and the run was not degraded to host processes"
+                );
+                return RunResult::default();
+            }
+        }
+    } else {
+        None
+    };
     if let Some(cg) = &cgroups {
         if !cg.enabled() {
             // No Silent Failure: a present-but-disabled manager means containment is degraded.
@@ -5823,6 +5898,8 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
     );
     runner.runtime_skips = runtime_skips;
     runner.max_mem_bytes = max_mem_bytes;
+    runner.pid_namespaces = pid_namespaces;
+    runner.pid_namespace_wrapper = pid_namespace_wrapper;
     // ANNOUNCE THE EVIDENCE PATH ONCE, AT THE START. A durable log nobody can find is not
     // evidence; and printing it only on failure is printing it only where the run still had a
     // chance to print something. Stated up front, it is on the console even for a run that is
@@ -5862,8 +5939,12 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
                     containment.subtree_killable().to_string(),
                 ),
                 ("detail", containment.describe()),
+                ("pid_namespaces", pid_namespaces.to_string()),
             ],
         );
+    }
+    if pid_namespaces {
+        eprintln!("{}", crate::pid_namespace::console_line(&cfg.steps));
     }
     let (_ok, wall) = runner.run();
     runner.result(wall)
@@ -7526,6 +7607,7 @@ int main(void) {
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: 1800,
             cpu_timeout: 0,
             priority: 0,
@@ -8108,6 +8190,7 @@ int main(void) {
                 "host node v16 < 20; Node 22 not provisioned".to_string(),
             )],
             None,
+            false,
         );
         assert!(res.ok);
         assert!(!forbidden.exists());
@@ -8119,6 +8202,48 @@ int main(void) {
             )]
         );
         assert_eq!(res.skipped, vec!["browser.page".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pid_namespace_registry_flag_gates_the_preflight() {
+        // Flip the published flag off: a requested run refuses before any
+        // step, which is what makes the manifest entry load-bearing.
+        let dir = std::env::temp_dir().join(format!("dagrun-pid-ns-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let forbidden = dir.join("forbidden");
+        let cfg = DagConfig {
+            steps: vec![step(
+                "g",
+                "j",
+                &format!("touch {}", forbidden.display()),
+                &[],
+                0.0,
+                &[],
+            )],
+            ..Default::default()
+        };
+        let res = crate::capabilities::with_registry_override("pid_namespace", false, || {
+            run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
+                &cfg,
+                1,
+                1,
+                false,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                true,
+            )
+        });
+        assert!(!res.ok);
+        assert!(res.outcomes.is_empty());
+        assert!(!forbidden.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

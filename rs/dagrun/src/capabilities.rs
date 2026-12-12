@@ -29,7 +29,8 @@
 //! fails loudly at the moment it runs, rather than reading as "not enforced" and silently
 //! switching the guard off — which is the exact failure this module exists to prevent.
 //!
-//! WHICH KEYS ACTUALLY GATE SOMETHING. Four of the nine are directly load-bearing on both lanes.
+//! WHICH KEYS ACTUALLY GATE SOMETHING. Six of the ten participate: five are directly
+//! load-bearing here, and `pids_guard` gates code in the companion engine (below).
 //! `cpu_timeout` is load-bearing for exact contained enforcement while an explicitly
 //! non-contractual procfs fallback may still act on the uncontained lane:
 //!
@@ -39,6 +40,7 @@
 //! | `wall_timeout`  | the scheduler's per-step wait deadline                               |
 //! | `oom_detection` | the post-step `memory.events` read: any positive `oom`, `oom_kill` or `oom_group_kill` |
 //! | `memory_max`    | the per-step inner `memory.max` write in the cgroup manager          |
+//! | `pid_namespace` | the `--pid-namespaces` preflight, before any step starts              |
 //!
 //! `pids_guard` gates the per-step `pids.max` write in the companion reference engine, which is
 //! the only one with any pids plumbing; this engine has none, which is what `pids_guard: false`
@@ -114,9 +116,9 @@ impl Capability {
 /// the ONLY place the answer is written down: the manifest is generated from it and the guard
 /// sites listed in the module docs consult it. The boxed smoke tests in each build anchor the
 /// `contained` column to real behaviour wherever a cgroup-v2 + systemd --user scope exists; in the
-/// `uncontained` column only `run_timeout`, `wall_timeout` and `write_domains` survive, because
-/// those are guaranteed. A best-effort procfs CPU floor may also act, but remains outside
-/// the Boolean contract because it misses process-group escapees.
+/// `uncontained` column only `pid_namespace`, `run_timeout`, `wall_timeout` and `write_domains`
+/// survive, because those are guaranteed. A best-effort procfs CPU floor may also act, but
+/// remains outside the Boolean contract because it misses process-group escapees.
 pub const ENFORCEMENT_REGISTRY: &[Capability] = &[
     Capability {
         key: "cpu_affinity",
@@ -153,6 +155,16 @@ pub const ENFORCEMENT_REGISTRY: &[Capability] = &[
         uncontained: false,
         summary: "failure attributed to OOM when any cgroup memory.events oom, oom_kill or \
                   oom_group_kill count is positive",
+    },
+    Capability {
+        key: "pid_namespace",
+        contained: true,
+        // Namespaces need no cgroup, and the preflight refuses when they are
+        // unavailable rather than degrading, so the guard holds on both lanes.
+        uncontained: true,
+        summary: "opt-in --pid-namespaces: each step runs in its own user+pid+mount namespace \
+                  behind a dagrun PID 1 (reported per-step opt-outs excepted); refuse when \
+                  unavailable",
     },
     Capability {
         key: "pids_guard",
@@ -355,10 +367,11 @@ mod tests {
     /// companion reference engine must print the same one.
     const PUBLISHED_MANIFEST: &str = concat!(
         r#"{"contained":{"cpu_affinity":true,"cpu_bandwidth":true,"cpu_timeout":true,"#,
-        r#""memory_max":true,"oom_detection":true,"pids_guard":false,"run_timeout":true,"#,
-        r#""wall_timeout":true,"write_domains":true},"#,
+        r#""memory_max":true,"oom_detection":true,"pid_namespace":true,"pids_guard":false,"#,
+        r#""run_timeout":true,"wall_timeout":true,"write_domains":true},"#,
         r#""uncontained":{"cpu_affinity":false,"cpu_bandwidth":false,"cpu_timeout":false,"#,
-        r#""memory_max":false,"oom_detection":false,"pids_guard":false,"run_timeout":true,"#,
+        r#""memory_max":false,"oom_detection":false,"pid_namespace":true,"pids_guard":false,"#,
+        r#""run_timeout":true,"#,
         r#""wall_timeout":true,"write_domains":true}}"#,
     );
 
@@ -390,6 +403,8 @@ mod tests {
             assert!(is_enforced("wall_timeout", Lane::Uncontained));
             assert!(is_enforced("run_timeout", Lane::Uncontained));
             assert!(is_enforced("write_domains", Lane::Uncontained));
+            assert!(is_enforced("pid_namespace", Lane::Contained));
+            assert!(is_enforced("pid_namespace", Lane::Uncontained));
             // Enforced on neither.
             assert!(!is_enforced("pids_guard", Lane::Contained));
             assert!(!is_enforced("pids_guard", Lane::Uncontained));

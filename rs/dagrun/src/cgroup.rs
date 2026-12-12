@@ -284,7 +284,7 @@ pub fn parse_memory_stat_anon_shmem(text: &str) -> Option<MemoryStatSample> {
 /// but NOT cgroup membership, so it stays reachable by `cgroup.kill` even though a process-group
 /// kill can no longer see it. Migration is fail-closed: executing the command under an empty cap
 /// would falsely claim containment while leaving the actual process tree outside it.
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 

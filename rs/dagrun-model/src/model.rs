@@ -494,6 +494,12 @@ pub struct Step {
     /// Allow this step to launch nested schedulers inside a cgroup subtree delegated by
     /// the outer scheduler. False preserves the default nested-invocation refusal.
     pub delegated_children: bool,
+    /// Why this step stays in the host PID namespace under `--pid-namespaces`.
+    ///
+    /// `None` means the step is namespaced when the run requests it. A non-empty reason is a
+    /// reported per-step opt-out, never a silent one: the run-start console line and the step's
+    /// journal record both name it. Without the flag the field changes nothing.
+    pub pid_namespace_opt_out_reason: Option<String>,
     /// Wall-clock ceiling in seconds. `0` means UNDECLARED, not unlimited: the effective bound
     /// is then derived (see [`resolved_wall_timeout`]) from the step's CPU budget, or falls back
     /// to [`DEFAULT_STEP_TIMEOUT`]. A hardcoded 1800 here was the load-sensitive number baked
@@ -2195,6 +2201,7 @@ mod tests {
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: DEFAULT_STEP_TIMEOUT,
             cpu_timeout: 0,
             jobs_flag: None,
@@ -2229,6 +2236,7 @@ mod tests {
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: DEFAULT_STEP_TIMEOUT,
             cpu_timeout: 0,
             jobs_flag: jobs_flag.map(str::to_string),
@@ -2706,6 +2714,7 @@ mod cpu_timeout_multiplier_tests {
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: DEFAULT_STEP_TIMEOUT,
             cpu_timeout,
             jobs_flag: None,
@@ -2885,6 +2894,7 @@ mod carry_tests {
             networkonly: false,
             engine_only: false,
             delegated_children: false,
+            pid_namespace_opt_out_reason: None,
             timeout: DEFAULT_STEP_TIMEOUT,
             cpu_timeout: 0,
             jobs_flag: None,

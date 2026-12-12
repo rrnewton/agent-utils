@@ -16,6 +16,11 @@ fn main() -> ExitCode {
         Some(dagrun::profile_capture::PROFILE_GROUP_SIGNAL_COMMAND)
     ) {
         dagrun::profile_capture::run_group_signal_helper(&args[1..])
+    } else if matches!(
+        args.first().map(String::as_str),
+        Some(dagrun::pid_namespace::PID_NAMESPACE_INIT_COMMAND)
+    ) {
+        dagrun::pid_namespace::run_pid_namespace_init(&args[1..])
     } else if matches!(args.first().map(String::as_str), Some("__hold" | "__probe")) {
         cpuset_allocator::run(&args)
     } else {
