@@ -1672,19 +1672,7 @@ fn match_part_set(doc: &Value, text: &str) -> Option<Vec<usize>> {
 /// only while its path still names the locked file: a holder that removed the file
 /// ([`remove_assembly_locked`]) leaves the old inode behind, and a process that opened it before
 /// the removal gets WouldBlock here instead of a second, private lock.
-/// An assembly lock that unlocks explicitly on drop (#2588). Closing
-/// alone does not release a flock while a child forked by another thread
-/// still holds the inherited descriptor, so the next step of the same
-/// sweep could read its own assembly as held and skip it.
-struct AssemblyLock(std::fs::File);
-
-impl Drop for AssemblyLock {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
-}
-
-fn assembly_lock(state: &Path, id: &str) -> std::io::Result<AssemblyLock> {
+fn assembly_lock(state: &Path, id: &str) -> std::io::Result<agent_queue::fsio::HeldLock> {
     use std::os::unix::fs::MetadataExt as _;
     let lock_path = lock_path(state, id);
     crate::jsonfile::create_private_dir_all(&assembly_dir(state))?;
@@ -1695,11 +1683,13 @@ fn assembly_lock(state: &Path, id: &str) -> std::io::Result<AssemblyLock> {
         .open(&lock_path)?;
     use fs2::FileExt as _;
     file.try_lock_exclusive()?;
+    // Wrap at once (#2588): explicit unlock on drop, so a child forked
+    // by another thread cannot keep this flock held after the sweep.
+    // Unregistered, because a second description must still contend.
+    let file = agent_queue::fsio::HeldLock::unregistered(file);
     let held = file.metadata()?;
     match std::fs::metadata(&lock_path) {
-        Ok(named) if named.ino() == held.ino() && named.dev() == held.dev() => {
-            Ok(AssemblyLock(file))
-        }
+        Ok(named) if named.ino() == held.ino() && named.dev() == held.dev() => Ok(file),
         _ => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
     }
 }

@@ -387,7 +387,18 @@ pub enum CloudInject {
 /// liveness probe. The idempotency key makes a retry after `Refused`
 /// journal nothing twice.
 pub fn inject_cloud_input(info: &CloudInfo, id: &str, text: &str) -> CloudInject {
-    let mut command = std::process::Command::new(agentcloudctl_binary());
+    inject_cloud_input_with(info, id, text, &agentcloudctl_binary())
+}
+
+/// [`inject_cloud_input`] through one named binary, so a test can use a
+/// fake without setting process-wide environment other tests read (#2588).
+pub(crate) fn inject_cloud_input_with(
+    info: &CloudInfo,
+    id: &str,
+    text: &str,
+    binary: &Path,
+) -> CloudInject {
+    let mut command = std::process::Command::new(binary);
     command.arg("send");
     if let Some(endpoint) = &info.endpoint {
         command.args(["--ws-url", endpoint]);
@@ -413,7 +424,7 @@ pub fn inject_cloud_input(info: &CloudInfo, id: &str, text: &str) -> CloudInject
 
 /// The `agentcloudctl` binary used for session probes:
 /// `$AGENT_TEAMS_AGENTCLOUDCTL`, else `agentcloudctl` on PATH.
-fn agentcloudctl_binary() -> PathBuf {
+pub(crate) fn agentcloudctl_binary() -> PathBuf {
     if let Some(chosen) = std::env::var_os("AGENT_TEAMS_AGENTCLOUDCTL") {
         return PathBuf::from(chosen);
     }
@@ -434,16 +445,17 @@ fn run_bounded(
 ) -> Result<(bool, String), String> {
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::null());
+    // One deadline for spawn and run together.
+    let deadline = std::time::Instant::now() + timeout;
     // ETXTBSY is a just-written executable still open in a sibling
     // thread's forked child (#2588); nothing ran, so try again briefly.
-    let mut attempt = 0;
     let mut child = loop {
         match command.spawn() {
             Ok(child) => break child,
             Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 =>
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
             {
-                attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(error) => return Err(format!("cannot run probe: {error}")),
@@ -456,7 +468,6 @@ fn run_bounded(
             text
         })
     });
-    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,

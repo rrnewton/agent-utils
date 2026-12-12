@@ -725,6 +725,7 @@ fn agentctl_queue_deliverer_uses_agent_queue() {
             ..Default::default()
         },
         drain_state_dir: None,
+        cloud_binary: std::path::PathBuf::from("agentcloudctl"),
     };
     let now_ms = agent_teams::timeutil::now_unix_ms();
     let id = "tm-sim-dddddddddddddddd";
@@ -1057,6 +1058,7 @@ fn auto_drain_spawns_bounded_helper() {
             ..Default::default()
         },
         drain_state_dir: Some(state.clone()),
+        cloud_binary: std::path::PathBuf::from("agentcloudctl"),
     };
     let id1 = "tm-sim-1111111111111111";
     assert_eq!(
@@ -1176,6 +1178,7 @@ fn reconcile_folds_queue_terminal_state_into_the_ledger() {
             ..Default::default()
         },
         drain_state_dir: None,
+        cloud_binary: std::path::PathBuf::from("agentcloudctl"),
     };
     let ctx = AcceptContext {
         state: &state,
@@ -1370,6 +1373,7 @@ fn reconcile_covers_drain_gaps_a_to_d() {
             ..Default::default()
         },
         drain_state_dir: None,
+        cloud_binary: std::path::PathBuf::from("agentcloudctl"),
     };
     let ctx = AcceptContext {
         state: &state,
@@ -1827,6 +1831,7 @@ fn accept_to_missing_target_is_undeliverable_and_claims_nothing() {
             ..Default::default()
         },
         drain_state_dir: None,
+        cloud_binary: std::path::PathBuf::from("agentcloudctl"),
     };
     let ctx = AcceptContext {
         state: &state,

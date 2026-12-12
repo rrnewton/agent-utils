@@ -217,6 +217,8 @@ pub struct AgentctlQueueDeliverer {
     /// State directory holding the drain lock and `team-log.jsonl`;
     /// `None` disables auto-drain (tests, embedding).
     pub drain_state_dir: Option<PathBuf>,
+    /// The `agentcloudctl` binary cloud targets inject through.
+    pub cloud_binary: PathBuf,
 }
 
 impl AgentctlQueueDeliverer {
@@ -339,7 +341,12 @@ impl Deliverer for AgentctlQueueDeliverer {
         // Herdr-hosted). Inject it into the session at handover instead,
         // through the orchestrator, never a terminal tab.
         if let Some(info) = self.cloud_info() {
-            return match crate::proof::inject_cloud_input(&info, id, rendered) {
+            return match crate::proof::inject_cloud_input_with(
+                &info,
+                id,
+                rendered,
+                &self.cloud_binary,
+            ) {
                 crate::proof::CloudInject::Injected => Handover::Accepted,
                 crate::proof::CloudInject::Refused(reason) => Handover::Refused(reason),
                 crate::proof::CloudInject::Uncertain(reason) => Handover::PossiblySubmitted(reason),
@@ -775,6 +782,7 @@ pub fn deliverer_for(
                 agent: coordinator,
                 auto_drain,
                 drain_state_dir,
+                cloud_binary: crate::proof::agentcloudctl_binary(),
             }))
         }
         "command" => {
@@ -828,6 +836,7 @@ mod tests {
         .expect("record file");
         std::fs::write(dir.join("coordinator.json"), "{\"name\": \"coord7\"}")
             .expect("designation");
+        let (script, log) = fake_cloudctl(&dir);
         let deliverer = AgentctlQueueDeliverer {
             team: "tools".to_string(),
             queue_dir: agent_dir.join("queue"),
@@ -839,16 +848,11 @@ mod tests {
                 ready_timeout_seconds: 120,
             },
             drain_state_dir: None,
+            cloud_binary: script,
         };
         let envelope = json!({"id": "m-1", "body_sha256": "abc"});
         assert_eq!(deliverer.undeliverable_reason(), None);
-        let _guard = CLOUD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (script, log) = fake_cloudctl(&dir);
-        // SAFETY: serialised by CLOUD_ENV_LOCK; no other test reads this var.
-        unsafe { std::env::set_var("AGENT_TEAMS_AGENTCLOUDCTL", &script) };
         let outcome = deliverer.handover("m-1", &envelope, "hello coordinator");
-        unsafe { std::env::remove_var("AGENT_TEAMS_AGENTCLOUDCTL") };
-        drop(_guard);
         assert_eq!(outcome, Handover::Accepted);
         assert!(std::fs::read_to_string(&log)
             .expect("injection recorded")
@@ -856,9 +860,6 @@ mod tests {
         assert_eq!(deliverer.contains("m-1"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    /// Serialises the tests that point `$AGENT_TEAMS_AGENTCLOUDCTL` at a fake.
-    static CLOUD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn fake_cloudctl(dir: &Path) -> (PathBuf, PathBuf) {
         use std::io::Write;
@@ -899,14 +900,11 @@ mod tests {
     /// while every auto-drain refused the agent as not Herdr-hosted).
     #[test]
     fn cloud_coordinator_handover_injects_instead_of_parking() {
-        let _guard = CLOUD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("agent-teams-inject-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("registry");
         cloud_registry(&dir);
         let (script, log) = fake_cloudctl(&dir);
-        // SAFETY: serialised by CLOUD_ENV_LOCK; no other test reads this var.
-        unsafe { std::env::set_var("AGENT_TEAMS_AGENTCLOUDCTL", &script) };
         let agent_dir = dir.join("agents").join("coord7");
         let deliverer = AgentctlQueueDeliverer {
             team: "tools".to_string(),
@@ -919,10 +917,10 @@ mod tests {
                 ready_timeout_seconds: 120,
             },
             drain_state_dir: None,
+            cloud_binary: script,
         };
         let envelope = json!({"id": "m-9", "body_sha256": "abc"});
         let outcome = deliverer.handover("m-9", &envelope, "hello coordinator");
-        unsafe { std::env::remove_var("AGENT_TEAMS_AGENTCLOUDCTL") };
         assert_eq!(outcome, Handover::Accepted);
         let calls = std::fs::read_to_string(&log).expect("injection was recorded");
         assert!(

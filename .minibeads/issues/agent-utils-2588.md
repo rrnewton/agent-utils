@@ -48,7 +48,8 @@ Same signature seen 2026-12-01 in the sibling coordinator crate's library suite:
   to a script answering `coordinator` for every registry, and parallel
   health tests resolve fixtures through `coordinator_show`, so a fixture
   designated `coord` read as missing `coordinator`. The binary is now
-  injected; no test sets that variable.
+  injected, as is the cloud fake (`AGENT_TEAMS_AGENTCLOUDCTL` had the
+  same unsound set_var shape); no agent-teams test sets either variable.
 - Fork-inherited descriptors: a just-written fake could exec as ETXTBSY
   (`coordinator show` and the bounded cloud probe now retry only that
   spawn error), and an assembly flock closed without unlocking could stay
