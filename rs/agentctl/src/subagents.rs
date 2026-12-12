@@ -13372,13 +13372,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 record.name
             )),
             None if warning.is_some() => warning,
-            None if matches!(
-                record.harness.as_str(),
-                "claude" | "codex" | "muse" | "agy"
-            ) || record.is_headless() || record.is_cloud() =>
+            // One wording in both editions: the evidence each can use
+            // differs, so the warning claims only the shared outcome.
+            None if matches!(record.harness.as_str(), "claude" | "codex" | "muse" | "agy")
+                || record.is_headless()
+                || record.is_cloud() =>
             {
                 Some(format!(
-                    "native conversation of {} is unknown: no session was reported by its pane or held by its processes before archival",
+                    "native conversation of {} is unknown: no session was captured before archival",
                     record.name
                 ))
             }
@@ -33910,10 +33911,9 @@ fi
         super::revive::pretend_held_files(Some(Vec::new()));
         let stopped = manager.stop("worker").unwrap();
         super::revive::pretend_held_files(None);
-        assert!(
-            stopped["native_session_warning"]
-                .as_str()
-                .is_some_and(|warning| warning.contains("unknown")),
+        assert_eq!(
+            stopped["native_session_warning"],
+            "native conversation of worker is unknown: no session was captured before archival",
             "{stopped}"
         );
         assert_eq!(stopped["slot_removal"]["removed"], true, "{stopped}");

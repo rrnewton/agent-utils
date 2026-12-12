@@ -62,7 +62,10 @@ def test_stop_without_any_session_report_warns_and_archives_null(
         fake.infos[record.pane_id], session_agent=None, session_value=None,
     )
     stopped = manager.stop("worker")
-    assert "unknown" in str(stopped["native_session_warning"])
+    assert stopped["native_session_warning"] == (
+        "native conversation of worker is unknown: no session was "
+        "captured before archival"
+    )
     archived = json.loads((Path(str(stopped["archive"])) / "agent.json").read_text(encoding="utf-8"))
     assert archived["native_session"] is None
 
