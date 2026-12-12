@@ -7,7 +7,7 @@
 //! ```text
 //! REGISTRY/
 //!   profiles.json, coordinator.json, restore.json, landing-queue.json    fixed
-//!   .identity.lock, .coordinator.lock, .restore.lock, .chat-binding.lock fixed, registry-wide
+//!   .identity.lock, .coordinator.lock, .restore.lock, .chat_binding.lock fixed, registry-wide
 //!   agents/<name>/            one directory per active agent: agent.json, queue/, logs
 //!   agents/agent.json         the layout tripwire (below); never an agent
 //!   locks/<name>.lock         the agent's lifecycle lock
@@ -109,8 +109,10 @@ pub const RESERVED_NAMES: [&str; 9] = [
 ];
 /// The registry-wide lock files, `REGISTRY/.<stem>.lock`, that are fixed items, not agents'
 /// layout-1 locks. Layout 1 shared `.coordinator.lock` between the designation and an agent
-/// named `coordinator`; it stays, as the designation lock.
-pub const FIXED_LOCK_STEMS: [&str; 4] = ["identity", "coordinator", "restore", "chat-binding"];
+/// named `coordinator`; it stays, as the designation lock. `chat_binding` holds an underscore
+/// no agent name may, so it can never be a layout-1 agent's lock; `.chat-binding.lock` is that
+/// agent's, and is listed and migrated as one.
+pub const FIXED_LOCK_STEMS: [&str; 4] = ["identity", "coordinator", "restore", "chat_binding"];
 /// The last day on which readers accept layout 1 (#593 registry-agents-subdir).
 pub const LEGACY_SUPPORT_ENDS: &str = "2026-11-26";
 /// The issue that removes layout-1 support after [`LEGACY_SUPPORT_ENDS`].
@@ -773,6 +775,9 @@ mod tests {
             ".a.rank.lock",
             ".a.watcher.lock",
             ".identity.lock",
+            // The fixed chat-binding lock, and the layout-1 lock of an
+            // agent of nearly that name: only the agent's is listed.
+            ".chat_binding.lock",
             ".chat-binding.lock",
             ".coordinator.lock",
             ".coordinator.rank.lock",
@@ -784,7 +789,18 @@ mod tests {
         }
         let found = legacy_lock_files(&registry).unwrap();
         let agents: Vec<&str> = found.iter().map(|(agent, _)| agent.as_str()).collect();
-        assert_eq!(agents, ["a", "a", "a", "b-2", "coordinator", "coordinator"]);
+        assert_eq!(
+            agents,
+            [
+                "a",
+                "a",
+                "a",
+                "b-2",
+                "chat-binding",
+                "coordinator",
+                "coordinator"
+            ]
+        );
         fs::remove_dir_all(registry).unwrap();
     }
 

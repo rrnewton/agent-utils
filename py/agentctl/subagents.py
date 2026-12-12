@@ -773,15 +773,20 @@ def _rfc3339_from_millis(millis: int) -> str:
             f"{millis % 1_000:03}Z")
 
 
-def _relay_receipt_operation_id(
-    channel_id: str, thread_id: str, message_id: str, body: str,
+def _rename_binding_operation_id(
+    channel_id: str, thread_id: str, root_message_id: str, journal_id: str, body: str,
 ) -> str:
-    """The Rust bridge's deterministic notice operation id: retries of
-    the same notice reuse it, so neither edition posts it twice."""
+    """The Rust bridge's rename-notice operation id, byte for byte.
+    The journal is part of the identity, not only the row and the
+    body: a thread moved A to B, B to A, then A to B again is owed
+    the first wording a second time, and an identity of row and body
+    alone would let the helper's ledger absorb that notice as the
+    first. A crash rerun carries the same journal, so neither
+    edition posts one rename's notice twice."""
     digest = hashlib.sha256(
-        b"agent-teams-relay-receipt\0" + channel_id.encode("utf-8") + b"\0"
-        + thread_id.encode("utf-8") + b"\0" + message_id.encode("utf-8") + b"\0"
-        + body.encode("utf-8")).digest()
+        b"agentctl-rename-binding-notice\0"
+        + b"\0".join(part.encode("utf-8") for part in
+                      (channel_id, thread_id, root_message_id, journal_id, body))).digest()
     raw = bytearray(digest[:16])
     raw[6] = (raw[6] & 0x0F) | 0x40
     raw[8] = (raw[8] & 0x3F) | 0x80
@@ -3430,14 +3435,17 @@ class ManagedAgents:
     @contextmanager
     def _chat_binding_lock(self) -> Iterator[None]:
         """Hold the registry's chat-binding lock (#2818, #2839), the
-        same flock the Rust binds, sweep, and rename hold. Lock order,
-        everywhere: this lock first; then, in a rename only, the sorted
-        agent name locks, the identity lock, and the queue and pane
-        locks; then one bridge state lock at a time. No path takes them
-        in the other order, so the order cannot cycle."""
+        same flock the Rust binds and rename hold, and its
+        dead-binding sweep tries. Lock order, everywhere: this lock
+        first; then, in a rename only, the sorted agent name locks,
+        the identity lock, and the queue and pane locks; then one
+        bridge state lock at a time. No path takes them in the other
+        order, so the order cannot cycle. The underscore is
+        load-bearing: no agent name holds one, so this fixed lock can
+        never be a layout-1 agent's ``.<name>.lock``."""
         self._prepare()
         descriptor = agent._open_private_lock(
-            str(self.registry / ".chat-binding.lock"), "chat binding lock"
+            str(self.registry / ".chat_binding.lock"), "chat binding lock"
         )
         took = False
         try:
@@ -10465,9 +10473,9 @@ class ManagedAgents:
                             f"binding to {old} ended with the rename. Messages in this "
                             "thread now go to the coordinator.")
                 notice: dict[str, object] = {
-                    "operation_id": _relay_receipt_operation_id(
+                    "operation_id": _rename_binding_operation_id(
                         str(binding["channel_id"]), str(binding["thread_id"]),
-                        str(binding["root_message_id"]), body),
+                        str(binding["root_message_id"]), journal_id, body),
                     "channel_id": binding["channel_id"],
                     "thread_id": binding["thread_id"],
                     "body": body,

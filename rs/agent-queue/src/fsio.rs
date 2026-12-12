@@ -473,6 +473,23 @@ fn try_ranked_locks(locks: &[RankedLock<'_>], purpose: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Take an exclusive `flock` on `lock` only when it is free now, and hold it in a
+/// [`HeldLock`]; `None` when another thread or process holds it. Opportunistic work
+/// that a later round can do uses this instead of waiting however long the holder
+/// takes. A lock the calling thread already holds is one more guard on it, as in
+/// [`lock_exclusive_blocking`]; only contention is `None`, so a real lock failure
+/// still reaches the caller.
+pub fn try_lock_exclusive(lock: File, path: &Path, purpose: &str) -> Result<Option<HeldLock>> {
+    if already_held(&lock) {
+        return Ok(Some(HeldLock::reentrant(lock)));
+    }
+    match FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(Some(HeldLock::new(lock))),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(io_error(&format!("lock {purpose}"), path, error)),
+    }
+}
+
 /// [`lock_exclusive_ranked_all`] for one lock.
 pub fn lock_exclusive_ranked(
     lock: &File,
@@ -1123,6 +1140,54 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn a_tried_lock_defers_to_another_thread_and_holds_for_its_own() {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-queue-tried-{}-{}",
+            std::process::id(),
+            TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        create_private_directory(&directory, "test directory", true, false).unwrap();
+        let path = directory.join(".binding.lock");
+        let outer = lock_exclusive_blocking(
+            open_private_lock(&path, "test lock").unwrap(),
+            &path,
+            "test lock",
+        )
+        .unwrap();
+        // This thread already holds it: one more guard, never a deferral.
+        assert!(try_lock_exclusive(
+            open_private_lock(&path, "test lock").unwrap(),
+            &path,
+            "test lock",
+        )
+        .unwrap()
+        .is_some());
+        let elsewhere = path.clone();
+        let tried = thread::spawn(move || {
+            try_lock_exclusive(
+                open_private_lock(&elsewhere, "test lock").unwrap(),
+                &elsewhere,
+                "test lock",
+            )
+            .unwrap()
+            .is_some()
+        });
+        assert!(
+            !tried.join().unwrap(),
+            "a held lock is deferred, not waited on"
+        );
+        drop(outer);
+        assert!(try_lock_exclusive(
+            open_private_lock(&path, "test lock").unwrap(),
+            &path,
+            "test lock",
+        )
+        .unwrap()
+        .is_some());
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     fn ranked_scratch(label: &str) -> PathBuf {

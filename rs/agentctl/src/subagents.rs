@@ -1112,18 +1112,45 @@ impl RenameJournal {
 /// the sorted agent name locks, the identity lock, and the queue
 /// and pane locks; then one bridge state lock at a time. Binds take
 /// this lock and then their bridge's state lock and no name lock;
-/// the dead-binding sweep does the same; delivery takes a name lock
-/// and no bridge or chat-binding lock inside it. No path takes them
-/// in the other order, and no path holds two bridge state locks, so
-/// the order cannot cycle. A crashed rename holds no flock, so the
-/// journal gate below covers that window: no new binding and no
-/// dead-binding ending while a rename journal stands.
+/// the dead-binding sweep tries the same two locks in that order and
+/// defers to a later round when either is busy, because an owner
+/// loop must not stop for another bridge's batch; delivery takes a
+/// name lock and no bridge or chat-binding lock inside it. No path
+/// takes them in the other order, and no path holds two bridge state
+/// locks, so the order cannot cycle. A crashed rename holds no
+/// flock, so the journal gate below covers that window: no new
+/// binding and no dead-binding ending while a rename journal stands.
+///
+/// The underscore is load-bearing: no agent name holds one, so this
+/// fixed lock can never be a layout-1 agent's `.<name>.lock`. A
+/// hyphen here would make it the lifecycle lock of an agent named
+/// `chat-binding`, whose ranked lock has no already-held shortcut,
+/// and a rename from or into that standing agent would wait on
+/// itself.
 pub(crate) fn chat_binding_lock(registry: &Path) -> Result<agent_queue::fsio::HeldLock> {
-    agent::create_private_directory(registry, "agent registry", true, true)?;
-    let path = registry.join(".chat-binding.lock");
-    let file = agent::open_private_lock(&path, "chat binding lock")?;
+    let (file, path) = open_chat_binding_lock(registry)?;
     agent_queue::fsio::lock_exclusive_blocking(file, &path, "chat binding lock")
         .map_err(|error| fail(error.to_string()))
+}
+
+/// [`chat_binding_lock`] only when it is free now; `None` when a
+/// bind or a rename holds it. The dead-binding sweep's form: it runs
+/// in every owner loop round, and a holder can keep the lock across
+/// a whole admission batch of relay commands, so waiting would stop
+/// delivery, replies, and health in bridges the batch never touched.
+pub(crate) fn try_chat_binding_lock(
+    registry: &Path,
+) -> Result<Option<agent_queue::fsio::HeldLock>> {
+    let (file, path) = open_chat_binding_lock(registry)?;
+    agent_queue::fsio::try_lock_exclusive(file, &path, "chat binding lock")
+        .map_err(|error| fail(error.to_string()))
+}
+
+fn open_chat_binding_lock(registry: &Path) -> Result<(File, PathBuf)> {
+    agent::create_private_directory(registry, "agent registry", true, true)?;
+    let path = registry.join(".chat_binding.lock");
+    let file = agent::open_private_lock(&path, "chat binding lock")?;
+    Ok((file, path))
 }
 
 /// Read every pending rename journal in `registry`; an unreadable

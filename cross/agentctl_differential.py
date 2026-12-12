@@ -4241,6 +4241,24 @@ def _outcome_field(outcome: Outcome) -> object:
     return value.get("outcome") if isinstance(value, dict) else None
 
 
+def _rename_binding_operation_id(
+    channel_id: str, thread_id: str, root_message_id: str, journal_id: str, body: str,
+) -> str:
+    """One rename notice's operation id (#2818): the row, its journal,
+    and the body, as both editions compute it. The journal is drawn
+    per rename, so two roots queue different ids for one wording;
+    each is checked against its own journal instead."""
+    digest = hashlib.sha256(
+        b"agentctl-rename-binding-notice\0"
+        + b"\0".join(part.encode("utf-8") for part in
+                      (channel_id, thread_id, root_message_id, journal_id, body))).digest()
+    raw = bytearray(digest[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    shown = raw.hex()
+    return f"{shown[:8]}-{shown[8:12]}-{shown[12:16]}-{shown[16:20]}-{shown[20:]}"
+
+
 def _identity_and_rename(harness: Harness, report: Report) -> None:
     """Anchors, per-effect identity checks, rename, doctor, and cross-edition rename recovery."""
     common = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry")
@@ -4322,7 +4340,8 @@ def _identity_and_rename(harness: Harness, report: Report) -> None:
     # Chat-binding guard (#2818 agentctl-rename-binding-guard): the same
     # Rust-bridge binding document in each root refuses a plain rename
     # with exit 1 in both editions, then --move-bindings carries it and
-    # queues the identical deterministic notice.
+    # queues one notice in one wording, each under the identity its
+    # own journal gives it.
     for root in (case.python_root, case.rust_root):
         record = json.loads(
             (root / "registry/agents/lead/agent.json").read_text(encoding="utf-8"))
@@ -4370,18 +4389,39 @@ def _identity_and_rename(harness: Harness, report: Report) -> None:
     _pair(harness, report, case, "identity/rename-move-bindings",
           ("rename", "lead", "chief", "--move-bindings", *common))
     notices = []
+    identified = []
     for root in (case.python_root, case.rust_root):
         bridge = root / "registry/bridges/bridge-a"
         rows = json.loads(
             (bridge / "thread-bindings.json").read_text(encoding="utf-8"))["bindings"]
         posts = sorted((bridge / "bang-posts").glob("*.json"))
-        notices.append([json.loads(post.read_text(encoding="utf-8")) for post in posts]
-                       if rows[0]["agent_name"] == "chief" and rows[0]["state"] == "active"
-                       else [])
+        queued = [json.loads(post.read_text(encoding="utf-8")) for post in posts] \
+            if rows[0]["agent_name"] == "chief" and rows[0]["state"] == "active" else []
+        notices.append(queued)
+        chief = root / "registry/agents/chief/agent.json"
+        record = json.loads(chief.read_text(encoding="utf-8")) if chief.exists() else {}
+        history = record.get("name_history") if isinstance(record, dict) else None
+        journal = history[-1].get("journal_id") \
+            if isinstance(history, list) and history and isinstance(history[-1], dict) else None
+        identified.append(
+            isinstance(journal, str) and len(queued) == 1
+            and rows[0].get("pending_notice") == {
+                "key": f"rename:{journal}",
+                "operation_id": queued[0]["operation_id"],
+                "body": queued[0]["body"],
+            }
+            and posts[0].name == f"{queued[0]['operation_id']}.json"
+            and queued[0]["operation_id"] == _rename_binding_operation_id(
+                rows[0]["channel_id"], rows[0]["thread_id"],
+                rows[0]["root_message_id"], journal, queued[0]["body"]))
     report.require("identity/rename-binding-moved",
-                   len(notices[0]) == 1 and notices[0] == notices[1]
+                   len(notices[0]) == 1 and all(identified)
+                   and [{key: value for key, value in notice.items()
+                         if key != "operation_id"} for notice in notices[0]]
+                   == [{key: value for key, value in notice.items()
+                        if key != "operation_id"} for notice in notices[1]]
                    and notices[0][0]["body"].startswith("[agentctl] lead was renamed to chief."),
-                   f"notices={notices!r}")
+                   f"notices={notices!r} identified={identified!r}")
     _retire_fixture_processes(case, report)
 
 

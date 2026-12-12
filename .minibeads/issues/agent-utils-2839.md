@@ -76,3 +76,9 @@ before bridge state and refuse or defer on a rename journal; the dead sweep deci
 under both locks and defers on a journal. Unbind ends an exact row with a durable notice.
 `chat bindings --json` uses normal token redaction and names unchecked bridges. Agy is a
 harness ancestor in both editions, and any `AGENTCLOUD_SESSION_ID` fails the owner proof.
+
+[spacecraft-preview] Delta review fix: the dead-binding sweep tries the registry
+`.chat_binding.lock` and then its bridge state lock, and defers to a later owner-loop round
+when either is busy, so one bridge's admission batch cannot stop delivery, replies, or
+health in the others. Binds and renames still wait for the serialisation they need, and a
+deferral is logged once per episode.

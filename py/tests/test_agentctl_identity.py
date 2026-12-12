@@ -687,12 +687,16 @@ def test_rename_chat_bindings_move_survives_a_crash_exactly_once(
     assert rows[0]["future"] == {"on": True} and rows[0]["state"] == "active"
     assert rows[1] == unrelated
     # The second application queued nothing new: one notice, under the
-    # deterministic id both editions compute for this exact notice.
+    # identity this journal gives it. The journal is drawn per rename,
+    # so the formula itself is pinned by the repeated-move vector.
+    pending = cast(dict[str, object], rows[0]["pending_notice"])
+    assert pending["key"] == f"rename:{journal['journal_id']}"
+    operation_id = str(pending["operation_id"])
     notices = sorted((state / "bang-posts").glob("*.json"))
-    assert [path.name for path in notices] == ["4e9e5fa7-283c-4b9d-8018-9aba174c22b5.json"]
+    assert [path.name for path in notices] == [f"{operation_id}.json"]
     assert notices[0].read_bytes() == notice_before
     assert json.loads(notices[0].read_text(encoding="utf-8")) == {
-        "operation_id": "4e9e5fa7-283c-4b9d-8018-9aba174c22b5",
+        "operation_id": operation_id,
         "channel_id": "spaces/example",
         "thread_id": "spaces/example/threads/one",
         "body": "[agentctl] old was renamed to new. This thread is now bound to new; "
@@ -997,6 +1001,101 @@ def test_rename_chat_bindings_chained_crash_and_lock(
             done.get(timeout=0.2)
     assert cast(dict[str, object], done.get(timeout=10))["name"] == "last"
     thread.join(timeout=10)
+
+
+def test_rename_chat_bindings_repeated_move_keeps_its_own_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Alpha to beta, beta to alpha, then alpha to beta again: the
+    # third notice is the first wording on the same row, so only its
+    # journal tells the helper's ledger it is a new post. The third
+    # rename crashes between its binding save and its notice queue,
+    # and its rerun under the same journal keeps that one identity.
+    # The vector is the Rust bridge's, byte for byte.
+    assert subagents._rename_binding_operation_id(
+        "spaces/example", "spaces/example/threads/t1",
+        "spaces/example/messages/t1", "0123456789abcdef0123456789abcdef",
+        "[agentctl] alpha was renamed to beta. This thread is now "
+        "bound to beta; messages here go to beta.",
+    ) == "221ac858-ff82-4c20-9679-7ab2902446eb"
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, _fake, _pane = _started(tmp_path, monkeypatch, "alpha")
+    state = _chat_bridge(manager.registry / "bridges" / "bridge-a",
+                         [_chat_binding("alpha", manager.get("alpha").token)])
+    notices: list[dict[str, object]] = []
+    for old, new in (("alpha", "beta"), ("beta", "alpha")):
+        manager.rename(old, new, bindings="move")
+        rows = _chat_rows(state)
+        notices.append(cast(dict[str, object], rows[0]["pending_notice"]))
+        # The bridge flushed it: its post and its durable source go.
+        for post in (state / "bang-posts").glob("*.json"):
+            post.unlink()
+        del rows[0]["pending_notice"]
+        (state / "thread-bindings.json").write_text(json.dumps({
+            "schema": "agentctl-chat-bindings/v1", "bindings": rows}), encoding="utf-8")
+    (state / "bang-posts").rmdir()
+    (state / "bang-posts").write_text("obstructed", encoding="utf-8")
+    with pytest.raises(AgentDeliveryError, match="rename incomplete"):
+        manager.rename("alpha", "beta", bindings="move")
+    crashed = cast(dict[str, object], _chat_rows(state)[0]["pending_notice"])
+    (state / "bang-posts").unlink()
+    manager.rename("alpha", "beta", bindings="move")
+    assert _chat_rows(state)[0]["pending_notice"] == crashed
+    posts = list((state / "bang-posts").glob("*.json"))
+    assert [path.name for path in posts] == [f"{crashed['operation_id']}.json"]
+    notices.append(crashed)
+    assert notices[0]["body"] == notices[2]["body"]
+    assert len({str(notice["operation_id"]) for notice in notices}) == 3
+    assert len({str(notice["key"]) for notice in notices}) == 3
+
+
+def test_a_layout_one_chat_binding_agent_never_shares_the_registry_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `chat-binding` is a valid agent name, so its layout-1 lifecycle
+    # lock is `.chat-binding.lock` and the fixed registry lock is
+    # `.chat_binding.lock`, a name no agent may take. This edition's
+    # flock is re-entrant where the Rust ranked lock is not, but both
+    # editions must hold the one fixed file, and migration must still
+    # see the agent's own lock as an agent's.
+    from agentctl import registry_layout
+
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, _fake, _pane = _started(tmp_path, monkeypatch, "chat-binding")
+    (manager.registry / "agents" / "chat-binding").rename(
+        manager.registry / "chat-binding")
+    manager.rename("chat-binding", "reviewer")
+    assert (manager.registry / "agents" / "reviewer").exists()
+    assert not (manager.registry / "chat-binding").exists()
+    assert (manager.registry / ".chat_binding.lock").exists()
+    assert (manager.registry / ".chat-binding.lock").exists()
+    assert registry_layout.legacy_lock_files(manager.registry) == [
+        ("chat-binding", manager.registry / ".chat-binding.lock")]
+
+    second = tmp_path / "second"
+    second.mkdir()
+    manager, _fake, _pane = _started(second, monkeypatch, "worker")
+    standing = manager.registry / "chat-binding"
+    standing.mkdir(mode=0o700)
+    record = json.loads(
+        (manager._directory("worker") / "agent.json").read_text(encoding="utf-8"))
+    record["name"] = "chat-binding"
+    record["token"] = "chat-binding-generation"
+    (standing / "agent.json").write_text(json.dumps(record), encoding="utf-8")
+    (standing / "agent.json").chmod(0o600)
+    with pytest.raises(AgentDeliveryError, match="already registered"):
+        manager.rename("worker", "chat-binding")
+    assert (manager.registry / ".chat_binding.lock").exists()
+    assert (manager.registry / ".chat-binding.lock").exists()
+
+    third = tmp_path / "third"
+    third.mkdir()
+    manager, _fake, _pane = _started(third, monkeypatch, "worker")
+    manager.rename("worker", "chat-binding")
+    assert (manager.registry / "agents" / "chat-binding").exists()
+    assert (manager.registry / ".chat_binding.lock").exists()
+    assert (manager.registry / "locks" / "chat-binding.lock").exists()
+    assert not (manager.registry / ".chat-binding.lock").exists()
 
 
 def test_existing_duplicate_claim_refuses_input(

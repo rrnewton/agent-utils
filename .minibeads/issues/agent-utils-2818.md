@@ -66,3 +66,10 @@ journal defers binds and sweep endings. Journals carry a chosen action even when
 explicit scope, and exact scanned rows; notices are durable on their row, so chained and
 crashed renames notice only their own row. Skipped registry/index bridges are unchecked,
 and `{}` is corrupt in both editions.
+
+[spacecraft-preview] Delta review fix, superseding the lock name above: the fixed lock is
+`.chat_binding.lock` in both editions, because no agent name holds an underscore and
+`.chat-binding.lock` is a layout-1 agent's own lifecycle lock, which a rename from or into
+that standing agent would have waited on itself for. A rename notice's operation id also
+names its journal beside the row and body, so a repeated A-to-B move posts its own notice
+while a crash rerun under the same journal keeps one identity.

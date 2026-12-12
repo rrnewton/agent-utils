@@ -7220,15 +7220,20 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
 /// once the provider accepts its post, so a failure loses nothing and is only logged;
 /// the sweep below still runs, and a notice it queues flushes at the foot of the same
 /// sweep as before.
-fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &ManagedAgents<'_, A>) {
+fn end_dead_bindings<A: ManagedApi + ?Sized>(
+    state: &BridgeState,
+    manager: &ManagedAgents<'_, A>,
+    logged_deferral: &mut Option<String>,
+) {
     if let Err(error) = state.flush_bang_posts() {
         service_log(format_args!(
             "agentctl: chat bang: answer post failed, will retry: {error}"
         ));
     }
     // The endings themselves are decided and written under the
-    // chat-binding and bridge state locks, and deferred whole while a
-    // rename journal stands (see `BridgeState::end_dead_bindings`).
+    // chat-binding and bridge state locks, tried never waited on, and
+    // deferred whole while either is busy or a rename journal stands
+    // (see `BridgeState::end_dead_bindings`).
     let sweep = match state.end_dead_bindings(manager.registry()) {
         Ok(sweep) => sweep,
         Err(error) => {
@@ -7239,11 +7244,18 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
         }
     };
     if let Some(deferred) = &sweep.deferred {
-        service_log(format_args!(
-            "agentctl: chat bang: auto-unbind deferred: {deferred}"
-        ));
+        // Once per episode: a round can turn every few hundred
+        // milliseconds, and a batch or a journal can stand for far
+        // longer than that.
+        if logged_deferral.as_deref() != Some(deferred.as_str()) {
+            service_log(format_args!(
+                "agentctl: chat bang: auto-unbind deferred: {deferred}"
+            ));
+            *logged_deferral = Some(deferred.clone());
+        }
         return;
     }
+    *logged_deferral = None;
     let queued_notice = !sweep.ended.is_empty();
     for binding in &sweep.ended {
         service_log(format_args!(
@@ -7299,6 +7311,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
     };
     let mut direct_keys = DirectKeyQueue::default();
     let mut notes = NoteLog::default();
+    let mut sweep_deferral: Option<String> = None;
     let mut alias_problem = state.reply_alias_problem();
     if let Some(problem) = &alias_problem {
         service_log(format_args!("agentctl: {problem}"));
@@ -7432,7 +7445,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             take_reply_wakes(state, reply_wakes, &mut direct_keys, overflowed);
         }
         send_parent_notices(state, manager);
-        end_dead_bindings(state, manager);
+        end_dead_bindings(state, manager, &mut sweep_deferral);
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         // A rescan tries every prompt waiting to be typed, so a due scan retries none of its own
         // when one runs. Nor does it while the status the loop last learned from Herdr is other
@@ -8554,6 +8567,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
     let mut next_reminder_check = Instant::now() + HEADLESS_REMINDER_CHECK_INTERVAL;
     let mut direct_keys = DirectKeyQueue::default();
     let mut notes = NoteLog::default();
+    let mut sweep_deferral: Option<String> = None;
     let mut starts = StartWatch::default();
     let receipts = stop.ack_queue.as_ref();
     let mut approvals = ApprovalRelay::new(state, manager, outbound(control.transport));
@@ -8626,7 +8640,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         // a crash after a batch's commit but before its first flush,
         // with no redelivery coming, must not strand the stored
         // answers until the next provider batch (#2953).
-        end_dead_bindings(state, manager);
+        end_dead_bindings(state, manager, &mut sweep_deferral);
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         let retry = watch.due() && {
             headless_scan(
@@ -16101,7 +16115,7 @@ arrive after it; chat provider worker panicked"
             let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
                 .expect("construct client");
             let manager = ManagedAgents::new(&client, &fixture.registry).expect("manager");
-            end_dead_bindings(&fixture.state, &manager);
+            end_dead_bindings(&fixture.state, &manager, &mut None);
         };
         sweep(&fixture);
         let operation_id = chat_runtime::relay_receipt_operation_id(
@@ -16144,7 +16158,7 @@ arrive after it; chat provider worker panicked"
             let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
                 .expect("construct client");
             let manager = ManagedAgents::new(&client, &fixture.registry).expect("manager");
-            end_dead_bindings(&fixture.state, &manager);
+            end_dead_bindings(&fixture.state, &manager, &mut None);
         };
         // Help-only: no bindings exist.
         let fixture = bang_flush_fixture("sweep-help");

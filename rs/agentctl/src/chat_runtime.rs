@@ -6602,7 +6602,7 @@ impl RenameBindingTarget {
 pub(crate) struct DeadBindingSweep {
     /// Exact binding rows the sweep ended.
     pub ended: Vec<bang::ThreadBinding>,
-    /// Why endings were deferred, when a rename journal stands.
+    /// Why endings were deferred: a busy lock, or a standing rename journal.
     pub deferred: Option<String>,
 }
 
@@ -18827,6 +18827,19 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         )
     }
 
+    /// [`Self::lock_state`] only when it is free now; `None` when an
+    /// admission or a bind holds it. The dead-binding sweep's form,
+    /// so a sweep that took the registry lock never then waits on
+    /// this bridge's batch while every other bridge waits on it.
+    fn try_lock_state(&self) -> Result<Option<agent_queue::fsio::HeldLock>> {
+        let path = self.root.join(".state.lock");
+        let file = agent::open_private_lock(&path, "chat state lock")?;
+        Ok(
+            agent_queue::fsio::try_lock_exclusive(file, &path, "chat state lock")
+                .map_err(agent::AgentError::from)?,
+        )
+    }
+
     /// Every thread binding (#917), oldest first; an absent file is
     /// no bindings. A present file that is not an object with a
     /// `bindings` list refuses, in both editions: `{}` is a corrupt
@@ -19112,10 +19125,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 }
             };
             let notice = BangPost {
-                operation_id: relay_receipt_operation_id(
+                operation_id: rename_binding_operation_id(
                     &binding.channel_id,
                     &binding.thread_id,
                     &binding.root_message_id,
+                    journal_id,
                     &body,
                 ),
                 channel_id: binding.channel_id.clone(),
@@ -19137,8 +19151,15 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
 
     /// End this bridge's dead bindings (#917 auto-unbind), decided
     /// and written under the registry's chat-binding lock and then
-    /// this bridge's state lock, in that order. A live rename excludes
-    /// the sweep by the first lock; a crashed rename's journal defers
+    /// this bridge's state lock, in that order. Both are tried, never
+    /// waited on: the sweep is opportunistic work in every owner loop
+    /// round, and a holder can keep the registry lock across a whole
+    /// admission batch of relay commands, or a CLI bind or rename
+    /// across provider and Herdr calls, so waiting would stop
+    /// delivery, replies, and health in bridges that holder never
+    /// touched. A busy lock defers every ending to a later round;
+    /// binds and renames still wait, because they need the
+    /// serialisation. A crashed rename's journal defers
     /// every ending, because its record may be unreadable in the old
     /// directory and no token owner would answer for a live binding.
     /// The registry snapshot is read only after both locks stand, and
@@ -19150,8 +19171,16 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// admission routes it. Each notice source is saved with its
     /// ending.
     pub(crate) fn end_dead_bindings(&self, registry: &Path) -> Result<DeadBindingSweep> {
-        let _binding_lock = crate::subagents::chat_binding_lock(registry)?;
-        let _state_lock = self.lock_state()?;
+        let deferred = |why: &str| DeadBindingSweep {
+            ended: Vec::new(),
+            deferred: Some(why.to_owned()),
+        };
+        let Some(_binding_lock) = crate::subagents::try_chat_binding_lock(registry)? else {
+            return Ok(deferred("the registry chat-binding lock is busy"));
+        };
+        let Some(_state_lock) = self.try_lock_state()? else {
+            return Ok(deferred("this bridge's state lock is busy"));
+        };
         let mut bindings = self.thread_bindings()?;
         if bindings.iter().all(|binding| !binding.is_active()) {
             return Ok(DeadBindingSweep {
@@ -25266,15 +25295,45 @@ pub fn relay_receipt_operation_id(
     message_id: &str,
     receipt_body: &str,
 ) -> String {
+    operation_id_from_parts(
+        b"agent-teams-relay-receipt\0",
+        &[channel_id, thread_id, message_id, receipt_body],
+    )
+}
+
+/// The outbound operation ID for one rename's binding notice (#2818
+/// agentctl-rename-binding-guard), in both editions byte for byte.
+/// The journal is part of the identity, not only the row and the
+/// body: a thread moved A to B, B to A, then A to B again is owed
+/// the first wording a second time, and an identity of row and body
+/// alone would let the helper's ledger absorb that notice as the
+/// first. A crash rerun carries the same journal, so its rerun, and
+/// a flush regenerating the notice from its row, keep the identity
+/// the crashed attempt may already have posted under.
+fn rename_binding_operation_id(
+    channel_id: &str,
+    thread_id: &str,
+    root_message_id: &str,
+    journal_id: &str,
+    body: &str,
+) -> String {
+    operation_id_from_parts(
+        b"agentctl-rename-binding-notice\0",
+        &[channel_id, thread_id, root_message_id, journal_id, body],
+    )
+}
+
+/// One deterministic version-4-shaped UUID from a purpose prefix and
+/// NUL-separated parts.
+fn operation_id_from_parts(prefix: &[u8], parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"agent-teams-relay-receipt\0");
-    hasher.update(channel_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(thread_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(message_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(receipt_body.as_bytes());
+    hasher.update(prefix);
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b"\0");
+        }
+        hasher.update(part.as_bytes());
+    }
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
@@ -35068,6 +35127,87 @@ fi"#
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn a_repeated_move_keeps_its_own_notice_and_a_crash_rerun_keeps_that_one() {
+        // #2818: alpha to beta, beta to alpha, then alpha to beta
+        // again. The third notice is the first wording on the same
+        // row, so only its journal tells the helper's ledger it is a
+        // new post; the third rename then crashes between its
+        // binding save and its notice queue, and its rerun under the
+        // same journal keeps that one identity.
+        let root = temporary("rename-bindings-repeated-move");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let row = seeded_binding("alpha", "t-w", "t1", 1_000, None);
+        state
+            .save_thread_bindings(std::slice::from_ref(&row))
+            .unwrap();
+        let targets = [RenameBindingTarget::of(&row)];
+        let apply = |old: &str, new: &str, journal: &str| {
+            state.apply_rename_bindings(
+                &["t-w".to_owned()],
+                old,
+                new,
+                RenameBindingsAction::Move,
+                journal,
+                Some(&targets),
+            )
+        };
+        let mut transport = FakeReplyTransport::default();
+        let mut notices = Vec::new();
+        for (old, new, journal) in [
+            ("alpha", "beta", "0123456789abcdef0123456789abcdef"),
+            ("beta", "alpha", "11111111111111111111111111111111"),
+        ] {
+            apply(old, new, journal).unwrap();
+            notices.push(
+                state.thread_bindings().unwrap()[0]
+                    .pending_notice
+                    .clone()
+                    .expect("the move owes a notice"),
+            );
+            assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+            assert_eq!(
+                transport.submissions.last().unwrap().3,
+                notices.last().unwrap().operation_id
+            );
+            assert!(state.thread_bindings().unwrap()[0].pending_notice.is_none());
+        }
+        // The cross-edition vector: the Python rename pins the same
+        // row, journal, and body to this identity.
+        assert_eq!(
+            notices[0].operation_id,
+            "221ac858-ff82-4c20-9679-7ab2902446eb"
+        );
+        fs::remove_dir_all(root.join("bang-posts")).unwrap();
+        fs::write(root.join("bang-posts"), "obstructed").unwrap();
+        assert!(apply("alpha", "beta", "22222222222222222222222222222222").is_err());
+        let crashed = state.thread_bindings().unwrap()[0]
+            .pending_notice
+            .clone()
+            .expect("the crashed move saved its notice");
+        fs::remove_file(root.join("bang-posts")).unwrap();
+        apply("alpha", "beta", "22222222222222222222222222222222").unwrap();
+        assert_eq!(
+            state.thread_bindings().unwrap()[0].pending_notice.as_ref(),
+            Some(&crashed),
+            "a rerun under the same journal keeps its identity"
+        );
+        notices.push(crashed);
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert_eq!(transport.submissions.len(), 3);
+        assert_eq!(notices[0].body, notices[2].body);
+        assert_eq!(
+            notices
+                .iter()
+                .map(|notice| &notice.operation_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            3,
+            "three journals, three posts the ledger cannot absorb into one"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Write one valid pending rename journal for the bang fixture.
     pub(crate) fn write_rename_journal_fixture(registry: &Path) {
         let directory = registry.join(".renames");
@@ -35130,10 +35270,13 @@ fi"#
     }
 
     #[test]
-    fn binds_and_the_sweep_wait_on_the_chat_binding_lock_and_decide_fresh() {
+    fn binds_wait_on_the_chat_binding_lock_and_the_sweep_defers_and_decides_fresh() {
         // #2818/#2839: while a rename holds the chat-binding lock a
-        // `!@` admission cannot land unscanned, and the sweep cannot
-        // decide; both read the world only after it stands down.
+        // `!@` admission cannot land unscanned, so it waits. The
+        // sweep must not: it runs in every owner loop round, and a
+        // holder can keep that lock across a whole batch, so a busy
+        // registry or state lock defers it at once and a later round
+        // reads the world fresh.
         let registry = bang_registry("binding-lock-registry");
         let root = temporary("binding-lock");
         let state = BridgeState::initialize(&root, config())
@@ -35154,30 +35297,71 @@ fi"#
         assert_eq!(receiver.recv().unwrap(), Ok(1));
         thread.join().unwrap();
         assert_eq!(state.thread_bindings().unwrap().len(), 1);
-        // A dead row replaced by a live one while the lock stands is
-        // the row the sweep judges: no stale thread-only ending.
+        // One sweep from another thread, as another bridge's owner
+        // loop makes it: it must answer while the lock still stands,
+        // not when the holder is done.
+        let sweep_elsewhere = || {
+            let (sender, receiver) = mpsc::channel();
+            let sweeping = state.clone();
+            let swept_registry = registry.clone();
+            let started = Instant::now();
+            let thread = std::thread::spawn(move || {
+                let result = sweeping
+                    .end_dead_bindings(&swept_registry)
+                    .map(|sweep| (sweep.ended.len(), sweep.deferred))
+                    .map_err(|error| error.to_string());
+                sender.send(result).unwrap();
+            });
+            let result = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the sweep answers while the lock stands");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the sweep deferred promptly, in {:?}",
+                started.elapsed()
+            );
+            thread.join().unwrap();
+            result.unwrap()
+        };
         state
             .save_thread_bindings(&[seeded_binding("pinned-one", "t-p", "t1", 1_000, None)])
             .unwrap();
         let lock = crate::subagents::chat_binding_lock(&registry).unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let sweeping = state.clone();
-        let swept_registry = registry.clone();
-        let thread = std::thread::spawn(move || {
-            let result = sweeping
-                .end_dead_bindings(&swept_registry)
-                .map(|sweep| sweep.ended.len())
-                .map_err(|error| error.to_string());
-            sender.send(result).unwrap();
-        });
-        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
+        assert_eq!(
+            sweep_elsewhere(),
+            (0, Some("the registry chat-binding lock is busy".to_owned()))
+        );
+        assert!(state.thread_bindings().unwrap()[0].is_active());
+        // A dead row replaced by a live one while the lock stands is
+        // the row the later sweep judges: no stale thread-only ending.
         state
             .save_thread_bindings(&[seeded_binding("worker", "t-w", "t1", 2_000, None)])
             .unwrap();
         drop(lock);
-        assert_eq!(receiver.recv().unwrap(), Ok(0));
-        thread.join().unwrap();
+        let sweep = state.end_dead_bindings(&registry).unwrap();
+        assert!(sweep.ended.is_empty() && sweep.deferred.is_none());
         assert!(state.thread_bindings().unwrap()[0].is_active());
+        // This bridge's own state lock is tried too: a sweep holding
+        // the registry lock must not then wait on its batch.
+        state
+            .save_thread_bindings(&[seeded_binding("pinned-one", "t-p", "t1", 3_000, None)])
+            .unwrap();
+        let lock = state.lock_state().unwrap();
+        assert_eq!(
+            sweep_elsewhere(),
+            (0, Some("this bridge's state lock is busy".to_owned()))
+        );
+        assert!(
+            crate::subagents::try_chat_binding_lock(&registry)
+                .unwrap()
+                .is_some(),
+            "the deferred sweep gave the registry lock back"
+        );
+        drop(lock);
+        let sweep = state.end_dead_bindings(&registry).unwrap();
+        assert_eq!(sweep.ended.len(), 1, "the later round ends the dead row");
+        assert!(sweep.deferred.is_none());
+        assert!(!state.thread_bindings().unwrap()[0].is_active());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }

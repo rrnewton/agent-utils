@@ -948,6 +948,69 @@ fn rename_waits_on_the_chat_binding_lock() {
 }
 
 #[test]
+fn a_layout_one_chat_binding_agent_never_shares_the_registry_lock() {
+    // #2818: `chat-binding` is a valid agent name, so its layout-1
+    // lifecycle lock is `.chat-binding.lock` and the fixed registry
+    // lock is `.chat_binding.lock`, a name no agent may take. Were
+    // they one file, the ranked lifecycle lock -- which has no
+    // already-held shortcut -- would wait on this rename itself.
+    // Auto-migration does not remove the case: it can be off, or
+    // leave a busy agent behind, so these renames meet layout 1.
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start(
+            "chat-binding",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    fs::rename(
+        registry(&fixture).join("agents/chat-binding"),
+        registry(&fixture).join("chat-binding"),
+    )
+    .unwrap();
+    fixture
+        .manager()
+        .rename("chat-binding", "reviewer")
+        .unwrap();
+    assert!(registry(&fixture).join("agents/reviewer").exists());
+    assert!(!registry(&fixture).join("chat-binding").exists());
+    assert!(registry(&fixture).join(".chat_binding.lock").exists());
+    assert!(registry(&fixture).join(".chat-binding.lock").exists());
+
+    // Into the name of a standing layout-1 agent: its lock is taken
+    // before the registration refusal, so this deadlocked too.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    DirBuilder::new()
+        .mode(0o700)
+        .create(registry(&fixture).join("chat-binding"))
+        .unwrap();
+    write_claiming_record(&fixture, "chat-binding");
+    let error = fixture
+        .manager()
+        .rename("worker", "chat-binding")
+        .expect_err("the standing agent keeps its name");
+    assert!(error.to_string().contains("already registered"), "{error}");
+    assert!(registry(&fixture).join(".chat_binding.lock").exists());
+    assert!(registry(&fixture).join(".chat-binding.lock").exists());
+
+    // And the name itself stays usable.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture.manager().rename("worker", "chat-binding").unwrap();
+    assert!(registry(&fixture).join("agents/chat-binding").exists());
+    assert!(registry(&fixture).join(".chat_binding.lock").exists());
+    assert!(registry(&fixture).join("locks/chat-binding.lock").exists());
+    assert!(!registry(&fixture).join(".chat-binding.lock").exists());
+}
+
+#[test]
 fn rename_preconditions_refuse_before_any_change() {
     for (prepare, message) in [
         ("registered", "already registered"),

@@ -350,7 +350,7 @@ files stay easy to find however many agents have come and gone (layout 2):
 ```text
 REGISTRY/
   profiles.json  settings.json  coordinator.json  restore.json  landing-queue.json
-  .identity.lock  .coordinator.lock  .restore.lock  .chat-binding.lock
+  .identity.lock  .coordinator.lock  .restore.lock  .chat_binding.lock
   agents/NAME/           one directory per active agent: agent.json, queue/, logs
   agents/agent.json      the layout tripwire; not an agent
   locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock,
