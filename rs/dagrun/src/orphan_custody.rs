@@ -25,7 +25,11 @@
 //! probes waiting for them to be gone. Scans are also paced: the peek path
 //! stays at the poll cadence, but a pass that scanned does not scan again
 //! until a short pause has elapsed, so a lingering non-adoptee zombie with
-//! no adoptees behind it cannot keep a core reading `/proc`.
+//! no adoptees behind it cannot keep a core reading `/proc`. That bound is
+//! process-wide: the snapshot a pass takes is the only scan custody ever
+//! runs, the pause starts only once its reaping is done, and a teardown
+//! drain stops from that shared snapshot's report rather than probing
+//! `/proc` itself.
 //!
 //! An unboxed run never activates custody (without a step cgroup an adoptee
 //! cannot be told from a helper), and neither does library or in-process
@@ -68,13 +72,43 @@ struct CustodyState {
     /// blocked pass must cost one snapshot however many adoptees it reaps,
     /// which is the #3002 regression test's whole assertion.
     proc_scans: AtomicUsize,
-    /// Whole reaping passes, serialized, with the next scan's deadline
+    /// Whole reaping passes, serialized, with the scan pause and report
     /// inside the same lock: the reaper thread and a step thread draining
     /// at teardown both run passes, and two passes interleaving between a
     /// snapshot and its waitpids could each claim the other's zombies.
     /// Registration never takes this lock, so a pass holding it can still
-    /// read the registry.
-    reap_pass: Mutex<Option<Instant>>,
+    /// read the registry. The snapshot in a pass is the only `/proc` scan,
+    /// so neither can be raced by a probe outside it.
+    reap_lock: Mutex<ReapState>,
+}
+
+/// What the latest `/proc` snapshot saw, for drains that did not take it.
+///
+/// `started_at` is when the snapshot began: a drain may stop on this scan
+/// only if it began no earlier than the moment the drain last knew it still
+/// had work, exactly as it would have stopped on a probe of its own taken
+/// then. `unreaped` is every positively identified adoptee in the snapshot
+/// whose `waitpid` failed, so a drain whose own adoptee is among them waits
+/// for a later scan to retry it instead of reading the scan as clean.
+/// `finished_at` -- after the snapshot's reaping, when the pause is armed
+/// -- is the earliest `started_at` that later scan can carry, passes being
+/// serialized.
+#[derive(Clone)]
+struct Scan {
+    started_at: Instant,
+    finished_at: Instant,
+    unreaped: Vec<u32>,
+}
+
+#[derive(Default)]
+struct ReapState {
+    next_scan_at: Option<Instant>,
+    last_scan: Option<Scan>,
+}
+
+struct PassOutcome {
+    reaped: bool,
+    last_scan: Option<Scan>,
 }
 
 fn state() -> &'static CustodyState {
@@ -87,7 +121,7 @@ fn state() -> &'static CustodyState {
         previous_subreaper: Mutex::new(None),
         reaped_adoptees: Mutex::new(Vec::new()),
         proc_scans: AtomicUsize::new(0),
-        reap_pass: Mutex::new(None),
+        reap_lock: Mutex::new(ReapState::default()),
     })
 }
 
@@ -289,6 +323,9 @@ pub fn is_adoptee(pid: u32, cgroup: Option<&str>) -> bool {
     let Some(resolved) = resolved else {
         return false;
     };
+    // Cloned under the lock, so a leader registering between the two loops
+    // below is in both or neither: seen only by the cgroup check, no longer
+    // pending, a fast-exiting leader would be reaped as an adoptee.
     let entries: Vec<StepEntry> = state().steps.lock().unwrap().values().cloned().collect();
     for entry in &entries {
         if entry.leader == Some(pid) {
@@ -377,17 +414,30 @@ fn zombie_children() -> Vec<u32> {
     zombies
 }
 
-/// Reap every adoptee zombie one pass can see; `true` when any went.
+/// One pass (see `reap_pass`); `true` when any adoptee went.
+fn reap_adoptees() -> bool {
+    reap_pass(None).reaped
+}
+
+/// Reap every adoptee zombie one pass can see, and report the last scan.
 ///
 /// The peek is drained first: `WNOWAIT` leaves the zombie it reports in
 /// place and reports that same zombie again, so the only way past one is to
 /// reap it, and a non-adoptee is never reaped. A leader or helper zombie
 /// ahead of adoptees therefore blocks the peek until its own waiter runs,
 /// and must not starve them meanwhile: the pass then takes one `/proc`
-/// snapshot -- at most one per pause interval -- and reaps every positively
-/// identified adoptee in it, never the blocker, a leader, a helper, or a
-/// child whose cgroup is unknown. Adoptees that exit after the snapshot are
-/// the next pass's work.
+/// snapshot -- at most one per pause interval, process-wide, this being
+/// the only scan custody runs -- and reaps every positively identified
+/// adoptee in it, never the blocker, a leader, a helper, or a child whose
+/// cgroup is unknown. Adoptees that exit after the snapshot are the next
+/// pass's work. The pause is armed only once that reaping is done, so a
+/// reap phase longer than the pause cannot license an immediate rescan.
+///
+/// `scan_since` is a teardown drain's need: a snapshot that began at or
+/// after it already answers the drain, whoever took it, so the pass does
+/// not scan again for that drain even if the pause has lapsed -- the
+/// reaper thread, which passes no such need, is what keeps looking for
+/// adoptees that arrive later.
 ///
 /// A snapshotted zombie's pid cannot be reused under the pass: the zombie
 /// pins it until its parent reaps it, this process is that parent, the only
@@ -397,13 +447,16 @@ fn zombie_children() -> Vec<u32> {
 /// `ECHILD` and is skipped, never a reason to abandon the rest of the
 /// snapshot. No start-time recheck could do better: it would only shrink a
 /// window the pinned zombie already closes.
-fn reap_adoptees() -> bool {
+fn reap_pass(scan_since: Option<Instant>) -> PassOutcome {
     let st = state();
-    let mut next_scan_at = st.reap_pass.lock().unwrap();
+    let mut passes = st.reap_lock.lock().unwrap();
     let mut reaped = false;
     let blocker = loop {
         let Some(pid) = peek_exited_child() else {
-            return reaped;
+            return PassOutcome {
+                reaped,
+                last_scan: passes.last_scan.clone(),
+            };
         };
         if !is_adoptee(pid, None) {
             break pid;
@@ -412,27 +465,58 @@ fn reap_adoptees() -> bool {
             // Gone already, or interrupted: the peek would report the same
             // zombie again, so end the pass instead of spinning on it. The
             // caller's poll is the retry.
-            return reaped;
+            return PassOutcome {
+                reaped,
+                last_scan: passes.last_scan.clone(),
+            };
         }
         reaped = true;
     };
-    if next_scan_at.is_some_and(|at| Instant::now() < at) {
-        return reaped;
+    if scan_since.is_some_and(|since| {
+        passes
+            .last_scan
+            .as_ref()
+            .is_some_and(|scan| scan.started_at >= since)
+    }) || passes.next_scan_at.is_some_and(|at| Instant::now() < at)
+    {
+        return PassOutcome {
+            reaped,
+            last_scan: passes.last_scan.clone(),
+        };
     }
+    let started_at = Instant::now();
     let snapshot = zombie_children();
-    *next_scan_at = Some(Instant::now() + PROC_SCAN_PAUSE);
-    reap_from_snapshot(&snapshot, blocker) || reaped
+    let (snapshot_reaped, unreaped) = reap_from_snapshot(&snapshot, blocker);
+    let finished_at = Instant::now();
+    passes.next_scan_at = Some(finished_at + PROC_SCAN_PAUSE);
+    passes.last_scan = Some(Scan {
+        started_at,
+        finished_at,
+        unreaped,
+    });
+    PassOutcome {
+        reaped: snapshot_reaped || reaped,
+        last_scan: passes.last_scan.clone(),
+    }
 }
 
-/// Reap every adoptee in one `/proc` snapshot, except its blocker.
-fn reap_from_snapshot(candidates: &[u32], blocker: u32) -> bool {
+/// Reap every adoptee in one snapshot, except its blocker.
+///
+/// Also returns the identified adoptees whose `waitpid` failed, so the
+/// scan report never reads as clean while one is still standing.
+fn reap_from_snapshot(candidates: &[u32], blocker: u32) -> (bool, Vec<u32>) {
     let mut reaped = false;
+    let mut unreaped = Vec::new();
     for &candidate in candidates {
         if candidate != blocker && is_adoptee(candidate, None) {
-            reaped = reap_pid(candidate) || reaped;
+            if reap_pid(candidate) {
+                reaped = true;
+            } else {
+                unreaped.push(candidate);
+            }
         }
     }
-    reaped
+    (reaped, unreaped)
 }
 
 fn reap_loop() {
@@ -457,21 +541,25 @@ fn drain_all(timeout: Duration) {
     }
 }
 
-fn step_has_adoptee_zombie(tag: &str) -> bool {
-    let entry = state().steps.lock().unwrap().get(tag).cloned();
-    let Some(entry) = entry else { return false };
-    let Some(step_cgroup) = &entry.cgroup else {
+/// `tag`'s cgroup if it can have adoptees at all, else `None`.
+fn step_adoptee_cgroup(tag: &str) -> Option<String> {
+    let steps = state().steps.lock().unwrap();
+    let entry = steps.get(tag)?;
+    if entry.pending {
+        return None;
+    }
+    entry.cgroup.clone()
+}
+
+/// Whether `pid` is still a positively identified adoptee of `tag`.
+fn is_step_adoptee(tag: &str, pid: u32) -> bool {
+    let Some(step_cgroup) = step_adoptee_cgroup(tag) else {
         return false;
     };
-    for pid in zombie_children() {
-        let Some(cgroup) = proc_cgroup_path(pid) else {
-            continue;
-        };
-        if cgroup_is_within(&cgroup, step_cgroup) && is_adoptee(pid, Some(&cgroup)) {
-            return true;
-        }
-    }
-    false
+    let Some(cgroup) = proc_cgroup_path(pid) else {
+        return false;
+    };
+    cgroup_is_within(&cgroup, &step_cgroup) && is_adoptee(pid, Some(&cgroup))
 }
 
 /// Reap this step's adoptees (bounded), then drop its registration.
@@ -480,19 +568,60 @@ fn step_has_adoptee_zombie(tag: &str) -> bool {
 /// cgroup is removed, so adopted leftovers the kill ended do not linger as
 /// zombies owned by a forgotten registration.
 pub fn drain_and_unregister_step(tag: &str) {
+    drain_and_unregister(tag, Instant::now(), Duration::from_secs(2));
+}
+
+/// [`drain_and_unregister_step`] from a stated start, so a case can give
+/// concurrent drains the one start they would share if the scheduler ran
+/// them together, instead of asserting a scan count against thread timing.
+fn drain_and_unregister(tag: &str, started_at: Instant, timeout: Duration) {
     let st = state();
     if !st.active.load(Ordering::SeqCst) {
         return;
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // No probe of its own: the peek returns a single zombie, so a leader
+    // or helper ahead of this step's adoptee must not end the drain, but a
+    // /proc scan per draining step per poll is exactly the core-burning
+    // the scan pause exists to stop. The pass reports the shared scan
+    // instead. This drain may stop on a snapshot that began at or after
+    // `scan_since` -- its start, advanced whenever it learns of work a
+    // snapshot cannot have answered -- and left none of this step's
+    // adoptees unreaped, whoever took that snapshot. Concurrent drains
+    // behind one blocker therefore share one paced scan, not one each; a
+    // drain the pause makes wait simply polls until some pass scans.
+    let mut scan_since = started_at;
+    let deadline = scan_since + timeout;
     while Instant::now() < deadline {
-        if reap_adoptees() {
-            continue;
-        }
-        if peek_exited_child().is_none() || !step_has_adoptee_zombie(tag) {
+        let outcome = reap_pass(Some(scan_since));
+        if step_adoptee_cgroup(tag).is_none() {
             break;
         }
-        std::thread::sleep(POLL);
+        let Some(pid) = peek_exited_child() else {
+            break;
+        };
+        if is_step_adoptee(tag, pid) {
+            // Standing where the peek can see it, so it arrived after the
+            // reported scan or its waitpid failed: never stop on that
+            // scan, and let the next pass take it by peek.
+            scan_since = Instant::now();
+        } else if let Some(scan) = outcome
+            .last_scan
+            .filter(|scan| scan.started_at >= scan_since)
+        {
+            if !scan
+                .unreaped
+                .iter()
+                .any(|&candidate| is_step_adoptee(tag, candidate))
+            {
+                break;
+            }
+            // Its own adoptee's waitpid failed in that scan; only a later
+            // scan retries one the peek cannot reach.
+            scan_since = scan.finished_at;
+        }
+        if !outcome.reaped {
+            std::thread::sleep(POLL);
+        }
     }
     unregister_step(tag);
 }
@@ -665,7 +794,8 @@ mod tests {
         snapshotted.iter().for_each(|&pid| wait_zombie(pid));
         let mut snapshot = vec![gone, second_leader];
         snapshot.extend(&snapshotted);
-        assert!(reap_from_snapshot(&snapshot, leader));
+        let (snapshot_reaped, unreaped) = reap_from_snapshot(&snapshot, leader);
+        assert!(snapshot_reaped && unreaped.is_empty());
         assert!(snapshotted.iter().all(|&pid| stat_of(pid).is_none()));
         assert_eq!(scans(), 0);
 
@@ -681,9 +811,10 @@ mod tests {
         assert_eq!(scans(), 1, "one pass took {} scans", scans());
         assert!(
             state()
-                .reap_pass
+                .reap_lock
                 .lock()
                 .unwrap()
+                .next_scan_at
                 .is_some_and(|at| at > pass_started),
             "the scan armed no pause"
         );
@@ -694,12 +825,13 @@ mod tests {
         // No adoptees behind the lingering leaders: passes inside the
         // pause never scan, and the first pass after it scans exactly
         // once and finds nothing.
-        *state().reap_pass.lock().unwrap() = Some(Instant::now() + Duration::from_secs(3600));
+        state().reap_lock.lock().unwrap().next_scan_at =
+            Some(Instant::now() + Duration::from_secs(3600));
         for _ in 0..20 {
             assert!(!reap_adoptees());
         }
         assert_eq!(scans(), 1, "paused passes scanned");
-        *state().reap_pass.lock().unwrap() = None;
+        state().reap_lock.lock().unwrap().next_scan_at = None;
         assert!(!reap_adoptees());
         assert_eq!(scans(), 2, "the due pass must scan exactly once");
 
@@ -710,7 +842,8 @@ mod tests {
         // The peek path is not paced: with the scan pause far in the
         // future and nothing blocking the peek, one pass drains every
         // adoptee it yields and scans not at all.
-        *state().reap_pass.lock().unwrap() = Some(Instant::now() + Duration::from_secs(3600));
+        state().reap_lock.lock().unwrap().next_scan_at =
+            Some(Instant::now() + Duration::from_secs(3600));
         let peeked: Vec<u32> = (0..3).map(|_| fork_exit(3)).collect();
         peeked.iter().for_each(|&pid| wait_zombie(pid));
         assert!(reap_adoptees());
@@ -719,6 +852,76 @@ mod tests {
 
         unregister_step("reaper-step-a");
         unregister_step("reaper-step-b");
+
+        // Concurrent teardown drains behind one blocker share one paced
+        // scan, not one probe each per poll. Every step carries this
+        // process's own cgroup -- there is no other cgroup to put a child
+        // in -- so identification is the real one and the tags differ only
+        // in being drained at once, which is the subject. The blocker and
+        // adoptees are forked first, pinning their pids; the draining
+        // steps' leaders are then waited exactly as teardown waits them.
+        // No seam stubs the peek here, so in whatever order the kernel
+        // yields the zombies the count is the same: adoptees it yields go
+        // by peek, the blocker ends a pass in the one scan every drain
+        // then stops on. The drains are given the one start they share, so
+        // the count asserts the bound, not thread timing.
+        let blocker = fork_exit(7);
+        let tags: Vec<String> = (0..8).map(|index| format!("drain-step-{index}")).collect();
+        let drained: Vec<u32> = (0..24).map(|_| fork_exit(3)).collect();
+        with_step("drain-blocker", &own_cgroup, Some(blocker), false);
+        for tag in &tags {
+            let step_leader = fork_exit(0);
+            wait_exact(step_leader, 0);
+            with_step(tag, &own_cgroup, Some(step_leader), false);
+        }
+        wait_zombie(blocker);
+        drained.iter().for_each(|&pid| wait_zombie(pid));
+        state().active.store(true, Ordering::SeqCst);
+        state().reap_lock.lock().unwrap().next_scan_at = None;
+        let scans_before = scans();
+        let started_at = Instant::now();
+        let threads: Vec<_> = tags
+            .iter()
+            .cloned()
+            .map(|tag| {
+                std::thread::spawn(move || {
+                    drain_and_unregister(&tag, started_at, Duration::from_secs(60));
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("a teardown drain panicked");
+        }
+        assert_eq!(
+            scans(),
+            scans_before + 1,
+            "eight drains took {} scans",
+            scans() - scans_before
+        );
+        assert!(drained.iter().all(|&pid| stat_of(pid).is_none()));
+        assert!(tags
+            .iter()
+            .all(|tag| !state().steps.lock().unwrap().contains_key(tag)));
+        assert_eq!(stat_of(blocker), Some((b'Z', std::process::id())));
+
+        // A drain that begins after that scan may not stop on it: an
+        // adoptee arriving behind the blocker afterwards costs exactly
+        // the one new scan that answers for it.
+        let late = fork_exit(3);
+        let late_leader = fork_exit(0);
+        wait_exact(late_leader, 0);
+        with_step("drain-late", &own_cgroup, Some(late_leader), false);
+        wait_zombie(late);
+        state().reap_lock.lock().unwrap().next_scan_at = None;
+        drain_and_unregister("drain-late", Instant::now(), Duration::from_secs(60));
+        assert_eq!(scans(), scans_before + 2, "the late drain rescanned");
+        assert!(
+            stat_of(late).is_none(),
+            "the late adoptee was left standing"
+        );
+        state().active.store(false, Ordering::SeqCst);
+        wait_exact(blocker, 7);
+        unregister_step("drain-blocker");
         println!("orphan-reaper-inner: done");
     }
 }

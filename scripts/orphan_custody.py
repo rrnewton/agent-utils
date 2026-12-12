@@ -243,10 +243,14 @@ class OrphanCustody:
         one is to reap it, and a non-adoptee is never reaped. A leader
         zombie ahead of adoptees therefore blocks the peek until its own
         waiter runs, and must not starve them meanwhile: the pass then
-        takes one ``/proc`` snapshot -- at most one per pause interval --
-        and reaps every positively identified adoptee in it, never the
+        takes one ``/proc`` snapshot -- at most one per pause interval,
+        process-wide, this being the only scan custody runs (the drain
+        below decides from passes and the peek, never a probe of its own)
+        -- and reaps every positively identified adoptee in it, never the
         blocker or a registered leader. Adoptees that exit after the
-        snapshot are the next pass's work.
+        snapshot are the next pass's work. The pause is armed only once
+        that reaping is done, so a reap phase longer than the pause cannot
+        license an immediate rescan.
 
         A snapshotted zombie's pid cannot be reused under the pass: the
         zombie pins it until its parent reaps it, this process is that
@@ -275,8 +279,9 @@ class OrphanCustody:
             if time.monotonic() < self._next_scan_at:
                 return reaped
             snapshot = self._zombie_children()
+            snapshot_reaped = self._reap_from_snapshot(snapshot, blocker=pid)
             self._next_scan_at = time.monotonic() + _PROC_SCAN_PAUSE_SECONDS
-            return self._reap_from_snapshot(snapshot, blocker=pid) or reaped
+            return snapshot_reaped or reaped
 
     def _reap_from_snapshot(self, candidates: list[int], *, blocker: int) -> bool:
         """Reap every adoptee in one ``/proc`` snapshot, except its blocker."""

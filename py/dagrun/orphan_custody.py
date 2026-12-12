@@ -25,7 +25,10 @@ probes waiting for them to be gone. Scans are also paced: the peek path
 stays at the poll cadence, but a pass that scanned does not scan again
 until a short pause has elapsed, so
 a lingering non-adoptee zombie with no adoptees behind it cannot keep a
-core reading ``/proc``.
+core reading ``/proc``. That bound is process-wide: the snapshot a pass
+takes is the only scan custody ever runs, the pause starts only once its
+reaping is done, and a teardown drain stops from that shared snapshot's
+report rather than probing ``/proc`` itself.
 
 An unboxed run never activates custody (without a step cgroup an adoptee
 cannot be told from a helper), and neither does library or in-process use:
@@ -128,6 +131,32 @@ class _StepEntry:
     pending: bool = True
 
 
+@dataclass(frozen=True)
+class _Scan:
+    """What the latest ``/proc`` snapshot saw, for drains that did not take it.
+
+    ``started_at`` is when the snapshot began: a drain may stop on this
+    scan only if it began no earlier than the moment the drain last knew
+    it still had work, exactly as it would have stopped on a probe of its
+    own taken then. ``unreaped`` is every positively identified adoptee
+    in the snapshot whose ``waitpid`` failed, so a drain whose own adoptee
+    is among them waits for a later scan to retry it instead of reading
+    the scan as clean. ``finished_at`` -- after the snapshot's reaping,
+    when the pause is armed -- is the earliest ``started_at`` that later
+    scan can carry, passes being serialized.
+    """
+
+    started_at: float
+    finished_at: float
+    unreaped: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _PassOutcome:
+    reaped: bool
+    last_scan: _Scan | None
+
+
 class _Custody:
     def __init__(self) -> None:
         self._steps: dict[str, _StepEntry] = {}
@@ -147,7 +176,11 @@ class _Custody:
         # claim the other's zombies. Registration never takes this lock,
         # so a pass holding it can still read the registry.
         self._reap_lock = threading.Lock()
+        # Both guarded by _reap_lock, like proc_scans: the snapshot in a
+        # pass is the only /proc scan, so the pause and the scan report a
+        # teardown drain stops on can never be raced by a probe outside it.
         self._next_scan_at = 0.0
+        self._last_scan: _Scan | None = None
 
     def start(self) -> bool:
         if self.active:
@@ -221,15 +254,24 @@ class _Custody:
         resolved = _proc_cgroup_path(pid) if cgroup is None else cgroup
         if resolved is None:
             return False
+        # Copy the fields under the lock, never the entries: they are
+        # mutable and registration does not take the reap lock, so a
+        # leader registering between the two loops below would otherwise
+        # be absent from the leader check yet present -- no longer pending
+        # -- for the cgroup check, and a fast-exiting leader would be
+        # reaped as an adoptee. The native edition clones its entries
+        # under its lock for the same reason.
         with self._lock:
-            entries = list(self._steps.values())
-        for entry in entries:
-            if entry.leader is not None and pid == entry.leader:
+            entries = [
+                (entry.cgroup, entry.leader, entry.pending) for entry in self._steps.values()
+            ]
+        for _cgroup, leader, _pending in entries:
+            if leader is not None and pid == leader:
                 return False
-        for entry in entries:
-            if entry.cgroup is None or not _cgroup_is_within(resolved, entry.cgroup):
+        for step_cgroup, _leader, pending in entries:
+            if step_cgroup is None or not _cgroup_is_within(resolved, step_cgroup):
                 continue
-            if entry.pending:
+            if pending:
                 return False
             return True
         return False
@@ -252,17 +294,30 @@ class _Custody:
         return True
 
     def _reap_adoptees(self) -> bool:
-        """Reap every adoptee zombie one pass can see; True when any went.
+        """One pass (see ``_reap_pass``); True when any adoptee went."""
+        return self._reap_pass().reaped
+
+    def _reap_pass(self, scan_since: float | None = None) -> _PassOutcome:
+        """Reap every adoptee zombie one pass can see, and report the last scan.
 
         The peek is drained first: ``WNOWAIT`` leaves the zombie it reports
         in place and reports that same zombie again, so the only way past
         one is to reap it, and a non-adoptee is never reaped. A leader or
         helper zombie ahead of adoptees therefore blocks the peek until its
         own waiter runs, and must not starve them meanwhile: the pass then
-        takes one ``/proc`` snapshot -- at most one per pause interval --
-        and reaps every positively identified adoptee in it, never the
-        blocker, a leader, a helper, or a child whose cgroup is unknown.
-        Adoptees that exit after the snapshot are the next pass's work.
+        takes one ``/proc`` snapshot -- at most one per pause interval,
+        process-wide, this being the only scan custody runs -- and reaps
+        every positively identified adoptee in it, never the blocker, a
+        leader, a helper, or a child whose cgroup is unknown. Adoptees that
+        exit after the snapshot are the next pass's work. The pause is
+        armed only once that reaping is done, so a reap phase longer than
+        the pause cannot license an immediate rescan.
+
+        ``scan_since`` is a teardown drain's need: a snapshot that began at
+        or after it already answers the drain, whoever took it, so the
+        pass does not scan again for that drain even if the pause has
+        lapsed -- the reaper thread, which passes no such need, is what
+        keeps looking for adoptees that arrive later.
 
         A snapshotted zombie's pid cannot be reused under the pass: the
         zombie pins it until its parent reaps it, this process is that
@@ -279,28 +334,48 @@ class _Custody:
             while True:
                 pid = self._peek_exited_child()
                 if pid is None or pid <= 0:
-                    return reaped
+                    return _PassOutcome(reaped, self._last_scan)
                 if not self.is_adoptee(pid):
                     break
                 if not self._reap_pid(pid):
                     # Gone already, or interrupted: the peek would report
                     # the same zombie again, so end the pass instead of
                     # spinning on it. The caller's poll is the retry.
-                    return reaped
+                    return _PassOutcome(reaped, self._last_scan)
                 reaped = True
+            if (
+                scan_since is not None
+                and self._last_scan is not None
+                and self._last_scan.started_at >= scan_since
+            ):
+                return _PassOutcome(reaped, self._last_scan)
             if time.monotonic() < self._next_scan_at:
-                return reaped
+                return _PassOutcome(reaped, self._last_scan)
+            started_at = time.monotonic()
             snapshot = self._zombie_children()
-            self._next_scan_at = time.monotonic() + _PROC_SCAN_PAUSE_SECONDS
-            return self._reap_from_snapshot(snapshot, blocker=pid) or reaped
+            snapshot_reaped, unreaped = self._reap_from_snapshot(snapshot, blocker=pid)
+            finished_at = time.monotonic()
+            self._next_scan_at = finished_at + _PROC_SCAN_PAUSE_SECONDS
+            self._last_scan = _Scan(started_at, finished_at, tuple(unreaped))
+            return _PassOutcome(snapshot_reaped or reaped, self._last_scan)
 
-    def _reap_from_snapshot(self, candidates: list[int], *, blocker: int) -> bool:
-        """Reap every adoptee in one ``/proc`` snapshot, except its blocker."""
+    def _reap_from_snapshot(
+        self, candidates: list[int], *, blocker: int
+    ) -> tuple[bool, list[int]]:
+        """Reap every adoptee in one snapshot, except its blocker.
+
+        Also returns the identified adoptees whose ``waitpid`` failed, so
+        the scan report never reads as clean while one is still standing.
+        """
         reaped = False
+        unreaped: list[int] = []
         for candidate in candidates:
             if candidate != blocker and self.is_adoptee(candidate):
-                reaped = self._reap_pid(candidate) or reaped
-        return reaped
+                if self._reap_pid(candidate):
+                    reaped = True
+                else:
+                    unreaped.append(candidate)
+        return reaped, unreaped
 
     def _zombie_children(self) -> list[int]:
         self.proc_scans += 1
@@ -346,38 +421,62 @@ class _Custody:
         """
         if not self.active:
             return
-        deadline = time.monotonic() + timeout
+        # No probe of its own: the peek returns a single zombie, so a leader
+        # or helper ahead of this step's adoptee must not end the drain, but
+        # a /proc scan per draining step per poll is exactly the core-burning
+        # the scan pause exists to stop. The pass reports the shared scan
+        # instead. This drain may stop on a snapshot that began at or after
+        # `scan_since` -- its start, advanced whenever it learns of work a
+        # snapshot cannot have answered -- and left none of this step's
+        # adoptees unreaped, whoever took that snapshot. Concurrent drains
+        # behind one blocker therefore share one paced scan, not one each;
+        # a drain the pause makes wait simply polls until some pass scans.
+        scan_since = time.monotonic()
+        deadline = scan_since + timeout
         while time.monotonic() < deadline:
-            if self._reap_adoptees():
-                continue
+            outcome = self._reap_pass(scan_since=scan_since)
+            if self._step_adoptee_cgroup(tag) is None:
+                break
             pid = self._peek_exited_child()
-            if pid is None:
+            if pid is None or pid <= 0:
                 break
-            if not self._step_has_adoptee_zombie(tag):
-                break
-            time.sleep(_POLL_SECONDS)
+            if self._is_step_adoptee(tag, pid):
+                # Standing where the peek can see it, so it arrived after
+                # the reported scan or its waitpid failed: never stop on
+                # that scan, and let the next pass take it by peek.
+                scan_since = time.monotonic()
+            elif outcome.last_scan is not None and outcome.last_scan.started_at >= scan_since:
+                if not any(
+                    self._is_step_adoptee(tag, candidate)
+                    for candidate in outcome.last_scan.unreaped
+                ):
+                    break
+                # Its own adoptee's waitpid failed in that scan; only a
+                # later scan retries one the peek cannot reach.
+                scan_since = outcome.last_scan.finished_at
+            if not outcome.reaped:
+                time.sleep(_POLL_SECONDS)
         self.unregister(tag)
 
-    def _step_has_adoptee_zombie(self, tag: str) -> bool:
-        """Whether one of our zombie children is an adoptee of ``tag``'s step.
-
-        Scans ``/proc`` rather than trusting one ``waitid`` peek: the peek
-        returns a single zombie, and a leader or helper zombie ahead of this
-        step's adoptee must not end the drain early.
-        """
+    def _step_adoptee_cgroup(self, tag: str) -> str | None:
+        """``tag``'s cgroup if it can have adoptees at all, else None."""
         with self._lock:
             entry = self._steps.get(tag)
-        if entry is None or entry.cgroup is None:
+            if entry is None or entry.pending:
+                return None
+            return entry.cgroup
+
+    def _is_step_adoptee(self, tag: str, pid: int) -> bool:
+        """Whether ``pid`` is still a positively identified adoptee of ``tag``."""
+        step_cgroup = self._step_adoptee_cgroup(tag)
+        if step_cgroup is None:
             return False
-        for pid in self._zombie_children():
-            cgroup = _proc_cgroup_path(pid)
-            if (
-                cgroup is not None
-                and _cgroup_is_within(cgroup, entry.cgroup)
-                and self.is_adoptee(pid, cgroup)
-            ):
-                return True
-        return False
+        cgroup = _proc_cgroup_path(pid)
+        return (
+            cgroup is not None
+            and _cgroup_is_within(cgroup, step_cgroup)
+            and self.is_adoptee(pid, cgroup)
+        )
 
 
 _CUSTODY = _Custody()

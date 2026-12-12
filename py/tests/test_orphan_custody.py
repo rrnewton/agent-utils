@@ -289,6 +289,101 @@ def test_dagrun_custody_predicate_is_adoptee_only() -> None:
     assert not custody.is_adoptee(7777, "/scope/step-a")
 
 
+def test_dagrun_custody_leader_registering_mid_predicate_is_never_an_adoptee() -> None:
+    """#3002: the predicate reads one registry snapshot, not mutable entries.
+
+    Registration does not take the reap lock, so a leader can register while
+    a pass is classifying its already-exited pid. Reading the entries
+    themselves let that leader be absent from the leader check yet present,
+    no longer pending, for the cgroup check -- its status stolen. The trap
+    entry stands in for that thread, scheduled exactly where the predicate
+    reads the registry after the pending step: its ``leader`` sets the
+    fields ``register_leader`` sets. It cannot call ``register_leader``
+    itself, because the fixed predicate holds the registry lock while it
+    copies, which is precisely what makes a real registration wait until
+    the copy is whole.
+    """
+    module = _load_module(
+        "dagrun_orphan_custody_interleaving", REPO_ROOT / "py/dagrun/orphan_custody.py"
+    )
+    custody = module._Custody()
+    custody.active = True
+    custody.register_pending("step-a", Path("/sys/fs/cgroup/scope/step-a"))
+    entry = custody._steps["step-a"]
+
+    class _RegistersTheLeader:
+        cgroup = None
+        pending = True
+
+        @property
+        def leader(self) -> int | None:
+            entry.leader = 4242
+            entry.pending = False
+            return None
+
+    custody._steps["scheduled-here"] = _RegistersTheLeader()
+    assert not custody.is_adoptee(4242, "/scope/step-a"), (
+        "a leader registering mid-predicate was treated as an adoptee"
+    )
+    # The registration did take effect: the leader is excluded by pid and
+    # its cgroup is open to everyone else.
+    assert not custody.is_adoptee(4242, "/scope/step-a")
+    assert custody.is_adoptee(7777, "/scope/step-a")
+
+
+@pytest.mark.parametrize("edition", ["dagrun", "scripts"])
+def test_scan_pause_is_armed_after_the_snapshot_reaping(edition: str) -> None:
+    """#3002: a reap phase longer than the pause licenses no immediate rescan.
+
+    A stated clock, not a duration: reaping the snapshot's one adoptee
+    advances it far past the pause, and the next pass must still be paused.
+    """
+    module = _load_module(
+        f"orphan_custody_pause_{edition}",
+        REPO_ROOT / "py/dagrun/orphan_custody.py"
+        if edition == "dagrun"
+        else SCRIPTS / "orphan_custody.py",
+    )
+    clock = [100.0]
+
+    class _Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return clock[0]
+
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+    setattr(module, "time", _Clock())
+    if edition == "dagrun":
+        custody = module._Custody()
+        custody.active = True
+        custody.register_pending("step-a", Path("/sys/fs/cgroup/scope/step-a"))
+        custody.register_leader("step-a", 111)
+        setattr(module, "_proc_cgroup_path", lambda pid: "/scope/step-a")
+    else:
+        custody = module.OrphanCustody()
+        custody.register_leader(111)
+    scans = [0]
+
+    def snapshot() -> list[int]:
+        scans[0] += 1
+        return [222]
+
+    def reap_slowly(pid: int) -> bool:
+        clock[0] += 10.0
+        return True
+
+    custody._peek_exited_child = lambda: 111
+    custody._zombie_children = snapshot
+    custody._reap_pid = reap_slowly
+    assert custody._reap_adoptees()
+    assert custody._next_scan_at == 110.0 + module._PROC_SCAN_PAUSE_SECONDS
+    assert not custody._reap_adoptees()
+    assert scans == [1], "a pass rescanned inside the pause its reaping armed"
+
+
 def test_orphan_custody_shard_runner(tmp_path: Path) -> None:
     _write_fixture(tmp_path)
     fixture_test = tmp_path / "test_orphan_fixture.py"
@@ -721,3 +816,173 @@ def test_one_pass_reaps_every_adoptee_behind_a_leader_zombie(
     assert report["adoptees"] == 12
     assert report["protected"] == (4 if edition == "dagrun" else 2)
     assert report["proc_scans"] == 2
+
+
+# Concurrent teardown drains behind one blocker (#3002). Same clean
+# subprocess and same two stubbed seams as the pass scenario above -- the
+# cgroup reading and the peek, which also reports which drains have begun,
+# so the pause can be released only once every drain is polling behind it
+# and no assertion depends on thread timing. The children are forked
+# directly: adoption is the boxed cases' subject, and what is under test
+# is how many real /proc scans the drains cost between them.
+_CONCURRENT_DRAIN_SCENARIO = """
+import importlib.util
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("orphan_custody_drains", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+
+def stat_of(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    tail = stat[stat.rfind(b") ") + 2:].split()
+    return tail[0].decode("ascii"), int(tail[1])
+
+
+def wait_until(predicate, what):
+    deadline = time.monotonic() + 60
+    while not predicate():
+        assert time.monotonic() < deadline, f"never observed: {what}"
+        time.sleep(0.005)
+
+
+def zombie_of(pid):
+    return stat_of(pid) == ("Z", os.getpid())
+
+
+def fork_exit(code):
+    pid = os.fork()
+    if pid == 0:
+        os._exit(code)
+    return pid
+
+
+custody = module._Custody()
+custody.active = True
+cgroups = {}
+# A reaped pid reads as unknown, as /proc does, not as its old cgroup.
+module._proc_cgroup_path = (
+    lambda pid: cgroups.get(pid) if Path(f"/proc/{pid}").exists() else None
+)
+
+# The blocker and every adoptee first, pinning their pids; the draining
+# steps' leaders are then waited exactly as teardown waits them, so no
+# leader pid can be reused under the scenario.
+blocker = fork_exit(7)
+tags = [f"step-{index}" for index in range(8)]
+adoptees = {tag: [fork_exit(3) for _ in range(3)] for tag in tags}
+custody.register_pending("blocker", Path("/sys/fs/cgroup/scope/blocker"))
+custody.register_leader("blocker", blocker)
+cgroups[blocker] = "/scope/blocker"
+for tag in tags:
+    leader = fork_exit(0)
+    assert os.waitpid(leader, 0)[0] == leader
+    custody.register_pending(tag, Path(f"/sys/fs/cgroup/scope/{tag}"))
+    custody.register_leader(tag, leader)
+    for pid in adoptees[tag]:
+        cgroups[pid] = f"/scope/{tag}"
+wait_until(
+    lambda: zombie_of(blocker) and all(zombie_of(pid) for pids in adoptees.values() for pid in pids),
+    "the blocker and adoptees as zombies",
+)
+
+seen = set()
+seen_lock = threading.Lock()
+
+
+def peek():
+    with seen_lock:
+        seen.add(threading.get_ident())
+    return blocker
+
+
+custody._peek_exited_child = peek
+# Paused until every drain is polling: a drain probing /proc for itself,
+# outside the pause, would scan here -- once per step per poll.
+custody._next_scan_at = time.monotonic() + 3600
+threads = [
+    threading.Thread(target=custody.drain_and_unregister, args=(tag, 60.0)) for tag in tags
+]
+for thread in threads:
+    thread.start()
+wait_until(
+    lambda: {thread.ident for thread in threads} <= seen, "every drain polling behind the pause"
+)
+assert custody.proc_scans == 0, f"paused drains scanned: {custody.proc_scans}"
+custody._next_scan_at = 0.0
+for thread in threads:
+    thread.join(timeout=90)
+    assert not thread.is_alive(), "a teardown drain never finished"
+assert custody.proc_scans == 1, f"eight drains took {custody.proc_scans} scans"
+assert all(stat_of(pid) is None for pids in adoptees.values() for pid in pids)
+assert all(tag not in custody._steps for tag in tags)
+assert zombie_of(blocker), "the blocker was taken"
+
+# A drain that begins after that scan may not stop on it, and a scan whose
+# waitpid for its own adoptee fails is not clean: this adoptee arrives
+# behind the blocker afterwards and its first reaping is refused, so the
+# drain costs exactly the scan that finds it and the paced scan that
+# retries it -- never a stop on the shared scan above, never a probe.
+late = fork_exit(3)
+late_leader = fork_exit(0)
+assert os.waitpid(late_leader, 0)[0] == late_leader
+custody.register_pending("late", Path("/sys/fs/cgroup/scope/late"))
+custody.register_leader("late", late_leader)
+cgroups[late] = "/scope/late"
+wait_until(lambda: zombie_of(late), "the late adoptee as a zombie")
+real_reap = custody._reap_pid
+refused = []
+
+
+def refuse_once(pid):
+    if pid == late and not refused:
+        refused.append(pid)
+        return False
+    return real_reap(pid)
+
+
+custody._reap_pid = refuse_once
+custody._next_scan_at = 0.0
+custody.drain_and_unregister("late", timeout=60.0)
+assert refused == [late]
+assert custody.proc_scans == 3, f"the late drain took {custody.proc_scans - 1} scans"
+assert stat_of(late) is None, "the late adoptee was left standing"
+assert "late" not in custody._steps
+
+waited, status = os.waitpid(blocker, 0)
+assert waited == blocker and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 7
+print(json.dumps({"drains": len(tags), "proc_scans": custody.proc_scans}))
+"""
+
+
+def test_concurrent_teardown_drains_share_one_paced_scan(tmp_path: Path) -> None:
+    """#3002: teardown is inside the scan pause, process-wide.
+
+    Eight steps draining behind one leader zombie, every one of them
+    polling before the pause is released, cost one ``/proc`` scan between
+    them and none at all while paused. A drain beginning after that scan
+    does not stop on it, and one whose adoptee's ``waitpid`` fails waits
+    for the paced retry instead of reading the scan as clean.
+    """
+    scenario = tmp_path / "concurrent_drain_scenario.py"
+    scenario.write_text(_CONCURRENT_DRAIN_SCENARIO, encoding="utf-8")
+    proc = subprocess.run(
+        [PY, str(scenario), str(REPO_ROOT / "py/dagrun/orphan_custody.py")],
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert report == {"drains": 8, "proc_scans": 3}
