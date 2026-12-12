@@ -121,9 +121,9 @@
 //! its place: delivery-then-pane paths exist in both editions (a pane move, rename,
 //! presentation repair, revive and a new-conversation rebind, and in Rust a stop that
 //! locked its queue first), a Rust drain with no lock timeout and no deadline waits
-//! without a bound, a Python drain with no deadline does the same, and the Python commit
-//! after typing is never abandoned at a deadline. A countermand's second pane is the
-//! one pane waited for under another, and only for two seconds. Binding is only ever
+//! without a bound, a drain in the other edition with no deadline does the same, and that
+//! edition's commit after typing is never abandoned at a deadline. A countermand's second
+//! pane is the one pane waited for under another, and only for two seconds. Binding is only ever
 //! waited for alone (the first send's bind, which acquires nothing while holding it) or
 //! after delivery (queue lock pairs, binding moves) — never while holding the pane lock,
 //! and no path waits for delivery while holding binding. A queue

@@ -103,6 +103,7 @@
         "py/tests/test_agentctl_launch_spec.py",
         "py/tests/test_agentctl_lifecycle.py",
         "py/tests/test_agentctl_list_fast.py",
+        "py/tests/test_agentctl_lock_order.py",
         "py/tests/test_agentctl_mcp.py",
         "py/tests/test_agentctl_mcp_rust.py",
         "py/tests/test_agentctl_panedead.py",
