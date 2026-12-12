@@ -2436,6 +2436,58 @@ pub(crate) fn ignored_triples(files: &[IgnoredFile]) -> Vec<(String, u64, String
         .collect()
 }
 
+/// Every differing ignored path and why (#1798).
+pub(crate) fn ignored_diff(
+    expected: &[(String, u64, String)],
+    current: &[(String, u64, String)],
+    checkout: &Path,
+) -> String {
+    let before: BTreeMap<&str, &(String, u64, String)> =
+        expected.iter().map(|x| (x.0.as_str(), x)).collect();
+    let after: BTreeMap<&str, &(String, u64, String)> =
+        current.iter().map(|x| (x.0.as_str(), x)).collect();
+    let mut out = Vec::new();
+    for name in before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if before.get(name) == after.get(name) {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (before.get(name), after.get(name)) {
+            out.push(format!(
+                "{name} (content changed: size {}->{}, sha256 {}->{})",
+                a.1, b.1, a.2, b.2
+            ));
+        } else if after.contains_key(name) {
+            let rule = git(checkout, &["check-ignore", "-v", "--", name]).unwrap_or_default();
+            let rule = rule.trim();
+            out.push(format!(
+                "{name} (newly in ignored set: new file or rule change{})",
+                if rule.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; check-ignore: {}",
+                        rule.split('\t').next().unwrap_or(rule)
+                    )
+                }
+            ));
+        } else if checkout.join(name).symlink_metadata().is_ok() {
+            out.push(format!(
+                "{name} (no longer in ignored set: rule, status or filter change)"
+            ));
+        } else {
+            out.push(format!("{name} (removed)"));
+        }
+    }
+    if out.is_empty() && expected != current {
+        return "record order, duplicate or disposition mismatch".into();
+    }
+    out.join("; ")
+}
+
 pub(crate) fn ignored_files_outside_caches(
     config: &Value,
     checkout_name: &str,
@@ -4354,7 +4406,8 @@ fn salvage_gate(
         recorded_triples.sort();
         if ignored_triples(&current) != recorded_triples {
             return Err(format!(
-                "slot {slot} gitignored files changed after finish recorded them; restore the recorded files exactly (path, size and sha256 in the handoff) and rerun remove. state: REFUSED -- no checkout was salvaged or removed"
+                "slot {slot} checkout {name} gitignored files changed after finish recorded them: {}; restore the recorded files exactly (path, size and sha256 in the handoff) and rerun remove. state: REFUSED -- no checkout was salvaged or removed",
+                ignored_diff(&recorded_triples, &ignored_triples(&current), &path)
             ));
         }
         effective_mode = recorded_mode;

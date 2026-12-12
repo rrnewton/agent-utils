@@ -3202,7 +3202,8 @@ pub(crate) fn assert_checkout_safe_judged(
         });
         if crate::remove_write::ignored_triples(&filtered) != expected {
             return Err(format!(
-                "checkout {name} gitignored files changed after finish recorded them; restore the recorded files exactly (path, size and sha256 in the handoff) and rerun remove"
+                "checkout {name} gitignored files changed after finish recorded them: {}; restore the recorded files exactly (path, size and sha256 in the handoff) and rerun remove",
+                crate::remove_write::ignored_diff(expected, &crate::remove_write::ignored_triples(&filtered), &path)
             ));
         }
         status = status

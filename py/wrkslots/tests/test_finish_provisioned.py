@@ -373,3 +373,99 @@ def test_ignored_change_after_finish_refuses_remove(tmp_path: Path) -> None:
     assert refused.returncode == 3
     assert "changed after finish" in refused.stderr
     assert tree.exists()
+
+
+def test_ignored_diff_names_every_path_and_reason(tmp_path: Path) -> None:
+    """#1798: content, removed and ignore-rule membership."""
+    from wrkslots import cli
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text("new.log\n")
+    (tmp_path / "new.log").write_text("x")
+    (tmp_path / "kept.log").write_text("y")
+    text = cli._ignored_diff(
+        [("a.log", 1, "old"), ("gone.log", 1, "g"), ("kept.log", 1, "k")],
+        [("a.log", 2, "new"), ("new.log", 1, "n")], tmp_path, cli._GitVcs())
+    assert "a.log (content changed: size 1->2, sha256 old->new)" in text
+    assert "gone.log (removed)" in text
+    assert "kept.log (no longer in ignored set" in text
+    assert "new.log (newly in ignored set: new file or rule change; check-ignore: .gitignore:1:new.log" in text
+
+
+@_HOST_CENSUS_BACKSTOP
+def test_remove_refusal_names_ignored_content_and_membership(tmp_path: Path) -> None:
+    """#1798 between finish/salvage record and remove recheck."""
+    project, repository, _remote = make_project(tmp_path)
+    _ignore(repository, "stray.log")
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    (tree / "stray.log").write_text("stray\n", encoding="utf-8")
+    (tree / "later.log").write_text("later\n", encoding="utf-8")
+    # later.log starts untracked, so finish only after hiding it in exclude
+    # would record it; instead record stray, then change membership.
+    (tree / "later.log").unlink()
+    assert _finish_with(project, "--archive-ignored").returncode == 0
+    (tree / "stray.log").write_text("changed longer\n", encoding="utf-8")
+    exclude = tree / ".git" / "info" / "exclude"
+    if not exclude.parent.is_dir():
+        git_dir = Path(git(tree, "rev-parse", "--git-common-dir").stdout.strip())
+        exclude = (tree / git_dir if not git_dir.is_absolute() else git_dir) / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as f:
+        f.write("later.log\n")
+    (tree / "later.log").write_text("later\n", encoding="utf-8")
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+    refused = _unbudgeted_remove(project)
+    assert refused.returncode != 0, refused.stdout + refused.stderr
+    assert "stray.log (content changed" in refused.stderr
+    assert "later.log (newly in ignored set" in refused.stderr
+    assert tree.exists()
+
+
+def test_empty_ignored_receipt_names_new_paths(tmp_path: Path) -> None:
+    from wrkslots import cli
+    project, repository, _remote = make_project(tmp_path)
+    _ignore(repository, "new.log")
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    (tree / "new.log").write_text("x\n")
+    config = cli._load_config(str(project), "testhost")
+    record = cli._find_record(cli._load_active(config), "slot01")
+    item = record.checkouts[0]
+    with pytest.raises(cli.Refusal, match="new.log.*newly in ignored set"):
+        cli._assert_receipt_ignored_files(
+            config, item, tree, {}, cli._GitVcs())
+
+
+@_HOST_CENSUS_BACKSTOP
+def test_salvage_recheck_names_ignored_flip(tmp_path: Path) -> None:
+    """#1798: interrupted remove, membership flip, recover refusal."""
+    project, repository, _remote = make_project(tmp_path)
+    _ignore(repository, "stray.log")
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    (tree / "stray.log").write_text("stray\n")
+    (tree / "later.log").write_text("later\n")
+    assert _finish_with(project, "--archive-ignored").returncode != 0  # untracked later
+    (tree / "later.log").unlink()
+    assert _finish_with(project, "--archive-ignored").returncode == 0
+    mark_owner_dead(project); set_liveness(project, "dead")
+    interrupted = command(
+        project, "remove", "slot01", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--no-lock-budget",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-finish-journal"})
+    assert interrupted.returncode == 86, interrupted.stdout + interrupted.stderr
+    git_dir = Path(git(tree, "rev-parse", "--git-common-dir").stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = tree / git_dir
+    exclude = git_dir / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a") as f:
+        f.write("later.log\n")
+    (tree / "later.log").write_text("later\n")
+    (tree / "stray.log").write_text("changed longer\n")
+    recovered = command(project, "recover", "--coordinator-pid", str(os.getpid()))
+    assert recovered.returncode != 0
+    assert "stray.log (content changed" in recovered.stderr
+    assert "later.log (newly in ignored set" in recovered.stderr
+    assert tree.exists()

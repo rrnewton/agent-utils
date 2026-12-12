@@ -41487,7 +41487,8 @@ def _assert_checkout_safe(
         if _ignored_triples(current_ignored) != _ignored_triples(expected_ignored):
             raise Refusal(
                 f"checkout {checkout.name} gitignored files changed after finish "
-                "recorded them; restore the recorded files exactly (path, size "
+                f"recorded them: {_ignored_diff(_ignored_triples(expected_ignored), _ignored_triples(current_ignored), path, vcs)}; "
+                "restore the recorded files exactly (path, size "
                 "and sha256 in the handoff) and rerun remove"
             )
         status_lines = [
@@ -48451,6 +48452,50 @@ def _ignored_triples(
     return tuple((item.path, item.size, item.sha256) for item in files)
 
 
+def _ignored_diff(
+    expected: Sequence[tuple[str, int, str]],
+    current: Sequence[tuple[str, int, str]],
+    checkout: Path,
+    vcs: _GitVcs,
+) -> str:
+    """Every differing ignored path, honestly (#1798).
+
+    Membership alone cannot tell a new file from a rule change, or a
+    rule deletion from a filter change, so those say so and name the
+    current check-ignore verdict where Git has one.
+    """
+    before = {x[0]: x for x in expected}
+    after = {x[0]: x for x in current}
+    names = sorted(before.keys() | after.keys())
+    rules: dict[str, str] = {}
+    if names:
+        done = vcs._run(
+            checkout, ["check-ignore", "-v", "-n", "-z", "--stdin"],
+            check=False, input_text="\0".join(names) + "\0")
+        fields = done.stdout.split("\0")
+        for i in range(0, len(fields) - 3, 4):
+            source, line, pattern, name = fields[i:i + 4]
+            if source:
+                rules[name] = f"{source}:{line}:{pattern}"
+    out = []
+    for name in names:
+        if before.get(name) == after.get(name):
+            continue
+        rule = f"; check-ignore: {rules[name]}" if name in rules else ""
+        if name in before and name in after:
+            out.append(
+                f"{name} (content changed: size {before[name][1]}->{after[name][1]}, "
+                f"sha256 {before[name][2]}->{after[name][2]})")
+        elif name in after:
+            out.append(f"{name} (newly in ignored set: new file or rule change{rule})")
+        elif os.path.lexists(checkout / name):
+            out.append(f"{name} (no longer in ignored set: rule, status or filter change{rule})")
+        else:
+            out.append(f"{name} (removed)")
+    if not out and list(expected) != list(current):
+        return "record order, duplicate or disposition mismatch"
+    return "; ".join(out)
+
 def _handoff_ignored_by_checkout(
     config: Config,
     handoff: Handoff,
@@ -48980,9 +49025,7 @@ def _assert_receipt_ignored_files(
 ) -> None:
     """Recheck a receipt's ignored files and archive before deletion."""
 
-    recorded = receipt.get("ignored_files")
-    if recorded is None:
-        return
+    recorded = receipt.get("ignored_files", [])
     current = _ignored_files_outside_caches(config, checkout, path, vcs)
     observed: list[dict[str, object]] = []
     archive = receipt.get("ignored_archive")
@@ -49026,12 +49069,13 @@ def _assert_receipt_ignored_files(
             )
     disposition = observed[0]["disposition"] if observed else None
     current_entries = [
-        item.receipt_entry(_as_str(disposition, "salvage receipt disposition"))
+        item.receipt_entry(str(disposition or "discarded"))
         for item in current
     ]
     if current_entries != observed:
         raise Refusal(
-            f"checkout {checkout.name} gitignored files changed after salvage; "
+            f"checkout {checkout.name} gitignored files changed after salvage: "
+            f"{_ignored_diff([(str(x['path']), int(str(x['bytes'])), str(x['sha256'])) for x in observed], [(str(x['path']), int(str(x['bytes'])), str(x['sha256'])) for x in current_entries], path, vcs) or '; '.join(str(x['path']) + ' (disposition mismatch)' for x in observed)}; "
             "preserve it and rerun remove so the changed files are judged again"
         )
     if disposition == "archived":
@@ -49058,7 +49102,7 @@ def _assert_receipt_ignored_files(
         ):
             raise Refusal(f"ignored-files archive changed after salvage: {tar_path}")
         _verify_ignored_archive(tar_path, checkout, current)
-    elif disposition != "discarded":
+    elif disposition not in (None, "discarded"):
         raise StateError(f"unknown ignored-file disposition {disposition!r}")
 
 
@@ -49227,9 +49271,14 @@ def _salvage_agent_slot(
             name: _ignored_triples(files)
             for name, files in recorded_ignored.items()
         }:
+            paths = {item.name: item_path for item, item_path, *_ in candidates}
+            diffs = "; ".join(
+                f"{name}: {_ignored_diff(_ignored_triples(recorded_ignored.get(name, ())), _ignored_triples(current_decision.get(name, ())), paths.get(name, Path(name)), vcs) if name in paths else 'checkout no longer among candidates'}"
+                for name in sorted(recorded_ignored.keys() | current_decision.keys())
+                if _ignored_triples(recorded_ignored.get(name, ())) != _ignored_triples(current_decision.get(name, ())))
             raise Refusal(
                 f"slot {record.slot} gitignored files changed after finish "
-                "recorded them; restore the recorded files exactly (path, size "
+                f"recorded them: {diffs}; restore the recorded files exactly (path, size "
                 "and sha256 in the handoff) and rerun remove. "
                 "state: REFUSED -- no checkout was salvaged or removed"
             )
@@ -50047,9 +50096,14 @@ def _assert_salvage_still_matches(
                         "or --discard-rescue-ref-history, so re-run "
                         "recover with the same flags the interrupted run used"
                     )
+            ignored_note = ""
+            try:
+                _assert_receipt_ignored_files(config, checkout, path, receipt, vcs)
+            except (Refusal, StateError) as ignored_exc:
+                ignored_note = f"; {ignored_exc}"
             raise Refusal(
                 f"checkout {checkout.name} changed after salvage; preserve it and rerun remove "
-                "so the changed state is published before deletion" + policy_hint
+                "so the changed state is published before deletion" + policy_hint + ignored_note
             )
         _assert_receipt_ignored_files(config, checkout, path, receipt, vcs)
         disposition = _as_str(

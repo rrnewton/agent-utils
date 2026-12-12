@@ -28,3 +28,5 @@ updated_at: 2026-11-18T11:00:00-05:00
 # Notes
 
 Assigned to the mu-evidencecap lane after #1772 wrkslots-ignored-evidence-unbounded-events landed (e6ee5a82). The recheck code is `_assert_receipt_ignored_files` in `py/wrkslots/cli.py` and its Rust counterpart in `rs/wrkslotsd/src/remove_write.rs`; with #1772 the expected set may come from the manifest receipt, so the diff is computed against the manifest entries.
+
+[spacecraft-preview] Partial landed, open: Python receipt/finish refusals name differing paths (batched check-ignore); Rust finish diff only, no receipt phase. Remaining: recorded-rule snapshot, Rust parity (batched check-ignore, leaving-set rule, all checkouts), differential/Rust tests.
