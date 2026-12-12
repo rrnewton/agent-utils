@@ -23255,7 +23255,9 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         let prompts = fixture.client.runs.lock().expect("runs").clone();
         assert_eq!(prompts.len(), 2, "{prompts:#?}");
         assert!(
-            prompts[0].starts_with("Chat reply routing error: 001 matches no open chat request"),
+            prompts[0].starts_with(
+                "[agentctl chat bridge] WARNING: Chat reply routing error: 001 matches no open chat request"
+            ),
             "{}",
             prompts[0]
         );
@@ -23413,8 +23415,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert!(
             runs[0].starts_with(&format!(
-                "Chat reply not sent: an opening or closing tag shared its line with other text \
-in the reply block marked {id}, so that block was not sent."
+                "[agentctl chat bridge] WARNING: Chat reply not sent: an opening or closing tag \
+shared its line with other text in the reply block marked {id}, so that block was not sent."
             )),
             "{}",
             runs[0]
@@ -23496,7 +23498,7 @@ in the reply block marked {id}, so that block was not sent."
         let runs = fixture.client.runs.lock().expect("runs").clone();
         assert_eq!(
             runs.iter()
-                .map(|run| crate::chat_runtime::tests::without_reply_hint(run))
+                .map(|run| crate::chat_runtime::tests::routing_notice_body(run))
                 .collect::<Vec<_>>(),
             ["Chat reply not sent: the block marked 001 was written before the chat request with \
 that ID was sent to you, so it was not sent, and no block with the same text will be sent to that \

@@ -4129,6 +4129,36 @@ impl ReceiptReactionRecord {
     }
 }
 
+/// Whose words a stored reply holds (#2817). The bridge stores its own
+/// uncertain-delivery reports, `/goal` answers and retirement notices in
+/// a request's outbox, beside the agent's replies, and only this durable
+/// field tells them apart in a record this build wrote: an agent reply
+/// that copies a notice's fixed opening is still the agent's. A record
+/// with no field predates it and is recognised by that old text instead
+/// (see `BridgeState::reply_bridge_origin`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReplyOrigin {
+    Agent,
+    BridgeUncertainReport,
+    BridgeGoal,
+    BridgeGoalFailure,
+    BridgeRetire,
+}
+
+impl ReplyOrigin {
+    /// The bridge level this origin posts at, or `None` for the agent.
+    fn bridge_level(self) -> Option<BridgeLevel> {
+        match self {
+            Self::Agent => None,
+            Self::BridgeGoal => Some(BridgeLevel::Notice),
+            Self::BridgeUncertainReport | Self::BridgeGoalFailure | Self::BridgeRetire => {
+                Some(BridgeLevel::Warning)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct ReplyRecord {
     version: u32,
@@ -4172,6 +4202,10 @@ struct ReplyRecord {
     /// ledger dedupes an uncertain plain send and the reply stays in its thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     send_plain_request_id: Option<String>,
+    /// Whose words the body holds (#2817); absent only in a record a build
+    /// before the field wrote, which is recognised by its old text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<ReplyOrigin>,
     /// Keys a newer agentctl added, kept when this record is written back (#809
     /// chat-bridge-json-forward-compat).
     #[serde(flatten)]
@@ -4180,6 +4214,15 @@ struct ReplyRecord {
 
 impl ReplyRecord {
     fn new(request_key: &str, ordinal: u32, body: String) -> Result<Self> {
+        Self::new_with_origin(request_key, ordinal, body, ReplyOrigin::Agent)
+    }
+
+    fn new_with_origin(
+        request_key: &str,
+        ordinal: u32,
+        body: String,
+        origin: ReplyOrigin,
+    ) -> Result<Self> {
         validate_reply_body(&body)?;
         if !valid_key(request_key) || ordinal == 0 || ordinal > MAX_REPLY_ORDINAL {
             return Err(ChatRuntimeError::invalid(
@@ -4206,6 +4249,7 @@ impl ReplyRecord {
             send_permanent_failure: None,
             send_fallback_request_id: None,
             send_plain_request_id: None,
+            origin: Some(origin),
         };
         let initial = encoded_document_bytes(&record)?;
         let receipt_reservation = chat_subscription::MAX_RESOURCE_ID_BYTES
@@ -4364,6 +4408,76 @@ pub trait ReplyTransport {
 /// identical operation cannot succeed: the class of failure a send must stop retrying.
 fn permanently_refused(failure: &OutboundFailure) -> bool {
     failure.outcome == OutboundOutcome::NotApplied && !failure.retryable
+}
+
+/// Send `submission`, reconciling an operation ID an older wording may
+/// already have bound (#2817), and give the receipt with the body that
+/// went out. `legacy_bodies` are the exact wire bodies that older build
+/// could have sent under this same ID, likeliest first.
+///
+/// The Slack helper's ledger binds an ID before the post to its channel,
+/// thread, body byte length, chunk count and format, and keeps the entry
+/// whatever came of the attempt: a proved non-applied attempt clears
+/// only its intent, a landed one keeps its intent until the same body
+/// adopts the listed post, and a completed one returns its receipt. A
+/// different body length under the ID is therefore `operation_conflict`
+/// (not applied, not retryable) in every one of those states, and the
+/// exact old body is the one send that settles each of them without a
+/// second post. So a conflict on the current body retries the old
+/// bodies under the same ID, never a fresh one; no entry, no conflict,
+/// and the current body posts. The one case a conflict cannot name is
+/// an old body of the same byte length, which that ledger cannot tell
+/// from the current one: it goes first, deterministically, so the first
+/// attempt and every replay agree on it. A helper with no such ledger
+/// (Discord's nonce, derived from the ID alone) never conflicts here.
+fn send_with_legacy_reconciliation(
+    transport: &mut dyn ReplyTransport,
+    submission: ReplySubmission<'_>,
+    legacy_bodies: &[String],
+    top_level: bool,
+) -> std::result::Result<(String, String), OutboundFailure> {
+    let mut bodies: Vec<&str> = Vec::new();
+    fn push<'a>(body: &'a str, bodies: &mut Vec<&'a str>) {
+        if !bodies.contains(&body) {
+            bodies.push(body);
+        }
+    }
+    match legacy_bodies
+        .iter()
+        .find(|body| body.len() == submission.body.len() && body.as_str() != submission.body)
+    {
+        Some(equal) => {
+            push(equal, &mut bodies);
+            for body in legacy_bodies {
+                push(body, &mut bodies);
+            }
+            push(submission.body, &mut bodies);
+        }
+        None => {
+            push(submission.body, &mut bodies);
+            for body in legacy_bodies {
+                push(body, &mut bodies);
+            }
+        }
+    }
+    let last = bodies.len() - 1;
+    for (index, body) in bodies.into_iter().enumerate() {
+        let attempt = ReplySubmission { body, ..submission };
+        let sent = if top_level {
+            transport.send_top_level(attempt)
+        } else {
+            transport.send(attempt)
+        };
+        match sent {
+            Ok(message_id) => return Ok((message_id, body.to_owned())),
+            Err(failure)
+                if index < last
+                    && failure.code == "operation_conflict"
+                    && permanently_refused(&failure) => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    unreachable!("the current body is always one of the attempts")
 }
 
 /// One explicit operator-authored root message, independent of inbound request threads.
@@ -9287,6 +9401,36 @@ impl BridgeState {
         write_document(&path, &doc)
     }
 
+    /// Post relay-in's receipt `text` in `message`'s thread, in the
+    /// bridge's own voice (#2817). The operation ID names relay-in's own
+    /// text, as it did before the tag, never the tagged body: the
+    /// dispatch is recorded only after this post, so a receipt an older
+    /// build posted, or attempted, and then crashed before recording
+    /// replays as that same operation, and its exact text reconciles
+    /// the helper ledger entry the tagged body conflicts with.
+    fn post_relay_receipt(
+        message: &SavedMessage,
+        text: &str,
+        transport: &mut dyn ReplyTransport,
+    ) -> std::result::Result<String, OutboundFailure> {
+        let operation_id = relay_receipt_operation_id(
+            &message.channel_id,
+            &message.thread_id,
+            &message.message_id,
+            text,
+        );
+        let body = bridge_post_text(BridgeLevel::Notice, text);
+        let submission = ReplySubmission {
+            channel_id: &message.channel_id,
+            thread_id: &message.thread_id,
+            body: &body,
+            request_id: &operation_id,
+            metadata: None,
+        };
+        send_with_legacy_reconciliation(transport, submission, &[text.to_owned()], false)
+            .map(|(message_id, _)| message_id)
+    }
+
     /// Dispatch result: `(outcome, receipt_text, receipt_posted)`.
     fn dispatch_relay_post(
         &self,
@@ -9417,24 +9561,7 @@ impl BridgeState {
                         if !receipt_posted {
                             match self.outbound_transport() {
                                 Ok(Some(mut transport)) => {
-                                    // #2817: the bridge posts the receipt
-                                    // in its own voice, tagged; the
-                                    // operation ID names the tagged body.
-                                    let text = bridge_post_text(BridgeLevel::Notice, text);
-                                    let operation_id = relay_receipt_operation_id(
-                                        &message.channel_id,
-                                        &message.thread_id,
-                                        &message.message_id,
-                                        &text,
-                                    );
-                                    let submission = ReplySubmission {
-                                        channel_id: &message.channel_id,
-                                        thread_id: &message.thread_id,
-                                        body: &text,
-                                        request_id: &operation_id,
-                                        metadata: None,
-                                    };
-                                    match transport.send(submission) {
+                                    match Self::post_relay_receipt(message, text, &mut transport) {
                                         Ok(_) => receipt_posted = true,
                                         Err(error) => {
                                             return failed(&format!("receipt post failed: {error}"))
@@ -13712,6 +13839,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                 found.refused,
                 &withheld,
                 &text,
+                ReplyOrigin::Agent,
             )?;
             // A refusal may be temporary (a limit reached), so its blocks are weighed again.
             if capture.refused.is_empty() {
@@ -15320,6 +15448,19 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         identifier: &str,
         body: &str,
     ) -> Result<ReplyStoreOutcome> {
+        self.submit_reply_with_origin(key, identifier, body, ReplyOrigin::Agent)
+    }
+
+    /// [`Self::submit_reply`] for words of `origin` (#2817): the bridge's
+    /// own reports and notices, stored in the same outbox under the same
+    /// rules and told from the agent's by the durable field alone.
+    fn submit_reply_with_origin(
+        &self,
+        key: &str,
+        identifier: &str,
+        body: &str,
+        origin: ReplyOrigin,
+    ) -> Result<ReplyStoreOutcome> {
         if !self.config.outbound_enabled {
             return Err(ChatRuntimeError::invalid(
                 "chat reply requires outbound_enabled=true",
@@ -15386,6 +15527,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             Vec::new(),
             &withheld,
             &TranscriptText::default(),
+            origin,
         )?;
         if let Some(refusal) = capture.refused.first() {
             return Err(ChatRuntimeError::invalid(refusal.reason.clone()));
@@ -16358,6 +16500,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     found.refused,
                     &withheld,
                     &text,
+                    ReplyOrigin::Agent,
                 )?;
                 if capture.refused.is_empty() {
                     self.settle_transcript_bodies(key, &text.consumed);
@@ -16393,6 +16536,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         mut refused: Vec<ReplyRefusal>,
         withheld: &[ReplyIdentity],
         transcript: &TranscriptText,
+        origin: ReplyOrigin,
     ) -> Result<ReplyCapture> {
         let mut latency_first_reply: Option<RequestRecord> = None;
         let mut request = self.read_request(key)?;
@@ -16566,13 +16710,14 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 } else {
                     part.clone()
                 };
-                let mut reply = match ReplyRecord::new(key, expected, stored_body) {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        refused.push(refusal(&error));
-                        continue 'blocks;
-                    }
-                };
+                let mut reply =
+                    match ReplyRecord::new_with_origin(key, expected, stored_body, origin) {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            refused.push(refusal(&error));
+                            continue 'blocks;
+                        }
+                    };
                 // A late block keeps its written time as its capture time, so the
                 // send path ages it from when it was written (#2205, liaison 1531).
                 if from_transcript {
@@ -16833,6 +16978,107 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         Ok(views)
     }
 
+    /// The bridge origin of `reply`, or `None` for the agent's words
+    /// (#2817). A record carrying the durable field is judged by it
+    /// alone, so an agent reply copying a notice's opening stays the
+    /// agent's. A record without it predates the field and is recognised
+    /// by the old fixed text, in its own request: the uncertain report's
+    /// opening naming the agent, a retirement notice's, or, on a request
+    /// that is exactly one `/goal` command, the answers the bridge wrote
+    /// for that command. A reply stored in parts is judged by its first
+    /// part.
+    fn reply_bridge_origin(
+        &self,
+        request: &RequestRecord,
+        reply: &ReplyRecord,
+    ) -> Option<ReplyOrigin> {
+        match reply.origin {
+            Some(ReplyOrigin::Agent) => return None,
+            Some(origin) => return Some(origin),
+            None => {}
+        }
+        let part = |body: &str| -> Option<(u32, u32)> {
+            let (header, _) = body.strip_prefix("(part ")?.split_once(")\n\n")?;
+            let (index, total) = header.split_once('/')?;
+            Some((index.parse().ok()?, total.parse().ok()?))
+        };
+        let body = match part(&reply.body) {
+            Some((index, total)) if index > 1 => {
+                let first = self
+                    .read_reply(&request.key, reply.ordinal.checked_sub(index - 1)?)
+                    .ok()?;
+                if first.origin.is_some() || part(&first.body) != Some((1, total)) {
+                    return None;
+                }
+                first.body
+            }
+            _ => reply.body.clone(),
+        };
+        let text = strip_part_header(&body);
+        let agent = request.agent_for(&self.config.agent_name);
+        if text.starts_with(&format!("{UNCERTAIN_REPORT_PREFIX} {agent}: ")) {
+            return Some(ReplyOrigin::BridgeUncertainReport);
+        }
+        if retire::is_retire_notice(text) {
+            return Some(ReplyOrigin::BridgeRetire);
+        }
+        crate::goal_command::argument(&request.message.text)?;
+        let command = request.message.text.trim();
+        if text.starts_with(&format!("Did not apply `{command}` in {agent}: ")) {
+            return Some(ReplyOrigin::BridgeGoalFailure);
+        }
+        let typed = format!("Typed `{command}` into {agent}'s composer");
+        if text.starts_with(&format!("`{command}`: goal unchanged"))
+            || text.starts_with(&format!("{typed}. It answered: "))
+            || text == format!("{typed}, and it took the command.")
+        {
+            return Some(ReplyOrigin::BridgeGoal);
+        }
+        None
+    }
+
+    /// The wire bodies a build before the bridge tag could have sent for
+    /// `reply`, likeliest first (#2817): the agent-labelled body, and
+    /// that body with the late line an attempt at the recorded failure
+    /// time, or now, would have carried. The attempt's own time is not
+    /// always recorded (a crash after the post records none), so a
+    /// conflict weighs each in turn; see
+    /// [`send_with_legacy_reconciliation`].
+    fn legacy_reply_wire_bodies(
+        &self,
+        reply: &ReplyRecord,
+        linked_body: &str,
+        now: u64,
+    ) -> Vec<String> {
+        let wire_at = |at: u64| {
+            let body = if let Some(prefix) =
+                late_reply_prefix(reply.late_block, reply.captured_at_millis, at)
+            {
+                format!("{prefix}\n\n{linked_body}")
+            } else {
+                match self.late_reply_after {
+                    Some(after)
+                        if u128::from(at.saturating_sub(reply.captured_at_millis))
+                            >= after.as_millis() =>
+                    {
+                        format!(
+                            "[late reply: written {}, sent only now]\n\n{linked_body}",
+                            format_age(at, reply.captured_at_millis)
+                        )
+                    }
+                    _ => linked_body.to_owned(),
+                }
+            };
+            outbound_text(&self.config.agent_label, &body)
+        };
+        let mut bodies = vec![outbound_text(&self.config.agent_label, linked_body)];
+        if let Some(failed_at) = reply.last_send_failure_at_millis {
+            bodies.push(wire_at(failed_at));
+        }
+        bodies.push(wire_at(now));
+        bodies
+    }
+
     /// Publish exactly one retained reply in ordinal order.
     ///
     /// A `sending` artifact is retried with the same provider request ID after a crash. The
@@ -16954,12 +17200,20 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // the relative-age line instead, aged at send time by the same formatter; it
         // is delivered plain in every other respect, never held.
         let now = unix_millis();
-        // #2817: a retirement's owner notice is stored as a reply but is
-        // the bridge's own words, so it takes no late tag and no agent
-        // label below. Its fixed opening tells it from an agent reply,
-        // whose warning line may carry the same bridge tag.
-        let retire_notice = retire::is_retire_notice(&reply.body);
-        let linked_body = if retire_notice {
+        // #2817: an uncertain report, a `/goal` answer and a retirement
+        // notice are stored as replies but are the bridge's own words,
+        // so they take no late tag and no agent label below. The durable
+        // origin tells them from an agent reply, whose warning line may
+        // carry the same bridge tag; only a record without the field is
+        // recognised by its old text, and only it can meet a ledger
+        // entry an older wording bound.
+        let bridge_origin = self.reply_bridge_origin(&request_snapshot, &reply);
+        let legacy_bodies = if bridge_origin.is_some() && reply.origin.is_none() {
+            self.legacy_reply_wire_bodies(&reply, &linked_body, now)
+        } else {
+            Vec::new()
+        };
+        let linked_body = if bridge_origin.is_some() {
             linked_body
         } else if let Some(prefix) =
             late_reply_prefix(reply.late_block, reply.captured_at_millis, now)
@@ -16979,11 +17233,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 _ => linked_body,
             }
         };
-        let body_text = if retire_notice {
+        let mut body_text = match bridge_origin.and_then(ReplyOrigin::bridge_level) {
             // Idempotent on a current notice; renames a pre-#2817 one.
-            bridge_post_text(BridgeLevel::Warning, &linked_body)
-        } else {
-            outbound_text(&self.config.agent_label, &linked_body)
+            Some(level) => bridge_post_text(level, &linked_body),
+            None => outbound_text(&self.config.agent_label, &linked_body),
         };
         // #2629: every reply post names the message it answers, where that
         // message's stored id gives a Slack `ts`; never a reason to fail.
@@ -17019,18 +17272,22 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 },
             };
             let had_metadata = submission.metadata.is_some();
-            let sent = if fallback {
-                transport.send_top_level(submission)
-            } else {
-                transport.send(submission)
-            };
+            // A conflict on a legacy bridge reply is the helper ledger
+            // naming the old wire body, so that body reconciles the same
+            // ID here, before any permanent-refusal fallback can post a
+            // second copy under a fresh one (#2817).
+            let sent =
+                send_with_legacy_reconciliation(transport, submission, &legacy_bodies, fallback);
             if let Err(failure) = &sent {
                 // The health record is bookkeeping: failing to update it never changes a
                 // send's result.
                 let _ = self.note_send_outcome(Err(failure));
             }
             match sent {
-                Ok(provider_message_id) => break provider_message_id,
+                Ok((provider_message_id, sent_body)) => {
+                    body_text = sent_body;
+                    break provider_message_id;
+                }
                 // #2629: the metadata downgrade, once, at the same level. A
                 // Slack-side refusal of metadata content also lands here: the
                 // shim maps it to a not-applied, retryable `slack_error`
@@ -17871,7 +18128,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             // and its operation ID and durable source in agreement
             // (#2713), and a post an older build queued still posts in
             // the current wording. A caller that already tagged its
-            // body (the auto-unbind warning) keeps its level.
+            // body (the auto-unbind warning) keeps its level. A post
+            // that older build already attempted meets the helper
+            // ledger entry its stored body bound: the tagged body
+            // conflicts and the stored body reconciles the same ID, so
+            // one such post never stops the flush or posts twice.
             let body = bridge_post_text(BridgeLevel::Notice, &post.body);
             let submission = ReplySubmission {
                 channel_id: &post.channel_id,
@@ -17880,9 +18141,13 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 request_id: &post.operation_id,
                 metadata: None,
             };
-            transport
-                .send(submission)
-                .map_err(|error| format!("bang post {}: {error}", post.operation_id))?;
+            send_with_legacy_reconciliation(
+                transport,
+                submission,
+                std::slice::from_ref(&post.body),
+                false,
+            )
+            .map_err(|error| format!("bang post {}: {error}", post.operation_id))?;
             fs::remove_file(&path).map_err(|error| error.to_string())?;
             sent += 1;
             if let Some(root_id) = &replaced_root {
@@ -19345,9 +19610,14 @@ pub(crate) fn deliver_fence_feedback_covering(
     } else {
         Vec::new()
     };
-    let prompt = format!(
-        "{}\n{REPLY_COMMAND_HINT}",
-        routing_notice(&unavailable, &open, unix_millis())
+    // #2817: routing feedback is the bridge speaking into the pane, so
+    // it carries the one WHO tag, without italics.
+    let prompt = bridge_pane_text(
+        BridgeLevel::Warning,
+        &format!(
+            "{}\n{REPLY_COMMAND_HINT}",
+            routing_notice(&unavailable, &open, unix_millis())
+        ),
     );
     // Covered entries go with the notice only as far as its record holds them and the history
     // keeps them beside the entries the notice names, counting each entry the history holds, as
@@ -20093,8 +20363,9 @@ pub(crate) fn deliver_request_with(
 /// pane do so within seconds; after this, waiting longer only loses the request.
 pub(crate) const UNCERTAIN_RESOLVE_AFTER_MILLIS: u64 = 30 * 60 * 1_000;
 
-/// How the bridge's own uncertain-delivery report opens, so a later pass can tell it from
-/// a reply the agent wrote.
+/// How the bridge's own uncertain-delivery report opens. A record this
+/// build wrote is told by its durable origin; this opening recognises
+/// only a report stored before that field (#2817).
 const UNCERTAIN_REPORT_PREFIX: &str = "The chat bridge could not confirm that this request reached";
 
 /// Resolve a request whose delivery is uncertain, so none is left uncertain forever.
@@ -20134,12 +20405,12 @@ fn resolve_uncertain_delivery(
     // A captured reply from the agent proves the prompt arrived, however uncertain its
     // typing looked (a fresh pane's prompt can be quarantined as unattributable while
     // the agent is already answering it): such a request is delivered, and is never
-    // reported as lost. The bridge's own report, stored by an earlier pass that crashed
-    // before recording it, does not count: it is recognized by its opening words.
+    // reported as lost. The bridge's own words, stored by an earlier pass that crashed
+    // before recording them, do not count.
     let agent_answered = (1..=record.reply_count).any(|ordinal| {
         state
             .read_reply(key, ordinal)
-            .is_ok_and(|reply| !reply.body.starts_with(UNCERTAIN_REPORT_PREFIX))
+            .is_ok_and(|reply| state.reply_bridge_origin(record, &reply).is_none())
     });
     if agent_answered {
         state.note_started(delivery, &record.delivery_message_id);
@@ -20186,9 +20457,10 @@ fn resolve_uncertain_delivery(
             // An earlier pass may have stored the report and crashed before recording it:
             // then only the recording remains to be done, and no second report is stored.
             let already_reported = (1..=record.reply_count).any(|ordinal| {
-                state
-                    .read_reply(key, ordinal)
-                    .is_ok_and(|reply| reply.body.starts_with(UNCERTAIN_REPORT_PREFIX))
+                state.read_reply(key, ordinal).is_ok_and(|reply| {
+                    state.reply_bridge_origin(record, &reply)
+                        == Some(ReplyOrigin::BridgeUncertainReport)
+                })
             });
             if already_reported {
                 state.note_uncertain_reported(key, &detail)?;
@@ -20206,7 +20478,12 @@ fn resolve_uncertain_delivery(
                 record.reply_nonce,
                 record.next_reply_ordinal.max(1)
             );
-            if let Err(error) = state.submit_reply(key, &identifier, &body) {
+            if let Err(error) = state.submit_reply_with_origin(
+                key,
+                &identifier,
+                &body,
+                ReplyOrigin::BridgeUncertainReport,
+            ) {
                 crate::chat_service::service_log(format_args!(
                     "agentctl: request {key} has been delivery-uncertain for {}, but its \
                      report to the channel was not stored: {error}",
@@ -20300,7 +20577,12 @@ fn reply_to_goal_command(
         record.reply_nonce,
         record.next_reply_ordinal.max(1)
     );
-    if let Err(error) = state.submit_reply(&record.key, &identifier, &body) {
+    let origin = if failure.is_some() {
+        ReplyOrigin::BridgeGoalFailure
+    } else {
+        ReplyOrigin::BridgeGoal
+    };
+    if let Err(error) = state.submit_reply_with_origin(&record.key, &identifier, &body, origin) {
         crate::chat_service::service_log(format_args!(
             "agentctl: request {} typed a goal command, but its reply was not stored: {error}",
             record.key
@@ -25134,8 +25416,12 @@ fn read_artifact_bytes_opened(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// `prompt` without the command hint a routing notice ends with.
-    pub(crate) fn without_reply_hint(prompt: &str) -> String {
+    /// `prompt` without the bridge tag a routing notice opens with and
+    /// the command hint it ends with; dedicated tests check each once.
+    pub(crate) fn routing_notice_body(prompt: &str) -> String {
+        let prompt = prompt
+            .strip_prefix("[agentctl chat bridge] WARNING: ")
+            .unwrap_or(prompt);
         prompt
             .strip_suffix(&format!("\n{}", super::REPLY_COMMAND_HINT))
             .unwrap_or(prompt)
@@ -25359,14 +25645,15 @@ pub(crate) mod tests {
     }
 
     impl QueueDelivery {
-        /// The prompts submitted, a routing notice without the command hint every one ends
-        /// with (`a_routing_notice_ends_with_the_reply_command` checks it).
+        /// The prompts submitted, a routing notice without its bridge tag or the command
+        /// hint (`pane_routing_feedback_carries_the_bridge_tag` and
+        /// `a_routing_notice_ends_with_the_reply_command` check those).
         fn prompts(&self) -> Vec<String> {
             self.submitted
                 .lock()
                 .expect("submission lock")
                 .iter()
-                .map(|(_, prompt)| without_reply_hint(prompt))
+                .map(|(_, prompt)| routing_notice_body(prompt))
                 .collect()
         }
 
@@ -25540,6 +25827,182 @@ pub(crate) mod tests {
             ));
             Ok(message_id)
         }
+    }
+
+    /// The Slack helper's operation ledger in miniature (#2817): one entry
+    /// per operation ID, bound before the post to its channel, thread and
+    /// body byte length (the real ledger also binds chunk count and format,
+    /// fixed for these one-chunk bodies). A different length under the same
+    /// ID is `operation_conflict`, not applied and not retryable, whether
+    /// the first attempt proved not applied (its intent cleared, the entry
+    /// kept), landed with its receipt unrecorded (the intent kept; the
+    /// same body adopts the listed post), or completed (its receipt is
+    /// returned again). `posts` is what the provider actually holds.
+    #[derive(Default)]
+    struct SlackLedgerTransport {
+        entries: BTreeMap<String, SlackLedgerEntry>,
+        posts: Vec<(bool, String, String)>,
+        attempts: Vec<(bool, String, String)>,
+    }
+
+    struct SlackLedgerEntry {
+        channel_id: String,
+        thread_id: Option<String>,
+        text_bytes: usize,
+        state: SlackLedgerState,
+    }
+
+    enum SlackLedgerState {
+        NotApplied,
+        IntentLanded { body: String, message_id: String },
+        Completed { message_id: String },
+    }
+
+    impl SlackLedgerTransport {
+        fn seed_not_applied(
+            &mut self,
+            request_id: &str,
+            channel_id: &str,
+            thread_id: Option<&str>,
+            body: &str,
+        ) {
+            self.entries.insert(
+                request_id.to_owned(),
+                SlackLedgerEntry {
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(str::to_owned),
+                    text_bytes: body.len(),
+                    state: SlackLedgerState::NotApplied,
+                },
+            );
+        }
+
+        fn seed_landed(
+            &mut self,
+            request_id: &str,
+            channel_id: &str,
+            thread_id: Option<&str>,
+            body: &str,
+            recorded: bool,
+        ) {
+            let message_id = format!("messages/ledger-{}", self.posts.len() + 1);
+            self.posts
+                .push((thread_id.is_none(), body.to_owned(), request_id.to_owned()));
+            self.entries.insert(
+                request_id.to_owned(),
+                SlackLedgerEntry {
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(str::to_owned),
+                    text_bytes: body.len(),
+                    state: if recorded {
+                        SlackLedgerState::Completed { message_id }
+                    } else {
+                        SlackLedgerState::IntentLanded {
+                            body: body.to_owned(),
+                            message_id,
+                        }
+                    },
+                },
+            );
+        }
+
+        fn deliver(
+            &mut self,
+            top_level: bool,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.attempts.push((
+                top_level,
+                submission.body.to_owned(),
+                submission.request_id.to_owned(),
+            ));
+            let thread_id = (!top_level).then(|| submission.thread_id.to_owned());
+            if let Some(entry) = self.entries.get_mut(submission.request_id) {
+                if entry.channel_id != submission.channel_id
+                    || entry.thread_id != thread_id
+                    || entry.text_bytes != submission.body.len()
+                {
+                    return Err(OutboundFailure {
+                        code: "operation_conflict".to_owned(),
+                        detail: "this operation id was already used for a different message"
+                            .to_owned(),
+                        outcome: OutboundOutcome::NotApplied,
+                        retryable: false,
+                    });
+                }
+                match &entry.state {
+                    SlackLedgerState::Completed { message_id } => {
+                        return Ok(message_id.clone());
+                    }
+                    SlackLedgerState::IntentLanded { body, message_id } => {
+                        if body != submission.body {
+                            // Inside the helper's uncertainty window no
+                            // listed post matches; past it, it would post
+                            // this body as a duplicate.
+                            return Err(OutboundFailure {
+                                code: "outcome_unresolved".to_owned(),
+                                detail: "no matching post is listed yet".to_owned(),
+                                outcome: OutboundOutcome::Unknown,
+                                retryable: true,
+                            });
+                        }
+                        let message_id = message_id.clone();
+                        entry.state = SlackLedgerState::Completed {
+                            message_id: message_id.clone(),
+                        };
+                        return Ok(message_id);
+                    }
+                    SlackLedgerState::NotApplied => {}
+                }
+            }
+            let message_id = format!("messages/ledger-{}", self.posts.len() + 1);
+            self.posts.push((
+                top_level,
+                submission.body.to_owned(),
+                submission.request_id.to_owned(),
+            ));
+            self.entries.insert(
+                submission.request_id.to_owned(),
+                SlackLedgerEntry {
+                    channel_id: submission.channel_id.to_owned(),
+                    thread_id,
+                    text_bytes: submission.body.len(),
+                    state: SlackLedgerState::Completed {
+                        message_id: message_id.clone(),
+                    },
+                },
+            );
+            Ok(message_id)
+        }
+    }
+
+    impl ReplyTransport for SlackLedgerTransport {
+        fn send(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.deliver(false, submission)
+        }
+
+        fn send_top_level(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.deliver(true, submission)
+        }
+    }
+
+    /// Rewrite a stored reply as a build before the durable origin field
+    /// wrote it (#2817): the same record with no `origin` key.
+    fn strip_reply_origin(state: &BridgeState, key: &str, ordinal: u32) {
+        let path = state.reply_path(key, ordinal);
+        let mut document: Value =
+            serde_json::from_slice(&fs::read(&path).expect("reply record")).expect("JSON");
+        document
+            .as_object_mut()
+            .expect("record object")
+            .remove("origin");
+        write_document(&path, &document).expect("legacy reply record");
     }
 
     /// A reply transport whose threaded and top-level sends can each be refused the way a
@@ -33000,6 +33463,18 @@ fi"#
             frame["text"].as_str().expect("wire text"),
             "[agentctl chat bridge] NOTICE: _Relay receipt: delivered to the peer team._"
         );
+        // The operation ID names relay-in's own receipt text, as it did
+        // before the tag: a receipt the old build posted but did not
+        // record as dispatched replays as that same operation.
+        assert_eq!(
+            frame["id"].as_str().expect("wire id"),
+            relay_receipt_operation_id(
+                "relay/channel",
+                "relay/channel/threads/1",
+                "relay/channel/messages/1",
+                "Relay receipt: delivered to the peer team.",
+            )
+        );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(script_root).unwrap();
     }
@@ -37685,13 +38160,14 @@ A reply written only in your thinking is not delivered: print each pair as ordin
         backdate_uncertain(&state, key);
         let nonce = state.read_request(key).expect("request").reply_nonce;
         state
-            .submit_reply(
+            .submit_reply_with_origin(
                 key,
                 &format!("{nonce}_1"),
                 &format!(
                     "{UNCERTAIN_REPORT_PREFIX} coordinator: its delivery has been uncertain \
                      for a while. Please send the request again."
                 ),
+                ReplyOrigin::BridgeUncertainReport,
             )
             .expect("store the unrecorded report");
         let target = FakeDelivery::default();
@@ -56258,6 +56734,7 @@ them.\n❯\u{a0}\n"
         fs::remove_dir_all(root).expect("cleanup");
     }
 
+    mod bridge_tag_replay_tests;
     mod gap_reconcile_tests;
     mod reply_window_tests;
     mod retire_tests;

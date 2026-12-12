@@ -3823,7 +3823,10 @@ class Bridge:
                 self._record_aux_limit(count_reason, count_proposed)
                 raise ValueError(
                     count_reason + "; rotate to a fresh Chat state after draining accepted work")
-            detail = (f"Chat reply routing error: you referenced ID {json.dumps(nonce[:256])}, "
+            # The bridge speaking into the pane carries its WHO tag (#2817),
+            # as the Rust edition's routing feedback does.
+            detail = (f"[agentctl chat bridge] WARNING: Chat reply routing error: "
+                      f"you referenced ID {json.dumps(nonce[:256])}, "
                       "which is not available. No message was sent for that ID.\n"
                       f"The outstanding user request IDs available in this session are:\n{listing}\n"
                       "Please direct your response to the appropriate request using its exact next ID. "

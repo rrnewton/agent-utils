@@ -49,12 +49,12 @@ const NOT_DELIVERED: &str = "Not delivered: this message was retired by ";
 /// How the owner's reply opens when a copy may have been typed.
 const MAY_HAVE_BEEN_DELIVERED: &str = "May have been delivered: this message was retired by ";
 
-/// Whether a stored reply body is a retirement's owner notice, in the current
-/// tagged wording (#2817, italic first line or plain where italics cannot
-/// survive) or the pre-#2817 `[agentctl] ` one a stored reply may still hold.
-/// It is stored as a reply, so the send must tell it from the agent's words:
-/// only this fixed opening, never the bridge tag alone, which also heads the
-/// warning line of an agent reply posted from the transcript.
+/// Whether a stored reply body reads as a retirement's owner notice, in
+/// the tagged wording (#2817, italic first line or plain where italics
+/// cannot survive) or the pre-#2817 `[agentctl] ` one. Text alone judges
+/// only a record stored before the durable origin field; a record with
+/// the field is judged by it, so an agent copy of this opening stays the
+/// agent's.
 pub(crate) fn is_retire_notice(body: &str) -> bool {
     let rest = body.strip_prefix("[agentctl] ").or_else(|| {
         body.strip_prefix(BRIDGE_TAG)
@@ -825,7 +825,12 @@ impl BridgeState {
                 record.reply_nonce,
                 record.next_reply_ordinal.max(1)
             );
-            match self.submit_reply(key, &identifier, &body) {
+            match self.submit_reply_with_origin(
+                key,
+                &identifier,
+                &body,
+                ReplyOrigin::BridgeUncertainReport,
+            ) {
                 Ok(ReplyStoreOutcome::Stored(stored)) => {
                     let _ = self.close_replies(key);
                     json!({"told": true, "ordinal": stored.ordinal})
@@ -844,8 +849,9 @@ impl BridgeState {
         Ok(json!({"marked": true, "owner_told": told}))
     }
 
-    /// Tell the owner in the request's thread that it was retired, once: a reply the request
-    /// already holds with the retirement's opening is not stored again. Gives what happened.
+    /// Tell the owner in the request's thread that it was retired, once: a retirement
+    /// notice the request already holds is not stored again, while an agent reply that
+    /// copies its opening is not that notice. Gives what happened.
     fn tell_owner(
         &self,
         record: &RequestRecord,
@@ -857,7 +863,7 @@ impl BridgeState {
         }
         for ordinal in 1..=record.reply_count {
             if let Ok(reply) = self.read_reply(&record.key, ordinal) {
-                if is_retire_notice(&reply.body) {
+                if self.reply_bridge_origin(record, &reply) == Some(ReplyOrigin::BridgeRetire) {
                     return Ok(json!({"told": true, "ordinal": ordinal, "already_stored": true}));
                 }
             }
@@ -885,7 +891,12 @@ impl BridgeState {
         );
         // A reply that cannot be stored leaves the retirement in place; running the command
         // again stores it.
-        match self.submit_reply(&record.key, &identifier, &body) {
+        match self.submit_reply_with_origin(
+            &record.key,
+            &identifier,
+            &body,
+            ReplyOrigin::BridgeRetire,
+        ) {
             Err(error) => Ok(json!({"told": false, "why": error.to_string()})),
             Ok(ReplyStoreOutcome::Stored(stored)) => {
                 let closed = self

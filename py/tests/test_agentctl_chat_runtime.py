@@ -2656,6 +2656,8 @@ def test_unknown_reply_feedback_is_durable_and_uses_the_harness_lane(rig: Rig) -
     rig.runtime._stage()
     rig.until(lambda: len(rig.harness.prompts) == 2 and not rig.runtime.jobs)
     feedback = rig.harness.prompts[-1]
+    assert feedback.startswith("[agentctl chat bridge] WARNING: Chat reply routing error: ")
+    assert feedback.count("[agentctl chat bridge]") == 1
     assert unknown in feedback
     assert f'{rig.record()["reply_nonce"]}_1' in feedback
     assert "unavailable" in feedback.lower() or "not available" in feedback.lower()
