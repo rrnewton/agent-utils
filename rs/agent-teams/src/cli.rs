@@ -2691,15 +2691,6 @@ fn hook_output(
             if inbox.join("cancel").join(format!("{name}.json")).exists() {
                 continue; // a deliberate cancellation
             }
-            let ledger = read_entry(&globals.state, team, &name);
-            if let Some(entry) = &ledger {
-                if !matches!(
-                    entry["state"].as_str().unwrap_or("?"),
-                    "accepted" | "claimed"
-                ) {
-                    continue; // settled or retracted; never printed twice
-                }
-            }
             // #2766: claiming is the point no item may vanish at. Writers
             // give late parts, unverified and unparseable posts, and alarms
             // no ledger entry, so the ledger cannot be the print gate.
@@ -2711,12 +2702,30 @@ fn hook_output(
                     crate::envelope::sanitize_controls(&format!(
                         "[relay warning: hook inbox item {} not printed: {reason}; kept at {}]\n",
                         crate::envelope::escape_field(&name),
-                        claimed.display()
+                        crate::envelope::escape_field(&claimed.display().to_string())
                     ))
                 )?;
                 output.flush()?;
                 Ok(())
             };
+            let ledger = read_entry(&globals.state, team, &name);
+            if let Some(entry) = &ledger {
+                match entry["state"].as_str() {
+                    Some("accepted" | "claimed") => {}
+                    // Seen already, or deliberately cancelled.
+                    Some("presented" | "delivered" | "retracted") => continue,
+                    state => {
+                        refuse(
+                            output,
+                            &format!(
+                                "ledger state {} is not printable",
+                                crate::envelope::escape_field(state.unwrap_or("<missing>"))
+                            ),
+                        )?;
+                        continue;
+                    }
+                }
+            }
             let Ok(text) = std::fs::read_to_string(&claimed) else {
                 refuse(output, "it could not be read")?;
                 continue;
@@ -2761,15 +2770,29 @@ fn hook_output(
                     text = crate::envelope::add_header_warning(&text, &late);
                 }
             }
-            if let Some(mut entry) = ledger {
-                entry["state"] = json!("presented");
-                write_json_atomic(
-                    &crate::ledger::entry_path(&globals.state, team, &name),
-                    &entry,
-                )?;
-            }
+            // Print first: a ledger write failure after the claim must
+            // not lose this item, or the items after it.
             write!(output, "{}", crate::envelope::sanitize_controls(&text))?;
             output.flush()?;
+            if let Some(mut entry) = ledger {
+                entry["state"] = json!("presented");
+                if let Err(error) = write_json_atomic(
+                    &crate::ledger::entry_path(&globals.state, team, &name),
+                    &entry,
+                ) {
+                    write!(
+                        output,
+                        "{}",
+                        crate::envelope::sanitize_controls(&format!(
+                            "[relay warning: hook inbox item {} was printed, but its ledger entry could not be recorded as presented: {}; kept at {}]\n",
+                            crate::envelope::escape_field(&name),
+                            crate::envelope::escape_field(&error.to_string()),
+                            crate::envelope::escape_field(&claimed.display().to_string())
+                        ))
+                    )?;
+                    output.flush()?;
+                }
+            }
         }
     }
     Ok(())
@@ -4525,6 +4548,27 @@ mod hook_tests {
         );
         item("mystery", "mystery", "work", "mystery body\n");
         std::fs::write(inbox.join("broken.json"), "{not json").expect("broken");
+        for (id, state) in [
+            ("tm-possibly", "possibly_submitted"),
+            ("tm-stranded", "stranded"),
+            ("tm-failed", "failed"),
+            ("tm-fenced", "fenced"),
+        ] {
+            ledger(id, state);
+            item(id, id, "work", &format!("{state} body\n"));
+        }
+        let missing = crate::ledger::entry_path(&dir, "tools", "tm-missing-state");
+        std::fs::write(
+            missing,
+            serde_json::to_string(&json!({"id": "tm-missing-state"})).expect("json"),
+        )
+        .expect("ledger");
+        item(
+            "tm-missing-state",
+            "tm-missing-state",
+            "work",
+            "missing-state body\n",
+        );
         // A tombstone is a deliberate cancellation, not a drop.
         ledger("tm-a-3", "accepted");
         item("tm-a-3", "tm-a-3", "work", "cancelled body\n");
@@ -4554,6 +4598,20 @@ mod hook_tests {
             output.contains("broken") && output.contains("not printed"),
             "{output:?}"
         );
+        for (id, state) in [
+            ("tm-possibly", "possibly_submitted"),
+            ("tm-stranded", "stranded"),
+            ("tm-failed", "failed"),
+            ("tm-fenced", "fenced"),
+            ("tm-missing-state", "<missing>"),
+        ] {
+            assert!(
+                output.contains(id) && output.contains(state),
+                "{id}: {output:?}"
+            );
+            assert!(!output.contains(&format!("{state} body")), "{output:?}");
+        }
+        assert!(!output.contains("missing-state body"), "{output:?}");
         for key in [
             "tm-a-1-rest-0123456789ab",
             "unverified-0123456789ab",
@@ -4571,6 +4629,33 @@ mod hook_tests {
         let mut again = Vec::new();
         hook_output(&globals, &[], &mut again).expect("second hook");
         assert_eq!(again, b"");
+
+        // A ledger write failure after the claim loses neither the
+        // accepted item nor the one after it.
+        use std::os::unix::fs::PermissionsExt;
+        ledger("aaa-1", "accepted");
+        item("aaa-1", "aaa-1", "work", "unrecorded body\n");
+        item(
+            "zzz-rest-0123456789ab",
+            "zzz-rest-0123456789ab",
+            "late-body-parts",
+            "after failure body\n",
+        );
+        let ledger_dir = crate::ledger::entry_path(&dir, "tools", "aaa-1")
+            .parent()
+            .expect("parent")
+            .to_path_buf();
+        std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("read-only ledger");
+        let mut bytes = Vec::new();
+        let result = hook_output(&globals, &[], &mut bytes);
+        std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore ledger");
+        result.expect("hook with ledger failure");
+        let output = String::from_utf8(bytes).expect("utf8");
+        assert!(output.contains("unrecorded body"), "{output:?}");
+        assert!(output.contains("after failure body"), "{output:?}");
+        assert!(output.contains("could not be recorded"), "{output:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
