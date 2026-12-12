@@ -657,7 +657,7 @@ fn a_now_item_starts_mid_turn_and_a_turn_boundary_item_waits() {
 /// #2590: continuous urgent inputs whose starts the harness defers to the
 /// next boundary must not starve a normal item: it is queued within two
 /// turn boundaries of the first urgent-only boundary (counted in turns).
-fn aged_normal_survives_continuous_urgents(label: &str, compact: bool) {
+fn aged_normal_survives_continuous_urgents(label: &str, compact: bool, owner_boundary: bool) {
     let fixture = Fixture::new(label, "defermid");
     let handle = fixture.start();
     let starter = if compact {
@@ -670,6 +670,15 @@ fn aged_normal_survives_continuous_urgents(label: &str, compact: bool) {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
     fixture.enqueue("n1", "normal one", json!({}));
+    if owner_boundary {
+        // A plain terminal send: an owner item by its `human@` header,
+        // but turn-boundary, so it cannot go mid-turn itself.
+        fixture.enqueue(
+            "zzown",
+            "[from human@host-a via agentctl]\nowner note",
+            json!({"from": "agentctl", "priority": "normal", "deliver": "turn-boundary"}),
+        );
+    }
     fixture.enqueue(
         "u1",
         "SLOW urgent one",
@@ -714,12 +723,20 @@ fn aged_normal_survives_continuous_urgents(label: &str, compact: bool) {
 
 #[test]
 fn aged_normal_is_not_starved_by_continuous_urgent_inputs() {
-    aged_normal_survives_continuous_urgents("starve", false);
+    aged_normal_survives_continuous_urgents("starve", false, false);
 }
 
 #[test]
 fn aged_normal_is_not_starved_across_a_compaction() {
-    aged_normal_survives_continuous_urgents("starvecompact", true);
+    aged_normal_survives_continuous_urgents("starvecompact", true, false);
+}
+
+#[test]
+fn a_turn_boundary_owner_item_does_not_starve_the_aged_normal() {
+    // #2590: only an owner item that can go mid-turn goes before the aged
+    // normal. A pending `human@` turn-boundary item behind it held the
+    // fairness path shut while deferred urgents kept taking every turn.
+    aged_normal_survives_continuous_urgents("starveowner", false, true);
 }
 
 #[test]
@@ -879,7 +896,6 @@ fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
     );
     // (No assertion on u5's place: an owner item pending at a boundary
     // may legitimately carry it in the owner-first batch.)
-    let _ = started;
     fixture.wait("n2 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "n2")
     });
@@ -1086,14 +1102,6 @@ fn a_special_head_item_holds_non_owner_urgents_until_a_boundary() {
             data["queue_id"] == "compact1" && data["mid_turn"] == false
         })
     });
-    let events = fixture.events();
-    let started_seq = |id: &str| {
-        events
-            .iter()
-            .find(|event| event.kind == "input.started" && event.data["queue_id"] == id)
-            .map(|event| event.seq)
-    };
-    let _ = started_seq;
     assert!(
         !fixture.has_event("input.started", |data| {
             data["queue_id"] == "u4" && data["mid_turn"] == true
@@ -1217,6 +1225,86 @@ fn an_urgent_stream_inside_one_turn_releases_the_normal() {
         fixture.state("n1") == Some(queue::MessageState::Processed)
     });
     fixture.stop(handle);
+}
+
+#[test]
+fn a_turn_boundary_owner_item_does_not_hold_the_in_turn_release() {
+    // #2590: the three-urgent in-turn backstop, with a `human@`
+    // turn-boundary owner item behind the normal. The owner item cannot
+    // go mid-turn, so it must not keep the normal from going either.
+    let fixture = Fixture::new("in-turn-owner", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue(
+        "zzown",
+        "[from human@host-a via agentctl]\nowner note",
+        json!({"from": "agentctl", "priority": "normal", "deliver": "turn-boundary"}),
+    );
+    for id in ["u1", "u2", "u3"] {
+        fixture.enqueue(
+            id,
+            "urgent",
+            json!({"priority": "urgent", "deliver": "now"}),
+        );
+        fixture.wait("urgent started mid-turn", || {
+            fixture.has_event("input.started", |data| {
+                data["queue_id"] == id && data["mid_turn"] == true
+            })
+        });
+    }
+    fixture.wait("n1 started mid-turn before any boundary", || {
+        let events = fixture.events();
+        let Some(started) = events
+            .iter()
+            .find(|event| event.kind == "input.started" && event.data["queue_id"] == "n1")
+        else {
+            return false;
+        };
+        started.data["mid_turn"] == true
+            && events
+                .iter()
+                .filter(|event| event.kind == "turn.completed")
+                .all(|event| event.seq > started.seq)
+    });
+    assert!(
+        !fixture.has_event("input.started", |data| {
+            data["queue_id"] == "zzown" && data["mid_turn"] == true
+        }),
+        "the turn-boundary owner item must not start mid-turn"
+    );
+    fixture.enqueue(
+        "end1",
+        "ENDTURN urgent",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("n1 processed", || {
+        fixture.state("n1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_owner_agent_item_has_no_owner_standing() {
+    // #2590: `owner` is a valid agent name. Of these shapes only the
+    // human owner's count: a `human@` header, a wrapper-stamped console
+    // line, and an unstamped legacy `from: owner` item.
+    let path = PathBuf::from("/q/inbox.v2/x-1.json");
+    let owner = |document: Value| is_owner_item(&path, document.as_object().unwrap());
+    assert!(owner(json!({"from": "owner", "text": "note"})));
+    assert!(!owner(
+        json!({"from": "owner", "sender_agent": "owner", "text": "note"})
+    ));
+    assert!(!owner(json!({"from": "console:alice", "text": "note"})));
+    assert!(owner(json!({"from": "console:alice", "text": "note",
+                         "origin": {"kind": "console"}})));
+    assert!(owner(
+        json!({"from": "agentctl", "text": "[from human@host-a via agentctl]\nnote"})
+    ));
+    assert!(!owner(json!({"from": "turnover-timer", "text": "note"})));
 }
 
 #[test]

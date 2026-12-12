@@ -438,6 +438,7 @@ fn a_deliver_while_working_send_is_now_but_not_urgent_and_receipt_precedes_wait(
     // the delivery wait.
     let fixture = Fixture::new();
     let manager = headless_agent(&fixture);
+    let queue = manager.queue("lead").unwrap();
     let receipts = std::sync::Mutex::new(Vec::new());
     let result = manager
         .send_headless_with_receipt(
@@ -449,12 +450,19 @@ fn a_deliver_while_working_send_is_now_but_not_urgent_and_receipt_precedes_wait(
             None,
             None,
             Duration::ZERO,
-            &|id| receipts.lock().unwrap().push(id.to_owned()),
+            &|id| {
+                // Persisted already when the receipt fires, not merely
+                // named: the item is on disk under the id it prints.
+                let persisted = queue.join(format!("inbox.v2/{id}.json")).is_file();
+                receipts.lock().unwrap().push((id.to_owned(), persisted));
+            },
         )
         .unwrap();
-    assert_eq!(receipts.lock().unwrap().as_slice(), ["dww-1"]);
+    assert_eq!(
+        receipts.lock().unwrap().as_slice(),
+        [("dww-1".to_owned(), true)]
+    );
     assert_eq!(result.message_id, "dww-1");
-    let queue = manager.queue("lead").unwrap();
     let item = agent_queue::queue::load_message(&queue.join("inbox.v2/dww-1.json")).unwrap();
     assert_eq!(item["priority"], "normal", "{item:?}");
     assert_eq!(item["deliver"], "now", "{item:?}");

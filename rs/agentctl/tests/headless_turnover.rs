@@ -129,12 +129,17 @@ impl Fixture {
     }
 
     fn agentctl(&self, args: &[&str]) -> Output {
+        self.agentctl_as(args, None)
+    }
+
+    fn agentctl_as(&self, args: &[&str], agent: Option<&str>) -> Output {
         let path = format!(
             "{}:{}",
             self.bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        Command::new(env!("CARGO_BIN_EXE_agentctl"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentctl"));
+        command
             .arg("--registry")
             .arg(&self.registry)
             .args(args)
@@ -142,10 +147,12 @@ impl Fixture {
             .env("CLAUDE_CONFIG_DIR", &self.config)
             .env("FAKE_INPUTS", &self.inputs)
             .env("FAKE_HANDOFF_DELAY", "3")
-            .env_remove("AGENTCTL_AGENT")
-            .env_remove("HERDR_WORKSPACE_ID")
-            .output()
-            .expect("run agentctl")
+            .env_remove("HERDR_WORKSPACE_ID");
+        match agent {
+            Some(agent) => command.env("AGENTCTL_AGENT", agent),
+            None => command.env_remove("AGENTCTL_AGENT"),
+        };
+        command.output().expect("run agentctl")
     }
 
     fn json(&self, args: &[&str]) -> Value {
@@ -384,4 +391,103 @@ fn a_headless_send_keeps_stdout_one_json_document_and_receipts_on_stderr() {
     assert_eq!(receipt["outcome"], "pending");
     assert_eq!(receipt["queued"], true);
     assert_eq!(receipt["message_id"], document["message_id"]);
+    // The line alone follows the prompt: the resolved agent and the
+    // receipt command for it (#2590, #2874's shape).
+    assert_eq!(receipt["agent"], "to-turn");
+    assert_eq!(
+        receipt["receipt"],
+        format!(
+            "agentctl receipt to-turn {}",
+            document["message_id"].as_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn an_owner_agent_can_enqueue_and_a_refused_sender_changes_nothing() {
+    // #2590: `owner` is a valid agent name, so its brief enqueues,
+    // stamped as the agent rather than the human owner. A `:` sender
+    // (a console identity only the wrapper may write) is refused before
+    // a start registers anything and before a turnover journals.
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    let work = fixture.work.display().to_string();
+    let start = |name: &str, brief: Option<&str>| {
+        let mut args: Vec<String> = [
+            "start",
+            name,
+            "--mode",
+            "headless",
+            "--harness",
+            "claude",
+            "--effort",
+            "high",
+            "--harness-arg=--permission-mode=bypassPermissions",
+            "--no-launch",
+            "--cwd",
+            &work,
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        if let Some(brief) = brief {
+            args.extend(["--brief".to_string(), brief.to_string()]);
+        }
+        args
+    };
+    let run = |args: &[String], agent: Option<&str>| {
+        fixture.agentctl_as(&args.iter().map(String::as_str).collect::<Vec<_>>(), agent)
+    };
+    let output = run(&start("owner", None), None);
+    assert!(
+        output.status.success(),
+        "start owner failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run(&start("blocked", Some("brief")), Some("console:alice"));
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("AGENTCTL_AGENT"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !fixture.registry.join("agents/blocked").exists(),
+        "a refused sender left a half-registered agent"
+    );
+    let output = run(&start("to-turn", Some("owner agent brief")), Some("owner"));
+    assert!(
+        output.status.success(),
+        "start as the owner agent failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let brief = document["brief_message_id"].as_str().unwrap();
+    let item: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .registry
+                .join(format!("agents/to-turn/queue/inbox.v2/{brief}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(item["from"], "owner", "{item}");
+    assert_eq!(item["sender_agent"], "owner", "{item}");
+    let output = fixture.agentctl_as(&["turnover", "to-turn", "--no-ask"], Some("console:alice"));
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("AGENTCTL_AGENT"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !fixture
+            .registry
+            .join(".lineage/to-turn/turnover.json")
+            .exists(),
+        "a refused sender left a turnover journal"
+    );
 }

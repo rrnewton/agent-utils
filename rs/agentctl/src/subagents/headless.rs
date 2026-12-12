@@ -520,6 +520,36 @@ impl<'m, 'a, A: ManagedApi + ?Sized> RecordIdentity<'m, 'a, A> {
     }
 }
 
+/// The `from` a headless enqueue is stamped with, refusing a sender
+/// identity this path may not claim (#2590). A `:` identity is never an
+/// agent name: the owner's console lines are `console:<user>`, written by
+/// the wrapper itself with its own origin stamp and never through here,
+/// and the designed timer identity (`turnover-timer`) has no colon.
+/// `owner` IS a valid agent name, so it is not refused; the enqueue stamps
+/// it `sender_agent: owner` and the wrapper gives it no owner standing.
+/// Callers whose enqueue follows side effects (a start's record, a
+/// turnover's journal and session switch) call this first.
+fn headless_sender() -> Result<String> {
+    let from = std::env::var("AGENTCTL_AGENT")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "agentctl".to_owned());
+    if from.contains(':') {
+        return Err(fail(format!(
+            "AGENTCTL_AGENT {from:?} is not a usable sender name (no ':')"
+        )));
+    }
+    Ok(from)
+}
+
+/// Stamp an `owner`-agent item so the wrapper does not read its
+/// `from: owner` as the human owner's own item (#2590).
+fn stamp_owner_agent(item: &mut Value, from: &str) {
+    if from == "owner" {
+        item["sender_agent"] = json!("owner");
+    }
+}
+
 /// How long to wait for queue items to settle, and whether they did.
 struct Settled {
     delivered: Vec<String>,
@@ -614,6 +644,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         cwd: &Path,
         options: HeadlessStart,
     ) -> Result<Value> {
+        // #2590: a brief's sender is refused before any record or queue
+        // change, never after the agent is half registered.
+        if options
+            .brief
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+        {
+            headless_sender()?;
+        }
         if let Some(purpose) = options.purpose.as_deref() {
             super::control::validated_purpose(purpose)?;
         }
@@ -1312,22 +1351,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         raw: bool,
         supersede_key: Option<&str>,
     ) -> Result<agent_queue::queue::Enqueued> {
-        let from = std::env::var("AGENTCTL_AGENT")
-            .ok()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "agentctl".to_owned());
+        let from = headless_sender()?;
         // A text the wrapper could never hand over is refused here, so the sender learns it
         // (#2804); a headless harness reads its input from a pipe, so no size limit applies.
         if let Some(refusal) = crate::agent::enqueue_refusal(text, raw, None) {
             return Err(fail(refusal));
-        }
-        // A sender name must not be able to claim owner standing: the
-        // wrapper treats `owner` and `console:<user>` senders as the
-        // owner's own items (#2590).
-        if from.contains(':') || from == "owner" {
-            return Err(fail(format!(
-                "AGENTCTL_AGENT {from:?} is not a usable sender name (no ':' or 'owner')"
-            )));
         }
         if let Some(key) = supersede_key {
             agent_queue::queue::validate_supersede_key(key)?;
@@ -1351,6 +1379,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     if let Some(key) = supersede_key {
                         item[agent_queue::queue::SUPERSEDE_KEY] = json!(key);
                     }
+                    stamp_owner_agent(&mut item, &from);
                     return item;
                 }
                 // A chat request prompt names its message's create time, as for a pane queue:
@@ -1377,6 +1406,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 // Stored under the text rule once the send-time field is resolved (#2804).
                 crate::agent::store_shown(&mut item, identifier);
+                stamp_owner_agent(&mut item, &from);
                 item
             },
         )?)

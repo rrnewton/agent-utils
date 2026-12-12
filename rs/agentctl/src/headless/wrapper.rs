@@ -229,7 +229,12 @@ fn is_owner_item(path: &Path, document: &Map<String, Value>) -> bool {
             == Some("console");
     queue::message_id_from_path(path)
         .is_ok_and(|identifier| crate::agent::owner_prompt(&identifier, document))
-        || from == "owner"
+        // `owner` is also a valid agent name (#2590): an item enqueued
+        // under that agent identity is stamped `sender_agent: owner` and
+        // gets no owner standing; only an unstamped legacy `from: owner`
+        // item does.
+        || (from == "owner"
+            && document.get("sender_agent").and_then(Value::as_str) != Some("owner"))
         || console
 }
 
@@ -1058,12 +1063,15 @@ impl Wrapper {
             // waits, and three urgent starts inside one turn trip the same
             // rule: the oldest aged batchable normal item goes mid-turn.
             // Special items (slash commands, turnover handoffs) never go
-            // mid-turn, and an owner urgent item pending goes first.
+            // mid-turn, and an owner item that can itself go mid-turn
+            // (`deliver: now`) goes first. A turn-boundary owner item
+            // (a plain `human@` send) cannot go mid-turn, so it must not
+            // hold the aged normal back either.
             let fairness_due = self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3;
-            let owner_urgent_pending = pending
+            let owner_now_pending = pending
                 .iter()
-                .any(|(path, document)| is_owner_item(path, document));
-            if fairness_due && !owner_urgent_pending {
+                .any(|(path, document)| is_owner_item(path, document) && delivers_now(document));
+            if fairness_due && !owner_now_pending {
                 // Only the OLDEST normal item may go mid-turn: a newer one
                 // never jumps an older slash command or handoff, which
                 // itself waits for the boundary.

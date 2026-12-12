@@ -284,6 +284,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ))),
             };
         }
+        // #2590: every phase before `starting` still enqueues (the handoff
+        // request or the handoff itself), so a refused sender stops here,
+        // before a journal, a stopped wrapper or a switched session.
+        // `starting` enqueues nothing and always finishes; `--abort` above
+        // is never held by the sender either.
+        if journal
+            .as_ref()
+            .is_none_or(|journal| field(journal, "phase") != "starting")
+        {
+            headless_sender()?;
+        }
         if record.lifecycle != "running" {
             return Err(fail(format!(
                 "agent {agent_name:?} is {}; nothing to turn over",
