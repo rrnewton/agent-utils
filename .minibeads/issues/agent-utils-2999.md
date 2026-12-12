@@ -106,6 +106,16 @@ is why it is its own issue.
   opened: GNU `du` really reads its roots from a FIFO, `/dev/stdin`
   and an fd path (checked), so those roots are as unseen as `-`'s,
   and opening a FIFO to find out could block the hook itself. The
+  metadata follows a symlink, as `du` does (checked): a link to a
+  regular file is read under the same bounds, to a directory or an
+  unreadable file is `du`'s error, a dangling link is missing, and a
+  link to a FIFO, fd, device or socket blocks unopened -- the roots
+  inside stay lexical, so a symlink root is still the named residual
+  below. Only a proved regular `F` is opened, at most one byte past
+  the size bound so growth since the stat cannot slip it; a missing
+  or permission error there is `du`'s own error, any other read error
+  blocks, and at the size or record bound the records are judged
+  where past either, or a non-UTF-8 record anywhere, blocks. The
   file can of course change between hook and tool; that is the accident guard's named
   limit, not a race it claims to win. The cwd
   is the hook input's, resolved for relative roots too, and a default
@@ -136,7 +146,23 @@ is why it is its own issue.
   same prefixes on `pushd` and `popd`, while a `-v`/`-V` anywhere in
   a `command` cluster runs nothing and an external `env cd` moves no
   shell; cd's own `-L`/`-P`/`-e`, combined or repeated, and `--` are
-  options, not the target, and `pushd` takes `--` too.
+  options, not the target, and `pushd` takes `--` too. Order is part
+  of that grammar, not a bag of prefixes (checked against the real
+  Bash): the `time` keyword stands only at a pipeline's start or in
+  a compound (a component's `time` is the external tool), takes one
+  `[-p] [--]` in that order and
+  may repeat or mix with `!` (`time -p -p cd` and `time -- -p cd` run
+  a command named `-p`), assignments and redirections follow it
+  (`time a=1 cd`, `time >out cd`) where either before it makes it the
+  external tool, which moves no shell (`a=1 time cd`, `>out time
+  cd`, as `command time cd`); `command -p` repeats or combines but
+  its `--` ends its options (`command -- -p cd` runs `-p`), `builtin`
+  takes `--` and no `-p`, an assignment before `command` is a prefix
+  where one after it is a command name (`command a=1 cd` moves
+  nothing), and digits are a descriptor only with the redirection
+  attached (`2>err cd`, never `2 >err cd` or `'2'>err cd`). A prefix
+  this order does not prove is no `cd` at all, rather than a guessed
+  one.
   `pushd DIR` for a literal target no `CDPATH` can move is a `cd` for
   every rule above, proved and failed paths included; `pushd -n` and
   `popd -n` change the stack and not the cwd. Everything else that
@@ -189,12 +215,19 @@ is why it is its own issue.
   that move it: quoted and escaped names, `builtin`/`command`
   chains (and `--`/`-p`), an assignment prefix and `time`, `!`
   swapping the branches, `pushd` and `popd`, `command -v` and `env
-  cd` moving nothing,
+  cd` moving nothing, and the prefix order both ways (`time -p --`,
+  `time a=1` and `time >out` move it; `time -p -p`, `time -- -p`,
+  `a=1 time`, `>out time`, `command time`, `command -- -p`,
+  `builtin -p`, `command a=1`, `2 >err` and `'2'>err` do not),
   `pushd DIR` proved and failed, `-n` changing no cwd, and `popd`, a
   bare or rotating `pushd` unknown. `du --files0-from` is tested with
   a protected and an allowed record, a relative and a `-` record, an
   abbreviation and a repeated option, no default root in a protected
-  cwd, an operand beside it, `-`, a dynamic and a missing file. A relative
+  cwd, an operand beside it, `-`, a dynamic and a missing file, a
+  FIFO, an fd path, a directory and an unreadable regular file, the
+  size and record bounds at and past, a non-UTF-8 record, and a
+  symlink to each of a regular file, a directory, a FIFO and nothing
+  (the FIFO cases with no writer, so an open would hang the test). A relative
   root, several roots with one protected, and a pattern that looks like
   a path are covered. An existing single file (for `rg`, `grep -r`,
   `find` and `du` alike), a nonexistent root, quoted discussion of these

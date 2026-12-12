@@ -67,13 +67,16 @@ The hook refuses:
   filler (an array, a `[[ ... ]]` test and a `case` pattern hold data,
   so a keyword or an alternation `|` there opens nothing, and the
   tokenizer matches a bracketed array element whole and consumes an
-  extglob as one word wherever it sits, so `a=([1<<2]=x [a #b])` and a
+  extglob as one word except a `!(` where Bash takes a negation, so
+  `a=([1<<2]=x [a #b])` and a
   comment, heredoc, redirection or bracket class in `@(...)` are text
   rather than tokens, and a command-position extglob is no definition;
   a function barrier is its body alone and its header is where it sits,
   so a compound opened before it keeps its pipe without destroying its
-  `()` or a newline before its body; one coprocess grammar (a quoted
-  name is a name, an unquoted reserved word never is) serves the shape,
+  `()` or a newline before its body, a plain `f()` in a brace-bodied
+  loop included; one coprocess grammar (any one parser word but a
+  reserved word, assignment or descriptor is a name, dynamic and
+  runtime-rejected names included) serves the shape,
   the `[[ ... ]]` test and the command words, where `coproc time -p [[`
   runs an external `time`; a
   redirect-only component ends a pipeline; only an empty `()` after a
@@ -108,6 +111,25 @@ absolute file in the lane's own folder — and the lane coordinator by
 name, from the recorded manager or designated coordinator, for a
 false-positive report; it says never to bypass the guard, and never
 echoes the command or a path from it.
+
+The subset is bounded rather than a Bash parser. Quoting is recorded
+per character, so an assignment's name and `=` and a device separator
+are grammar only unquoted; a heredoc delimiter is literal after quote
+removal (`<<$(echo D)` ends at that line and runs no substitution); a
+line continuation inside an operator is removed (`<\<newline>(` is a
+process substitution); digits are a descriptor only with the
+redirection attached, the `time` keyword takes one `[-p] [--]`, and a
+wrapper's arguments are argv, not grammar. Where exactness needs
+state the hook is not given, the exotic reading fails closed instead
+of being modelled: no shell option state reaches the hook, so `!(...)`
+where Bash takes a negation is read as the negated subshell it is with
+extglob off, and a glob used as a command name there can be refused
+(`./!(x)` says it plainly, and an argument, pattern or test `!(...)`
+stays a pattern); a
+coprocess body under a name the runtime rejects as no identifier is
+scanned as the compound the parser gave it. That is not soundness --
+the residuals below rule that out for any subset that lets ordinary
+shell through -- it is the line past which more parser stops paying.
 
 Named residuals, because this is an accident guard: variables and
 parameter, brace or arithmetic expansion values, `eval`, scripts and
