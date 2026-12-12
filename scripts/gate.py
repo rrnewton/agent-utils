@@ -5249,6 +5249,10 @@ def _record_ledger(
         if invalid_reason:
             # #2311: the run tested neither the start tree nor the end tree.
             verdict = "invalid"
+        # #2401: one outcome per step in the row, failure first, so a
+        # landing tool can credit exactly the steps a rerun ran green.
+        incomplete = set(incomplete_steps or []) - failed_steps
+        passed = set(passed_steps) - failed_steps - incomplete
         start_head, start_tree = identity_at_start or (None, None)
         end_head, end_tree = identity_at_end or (None, None)
         if kind is None:
@@ -5271,9 +5275,10 @@ def _record_ledger(
             "invalid_reason": invalid_reason,
             "selection": "selected" if "--selected" in " ".join(command) else "full",
             "kind": kind,
-            "steps": len(passed_steps) + len(failed_steps),
+            "steps": len(passed) + len(failed_steps),
+            "passed_steps": sorted(passed),
             "failed_steps": sorted(failed_steps),
-            "incomplete_steps": sorted(incomplete_steps or []),
+            "incomplete_steps": sorted(incomplete),
             "known_red_steps": _known_red.known,
             "only_known_red": bool(failed_steps) and not _known_red.unknown,
             "known_red_match": _known_red.match,

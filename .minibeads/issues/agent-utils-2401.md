@@ -1,6 +1,6 @@
 ---
 title: 'gate-row-passed-steps: a gate or rerun ledger row names the steps it ran green, so a landing tool can check that a rerun covered every failed step'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: cl-flaketriage
@@ -54,3 +54,5 @@ Related:
 - #2355: unmeasured NO_RESULT steps; the same journal dependency for steps a rerun cleared.
 - #2317: NO_RESULT visibility in rows.
 - #2311: rows record the head and tree at the start and end.
+
+[spacecraft-preview] Closed. Every new ledger row records sorted passed_steps from the same step lines, disjoint from failed and incomplete (failure first), so a partly red rerun credits exactly its green steps. Older rows lack the field and stats still reads them. Focused ledger tests and strict mypy pass; the full gate is coordinator-sequenced.

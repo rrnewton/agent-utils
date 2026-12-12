@@ -181,6 +181,41 @@ def test_incomplete_run_records_partial_with_incomplete_steps(tmp_path: Path) ->
     assert rows[0]["failed_steps"] == []
 
 
+def test_ledger_rows_name_passed_steps_disjointly_and_old_rows_still_read(
+        tmp_path: Path) -> None:
+    """#2401: a row names the steps it ran green, disjoint from failed
+    and NO_RESULT; a rerun lists exactly its green steps; stats still
+    reads an older row with no passed_steps (unknown, never none)."""
+    ledger = tmp_path / "ledger.jsonl"
+    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
+    ledger.write_text(json.dumps({
+        "kind": "gate", "verdict": "pass", "started_utc": "2026-11-01T00:00:00Z",
+        "finished_utc": "2026-11-01T00:01:00Z", "failed_steps": [],
+    }) + "\n")
+    run = subprocess.run(
+        [PY, str(GATE), "--", PY, "-c",
+         "print('[a.step] \u2713 PASS x'); print('[b.step] \u2717 FAIL y'); "
+         "print('[c.step] \u25cc NO_RESULT z'); print('[b.step] \u2713 PASS y'); "
+         "print('validate: FAILED'); raise SystemExit(1)"],
+        env=env, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 1, run.stdout
+    rerun = subprocess.run(
+        [PY, str(GATE), "--rerun", "--", PY, "-c",
+         "print('[b.step] \u2713 PASS y'); print('validate: OK')",
+         "--selected", "b.step"],
+        env=env, capture_output=True, text=True, timeout=60)
+    assert rerun.returncode == 0, rerun.stdout
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert "passed_steps" not in rows[0]
+    assert rows[1]["passed_steps"] == ["a.step"]
+    assert rows[1]["failed_steps"] == ["b.step"]
+    assert rows[1]["incomplete_steps"] == ["c.step"]
+    assert rows[2]["passed_steps"] == ["b.step"] and rows[2]["rerun"] is True
+    stats = subprocess.run([PY, str(GATE), "stats"], env=env,
+                           capture_output=True, text=True, timeout=60)
+    assert stats.returncode == 0, stats.stdout + stats.stderr
+
+
 def test_gate_children_do_not_inherit_the_host_readers_optin(tmp_path: Path) -> None:
     """#1170: gate children force the wrkslots readers opt-out.
 

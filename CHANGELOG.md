@@ -34,6 +34,9 @@ Older changes are in the git history. If your team went down, start with the
 **merge-queue**
 - A faulted donor retains and logs its latest failed probe's bounded output tail in `last-probe-failure.log`, replaced on every re-probe and cleared on a pass (#1286 donor-probe-output).
 
+**gate**
+- Gate and rerun ledger rows name `passed_steps`, disjoint from failed and incomplete steps, so a landing tool can credit exactly the steps a rerun ran green (#2401 gate-row-passed-steps).
+
 **docs**
 - The owner vibe-talk backlog staffing proposal, [`ai_docs/reports/research/2026-12-09-owner-ui-staffing-proposal.md`](ai_docs/reports/research/2026-12-09-owner-ui-staffing-proposal.md), reads the audited 82 rows against their landed commits and proposes lane queues, a close pass, and the owner decisions that unblock the rest (task `owner-ui-backlog-plan`; no tracking issue filed).
 
