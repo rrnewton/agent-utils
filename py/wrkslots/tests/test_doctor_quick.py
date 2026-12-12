@@ -492,7 +492,7 @@ def test_doctor_parses_the_log_once_and_only_new_events_under_the_lock(
 
     def prewarm_then_append(read: object) -> None:
         real_prewarm(read)  # type: ignore[arg-type]
-        memo = cli._ACTIVE_EVENT_MEMO[-1]
+        memo = cli._active_event_memo()
         assert memo.bytes_limit is not None and memo.chain_limit is not None
         chains.extend(len(chain.events) for chain in memo.chains.values())
         # A mutation lands between the prewarm and the locked snapshot.

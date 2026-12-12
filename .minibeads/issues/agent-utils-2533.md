@@ -41,3 +41,5 @@ The test starts a lockless reader thread inside the gap between the absent-valid
 # Notes
 
 Filed 2026-11-28 at the lead coordinator's request (number allocated by the coordinator, unassigned). Found while validating #2523.
+
+[spacecraft-preview] 2026-12-12: cause found and fix prepared. The event memo was a process-wide list; the lockless reader thread could check it, then index it after the writer command's scope emptied it, which is the IndexError. It is now a context variable (plain threads see none, copied contexts share deliberately), with a deterministic context test. Reader test passes beside a gate at load about 60; the above-75% shard/memory-cap clause remains, so this stays open.

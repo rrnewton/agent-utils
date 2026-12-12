@@ -8,11 +8,13 @@ refusal, is the answer a cold load gives.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import dataclasses
 import json
 import os
 import shutil
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -170,12 +172,12 @@ def test_validate_batch_memoized_replays_equal_cold_replays(
     ) -> tuple[cli.ActiveState, cli.ArchiveState] | None:
         nonlocal comparisons
         warm = replay(config, machine, require_repository=require_repository)
-        memo = list(cli._ACTIVE_EVENT_MEMO)
-        cli._ACTIVE_EVENT_MEMO.clear()
+        memo = cli._ACTIVE_EVENT_MEMO.get()
+        cli._ACTIVE_EVENT_MEMO.set(None)
         try:
             cold = replay(config, machine, require_repository=require_repository)
         finally:
-            cli._ACTIVE_EVENT_MEMO.extend(memo)
+            cli._ACTIVE_EVENT_MEMO.set(memo)
         assert warm is not None and cold is not None
         assert warm[0] == cold[0]
         assert warm[1] == cold[1]
@@ -267,13 +269,13 @@ def test_event_memo_keeps_only_settled_files_and_rechecks_their_identity(
         target.symlink_to(kept)
         with pytest.raises(cli.StateError) as warm_refusal:
             cli._load_event_paths(paths, config.machine)
-        memo_stack = list(cli._ACTIVE_EVENT_MEMO)
-        cli._ACTIVE_EVENT_MEMO.clear()
+        memo_stack = cli._ACTIVE_EVENT_MEMO.get()
+        cli._ACTIVE_EVENT_MEMO.set(None)
         try:
             with pytest.raises(cli.StateError) as cold_refusal:
                 cli._load_event_paths(paths, config.machine)
         finally:
-            cli._ACTIVE_EVENT_MEMO.extend(memo_stack)
+            cli._ACTIVE_EVENT_MEMO.set(memo_stack)
         assert str(warm_refusal.value) == str(cold_refusal.value)
 
         # A same-content replacement is a new file and is parsed again.
@@ -308,15 +310,15 @@ def test_resumed_replay_rechecks_record_paths_like_a_cold_replay(
             cli._states_from_events(
                 config, config.machine, require_repository=require_repository
             )
-        memo_stack = list(cli._ACTIVE_EVENT_MEMO)
-        cli._ACTIVE_EVENT_MEMO.clear()
+        memo_stack = cli._ACTIVE_EVENT_MEMO.get()
+        cli._ACTIVE_EVENT_MEMO.set(None)
         try:
             with pytest.raises(cli.Refusal) as cold_refusal:
                 cli._states_from_events(
                     config, config.machine, require_repository=require_repository
                 )
         finally:
-            cli._ACTIVE_EVENT_MEMO.extend(memo_stack)
+            cli._ACTIVE_EVENT_MEMO.set(memo_stack)
         assert "crosses a symlink" in str(warm_refusal.value)
         assert str(warm_refusal.value) == str(cold_refusal.value)
 
@@ -339,15 +341,15 @@ def _warm_and_cold_refusals(
         cli._states_from_events(
             config, config.machine, require_repository=require_repository
         )
-    memo_stack = list(cli._ACTIVE_EVENT_MEMO)
-    cli._ACTIVE_EVENT_MEMO.clear()
+    memo_stack = cli._ACTIVE_EVENT_MEMO.get()
+    cli._ACTIVE_EVENT_MEMO.set(None)
     try:
         with pytest.raises(cli.Refusal) as cold:
             cli._states_from_events(
                 config, config.machine, require_repository=require_repository
             )
     finally:
-        cli._ACTIVE_EVENT_MEMO.extend(memo_stack)
+        cli._ACTIVE_EVENT_MEMO.set(memo_stack)
     return str(warm.value), str(cold.value)
 
 
@@ -451,14 +453,14 @@ def test_refused_resumed_replay_leaves_the_remembered_fold_unchanged(
         return "ok", repr(states)
 
     def cold(action: Callable[[], T]) -> T:
-        memo_stack = list(cli._ACTIVE_EVENT_MEMO)
-        cli._ACTIVE_EVENT_MEMO.clear()
+        memo_stack = cli._ACTIVE_EVENT_MEMO.get()
+        cli._ACTIVE_EVENT_MEMO.set(None)
         work.counting = False
         try:
             return action()
         finally:
             work.counting = True
-            cli._ACTIVE_EVENT_MEMO.extend(memo_stack)
+            cli._ACTIVE_EVENT_MEMO.set(memo_stack)
 
     def replace_path(checkout: cli.Checkout, slot: str) -> cli.Checkout:
         return dataclasses.replace(checkout, path=checkout.path.replace("/memo", f"/{slot}"))
@@ -752,12 +754,12 @@ def _classify_argv(project: Path) -> list[str]:
 def _cold(action: Callable[[], T]) -> T:
     """Run an action with no memo scope, as a fresh command would."""
 
-    memo_stack = list(cli._ACTIVE_EVENT_MEMO)
-    cli._ACTIVE_EVENT_MEMO.clear()
+    memo_stack = cli._ACTIVE_EVENT_MEMO.get()
+    cli._ACTIVE_EVENT_MEMO.set(None)
     try:
         return action()
     finally:
-        cli._ACTIVE_EVENT_MEMO.extend(memo_stack)
+        cli._ACTIVE_EVENT_MEMO.set(memo_stack)
 
 
 def _chain_key(config: cli.Config) -> tuple[str, str]:
@@ -1438,3 +1440,20 @@ def test_status_trusts_a_verified_prefix_without_rewalking_it(
     # exactly one fresh listing (#2567: a directory stat cannot prove a
     # listing current under the lock). Listings are O(passes), never O(N).
     assert listings <= 16, f"{listings} event-directory listings in one command"
+
+
+def test_the_event_memo_is_context_local_not_process_wide() -> None:
+    """#2533: a lockless reader thread neither uses nor races the writer
+    command's memo as its scope exits; copying the context shares it."""
+    seen: dict[str, object] = {}
+    with cli._event_memo_scope() as memo:
+        plain = threading.Thread(
+            target=lambda: seen.__setitem__("plain", cli._event_memo())
+        )
+        copied = threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(lambda: seen.__setitem__("copied", cli._event_memo()),),
+        )
+        plain.start(); copied.start(); plain.join(30); copied.join(30)
+        assert seen == {"plain": None, "copied": memo}
+    assert cli._event_memo() is None

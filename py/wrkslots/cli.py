@@ -12426,7 +12426,7 @@ def _memoized_event_file_names(directory: Path) -> tuple[str, ...]:
     with a concurrent append, so it cannot prove the listing current there.
     """
 
-    if not _ACTIVE_EVENT_MEMO or _holds_registry_lock(directory.parent):
+    if _event_memo() is None or _holds_registry_lock(directory.parent):
         return _event_file_names(directory)
     try:
         stat_result = os.stat(directory)
@@ -12438,7 +12438,7 @@ def _memoized_event_file_names(directory: Path) -> tuple[str, ...]:
         stat_result.st_mtime_ns,
         stat_result.st_ctime_ns,
     )
-    cache = _ACTIVE_EVENT_MEMO[-1].event_names
+    cache = _active_event_memo().event_names
     key = str(directory)
     cached = cache.get(key)
     if cached is not None and cached[0] == identity:
@@ -12544,8 +12544,8 @@ _CHAIN_MEMO_EVENTS_LIMIT = 5000
 def _bound_event_retention() -> None:
     """Apply the read-only retention caps to this command's event memo."""
 
-    if _ACTIVE_EVENT_MEMO:
-        memo = _ACTIVE_EVENT_MEMO[-1]
+    if _event_memo() is not None:
+        memo = _active_event_memo()
         memo.bytes_limit = _EVENT_MEMO_BYTES_LIMIT
         memo.chain_limit = _CHAIN_MEMO_EVENTS_LIMIT
 _REPLAY_MEMO_ENTRIES_LIMIT = 8
@@ -12660,20 +12660,38 @@ class _EventMemo:
     warming_permits: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
-_ACTIVE_EVENT_MEMO: list[_EventMemo] = []
+#: This command context's event memo (#2533).  A context variable, not
+#: a process-wide list: a lockless reader thread must neither use nor
+#: race the writer command's memo as its scope exits (the IndexError
+#: from indexing a list another thread had just emptied).  Threads
+#: that copy the context share it deliberately.
+_ACTIVE_EVENT_MEMO: contextvars.ContextVar[_EventMemo | None] = contextvars.ContextVar(
+    "wrkslots_active_event_memo", default=None
+)
+
+
+def _event_memo() -> _EventMemo | None:
+    return _ACTIVE_EVENT_MEMO.get()
+
+
+def _active_event_memo() -> _EventMemo:
+    memo = _ACTIVE_EVENT_MEMO.get()
+    assert memo is not None
+    return memo
 
 
 @contextlib.contextmanager
 def _event_memo_scope() -> Iterator[_EventMemo]:
-    if _ACTIVE_EVENT_MEMO:
-        yield _ACTIVE_EVENT_MEMO[-1]
+    existing = _ACTIVE_EVENT_MEMO.get()
+    if existing is not None:
+        yield existing
         return
     memo = _EventMemo()
-    _ACTIVE_EVENT_MEMO.append(memo)
+    token = _ACTIVE_EVENT_MEMO.set(memo)
     try:
         yield memo
     finally:
-        _ACTIVE_EVENT_MEMO.remove(memo)
+        _ACTIVE_EVENT_MEMO.reset(token)
         for permit in memo.warming_permits.values():
             _release_warming_permit(permit)
         memo.warming_permits.clear()
@@ -12710,9 +12728,9 @@ def _memoized_event_file_identity(
     scope this is exactly _event_file_identity.
     """
 
-    if not _ACTIVE_EVENT_MEMO:
+    if _event_memo() is None:
         return _event_file_identity(path)
-    cache = _ACTIVE_EVENT_MEMO[-1].identities
+    cache = _active_event_memo().identities
     key = str(path)
     if key not in cache:
         cache[key] = _event_file_identity(path)
@@ -12737,15 +12755,15 @@ def _verify_event_paths(
     events: list[dict[str, object]] = []
     trusted: list[_EventFileIdentity | None] = []
     previous = "0" * 64
-    if not _ACTIVE_EVENT_MEMO:
+    if _event_memo() is None:
         for expected_sequence, path in enumerate(paths, start=1):
             raw = _event_from_path(path, machine, expected_sequence, previous)
             previous = _as_str(raw["sha256"], "append-only event.sha256")
             events.append(raw)
             trusted.append(None)
         return tuple(events), tuple(trusted)
-    memo = _ACTIVE_EVENT_MEMO[-1].files
-    bracketed = _ACTIVE_EVENT_MEMO[-1].bracketed
+    memo = _active_event_memo().files
+    bracketed = _active_event_memo().bracketed
 
     chain_prefix = str(paths[0].parent) + os.sep if paths else ""
     evicted = False
@@ -12802,7 +12820,7 @@ def _verify_event_paths(
                 and identity[4] + _EVENT_MEMO_STABLE_NS <= observed_ns
                 and bracketed[key] == identity
             ):
-                memo_scope = _ACTIVE_EVENT_MEMO[-1]
+                memo_scope = _active_event_memo()
                 if len(memo) >= _EVENT_MEMO_ENTRIES_LIMIT or (
                     memo_scope.bytes_limit is not None
                     and memo_scope.file_bytes + identity[2] > memo_scope.bytes_limit
@@ -12821,8 +12839,8 @@ def _verify_event_paths(
 def _forget_event_chain(directory: Path, machine: str) -> None:
     """Drop the kept chain of a log that is about to change."""
 
-    if _ACTIVE_EVENT_MEMO:
-        memo = _ACTIVE_EVENT_MEMO[-1]
+    if _event_memo() is not None:
+        memo = _active_event_memo()
         memo.chains.pop((str(directory), machine), None)
         prefix = str(directory) + os.sep
         for key in [key for key in memo.identities if key.startswith(prefix)]:
@@ -12882,9 +12900,9 @@ def _load_events(config: Config, machine: str | None = None) -> tuple[dict[str, 
     selected = machine or config.machine
     directory = _event_directory(config, selected)
     names = _event_file_names(directory)
-    if not _ACTIVE_EVENT_MEMO:
+    if _event_memo() is None:
         return _load_event_paths([directory / name for name in names], selected)
-    chains = _ACTIVE_EVENT_MEMO[-1].chains
+    chains = _active_event_memo().chains
     key = (str(directory), selected)
     chain = chains.get(key)
     if chain is not None:
@@ -12900,7 +12918,7 @@ def _load_events(config: Config, machine: str | None = None) -> tuple[dict[str, 
         [directory / name for name in names], selected
     )
     identities = tuple(identity for identity in trusted if identity is not None)
-    chain_limit = _ACTIVE_EVENT_MEMO[-1].chain_limit
+    chain_limit = _active_event_memo().chain_limit
     if len(identities) == len(names) and (
         chain_limit is None or len(names) <= chain_limit
     ):
@@ -13037,8 +13055,8 @@ def _snapshot_path(config: Config, machine: str) -> Path:
 
 
 def _warn_snapshot_unusable(machine: str, reason: str) -> None:
-    if _ACTIVE_EVENT_MEMO:
-        warned = _ACTIVE_EVENT_MEMO[-1].snapshot_warnings
+    if _event_memo() is not None:
+        warned = _active_event_memo().snapshot_warnings
         if machine in warned:
             return
         warned.add(machine)
@@ -13274,8 +13292,8 @@ def _load_event_snapshot(
     """
 
     path = _snapshot_path(config, machine)
-    if _ACTIVE_EVENT_MEMO:
-        snapshots = _ACTIVE_EVENT_MEMO[-1].snapshots
+    if _event_memo() is not None:
+        snapshots = _active_event_memo().snapshots
         held = snapshots.get((config, machine))
         if held is not None:
             file_identity, count, tip, fold, identities, companions = held
@@ -13384,11 +13402,11 @@ def _load_event_snapshot(
     _recheck_replay_repositories(config, fold)
     kept = False
     if (
-        _ACTIVE_EVENT_MEMO
+        _event_memo() is not None
         and snapshot_identity is not None
         and _event_file_identity(path) == snapshot_identity
     ):
-        snapshots = _ACTIVE_EVENT_MEMO[-1].snapshots
+        snapshots = _active_event_memo().snapshots
         snapshots.pop((config, machine), None)
         if len(snapshots) >= _REPLAY_MEMO_ENTRIES_LIMIT:
             snapshots.pop(next(iter(snapshots)))
@@ -13401,7 +13419,7 @@ def _load_event_snapshot(
             companions,
         )
         kept = True
-    if remember and _ACTIVE_EVENT_MEMO:
+    if remember and _event_memo() is not None:
         _remember_snapshot_companions(config, machine, count, tip, identities, companions)
     # Callers fold the tail into what they are handed; the kept fold must
     # stay the verified prefix, so a kept snapshot answers with a copy.
@@ -13467,9 +13485,9 @@ def _write_event_snapshot(
         if events is None:
             # Take only what this command already folded to exactly this
             # tip, or leave the snapshot unwritten.
-            if not _ACTIVE_EVENT_MEMO:
+            if _event_memo() is None:
                 return
-            folds = _ACTIVE_EVENT_MEMO[-1].folds
+            folds = _active_event_memo().folds
             for spec in _COMPANION_FOLDS:
                 if str(spec.name) in states:
                     continue
@@ -13518,8 +13536,8 @@ def _write_event_snapshot(
         if len(encoded) > _SNAPSHOT_MAX_BYTES:
             # Silent here was the original symptom (#2705 review): the
             # snapshot simply never appeared. Name it, once per command.
-            if _ACTIVE_EVENT_MEMO:
-                warned = _ACTIVE_EVENT_MEMO[-1].snapshot_warnings
+            if _event_memo() is not None:
+                warned = _active_event_memo().snapshot_warnings
                 if machine in warned:
                     return
                 warned.add(machine)
@@ -13699,7 +13717,7 @@ def _event_writer(config: Config, machine: str) -> _EventWriter:
     # time and drop it. Either way the whole chain is verified.
     sequence = 0
     previous_sha256 = "0" * 64
-    memo = _ACTIVE_EVENT_MEMO[-1].files if _ACTIVE_EVENT_MEMO else None
+    memo = _active_event_memo().files if _event_memo() is not None else None
     observed_ns = _event_memo_clock_ns()
     names = _event_file_names(directory)
     # Retaining parsed events is the memo's parse-once behaviour for
@@ -13725,7 +13743,7 @@ def _event_writer(config: Config, machine: str) -> _EventWriter:
                     identity[4] + _EVENT_MEMO_STABLE_NS <= observed_ns
                     and _event_file_identity(path) == identity
                 ):
-                    memo_scope = _ACTIVE_EVENT_MEMO[-1]
+                    memo_scope = _active_event_memo()
                     if len(memo) >= _EVENT_MEMO_ENTRIES_LIMIT or (
                         memo_scope.bytes_limit is not None
                         and memo_scope.file_bytes + identity[2] > memo_scope.bytes_limit
@@ -13923,9 +13941,9 @@ def _resume_replay(
 def _cached_replay(
     key: tuple[Config, str, bool],
 ) -> tuple[int, str, _ReplayFold, tuple[_EventFileIdentity | None, ...]] | None:
-    if not _ACTIVE_EVENT_MEMO:
+    if _event_memo() is None:
         return None
-    return _ACTIVE_EVENT_MEMO[-1].replays.get(key)
+    return _active_event_memo().replays.get(key)
 
 
 def _recheck_replay_repositories(config: Config, fold: _ReplayFold) -> None:
@@ -13962,9 +13980,9 @@ def _remember_replay_fold(
     fold: _ReplayFold,
     identities: Sequence[_EventFileIdentity | None] = (),
 ) -> None:
-    if not _ACTIVE_EVENT_MEMO:
+    if _event_memo() is None:
         return
-    replays = _ACTIVE_EVENT_MEMO[-1].replays
+    replays = _active_event_memo().replays
     replays.pop(key, None)
     if len(replays) >= _REPLAY_MEMO_ENTRIES_LIMIT:
         replays.pop(next(iter(replays)))
@@ -14356,9 +14374,9 @@ def _replay_stream_wanted(config: Config, machine: str) -> bool:
     (#1247), and a kept chain answers without re-parsing (#1794).
     """
 
-    if not _ACTIVE_EVENT_MEMO:
+    if _event_memo() is None:
         return False
-    memo = _ACTIVE_EVENT_MEMO[-1]
+    memo = _active_event_memo()
     if memo.bytes_limit is None:
         return False
     directory = _event_directory(config, machine)
@@ -14376,13 +14394,13 @@ def _memoize_verified_event(
 ) -> None:
     """Keep one streamed verified event in the memo, as _verify_event_paths does."""
 
-    if not _ACTIVE_EVENT_MEMO or identity is None:
+    if _event_memo() is None or identity is None:
         return
     if identity[4] + _EVENT_MEMO_STABLE_NS > observed_ns:
         return
     if _event_file_identity(path) != identity:
         return
-    memo_scope = _ACTIVE_EVENT_MEMO[-1]
+    memo_scope = _active_event_memo()
     memo = memo_scope.files
     if len(memo) >= _EVENT_MEMO_ENTRIES_LIMIT or (
         memo_scope.bytes_limit is not None
@@ -14446,8 +14464,8 @@ def _stream_prefix_trusted(
     """
 
     remembered_match = False
-    if _ACTIVE_EVENT_MEMO:
-        remembered = _ACTIVE_EVENT_MEMO[-1].trusted_prefixes.get(
+    if _event_memo() is not None:
+        remembered = _active_event_memo().trusted_prefixes.get(
             (str(directory), count, tip)
         )
         remembered_match = remembered is not None and remembered == (
@@ -14464,8 +14482,8 @@ def _stream_prefix_trusted(
     if not (0 < count <= len(names)) or len(identities) != count:
         return False
     trusted = _prefix_tip_trusted(directory, names, count, tip)
-    if trusted and _ACTIVE_EVENT_MEMO:
-        _ACTIVE_EVENT_MEMO[-1].trusted_prefixes[(str(directory), count, tip)] = (
+    if trusted and _event_memo() is not None:
+        _active_event_memo().trusted_prefixes[(str(directory), count, tip)] = (
             tuple(names),
             tuple(identities),
         )
@@ -14557,9 +14575,9 @@ def _remember_fold(
     state: object,
     identities: Sequence[_EventFileIdentity | None],
 ) -> None:
-    if not _ACTIVE_EVENT_MEMO or not total or any(item is None for item in identities):
+    if _event_memo() is None or not total or any(item is None for item in identities):
         return
-    folds = _ACTIVE_EVENT_MEMO[-1].folds
+    folds = _active_event_memo().folds
     key = (config, machine, spec.name)
     folds.pop(key, None)
     if len(folds) >= _FOLD_MEMO_ENTRIES_LIMIT:
@@ -14587,9 +14605,9 @@ class _CompanionFolds:
         self.config = config
         self.machine = machine
         self.active: list[tuple[_EventFoldSpec, object]] = []
-        if not _ACTIVE_EVENT_MEMO:
+        if _event_memo() is None:
             return
-        folds = _ACTIVE_EVENT_MEMO[-1].folds
+        folds = _active_event_memo().folds
         for spec in _COMPANION_FOLDS:
             if start == 0:
                 self.active.append((spec, spec.initial()))
@@ -14633,7 +14651,7 @@ def _resumable_event_fold(
     partway through the tail can alter it.
     """
 
-    memo = _ACTIVE_EVENT_MEMO[-1] if _ACTIVE_EVENT_MEMO else None
+    memo = _active_event_memo() if _event_memo() is not None else None
     key = (config, machine, spec.name)
     directory = _event_directory(config, machine)
     names = _memoized_event_file_names(directory)
@@ -14870,7 +14888,7 @@ def _states_from_events(
     if memoize:
         _remember_replay(memo_key, events, fold)
         directory = _event_directory(config, machine)
-        memo = _ACTIVE_EVENT_MEMO[-1] if _ACTIVE_EVENT_MEMO else None
+        memo = _active_event_memo() if _event_memo() is not None else None
         chain = memo.chains.get((str(directory), machine)) if memo else None
         identities: tuple[_EventFileIdentity | None, ...] | None = None
         if chain is not None and len(chain.identities) == len(events):
@@ -15736,8 +15754,8 @@ def _resume_pending(
     """
 
     cached = (
-        _ACTIVE_EVENT_MEMO[-1].pendings.get((config, machine))
-        if _ACTIVE_EVENT_MEMO
+        _active_event_memo().pendings.get((config, machine))
+        if _event_memo() is not None
         else None
     )
     if cached is None:
@@ -15754,9 +15772,9 @@ def _remember_pending(
     events: Sequence[Mapping[str, object]],
     pending: dict[Path, Mapping[str, object]],
 ) -> None:
-    if not _ACTIVE_EVENT_MEMO or not events:
+    if _event_memo() is None or not events:
         return
-    pendings = _ACTIVE_EVENT_MEMO[-1].pendings
+    pendings = _active_event_memo().pendings
     key = (config, machine)
     pendings.pop(key, None)
     if len(pendings) >= _PENDING_MEMO_ENTRIES_LIMIT:
@@ -17125,7 +17143,7 @@ def _prewarm_registry_read(read: Callable[[], object]) -> None:
     report.
     """
 
-    if not _ACTIVE_EVENT_MEMO:
+    if _event_memo() is None:
         return
     try:
         read()
@@ -17700,7 +17718,7 @@ def _prewarm_writer_registry(
 
     if _holds_registry_lock(config.control) or _holds_config_lock():
         return None
-    memo = _ACTIVE_EVENT_MEMO[-1] if _ACTIVE_EVENT_MEMO else None
+    memo = _event_memo()
     key = str(config.control)
     permit: int | None = None
     if memo is None or key not in memo.warming_permits:
@@ -18938,8 +18956,8 @@ def _scoped_operation_episode(
     label = f"scoped {operation} journal"
     events = _load_events(config, machine)
     key = (config, machine, path, operation)
-    if _ACTIVE_EVENT_MEMO and events:
-        cached = _ACTIVE_EVENT_MEMO[-1].episodes.get(key)
+    if _event_memo() is not None and events:
+        cached = _active_event_memo().episodes.get(key)
         if (
             cached is not None
             and cached[0] == len(events)
@@ -19001,8 +19019,8 @@ def _scoped_operation_episode(
         completed = True
         previous = None
     episode = (recorded, previous, completed)
-    if _ACTIVE_EVENT_MEMO and events:
-        episodes = _ACTIVE_EVENT_MEMO[-1].episodes
+    if _event_memo() is not None and events:
+        episodes = _active_event_memo().episodes
         episodes.pop(key, None)
         if len(episodes) >= _EPISODE_MEMO_ENTRIES_LIMIT:
             episodes.pop(next(iter(episodes)))
@@ -72674,8 +72692,8 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
     # log (rows judge from the retained kinds and the folds), so the
     # memo's parsed events — the audit's peak on a long log — are
     # released before the census and row phases allocate theirs.
-    if _ACTIVE_EVENT_MEMO:
-        _memo = _ACTIVE_EVENT_MEMO[-1]
+    if _event_memo() is not None:
+        _memo = _active_event_memo()
         _memo.files.clear()
         _memo.chains.clear()
         _memo.file_bytes = 0
