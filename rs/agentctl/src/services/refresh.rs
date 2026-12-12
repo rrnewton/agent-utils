@@ -29,6 +29,7 @@ use super::discover::{normalize, BinarySite, Kind, Service};
 use super::host::Host;
 use super::snapshot::Snapshot;
 use super::unit::{quote_word, shell_line, shell_quote, split_words, ExecCommand, UnitText};
+use super::ReportedError;
 
 /// File name of the drop-in written for a unit-file service.
 pub const DROP_IN: &str = "zz-agentctl-services.conf";
@@ -157,7 +158,7 @@ pub type Definition = BTreeMap<(String, String), Vec<String>>;
 
 /// The effective definition of parsed unit text: every key's values after resets, with
 /// `Description` reduced to its last value and the generated header comments ignored.
-pub fn definition(parsed: &UnitText, transient: bool) -> Result<Definition, String> {
+pub fn definition(parsed: &UnitText, transient: bool) -> Result<Definition, ReportedError> {
     let mut keys: Vec<(String, String)> = Vec::new();
     for assignment in &parsed.assignments {
         let key = (assignment.section.clone(), assignment.key.clone());
@@ -223,7 +224,7 @@ fn rewrite_exec(service: &Service, new_binary: &str) -> Result<ExecCommand, Stri
 fn rewrite_environment(
     parsed: &UnitText,
     changes: &[(String, Option<String>, String)],
-) -> Result<Vec<(usize, String)>, String> {
+) -> Result<Vec<(usize, String)>, ReportedError> {
     let mut rewritten = Vec::new();
     let mut set: Vec<String> = Vec::new();
     for (index, assignment) in parsed.assignments.iter().enumerate() {
@@ -270,7 +271,7 @@ fn systemd_run_args(
     exec: &[String],
     environment: &[(usize, String)],
     check: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, ReportedError> {
     let mut args = vec![format!("--unit={unit}")];
     if let Some(description) = parsed.last("Unit", "Description") {
         args.push(format!(
@@ -288,10 +289,11 @@ fn systemd_run_args(
             "Service" if key.starts_with("Exec") => {
                 return Err(format!(
                     "{key}= runs another command around the service; refresh it by hand"
-                ))
+                )
+                .into())
             }
             "Service" => {}
-            other => return Err(format!("unexpected [{other}] section in a transient unit")),
+            other => return Err(format!("unexpected [{other}] section in a transient unit").into()),
         }
         let value = match environment.iter().find(|(line, _)| *line == index) {
             Some((_, value)) => value.clone(),
@@ -362,7 +364,7 @@ pub fn plan(
     drop_in_dir: &Path,
     links_dir: &Path,
     force: bool,
-) -> Result<Option<Plan>, String> {
+) -> Result<Option<Plan>, ReportedError> {
     let new_binary = snapshot.agentctl();
     let transient = service.state.transient;
     // A unit file runs the snapshot through its services link (#2441); a transient unit names
@@ -411,19 +413,21 @@ pub fn plan(
         return Err(format!(
             "the unit names {} without a path, so the binary it runs cannot be checked",
             service.binary_word
-        ));
+        )
+        .into());
     }
     if service.kind == Kind::Bridge {
         for key in ["EnvironmentFile", "UnsetEnvironment", "PassEnvironment"] {
             if !service.parsed.effective("Service", key).is_empty() {
                 return Err(format!(
                     "{key}= may set or clear AGENTCTL_HOME behind Environment=; refresh it by hand"
-                ));
+                )
+                .into());
             }
         }
         if let BinarySite::Script { script, start, .. } = &service.site {
             if service.exec.argv[*script][..*start].contains("AGENTCTL_HOME=") {
-                return Err("its script sets AGENTCTL_HOME itself; refresh it by hand".to_owned());
+                return Err("its script sets AGENTCTL_HOME itself; refresh it by hand".into());
             }
         }
     }
@@ -438,13 +442,15 @@ pub fn plan(
             return Err(format!(
                 "the transient unit has drop-ins ({}), which a replay would apply twice; refresh it by hand",
                 service.parsed.files[1..].join(", ")
-            ));
+            )
+            .into());
         }
         if !service.exec.prefix.is_empty() {
             return Err(format!(
                 "ExecStart= prefix {:?} cannot be replayed with systemd-run",
                 service.exec.prefix
-            ));
+            )
+            .into());
         }
         let rewrites = rewrite_environment(&service.parsed, &environment)?;
         let forward = systemd_run_args(
@@ -1200,6 +1206,15 @@ impl RunDirectory {
     }
 }
 
+/// The notify summaries for one refresh entry (#3010), kept beside
+/// the local report rather than in it. A missing summary means the
+/// entry's own reason or error carries no unit values.
+#[derive(Default)]
+pub(crate) struct NotifyDetails {
+    pub(crate) detail: Option<String>,
+    pub(crate) rollback: Option<String>,
+}
+
 /// Outcome of a whole refresh.
 pub struct RefreshReport {
     /// The JSON report.
@@ -1210,6 +1225,9 @@ pub struct RefreshReport {
     /// 1: a service failed its change or check and was rolled back, and the rest were left
     /// alone; 4: a rollback failed too, so a service may be down.
     pub exit_code: i32,
+    /// Notify summaries by unit (#3010). The document and the
+    /// `report.json` on disk keep the full local detail.
+    pub(crate) notify_details: BTreeMap<String, NotifyDetails>,
 }
 
 /// Run `services refresh`.
@@ -1253,6 +1271,7 @@ pub fn refresh(
     let mut exit_code = 0;
     let mut run: Option<RunDirectory> = None;
     let mut stopped = false;
+    let mut notify_details: BTreeMap<String, NotifyDetails> = BTreeMap::new();
     for service in ordered {
         let mut entry = row(service, snapshot, host);
         let label = format!("{} ({})", service.unit, service.kind.label());
@@ -1330,8 +1349,15 @@ pub fn refresh(
             }
             Err(reason) => {
                 entry["action"] = json!("refused");
-                entry["reason"] = json!(reason);
+                entry["reason"] = json!(reason.local());
                 text.push_str(&format!("{label}: refused: {reason}\n"));
+                notify_details.insert(
+                    service.unit.clone(),
+                    NotifyDetails {
+                        detail: Some(reason.notify().to_owned()),
+                        rollback: None,
+                    },
+                );
                 exit_code = exit_code.max(1);
                 rows.push(entry);
                 continue;
@@ -1406,8 +1432,15 @@ pub fn refresh(
                     exit_code = exit_code.max(1);
                     stopped = true;
                     entry["action"] = json!("failed-unchanged");
-                    entry["error"] = json!(error);
+                    entry["error"] = json!(error.local());
                     text.push_str(&format!("{label}: {old} -> {new} FAILED: {error}\n"));
+                    notify_details.insert(
+                        service.unit.clone(),
+                        NotifyDetails {
+                            detail: Some(error.notify().to_owned()),
+                            rollback: None,
+                        },
+                    );
                 }
             }
             rows.push(entry);
@@ -1453,7 +1486,17 @@ pub fn refresh(
                 rollback,
                 changed,
             }) => {
-                entry["error"] = json!(error);
+                entry["error"] = json!(error.local());
+                notify_details.insert(
+                    service.unit.clone(),
+                    NotifyDetails {
+                        detail: Some(error.notify().to_owned()),
+                        rollback: rollback
+                            .as_ref()
+                            .err()
+                            .map(|error| error.notify().to_owned()),
+                    },
+                );
                 if !changed {
                     stopped = true;
                     exit_code = exit_code.max(1);
@@ -1481,7 +1524,7 @@ pub fn refresh(
                         stopped = true;
                         exit_code = 4;
                         entry["action"] = json!("rollback-failed");
-                        entry["rollback_error"] = json!(rollback_error);
+                        entry["rollback_error"] = json!(rollback_error.local());
                         text.push_str(&format!(
                             "{label}: {old} -> {new} FAILED: {error}\n    ROLLBACK FAILED: {rollback_error}\n    run the commands in {} by hand\n",
                             directory.path().join("ROLLBACK.sh").display()
@@ -1524,6 +1567,7 @@ pub fn refresh(
         document,
         text,
         exit_code,
+        notify_details,
     })
 }
 
@@ -1618,9 +1662,9 @@ fn link_command(link: &Path, target: Option<&Path>) -> String {
 }
 
 struct Failure {
-    error: String,
+    error: ReportedError,
     /// `Ok` with how the old service checks after the rollback; `Err` when the rollback failed.
-    rollback: Result<String, String>,
+    rollback: Result<String, ReportedError>,
     /// Whether the unit was touched before the failure.
     changed: bool,
 }
@@ -1698,16 +1742,14 @@ fn apply_inactive(
     plan: &Plan,
     directory: &RunDirectory,
     reload: bool,
-) -> Result<String, String> {
+) -> Result<String, ReportedError> {
     let service = &plan.service;
     match host.cat(&service.unit) {
         Ok(text) if text == service.text => {}
         Ok(_) => {
-            return Err(
-                "the unit's definition changed since it was read; run refresh again".to_owned(),
-            )
+            return Err("the unit's definition changed since it was read; run refresh again".into())
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     }
     let Method::DropIn {
         path,
@@ -1719,8 +1761,7 @@ fn apply_inactive(
     } = &plan.method
     else {
         return Err(
-            "a transient restore unit cannot be updated while inactive; refresh it by hand"
-                .to_owned(),
+            "a transient restore unit cannot be updated while inactive; refresh it by hand".into(),
         );
     };
     let write = writes_drop_in(plan, reload);
@@ -1732,7 +1773,7 @@ fn apply_inactive(
         "ROLLBACK.sh",
         &rollback_block(plan, directory, reload, false)?,
     )?;
-    let changed = (|| -> Result<(), String> {
+    let changed = (|| -> Result<(), ReportedError> {
         if write {
             write_drop_in(path, content)?;
         }
@@ -1757,9 +1798,9 @@ fn apply_inactive(
         });
         return Err(match restored {
             Ok(()) => error,
-            Err(restore_error) => {
+            Err(restore_error) => error.map_both(|error| {
                 format!("{error}; restoring the old drop-in and link failed: {restore_error}")
-            }
+            }),
         });
     }
     Ok(if reload {
@@ -1859,7 +1900,7 @@ fn loaded_exec_is(
     unit: &str,
     expected: &[String],
     what: &str,
-) -> Result<(), String> {
+) -> Result<(), ReportedError> {
     let text = host.cat(unit)?;
     let parsed = UnitText::parse(&text);
     let commands = parsed.effective("Service", "ExecStart");
@@ -1872,8 +1913,19 @@ fn loaded_exec_is(
     } else {
         Err(format!(
             "{what} unit's ExecStart is not the planned one (is another drop-in sorted after {DROP_IN}?)"
-        ))
+        )
+        .into())
     }
+}
+
+/// A `systemd-run` failure (#3010). Its arguments carry the whole
+/// unit definition and its output may echo a property, so the output
+/// stays in the local report and notify gets only what failed.
+fn systemd_run_failed(local: String, notify: &str) -> ReportedError {
+    ReportedError::new(
+        local,
+        format!("{notify} (command output in the local report)"),
+    )
 }
 
 /// Change one service, check it, and roll it back on failure.
@@ -1884,7 +1936,7 @@ fn apply(
     directory: &RunDirectory,
     reload: bool,
 ) -> Result<String, Failure> {
-    let early = |error: String| Failure {
+    let early = |error: ReportedError| Failure {
         error,
         rollback: Ok("nothing was changed".to_owned()),
         changed: false,
@@ -1895,10 +1947,10 @@ fn apply(
         Ok(text) if text == service.text => {}
         Ok(_) => {
             return Err(early(
-                "the unit's definition changed since it was read; run refresh again".to_owned(),
+                "the unit's definition changed since it was read; run refresh again".into(),
             ))
         }
-        Err(error) => return Err(early(error)),
+        Err(error) => return Err(early(error.into())),
     }
     // Back up and write the rollback commands just before the first change.
     let record = || -> Result<(), String> {
@@ -1921,7 +1973,7 @@ fn apply(
         } => {
             check_replay(host, &service.unit, check, expected, &new_exec_argv(plan))
                 .map_err(early)?;
-            record().map_err(early)?;
+            record().map_err(|error| early(error.into()))?;
             let began = host.now();
             host.stop(&service.unit).map_err(|error| Failure {
                 rollback: restore_transient(
@@ -1932,21 +1984,27 @@ fn apply(
                     &old_environment,
                     timeout,
                 ),
-                error: format!("stopping the old unit failed: {error}"),
+                error: format!("stopping the old unit failed: {error}").into(),
                 changed: true,
             })?;
             host.reset_failed(&service.unit);
             let outcome = wait_unloaded(host, &service.unit)
-                .and_then(|()| host.systemd_run(forward))
+                .map_err(ReportedError::from)
+                .and_then(|()| {
+                    host.systemd_run(forward).map_err(|error| {
+                        systemd_run_failed(error, "systemd-run failed to start the refreshed unit")
+                    })
+                })
                 .and_then(|()| {
                     let text = host.cat(&service.unit)?;
                     let actual = definition(&UnitText::parse(&text), true)?;
                     if actual == *expected {
                         Ok(())
                     } else {
-                        Err(format!(
-                            "the new unit's definition differs from the planned one: {}",
-                            difference(expected, &actual)
+                        Err(difference_error(
+                            "the new unit's definition differs from the planned one",
+                            expected,
+                            &actual,
                         ))
                     }
                 })
@@ -1959,6 +2017,7 @@ fn apply(
                         began,
                         timeout,
                     )
+                    .map_err(ReportedError::from)
                 });
             outcome.map_err(|error| Failure {
                 rollback: restore_transient(
@@ -1997,9 +2056,10 @@ fn apply(
             };
             if !reload {
                 // #2441: checked at planning; checked again now, before the first change.
-                recheck_reload_free(host, &service.unit, path, content).map_err(early)?;
+                recheck_reload_free(host, &service.unit, path, content)
+                    .map_err(|error| early(error.into()))?;
             }
-            record().map_err(early)?;
+            record().map_err(|error| early(error.into()))?;
             let change = || -> Result<(), String> {
                 if write {
                     write_drop_in(path, content)?;
@@ -2008,19 +2068,21 @@ fn apply(
             };
             change().map_err(|error| Failure {
                 rollback: restore(),
-                error,
+                error: error.into(),
                 changed: true,
             })?;
             let began = host.now();
             let configured = if reload {
-                host.daemon_reload().and_then(|()| {
-                    loaded_exec_is(host, &service.unit, expected_exec, "after the reload the")
-                })
+                host.daemon_reload()
+                    .map_err(ReportedError::from)
+                    .and_then(|()| {
+                        loaded_exec_is(host, &service.unit, expected_exec, "after the reload the")
+                    })
             } else {
                 loaded_exec_is(host, &service.unit, expected_exec, "the loaded")
             };
             let outcome = configured
-                .and_then(|()| host.restart(&service.unit))
+                .and_then(|()| host.restart(&service.unit).map_err(ReportedError::from))
                 .and_then(|()| {
                     health_after_stop(
                         host,
@@ -2030,6 +2092,7 @@ fn apply(
                         began,
                         timeout,
                     )
+                    .map_err(ReportedError::from)
                 })
                 .and_then(|detail| {
                     // #2441: a reload-free move must leave nothing pending for the next reload.
@@ -2037,7 +2100,7 @@ fn apply(
                         return Err(
                             "systemd reports NeedDaemonReload=yes after the restart: its files \
                              changed on disk during the refresh"
-                                .to_owned(),
+                                .into(),
                         );
                     }
                     Ok(detail)
@@ -2065,14 +2128,20 @@ fn check_replay(
     check: &[String],
     expected: &Definition,
     argv: &[String],
-) -> Result<(), String> {
+) -> Result<(), ReportedError> {
     let check_unit = check_unit_name(unit);
-    host.systemd_run(check)
-        .map_err(|error| format!("systemd-run refused the unit's properties: {error}"))?;
+    host.systemd_run(check).map_err(|error| {
+        systemd_run_failed(
+            format!("systemd-run refused the unit's properties: {error}"),
+            "systemd-run refused the unit's properties",
+        )
+    })?;
     let read = host.cat(&check_unit);
     let stopped = host.stop(&check_unit);
     host.reset_failed(&check_unit);
-    stopped.map_err(|error| format!("the check unit {check_unit} did not stop: {error}"))?;
+    stopped.map_err(|error| {
+        ReportedError::from(format!("the check unit {check_unit} did not stop: {error}"))
+    })?;
     let actual = definition(&UnitText::parse(&read?), true)?;
     let type_overridden = check.iter().any(|word| word == "Type=exec");
     let comparable = |definition: &Definition| -> Definition {
@@ -2098,9 +2167,10 @@ fn check_replay(
     if want == got {
         Ok(())
     } else {
-        Err(format!(
-            "systemd-run does not reproduce the unit's definition: {}",
-            difference(&want, &got)
+        Err(difference_error(
+            "systemd-run does not reproduce the unit's definition",
+            &want,
+            &got,
         ))
     }
 }
@@ -2203,6 +2273,29 @@ fn difference(want: &Definition, got: &Definition) -> String {
     parts.join("; ")
 }
 
+/// A definition difference (#3010): the local report keeps the want
+/// and got values, and notify gets the differing keys only, so an
+/// inline `Environment` or `ExecStart` value never reaches an agent.
+fn difference_error(what: &str, want: &Definition, got: &Definition) -> ReportedError {
+    let mut keys: Vec<String> = want
+        .iter()
+        .filter(|(key, values)| got.get(*key) != Some(values))
+        .map(|(key, _)| format!("{}.{}", key.0, key.1))
+        .collect();
+    keys.extend(
+        got.keys()
+            .filter(|key| !want.contains_key(*key))
+            .map(|key| format!("{}.{}", key.0, key.1)),
+    );
+    ReportedError::new(
+        format!("{what}: {}", difference(want, got)),
+        format!(
+            "{what}: differing keys {} (values in the local report)",
+            keys.join(", ")
+        ),
+    )
+}
+
 fn restore_transient(
     host: &dyn Host,
     service: &Service,
@@ -2210,34 +2303,45 @@ fn restore_transient(
     original: &Definition,
     environment: &[(String, String)],
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, ReportedError> {
     let began = host.now();
     let _ = host.stop(&service.unit);
     host.reset_failed(&service.unit);
     if wait_unloaded(host, &service.unit).is_ok() {
-        host.systemd_run(rollback)?;
+        host.systemd_run(rollback).map_err(|error| {
+            systemd_run_failed(error, "systemd-run failed to restore the old unit")
+        })?;
     } else {
         // The unit could not be unloaded (or never stopped): when it still holds the original
         // definition, starting it again is the rollback.
         let loaded = definition(&UnitText::parse(&host.cat(&service.unit)?), true)?;
         if loaded != *original {
-            return Err(format!(
-                "{} stays loaded with a definition that is not the backup: {}",
-                service.unit,
-                difference(original, &loaded)
+            return Err(difference_error(
+                &format!(
+                    "{} stays loaded with a definition that is not the backup",
+                    service.unit
+                ),
+                original,
+                &loaded,
             ));
         }
         host.start(&service.unit)?;
     }
     let actual = definition(&UnitText::parse(&host.cat(&service.unit)?), true)?;
     if actual != *original {
-        return Err(format!(
-            "the restored unit's definition differs from the backup: {}",
-            difference(original, &actual)
+        return Err(difference_error(
+            "the restored unit's definition differs from the backup",
+            original,
+            &actual,
         ));
     }
-    health_after_stop(host, service, &service.binary, environment, began, timeout)
-        .map_err(|error| format!("restored to the old definition and binary, but {error}"))
+    health_after_stop(host, service, &service.binary, environment, began, timeout).map_err(
+        |error| {
+            ReportedError::from(format!(
+                "restored to the old definition and binary, but {error}"
+            ))
+        },
+    )
 }
 
 /// Put the old drop-in (only when one was written) and the services link back, reload only
@@ -2253,15 +2357,20 @@ fn restore_drop_in(
     reload: bool,
     environment: &[(String, String)],
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, ReportedError> {
     restore_files(path, previous, link, wrote)?;
     let began = host.now();
     if reload {
         host.daemon_reload()?;
     }
     host.restart(&service.unit)?;
-    health_after_stop(host, service, &service.binary, environment, began, timeout)
-        .map_err(|error| format!("restored to the old definition and binary, but {error}"))
+    health_after_stop(host, service, &service.binary, environment, began, timeout).map_err(
+        |error| {
+            ReportedError::from(format!(
+                "restored to the old definition and binary, but {error}"
+            ))
+        },
+    )
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {

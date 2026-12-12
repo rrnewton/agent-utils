@@ -117,6 +117,9 @@ struct GardeningRow {
     via: &'static str,
     unit: Option<String>,
     detail: String,
+    /// What a notify may carry (#3010): an unknown row's config or
+    /// command error stays in the local report.
+    notify_detail: String,
     fix: Option<&'static str>,
 }
 
@@ -133,6 +136,7 @@ fn gardening_rows(host: &dyn Host, registries: &[PathBuf]) -> Vec<GardeningRow> 
                 state,
                 via,
                 unit,
+                notify_detail: detail.clone(),
                 detail,
                 fix,
             };
@@ -142,13 +146,17 @@ fn gardening_rows(host: &dyn Host, registries: &[PathBuf]) -> Vec<GardeningRow> 
             let duty_on = match crate::restore::RestoreConfig::load_for_watch(registry) {
                 Ok(config) => config.duties.tab_hygiene,
                 Err(error) => {
-                    return row(
+                    let mut row = row(
                         "unknown",
                         "none",
                         None,
                         format!("the tab_hygiene duty cannot be read: {error}"),
                         None,
-                    )
+                    );
+                    row.notify_detail =
+                        "the tab_hygiene duty cannot be read (details in the local report)"
+                            .to_owned();
+                    return row;
                 }
             };
             let timer_name = crate::tab_gardening::timer_unit(registry);
@@ -158,13 +166,16 @@ fn gardening_rows(host: &dyn Host, registries: &[PathBuf]) -> Vec<GardeningRow> 
             ]) {
                 Ok(states) => states,
                 Err(error) => {
-                    return row(
+                    let mut row = row(
                         "unknown",
                         "none",
                         None,
                         format!("the runner units cannot be read: {error}"),
                         None,
-                    )
+                    );
+                    row.notify_detail =
+                        "the runner units cannot be read (details in the local report)".to_owned();
+                    return row;
                 }
             };
             let keeper = states
@@ -614,18 +625,43 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The most bytes a notify verdict may carry (#3010). A large pin or
+/// many causes must not make the notify command fail with `E2BIG`,
+/// and the local report keeps the whole text.
+pub(crate) const NOTIFY_VERDICT_MAX_BYTES: usize = 8192;
+/// The most bytes a notify unit field may carry (#3010), for the same
+/// reason: many causes name many units.
+pub(crate) const NOTIFY_UNIT_MAX_BYTES: usize = 2048;
+const NOTIFY_TRUNCATED: &str = " ... [truncated; see the local report]";
+
+/// `text` in at most `max` bytes, with a truncation marker when it
+/// did not fit. The cut is on a character boundary.
+fn bounded_notify(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max - NOTIFY_TRUNCATED.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{NOTIFY_TRUNCATED}", text[..end].trim_end())
+}
+
 /// One refresh entry's verdict with its reason or error (#3010), so a
 /// notify reader sees why a unit was skipped or failed, not only that
-/// it was.
-fn refresh_entry_verdict(entry: &Value) -> String {
+/// it was. A notify summary wins over the entry's local text, which
+/// may carry raw unit values.
+fn refresh_entry_verdict(entry: &Value, notify: Option<&super::refresh::NotifyDetails>) -> String {
     let action = entry["action"].as_str().unwrap_or("?");
-    let detail = entry["error"]
-        .as_str()
+    let detail = notify
+        .and_then(|notify| notify.detail.as_deref())
+        .or_else(|| entry["error"].as_str())
         .or_else(|| entry["reason"].as_str())
         .map(one_line)
         .filter(|detail| !detail.is_empty());
-    let rollback = entry["rollback_error"]
-        .as_str()
+    let rollback = notify
+        .and_then(|notify| notify.rollback.as_deref())
+        .or_else(|| entry["rollback_error"].as_str())
         .map(one_line)
         .filter(|detail| !detail.is_empty());
     match (detail, rollback) {
@@ -642,7 +678,11 @@ fn refresh_entry_verdict(entry: &Value) -> String {
 /// never are: a needs-daemon-reload or inactive unit does not change
 /// the exit status. A unit left after another failure is not a cause
 /// either; the interrupted unit is.
-fn refresh_failure(registry: &Path, entry: &Value) -> Option<RunFailure> {
+fn refresh_failure(
+    registry: &Path,
+    entry: &Value,
+    notify: Option<&super::refresh::NotifyDetails>,
+) -> Option<RunFailure> {
     let cause = match entry["action"].as_str() {
         Some("refused" | "failed-unchanged" | "rolled-back" | "rollback-failed") => true,
         Some("not-attempted") => entry["reason"].as_str() == Some(super::refresh::INTERRUPTED),
@@ -656,7 +696,7 @@ fn refresh_failure(registry: &Path, entry: &Value) -> Option<RunFailure> {
             .unwrap_or("(unnamed refresh unit)")
             .to_owned(),
         running: entry["old"]["commit"].as_str().map(str::to_owned),
-        detail: refresh_entry_verdict(entry),
+        detail: refresh_entry_verdict(entry, notify),
     })
 }
 
@@ -681,13 +721,19 @@ fn notify(
             "TURNOVER_REGISTRY".to_owned(),
             registry.display().to_string(),
         ),
-        ("TURNOVER_UNIT".to_owned(), unit.to_owned()),
+        (
+            "TURNOVER_UNIT".to_owned(),
+            bounded_notify(unit, NOTIFY_UNIT_MAX_BYTES),
+        ),
         (
             "TURNOVER_OLD_SHA".to_owned(),
             old_sha.unwrap_or("").to_owned(),
         ),
         ("TURNOVER_NEW_SHA".to_owned(), new_sha.to_owned()),
-        ("TURNOVER_VERDICT".to_owned(), verdict.to_owned()),
+        (
+            "TURNOVER_VERDICT".to_owned(),
+            bounded_notify(verdict, NOTIFY_VERDICT_MAX_BYTES),
+        ),
     ];
     match host.run(Path::new(&command[0]), &command[1..], &environment) {
         Ok((0, _)) => {}
@@ -1530,11 +1576,15 @@ pub fn turnover(
                     .into_iter()
                     .flatten()
                     .collect();
-                failures.extend(
-                    entries
-                        .iter()
-                        .filter_map(|entry| refresh_failure(registry, entry)),
-                );
+                failures.extend(entries.iter().filter_map(|entry| {
+                    refresh_failure(
+                        registry,
+                        entry,
+                        report
+                            .notify_details
+                            .get(entry["unit"].as_str().unwrap_or("")),
+                    )
+                }));
                 for entry in &entries {
                     let reason = entry["reason"].as_str().unwrap_or("");
                     if entry["action"] == "skipped"
@@ -1599,7 +1649,7 @@ pub fn turnover(
                         verdicts.insert(
                             unit.to_owned(),
                             (
-                                refresh_entry_verdict(entry),
+                                refresh_entry_verdict(entry, report.notify_details.get(unit)),
                                 entry["old"]["commit"].as_str().map(str::to_owned),
                             ),
                         );
@@ -1720,7 +1770,7 @@ pub fn turnover(
                 registry: None,
                 unit: unit.clone(),
                 running: None,
-                detail: format!("unreadable: {}", one_line(error)),
+                detail: format!("unreadable: {}", one_line(error.notify())),
             });
         }
         for row in rows
@@ -1744,7 +1794,7 @@ pub fn turnover(
                         .clone()
                         .unwrap_or_else(|| "tab-gardening".to_owned()),
                     running: None,
-                    detail: format!("tab-gardening unknown: {}", one_line(&row.detail)),
+                    detail: format!("tab-gardening unknown: {}", one_line(&row.notify_detail)),
                 });
             }
         }
@@ -1844,7 +1894,7 @@ fn render(
     rows: &[Row],
     global_row: Option<&Row>,
     gardening: &[GardeningRow],
-    unreadable: &[(String, String)],
+    unreadable: &[(String, super::ReportedError)],
     notes: &[String],
     refresh_documents: &[Value],
     refresh_text: &str,
@@ -1890,7 +1940,7 @@ fn render(
             "detail": row.detail,
             "fix": row.fix,
         })).collect::<Vec<_>>(),
-        "unreadable": unreadable.iter().map(|(unit, error)| json!({"unit": unit, "error": error})).collect::<Vec<_>>(),
+        "unreadable": unreadable.iter().map(|(unit, error)| json!({"unit": unit, "error": error.local()})).collect::<Vec<_>>(),
         "notes": notes,
         "refreshes": refresh_documents,
         "rolled_back": rolled_back,

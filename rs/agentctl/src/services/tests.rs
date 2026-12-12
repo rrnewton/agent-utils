@@ -17,7 +17,8 @@ use super::refresh::{definition, refresh, RefreshOptions, DROP_IN};
 use super::snapshot::{self, Snapshot};
 use super::turnover::{
     move_global_binary, notify_env_problem, notify_message, notify_recipient, scheduled_outcome,
-    turnover, warn_agent_behind_bridge, ScheduledOutcome, TurnoverOptions, TIMER_NOTIFY_AGENT,
+    turnover, warn_agent_behind_bridge, ScheduledOutcome, TurnoverOptions, NOTIFY_UNIT_MAX_BYTES,
+    NOTIFY_VERDICT_MAX_BYTES, TIMER_NOTIFY_AGENT,
 };
 use super::unit::{quote_word, shell_words, split_words, ExecCommand, UnitText};
 
@@ -78,6 +79,8 @@ struct Fake {
     crashing: RefCell<Option<PathBuf>>,
     /// systemd-run refuses a property containing this text.
     refuse_property: RefCell<Option<String>>,
+    /// systemd-run reads a property back with this text replaced (#3010).
+    rewrite_property: RefCell<Option<(String, String)>>,
     /// How long a restart's stop of the old process takes (clock time).
     restart_delay: Cell<Duration>,
     /// When each process started (clock time), by pid.
@@ -159,6 +162,7 @@ impl Fake {
             drop_in_dir,
             crashing: RefCell::new(None),
             refuse_property: RefCell::new(None),
+            rewrite_property: RefCell::new(None),
             restart_delay: Cell::new(Duration::ZERO),
             starts: RefCell::default(),
             watch_pass_delay: Cell::new(Duration::ZERO),
@@ -454,7 +458,10 @@ impl Host for Fake {
                 description = Some(value.to_owned());
             } else if arg == "-p" {
                 index += 1;
-                let property = &args[index];
+                let property = match self.rewrite_property.borrow().as_ref() {
+                    Some((from, to)) => args[index].replace(from, to),
+                    None => args[index].clone(),
+                };
                 if let Some(refused) = self.refuse_property.borrow().as_deref() {
                     if property.contains(refused) {
                         return Err(format!("Unknown assignment: {property}"));
@@ -462,7 +469,8 @@ impl Host for Fake {
                 }
                 let (key, value) = property.split_once('=').unwrap();
                 let value = if key == "Environment" {
-                    split_words(value)?
+                    split_words(value)
+                        .map_err(|error| error.local().to_owned())?
                         .iter()
                         .map(|word| quote_word(&word.replace('%', "%%")))
                         .collect::<Vec<_>>()
@@ -2136,7 +2144,7 @@ fn a_transient_unit_with_a_drop_in_is_refused() {
         false,
     )
     .unwrap_err();
-    assert!(error.contains("drop-ins"), "{error}");
+    assert!(error.local().contains("drop-ins"), "{error}");
 }
 
 #[test]
@@ -4521,4 +4529,309 @@ fn turnover_interrupted_refresh_names_the_unit_it_did_not_attempt() {
             .contains("exit-1: other-team.service: not-attempted: the refresh was interrupted"),
         "{failed:?}"
     );
+}
+
+/// A synthetic value no notify environment may carry (#3010).
+const NOTIFY_SENTINEL: &str = "synthetic-token-3010-do-not-notify";
+
+fn assert_no_notify_env_contains(world: &World, needle: &str) {
+    for (_, environment) in world.fake.notify_calls.borrow().iter() {
+        for (name, value) in environment {
+            assert!(
+                !name.contains(needle) && !value.contains(needle),
+                "notify environment carries {needle}: {environment:?}"
+            );
+        }
+    }
+}
+
+/// Report options at the commit the fixture units already run, with
+/// notify on (#3010).
+fn turnover_current_options(world: &World) -> TurnoverOptions {
+    let (checkout, old, _new) = turnover_checkout(&world._temporary.0);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    let mut options = turnover_options(world, checkout);
+    options.revision = old;
+    options.notify = Some(vec!["/bin/notify".to_owned()]);
+    options
+}
+
+/// Only the transient watcher, applying, with notify on (#3010).
+fn turnover_watch_only() -> (World, TurnoverOptions) {
+    let world = world();
+    world
+        .fake
+        .units
+        .borrow_mut()
+        .retain(|name, _| name == "watch.service");
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    fabricate_candidate(&world, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+    let mut options = turnover_options(&world, checkout);
+    options.report_only = false;
+    options.notify = Some(vec!["/bin/notify".to_owned()]);
+    (world, options)
+}
+
+fn add_unreadable_script(world: &World, unit: &str, script: &str) {
+    let exec = ExecCommand {
+        prefix: String::new(),
+        argv: vec!["/bin/sh".into(), "-c".into(), script.to_owned()],
+    }
+    .render();
+    let text = format!("[Service]\nExecStart={exec}\nWorkingDirectory=/tmp\n");
+    let fragment = PathBuf::from(format!("/home/u/.config/systemd/user/{unit}"));
+    world.fake.units.borrow_mut().insert(
+        unit.to_owned(),
+        FakeUnit {
+            transient: false,
+            loaded: format!("# {}\n{text}", fragment.display()),
+            text,
+            fragment,
+            active: "active".into(),
+            pid: None,
+        },
+    );
+}
+
+#[test]
+fn turnover_unreadable_alert_names_units_without_their_values() {
+    // #3010: an unreadable cause has no registry, so each registry is
+    // alerted. The script and the raw parse value stay local, even
+    // though both carry the sentinel.
+    let world = world();
+    let options = turnover_current_options(&world);
+    add_unreadable_script(
+        &world,
+        "scripted.service",
+        &format!(
+            "/state/bin/agentctl-old --registry {} watch-agents; SYNTHETIC_TOKEN={NOTIFY_SENTINEL} /bin/true",
+            world.registry.display()
+        ),
+    );
+    let text = format!(
+        "[Service]\nEnvironment={NOTIFY_SENTINEL}\nExecStart=/state/bin/agentctl-old --registry {} watch-agents\n",
+        world.registry.display()
+    );
+    let fragment = PathBuf::from("/home/u/.config/systemd/user/unparsed.service");
+    world.fake.units.borrow_mut().insert(
+        "unparsed.service".to_owned(),
+        FakeUnit {
+            transient: false,
+            loaded: format!("# {}\n{text}", fragment.display()),
+            text,
+            fragment,
+            active: "active".into(),
+            pid: None,
+        },
+    );
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 75, "{}", report.text);
+    assert!(report.text.contains(NOTIFY_SENTINEL), "{}", report.text);
+    let failed = turnover_notifies(&world, "run-failed");
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    for environment in &failed {
+        assert!(environment["TURNOVER_UNIT"].contains("scripted.service"));
+        assert!(environment["TURNOVER_UNIT"].contains("unparsed.service"));
+        let verdict = &environment["TURNOVER_VERDICT"];
+        assert!(verdict.starts_with("exit-75: "), "{verdict}");
+        assert!(
+            verdict.contains("unreadable: its sh -c script runs more than the agentctl command"),
+            "{verdict}"
+        );
+        assert!(
+            verdict.contains("unreadable: an Environment word has no ="),
+            "{verdict}"
+        );
+    }
+    assert_no_notify_env_contains(&world, NOTIFY_SENTINEL);
+}
+
+fn add_watch_sentinel_environment(world: &World) {
+    let mut units = world.fake.units.borrow_mut();
+    let watch = units.get_mut("watch.service").unwrap();
+    for text in [&mut watch.text, &mut watch.loaded] {
+        *text = text.replace(
+            "\nExecStart=\n",
+            &format!("\nEnvironment=\"SYNTHETIC_TOKEN={NOTIFY_SENTINEL}\"\nExecStart=\n"),
+        );
+    }
+}
+
+#[test]
+fn turnover_transient_environment_difference_notifies_keys_only() {
+    // #3010: systemd reads the check unit's Environment back changed.
+    // Notify gets the differing key, and the local report on disk
+    // keeps both synthetic values.
+    let (world, options) = turnover_watch_only();
+    add_watch_sentinel_environment(&world);
+    *world.fake.rewrite_property.borrow_mut() = Some((
+        NOTIFY_SENTINEL.to_owned(),
+        "synthetic-token-3010-changed".to_owned(),
+    ));
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    let entry = turnover_refresh_entry(&report, "watch.service");
+    assert_eq!(entry["action"], "failed-unchanged", "{}", report.text);
+    assert!(entry["error"].as_str().unwrap().contains(NOTIFY_SENTINEL));
+    let run = report.document["refreshes"][0]["run_directory"]
+        .as_str()
+        .unwrap();
+    let disk = fs::read_to_string(Path::new(run).join("report.json")).unwrap();
+    assert!(disk.contains(NOTIFY_SENTINEL), "{disk}");
+    assert!(disk.contains("synthetic-token-3010-changed"), "{disk}");
+    let done = turnover_notifies(&world, "unit-done");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(
+        done[0]["TURNOVER_VERDICT"].contains(
+            "failed-unchanged: systemd-run does not reproduce the unit's definition: \
+             differing keys Service.Environment"
+        ),
+        "{done:?}"
+    );
+    let failed = turnover_notifies(&world, "run-failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["TURNOVER_UNIT"], "watch.service");
+    assert!(
+        failed[0]["TURNOVER_VERDICT"].contains("differing keys Service.Environment"),
+        "{failed:?}"
+    );
+    assert_no_notify_env_contains(&world, "synthetic-token-3010");
+}
+
+#[test]
+fn turnover_systemd_run_output_stays_in_the_local_report() {
+    // #3010: systemd-run output may echo the property it refused, so
+    // notify gets only what failed.
+    let (world, options) = turnover_watch_only();
+    add_watch_sentinel_environment(&world);
+    *world.fake.refuse_property.borrow_mut() = Some(NOTIFY_SENTINEL.to_owned());
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(report.text.contains(NOTIFY_SENTINEL), "{}", report.text);
+    let failed = turnover_notifies(&world, "run-failed");
+    assert!(
+        failed[0]["TURNOVER_VERDICT"]
+            .contains("systemd-run refused the unit's properties (command output"),
+        "{failed:?}"
+    );
+    assert_no_notify_env_contains(&world, NOTIFY_SENTINEL);
+}
+
+#[test]
+fn turnover_unknown_gardening_alert_names_the_row() {
+    // #3010: a report whose tab_hygiene duty cannot be read alerts
+    // that registry, and the config error stays in the local report.
+    let world = world();
+    world
+        .fake
+        .units
+        .borrow_mut()
+        .retain(|name, _| name == "watch.service");
+    let options = turnover_current_options(&world);
+    fs::write(world.registry.join("restore.json"), "{ not json\n").unwrap();
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 75, "{}", report.text);
+    assert!(
+        report.document["gardening"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("restore.json"),
+        "{}",
+        report.text
+    );
+    let failed = turnover_notifies(&world, "run-failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["TURNOVER_UNIT"], "tab-gardening");
+    assert_eq!(
+        failed[0]["TURNOVER_REGISTRY"],
+        world.registry.display().to_string()
+    );
+    assert!(
+        failed[0]["TURNOVER_VERDICT"].contains(
+            "exit-75: tab-gardening: tab-gardening unknown: the tab_hygiene duty cannot be read"
+        ),
+        "{failed:?}"
+    );
+    assert!(
+        !failed[0]["TURNOVER_VERDICT"].contains("restore.json"),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn turnover_rollback_failed_alert_names_the_unit_and_both_reasons() {
+    // #3010: the new watcher and the restored old watcher both miss
+    // the health window, so the run exits 4 and says so by unit.
+    let (world, options) = turnover_watch_only();
+    world.fake.watch_progress.set(false);
+    world.fake.watch_pass_delay.set(Duration::from_secs(600));
+    world.fake.sleep(Duration::from_secs(3600));
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 4, "{}", report.text);
+    assert_eq!(
+        turnover_refresh_entry(&report, "watch.service")["action"],
+        "rollback-failed",
+        "{}",
+        report.text
+    );
+    let failed = turnover_notifies(&world, "run-failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["TURNOVER_UNIT"], "watch.service");
+    let verdict = &failed[0]["TURNOVER_VERDICT"];
+    assert!(
+        verdict.starts_with("exit-4: watch.service: rollback-failed: "),
+        "{verdict}"
+    );
+    assert!(
+        verdict.contains("; rollback failed: restored to the old definition and binary, but "),
+        "{verdict}"
+    );
+    let done = turnover_notifies(&world, "unit-done");
+    assert!(
+        done[0]["TURNOVER_VERDICT"].contains("rollback-failed: "),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn turnover_many_causes_bound_the_notify_environment() {
+    // #3010: many causes cannot make notify fail with E2BIG. Both
+    // fields end with the marker, and the local report keeps all.
+    let world = world();
+    world
+        .fake
+        .units
+        .borrow_mut()
+        .retain(|name, _| name == "watch.service");
+    let options = turnover_current_options(&world);
+    for index in 0..160 {
+        add_unreadable_script(
+            &world,
+            &format!("unreadable-{index:03}.service"),
+            "/state/bin/agentctl-old watch-agents; /bin/true",
+        );
+    }
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 75, "{}", report.text);
+    assert!(report.text.contains("unreadable-159.service"));
+    let failed = turnover_notifies(&world, "run-failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let marker = " ... [truncated; see the local report]";
+    assert!(failed[0]["TURNOVER_UNIT"].len() <= NOTIFY_UNIT_MAX_BYTES);
+    assert!(failed[0]["TURNOVER_UNIT"].ends_with(marker), "{failed:?}");
+    assert!(failed[0]["TURNOVER_VERDICT"].len() <= NOTIFY_VERDICT_MAX_BYTES);
+    assert!(
+        failed[0]["TURNOVER_VERDICT"].ends_with(marker),
+        "{failed:?}"
+    );
+    assert!(failed[0]["TURNOVER_VERDICT"].starts_with("exit-75: unreadable-000.service:"));
 }

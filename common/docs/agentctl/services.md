@@ -443,9 +443,15 @@ as `exit-<code>: <unit>: <reason>`, never a blank unit. A
 needs-daemon-reload or inactive skip does not fail the run, and its
 `unit-done` verdict carries its reason. When every refresh is clean
 but the global binary move fails, the alert names that binary and its
-reason. Run daily, also by a timer: with no
-affecting change it restarts nothing, which is what makes a separate
-global-binary timer redundant on any host running turnover on a timer.
+reason. Notify reasons never carry raw unit values, a `sh -c` script,
+or `systemd-run` output that may echo them: a definition difference
+names the differing keys only, and the full detail stays in the local
+report and refresh `report.json`. The verdict is at most 8192 bytes
+and the unit field at most 2048 bytes, each with a truncation marker
+when a large pin or many causes do not fit. Run daily, also by a
+timer: with no affecting change it restarts nothing, which is what
+makes a separate global-binary timer redundant on any host running
+turnover on a timer.
 
 A daily timer is a `scheduled` entry in `restore.json` rendered by
 `install-units --scheduled`, for example `*-*-* 05:30:00

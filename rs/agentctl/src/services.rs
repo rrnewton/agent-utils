@@ -42,6 +42,70 @@ use discover::{Kind, OptionTables, Service};
 use host::Host;
 use snapshot::Snapshot;
 
+/// One services error in its two audiences (#3010). The local text is
+/// the full diagnostic for the report on this host. The notify text is
+/// what a turnover may send to a coordinator agent, so a producer
+/// whose local text carries raw unit values, a `sh -c` script, or
+/// command output that may echo them gives the notify text only the
+/// safe summary, such as the differing keys. Converting a plain
+/// string uses it for both, so that is only for errors known to carry
+/// no unit values, such as a path, a commit, or a unit name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReportedError {
+    local: String,
+    notify: String,
+}
+
+impl ReportedError {
+    /// An error whose local and notify texts differ.
+    #[must_use]
+    pub fn new(local: String, notify: String) -> Self {
+        Self { local, notify }
+    }
+
+    /// The full diagnostic, for reports on this host.
+    #[must_use]
+    pub fn local(&self) -> &str {
+        &self.local
+    }
+
+    /// The summary a turnover notify may carry.
+    #[must_use]
+    pub fn notify(&self) -> &str {
+        &self.notify
+    }
+
+    /// Wrap both texts the same way, such as adding what failed next.
+    #[must_use]
+    pub(crate) fn map_both(self, wrap: impl Fn(String) -> String) -> Self {
+        Self {
+            local: wrap(self.local),
+            notify: wrap(self.notify),
+        }
+    }
+}
+
+impl std::fmt::Display for ReportedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.local)
+    }
+}
+
+impl From<String> for ReportedError {
+    fn from(text: String) -> Self {
+        Self {
+            notify: text.clone(),
+            local: text,
+        }
+    }
+}
+
+impl From<&str> for ReportedError {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
 /// The default root: `$XDG_STATE_HOME/agentctl/services`, else `~/.local/state/agentctl/services`.
 #[must_use]
 pub fn default_root() -> Option<PathBuf> {
@@ -314,7 +378,7 @@ pub fn list(
         "services": rows,
         "unreadable": unreadable
             .iter()
-            .map(|(unit, error)| json!({"unit": unit, "error": error}))
+            .map(|(unit, error)| json!({"unit": unit, "error": error.local()}))
             .collect::<Vec<_>>(),
     });
     Ok((document, text))
@@ -384,7 +448,7 @@ pub fn refresh(
     }
     report.document["unreadable"] = json!(unreadable
         .iter()
-        .map(|(unit, error)| json!({"unit": unit, "error": error}))
+        .map(|(unit, error)| json!({"unit": unit, "error": error.local()}))
         .collect::<Vec<_>>());
     Ok(report)
 }

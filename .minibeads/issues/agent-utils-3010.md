@@ -64,6 +64,15 @@ keeps its entry's reason or error, so a skip reads
 `skipped: needs-daemon-reload: ...` or `skipped: the unit is inactive,
 not active`.
 
+A reason has two audiences. The local report and refresh
+`report.json` keep the full diagnostic. Notify gets a summary from
+the producer, never a scrubbed copy: a definition difference names
+the differing keys only, and no `sh -c` script, raw parse value,
+`systemd-run` output, or gardening config error reaches an agent.
+The verdict is at most 8192 bytes and the unit field at most 2048
+bytes, each with a truncation marker, so a large pin or many causes
+cannot make notify fail with `E2BIG`.
+
 Exit codes do not change. A skip or inactive unit does not fail an
 otherwise successful run, and a real refresh or global failure still
 exits 1, 4, or 75 as documented, now with the unit and reason printed.
@@ -80,7 +89,12 @@ cell to update.
   exits 0, and each `run-failed` names the global binary and its reason
   without blaming the skipped units.
 - A rolled-back refresh, a downgrade refusal, and a skipped unknown
-  unit alert by unit name and reason, with no blank unit.
+  unit alert by unit name and reason, with no blank unit. Unreadable,
+  unknown-gardening, and rollback-failed alerts are covered too.
+- A synthetic sentinel in an unreadable script and a transient
+  environment difference reaches no notify environment. The local
+  report on disk keeps the difference, and many causes bound both
+  notify fields with the truncation marker.
 - Help and the services guide, which the embedded guide links to, state
   the named-alert contract.
 
@@ -93,4 +107,5 @@ fixtures use generic names only.
 Resolution: turnover collects each named failure cause and alerts each
 affected registry with its units and reasons. Skip and pin verdicts keep
 their reasons, and an interrupted refresh records why its first unit was
-not attempted. Exit codes are unchanged.
+not attempted. Notify summaries carry no raw unit values and are
+bounded, while local reports keep full detail. Exit codes are unchanged.

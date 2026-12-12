@@ -7,6 +7,8 @@
 
 use std::fmt::Write as _;
 
+use super::ReportedError;
+
 /// One `Key=Value` line, in file order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Assignment {
@@ -104,13 +106,16 @@ impl UnitText {
 
     /// The `Environment=` variables in effect, in order, a later assignment of a name replacing
     /// an earlier one. Values are unquoted; `%` specifiers are left as written.
-    pub fn environment(&self) -> Result<Vec<(String, String)>, String> {
+    pub fn environment(&self) -> Result<Vec<(String, String)>, ReportedError> {
         let mut variables: Vec<(String, String)> = Vec::new();
         for value in self.effective("Service", "Environment") {
             for word in split_words(value)? {
-                let (name, value) = word
-                    .split_once('=')
-                    .ok_or_else(|| format!("Environment word {word:?} has no ="))?;
+                let (name, value) = word.split_once('=').ok_or_else(|| {
+                    ReportedError::new(
+                        format!("Environment word {word:?} has no ="),
+                        "an Environment word has no = (value in the local report)".to_owned(),
+                    )
+                })?;
                 variables.retain(|(existing, _)| existing != name);
                 variables.push((name.to_owned(), value.to_owned()));
             }
@@ -130,7 +135,7 @@ pub struct ExecCommand {
 
 impl ExecCommand {
     /// Parse an `ExecStart=` value.
-    pub fn parse(value: &str) -> Result<Self, String> {
+    pub fn parse(value: &str) -> Result<Self, ReportedError> {
         let trimmed = value.trim_start();
         let prefix: String = trimmed
             .chars()
@@ -138,7 +143,7 @@ impl ExecCommand {
             .collect();
         let argv = split_words(&trimmed[prefix.len()..])?;
         if argv.is_empty() {
-            return Err("ExecStart= names no program".to_owned());
+            return Err("ExecStart= names no program".into());
         }
         Ok(Self { prefix, argv })
     }
@@ -159,7 +164,7 @@ impl ExecCommand {
 
 /// Split a unit-file value into words: white space separates them, and double or single quotes
 /// group them, with C-style backslash escapes.
-pub fn split_words(value: &str) -> Result<Vec<String>, String> {
+pub fn split_words(value: &str) -> Result<Vec<String>, ReportedError> {
     let mut words = Vec::new();
     let mut characters = value.chars().peekable();
     loop {
@@ -172,14 +177,24 @@ pub fn split_words(value: &str) -> Result<Vec<String>, String> {
             characters.next();
             loop {
                 match characters.next() {
-                    None => return Err(format!("unterminated quote in {value:?}")),
+                    None => {
+                        return Err(ReportedError::new(
+                            format!("unterminated quote in {value:?}"),
+                            "unterminated quote in a unit value (value in the local report)"
+                                .to_owned(),
+                        ))
+                    }
                     Some(c) if c == first => break,
                     Some('\\') => word.push(unescape(&mut characters, value)?),
                     Some(c) => word.push(c),
                 }
             }
             if characters.peek().is_some_and(|c| !c.is_whitespace()) {
-                return Err(format!("quoted word is followed by text in {value:?}"));
+                return Err(ReportedError::new(
+                    format!("quoted word is followed by text in {value:?}"),
+                    "a quoted word is followed by text in a unit value (value in the local report)"
+                        .to_owned(),
+                ));
             }
         } else {
             while let Some(c) = characters.next_if(|c| !c.is_whitespace()) {
@@ -197,15 +212,21 @@ pub fn split_words(value: &str) -> Result<Vec<String>, String> {
 fn unescape(
     characters: &mut std::iter::Peekable<std::str::Chars<'_>>,
     value: &str,
-) -> Result<char, String> {
+) -> Result<char, ReportedError> {
     match characters.next() {
         Some('n') => Ok('\n'),
         Some('t') => Ok('\t'),
         Some('r') => Ok('\r'),
         Some('s') => Ok(' '),
         Some(c @ ('\\' | '"' | '\'' | ' ')) => Ok(c),
-        Some(other) => Err(format!("unsupported escape \\{other} in {value:?}")),
-        None => Err(format!("trailing backslash in {value:?}")),
+        Some(other) => Err(ReportedError::new(
+            format!("unsupported escape \\{other} in {value:?}"),
+            format!("unsupported escape \\{other} in a unit value (value in the local report)"),
+        )),
+        None => Err(ReportedError::new(
+            format!("trailing backslash in {value:?}"),
+            "trailing backslash in a unit value (value in the local report)".to_owned(),
+        )),
     }
 }
 
@@ -298,12 +319,15 @@ impl SpecifierContext {
 
 /// Undo the `%%` escaping systemd applies when it writes a transient unit file. A lone `%`
 /// would be a specifier, which a transient definition never holds; it is refused.
-pub fn unescape_transient(value: &str) -> Result<String, String> {
+pub fn unescape_transient(value: &str) -> Result<String, ReportedError> {
     let mut text = String::with_capacity(value.len());
     let mut characters = value.chars();
     while let Some(character) = characters.next() {
         if character == '%' && characters.next() != Some('%') {
-            return Err(format!("specifier in transient unit text {value:?}"));
+            return Err(ReportedError::new(
+                format!("specifier in transient unit text {value:?}"),
+                "a specifier in transient unit text (value in the local report)".to_owned(),
+            ));
         }
         text.push(character);
     }

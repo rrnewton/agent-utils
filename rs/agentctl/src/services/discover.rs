@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::host::{Host, UnitState};
 use super::unit::{shell_words, ExecCommand, UnitText};
+use super::ReportedError;
 
 /// Which kind of long-running service a unit is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -257,7 +258,7 @@ pub fn read_service(
     tables: &dyn OptionTables,
     state: UnitState,
     registry: &Path,
-) -> Result<Option<Service>, String> {
+) -> Result<Option<Service>, ReportedError> {
     read_service_any(host, tables, state, Some(registry))
 }
 
@@ -269,7 +270,7 @@ pub fn read_service_any(
     tables: &dyn OptionTables,
     state: UnitState,
     registry: Option<&Path>,
-) -> Result<Option<Service>, String> {
+) -> Result<Option<Service>, ReportedError> {
     if !state.exec_start.contains("agentctl") {
         return Ok(None);
     }
@@ -418,7 +419,7 @@ pub fn read_service_any(
 type Located = (BinarySite, String, Vec<String>, Option<String>);
 
 /// Find the agentctl binary in a command, its arguments, and a script's redirection.
-fn locate(exec: &ExecCommand) -> Result<Option<Located>, String> {
+fn locate(exec: &ExecCommand) -> Result<Option<Located>, ReportedError> {
     let argv = &exec.argv;
     if is_agentctl_name(&argv[0]) {
         return Ok(Some((
@@ -441,7 +442,8 @@ fn locate(exec: &ExecCommand) -> Result<Option<Located>, String> {
         // A script that does not mention agentctl is not ours; one that does but cannot be read
         // safely is reported.
         Err(error) if script.contains("agentctl") => {
-            return Err(format!("its sh -c script cannot be read safely: {error}"))
+            // `shell_words` names only the syntax it refused, never the script.
+            return Err(format!("its sh -c script cannot be read safely: {error}").into());
         }
         Err(_) => return Ok(None),
     };
@@ -473,8 +475,10 @@ fn locate(exec: &ExecCommand) -> Result<Option<Located>, String> {
     // A script that goes on to run something else after the service is not ours to rewrite.
     for word in rest {
         if !word.operator || !word.text.contains('>') {
-            return Err(format!(
-                "its sh -c script runs more than the agentctl command: {script:?}"
+            return Err(ReportedError::new(
+                format!("its sh -c script runs more than the agentctl command: {script:?}"),
+                "its sh -c script runs more than the agentctl command (script in the local report)"
+                    .to_owned(),
             ));
         }
         log.get_or_insert_with(|| word.text.clone());
@@ -588,7 +592,7 @@ fn read_arguments(args: &[String], tables: &dyn OptionTables) -> Reading {
 }
 
 /// Units that run agentctl but could not be read, with the reason.
-pub type Unreadable = Vec<(String, String)>;
+pub type Unreadable = Vec<(String, ReportedError)>;
 
 /// Every service of `registry`, in unit-name order, and the units that look like agentctl
 /// services but could not be read.
