@@ -795,6 +795,13 @@ pub(crate) fn status_records(
     Ok((machines, records))
 }
 
+/// Machines, status records and the live-owned `(machine, slot)` set.
+pub(crate) type StatusRecordsWithLiveOwned = (
+    Vec<String>,
+    Vec<Value>,
+    std::collections::HashSet<(String, String)>,
+);
+
 /// [`status_records`] plus the slots D2 names exactly (#2790, Python
 /// `_live_owned_slots`): agent slots whose recorded owner is live and
 /// whose liveness command itself answered the bound rc 1 -- never a
@@ -803,11 +810,7 @@ pub(crate) fn status_records(
 pub(crate) fn status_records_with_live_owned(
     root: Option<&Path>,
     tolerate_hold_error: bool,
-) -> Result<(
-    Vec<String>,
-    Vec<Value>,
-    std::collections::HashSet<(String, String)>,
-)> {
+) -> Result<StatusRecordsWithLiveOwned> {
     let (cfg, _selected) = load_cfg(root, None)?;
     let config = crate::config_validate::load_config(root, None)?;
     let machines = discover_machines(&cfg.control)?;
@@ -1078,10 +1081,22 @@ fn nested_worktree_head(path: &Path) -> (Option<String>, Option<String>) {
     {
         return (None, None);
     }
-    let named = String::from_utf8_lossy(&raw[b"gitdir: ".len()..])
-        .trim()
-        .to_string();
-    let mut admin = std::path::PathBuf::from(named);
+    // The administrative path is bytes (#2790): a lossy decode loses
+    // the HEAD of a non-UTF8 nested worktree. Python strips the raw
+    // line's ASCII whitespace, as here.
+    let named = &raw[b"gitdir: ".len()..];
+    let start = named
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(named.len());
+    let end = named
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |index| index + 1);
+    let mut admin = {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&named[start..end]))
+    };
     if !admin.is_absolute() {
         admin = path.join(admin);
     }
@@ -1167,7 +1182,7 @@ pub(crate) fn present_nested_registrations(
         rows.push(json!({
             "machine": machine,
             "slot": slot,
-            "path": path.to_string_lossy(),
+            "path": crate::transfer_write::python_path_text(path),
             "branch": branch,
             "head": head,
             "depth": 1 + ancestors,

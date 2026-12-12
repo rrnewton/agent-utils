@@ -440,11 +440,6 @@ fn network_operation(args: &[&str]) -> bool {
     )
 }
 
-/// Run one Git command, waiting out credential pacing on network commands.
-fn git_run_paced(repo: &Path, args: &[&str], dev_null_dir: bool) -> Result<GitOutput> {
-    git_run_paced_ssh(repo, args, dev_null_dir, None)
-}
-
 fn git_run_paced_ssh(
     repo: &Path,
     args: &[&str],

@@ -123,12 +123,11 @@ fn cgroup_in_slot_box(cgroup_path: &str, slot_type: &str, slot: &str) -> bool {
         .any(|component| component == own || component.ends_with(&format!("-{own}")))
 }
 
-/// One path's bytes as the Python CLI prints them (#2790): valid UTF-8
-/// as itself, each other byte as its `\udcXX` surrogateescape, which is
-/// what Python's backslashreplace stderr emits. A `String` error cannot
-/// carry the raw bytes, so this is the byte-preserving rendering the
-/// codebase's error type allows.
-fn python_bytes_text(bytes: &[u8]) -> String {
+/// One path's bytes as the Python CLI renders them (#2790, Python
+/// `_byte_escaped_text`): valid UTF-8 as itself, each other byte as
+/// literal `\udcXX` text, so shown and persisted prose is valid JSON
+/// in both editions while the path itself stays bytes.
+pub(crate) fn python_bytes_text(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut rest = bytes;
     loop {
@@ -147,7 +146,7 @@ fn python_bytes_text(bytes: &[u8]) -> String {
     }
 }
 
-fn python_path_text(path: &Path) -> String {
+pub(crate) fn python_path_text(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt as _;
     python_bytes_text(path.as_os_str().as_bytes())
 }
@@ -709,7 +708,7 @@ fn rebind_open_on_mount(
         .map_err(|error| {
             format!(
                 "cannot inspect {}: {}; {REBIND_CLEAN_SUFFIX}",
-                python_path_text(&shown),
+                python_path_text(shown),
                 python_os_error(&error, None)
             )
         })?
@@ -717,13 +716,13 @@ fn rebind_open_on_mount(
     let mount = crate::audit_state::fd_mount_id(file.as_raw_fd()).ok_or_else(|| {
         format!(
             "cannot determine mount identity for {}: mnt_id is absent; {REBIND_CLEAN_SUFFIX}",
-            python_path_text(&shown)
+            python_path_text(shown)
         )
     })?;
     if (dev, mount) != base {
         return Err(format!(
             "refusing to act through {}: it is on another mount; {REBIND_CLEAN_SUFFIX}",
-            python_path_text(&shown)
+            python_path_text(shown)
         ));
     }
     Ok(file)

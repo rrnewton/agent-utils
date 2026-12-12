@@ -733,3 +733,104 @@ def test_rust_nested_rows_are_structural_and_classified(tmp_path: Path) -> None:
     )
     assert held.returncode == 0, held.stderr
     assert "hold: 7 nested registrations (3 present, 1 absent, 3 not a directory)" in held.stderr
+
+
+def test_status_probes_liveness_once_per_live_slot(tmp_path: Path) -> None:
+    """#2790 review: the bound rc 1 travels with the cached answer, so
+    nested rows never re-probe the liveness command serially."""
+
+    project, _repository, _trees = _live_host(tmp_path)
+    (project / "liveness.py").write_text(
+        "import os, pathlib, sys\n"
+        "root = pathlib.Path(os.environ['WRKSLOTS_PROJECT_ROOT'])\n"
+        "with (root / 'liveness-calls').open('a') as handle:\n"
+        "    handle.write(sys.argv[1] + '\\n')\n"
+        "print(f'alive agent={sys.argv[1]} rc=1')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    rows, _kinds, row = _status_rows_and_kinds(project)
+    assert len(rows) == 3 and row["liveness_state"] == "alive"
+    assert (project / "liveness-calls").read_text(encoding="utf-8") == "codex-1\n"
+
+
+def test_event_writer_refuses_lone_surrogates(tmp_path: Path) -> None:
+    """#2790 review: a lone surrogate is never legitimate JSON, so no
+    event carrying one is appended, wherever in the payload it hides."""
+
+    (tmp_path / "events").mkdir()
+    writer = wrkslots_cli._EventWriter(
+        directory=tmp_path / "events", machine="testhost", sequence=0,
+        previous_sha256="0" * 64,
+    )
+    with pytest.raises(wrkslots_cli.StateError, match="lone surrogate"):
+        writer.append("probe", {"evidence": {"detail": ["lane-\udcff"]}})
+    assert writer.sequence == 0
+    assert list((tmp_path / "events").iterdir()) == []
+    # Ordinary non-ASCII, astral characters included, still appends.
+    event = writer.append("probe", {"detail": "café \U0001f600"})
+    assert event["sequence"] == 1
+
+
+def test_non_utf8_nested_worktree_crosses_editions(tmp_path: Path) -> None:
+    """#2790 review: a present ``lane-\\xff`` is a row in both editions
+    (byte-escaped, strict JSON), and each edition's transfer event is
+    readable by the other."""
+
+    from wrkslots.tests.rust_binary import rust_wrkslotsd
+
+    project, repository, trees = _live_host(tmp_path)
+    tree = trees["x"].parent / os.fsdecode(b"lane-\xff")
+    git(repository, "worktree", "add", "-q", "-b", "lane/nonutf8", str(tree), "HEAD")
+    shown = f"{trees['x'].parent}/lane-\\udcff"
+    env = {**os.environ, "WRKSLOTSD_FIXTURE_WRITER": "1"}
+
+    def check_status(result: subprocess.CompletedProcess[str]) -> None:
+        assert result.returncode == 0, result.stderr
+        # Strict JSON: the escape is literal text, never a lone surrogate.
+        assert "lane-\\\\udcff" in result.stdout
+        status = cast(dict[str, object], json.loads(result.stdout))
+        (row,) = [item for item in _items(status, "active") if item["slot"] == "slot01"]
+        nested = cast(list[dict[str, object]], row["nested_worktrees"])
+        (found,) = [item for item in nested if item["path"] == shown]
+        assert found == {"path": shown, "branch": "lane/nonutf8", "head": None, "depth": 1}
+        assert len(nested) == 4
+        assert [
+            item["kind"]
+            for item in _items(status, "registry_storage_inconsistencies")
+            if item["slot"] == "slot01"
+        ] == ["nested-registration-absent"]
+
+    def rust(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(rust_wrkslotsd()), *args],
+            capture_output=True, text=True, check=False, timeout=900, env=env,
+        )
+
+    check_status(command(project, "status", "--format", "json"))
+    check_status(rust("status-text", "--root", str(project), "--format", "json"))
+    # A Python rename persists the census detail; Rust replays that chain.
+    mark_recorded_owner_dead(project, "slot01")
+    renamed = command(
+        project, "transfer-owner", "slot01", "--agent", "codex-1",
+        "--to-agent", "coord-host", "--owner-pid", str(os.getpid()),
+        "--expected-generation", "1",
+    )
+    assert renamed.returncode == 0, renamed.stderr
+    assert "lane-\\udcff" in renamed.stderr
+    events = b"".join(
+        path.read_bytes()
+        for path in sorted((project / "worktrees" / "EVENTS.testhost").glob("*.json"))
+    )
+    assert b"lane-\\\\udcff" in events
+    assert b"lane-\\udcff" not in events
+    check_status(rust("status-text", "--root", str(project), "--format", "json"))
+    # And a Rust rename's event is readable by Python.
+    mark_recorded_owner_dead(project, "slot01")
+    back = rust(
+        "transfer-owner", "slot01", "--agent", "coord-host",
+        "--owner-pid", str(os.getpid()), "--expected-generation", "2",
+        "--root", str(project), "--to-agent", "coord-next",
+    )
+    assert back.returncode == 0, back.stderr
+    check_status(command(project, "status", "--format", "json"))

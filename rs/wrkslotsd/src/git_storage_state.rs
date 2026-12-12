@@ -61,6 +61,12 @@ fn note(
 }
 
 pub(crate) fn git_run(repository: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_run_bytes(repository, args)?).into_owned())
+}
+
+/// [`git_run`] keeping stdout bytes (#2790): Git reports worktree paths
+/// as bytes, and a lossy decode makes a present non-UTF8 tree read absent.
+fn git_run_bytes(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command.args([
         "--no-replace-objects",
@@ -104,7 +110,7 @@ pub(crate) fn git_run(repository: &Path, args: &[&str]) -> Result<String> {
             suffix
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 fn is_sha(value: &str) -> bool {
@@ -136,11 +142,13 @@ fn git_common_directory(repository: &Path) -> Result<PathBuf> {
 }
 
 fn git_listed_worktrees(repository: &Path) -> Result<BTreeSet<PathBuf>> {
-    let stdout = git_run(repository, &["worktree", "list", "--porcelain"])?;
+    use std::os::unix::ffi::OsStrExt as _;
+    let stdout = git_run_bytes(repository, &["worktree", "list", "--porcelain"])?;
     let mut paths = BTreeSet::new();
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("worktree ") {
-            paths.insert(PathBuf::from(rest));
+    for line in stdout.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(rest) = line.strip_prefix(b"worktree ") {
+            paths.insert(PathBuf::from(std::ffi::OsStr::from_bytes(rest)));
         }
     }
     Ok(paths)
@@ -558,10 +566,10 @@ fn parse_storage_git_inner(
             let relative = registered_path
                 .strip_prefix(managed_root_path)
                 .unwrap_or(Path::new(""));
-            let slot = relative
-                .components()
-                .next()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned());
+            let slot = relative.components().next().map(|part| {
+                use std::os::unix::ffi::OsStrExt as _;
+                crate::transfer_write::python_bytes_text(part.as_os_str().as_bytes())
+            });
             let matched_machine = slot.as_ref().and_then(|slot_name| {
                 record_by_identity.get(&(
                     slot_type.clone(),
@@ -576,12 +584,12 @@ fn parse_storage_git_inner(
             let remedy = if slot_type == "validate" {
                 format!(
                     "inspect 'git -C {} worktree list --porcelain'; for a present ownerless validation checkout preserve and inspect it; destructive recovery is disabled because the checkout and Git administration cannot both be fenced against same-UID replacement; use import-existing only for a demonstrably live owner, and repair a missing stale registration before reusing any overlapping path",
-                    source.display()
+                    crate::transfer_write::python_path_text(source)
                 )
             } else {
                 format!(
                     "inspect 'git -C {} worktree list --porcelain'; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N', move it out of the slot with 'git worktree move', or remove the stale Git registration before reusing any overlapping path",
-                    source.display()
+                    crate::transfer_write::python_path_text(source)
                 )
             };
             let mut finding = note(
@@ -593,9 +601,9 @@ fn parse_storage_git_inner(
                 None,
                 format!(
                     "source repository {} (Git common directory {}) registers {} inside the managed {slot_type} root, but no active checkout row for that repository names it",
-                    source.display(),
-                    common.display(),
-                    registered_path.display()
+                    crate::transfer_write::python_path_text(source),
+                    crate::transfer_write::python_path_text(common),
+                    crate::transfer_write::python_path_text(registered_path)
                 ),
                 remedy,
             );

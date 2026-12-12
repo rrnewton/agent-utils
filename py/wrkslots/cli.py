@@ -2345,6 +2345,24 @@ class _AbsentAgentBranchWitness:
     head: str | None
 
 
+def _byte_escaped_text(value: str) -> str:
+    """``value`` with each lone surrogate as literal ``\\udcXX`` text (#2790).
+
+    Text Git decodes path bytes with ``surrogateescape``, so a non-UTF8
+    name round-trips structurally; anything shown or persisted renders
+    the byte this way instead -- valid JSON in both editions, and the
+    spelling Python's backslashreplace stderr already used. Valid text,
+    astral characters included, is unchanged.
+    """
+
+    if not any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        return value
+    return "".join(
+        f"\\u{ord(char):04x}" if 0xD800 <= ord(char) <= 0xDFFF else char
+        for char in value
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class StorageInconsistency:
     """One typed disagreement between durable slot state and physical storage."""
@@ -2490,12 +2508,21 @@ class _LivenessAnswer:
 
     ``unregistered`` is true only for exit status 2 whose whole output is the
     one bound line saying the authority has no record of the agent at all
-    (``_bound_unregistered_verdict``).
+    (``_bound_unregistered_verdict``). ``bound_rc1`` is true only when the
+    registered command itself answered the one bound rc-1 line (#2790):
+    never re-anchor evidence, a batch authority or a validation run. It
+    is provenance, not part of the answer, so it takes no part in equality.
+    Unpacking yields the ``(state, detail)`` pair callers always read.
     """
 
     state: str
     detail: str
     unregistered: bool = False
+    bound_rc1: bool = dataclasses.field(default=False, compare=False)
+
+    def __iter__(self) -> Iterator[str]:
+        yield self.state
+        yield self.detail
 
 
 @dataclasses.dataclass(frozen=True)
@@ -13276,6 +13303,32 @@ def _chain_tip(config: Config, machine: str) -> tuple[int, str | None]:
     )
 
 
+def _assert_no_lone_surrogates(value: object, where: str) -> None:
+    """Refuse a lone surrogate anywhere in an event (#2790).
+
+    Text Git's ``surrogateescape`` can carry non-UTF8 bytes (a path, a
+    commit subject, a ref or remote name) into evidence a caller forgot
+    to byte-escape. A lone surrogate is never legitimate JSON and the
+    Rust replay refuses it, so appending one would wedge the registry:
+    fail closed, naming the field, before anything is written.
+    """
+
+    if isinstance(value, str):
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            raise StateError(
+                f"refusing to append an event whose {where} holds a lone "
+                "surrogate (a non-UTF8 byte that was not byte-escaped); "
+                "nothing was written"
+            )
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _assert_no_lone_surrogates(key, where)
+            _assert_no_lone_surrogates(item, f"{where}.{_byte_escaped_text(str(key))}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _assert_no_lone_surrogates(item, f"{where}[{index}]")
+
+
 @dataclasses.dataclass
 class _EventWriter:
     directory: Path
@@ -13284,6 +13337,8 @@ class _EventWriter:
     previous_sha256: str
 
     def append(self, kind: str, payload: Mapping[str, object]) -> dict[str, object]:
+        _assert_no_lone_surrogates(kind, "kind")
+        _assert_no_lone_surrogates(payload, "payload")
         self.sequence += 1
         core: dict[str, object] = {
             "schema": EVENT_SCHEMA,
@@ -18821,10 +18876,14 @@ def _registry_storage_inconsistencies(
             note(
                 "git-registration-without-row",
                 "row" if matched_record is not None else "directory",
-                f"source repository {source} (Git common directory {common}) registers "
-                f"{registered_path} inside the managed {slot_type} root, but no active "
-                "checkout row for that repository names it",
-                (
+                # Byte-escaped (#2790): the path itself stays structural
+                # in registered_path; the prose is shown and persisted.
+                _byte_escaped_text(
+                    f"source repository {source} (Git common directory {common}) registers "
+                    f"{registered_path} inside the managed {slot_type} root, but no active "
+                    "checkout row for that repository names it"
+                ),
+                _byte_escaped_text(
                     f"inspect 'git -C {source} worktree list --porcelain'; for a present "
                     "ownerless validation checkout preserve and inspect it; destructive "
                     "recovery is disabled because the checkout and Git administration "
@@ -18838,7 +18897,7 @@ def _registry_storage_inconsistencies(
                     "slot with 'git worktree move', or remove the stale Git registration "
                     "before reusing any overlapping path"
                 ),
-                slot=slot,
+                slot=None if slot is None else _byte_escaped_text(slot),
                 slot_type=slot_type,
                 machine=None if matched_record is None else matched_record.machine,
                 registered_path=registered_path,
@@ -24833,6 +24892,7 @@ def _run_within_item_budget(
     input_text: str | None = None,
     timeout_refusal: Refusal | None = None,
     errors: str | None = None,
+    encoding: str | None = None,
     cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``command`` as subprocess.run would, for at most ``seconds``.
@@ -24853,6 +24913,7 @@ def _run_within_item_budget(
         stderr=subprocess.PIPE,
         text=True,
         errors=errors,
+        encoding=encoding,
         env=_spawn_env(env),
         start_new_session=True,
         cwd=cwd,
@@ -27185,8 +27246,11 @@ class _GitVcs:
                     completed = subprocess.run(
                         command,
                         text=True,
-                        # Git reports path bytes (#2790): a non-UTF8
-                        # worktree name round-trips, never crashes a read.
+                        # Git reports path bytes (#2790): pinned UTF-8,
+                        # so the locale never re-decodes a valid name, and
+                        # surrogateescape, so a non-UTF8 worktree name
+                        # round-trips instead of crashing a read.
+                        encoding="utf-8",
                         errors="surrogateescape",
                         capture_output=True,
                         check=False,
@@ -27201,6 +27265,7 @@ class _GitVcs:
                         env=env,
                         input_text=input_text,
                         timeout_refusal=expired,
+                        encoding="utf-8",
                         errors="surrogateescape",
                     )
             except OSError as exc:
@@ -34231,7 +34296,7 @@ def _registered_liveness_states(
     records: Sequence[ActiveRecord],
     *,
     deadline: float | None = None,
-) -> dict[tuple[str, str, int], tuple[str, str]]:
+) -> dict[tuple[str, str, int], _LivenessAnswer]:
     """Read liveness once when a typed batch authority is configured.
 
     A broken batch is one broken observation, not permission to fall back to a
@@ -34258,7 +34323,7 @@ def _registered_liveness_states(
             ) as pool:
                 probed = list(
                     pool.map(
-                        lambda record: _registered_liveness_state(config, record),
+                        lambda record: _registered_liveness_answer(config, record),
                         records,
                     )
                 )
@@ -34266,12 +34331,12 @@ def _registered_liveness_states(
                 (record.machine, record.slot, record.generation): answer
                 for record, answer in zip(records, probed, strict=True)
             }
-        answers: dict[tuple[str, str, int], tuple[str, str]] = {}
+        answers: dict[tuple[str, str, int], _LivenessAnswer] = {}
         for record in records:
             if deadline is not None:
                 _check_scan_deadline(deadline)
             answers[(record.machine, record.slot, record.generation)] = (
-                _registered_liveness_state(config, record)
+                _registered_liveness_answer(config, record)
             )
         return answers
     request = _liveness_batch_request(config, records)
@@ -34312,15 +34377,18 @@ def _registered_liveness_states(
         )
         return {
             (record.machine, record.slot, record.generation):
-            ("unverifiable", detail)
+            _LivenessAnswer("unverifiable", detail)
             for record in records
         }
-    result: dict[tuple[str, str, int], tuple[str, str]] = {}
+    result: dict[tuple[str, str, int], _LivenessAnswer] = {}
     subjects = _as_list(request["subjects"], "batch subjects")
     for record, value in zip(records, subjects, strict=True):
         subject = _as_mapping(value, "batch subject")
         subject_id = _as_str(subject["subject_id"], "batch subject.subject_id")
-        result[(record.machine, record.slot, record.generation)] = parsed[subject_id]
+        # A batch authority is never the command's bound rc 1 (#2790).
+        result[(record.machine, record.slot, record.generation)] = _LivenessAnswer(
+            *parsed[subject_id]
+        )
     return result
 
 
@@ -34522,7 +34590,7 @@ def _registered_liveness_answer_raw(config: Config, record: ActiveRecord) -> _Li
     if completed.returncode == 1:
         verdict = _bound_alive_verdict(completed.stdout, completed.stderr, record.agent)
         if verdict is not None:
-            return _LivenessAnswer("alive", verdict)
+            return _LivenessAnswer("alive", verdict, bound_rc1=True)
         return _LivenessAnswer(
             "unverifiable",
             "registered liveness command exited 1 without a single output line "
@@ -35436,14 +35504,19 @@ def _owner_liveness_states(
     records: Sequence[ActiveRecord],
     *,
     deadline: float | None = None,
-) -> dict[tuple[str, str, int], tuple[str, str]]:
+) -> dict[tuple[str, str, int], _LivenessAnswer]:
     """Ask each row's liveness authority: the run for validation rows,
     the registered liveness command for agent rows."""
 
     validation = [record for record in records if record.slot_type == "validate"]
     agents = [record for record in records if record.slot_type != "validate"]
     result = _registered_liveness_states(config, agents, deadline=deadline)
-    result.update(_validation_run_liveness_states(config, validation))
+    result.update(
+        {
+            key: _LivenessAnswer(*answer)
+            for key, answer in _validation_run_liveness_states(config, validation).items()
+        }
+    )
     return result
 
 
@@ -54807,7 +54880,7 @@ def _present_nested_registrations(
             {
                 "machine": item.machine,
                 "slot": item.slot,
-                "path": str(registered),
+                "path": _byte_escaped_text(str(registered)),
                 "branch": branch,
                 "head": head,
                 "depth": 1 + ancestors,
@@ -54821,12 +54894,13 @@ def _live_owned_slots(
 ) -> set[tuple[str | None, str | None]]:
     """Agent slots D2 names exactly (#2790): recorded owner alive, bound rc 1.
 
-    The cached authority answer is only a prefilter. A validation run is
-    not an agent slot, a batch authority is a different protocol (the
-    Rust edition reports it unverifiable), and re-anchor evidence is not
-    the liveness command answering: each candidate is confirmed with the
-    raw registered command, whose ``alive`` is exactly the one bound
-    rc-1 line. Heartbeat expiry is diagnosis only and changes nothing.
+    One probe decides it: the cached authority answer carries
+    ``bound_rc1``, true only for the registered command's one bound
+    rc-1 line, so a validation run, a batch authority (a different
+    protocol; the Rust edition reports it unverifiable) and re-anchor
+    evidence never count. Heartbeat expiry changes nothing. A batch
+    authority returns at once, so its one invocation still covers
+    every row the caller asks about, never a live subset first.
     """
 
     if config.liveness_batch_command is not None:
@@ -54843,8 +54917,7 @@ def _live_owned_slots(
     return {
         (record.machine, record.slot)
         for record in records
-        if liveness[(record.machine, record.slot, record.generation)][0] == "alive"
-        and _registered_liveness_answer_raw(config, record).state == "alive"
+        if liveness[(record.machine, record.slot, record.generation)].bound_rc1
     }
 
 def _format_nested_row(row: Mapping[str, object]) -> str:
@@ -73549,7 +73622,7 @@ def _audit_record(
     vcs: _GitVcs | None = None,
     process_census: _ProcessPathCensus | None = None,
     process_census_error: str | None = None,
-    registered_liveness: tuple[str, str] | None = None,
+    registered_liveness: tuple[str, str] | _LivenessAnswer | None = None,
     cache_measurement: _AuditCacheMeasurement | None = None,
     holds: Mapping[tuple[str, str], dict[str, object] | None] | None = None,
     owner_releases: Mapping[tuple[str, int], _OwnerRelease] | None = None,
@@ -75769,7 +75842,7 @@ def _status_record(
     tolerate_hold_error: bool = False,
     storage_inconsistencies: Sequence[StorageInconsistency] = (),
     owner_release: tuple[_OwnerRelease, str | None] | None = None,
-    liveness: tuple[str, str] | None = None,
+    liveness: tuple[str, str] | _LivenessAnswer | None = None,
 ) -> dict[str, object]:
     process_state, process_detail, evidence_source = _process_state_with_evidence(
         record.owner
@@ -76127,7 +76200,7 @@ class _PhasedReadCache:
     )
     drift: dict[str, list[dict[str, object]]] = dataclasses.field(default_factory=dict)
     image_locks: dict[str, list[dict[str, object]]] = dataclasses.field(default_factory=dict)
-    liveness: dict[tuple[str, str, int, str], tuple[str, str]] = dataclasses.field(
+    liveness: dict[tuple[str, str, int, str], _LivenessAnswer] = dataclasses.field(
         default_factory=dict
     )
     # The two submodule walks, keyed like the storage census (#2468): a
@@ -76183,7 +76256,7 @@ class _PhasedReadCache:
 
     def owner_liveness(
         self, config: Config, records: Sequence[ActiveRecord]
-    ) -> dict[tuple[str, str, int], tuple[str, str]]:
+    ) -> dict[tuple[str, str, int], _LivenessAnswer]:
         keyed = {
             (record.machine, record.slot, record.generation, _record_sha256(record)): record
             for record in records
