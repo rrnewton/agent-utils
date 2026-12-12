@@ -2918,7 +2918,7 @@ fn segment_shape(words: &[&Word], before_paren: bool, redirect_at: Option<usize>
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CasePhase {
-    /// `case x` seen, `in` not yet.
+    /// `case x` seen, before `in`.
     Header,
     /// Patterns are data: keywords, `|` alternation and the closing
     /// `)` there open and close nothing.
