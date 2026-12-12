@@ -122,9 +122,11 @@ yourself with `agentctl chat open-thread --agent NAME --text "<the
 owner's own words>"` (see the agentctl-chat skill). The bridge tells you
 once that the owner is talking to that agent directly; catch up any time
 with `agentctl read NAME` or `agentctl chat thread`. An agent has at
-most one live direct thread: the open ends its other direct threads,
-and the command's JSON names them as `replaced_threads` — tell the
-owner which thread moved. If you cannot open
+most one live direct thread, and your agent-run open never displaces
+one: it refuses while a binding is active, listing it and the exact
+`chat unbind` command. End a binding only if the user asked you to end
+it or move the conversation, then open again; otherwise tell the owner
+which thread already holds the agent. If you cannot open
 the thread, reply with the exact `!@NAME <text>` line for the owner to
 paste.
 

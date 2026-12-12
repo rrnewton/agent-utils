@@ -1,13 +1,14 @@
 ---
 title: 'agentctl-bind-guard: an agent-run bind refuses when the agent already has an active chat binding'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - agentctl
 - chat
 created_at: 2026-12-05T16:56:02-05:00
-updated_at: 2026-12-05T16:56:02-05:00
+updated_at: 2026-12-11T23:36:44-08:00
+closed_at: 2026-12-11T23:36:44-08:00
 ---
 
 # Description
@@ -57,3 +58,15 @@ Cleanup of bindings that already exist is the owner's call: this change ships th
 Related: #2744 agentctl-chat-binding-follows-token-not-name proposes the same token-follow choice and a coordinator unbind command; this issue's `chat unbind` is that command, and its token resolution at admission is that issue's follow option. The no-silent-stall notice work in #2744 remains separate, in its own scope.
 
 A grep for the bindings file and record names under `py/` on main returned no matches, so no Python-edition mirror of the binding record appears necessary; that is UNVERIFIED beyond the grep and is rechecked when the change is written.
+
+[spacecraft-preview] Delivered with #2818 agentctl-rename-binding-guard, adapted to what
+landed first. #2713 agentctl-chat-one-thread-per-agent means an owner's open already ends
+the agent's other direct threads, so the `!@NAME` acknowledgement names the threads this
+open replaced rather than other still-active bindings, and a restricted caller is refused
+before replacement could displace anything (former generation tokens included). Scoped
+`!who` keeps the binding's stored name and token, so a vanished or name-reused thread
+answers bound-missing instead of widening to the global chart. Notices are stored with the
+interim lead and posted as `[agentctl chat bridge] NOTICE` by the central bang flush.
+Python recheck: the Python edition has no chat binding path, but its rename is interactive
+core, so the rename guard is mirrored there (see #2818); the chat commands stay Rust-only.
+Unverified: no live bridge or registry was touched; tests use scratch state only.

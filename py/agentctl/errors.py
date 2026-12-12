@@ -55,6 +55,12 @@ class AgentDeliveryError(AgentCtlError):
     exit_code = EXIT_BUSY
 
 
+class AgentRefused(AgentDeliveryError):
+    """A guard refused the command before anything changed (exit 1,
+    not busy: retrying unchanged refuses again)."""
+    exit_code = 1
+
+
 class InputExpectationFailed(HerdrUnavailable):
     """Herdr refused input because the pane no longer held the expected terminal; nothing was written."""
 

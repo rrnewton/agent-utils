@@ -1341,6 +1341,7 @@ fn list_order_matches_tab_order_under_the_owner_policy() {
             parent_notified: true,
             replaced_by: None,
             replaced_notice_body: None,
+            opened_by: None,
         }
     };
     state

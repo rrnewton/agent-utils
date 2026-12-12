@@ -6451,6 +6451,138 @@ pub struct RelayDispatch {
     pub receipt_posted: bool,
 }
 
+/// Who may bind a second thread to one agent (#2839
+/// agentctl-bind-guard): the policy [`BridgeState::open_bound_thread`]
+/// checks under the state lock before it posts anything. Only a
+/// caller positively proved to be the owner's own path binds without
+/// restriction; every other caller is refused while the agent already
+/// has an active binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenBindPolicy {
+    /// Bind even when the agent already has an active binding.
+    pub allow_existing: bool,
+    /// The `opened_by` label recorded on the new binding.
+    pub opened_by: Option<String>,
+}
+
+/// What a rename does with the agent's active bindings (#2818
+/// agentctl-rename-binding-guard).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenameBindingsAction {
+    /// Carry each binding to the new name, same token and thread.
+    Move,
+    /// End each binding with reason `renamed`.
+    End,
+}
+
+impl RenameBindingsAction {
+    /// The journal spelling of the action.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::End => "end",
+        }
+    }
+
+    /// The action a journal spelling names, when it names one.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "move" => Some(Self::Move),
+            "end" => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `binding` belongs to the agent `agent_name` with generation
+/// `tokens` (current plus former, #2713 replacement uses the same set):
+/// a token match catches a binding left under a pre-rename name or a
+/// revived generation, a name match catches a name-reused binding.
+#[must_use]
+pub fn binding_matches(binding: &bang::ThreadBinding, agent_name: &str, tokens: &[String]) -> bool {
+    binding.agent_name == agent_name
+        || (!binding.agent_token.is_empty() && tokens.contains(&binding.agent_token))
+}
+
+/// The active bindings in `bindings` that belong to the agent
+/// `agent_name`/`tokens` ([`binding_matches`]).
+#[must_use]
+pub fn blocking_bindings(
+    bindings: &[bang::ThreadBinding],
+    agent_name: &str,
+    tokens: &[String],
+) -> Vec<bang::ThreadBinding> {
+    bindings
+        .iter()
+        .filter(|binding| binding.is_active() && binding_matches(binding, agent_name, tokens))
+        .cloned()
+        .collect()
+}
+
+/// The refusal a restricted bind returns (#2839 agentctl-bind-guard):
+/// every blocking binding with its exact unbind command, and the
+/// owner's reminder to end one only when the user asked.
+#[must_use]
+pub fn bind_refusal(
+    agent_name: &str,
+    blocking: &[bang::ThreadBinding],
+    state_root: &Path,
+) -> String {
+    let count = blocking.len();
+    let noun = if count == 1 { "binding" } else { "bindings" };
+    let mut text = format!(
+        "chat open-thread refused: agent '{agent_name}' already has {count} active \
+         chat {noun}:"
+    );
+    for binding in blocking {
+        text.push_str(&format!(
+            "\n  thread {} (channel {}), opened {}, opened_by: {}, root {}\n    \
+             end it with: agentctl chat unbind --bridge-state {} --thread {}",
+            binding.thread_id,
+            binding.channel_id,
+            rfc3339_from_millis(binding.opened_at_millis),
+            binding.opened_by.as_deref().unwrap_or("not recorded"),
+            binding.root_message_id,
+            state_root.display(),
+            binding.thread_id,
+        ));
+    }
+    text.push_str(&format!(
+        "\nBinding another thread would move {agent_name}'s chat conversation off the \
+         thread(s) above.\nEnd a binding only if the user has asked you to end it. Then run \
+         this open-thread command again.\nCheck {agent_name}'s bindings at any time with: \
+         agentctl chat bindings {agent_name} --bridge-state {}",
+        state_root.display(),
+    ));
+    text
+}
+
+/// The agent a bound thread's messages go to (#2818
+/// agentctl-rename-binding-guard): the registry agent answering to
+/// the binding's generation token, under its current name. A binding
+/// whose token no live record answers to routes nowhere here — the
+/// caller falls back to the bridge target and the dead-binding sweep
+/// ends the binding — so a thread is never delivered to whoever now
+/// holds the stored name. With no snapshot agents the stored name
+/// stands, as before token resolution existed.
+#[must_use]
+pub(crate) fn resolve_bound_target(
+    binding: &bang::ThreadBinding,
+    agents: &[bang::BangAgent],
+) -> Option<(String, String)> {
+    if agents.is_empty() || binding.agent_token.is_empty() {
+        return Some((binding.agent_name.clone(), binding.agent_token.clone()));
+    }
+    agents
+        .iter()
+        .find(|agent| {
+            agent.token == binding.agent_token || agent.former_tokens.contains(&binding.agent_token)
+        })
+        .map(|agent| (agent.name.clone(), agent.token.clone()))
+}
+
 /// What [`BridgeState::open_bound_thread`] opened (#1334 chat-thread-bind).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenedBoundThread {
@@ -10133,6 +10265,7 @@ impl BridgeState {
                     // bridge itself, never typed into a pane. With outbound off there is
                     // no way to answer, so the text falls through to ordinary admission.
                     let mut bound_target: Option<(String, String)> = None;
+                    let mut thread_binding: Option<bang::ThreadBinding> = None;
                     if self.config.outbound_enabled && permanent_owner {
                         if let Some(binding) = existing_bindings
                             .iter()
@@ -10146,9 +10279,21 @@ impl BridgeState {
                                             && eroot == &binding.root_message_id
                                     })
                             })
+                            .cloned()
                         {
-                            bound_target =
-                                Some((binding.agent_name.clone(), binding.agent_token.clone()));
+                            // Route by generation token, not the stored
+                            // name (#2818 agentctl-rename-binding-guard):
+                            // a renamed agent's thread follows it, and a
+                            // name-reused binding routes to the
+                            // coordinator until the sweep ends it.
+                            let agents = self
+                                .latency_registry
+                                .as_deref()
+                                .map(bang::snapshot)
+                                .map(|snapshot| snapshot.agents)
+                                .unwrap_or_default();
+                            bound_target = resolve_bound_target(&binding, &agents);
+                            thread_binding = Some(binding);
                         }
                     }
                     if self.config.outbound_enabled {
@@ -10320,16 +10465,34 @@ impl BridgeState {
                             // command can bind or end the thread. An
                             // ending earlier in the batch unscopes later
                             // answers even though merge has not run yet.
-                            let who_scope = bound_target
-                                .clone()
+                            // Scope is the binding's STORED name and token,
+                            // not the token-resolved routing target (#2818):
+                            // a vanished or name-reused binding routes to
+                            // the coordinator, but `!who` in its thread
+                            // must still answer bound-missing, never widen
+                            // to the global chart.
+                            let who_scope = thread_binding
+                                .as_ref()
                                 .filter(|_| !binding_endings.contains(&source.thread_id))
-                                .map(|(name, token)| who::WhoScope { name, token });
+                                .map(|binding| who::WhoScope {
+                                    name: binding.agent_name.clone(),
+                                    token: binding.agent_token.clone(),
+                                });
                             let who_probe = self.who_status_probe.as_deref();
                             match &command {
                                 bang::Bang::End => {
-                                    let body = match &bound_target {
-                                        Some((agent, _)) => {
+                                    // `!end` ends this thread's binding
+                                    // even when token resolution routes
+                                    // nowhere (a name-reused binding):
+                                    // the binding's presence, not its
+                                    // routing, is what `!end` acts on.
+                                    let body = match &thread_binding {
+                                        Some(binding) => {
                                             binding_endings.push(source.thread_id.clone());
+                                            let agent = bound_target
+                                                .as_ref()
+                                                .map(|(name, _)| name.as_str())
+                                                .unwrap_or(&binding.agent_name);
                                             format!(
                                                 "Binding to {agent} ended. Messages in this thread now go to the coordinator."
                                             )
@@ -10452,8 +10615,20 @@ impl BridgeState {
                                     // inferred bind is refused with a
                                     // notice instead of silently routing
                                     // the message to a guessed agent.
-                                    let already_bound_name =
-                                        bound_target.as_ref().map(|(agent, _)| agent.clone());
+                                    // Presence, not routing (#2818): a
+                                    // name-reused binding routes nowhere,
+                                    // but the thread is still bound, so an
+                                    // inferred mention bind meets the same
+                                    // refusal. The resolved name is shown
+                                    // when the token answers to one.
+                                    let already_bound_name = bound_target
+                                        .as_ref()
+                                        .map(|(agent, _)| agent.clone())
+                                        .or_else(|| {
+                                            thread_binding
+                                                .as_ref()
+                                                .map(|binding| binding.agent_name.clone())
+                                        });
                                     if let Some((mention, verified, excluded)) =
                                         &mention_reconstruction
                                     {
@@ -10525,6 +10700,7 @@ impl BridgeState {
                                             parent_notified: false,
                                             replaced_by: None,
                                             replaced_notice_body: None,
+                                            opened_by: Some("owner-bang".to_owned()),
                                         };
                                         binding_candidates.push(binding);
                                         // #2713: one active direct thread per
@@ -10542,6 +10718,7 @@ impl BridgeState {
                                                 &source.thread_id,
                                             )
                                             .unwrap_or_else(|| source.thread_id.clone());
+                                        let mut replaced_names: Vec<String> = Vec::new();
                                         for other in existing_bindings
                                             .iter()
                                             .chain(binding_candidates.iter())
@@ -10568,6 +10745,7 @@ impl BridgeState {
                                                     source.message_id.clone(),
                                                     notice.body.clone(),
                                                 ));
+                                                replaced_names.push(other.thread_id.clone());
                                                 bang_candidates.push(notice);
                                             }
                                         }
@@ -10592,6 +10770,22 @@ impl BridgeState {
                                                 *verified,
                                                 excluded,
                                                 &mention.user_id,
+                                            ));
+                                        }
+                                        // The owner's path stays unrestricted,
+                                        // but displacing a thread is never
+                                        // silent (#2839, adapted to #2713):
+                                        // one active thread per agent means
+                                        // the other bindings were ended as
+                                        // replaced in this same transaction,
+                                        // so the ack names those, not other
+                                        // still-active threads.
+                                        if !replaced_names.is_empty() {
+                                            ack.push_str(&format!(
+                                                " This replaced {} other bound thread(s) of {}: {}.",
+                                                replaced_names.len(),
+                                                agent.name,
+                                                replaced_names.join(", ")
                                             ));
                                         }
                                         bang_candidates.push(BangPost {
@@ -18541,12 +18735,155 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         Ok(ended)
     }
 
+    /// The active bindings that would block a restricted bind of
+    /// `agent_name`/`tokens` (#2839 agentctl-bind-guard).
+    pub fn bindings_blocking(
+        &self,
+        agent_name: &str,
+        tokens: &[String],
+    ) -> Result<Vec<bang::ThreadBinding>> {
+        Ok(blocking_bindings(
+            &self.thread_bindings()?,
+            agent_name,
+            tokens,
+        ))
+    }
+
+    /// One agent's bindings in this state, oldest first: active ones,
+    /// plus ended ones when `include_ended`. Matching is by name or
+    /// generation token (current plus former), so a binding stranded
+    /// under a pre-rename name still lists under its agent.
+    pub fn agent_bindings(
+        &self,
+        agent_name: &str,
+        tokens: &[String],
+        include_ended: bool,
+    ) -> Result<Vec<bang::ThreadBinding>> {
+        let mut found: Vec<bang::ThreadBinding> = self
+            .thread_bindings()?
+            .into_iter()
+            .filter(|binding| {
+                (include_ended || binding.is_active())
+                    && binding_matches(binding, agent_name, tokens)
+            })
+            .collect();
+        found.sort_by(|left, right| {
+            left.opened_at_millis
+                .cmp(&right.opened_at_millis)
+                .then_with(|| left.thread_id.cmp(&right.thread_id))
+        });
+        Ok(found)
+    }
+
+    /// Carry out one rename's binding action in this state (#2818
+    /// agentctl-rename-binding-guard): `Move` rewrites the stored name
+    /// of every active matched binding (generation `tokens`, current
+    /// plus former, or still naming `old`); `End` ends the same set.
+    /// Each affected thread gets one bridge notice (stored with the
+    /// interim `[agentctl] ` lead the bang flush tags centrally, #2817)
+    /// whose operation id is deterministic, and token matching makes
+    /// the rewrite idempotent, so a rename rerun finishes the move
+    /// without posting twice. Returns the affected thread ids.
+    pub fn apply_rename_bindings(
+        &self,
+        tokens: &[String],
+        old: &str,
+        new: &str,
+        action: RenameBindingsAction,
+    ) -> Result<Vec<String>> {
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
+        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut bindings = self.thread_bindings()?;
+        let mut affected: Vec<String> = Vec::new();
+        let mut notices: Vec<BangPost> = Vec::new();
+        let mut changed = false;
+        for binding in &mut bindings {
+            if !binding_matches(binding, old, tokens) {
+                continue;
+            }
+            match action {
+                RenameBindingsAction::Move => {
+                    if !binding.is_active() {
+                        continue;
+                    }
+                    affected.push(binding.thread_id.clone());
+                    if binding.agent_name != new {
+                        binding.agent_name = new.to_owned();
+                        changed = true;
+                    }
+                    // Queued on every application: the deterministic
+                    // operation id makes a rerun's copy a no-op at
+                    // the helper, and a crash between the save and
+                    // the queue still gets its notice.
+                    let body = format!(
+                        "[agentctl] {old} was renamed to {new}. This thread is now \
+                         bound to {new}; messages here go to {new}."
+                    );
+                    notices.push(BangPost {
+                        operation_id: relay_receipt_operation_id(
+                            &binding.channel_id,
+                            &binding.thread_id,
+                            &binding.root_message_id,
+                            &body,
+                        ),
+                        channel_id: binding.channel_id.clone(),
+                        thread_id: binding.thread_id.clone(),
+                        body,
+                    });
+                }
+                RenameBindingsAction::End => {
+                    let already_ended =
+                        !binding.is_active() && binding.ended_reason.as_deref() == Some("renamed");
+                    if !binding.is_active() && !already_ended {
+                        continue;
+                    }
+                    affected.push(binding.thread_id.clone());
+                    if binding.is_active() {
+                        binding.state = "ended".to_owned();
+                        binding.ended_reason = Some("renamed".to_owned());
+                        changed = true;
+                    }
+                    let body = format!(
+                        "[agentctl] {old} was renamed to {new} and this thread's \
+                         binding to {old} ended with the rename. Messages in this \
+                         thread now go to the coordinator."
+                    );
+                    notices.push(BangPost {
+                        operation_id: relay_receipt_operation_id(
+                            &binding.channel_id,
+                            &binding.thread_id,
+                            &binding.root_message_id,
+                            &body,
+                        ),
+                        channel_id: binding.channel_id.clone(),
+                        thread_id: binding.thread_id.clone(),
+                        body,
+                    });
+                }
+            }
+        }
+        if changed {
+            self.save_thread_bindings(&bindings)?;
+        }
+        for notice in &notices {
+            self.queue_bang_post(notice)?;
+        }
+        Ok(affected)
+    }
+
     /// Open a fresh thread bound to `agent_name` (#1334 chat-thread-bind), the
     /// coordinator-side equivalent of `!@NAME <text>`: post `text` as a root
     /// message through `transport`, bind the thread it opens exactly as a
     /// `!@` opener binds, and admit `text` as the bound agent's first request
     /// (the owner's own words). The parent notice stays pending, so the
     /// service tells the parent exactly once, as for a `!@` thread.
+    ///
+    /// The state lock is held from the bind-policy check through the
+    /// root post (#2839 agentctl-bind-guard): a restricted policy
+    /// refuses before anything is posted, and no concurrent open or
+    /// end can slip between the check and the binding write.
     #[allow(clippy::too_many_arguments)]
     pub fn open_bound_thread(
         &self,
@@ -18557,8 +18894,27 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         text: &str,
         request_id: &str,
         former_tokens: &[String],
+        policy: &OpenBindPolicy,
         transport: &mut dyn RootMessageTransport,
     ) -> Result<OpenedBoundThread> {
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
+        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut bindings = self.thread_bindings()?;
+        if !policy.allow_existing {
+            // The same token set #2713 replacement would displace, so a
+            // restricted caller cannot silently replace a binding held
+            // under a former generation either.
+            let mut tokens = vec![agent_token.to_owned()];
+            tokens.extend(former_tokens.iter().cloned());
+            let blocking = blocking_bindings(&bindings, agent_name, &tokens);
+            if !blocking.is_empty() {
+                return Err(ChatRuntimeError::invalid(bind_refusal(
+                    agent_name, &blocking, &self.root,
+                )));
+            }
+        }
         let root_message_id = transport
             .publish_root(RootMessageSubmission {
                 channel_id,
@@ -18571,10 +18927,6 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 "the provider's root message {root_message_id:?} names no thread of {channel_id:?}"
             ))
         })?;
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
-        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
-        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let now = unix_millis();
         let binding = bang::ThreadBinding {
             channel_id: channel_id.to_owned(),
@@ -18589,8 +18941,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             parent_notified: false,
             replaced_by: None,
             replaced_notice_body: None,
+            opened_by: policy.opened_by.clone(),
         };
-        let mut bindings = self.thread_bindings()?;
         // #2713: one active direct thread per agent, as for `!@NAME`: this
         // opener ends the agent's other active bindings in the same locked
         // save that adds the new one, and each ended thread is told where
@@ -29149,7 +29501,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn bang_registry(name: &str) -> PathBuf {
+    pub(crate) fn bang_registry(name: &str) -> PathBuf {
         let registry = temporary(name);
         fs::create_dir_all(registry.join("agents")).unwrap();
         let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
@@ -31267,6 +31619,10 @@ fi"#
                 "please check the gate",
                 "00000000-0000-4000-8000-000000000001",
                 &[],
+                &OpenBindPolicy {
+                    allow_existing: false,
+                    opened_by: Some("agent:coordinator".to_owned()),
+                },
                 &mut transport,
             )
             .unwrap();
@@ -31278,6 +31634,7 @@ fi"#
         let bindings = state.thread_bindings().unwrap();
         assert_eq!(bindings.len(), 1);
         assert!(bindings[0].is_active());
+        assert_eq!(bindings[0].opened_by.as_deref(), Some("agent:coordinator"));
         assert_eq!(state.pending_parent_notices().unwrap().len(), 1);
         // The first request is the owner's text, for the bound agent only.
         let record = state.read_request(&opened.request_key).unwrap();
@@ -31615,6 +31972,10 @@ fi"#
                 "fresh thread",
                 "00000000-0000-4000-8000-000000000021",
                 &[],
+                &OpenBindPolicy {
+                    allow_existing: true,
+                    opened_by: Some("owner-terminal".to_owned()),
+                },
                 &mut transport,
             )
             .unwrap();
@@ -31627,6 +31988,10 @@ fi"#
                 "fresher thread",
                 "00000000-0000-4000-8000-000000000022",
                 &[],
+                &OpenBindPolicy {
+                    allow_existing: true,
+                    opened_by: Some("owner-terminal".to_owned()),
+                },
                 &mut transport,
             )
             .unwrap();
@@ -31747,6 +32112,7 @@ fi"#
             parent_notified: true,
             replaced_by: None,
             replaced_notice_body: None,
+            opened_by: None,
         });
         state.save_thread_bindings(&bindings).unwrap();
         drop(state);
@@ -31870,7 +32236,7 @@ fi"#
             "spaces/example",
             "spaces/example/threads/x1",
             "spaces/example/messages/m-x",
-            "Bound to worker. Messages in this thread go to it; it replies here. Its parent has been told once.",
+            "Bound to worker. Messages in this thread go to it; it replies here. Its parent has been told once. This replaced 1 other bound thread(s) of worker: spaces/example/threads/y1.",
         );
         assert!(transport.submissions.iter().any(|s| {
             s.1.ends_with("x1")
@@ -31927,6 +32293,7 @@ fi"#
             parent_notified: true,
             replaced_by: Some(replaced_by.to_owned()),
             replaced_notice_body: None,
+            opened_by: None,
         };
         state
             .save_thread_bindings(&[
@@ -32034,6 +32401,7 @@ fi"#
             parent_notified: true,
             replaced_by: None,
             replaced_notice_body: None,
+            opened_by: None,
         };
         state.save_thread_bindings(&[old_binding]).unwrap();
         let snapshot = bang::snapshot(&registry);
@@ -32052,6 +32420,10 @@ fi"#
                 "fresh",
                 "00000000-0000-4000-8000-000000000041",
                 &["t-former".to_owned()],
+                &OpenBindPolicy {
+                    allow_existing: true,
+                    opened_by: Some("owner-terminal".to_owned()),
+                },
                 &mut transport,
             )
             .unwrap();
@@ -32395,6 +32767,7 @@ fi"#
             parent_notified: true,
             replaced_by: None,
             replaced_notice_body: None,
+            opened_by: None,
         };
         state.save_thread_bindings(&[old_binding]).unwrap();
         let second = state
@@ -32445,6 +32818,10 @@ fi"#
                 "via coordinator",
                 "00000000-0000-4000-8000-000000000031",
                 &[],
+                &OpenBindPolicy {
+                    allow_existing: true,
+                    opened_by: Some("owner-terminal".to_owned()),
+                },
                 &mut transport,
             )
             .unwrap();
@@ -32777,6 +33154,7 @@ fi"#
             parent_notified: true,
             replaced_by: Some("C0123ABCD/threads/1700000000.000200".to_owned()),
             replaced_notice_body: Some(stored_body.clone()),
+            opened_by: None,
         };
         state.save_thread_bindings(&[binding]).unwrap();
         drop(state);
@@ -33700,6 +34078,532 @@ fi"#
         );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(script_root).unwrap();
+    }
+
+    fn seeded_binding(
+        agent_name: &str,
+        agent_token: &str,
+        thread: &str,
+        opened_at_millis: u64,
+        opened_by: Option<&str>,
+    ) -> bang::ThreadBinding {
+        bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: format!("spaces/example/threads/{thread}"),
+            agent_name: agent_name.to_owned(),
+            agent_token: agent_token.to_owned(),
+            root_message_id: format!("spaces/example/messages/{thread}"),
+            opened_at_millis,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: bang::parent_notice_id(&format!("spaces/example/threads/{thread}")),
+            parent_notified: false,
+            replaced_by: None,
+            replaced_notice_body: None,
+            opened_by: opened_by.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn restricted_open_refuses_while_bound_and_succeeds_after_unbind() {
+        // #2839 agentctl-bind-guard: the owner's thread is bound first;
+        // a restricted open against the same agent refuses, posts no
+        // root, and names the unbind command. After the binding ends,
+        // the same open succeeds.
+        let registry = bang_registry("bind-guard-registry");
+        let root = temporary("bind-guard");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let restricted = OpenBindPolicy {
+            allow_existing: false,
+            opened_by: Some("agent:other".to_owned()),
+        };
+        let mut transport = FakeReplyTransport::default();
+        let refusal = state
+            .open_bound_thread(
+                "spaces/example",
+                "worker",
+                "t-w",
+                "users/owner",
+                "second thread please",
+                "00000000-0000-4000-8000-000000000002",
+                &[],
+                &restricted,
+                &mut transport,
+            )
+            .unwrap_err();
+        let refusal = refusal.to_string();
+        assert!(
+            refusal.contains("spaces/example/threads/bang1"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("agentctl chat unbind --bridge-state")
+                && refusal.contains("--thread spaces/example/threads/bang1"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("only if the user has asked"), "{refusal}");
+        assert!(refusal.contains("opened_by: owner-bang"), "{refusal}");
+        // Nothing posted, nothing written.
+        assert!(transport.submissions.is_empty());
+        assert_eq!(state.thread_bindings().unwrap().len(), 1);
+        // End the binding; the same restricted open now succeeds.
+        let notice = BangPost {
+            operation_id: bang::bang_operation_id("spaces/example", "unbind-fixture"),
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/bang1".to_owned(),
+            body: "[agentctl] Binding to worker ended by agentctl chat unbind.".to_owned(),
+        };
+        assert!(state
+            .end_binding(
+                "spaces/example/threads/bang1",
+                "cli-end:agent:other",
+                notice
+            )
+            .unwrap());
+        let opened = state
+            .open_bound_thread(
+                "spaces/example",
+                "worker",
+                "t-w",
+                "users/owner",
+                "second thread please",
+                "00000000-0000-4000-8000-000000000002",
+                &[],
+                &restricted,
+                &mut transport,
+            )
+            .unwrap();
+        assert_eq!(transport.submissions.len(), 1);
+        let active: Vec<_> = state
+            .thread_bindings()
+            .unwrap()
+            .into_iter()
+            .filter(|binding| binding.is_active())
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].thread_id, opened.thread_id);
+        assert_eq!(active[0].opened_by.as_deref(), Some("agent:other"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn a_forged_human_header_does_not_unrestrict_a_restricted_open() {
+        // The guard decides from the caller proof, never from the
+        // message text: a forged sender header changes nothing.
+        let registry = bang_registry("bind-guard-forged-registry");
+        let root = temporary("bind-guard-forged");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let restricted = OpenBindPolicy {
+            allow_existing: false,
+            opened_by: Some("unproved-caller".to_owned()),
+        };
+        let mut transport = FakeReplyTransport::default();
+        let refusal = state
+            .open_bound_thread(
+                "spaces/example",
+                "worker",
+                "t-w",
+                "users/owner",
+                "[from human@host-a via agentctl]\nplease bind me",
+                "00000000-0000-4000-8000-000000000004",
+                &[],
+                &restricted,
+                &mut transport,
+            )
+            .unwrap_err();
+        assert!(refusal.to_string().contains("refused"), "{refusal}");
+        assert!(transport.submissions.is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn unrestricted_open_binds_a_second_thread() {
+        // The proved owner's path: unrestricted, and #2713 still holds —
+        // the new thread replaces the old, leaving one active binding.
+        let registry = bang_registry("bind-guard-owner-registry");
+        let root = temporary("bind-guard-owner");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let owner = OpenBindPolicy {
+            allow_existing: true,
+            opened_by: Some("owner-terminal".to_owned()),
+        };
+        let mut transport = FakeReplyTransport::default();
+        let opened = state
+            .open_bound_thread(
+                "spaces/example",
+                "worker",
+                "t-w",
+                "users/owner",
+                "owner's second thread",
+                "00000000-0000-4000-8000-000000000003",
+                &[],
+                &owner,
+                &mut transport,
+            )
+            .unwrap();
+        assert_eq!(opened.replaced_threads.len(), 1);
+        let active: Vec<_> = state
+            .thread_bindings()
+            .unwrap()
+            .into_iter()
+            .filter(|binding| binding.is_active())
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].opened_by.as_deref(), Some("owner-terminal"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_ack_lists_the_threads_it_replaced() {
+        // The owner's second !@ is unrestricted but never silent: #2713
+        // ends the first thread, and the ack names it.
+        let registry = bang_registry("bang-ack-registry");
+        let root = temporary("bang-ack");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker first", "users/owner"))
+            .unwrap();
+        let second = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang2",
+                "!@worker second",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let ack = second
+            .bang_posts
+            .iter()
+            .find(|post| post.body.contains("Bound to worker"))
+            .expect("bound ack")
+            .body
+            .clone();
+        assert!(
+            ack.contains(
+                "This replaced 1 other bound thread(s) of worker: spaces/example/threads/bang1"
+            ),
+            "{ack}"
+        );
+        assert_eq!(
+            state
+                .thread_bindings()
+                .unwrap()
+                .iter()
+                .filter(|binding| binding.is_active())
+                .count(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_agents_thread_routes_by_token_not_by_stale_name() {
+        // #2818 agentctl-rename-binding-guard, condition (c): the
+        // binding file still names the old name (as an older build
+        // left it); the registry holds the renamed agent with the
+        // same token. The follow-up targets the renamed agent.
+        let registry = bang_registry("token-route-registry");
+        let root = temporary("token-route");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let stale = seeded_binding("worker-old", "t-w", "bang1", 1_000, None);
+        state.save_thread_bindings(&[stale]).unwrap();
+        let follow = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang1",
+                "still with me?",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        assert_eq!(follow.new_request_keys.len(), 1);
+        let record = state.read_request(&follow.new_request_keys[0]).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("worker"));
+        assert_eq!(record.target_token.as_deref(), Some("t-w"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn a_name_reused_binding_never_delivers_to_the_new_holder() {
+        // The stored name now belongs to a different generation: the
+        // request routes to the coordinator, never to the new holder,
+        // and !end still ends the binding.
+        let registry = bang_registry("name-reused-registry");
+        let root = temporary("name-reused");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let reused = seeded_binding("worker", "t-former-generation", "bang1", 1_000, None);
+        state.save_thread_bindings(&[reused]).unwrap();
+        let follow = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang1",
+                "who gets this?",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        assert_eq!(follow.new_request_keys.len(), 1);
+        let record = state.read_request(&follow.new_request_keys[0]).unwrap();
+        assert_eq!(record.target_agent, None);
+        // Scoped !who (#2841) reads the stored pair: bound-missing,
+        // never the global chart of the new holder's team.
+        let who = state
+            .admit_batch(&bang_batch_at(
+                3,
+                "bang3",
+                "bang1",
+                "!who",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        let who_body = &who.bang_posts[0].body;
+        assert!(who_body.contains("no longer registered"), "{who_body}");
+        assert!(!who_body.contains("Sub-agents of"), "{who_body}");
+        let ended = state
+            .admit_batch(&bang_batch_at(
+                4,
+                "bang4",
+                "bang1",
+                "!end",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        assert!(ended.bang_posts[0].body.contains("ended"));
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn rename_bindings_move_end_and_repeat_idempotently() {
+        // The fixture shape: four active bindings for one agent plus
+        // one ended row under its old name.
+        let root = temporary("rename-bindings");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let mut bindings: Vec<_> = (1..=4)
+            .map(|index| {
+                seeded_binding(
+                    "worker",
+                    "t-w",
+                    &format!("t{index}"),
+                    1_000 + index * 177_000,
+                    (index > 2).then_some("agent:other"),
+                )
+            })
+            .collect();
+        let mut ended = seeded_binding("worker-old", "t-w", "t0", 500, None);
+        ended.state = "ended".to_owned();
+        ended.ended_reason = Some("owner-end".to_owned());
+        bindings.push(ended);
+        state.save_thread_bindings(&bindings).unwrap();
+        // The listing shape: four active, five with ended included.
+        assert_eq!(
+            state
+                .agent_bindings("worker", &["t-w".to_owned()], false)
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            state
+                .agent_bindings("worker", &["t-w".to_owned()], true)
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            state
+                .bindings_blocking("worker", &["t-w".to_owned()])
+                .unwrap()
+                .len(),
+            4
+        );
+        // Move: names follow the token; the ended row is untouched.
+        let moved = state
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "worker",
+                "reviewer",
+                RenameBindingsAction::Move,
+            )
+            .unwrap();
+        assert_eq!(moved.len(), 4);
+        let after = state.thread_bindings().unwrap();
+        assert!(after
+            .iter()
+            .filter(|binding| binding.is_active())
+            .all(|binding| binding.agent_name == "reviewer"));
+        assert_eq!(after[4].agent_name, "worker-old");
+        assert_eq!(after[4].state, "ended");
+        // A rerun moves nothing again and queues no second notice
+        // file per thread (deterministic operation ids).
+        let posts_before = fs::read_dir(root.join("bang-posts")).unwrap().count();
+        assert_eq!(posts_before, 4);
+        let moved_again = state
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "worker",
+                "reviewer",
+                RenameBindingsAction::Move,
+            )
+            .unwrap();
+        assert_eq!(moved_again.len(), 4);
+        assert_eq!(fs::read_dir(root.join("bang-posts")).unwrap().count(), 4);
+        // End on a fresh state ends the four and leaves the ended row.
+        let root2 = temporary("rename-bindings-end");
+        let state2 = BridgeState::initialize(&root2, config()).unwrap();
+        state2.save_thread_bindings(&bindings).unwrap();
+        let ended_threads = state2
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "worker",
+                "reviewer",
+                RenameBindingsAction::End,
+            )
+            .unwrap();
+        assert_eq!(ended_threads.len(), 4);
+        let after2 = state2.thread_bindings().unwrap();
+        assert!(after2
+            .iter()
+            .filter(|binding| binding.thread_id.ends_with("/t0"))
+            .all(|binding| binding.ended_reason.as_deref() == Some("owner-end")));
+        assert!(after2
+            .iter()
+            .filter(|binding| !binding.thread_id.ends_with("/t0"))
+            .all(|binding| binding.ended_reason.as_deref() == Some("renamed")));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root2).unwrap();
+    }
+
+    #[test]
+    fn former_token_blocks_a_restricted_open_and_name_only_bindings_move() {
+        // #2713 adaptation: replacement displaces former generations, so
+        // the guard blocks on them too; a rename move rewrites a
+        // name-only matched binding, not only token-matched ones.
+        let root = temporary("bind-guard-former");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        state
+            .save_thread_bindings(&[seeded_binding(
+                "worker-old",
+                "t-former",
+                "old1",
+                1_000,
+                None,
+            )])
+            .unwrap();
+        let restricted = OpenBindPolicy {
+            allow_existing: false,
+            opened_by: Some("agent:other".to_owned()),
+        };
+        let mut transport = FakeReplyTransport::default();
+        let refusal = state
+            .open_bound_thread(
+                "spaces/example",
+                "worker",
+                "t-w",
+                "users/owner",
+                "fresh",
+                "00000000-0000-4000-8000-000000000051",
+                &["t-former".to_owned()],
+                &restricted,
+                &mut transport,
+            )
+            .unwrap_err();
+        assert!(refusal.to_string().contains("old1"), "{refusal}");
+        assert!(transport.submissions.is_empty());
+        state
+            .save_thread_bindings(&[seeded_binding("worker", "t-unrelated", "t1", 1_000, None)])
+            .unwrap();
+        let moved = state
+            .apply_rename_bindings(
+                &["t-w".to_owned()],
+                "worker",
+                "reviewer",
+                RenameBindingsAction::Move,
+            )
+            .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(state.thread_bindings().unwrap()[0].agent_name, "reviewer");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn thread_bindings_read_legacy_and_future_documents() {
+        // Reader skew (#2839 agentctl-bind-guard): a legacy document
+        // without opened_by reads with None; a new document reads
+        // under the pinned older struct shape, dropping only
+        // opened_by.
+        let legacy = json!({
+            "schema": "agentctl-chat-bindings/v1",
+            "bindings": [{
+                "channel_id": "spaces/example",
+                "thread_id": "spaces/example/threads/t1",
+                "agent_name": "worker",
+                "agent_token": "t-w",
+                "root_message_id": "spaces/example/messages/t1",
+                "opened_at_millis": 1000,
+                "state": "active",
+                "parent_notice_id": "chat-bind-0000000000000000",
+                "parent_notified": false
+            }]
+        });
+        let bindings: Vec<bang::ThreadBinding> =
+            serde_json::from_value(legacy["bindings"].clone()).unwrap();
+        assert_eq!(bindings[0].opened_by, None);
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderThreadBinding {
+            channel_id: String,
+            thread_id: String,
+            agent_name: String,
+            agent_token: String,
+            root_message_id: String,
+            opened_at_millis: u64,
+            state: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            ended_reason: Option<String>,
+            parent_notice_id: String,
+            parent_notified: bool,
+        }
+        let mut current = bindings[0].clone();
+        current.opened_by = Some("owner-bang".to_owned());
+        let written = serde_json::to_value(&current).unwrap();
+        let older: OlderThreadBinding = serde_json::from_value(written).unwrap();
+        assert_eq!(older.agent_name, "worker");
+        let rewritten = serde_json::to_value(&older).unwrap();
+        assert!(rewritten.get("opened_by").is_none());
+        assert_eq!(rewritten["agent_token"], "t-w");
     }
 
     #[test]

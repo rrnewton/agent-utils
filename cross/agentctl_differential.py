@@ -4319,6 +4319,69 @@ def _identity_and_rename(harness: Harness, report: Report) -> None:
                        and not list((root / "registry" / ".renames").glob("*.json"))
                        and _state(root).get("tab_label") == "lead",
                        f"crashed={crashed!r} blocked={blocked!r} finished={finished!r} history={history!r}")
+    # Chat-binding guard (#2818 agentctl-rename-binding-guard): the same
+    # Rust-bridge binding document in each root refuses a plain rename
+    # with exit 1 in both editions, then --move-bindings carries it and
+    # queues the identical deterministic notice.
+    for root in (case.python_root, case.rust_root):
+        record = json.loads(
+            (root / "registry/agents/lead/agent.json").read_text(encoding="utf-8"))
+        bridge = root / "registry/bridges/bridge-a"
+        (bridge / "requests").mkdir(parents=True)
+        (bridge / "replies").mkdir()
+        for directory in (bridge, bridge / "requests", bridge / "replies"):
+            directory.chmod(0o700)
+        (bridge / "bridge.json").write_text(json.dumps({
+            "version": 1,
+            "config": {
+                "subscription_plugin": "fixture",
+                "channel_ids": ["spaces/example"],
+                "allowed_senders": ["users/owner"],
+                "agent_name": "coordinator",
+                "agent_label": "coordinator",
+                "outbound_enabled": False,
+                "ack_reaction": None,
+            },
+        }), encoding="utf-8")
+        (bridge / "bridge.json").chmod(0o600)
+        (bridge / "thread-bindings.json").write_text(json.dumps({
+            "schema": "agentctl-chat-bindings/v1",
+            "bindings": [{
+                "channel_id": "spaces/example",
+                "thread_id": "spaces/example/threads/one",
+                "agent_name": "lead",
+                "agent_token": record["token"],
+                "root_message_id": "spaces/example/messages/root-one",
+                "opened_at_millis": 1_700_000_000_123,
+                "state": "active",
+                "parent_notice_id": "chat-bind-one",
+                "parent_notified": True,
+                "opened_by": "owner-bang",
+            }],
+        }), encoding="utf-8")
+        (bridge / "thread-bindings.json").chmod(0o600)
+    refused = _pair(harness, report, case, "identity/rename-binding-refused",
+                    ("rename", "lead", "chief", *common), expected=1)
+    report.require("identity/rename-binding-refusal-text", all(
+        "rename refused: agent 'lead' has 1 active chat binding:" in outcome.stderr
+        and "spaces/example/threads/one" in outcome.stderr
+        and "--move-bindings" in outcome.stderr and "--end-bindings" in outcome.stderr
+        for outcome in refused), f"refused={refused!r}")
+    _pair(harness, report, case, "identity/rename-move-bindings",
+          ("rename", "lead", "chief", "--move-bindings", *common))
+    notices = []
+    for root in (case.python_root, case.rust_root):
+        bridge = root / "registry/bridges/bridge-a"
+        rows = json.loads(
+            (bridge / "thread-bindings.json").read_text(encoding="utf-8"))["bindings"]
+        posts = sorted((bridge / "bang-posts").glob("*.json"))
+        notices.append([json.loads(post.read_text(encoding="utf-8")) for post in posts]
+                       if rows[0]["agent_name"] == "chief" and rows[0]["state"] == "active"
+                       else [])
+    report.require("identity/rename-binding-moved",
+                   len(notices[0]) == 1 and notices[0] == notices[1]
+                   and notices[0][0]["body"].startswith("[agentctl] lead was renamed to chief."),
+                   f"notices={notices!r}")
     _retire_fixture_processes(case, report)
 
 

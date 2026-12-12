@@ -1017,16 +1017,75 @@ pub fn publish_tagged(
     Ok(receipt)
 }
 
+/// Who is asking to bind or unbind, proved fail-closed (#2839
+/// agentctl-bind-guard). Only `OwnerTerminal` — the approve-style
+/// terminal proof plus no proved agent caller — is the owner's own
+/// path. A proved agent and an unproved caller are restricted
+/// identically. Identity claims (the sender header, `AGENTCTL_AGENT`)
+/// never produce `OwnerTerminal`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindCallerProof {
+    /// The owner at a terminal, positively proved.
+    OwnerTerminal,
+    /// The registered agent whose harness runs this command, proved
+    /// by process ancestry.
+    ProvedAgent(String),
+    /// No positive proof either way: a plain shell, a pane runner, a
+    /// detached or service process, a timer.
+    Unproved,
+}
+
+impl BindCallerProof {
+    /// The proof from its gathered parts: a proved agent caller is
+    /// restricted even at a terminal, and the owner proof needs the
+    /// terminal facts with no agent caller behind them.
+    #[must_use]
+    pub fn decide(caller_agent: Option<String>, owner_terminal: bool) -> Self {
+        match caller_agent {
+            Some(agent) => Self::ProvedAgent(agent),
+            None if owner_terminal => Self::OwnerTerminal,
+            None => Self::Unproved,
+        }
+    }
+
+    /// Whether this caller may bind a second thread to one agent.
+    #[must_use]
+    pub fn unrestricted(&self) -> bool {
+        matches!(self, Self::OwnerTerminal)
+    }
+
+    /// The `opened_by` label a binding this caller opens records.
+    #[must_use]
+    pub fn opened_by_label(&self) -> String {
+        match self {
+            Self::OwnerTerminal => "owner-terminal".to_owned(),
+            Self::ProvedAgent(agent) => format!("agent:{agent}"),
+            Self::Unproved => "unproved-caller".to_owned(),
+        }
+    }
+
+    /// The actor an unbind by this caller records in its reason.
+    #[must_use]
+    pub fn actor_label(&self) -> String {
+        self.opened_by_label()
+    }
+}
+
 /// Open a fresh thread bound to `agent_name` (#1334 chat-thread-bind): the
 /// coordinator-side equivalent of the owner's `!@NAME <text>`. Posts the
 /// owner's `text` as the root message, binds the new thread as `!@` does,
 /// and leaves the parent notice pending so it is sent exactly once.
+///
+/// A caller not proved to be the owner's own path is refused while
+/// the agent already has an active binding (#2839
+/// agentctl-bind-guard), before anything is posted.
 pub fn open_thread(
     state_root: &Path,
     registry: &Path,
     channel_id: Option<&str>,
     agent_name: &str,
     text: &str,
+    proof: &BindCallerProof,
 ) -> Result<Value, ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
     let configuration = state.config();
@@ -1083,6 +1142,22 @@ pub fn open_thread(
             agent.lifecycle
         )));
     }
+    // The bind guard (#2839 agentctl-bind-guard): a restricted caller
+    // is refused here, before any transport exists, and
+    // `open_bound_thread` re-checks under the state lock before it
+    // posts, so no race slips a second binding through.
+    if !proof.unrestricted() {
+        let mut tokens = vec![agent.token.clone()];
+        tokens.extend(agent.former_tokens.iter().cloned());
+        let blocking = state.bindings_blocking(&agent.name, &tokens)?;
+        if !blocking.is_empty() {
+            return Err(ChatServiceError::Generation(chat_runtime::bind_refusal(
+                &agent.name,
+                &blocking,
+                state_root,
+            )));
+        }
+    }
     let mut transport = state.outbound_transport()?.ok_or_else(|| {
         ChatServiceError::Generation(
             "chat open-thread requires an explicit outbound_command helper".to_owned(),
@@ -1090,6 +1165,10 @@ pub fn open_thread(
     })?;
     let request_id = chat_runtime::random_operation_uuid()
         .map_err(|error| ChatServiceError::Generation(error.to_string()))?;
+    let policy = chat_runtime::OpenBindPolicy {
+        allow_existing: proof.unrestricted(),
+        opened_by: Some(proof.opened_by_label()),
+    };
     let opened = state.open_bound_thread(
         &channel_id,
         &agent.name,
@@ -1098,6 +1177,7 @@ pub fn open_thread(
         text,
         &request_id,
         &agent.former_tokens,
+        &policy,
         &mut transport,
     )?;
     let service_woken = wake_service(state_root, &opened.request_key);
@@ -1110,6 +1190,204 @@ pub fn open_thread(
         "request": opened.request_key,
         "replaced_threads": opened.replaced_threads,
         "service_woken": service_woken,
+    }))
+}
+
+/// List one agent's chat bindings (#2839 agentctl-bind-guard),
+/// read-only: active bindings oldest first, plus ended ones when
+/// `all`. With `state_root` the listing covers that one bridge;
+/// without it, every bridge registered for discovery in `registry`.
+/// A bridge whose bindings cannot be read fails the listing naming
+/// its path — a check-first command never reports "none" from an
+/// unreadable file. Matching is by name or generation token, so a
+/// binding stranded under a pre-rename name lists under its agent.
+pub fn bindings(
+    registry: &Path,
+    state_root: Option<&Path>,
+    agent_name: &str,
+    all: bool,
+    json_output: bool,
+) -> Result<String, ChatServiceError> {
+    let snapshot = chat_runtime::bang::snapshot(registry);
+    let agent_tokens: Vec<String> = snapshot
+        .agents
+        .iter()
+        .find(|agent| agent.name == agent_name)
+        .map(|agent| {
+            let mut tokens = vec![agent.token.clone()];
+            tokens.extend(agent.former_tokens.iter().cloned());
+            tokens.retain(|token| !token.is_empty());
+            tokens
+        })
+        .unwrap_or_default();
+    let states: Vec<PathBuf> = match state_root {
+        Some(state) => vec![state.to_path_buf()],
+        None => {
+            let registry_canonical =
+                std::fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
+            let found: Vec<PathBuf> = crate::chat_lookup::candidates(registry)
+                .into_iter()
+                .filter(|candidate| {
+                    std::fs::canonicalize(&candidate.registry)
+                        .unwrap_or_else(|_| candidate.registry.clone())
+                        == registry_canonical
+                })
+                .map(|candidate| candidate.state)
+                .collect();
+            if found.is_empty() {
+                return Err(ChatServiceError::Generation(
+                    "no chat bridge is registered for discovery in this registry; \
+                     pass --bridge-state DIR to name one"
+                        .to_owned(),
+                ));
+            }
+            found
+        }
+    };
+    let mut rows: Vec<(PathBuf, chat_runtime::bang::ThreadBinding)> = Vec::new();
+    for state_path in &states {
+        let state = BridgeState::inspect(state_path).map_err(|error| {
+            ChatServiceError::Generation(format!(
+                "reading bindings in {}: {error}",
+                state_path.display()
+            ))
+        })?;
+        let found = state
+            .agent_bindings(agent_name, &agent_tokens, all)
+            .map_err(|error| {
+                ChatServiceError::Generation(format!(
+                    "reading bindings in {}: {error}",
+                    state_path.join("thread-bindings.json").display()
+                ))
+            })?;
+        rows.extend(
+            found
+                .into_iter()
+                .map(|binding| (state_path.clone(), binding)),
+        );
+    }
+    rows.sort_by(|left, right| {
+        left.1
+            .opened_at_millis
+            .cmp(&right.1.opened_at_millis)
+            .then_with(|| left.1.thread_id.cmp(&right.1.thread_id))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    if json_output {
+        let document = json!({
+            "schema": "agentctl-chat-bindings/v1",
+            "agent": agent_name,
+            "bindings": rows.iter().map(|(state_path, binding)| json!({
+                "bridge_state": state_path.display().to_string(),
+                "channel_id": binding.channel_id,
+                "thread_id": binding.thread_id,
+                "agent_name": binding.agent_name,
+                "agent_token": binding.agent_token,
+                "root_message_id": binding.root_message_id,
+                "opened_at_millis": binding.opened_at_millis,
+                "opened_at": chat_runtime::rfc3339_from_millis(binding.opened_at_millis),
+                "opened_by": binding.opened_by,
+                "state": binding.state,
+                "ended_reason": binding.ended_reason,
+            })).collect::<Vec<_>>(),
+        });
+        let mut text = serde_json::to_string_pretty(&document)
+            .map_err(|error| ChatServiceError::Generation(error.to_string()))?;
+        text.push('\n');
+        return Ok(text);
+    }
+    if rows.is_empty() {
+        return Ok(if all {
+            format!("no bindings for {agent_name}\n")
+        } else {
+            format!("no active bindings for {agent_name}\n")
+        });
+    }
+    let mut text = String::new();
+    for (state_path, binding) in &rows {
+        text.push_str(&format!(
+            "{} agent={} opened={} opened_by={} bridge={} state={}",
+            binding.thread_id,
+            binding.agent_name,
+            chat_runtime::rfc3339_from_millis(binding.opened_at_millis),
+            binding.opened_by.as_deref().unwrap_or("not recorded"),
+            state_path.display(),
+            binding.state,
+        ));
+        if let Some(reason) = &binding.ended_reason {
+            text.push_str(&format!(" ended_reason={reason}"));
+        }
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// End one active binding by thread (#2839 agentctl-bind-guard, the
+/// unbind command #2744 agentctl-chat-binding-follows-token-not-name
+/// proposes): durably ends the binding, queues one `[agentctl] `
+/// notice in the thread, and records the actor in the ended reason.
+/// Any caller may run it; the bind guard's refusal and this
+/// command's help carry the owner's reminder to end a binding only
+/// when the user asked.
+pub fn unbind(
+    state_root: &Path,
+    thread_id: &str,
+    reason: Option<&str>,
+    proof: &BindCallerProof,
+) -> Result<Value, ChatServiceError> {
+    let state = BridgeState::inspect(state_root)?;
+    let bindings = state.thread_bindings()?;
+    let Some(binding) = bindings
+        .iter()
+        .find(|binding| binding.thread_id == thread_id && binding.is_active())
+        .cloned()
+    else {
+        return Err(ChatServiceError::Generation(
+            match bindings
+                .iter()
+                .find(|binding| binding.thread_id == thread_id)
+            {
+                Some(ended) => format!(
+                    "thread {thread_id} has no active binding (recorded state: {})",
+                    ended.state
+                ),
+                None => format!("no binding names thread {thread_id}"),
+            },
+        ));
+    };
+    let body = format!(
+        "[agentctl] Binding to {} ended by agentctl chat unbind. Messages in this thread \
+         now go to the coordinator.",
+        binding.agent_name
+    );
+    let notice = chat_runtime::BangPost {
+        operation_id: chat_runtime::relay_receipt_operation_id(
+            &binding.channel_id,
+            &binding.thread_id,
+            &binding.root_message_id,
+            &body,
+        ),
+        channel_id: binding.channel_id.clone(),
+        thread_id: binding.thread_id.clone(),
+        body,
+    };
+    let reason = match reason {
+        Some(words) => format!("cli-end:{}: {words}", proof.actor_label()),
+        None => format!("cli-end:{}", proof.actor_label()),
+    };
+    if !state.end_binding(thread_id, &reason, notice)? {
+        return Err(ChatServiceError::Generation(format!(
+            "thread {thread_id} has no active binding"
+        )));
+    }
+    let notice_posted = state.flush_bang_posts().is_ok_and(|sent| sent > 0);
+    Ok(json!({
+        "schema": "agentctl-chat-unbind/v1",
+        "thread_id": thread_id,
+        "agent": binding.agent_name,
+        "ended": true,
+        "reason": reason,
+        "notice_posted": notice_posted,
     }))
 }
 
@@ -6936,16 +7214,21 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
     let mut queued_notice = false;
     let snapshot = chat_runtime::bang::snapshot(manager.registry());
     for binding in bindings.iter().filter(|binding| binding.is_active()) {
-        let agent = snapshot
-            .agents
-            .iter()
-            .find(|agent| agent.name == binding.agent_name)
-            .or_else(|| {
-                snapshot.agents.iter().find(|agent| {
-                    agent.token == binding.agent_token
-                        || agent.former_tokens.contains(&binding.agent_token)
-                })
-            });
+        // Token first (#2818): a renamed agent whose old name was
+        // reused still answers to the binding's generation, so the
+        // sweep must not judge it by the new holder of the stored
+        // name. The name stands only for an empty-token binding.
+        let agent = if binding.agent_token.is_empty() {
+            snapshot
+                .agents
+                .iter()
+                .find(|agent| agent.name == binding.agent_name)
+        } else {
+            snapshot.agents.iter().find(|agent| {
+                agent.token == binding.agent_token
+                    || agent.former_tokens.contains(&binding.agent_token)
+            })
+        };
         let alive = agent.is_some_and(|agent| {
             (agent.token == binding.agent_token
                 || agent.former_tokens.contains(&binding.agent_token))
@@ -15822,6 +16105,7 @@ arrive after it; chat provider worker panicked"
             parent_notified: true,
             replaced_by: (state_name == "ended").then(|| "spaces/example/threads/bang2".to_owned()),
             replaced_notice_body: (state_name == "ended").then(|| body.clone()),
+            opened_by: None,
         };
         fixture
             .state
@@ -21146,6 +21430,165 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
                 "\u{2705}".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn bind_caller_proof_decides_fail_closed() {
+        // #2839 agentctl-bind-guard: a proved agent is restricted
+        // even at a terminal; the owner needs the terminal proof with
+        // no agent caller behind it.
+        assert_eq!(
+            BindCallerProof::decide(Some("worker".to_owned()), true),
+            BindCallerProof::ProvedAgent("worker".to_owned())
+        );
+        assert_eq!(
+            BindCallerProof::decide(None, true),
+            BindCallerProof::OwnerTerminal
+        );
+        assert_eq!(
+            BindCallerProof::decide(None, false),
+            BindCallerProof::Unproved
+        );
+        assert!(BindCallerProof::OwnerTerminal.unrestricted());
+        assert!(!BindCallerProof::Unproved.unrestricted());
+        assert_eq!(
+            BindCallerProof::ProvedAgent("worker".to_owned()).opened_by_label(),
+            "agent:worker"
+        );
+    }
+
+    #[test]
+    fn bindings_lists_and_unbind_ends_with_the_actor_recorded() {
+        // #2839 agentctl-bind-guard: check first, then end exactly
+        // one binding with its notice and actor.
+        let root = test_scratch_root().join(format!(
+            "agentctl-chat-bindings-{}-{}",
+            std::process::id(),
+            NEXT_STATE.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("create fixture root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private fixture");
+        let registry = crate::chat_runtime::tests::bang_registry("chat-bindings-registry");
+        let state_root = registry.join("bridges/bridge-a");
+        let state = BridgeState::initialize(&state_root, crate::chat_runtime::tests::config())
+            .expect("initialize state");
+        let binding = |name: &str, thread: &str, opened: u64, by: Option<&str>| {
+            chat_runtime::bang::ThreadBinding {
+                channel_id: "spaces/example".to_owned(),
+                thread_id: format!("spaces/example/threads/{thread}"),
+                agent_name: name.to_owned(),
+                agent_token: "t-w".to_owned(),
+                root_message_id: format!("spaces/example/messages/{thread}"),
+                opened_at_millis: opened,
+                state: "active".to_owned(),
+                ended_reason: None,
+                parent_notice_id: chat_runtime::bang::parent_notice_id(&format!(
+                    "spaces/example/threads/{thread}"
+                )),
+                parent_notified: false,
+                replaced_by: None,
+                replaced_notice_body: None,
+                opened_by: by.map(str::to_owned),
+            }
+        };
+        state
+            .save_thread_bindings(&[
+                binding("worker-old", "t1", 1_000, None),
+                binding("worker", "t2", 2_000, Some("owner-bang")),
+            ])
+            .expect("seed bindings");
+        // The pre-rename name lists under the agent by token.
+        let listing =
+            bindings(&registry, Some(&state_root), "worker", false, false).expect("list bindings");
+        assert!(listing.contains("spaces/example/threads/t1"), "{listing}");
+        assert!(listing.contains("opened_by=not recorded"), "{listing}");
+        assert!(listing.contains("opened_by=owner-bang"), "{listing}");
+        let document: Value = serde_json::from_str(
+            &bindings(&registry, Some(&state_root), "worker", false, true).expect("json listing"),
+        )
+        .expect("json parses");
+        assert_eq!(document["schema"], "agentctl-chat-bindings/v1");
+        assert_eq!(document["bindings"].as_array().unwrap().len(), 2);
+        // No bridge named: every bridge registered for discovery.
+        let discovered =
+            bindings(&registry, None, "worker", false, false).expect("discovered listing");
+        assert!(
+            discovered.contains("spaces/example/threads/t1"),
+            "{discovered}"
+        );
+        // Unbind ends one, records the actor, queues one notice.
+        let proof = BindCallerProof::ProvedAgent("other".to_owned());
+        let result = unbind(
+            &state_root,
+            "spaces/example/threads/t2",
+            Some("the user asked to move"),
+            &proof,
+        )
+        .expect("unbind");
+        assert_eq!(result["ended"], true);
+        assert_eq!(
+            result["reason"],
+            "cli-end:agent:other: the user asked to move"
+        );
+        let after = state.thread_bindings().expect("bindings after");
+        let ended = after
+            .iter()
+            .find(|binding| binding.thread_id.ends_with("/t2"))
+            .expect("t2 binding");
+        assert_eq!(ended.state, "ended");
+        assert_eq!(
+            ended.ended_reason.as_deref(),
+            Some("cli-end:agent:other: the user asked to move")
+        );
+        let notices: Vec<String> = fs::read_dir(state_root.join("bang-posts"))
+            .expect("bang posts")
+            .map(|entry| fs::read_to_string(entry.expect("post").path()).expect("post text"))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("[agentctl] Binding to worker ended"),
+            "{}",
+            notices[0]
+        );
+        // A second unbind of the same thread refuses.
+        let again = unbind(&state_root, "spaces/example/threads/t2", None, &proof)
+            .expect_err("second unbind refuses");
+        assert!(again.to_string().contains("no active binding"), "{again}");
+        // The ended binding lists only with --all.
+        let active =
+            bindings(&registry, Some(&state_root), "worker", false, false).expect("active listing");
+        assert!(!active.contains("/t2"), "{active}");
+        let all = bindings(&registry, Some(&state_root), "worker", true, false).expect("all");
+        assert!(all.contains("ended_reason=cli-end:agent:other"), "{all}");
+        fs::remove_dir_all(&root).expect("cleanup");
+        fs::remove_dir_all(&registry).expect("cleanup registry");
+    }
+
+    #[test]
+    fn bindings_fails_on_an_unreadable_bindings_file() {
+        let root = test_scratch_root().join(format!(
+            "agentctl-chat-bindings-corrupt-{}-{}",
+            std::process::id(),
+            NEXT_STATE.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("create fixture root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private fixture");
+        let state_root = root.join("state");
+        BridgeState::initialize(&state_root, crate::chat_runtime::tests::config())
+            .expect("initialize state");
+        fs::write(state_root.join("thread-bindings.json"), "not json").expect("corrupt");
+        let failure = bindings(&root, Some(&state_root), "worker", false, false)
+            .expect_err("unreadable bindings fail the listing");
+        assert!(
+            failure.to_string().contains(
+                &state_root
+                    .join("thread-bindings.json")
+                    .display()
+                    .to_string()
+            ),
+            "{failure}"
+        );
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]

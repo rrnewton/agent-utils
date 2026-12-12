@@ -279,8 +279,9 @@ there is no way to answer, so `!` text is admitted normally instead.)
   bound thread, with the `agentctl read NAME` and `agentctl chat thread`
   commands for catching up. Bindings live in `thread-bindings.json` in
   the bridge state directory. An agent has at most one live direct
-  thread: opening a new thread for NAME (by `!@NAME` or by
-  `chat open-thread` below) ends NAME's other direct threads. Each
+  thread: opening a new thread for NAME on an owner's path (by `!@NAME`
+  or by an owner-terminal `chat open-thread` below) ends NAME's other
+  direct threads. Each
   ended thread gets one post naming the thread that replaced it (its
   permalink when a workspace is configured, else its thread id), always
   last among that thread's pending bridge posts. Later
@@ -298,6 +299,32 @@ itself. That posts the owner's words as the root message, binds the new
 thread to NAME exactly as `!@NAME` does, and prints the thread id. When
 the coordinator cannot open the thread, it answers with the exact
 `!@NAME <text>` line for the owner to paste.
+
+An agent-run `chat open-thread` never displaces an existing thread:
+it refuses while the agent already has an active binding, listing each
+binding (thread, when it opened, who opened it) and the exact
+`agentctl chat unbind` command that ends it, and posts nothing. Any
+caller not positively proved to be the owner's own path is restricted
+the same way. The agent ends a binding only when the user asked for the
+rebind, then opens the new thread. The owner's own paths are
+unrestricted and replace as above: `!@NAME` in chat (its acknowledgement
+names the threads this open replaced) and `open-thread` run by the owner
+at a terminal. `agentctl chat bindings NAME` lists an agent's bindings
+read-only (`--all` adds ended ones, `--json` prints a document), across
+every bridge registered for discovery or one named with `--bridge-state`.
+`agentctl chat unbind --bridge-state DIR --thread THREAD` ends one
+binding, records who ended it, and posts an `[agentctl chat bridge]`
+notice in the thread.
+
+Renaming a bound agent is guarded the same way, in both editions:
+`agentctl rename OLD NEW` refuses while OLD has an active binding,
+listing each thread, unless `--move-bindings` carries the bindings to
+NEW (each thread gets an `[agentctl chat bridge]` rename notice) or
+`--end-bindings` ends them (each thread gets a bridge notice and later
+messages there go to the coordinator). Messages in a bound thread are
+routed by the agent's
+generation token, so a renamed agent's thread follows it and a thread
+never lands with a different agent that later takes the old name.
 
 ### Reactions
 

@@ -145,7 +145,7 @@ enum Commands {
     Move(Named),
     /// Rename a running native or adopted agent: registry entry, Herdr agent name, and tab label together. Use it when an agent's warm context is still useful but its purpose changed; prefer a new agent otherwise. An interrupted rename refuses both names until the same command is rerun
     #[command(
-        after_help = "Examples:\n  agentctl rename reviewer release-reviewer\n  agentctl rename reviewer release-reviewer --keep-alias 14d\n\nWith --keep-alias DURATION the old name stays as an alias (REGISTRY/aliases/OLD.json) until\nit expires: commands addressed to OLD reach the same agent, printing one note on standard\nerror, and no new agent may register as OLD while the alias lives. Without it the old name\nis gone at once, as before. `agentctl alias list` shows live aliases, `agentctl alias rm\nOLD` removes one early; an expired alias is removed the next time it is met."
+        after_help = "Examples:\n  agentctl rename reviewer release-reviewer\n  agentctl rename reviewer release-reviewer --keep-alias 14d\n  agentctl rename reviewer release-reviewer --move-bindings\n  agentctl rename reviewer release-reviewer --end-bindings --bridge-state DIR\n\nWith --keep-alias DURATION the old name stays as an alias (REGISTRY/aliases/OLD.json) until\nit expires: commands addressed to OLD reach the same agent, printing one note on standard\nerror, and no new agent may register as OLD while the alias lives. Without it the old name\nis gone at once, as before. `agentctl alias list` shows live aliases, `agentctl alias rm\nOLD` removes one early; an expired alias is removed the next time it is met.\n\nChat bindings (#2818 agentctl-rename-binding-guard): rename scans the bridges registered\nfor discovery in the registry, plus any --bridge-state DIR (repeatable), for active thread\nbindings naming the old name or the agent's generation token. With any found it refuses,\nlisting each thread and the two flags, unless one is given: --move-bindings carries each\nbinding to the new name inside the rename journal and posts an [agentctl chat bridge] notice in each\nthread; --end-bindings ends each binding with reason renamed and posts an [agentctl chat bridge]\nnotice saying later messages there go to the coordinator. --keep-alias does not waive the\nrefusal. The result reports the bindings handled and lists any bridge the scan could not\ncheck prominently (also on standard error); bridges not registered for discovery are\nreported as unchecked, never as empty. A bridge whose bindings cannot be read refuses\nthe rename. Exit status: 0 on success; 1 when the binding guard refuses; 69 when Herdr is unavailable; 75 for another rename failure; 2 for a usage error."
     )]
     Rename(Rename),
     /// Show or remove the old names kept by `rename --keep-alias`
@@ -2000,6 +2000,15 @@ struct Rename {
     /// Keep the old name as an alias of the new one for this long (for example 14d, 48h, 30m); without it the old name stops resolving at once
     #[arg(long = "keep-alias", value_name = "DURATION")]
     keep_alias: Option<String>,
+    /// Carry the agent's active chat bindings to the new name, posting an [agentctl chat bridge] notice in each thread (default: refuse the rename while any active binding exists)
+    #[arg(long = "move-bindings", conflicts_with = "end_bindings")]
+    move_bindings: bool,
+    /// End the agent's active chat bindings with the rename, posting an [agentctl chat bridge] notice in each thread (default: refuse the rename while any active binding exists)
+    #[arg(long = "end-bindings")]
+    end_bindings: bool,
+    /// A bridge state directory to scan for bindings, in addition to the bridges registered for discovery (repeatable; default: discovered bridges only, with undiscovered ones reported as unchecked)
+    #[arg(long = "bridge-state", value_name = "DIR", value_parser = bridge_state_path)]
+    bridge_state: Vec<PathBuf>,
 }
 
 #[derive(Args)]
@@ -2780,9 +2789,19 @@ enum ChatCommand {
     /// Open a new thread bound to a sub-agent (#1334 chat-thread-bind): the
     /// coordinator-side equivalent of the owner's `!@NAME <message>`
     #[command(
-        after_help = "Examples:\n  agentctl chat open-thread --bridge-state ~/.local/state/agentctl/chat --agent museli-lt --text \"please check the gate\"\n  agentctl chat open-thread --bridge-state DIR --agent NAME --file ask.md\n\nPosts the text as a root message in the bridge's first configured channel (or --channel-id), binds the thread it opens to the agent exactly as the owner's !@NAME does, and admits the text as that agent's first request, in the owner's own words. Later owner messages in the thread go to the agent only, its replies post into the thread, and the bridge tells the agent's parent exactly once, as for a !@ thread. Prints one JSON object (schema agentctl-chat-open-thread/v1): agent, channel_id, thread_id, root_message_id, request and service_woken. Exit status: 0 on success; 1 when the agent is unknown or not running (the error prints the exact !@NAME line the owner can paste), the channel is outside the bridge's authority, or the state cannot be read or written; 2 for a usage error."
+        after_help = "Examples:\n  agentctl chat open-thread --bridge-state ~/.local/state/agentctl/chat --agent museli-lt --text \"please check the gate\"\n  agentctl chat open-thread --bridge-state DIR --agent NAME --file ask.md\n\nPosts the text as a root message in the bridge's first configured channel (or --channel-id), binds the thread it opens to the agent exactly as the owner's !@NAME does, and admits the text as that agent's first request, in the owner's own words. Later owner messages in the thread go to the agent only, its replies post into the thread, and the bridge tells the agent's parent exactly once, as for a !@ thread. Prints one JSON object (schema agentctl-chat-open-thread/v1): agent, channel_id, thread_id, root_message_id, request, replaced_threads and service_woken.\n\nBind guard (#2839 agentctl-bind-guard): unless the caller is positively proved to be the owner at a terminal (both standard streams terminals in the foreground of the controlling terminal, AGENTCTL_AGENT unset, no harness ancestor, no proved agent caller), the command refuses when the agent already has an active binding. The refusal lists each binding and its exact `agentctl chat unbind` command, and posts and writes nothing. End a binding only if the user has asked you to end it, then run open-thread again. Check first with `agentctl chat bindings NAME`. The owner's own paths (!@NAME and a proved owner terminal) are unrestricted and replace the agent's other direct threads, one live thread per agent.\n\nExit status: 0 on success; 1 when the agent is unknown or not running (the error prints the exact !@NAME line the owner can paste), the bind guard refuses, the channel is outside the bridge's authority, or the state cannot be read or written; 2 for a usage error."
     )]
     OpenThread(ChatOpenThread),
+    /// List one agent's chat thread bindings, read-only (#2839 agentctl-bind-guard)
+    #[command(
+        after_help = "Examples:\n  agentctl chat bindings museli-lt\n  agentctl chat bindings museli-lt --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat bindings museli-lt --all --json\n\nLists the agent's active bindings, oldest first: thread, agent, when the binding opened (UTC), who opened it (`not recorded` for bindings written before openers were recorded), the bridge state directory, and the binding state. --all adds ended bindings with their ended reasons. With --bridge-state DIR or --bridge NAME it covers that one bridge; without either it covers every bridge registered for discovery in the registry, so an agent can check everywhere before it binds anywhere. --json prints one document (schema agentctl-chat-bindings/v1) with the same fields, times also as Unix milliseconds. A bridge whose bindings cannot be read fails the command naming its path. Read-only; never contacts Herdr or the provider. Exit status: 0 on success (including no bindings); 1 when a bindings file cannot be read or no bridge is registered for discovery; 2 for a usage error."
+    )]
+    Bindings(ChatBindings),
+    /// End one thread's chat binding (#2839 agentctl-bind-guard)
+    #[command(
+        after_help = "Examples:\n  agentctl chat unbind --bridge-state ~/.local/state/agentctl/chat --thread spaces/example/threads/abc\n  agentctl chat unbind --bridge-state DIR --thread THREAD --reason \"the user asked to move this conversation\"\n\nEnds the one active binding naming --thread: the binding's state becomes ended durably, the reason records who ended it (cli-end:owner-terminal, cli-end:agent:NAME or cli-end:unproved-caller, plus --reason words when given), and one [agentctl chat bridge] notice posts in the thread saying later messages there go to the coordinator. Prints one JSON object (schema agentctl-chat-unbind/v1): thread_id, agent, ended, reason and notice_posted (whether the notice was posted at once rather than left for the running service).\n\nEnd a binding only if the user has asked you to end it. `agentctl chat open-thread` refuses while the agent has an active binding and prints this command for each one; run it when the user asked for the rebind, then open the new thread. Check bindings first with `agentctl chat bindings NAME`. Exit status: 0 when the binding ended; 1 when the thread has no active binding or the state cannot be read or written; 2 for a usage error."
+    )]
+    Unbind(ChatUnbind),
     /// Run one bounded delivery, terminal-capture, and outbound recovery pass; its sends wait for
     /// the agent's lifecycle lock at urgent rank, ahead of watcher and ordinary Rust waiters
     /// once registered on every gate of its set, across a layout migration too, apart from
@@ -3299,6 +3318,33 @@ impl ChatOpenThread {
         .read_bounded(MAX_CHAT_PUBLISH_BYTES, "chat open-thread message")?
         .ok_or_else(|| "chat open-thread requires message text or --file".to_owned())
     }
+}
+
+#[derive(Args)]
+struct ChatBindings {
+    #[command(flatten)]
+    target: ChatTarget,
+    /// Registered name of the agent whose bindings are listed
+    #[arg(value_name = "NAME")]
+    agent: String,
+    /// Also list ended bindings, with their ended reasons
+    #[arg(long)]
+    all: bool,
+    /// Print one JSON document (schema agentctl-chat-bindings/v1) instead of the text listing
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ChatUnbind {
+    #[command(flatten)]
+    state: ChatState,
+    /// Exact provider thread ID of the binding to end
+    #[arg(long, value_name = "THREAD", allow_hyphen_values = true)]
+    thread: String,
+    /// Why the binding ends, recorded after the actor in the ended reason (default: none recorded)
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
 }
 
 #[derive(Args)]
@@ -7575,11 +7621,41 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             return Ok(0);
         }
         Commands::Move(value) => manager.move_to_project_workspace(&value.name)?,
-        Commands::Rename(value) => manager.rename_keep_alias(
-            &value.agent.name,
-            &value.new_name,
-            value.keep_alias.as_deref(),
-        )?,
+        Commands::Rename(value) => {
+            let bindings = if value.move_bindings {
+                crate::subagents::RenameBindings::Move
+            } else if value.end_bindings {
+                crate::subagents::RenameBindings::End
+            } else {
+                crate::subagents::RenameBindings::Refuse
+            };
+            let result = manager.rename_with_bindings(
+                &value.agent.name,
+                &value.new_name,
+                value.keep_alias.as_deref(),
+                bindings,
+                &value.bridge_state,
+            )?;
+            // Unchecked bridges are prominent, not a footnote in the
+            // result JSON (#2818 agentctl-rename-binding-guard).
+            if let Some(unchecked) = result
+                .get("chat_bindings_unchecked")
+                .and_then(Value::as_array)
+                .filter(|list| !list.is_empty())
+            {
+                let named: Vec<String> = unchecked
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                eprintln!(
+                    "agentctl: warning: rename did not check chat bindings in {} bridge(s): {}",
+                    named.len(),
+                    named.join(", ")
+                );
+            }
+            result
+        }
         Commands::Alias(value) => match &value.command {
             AliasCommand::List => manager.alias_list()?,
             AliasCommand::Rm(named) => manager.alias_remove(&named.name)?,
@@ -9017,6 +9093,32 @@ fn chat_target(
     .map_err(|problem| lookup_failure(&problem))
 }
 
+/// The bind-guard caller proof for this process (#2839
+/// agentctl-bind-guard): the ancestry-proved agent caller (or the
+/// agentcloud session's agent, which names the caller where no local
+/// harness exists), else the approve-style owner terminal proof.
+/// Anything that cannot be gathered proves nothing: the proof fails
+/// closed to restricted.
+fn bind_caller_proof(registry: &Path, herdr_bin: &Path) -> crate::chat_service::BindCallerProof {
+    // A registry that cannot be opened proves no absence of a
+    // registered ancestor, so it never reaches the terminal proof.
+    let Ok(client) = HerdrClient::with_executable("direct", herdr_bin) else {
+        return crate::chat_service::BindCallerProof::Unproved;
+    };
+    let Ok(manager) = ManagedAgents::new(&client, registry) else {
+        return crate::chat_service::BindCallerProof::Unproved;
+    };
+    let caller_agent = std::env::var("AGENTCLOUD_SESSION_ID")
+        .ok()
+        .filter(|session| !session.is_empty())
+        .and_then(|session| manager.agent_for_cloud_session(&session))
+        .or_else(|| manager.caller_edge().map(|edge| edge.agent));
+    crate::chat_service::BindCallerProof::decide(
+        caller_agent,
+        crate::console::owner_terminal_proof(&crate::console::owner_terminal_facts()),
+    )
+}
+
 fn lookup_failure(problem: &str) -> Failure {
     Failure::Chat(crate::chat_service::ChatServiceError::Runtime(
         crate::chat_runtime::ChatRuntimeError::Invalid(problem.to_owned()),
@@ -9625,12 +9727,43 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
         }
         ChatCommand::OpenThread(value) => {
             let body = value.read_message().map_err(Failure::Usage)?;
+            let proof = bind_caller_proof(&registry, &herdr_bin);
             let result = crate::chat_service::open_thread(
                 &value.state.dir(&registry),
                 &registry,
                 value.channel_id.as_deref(),
                 &value.agent,
                 &body,
+                &proof,
+            )
+            .map_err(Failure::Chat)?;
+            write_json(&result).map_err(Failure::Output)?;
+            Ok(0)
+        }
+        ChatCommand::Bindings(value) => {
+            let state = match (&value.target.bridge_state, &value.target.bridge) {
+                (Some(state), _) => Some(state.clone()),
+                (None, Some(name)) => Some(crate::chat_lookup::named_state(&registry, name)),
+                (None, None) => None,
+            };
+            let output = crate::chat_service::bindings(
+                &registry,
+                state.as_deref(),
+                &value.agent,
+                value.all,
+                value.json,
+            )
+            .map_err(Failure::Chat)?;
+            write_text(&output).map_err(Failure::Output)?;
+            Ok(0)
+        }
+        ChatCommand::Unbind(value) => {
+            let proof = bind_caller_proof(&registry, &herdr_bin);
+            let result = crate::chat_service::unbind(
+                &value.state.dir(&registry),
+                &value.thread,
+                value.reason.as_deref(),
+                &proof,
             )
             .map_err(Failure::Chat)?;
             write_json(&result).map_err(Failure::Output)?;
@@ -12651,6 +12784,105 @@ mod tests {
         assert!(crate::CHAT_USER_GUIDE.contains("\"$VT\" file --file-id="));
         assert!(crate::CHAT_USER_GUIDE.contains("search-server"));
         assert!(crate::CHAT_USER_GUIDE.contains("#1695"));
+    }
+
+    #[test]
+    fn chat_bindings_and_unbind_parse_their_shapes() {
+        // #2839 agentctl-bind-guard.
+        let parsed = Cli::try_parse_from(["agentctl", "chat", "bindings", "museli-lt"])
+            .expect("bindings with no bridge named");
+        let Some(Commands::Chat(Chat {
+            command: ChatCommand::Bindings(bindings),
+        })) = parsed.command
+        else {
+            panic!("expected bindings command");
+        };
+        assert_eq!(bindings.agent, "museli-lt");
+        assert!(!bindings.all);
+        assert!(!bindings.json);
+        assert!(bindings.target.bridge_state.is_none());
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "bindings",
+            "museli-lt",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--all",
+            "--json",
+        ])
+        .expect("bindings with flags");
+        let Some(Commands::Chat(Chat {
+            command: ChatCommand::Bindings(bindings),
+        })) = parsed.command
+        else {
+            panic!("expected bindings command");
+        };
+        assert!(bindings.all);
+        assert!(bindings.json);
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "unbind",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--thread",
+            "spaces/example/threads/abc",
+            "--reason",
+            "the user asked",
+        ])
+        .expect("unbind");
+        let Some(Commands::Chat(Chat {
+            command: ChatCommand::Unbind(unbind),
+        })) = parsed.command
+        else {
+            panic!("expected unbind command");
+        };
+        assert_eq!(unbind.thread, "spaces/example/threads/abc");
+        assert_eq!(unbind.reason.as_deref(), Some("the user asked"));
+        // Unbind without a bridge state is a usage error.
+        assert!(Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "unbind",
+            "--thread",
+            "spaces/example/threads/abc",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn rename_binding_flags_parse_and_conflict() {
+        // #2818 agentctl-rename-binding-guard.
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "rename",
+            "worker",
+            "reviewer",
+            "--move-bindings",
+            "--bridge-state",
+            "/tmp/one",
+            "--bridge-state",
+            "/tmp/two",
+        ])
+        .expect("rename with move-bindings");
+        let Some(Commands::Rename(rename)) = parsed.command else {
+            panic!("expected rename command");
+        };
+        assert!(rename.move_bindings);
+        assert!(!rename.end_bindings);
+        assert_eq!(rename.bridge_state.len(), 2);
+        let error = Cli::try_parse_from([
+            "agentctl",
+            "rename",
+            "worker",
+            "reviewer",
+            "--move-bindings",
+            "--end-bindings",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

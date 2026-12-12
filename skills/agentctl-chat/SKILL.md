@@ -195,11 +195,15 @@ binds the new thread to that agent exactly as the owner's
 message in that thread goes to the bound agent only, its replies post
 into the thread, and the bridge tells you — the parent — exactly once,
 with the `agentctl read NAME` and `agentctl chat thread` commands for
-catching up. An agent has at most one live direct thread: opening this
-thread ends the agent's other direct threads (whoever opened them), and
-the bridge posts a link to this thread in each one it ends. The
-command's JSON lists them as `replaced_threads`; name them to the owner
-so they know which thread moved. Confirm to the owner in your reply
+catching up. An agent has at most one live direct thread, and an
+agent-run open never displaces one: if the agent already has an active
+binding the command refuses, posts nothing, and lists the binding with
+the exact `agentctl chat unbind` command (`agentctl chat bindings NAME`
+checks first). End a binding only if the user asked you to end it or
+move the conversation, then open again; otherwise tell the owner which
+thread already holds the agent. Only the owner's own paths (`!@NAME`, a
+proved owner terminal) replace other direct threads, and their JSON or
+acknowledgement names the threads replaced. Confirm to the owner in your reply
 with the thread the command printed. If you cannot open it (no bridge rights, no such agent,
 a cross-host agent), reply with the exact line for the owner to paste,
 filling in the resolved name and their words: `!@NAME <text>`.

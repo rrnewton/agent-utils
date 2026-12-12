@@ -271,7 +271,45 @@ def parser() -> argparse.ArgumentParser:
     rename.add_argument("new_name", metavar="NEW", help="new registered name (lowercase letters, digits, hyphens)")
     rename.add_argument("--keep-alias", metavar="DURATION", default=None,
         help="keep the old name as an alias of the new one for this long (for example 14d, 48h, 30m); "
-             "without it the old name stops resolving at once")
+             "without it the old name stops resolving at once; it does not waive the chat-binding refusal")
+    rename_bindings = rename.add_mutually_exclusive_group()
+    rename_bindings.add_argument("--move-bindings", action="store_true",
+        help="carry the agent's active chat bindings to the new name, queueing an "
+             "[agentctl chat bridge] notice in each thread for the bridge to post (default: "
+             "refuse the rename while any active binding exists in a scanned bridge)")
+    rename_bindings.add_argument("--end-bindings", action="store_true",
+        help="end the agent's active chat bindings with the rename, queueing an "
+             "[agentctl chat bridge] notice "
+             "in each thread for the bridge to post (default: refuse the rename while any active "
+             "binding exists in a scanned bridge)")
+    rename.add_argument("--bridge-state", action="append", default=[], metavar="DIR",
+        help="a bridge state directory to scan for bindings, in addition to the bridges registered "
+             "for discovery (repeatable; default: discovered bridges only, with bridges the scan "
+             "could not check reported as unchecked)")
+    rename.epilog = (rename.epilog or "") + (
+        "\n  agentctl rename reviewer release-reviewer --keep-alias 14d\n"
+        "  agentctl rename reviewer release-reviewer --move-bindings\n"
+        "  agentctl rename reviewer release-reviewer --end-bindings --bridge-state DIR\n\n"
+        "With --keep-alias DURATION the old name stays as an alias (REGISTRY/aliases/OLD.json) until\n"
+        "it expires: commands addressed to OLD reach the same agent, printing one note on standard\n"
+        "error, and no new agent may register as OLD while the alias lives. Without it the old name\n"
+        "is gone at once, as before. `agentctl alias list` shows live aliases, `agentctl alias rm\n"
+        "OLD` removes one early; an expired alias is removed the next time it is met.\n\n"
+        "Chat bindings (#2818 agentctl-rename-binding-guard): rename scans the bridges registered\n"
+        "for discovery in the registry, plus any --bridge-state DIR (repeatable), for active thread\n"
+        "bindings naming the old name or the agent's generation token (current or former). With any\n"
+        "found it refuses by default, listing each thread and the two flags, and renames nothing,\n"
+        "unless one flag is given: --move-bindings carries each binding to the new name inside the\n"
+        "rename journal and queues an [agentctl chat bridge] notice in each thread for the\n"
+        "bridge to post; --end-bindings ends each binding with reason renamed and queues an\n"
+        "[agentctl chat bridge] notice saying later messages there go to the coordinator.\n"
+        "--keep-alias does not waive the refusal. The result reports the bindings handled\n"
+        "and lists any bridge the scan could not check prominently (also on standard error),\n"
+        "never as empty; bridges not registered for discovery\n"
+        "and not named with --bridge-state were not checked. A bridge whose bindings cannot be read\n"
+        "refuses the rename. The bindings and their bridge are the Rust edition's; this edition\n"
+        "guards its rename against stranding them. Exit status: 0 on success; 1 when the binding\n"
+        "guard refuses; 69 when Herdr is unavailable; 75 for another rename failure; 2 for a usage error.")
     alias = command("alias", "Show or remove the old names kept by `rename --keep-alias`.",
         "agentctl alias list")
     alias_commands = alias.add_subparsers(dest="alias_command", required=True, metavar="COMMAND")
@@ -952,7 +990,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "set-model":
             raise ValueError("set-model is implemented only by the Rust edition")
         elif args.command == "rename":
-            result = sessions.rename(name, args.new_name, keep_alias=args.keep_alias)
+            result = sessions.rename(
+                name, args.new_name, keep_alias=args.keep_alias,
+                bindings=("move" if args.move_bindings
+                          else "end" if args.end_bindings else "refuse"),
+                bridge_states=args.bridge_state)
+            # Unchecked bridges are prominent, not a footnote in the
+            # result JSON (#2818 agentctl-rename-binding-guard).
+            unchecked = result.get("chat_bindings_unchecked")
+            if isinstance(unchecked, list) and unchecked:
+                named = [path for path in unchecked if isinstance(path, str)]
+                print("agentctl: warning: rename did not check chat bindings in "
+                      f"{len(named)} bridge(s): {', '.join(named)}", file=sys.stderr)
         elif args.command == "alias":
             result = (sessions.alias_list() if args.alias_command == "list"
                       else sessions.alias_remove(args.name))

@@ -1043,6 +1043,22 @@ there a previous prompt earns one only from proof its record carries.
   `--reply-notice-after`). A TUI target is reminded by the pane rules instead
   and gets no mid-turn notice.
 
+Thread bindings are bridge state, not a harness surface, so the bind
+and rename guards (#2839 agentctl-bind-guard, #2818
+agentctl-rename-binding-guard) apply to every bound agent alike: a
+restricted `chat open-thread` refuses while an active binding exists,
+owner paths replace it (one live thread per agent), admission routes a
+bound thread by generation token, and `chat bindings` / `chat unbind`
+list and end bindings. The one per-harness fact is the caller proof:
+the console's owner-terminal proof recognises Claude Code, Codex, and
+Muse ancestors by program name (`sender_header::harness_ancestor`),
+plus any registered agent whose pinned acting process is an ancestor
+(unknown-TUI agents included; a headless caller has no foreground
+terminal and is restricted regardless); an unregistered unknown harness at a
+foreground terminal with no `AGENTCTL_AGENT` is the console proof's
+existing limit. `rename`'s binding guard is mirrored in the Python
+edition; the chat commands themselves stay Rust-only (below).
+
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 
 `agentctl watch-agents` classifies every watched agent each pass and
@@ -1551,7 +1567,15 @@ differential lockstep for the interactive core, but it is not identical:
   same one acquisition only; Python gains no urgent or watcher sender. The
   watcher companion and the waiter `rank` key need no Python reader.
 - Multi-agent chat bang commands (`!who`, `!@NAME`, `!end`) are
-  **Rust-only**; Python chat remains a single-coordinator bridge.
+  **Rust-only**; Python chat remains a single-coordinator bridge. The
+  bind guard's chat commands (`chat open-thread` restriction, `chat
+  bindings`, `chat unbind`, token routing at admission; #2839
+  agentctl-bind-guard) are Rust-only with them, but `rename`'s
+  chat-binding guard (#2818 agentctl-rename-binding-guard: scan,
+  refusal, `--move-bindings` / `--end-bindings` in the shared rename
+  journal, bridge notices) is mirrored here, because rename is
+  interactive core and a Python rename must not strand a Rust bridge's
+  bindings.
 - Verified submission covers **Claude Code and Codex only**
   (`VERIFIED_HARNESSES` in `py/agentctl/submission.py`); its form
   adapters are likewise Claude and Codex only

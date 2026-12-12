@@ -219,6 +219,9 @@ pub enum AgentError {
     Client(AdapterError),
     /// Delivery could not proceed, with no more specific send outcome.
     Delivery(String),
+    /// A guard refused the command before anything changed (exit 1,
+    /// not busy: retrying unchanged refuses again).
+    Refused(String),
     /// Nothing was injected; the durable prompt remains safe to retry.
     Pending(UndeliveredMessage),
     /// Injection may have succeeded; an automatic retry could duplicate a turn.
@@ -236,6 +239,7 @@ impl AgentError {
         match self {
             Self::Client(error) => error.exit_code(),
             Self::Delivery(_) | Self::Pending(_) => EXIT_BUSY,
+            Self::Refused(_) => 1,
             Self::PossiblySubmitted(_) => EXIT_TIMEOUT,
         }
     }
@@ -245,7 +249,7 @@ impl AgentError {
     pub const fn undelivered(&self) -> Option<&UndeliveredMessage> {
         match self {
             Self::Pending(message) | Self::PossiblySubmitted(message) => Some(message),
-            Self::Client(_) | Self::Delivery(_) => None,
+            Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => None,
         }
     }
 
@@ -253,7 +257,7 @@ impl AgentError {
     #[must_use]
     pub const fn outcome(&self) -> Option<QueueOutcome> {
         match self {
-            Self::Client(_) | Self::Delivery(_) => None,
+            Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => None,
             Self::Pending(_) => Some(QueueOutcome::Pending),
             Self::PossiblySubmitted(_) => Some(QueueOutcome::PossiblySubmitted),
         }
@@ -274,7 +278,9 @@ impl AgentError {
         match self {
             Self::Pending(message) => message.still_queued,
             // A possibly-submitted prompt is filed, never typed again.
-            Self::PossiblySubmitted(_) | Self::Client(_) | Self::Delivery(_) => false,
+            Self::PossiblySubmitted(_) | Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => {
+                false
+            }
         }
     }
 
@@ -293,7 +299,7 @@ impl AgentError {
                 "do not resend blindly: it may have been typed; the receipt command says whether \
                  it reached the pane"
             }
-            Self::Client(_) | Self::Delivery(_) => "see the error",
+            Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => "see the error",
         }
     }
 }
@@ -302,7 +308,7 @@ impl fmt::Display for AgentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Client(error) => fmt::Display::fmt(error, formatter),
-            Self::Delivery(message) => formatter.write_str(message),
+            Self::Delivery(message) | Self::Refused(message) => formatter.write_str(message),
             Self::Pending(message) | Self::PossiblySubmitted(message) => {
                 formatter.write_str(&message.message)
             }

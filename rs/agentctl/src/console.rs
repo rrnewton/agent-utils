@@ -414,6 +414,65 @@ impl Drop for RawTerminal {
     }
 }
 
+/// The process and terminal facts the owner-at-a-terminal proof
+/// (#670, #2839 agentctl-bind-guard) is decided from. Gathered once
+/// per command; tests supply each fact directly, as
+/// `sender_header::Sources` does for sender resolution. No fact is
+/// an identity claim: the environment variable can only restrict,
+/// never prove, and message text is never read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OwnerTerminalFacts {
+    /// Standard input is a terminal.
+    pub stdin_terminal: bool,
+    /// Standard output is a terminal.
+    pub stdout_terminal: bool,
+    /// Standard input is this process's controlling terminal in its
+    /// foreground group.
+    pub foreground: bool,
+    /// `AGENTCTL_AGENT` is set to a non-empty value.
+    pub agent_env_set: bool,
+    /// The nearest coding-agent harness ancestor, as `(program, pid)`.
+    pub harness_ancestor: Option<(String, u32)>,
+}
+
+/// [`OwnerTerminalFacts`] for this process.
+#[must_use]
+pub(crate) fn owner_terminal_facts() -> OwnerTerminalFacts {
+    // SAFETY: isatty and the process-ID calls only inspect.
+    let (stdin_terminal, stdout_terminal, foreground) = unsafe {
+        (
+            libc::isatty(0) == 1,
+            libc::isatty(1) == 1,
+            libc::tcgetsid(0) == libc::getsid(0) && libc::tcgetpgrp(0) == libc::getpgrp(),
+        )
+    };
+    OwnerTerminalFacts {
+        stdin_terminal,
+        stdout_terminal,
+        foreground,
+        agent_env_set: std::env::var("AGENTCTL_AGENT").is_ok_and(|value| !value.is_empty()),
+        harness_ancestor: crate::sender_header::harness_ancestor(
+            Path::new("/proc"),
+            std::process::id(),
+        ),
+    }
+}
+
+/// Whether `facts` positively prove the owner at a terminal: both
+/// standard streams are terminals, standard input is the controlling
+/// terminal in its foreground group, `AGENTCTL_AGENT` is unset, and
+/// no coding-agent harness is an ancestor. Every other combination
+/// is unproved, so a caller reached through a pane runner, `setsid`,
+/// or a service unit never passes.
+#[must_use]
+pub(crate) fn owner_terminal_proof(facts: &OwnerTerminalFacts) -> bool {
+    facts.stdin_terminal
+        && facts.stdout_terminal
+        && facts.foreground
+        && !facts.agent_env_set
+        && facts.harness_ancestor.is_none()
+}
+
 /// The owner-at-a-terminal proof the console requires before it starts
 /// (#670): both standard streams are terminals, standard input is this
 /// process's controlling terminal in its foreground group,
@@ -422,28 +481,22 @@ impl Drop for RawTerminal {
 /// `send --raw-slash` takes the same proof for its owner sender (#2838
 /// agentctl-model-failure-idle), so the two never drift apart.
 pub(crate) fn authenticate() -> Result<(String, String), String> {
-    // SAFETY: isatty and the process-ID calls only inspect.
-    unsafe {
-        if libc::isatty(0) != 1 {
-            return Err("console needs a terminal on standard input".to_owned());
-        }
-        if libc::isatty(1) != 1 {
-            return Err("console needs a terminal on standard output".to_owned());
-        }
-        if libc::tcgetsid(0) != libc::getsid(0) || libc::tcgetpgrp(0) != libc::getpgrp() {
-            return Err(
-                "console must run in the foreground of its controlling terminal".to_owned(),
-            );
-        }
+    let facts = owner_terminal_facts();
+    if !facts.stdin_terminal {
+        return Err("console needs a terminal on standard input".to_owned());
     }
-    if std::env::var("AGENTCTL_AGENT").is_ok_and(|value| !value.is_empty()) {
+    if !facts.stdout_terminal {
+        return Err("console needs a terminal on standard output".to_owned());
+    }
+    if !facts.foreground {
+        return Err("console must run in the foreground of its controlling terminal".to_owned());
+    }
+    if facts.agent_env_set {
         return Err(
             "console answers for the owner, not an agent (AGENTCTL_AGENT is set)".to_owned(),
         );
     }
-    if let Some((program, pid)) =
-        crate::sender_header::harness_ancestor(Path::new("/proc"), std::process::id())
-    {
+    if let Some((program, pid)) = &facts.harness_ancestor {
         return Err(format!(
             "console refuses to run inside a harness ({program} pid {pid}); a lane cannot type as the owner"
         ));
@@ -966,6 +1019,58 @@ mod tests {
         assert!(matches!(editor.feed(b'\n'), Action::Changed));
         feed(&mut editor, b"two");
         assert_eq!(editor.take_text(), "one\ntwo");
+    }
+
+    #[test]
+    fn owner_terminal_proof_fails_closed_on_every_forged_shape() {
+        // #2839 agentctl-bind-guard: only the full fact set proves
+        // the owner; every forged or detached shape is restricted.
+        let owner = OwnerTerminalFacts {
+            stdin_terminal: true,
+            stdout_terminal: true,
+            foreground: true,
+            agent_env_set: false,
+            harness_ancestor: None,
+        };
+        assert!(owner_terminal_proof(&owner));
+        let forged = [
+            // AGENTCTL_AGENT spoofed to any value inside a harness.
+            OwnerTerminalFacts {
+                agent_env_set: true,
+                harness_ancestor: Some(("muse".to_owned(), 42)),
+                ..owner.clone()
+            },
+            // The variable unset, but a harness still runs the caller.
+            OwnerTerminalFacts {
+                harness_ancestor: Some(("claude".to_owned(), 42)),
+                ..owner.clone()
+            },
+            // Pane-runner shape: no terminal on stdin.
+            OwnerTerminalFacts {
+                stdin_terminal: false,
+                ..owner.clone()
+            },
+            // Detached shape: a terminal exists but this process is
+            // not its foreground group (setsid, service unit).
+            OwnerTerminalFacts {
+                foreground: false,
+                ..owner.clone()
+            },
+            // Redirected output.
+            OwnerTerminalFacts {
+                stdout_terminal: false,
+                ..owner.clone()
+            },
+            // A plain agent pane: terminal facts pass, ancestry does
+            // not.
+            OwnerTerminalFacts {
+                agent_env_set: true,
+                ..owner.clone()
+            },
+        ];
+        for facts in &forged {
+            assert!(!owner_terminal_proof(facts), "{facts:?}");
+        }
     }
 
     #[test]

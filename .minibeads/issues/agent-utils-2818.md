@@ -1,13 +1,14 @@
 ---
 title: 'agentctl-rename-binding-guard: rename refuses or moves chat bindings instead of stranding them on the old name'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - agentctl
 - chat
 created_at: 2026-12-05T16:56:02-05:00
-updated_at: 2026-12-05T16:56:02-05:00
+updated_at: 2026-12-11T23:36:44-08:00
+closed_at: 2026-12-11T23:36:44-08:00
 ---
 
 # Description
@@ -43,3 +44,15 @@ Reader skew: the journal's new keys are optional and written only when a binding
 P1, owner-requested, one design with #2839 agentctl-bind-guard (the bind guard, `chat bindings`, and `chat unbind`). The token-at-admission check lands in the same change, not later: it is the condition under which reporting undiscovered bridges as unchecked is safe.
 
 Related: #2744 agentctl-chat-binding-follows-token-not-name covers the successor-carries-the-token stall and picks the same follow-by-token behaviour; #2809 chat-bridge-rename-strands-requests covers listing and retiring the requests such stalls leave behind. This issue covers preventing the strand at rename time.
+
+[spacecraft-preview] Delivered with #2839 agentctl-bind-guard, in both editions for rename:
+the Python edition's rename scans, refuses (exit 1), and moves or ends bindings inside the
+shared journal with the identical deterministic notices, because rename is differential
+lockstep and a Python rename must not strand a Rust bridge's bindings. Matching covers the
+current and former generation tokens plus the old name, and a name-only matched binding
+moves too. The dead-binding sweep judges by token first, so a renamed agent whose old name
+was reused is not unbound by the new holder. Bridges not registered for discovery cannot be
+enumerated: the result lists `bridges/` entries discovery could not inspect as unchecked
+(also on standard error) and states that unregistered bridges were not checked. Notices
+post as `[agentctl chat bridge] NOTICE` through the central flush. Unverified: no live
+bridge or registry was touched; tests and the identity differential use scratch state only.

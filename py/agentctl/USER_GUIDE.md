@@ -3898,8 +3898,26 @@ workspace, and when OLD has no anchor. It writes a journal under
 `.agentctl/.renames/` first; if it is interrupted, both names refuse every
 command until the same `agentctl rename OLD NEW` is rerun, which verifies the
 pane again and finishes. The record keeps its earlier names in `name_history`.
-wrkslots slots, chat bindings, and scheduled prompts that name OLD are not
-changed.
+
+Chat bindings (#2818 agentctl-rename-binding-guard) are guarded in both
+editions, although the bindings and their bridge are the Rust edition's.
+Before writing its journal, rename scans the bridges registered for discovery
+in the registry, plus any repeatable `--bridge-state DIR`, for active thread
+bindings naming OLD or the agent's generation token (current or former). With
+any found it refuses by default, listing each thread and the two flags, and
+renames nothing; `--keep-alias` does not waive the refusal, because the binding
+file would strand again at expiry. `--move-bindings` carries each binding to
+NEW inside the rename journal, token unchanged, and queues one
+`[agentctl chat bridge]` notice in each thread for the bridge to post;
+`--end-bindings` ends each binding with reason `renamed` and queues an
+`[agentctl chat bridge]` notice saying later messages there go to the
+coordinator. An interrupted rename is rerun with the same flag, and
+the binding step finishes exactly once. A bridge whose bindings cannot be read
+refuses the rename, naming the path. The result reports `chat_bindings` and
+lists any bridge the scan could not check in `chat_bindings_unchecked`, also as
+a warning on standard error, never as empty; bridges not registered for
+discovery and not named with `--bridge-state` were not checked. wrkslots slots
+and scheduled prompts that name OLD are not changed.
 
 `agentctl doctor` compares every record with Herdr and prints one JSON report:
 per record `workspace-missing`, `tab-missing` and `pane-missing` (Herdr has

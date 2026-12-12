@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -447,6 +448,443 @@ def test_recovery_after_the_harness_exits_finishes_the_registry_and_leaves_the_p
     assert manager._directory("new").exists() and not manager._directory("old").exists()
     assert fake.labels[tab] == "old"  # the pane's presentation is not changed
     manager.start("old", cwd=str(tmp_path), harness="claude")  # both names usable again
+
+
+# Rename and chat bindings (#2818 agentctl-rename-binding-guard). The
+# bindings are the Rust bridge's documents; this edition's rename
+# refuses, moves, or ends them so it cannot strand a thread.
+
+
+def _chat_binding(
+    name: str, token: str, *, thread: str = "spaces/example/threads/one",
+    root: str = "spaces/example/messages/root-one", state: str = "active",
+    opened_by: str | None = "owner-bang",
+) -> dict[str, object]:
+    binding: dict[str, object] = {
+        "channel_id": "spaces/example", "thread_id": thread, "agent_name": name,
+        "agent_token": token, "root_message_id": root,
+        "opened_at_millis": 1_700_000_000_123, "state": state,
+        "parent_notice_id": f"chat-bind-{thread.rsplit('/', 1)[-1]}",
+        "parent_notified": True,
+    }
+    if opened_by is not None:
+        binding["opened_by"] = opened_by
+    return binding
+
+
+def _chat_bridge(
+    state: Path, bindings: list[dict[str, object]] | None, *,
+    extra: dict[str, object] | None = None,
+) -> Path:
+    """One private bridge state as the Rust inspection accepts it."""
+    (state / "requests").mkdir(parents=True)
+    (state / "replies").mkdir()
+    for directory in (state, state / "requests", state / "replies"):
+        directory.chmod(0o700)
+    (state / "bridge.json").write_text(json.dumps({
+        "version": 1,
+        "config": {
+            "subscription_plugin": "fixture",
+            "channel_ids": ["spaces/example"],
+            "allowed_senders": ["users/owner"],
+            "agent_name": "coordinator",
+            "agent_label": "coordinator",
+            "outbound_enabled": False,
+            "ack_reaction": None,
+        },
+    }), encoding="utf-8")
+    (state / "bridge.json").chmod(0o600)
+    if bindings is not None:
+        (state / "thread-bindings.json").write_text(json.dumps({
+            "schema": "agentctl-chat-bindings/v1", "bindings": bindings, **(extra or {}),
+        }), encoding="utf-8")
+        (state / "thread-bindings.json").chmod(0o600)
+    return state
+
+
+def _chat_rows(state: Path) -> list[dict[str, object]]:
+    document = cast(dict[str, object], json.loads(
+        (state / "thread-bindings.json").read_text(encoding="utf-8")))
+    return cast(list[dict[str, object]], document["bindings"])
+
+
+def _rename_journal_paths(manager: ManagedAgents) -> list[Path]:
+    directory = manager.registry / ".renames"
+    return sorted(directory.glob("*.json")) if directory.exists() else []
+
+
+def _crash_on_rename_tab(
+    fake: FakeManagedClient, monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[str, str], None]:
+    real = fake.rename_tab
+
+    def crash(tab_id: str, label: str) -> None:
+        raise HerdrUnavailable("simulated crash inside rename")
+
+    monkeypatch.setattr(fake, "rename_tab", crash)
+    return real
+
+
+def _crash_on_journal_remove(
+    manager: ManagedAgents, monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[dict[str, object]], None]:
+    """Crash after the binding step, before the journal is removed."""
+    real = manager._remove_rename_journal
+
+    def crash(journal: dict[str, object]) -> None:
+        raise AgentDeliveryError("simulated crash after the binding step")
+
+    monkeypatch.setattr(manager, "_remove_rename_journal", crash)
+    return real
+
+
+@pytest.mark.parametrize("keep_alias", [None, "14d"])
+def test_rename_chat_bindings_refuse_by_default_and_change_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keep_alias: str | None,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, fake, _pane = _started(tmp_path, monkeypatch, "old")
+    tab = manager.get("old").tab_id or ""
+    state = _chat_bridge(manager.registry / "bridges" / "bridge-a",
+                         [_chat_binding("old", manager.get("old").token)])
+    broken = manager.registry / "bridges" / "broken"
+    broken.mkdir()
+    bindings_before = (state / "thread-bindings.json").read_bytes()
+    record_before = (manager._directory("old") / "agent.json").read_bytes()
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new", keep_alias=keep_alias)
+    # Word for word the Rust edition's refusal, unchecked bridge and
+    # both flags included; --keep-alias does not waive it.
+    assert caught.value.exit_code == 1
+    assert str(caught.value) == (
+        "rename refused: agent 'old' has 1 active chat binding:\n"
+        f"  thread spaces/example/threads/one (bridge {os.path.realpath(state)}), "
+        "opened 2023-11-14T22:13:20.123Z, opened_by: owner-bang\n"
+        f"Unchecked bridges (bindings not checked there): {broken}\n"
+        "Renaming old to new would strand those threads on the old name.\n"
+        "Re-run with one of:\n"
+        "  agentctl rename old new --move-bindings    threads follow to new; each "
+        "thread gets an [agentctl chat bridge] rename notice\n"
+        "  agentctl rename old new --end-bindings     bindings end; each thread gets "
+        "an [agentctl chat bridge] notice and later messages there go to the coordinator")
+    assert (state / "thread-bindings.json").read_bytes() == bindings_before
+    assert (manager._directory("old") / "agent.json").read_bytes() == record_before
+    assert not manager._directory("new").exists()
+    assert not _rename_journal_paths(manager)
+    assert not (manager.registry / "aliases" / "old.json").exists()
+    assert fake.labels[tab] == "old" and "old" in fake.agent_names()
+
+
+def test_rename_chat_bindings_match_a_former_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, _fake, _pane = _started(tmp_path, monkeypatch, "old")
+    record = manager.get("old")
+    record._unknown["former_tokens"] = ["former-generation"]
+    manager._save(record)
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", [
+        _chat_binding("someone-else", "former-generation", opened_by=None),
+        _chat_binding("old", record.token, thread="spaces/example/threads/two",
+                      root="spaces/example/messages/root-two", state="ended"),
+    ])
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new")
+    # The live former-token binding blocks; the ended one does not,
+    # and a binding written before openers were recorded says so.
+    assert "has 1 active chat binding:" in str(caught.value)
+    assert "thread spaces/example/threads/one" in str(caught.value)
+    assert "opened_by: not recorded" in str(caught.value)
+    assert not _rename_journal_paths(manager)
+
+
+@pytest.mark.parametrize("contents", [
+    "{",
+    json.dumps({"schema": "agentctl-chat-bindings/v1", "bindings": {}}),
+    json.dumps({"schema": "agentctl-chat-bindings/v1",
+                "bindings": [{"thread_id": "spaces/example/threads/one"}]}),
+])
+def test_rename_chat_bindings_unreadable_file_refuses_naming_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: str,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, _fake, _pane = _started(tmp_path, monkeypatch, "old")
+    state = _chat_bridge(manager.registry / "bridges" / "bridge-a", [])
+    (state / "thread-bindings.json").write_text(contents, encoding="utf-8")
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new")
+    assert "rename refused: cannot read chat bindings in " in str(caught.value)
+    assert f"{os.path.realpath(state)}/thread-bindings.json" in str(caught.value)
+    assert manager._directory("old").exists() and not _rename_journal_paths(manager)
+
+
+def test_rename_chat_bindings_explicit_bridge_must_be_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, _fake, _pane = _started(tmp_path, monkeypatch, "old")
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new", bridge_states=[tmp_path / "missing"])
+    assert f"rename refused: --bridge-state {tmp_path / 'missing'} cannot be read" \
+        in str(caught.value)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new", bridge_states=[empty])
+    assert f"cannot read chat bindings in {os.path.realpath(empty)}" in str(caught.value)
+    assert manager._directory("old").exists() and not _rename_journal_paths(manager)
+
+
+def test_rename_chat_bindings_move_survives_a_crash_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, _fake, _pane = _started(tmp_path, monkeypatch, "old")
+    token = manager.get("old").token
+    bound = _chat_binding("old", token)
+    bound["future"] = {"on": True}
+    unrelated = _chat_binding("other", "other-generation",
+                              thread="spaces/example/threads/two",
+                              root="spaces/example/messages/root-two")
+    state = _chat_bridge(tmp_path / "bridge-state", [bound, unrelated],
+                         extra={"future_document": 7})
+    real_remove = _crash_on_journal_remove(manager, monkeypatch)
+    with pytest.raises(AgentDeliveryError, match="simulated crash"):
+        manager.rename("old", "new", bindings="move", bridge_states=[state])
+    journals = _rename_journal_paths(manager)
+    assert len(journals) == 1
+    journal = json.loads(journals[0].read_text(encoding="utf-8"))
+    assert journal["bindings_action"] == "move"
+    assert journal["binding_bridges"] == [os.path.realpath(state)]
+    assert journal["bindings_unchecked"] == []
+    notices = sorted((state / "bang-posts").glob("*.json"))
+    assert len(notices) == 1
+    notice_before = notices[0].read_bytes()
+    bindings_before = (state / "thread-bindings.json").read_bytes()
+    # A rerun on different terms refuses; the journal's flag stands.
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new")
+    assert str(caught.value) == (
+        "rename of 'old' to 'new' is incomplete; rerun exactly "
+        "`agentctl rename old new --move-bindings`")
+    monkeypatch.setattr(manager, "_remove_rename_journal", real_remove)
+    result = manager.rename("old", "new", bindings="move", bridge_states=[state])
+    assert result["recovered"] is True
+    assert result["chat_bindings"] == {
+        "action": "move", "threads": ["spaces/example/threads/one"]}
+    assert result["chat_bindings_unchecked"] == []
+    assert result["external_references"] == (
+        "wrkslots slots and scheduled prompts that name 'old' are not changed by "
+        "agentctl; chat bindings were checked in 1 bridge(s); bridges not registered "
+        "for discovery were not checked")
+    assert not _rename_journal_paths(manager)
+    assert (state / "thread-bindings.json").read_bytes() == bindings_before
+    document = json.loads((state / "thread-bindings.json").read_text(encoding="utf-8"))
+    assert document["future_document"] == 7
+    rows = _chat_rows(state)
+    assert rows[0]["agent_name"] == "new" and rows[0]["agent_token"] == token
+    assert rows[0]["future"] == {"on": True} and rows[0]["state"] == "active"
+    assert rows[1] == unrelated
+    # The second application queued nothing new: one notice, under the
+    # deterministic id both editions compute for this exact notice.
+    notices = sorted((state / "bang-posts").glob("*.json"))
+    assert [path.name for path in notices] == ["4e9e5fa7-283c-4b9d-8018-9aba174c22b5.json"]
+    assert notices[0].read_bytes() == notice_before
+    assert json.loads(notices[0].read_text(encoding="utf-8")) == {
+        "operation_id": "4e9e5fa7-283c-4b9d-8018-9aba174c22b5",
+        "channel_id": "spaces/example",
+        "thread_id": "spaces/example/threads/one",
+        "body": "[agentctl] old was renamed to new. This thread is now bound to new; "
+                "messages here go to new.",
+    }
+
+
+def test_rename_chat_bindings_end_a_name_only_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, _fake, _pane = _started(tmp_path, monkeypatch, "old")
+    # A name-reused binding: the old name under another generation.
+    state = _chat_bridge(manager.registry / "bridges" / "bridge-a",
+                         [_chat_binding("old", "other-generation")])
+    real_remove = _crash_on_journal_remove(manager, monkeypatch)
+    with pytest.raises(AgentDeliveryError, match="simulated crash"):
+        manager.rename("old", "new", bindings="end")
+    monkeypatch.setattr(manager, "_remove_rename_journal", real_remove)
+    # The already-ended binding is affected again on the rerun, so a
+    # notice lost to the crash would still be queued exactly once.
+    result = manager.rename("old", "new", bindings="end")
+    assert result["chat_bindings"] == {
+        "action": "end", "threads": ["spaces/example/threads/one"]}
+    assert result["chat_bindings_unchecked"] == []
+    rows = _chat_rows(state)
+    assert rows[0]["state"] == "ended" and rows[0]["ended_reason"] == "renamed"
+    assert rows[0]["agent_name"] == "old" and rows[0]["agent_token"] == "other-generation"
+    notices = sorted((state / "bang-posts").glob("*.json"))
+    assert [path.name for path in notices] == ["da16bae6-243b-4fae-a9bd-ae79128b8353.json"]
+    assert json.loads(notices[0].read_text(encoding="utf-8"))["body"] == (
+        "[agentctl] old was renamed to new and this thread's binding to old ended "
+        "with the rename. Messages in this thread now go to the coordinator.")
+
+
+def test_rename_chat_bindings_none_lists_unchecked_and_keeps_a_plain_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, fake, _pane = _started(tmp_path, monkeypatch, "old")
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    broken = manager.registry / "bridges" / "broken"
+    broken.mkdir()
+    real = _crash_on_rename_tab(fake, monkeypatch)
+    with pytest.raises(HerdrUnavailable, match="simulated crash"):
+        manager.rename("old", "new", bindings="move")
+    journals = _rename_journal_paths(manager)
+    assert len(journals) == 1
+    journal = json.loads(journals[0].read_text(encoding="utf-8"))
+    # No matched binding, no binding keys, even with a flag given.
+    assert not {"bindings_action", "binding_bridges", "bindings_unchecked",
+                "keep_alias_until"} & set(journal)
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new", bindings="move")
+    assert str(caught.value) == (
+        "rename of 'old' to 'new' is incomplete; rerun exactly "
+        "`agentctl rename old new`")
+    monkeypatch.setattr(fake, "rename_tab", real)
+    result = manager.rename("old", "new")
+    assert result["chat_bindings"] == {"action": "none", "threads": []}
+    assert result["chat_bindings_unchecked"] == [str(broken)]
+    assert result["external_references"] == (
+        "wrkslots slots and scheduled prompts that name 'old' are not changed by "
+        "agentctl; chat bindings were checked in 1 bridge(s); bridges not registered "
+        "for discovery were not checked")
+
+
+@pytest.mark.parametrize("outcome", ["late", "failed"])
+def test_rename_chat_bindings_completion_rescan_reports_what_it_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, fake, _pane = _started(tmp_path, monkeypatch, "old")
+    token = manager.get("old").token
+    state = _chat_bridge(manager.registry / "bridges" / "bridge-a", [])
+    real = _crash_on_rename_tab(fake, monkeypatch)
+    with pytest.raises(HerdrUnavailable, match="simulated crash"):
+        manager.rename("old", "new")
+    if outcome == "late":
+        (state / "thread-bindings.json").write_text(json.dumps({
+            "schema": "agentctl-chat-bindings/v1",
+            "bindings": [_chat_binding("old", token)],
+        }), encoding="utf-8")
+    else:
+        (state / "thread-bindings.json").write_text("{", encoding="utf-8")
+    monkeypatch.setattr(fake, "rename_tab", real)
+    result = manager.rename("old", "new")
+    assert manager._directory("new").exists()
+    if outcome == "late":
+        assert result["chat_bindings"] == {
+            "action": "none", "threads": [],
+            "late_threads": ["spaces/example/threads/one"]}
+        assert result["chat_bindings_unchecked"] == []
+        assert "checked in 1 bridge(s)" in str(result["external_references"])
+    else:
+        # A completed rename never fails on its last scan, and never
+        # calls the unreadable bridge empty either.
+        assert result["chat_bindings"] == {"action": "none", "threads": []}
+        unchecked = cast(list[str], result["chat_bindings_unchecked"])
+        assert len(unchecked) == 1
+        assert unchecked[0].startswith("binding scan at completion failed: ")
+        assert f"{os.path.realpath(state)}/thread-bindings.json" in unchecked[0]
+        assert "checked in 0 bridge(s)" in str(result["external_references"])
+
+
+def test_rename_chat_bindings_journal_keys_are_optional_and_validated() -> None:
+    path = Path("/registry/.renames/123-4.json")
+    valid: dict[str, object] = {
+        "schema": "agentctl-rename/v1", "token": "123-4", "old": "worker", "new": "reviewer",
+        "adapter": "herdr", "pane_id": "w1:p1", "tab_id": "w1:t1", "terminal_id": None,
+        "workspace_id": "w1", "journal_id": "0123456789abcdef0123456789abcdef",
+        "started_at": 1_760_000_000.25,
+    }
+    assert subagents._validate_rename_journal(dict(valid), path)["new"] == "reviewer"
+    carried = dict(valid, bindings_action="move", binding_bridges=["/bridges/a"],
+                   bindings_unchecked=["/bridges/broken"], future_field={"also": "this"})
+    assert subagents._validate_rename_journal(carried, path)["bindings_action"] == "move"
+    for broken in (dict(valid, bindings_action="keep"),
+                   dict(valid, bindings_action="end", binding_bridges="/bridges/a"),
+                   dict(valid, bindings_action="end", bindings_unchecked=[7])):
+        with pytest.raises(AgentDeliveryError, match="invalid rename journal"):
+            subagents._validate_rename_journal(broken, path)
+
+
+def test_rename_chat_bindings_cli_flags_and_unchecked_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agentctl import cli
+
+    class Backend:
+        alias_used = None
+
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def rename(self, old: str, new: str, *, keep_alias: object = None,
+                   bindings: str = "refuse",
+                   bridge_states: object = ()) -> dict[str, object]:
+            self.calls.append({"old": old, "new": new, "keep_alias": keep_alias,
+                               "bindings": bindings, "bridge_states": bridge_states})
+            return {"name": new,
+                    "chat_bindings_unchecked": ["/bridges/broken", "/bridges/other"]}
+
+    backend = Backend()
+    monkeypatch.setattr(cli, "Sessions", lambda *_args, **_kwargs: backend)
+    assert cli.main(["--registry", str(tmp_path / "registry"), "rename", "old", "new",
+                     "--move-bindings", "--bridge-state", "a", "--bridge-state", "b"]) == 0
+    captured = capsys.readouterr()
+    assert backend.calls == [{"old": "old", "new": "new", "keep_alias": None,
+                              "bindings": "move", "bridge_states": ["a", "b"]}]
+    assert captured.err == (
+        "agentctl: warning: rename did not check chat bindings in 2 bridge(s): "
+        "/bridges/broken, /bridges/other\n")
+    assert json.loads(captured.out)["name"] == "new"
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["rename", "old", "new", "--move-bindings", "--end-bindings"])
+    assert caught.value.code == 2
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cli.parser().parse_args(["rename", "--help"])
+    shown = capsys.readouterr().out
+    assert "--move-bindings" in shown and "--end-bindings" in shown
+    assert "--bridge-state" in shown and "does not waive the refusal" in shown
+    assert "never as empty" in shown
+
+
+def test_rename_chat_bindings_apply_failure_leaves_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    manager, fake, _pane = _started(tmp_path, monkeypatch, "old")
+    token = manager.get("old").token
+    state = _chat_bridge(manager.registry / "bridges" / "bridge-a",
+                         [_chat_binding("old", token)])
+    real = _crash_on_rename_tab(fake, monkeypatch)
+    with pytest.raises(HerdrUnavailable, match="simulated crash"):
+        manager.rename("old", "new", bindings="move")
+    (state / "thread-bindings.json").write_text("{", encoding="utf-8")
+    monkeypatch.setattr(fake, "rename_tab", real)
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.rename("old", "new", bindings="move")
+    assert str(caught.value).startswith(
+        f"rename incomplete: cannot apply chat bindings in {os.path.realpath(state)}: ")
+    assert str(caught.value).endswith("; rerun the rename")
+    assert len(_rename_journal_paths(manager)) == 1
+    (state / "thread-bindings.json").write_text(json.dumps({
+        "schema": "agentctl-chat-bindings/v1", "bindings": [_chat_binding("old", token)],
+    }), encoding="utf-8")
+    result = manager.rename("old", "new", bindings="move")
+    assert result["chat_bindings"] == {
+        "action": "move", "threads": ["spaces/example/threads/one"]}
+    assert _chat_rows(state)[0]["agent_name"] == "new"
+    assert not _rename_journal_paths(manager)
 
 
 def test_existing_duplicate_claim_refuses_input(

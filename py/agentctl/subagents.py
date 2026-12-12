@@ -56,7 +56,7 @@ from agentctl.client import (
     relay_trust_prompt,
 )
 from agentctl.errors import (
-    AgentDeliveryError, HerdrRunError, HerdrUnavailable, InputExpectationFailed,
+    AgentDeliveryError, AgentRefused, HerdrRunError, HerdrUnavailable, InputExpectationFailed,
     MisrouteRecovered, ProbableMisroute, RecipientChanged, RecoveryAction, _with_recovery,
 )
 from agentctl.profiles import (
@@ -81,6 +81,7 @@ from agentctl.profiles import (
     workspace_for_registry,
     wrkslots_for_registry,
 )
+from agentctl.prompt_time import _civil_from_days
 from agentctl.submission import (
     HELD_PROMPT_EVIDENCE, PromptNotStaged, SubmissionReceipt, _compact, _fingerprint_shows,
     _input_occurrences, _readback_form, _readback_head, _readback_mid, _readback_tail,
@@ -722,7 +723,183 @@ def _validate_rename_journal(value: object, path: Path) -> dict[str, object]:
             or isinstance(started, bool) or not isinstance(started, (int, float))
             or not math.isfinite(started)):
         raise AgentDeliveryError(f"invalid rename journal: {display_token_shapes(str(path))}")
+    # The binding keys (#2818 agentctl-rename-binding-guard) are optional:
+    # absent on a plain rename's journal, and ignored by a build that
+    # predates them. When present they must have the shape both editions
+    # write, so completion never guesses at the scanned bridges.
+    action = journal.get("bindings_action")
+    if action is not None and action not in ("move", "end"):
+        raise AgentDeliveryError(f"invalid rename journal: {display_token_shapes(str(path))}")
+    for key in ("binding_bridges", "bindings_unchecked"):
+        paths = journal.get(key)
+        if paths is not None and (not isinstance(paths, list)
+                                  or not all(isinstance(item, str) for item in paths)):
+            raise AgentDeliveryError(
+                f"invalid rename journal: {display_token_shapes(str(path))}")
     return journal
+
+
+@dataclass
+class _RenameBindingScan:
+    """One rename binding scan (#2818 agentctl-rename-binding-guard):
+    the bridges checked, the bridges that could not be checked, and
+    the active bindings that match, in bridge then file order."""
+
+    bridges: list[Path]
+    unchecked: list[Path]
+    matched: list[tuple[Path, dict[str, object]]]
+
+
+def _rfc3339_from_millis(millis: int) -> str:
+    """One instant as an RFC 3339 UTC string, milliseconds kept, as
+    the Rust edition's ``rfc3339_from_millis`` renders it."""
+    seconds = millis // 1_000
+    year, month, day = _civil_from_days(seconds // 86_400)
+    second_of_day = seconds % 86_400
+    return (f"{year:04}-{month:02}-{day:02}T{second_of_day // 3_600:02}:"
+            f"{second_of_day % 3_600 // 60:02}:{second_of_day % 60:02}."
+            f"{millis % 1_000:03}Z")
+
+
+def _relay_receipt_operation_id(
+    channel_id: str, thread_id: str, message_id: str, body: str,
+) -> str:
+    """The Rust bridge's deterministic notice operation id: retries of
+    the same notice reuse it, so neither edition posts it twice."""
+    digest = hashlib.sha256(
+        b"agent-teams-relay-receipt\0" + channel_id.encode("utf-8") + b"\0"
+        + thread_id.encode("utf-8") + b"\0" + message_id.encode("utf-8") + b"\0"
+        + body.encode("utf-8")).digest()
+    raw = bytearray(digest[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    shown = raw.hex()
+    return f"{shown[:8]}-{shown[8:12]}-{shown[12:16]}-{shown[16:20]}-{shown[20:]}"
+
+
+#: The string fields every chat binding row carries (the Rust
+#: ``ThreadBinding``), and its optional string fields.
+_CHAT_BINDING_STRINGS = (
+    "channel_id", "thread_id", "agent_name", "agent_token",
+    "root_message_id", "state", "parent_notice_id",
+)
+_CHAT_BINDING_OPTIONAL = ("ended_reason", "replaced_by", "replaced_notice_body", "opened_by")
+
+
+def _chat_bindings_document(bridge: Path) -> dict[str, object] | None:
+    """One bridge's ``thread-bindings.json``, validated; ``None`` when
+    absent. A document that cannot be read or is not a bindings
+    document refuses, never reports empty. Keys this build does not
+    know stay in the document and its rows, so a rewrite keeps them."""
+    path = bridge / "thread-bindings.json"
+    if not os.path.lexists(path):
+        return None
+    try:
+        value = agent._read_queue_json(str(path), "thread bindings", require_private=False)
+    except AgentDeliveryError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return None
+        raise
+    if not isinstance(value, dict):
+        raise AgentDeliveryError("thread bindings: document is not an object")
+    document = cast(dict[str, object], value)
+    bindings = document.get("bindings")
+    if not isinstance(bindings, list):
+        raise AgentDeliveryError("thread bindings: bindings is not a list")
+    for binding in bindings:
+        opened = binding.get("opened_at_millis") if isinstance(binding, dict) else None
+        if (not isinstance(binding, dict)
+                or any(not isinstance(binding.get(key), str)
+                       for key in _CHAT_BINDING_STRINGS)
+                or isinstance(opened, bool) or not isinstance(opened, int)
+                or not 0 <= opened <= 2**64 - 1
+                or not isinstance(binding.get("parent_notified"), bool)
+                or any(binding.get(key) is not None
+                       and not isinstance(binding.get(key), str)
+                       for key in _CHAT_BINDING_OPTIONAL)):
+            raise AgentDeliveryError("thread bindings: a binding row is not a chat binding")
+    return document
+
+
+def _chat_binding_rows(document: dict[str, object]) -> list[dict[str, object]]:
+    return cast(list[dict[str, object]], document["bindings"])
+
+
+def _chat_binding_matches(binding: dict[str, object], name: str, tokens: set[str]) -> bool:
+    """Whether ``binding`` belongs to ``name`` with generation
+    ``tokens`` (current plus former): a token match catches a binding
+    left under a pre-rename name, a name match a name-reused one."""
+    token = binding["agent_token"]
+    return binding["agent_name"] == name or (
+        isinstance(token, str) and bool(token) and token in tokens)
+
+
+def _rename_bindings_refusal(old: str, new: str, scan: _RenameBindingScan) -> str:
+    """The rename refusal for matched bindings, word for word as the
+    Rust edition prints it: every thread, the unchecked bridges
+    prominently, and the two flags that carry the rename through."""
+    count = len(scan.matched)
+    noun = "binding" if count == 1 else "bindings"
+    text = f"rename refused: agent '{old}' has {count} active chat {noun}:"
+    for bridge, binding in scan.matched:
+        opened_by = binding.get("opened_by")
+        text += (
+            f"\n  thread {binding['thread_id']} "
+            f"(bridge {agent.display_path(str(bridge))}), "
+            f"opened {_rfc3339_from_millis(cast(int, binding['opened_at_millis']))}, "
+            f"opened_by: {opened_by if isinstance(opened_by, str) else 'not recorded'}")
+    if scan.unchecked:
+        named = ", ".join(agent.display_path(str(path)) for path in scan.unchecked)
+        text += f"\nUnchecked bridges (bindings not checked there): {named}"
+    text += (
+        f"\nRenaming {old} to {new} would strand those threads on the old name.\n"
+        "Re-run with one of:\n"
+        f"  agentctl rename {old} {new} --move-bindings    threads follow to {new}; each "
+        "thread gets an [agentctl chat bridge] rename notice\n"
+        f"  agentctl rename {old} {new} --end-bindings     bindings end; each thread gets "
+        "an [agentctl chat bridge] notice and later messages there go to the coordinator")
+    return text
+
+
+@contextmanager
+def _chat_state_lock(bridge: Path) -> Iterator[None]:
+    """Hold one bridge's ``.state.lock`` exclusively, as the Rust
+    bridge holds it around every bindings rewrite."""
+    descriptor = agent._open_private_lock(str(bridge / ".state.lock"), "chat state lock")
+    try:
+        took = agent._acquire_flock(descriptor)
+        try:
+            yield
+        finally:
+            agent._release_flock(descriptor, took)
+    finally:
+        os.close(descriptor)
+
+
+def _queue_bang_post(bridge: Path, post: dict[str, object]) -> None:
+    """Queue one deterministic bridge notice, create-only: a notice
+    already queued under its operation id stays exactly as it is."""
+    directory = bridge / "bang-posts"
+    path = directory / f"{post['operation_id']}.json"
+    if os.path.lexists(path):
+        return
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    agent._validate_private_directory(
+        str(directory), "chat bang post directory", tighten=True)
+    try:
+        agent._atomic_json_create(str(path), post)
+    except FileExistsError:
+        pass
+
+
+def _journal_strings(journal: dict[str, object], key: str) -> list[str]:
+    value = journal.get(key)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
 
 
 def _name_history(value: object, path: Path) -> list[dict[str, object]]:
@@ -10083,12 +10260,181 @@ class ManagedAgents:
                     "launch_spec_source": "anchor",
                 }
 
-    def rename(self, old: str, new: str, keep_alias: str | None = None) -> dict[str, object]:
+    def _scan_chat_bindings(
+        self, name: str, tokens: set[str], explicit: Sequence[str | Path] = (),
+    ) -> _RenameBindingScan:
+        """Scan this registry's bridges for active bindings of the
+        agent ``name``/``tokens`` (#2818 agentctl-rename-binding-guard):
+        bridges registered for discovery in this registry, plus
+        ``explicit`` state directories. A bridge whose bindings cannot
+        be read refuses the scan; a ``bridges/`` entry discovery cannot
+        inspect is reported unchecked, never as empty. The chat
+        bindings themselves are the Rust bridge's; this edition only
+        guards its rename against stranding them."""
+        bridges: list[Path] = []
+
+        def push(path: Path) -> None:
+            canonical = Path(self._realpath_or_spelled(path))
+            if canonical not in bridges:
+                bridges.append(canonical)
+
+        for state, _target in self._bridge_candidates():
+            push(state)
+        for named in explicit:
+            try:
+                canonical = Path(named).resolve(strict=True)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise AgentRefused(
+                    f"rename refused: --bridge-state {agent.display_path(str(named))} "
+                    f"cannot be read: {agent._shown_error(exc)}") from exc
+            push(canonical)
+        try:
+            entries = sorted((self.registry / "bridges").iterdir())
+        except OSError:
+            entries = []
+        unchecked = [entry for entry in entries
+                     if Path(self._realpath_or_spelled(entry)) not in bridges]
+        matched: list[tuple[Path, dict[str, object]]] = []
+        for bridge in bridges:
+            if self._bridge_agent(bridge) is None:
+                raise AgentRefused(
+                    "rename refused: cannot read chat bindings in "
+                    f"{agent.display_path(str(bridge))}: bridge state cannot be inspected")
+            try:
+                document = _chat_bindings_document(bridge)
+            except AgentDeliveryError as exc:
+                raise AgentRefused(
+                    "rename refused: cannot read chat bindings in "
+                    f"{agent.display_path(str(bridge / 'thread-bindings.json'))}: "
+                    f"{exc}") from exc
+            if document is None:
+                continue
+            matched.extend(
+                (bridge, binding) for binding in _chat_binding_rows(document)
+                if binding["state"] == "active"
+                and _chat_binding_matches(binding, name, tokens))
+        return _RenameBindingScan(bridges=bridges, unchecked=unchecked, matched=matched)
+
+    def _apply_rename_bindings(
+        self, bridge: Path, tokens: set[str], old: str, new: str, action: str,
+    ) -> builtins.list[str]:
+        """Carry out one rename's binding action in one bridge, as the
+        Rust bridge applies it: ``move`` rewrites the stored name of
+        every active matched binding (generation ``tokens``, or still
+        naming ``old``), ``end`` ends the same set with reason
+        ``renamed``. Each affected thread gets one notice, stored with
+        the interim ``[agentctl]`` lead the bridge tags centrally when
+        it posts, under a deterministic operation id; token matching
+        makes the step idempotent, so a rename rerun finishes it
+        without posting twice. Returns the affected thread ids."""
+        if self._bridge_agent(bridge) is None:
+            raise AgentDeliveryError("bridge state cannot be inspected")
+        with _chat_state_lock(bridge):
+            document = _chat_bindings_document(bridge)
+            if document is None:
+                return []
+            affected: list[str] = []
+            notices: list[dict[str, object]] = []
+            changed = False
+            for binding in _chat_binding_rows(document):
+                if not _chat_binding_matches(binding, old, tokens):
+                    continue
+                if action == "move":
+                    if binding["state"] != "active":
+                        continue
+                    if binding["agent_name"] != new:
+                        binding["agent_name"] = new
+                        changed = True
+                    body = (f"[agentctl] {old} was renamed to {new}. This thread is now "
+                            f"bound to {new}; messages here go to {new}.")
+                else:
+                    already_ended = (binding["state"] != "active"
+                                     and binding.get("ended_reason") == "renamed")
+                    if binding["state"] != "active" and not already_ended:
+                        continue
+                    if binding["state"] == "active":
+                        binding["state"] = "ended"
+                        binding["ended_reason"] = "renamed"
+                        changed = True
+                    body = (f"[agentctl] {old} was renamed to {new} and this thread's "
+                            f"binding to {old} ended with the rename. Messages in this "
+                            "thread now go to the coordinator.")
+                # Queued on every application: the deterministic id
+                # makes a rerun's copy a no-op, and a crash between
+                # the save and the queue still gets its notice.
+                affected.append(str(binding["thread_id"]))
+                notices.append({
+                    "operation_id": _relay_receipt_operation_id(
+                        str(binding["channel_id"]), str(binding["thread_id"]),
+                        str(binding["root_message_id"]), body),
+                    "channel_id": binding["channel_id"],
+                    "thread_id": binding["thread_id"],
+                    "body": body,
+                })
+            if changed:
+                document["schema"] = "agentctl-chat-bindings/v1"
+                agent._atomic_json(str(bridge / "thread-bindings.json"), document)
+            for notice in notices:
+                _queue_bang_post(bridge, notice)
+            return affected
+
+    def _complete_rename_bindings(
+        self, journal: dict[str, object], record: AgentRecord,
+    ) -> tuple[dict[str, object], builtins.list[str], int]:
+        """The binding step of a completing rename: apply the
+        journal's action in each scanned bridge, or — with no action
+        journalled — rescan so the result reports the checked scope,
+        any bindings that appeared during the rename, and the
+        unchecked bridges prominently. Returns ``(chat_bindings,
+        unchecked, checked)``."""
+        old, new = str(journal["old"]), str(journal["new"])
+        tokens = {token for token in self._record_tokens(record.to_document()) if token}
+        journal_token = journal.get("token")
+        if isinstance(journal_token, str) and journal_token:
+            tokens.add(journal_token)
+        action = journal.get("bindings_action")
+        if isinstance(action, str) and action in ("move", "end"):
+            bridges = _journal_strings(journal, "binding_bridges")
+            threads: list[str] = []
+            for bridge in bridges:
+                try:
+                    threads.extend(self._apply_rename_bindings(
+                        Path(bridge), tokens, old, new, action))
+                except Exception as exc:
+                    raise AgentDeliveryError(
+                        "rename incomplete: cannot apply chat bindings in "
+                        f"{agent.display_path(bridge)}: {exc}; rerun the rename") from exc
+            return ({"action": action, "threads": threads},
+                    _journal_strings(journal, "bindings_unchecked"), len(bridges))
+        try:
+            scan = self._scan_chat_bindings(new, tokens)
+        except Exception as exc:
+            # The rename itself is complete; a scan that cannot be
+            # made is reported unchecked, never as no bindings.
+            return ({"action": "none", "threads": []},
+                    [f"binding scan at completion failed: {exc}"], 0)
+        chat_bindings: dict[str, object] = {"action": "none", "threads": []}
+        late = [str(binding["thread_id"]) for _bridge, binding in scan.matched]
+        if late:
+            chat_bindings["late_threads"] = late
+        return chat_bindings, [str(path) for path in scan.unchecked], len(scan.bridges)
+
+    def rename(
+        self, old: str, new: str, keep_alias: str | None = None, *,
+        bindings: str = "refuse", bridge_states: Sequence[str | Path] = (),
+    ) -> dict[str, object]:
         """Rename a live agent: registry entry, Herdr agent name and tab label together.
 
         With ``keep_alias`` (a duration such as ``14d``) the old name stays as
-        an alias of the agent until it expires (#1777).
+        an alias of the agent until it expires (#1777). ``bindings`` says
+        what the rename does with the agent's active chat bindings
+        (#2818 agentctl-rename-binding-guard): ``refuse`` refuses while
+        any exists in a scanned bridge, ``move`` and ``end`` carry them
+        through the rename journal. ``bridge_states`` names bridge state
+        directories to scan beside the bridges registered for discovery.
         """
+        if bindings not in ("refuse", "move", "end"):
+            raise AgentDeliveryError(f"unknown bindings choice {bindings!r}")
         keep_alias_seconds = (
             parse_alias_duration(keep_alias) if keep_alias is not None else None
         )
@@ -10108,6 +10454,19 @@ class ManagedAgents:
                             f"rename of {found['old']!r} to {found['new']!r} is incomplete; "
                             f"rerun exactly `agentctl rename {found['old']} {found['new']}`"
                         )
+                    # The journal's binding action is authoritative on a
+                    # rerun; a different flag now would silently change
+                    # the rename's terms mid-flight.
+                    journal_action = found.get("bindings_action")
+                    if journal_action not in ("move", "end"):
+                        journal_action = None
+                    if journal_action != (None if bindings == "refuse" else bindings):
+                        flag = (f" --{journal_action}-bindings"
+                                if isinstance(journal_action, str) else "")
+                        raise AgentDeliveryError(
+                            f"rename of {found['old']!r} to {found['new']!r} is incomplete; "
+                            f"rerun exactly `agentctl rename {found['old']} "
+                            f"{found['new']}{flag}`")
                     return self._finish_rename(found, recovered=True)
                 alias = self._read_alias(old)
                 if alias is not None:
@@ -10146,6 +10505,18 @@ class ManagedAgents:
                     raise AgentDeliveryError(f"move of {old!r} is incomplete; rerun `agentctl move {old}`")
                 if os.path.lexists(self._directory(new)):
                     raise AgentDeliveryError(f"agent {new!r} is already registered")
+                # The binding scan (#2818 agentctl-rename-binding-guard)
+                # runs before the journal exists: a refusal here renames
+                # nothing. Keeping an alias does not waive it; the alias
+                # resolves sends only while it lives, and the binding
+                # file would strand again at expiry.
+                scan = self._scan_chat_bindings(
+                    old,
+                    {token for token in self._record_tokens(record.to_document()) if token},
+                    bridge_states)
+                if scan.matched and bindings == "refuse":
+                    raise AgentRefused(_rename_bindings_refusal(old, new, scan))
+                bindings_action = bindings if scan.matched else None
                 started_at = time.time()
                 journal: dict[str, object] = {
                     "schema": "agentctl-rename/v1", "token": record.token,
@@ -10156,6 +10527,13 @@ class ManagedAgents:
                 }
                 if keep_alias_seconds is not None:
                     journal["keep_alias_until"] = started_at + keep_alias_seconds
+                # The binding keys appear only when an action was chosen
+                # for matched bindings, so a plain rename's journal is
+                # byte-for-byte the document both editions have written.
+                if bindings_action is not None:
+                    journal["bindings_action"] = bindings_action
+                    journal["binding_bridges"] = [str(path) for path in scan.bridges]
+                    journal["bindings_unchecked"] = [str(path) for path in scan.unchecked]
                 with self._queue_locks(old), self._pane_lock(record.pane_id):
                     self._checked(record)
                     _WorkspaceClient(self.client, record).verify_recipient(record.pane_id)
@@ -10265,9 +10643,9 @@ class ManagedAgents:
             raise AgentDeliveryError(
                 f"agent {new!r} was moved without its rename history; refusing to guess"
             )
-        # The alias is the rename's last write, inside the journal: before it
-        # the old name is simply gone, after it the alias is complete, and a
-        # crash in between is finished by rerunning the rename (#1777).
+        # The alias is written inside the journal: before it the old name
+        # is simply gone, after it the alias is complete, and a crash in
+        # between is finished by rerunning the rename (#1777).
         alias: dict[str, object] | None = None
         if journal.get("keep_alias_until") is not None:
             alias = {
@@ -10280,13 +10658,22 @@ class ManagedAgents:
                 str(registry_layout.alias_path(self.registry, old)), alias
             )
         self._repoint_aliases(str(journal["token"]), old, new)
+        # The binding step (#2818 agentctl-rename-binding-guard) runs
+        # inside the journal, after the directory move: a failure leaves
+        # the journal in place and the rerun finishes it, and the
+        # token-keyed rewrite makes that finish idempotent.
+        chat_bindings, chat_bindings_unchecked, bridges_checked = (
+            self._complete_rename_bindings(journal, record))
         self._remove_rename_journal(journal)
         result: dict[str, object] = {
             "name": new, "previous_name": old, "token": record.token, "pane_id": pane_id,
             "recovered": recovered, "herdr_steps": herdr_steps,
+            "chat_bindings": chat_bindings,
+            "chat_bindings_unchecked": chat_bindings_unchecked,
             "external_references": (
-                f"wrkslots slots, chat bindings and scheduled prompts that name {old!r} "
-                "are not changed by agentctl"
+                f"wrkslots slots and scheduled prompts that name '{old}' are not changed by "
+                f"agentctl; chat bindings were checked in {bridges_checked} bridge(s); bridges "
+                "not registered for discovery were not checked"
             ),
         }
         if alias is not None:

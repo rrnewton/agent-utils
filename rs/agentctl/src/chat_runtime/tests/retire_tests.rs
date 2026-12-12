@@ -42,6 +42,10 @@ fn bound_request(state: &BridgeState, agent: &str, token: &str, nth: usize) -> S
             "please rerun the shard",
             &format!("00000000-0000-4000-8000-{nth:012}"),
             &[],
+            &crate::chat_runtime::OpenBindPolicy {
+                allow_existing: true,
+                opened_by: Some("owner-terminal".to_owned()),
+            },
             &mut transport,
         )
         .unwrap();

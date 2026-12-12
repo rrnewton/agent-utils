@@ -108,6 +108,15 @@ pub struct ThreadBinding {
     /// (and with it the same deterministic operation ID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_notice_body: Option<String>,
+    /// Who opened the binding (#2839 agentctl-bind-guard): `owner-bang`
+    /// for the owner's `!@NAME`, `owner-terminal` for a proved owner
+    /// terminal, `agent:<name>` for a proved agent caller, or
+    /// `unproved-caller`. Advisory display data only: an older reader
+    /// ignores the key and an older writer drops it on rewrite, so no
+    /// routing or guard decision ever reads it. Absent on bindings
+    /// written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<String>,
 }
 
 /// Whether `body` is a #2713 replaced-thread notice (the one post a
@@ -1753,6 +1762,7 @@ mod tests {
             parent_notified: true,
             replaced_by: None,
             replaced_notice_body: None,
+            opened_by: None,
         };
         state
             .save_thread_bindings(&[

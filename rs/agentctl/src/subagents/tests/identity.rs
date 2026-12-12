@@ -559,6 +559,8 @@ fn rename_moves_registry_name_herdr_name_and_label_together() {
         .as_str()
         .unwrap()
         .contains("'worker'"));
+    assert_eq!(result["chat_bindings"]["action"], "none");
+    assert_eq!(result["chat_bindings_unchecked"], json!([]));
     assert!(!registry(&fixture).join("agents/worker").exists());
     let renamed = record(&fixture, "reviewer");
     assert_eq!(renamed["name"], "reviewer");
@@ -579,6 +581,220 @@ fn rename_moves_registry_name_herdr_name_and_label_together() {
     );
     let error = send(&fixture, "worker", "nobody").expect_err("old name is gone");
     assert!(error.to_string().contains("unknown agent"), "{error}");
+}
+
+/// A bridge under the fixture registry holding one active binding
+/// for `worker` (#2818 agentctl-rename-binding-guard). Returns the
+/// bridge state directory.
+fn bound_bridge(fixture: &Fixture) -> PathBuf {
+    let bridges = registry(fixture).join("bridges");
+    fs::create_dir_all(&bridges).unwrap();
+    let state_dir = bridges.join("bridge-1");
+    let state = crate::chat_runtime::BridgeState::initialize(
+        &state_dir,
+        crate::chat_runtime::tests::config(),
+    )
+    .unwrap();
+    let token = record(fixture, "worker")["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    state
+        .save_thread_bindings(&[crate::chat_runtime::bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/t1".to_owned(),
+            agent_name: "worker".to_owned(),
+            agent_token: token,
+            root_message_id: "spaces/example/messages/t1".to_owned(),
+            opened_at_millis: 1_000,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: crate::chat_runtime::bang::parent_notice_id(
+                "spaces/example/threads/t1",
+            ),
+            parent_notified: false,
+            replaced_by: None,
+            replaced_notice_body: None,
+            opened_by: Some("owner-bang".to_owned()),
+        }])
+        .unwrap();
+    state_dir
+}
+
+fn bridge_bindings(state_dir: &Path) -> Vec<crate::chat_runtime::bang::ThreadBinding> {
+    crate::chat_runtime::BridgeState::inspect(state_dir)
+        .unwrap()
+        .thread_bindings()
+        .unwrap()
+}
+
+#[test]
+fn rename_refuses_while_a_binding_is_active() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let state_dir = bound_bridge(&fixture);
+    let error = fixture
+        .manager()
+        .rename("worker", "reviewer")
+        .expect_err("bound rename refuses");
+    assert_eq!(error.exit_code(), 1);
+    let message = error.to_string();
+    assert!(message.starts_with("rename refused:"), "{message}");
+    assert!(message.contains("spaces/example/threads/t1"), "{message}");
+    assert!(message.contains("--move-bindings"), "{message}");
+    assert!(message.contains("--end-bindings"), "{message}");
+    // Nothing renamed, no journal, the binding untouched.
+    assert_eq!(journal_count(&fixture), 0);
+    assert!(registry(&fixture).join("agents/worker").exists());
+    assert_eq!(bridge_bindings(&state_dir)[0].agent_name, "worker");
+    assert!(bridge_bindings(&state_dir)[0].is_active());
+    // --keep-alias does not waive the refusal.
+    let error = fixture
+        .manager()
+        .rename_keep_alias("worker", "reviewer", Some("14d"))
+        .expect_err("alias does not waive the binding refusal");
+    assert!(error.to_string().contains("rename refused"), "{error}");
+}
+
+#[test]
+fn rename_move_bindings_carries_the_thread_to_the_new_name() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let state_dir = bound_bridge(&fixture);
+    let result = fixture
+        .manager()
+        .rename_with_bindings("worker", "reviewer", None, RenameBindings::Move, &[])
+        .unwrap();
+    assert_eq!(result["chat_bindings"]["action"], "move");
+    assert_eq!(
+        result["chat_bindings"]["threads"],
+        json!(["spaces/example/threads/t1"])
+    );
+    assert_eq!(result["chat_bindings_unchecked"], json!([]));
+    let bindings = bridge_bindings(&state_dir);
+    assert_eq!(bindings[0].agent_name, "reviewer");
+    assert!(bindings[0].is_active());
+    // One [agentctl] notice queued in the bound thread.
+    let posts: Vec<String> = fs::read_dir(state_dir.join("bang-posts"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert!(
+        posts[0].contains("[agentctl] worker was renamed to reviewer"),
+        "{}",
+        posts[0]
+    );
+}
+
+#[test]
+fn rename_end_bindings_ends_the_thread_with_the_rename() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let state_dir = bound_bridge(&fixture);
+    let result = fixture
+        .manager()
+        .rename_with_bindings("worker", "reviewer", None, RenameBindings::End, &[])
+        .unwrap();
+    assert_eq!(result["chat_bindings"]["action"], "end");
+    let bindings = bridge_bindings(&state_dir);
+    assert_eq!(bindings[0].state, "ended");
+    assert_eq!(bindings[0].ended_reason.as_deref(), Some("renamed"));
+    let posts: Vec<String> = fs::read_dir(state_dir.join("bang-posts"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].contains("binding to worker ended"), "{}", posts[0]);
+}
+
+#[test]
+fn rename_reports_unchecked_bridges_prominently() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    // A bridges/ entry discovery cannot inspect: reported as
+    // unchecked, never folded into "no bindings".
+    let stray = registry(&fixture).join("bridges/stray-bridge");
+    fs::create_dir_all(&stray).unwrap();
+    let result = fixture.manager().rename("worker", "reviewer").unwrap();
+    let unchecked = result["chat_bindings_unchecked"].as_array().unwrap();
+    assert_eq!(unchecked.len(), 1);
+    assert!(
+        unchecked[0].as_str().unwrap().contains("stray-bridge"),
+        "{result}"
+    );
+    assert!(
+        result["external_references"]
+            .as_str()
+            .unwrap()
+            .contains("checked in 0 bridge(s)"),
+        "{result}"
+    );
+}
+
+#[test]
+fn an_interrupted_binding_move_reruns_exactly_once_and_plain_journals_carry_no_binding_keys() {
+    // #2818: the journal records the action; a crash before the
+    // binding step is finished by the exact rerun, one notice only.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let state_dir = bound_bridge(&fixture);
+    fixture.client.fail_rename_tab.store(true, Ordering::SeqCst);
+    fixture
+        .manager()
+        .rename_with_bindings("worker", "reviewer", None, RenameBindings::Move, &[])
+        .expect_err("injected crash");
+    fixture
+        .client
+        .fail_rename_tab
+        .store(false, Ordering::SeqCst);
+    assert_eq!(journal_count(&fixture), 1);
+    let journal: Value = fs::read_dir(registry(&fixture).join(".renames"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .map(|path| serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap())
+        .expect("rename journal");
+    assert_eq!(journal["bindings_action"], "move");
+    assert_eq!(journal["binding_bridges"].as_array().unwrap().len(), 1);
+    // A different flag cannot change the terms mid-flight.
+    let error = fixture
+        .manager()
+        .rename("worker", "reviewer")
+        .expect_err("journal action is authoritative");
+    assert!(error.to_string().contains("--move-bindings"), "{error}");
+    let result = fixture
+        .manager()
+        .rename_with_bindings("worker", "reviewer", None, RenameBindings::Move, &[])
+        .unwrap();
+    assert_eq!(result["recovered"], true);
+    assert_eq!(bridge_bindings(&state_dir)[0].agent_name, "reviewer");
+    assert_eq!(
+        fs::read_dir(state_dir.join("bang-posts")).unwrap().count(),
+        1
+    );
+
+    // A plain rename's journal carries neither binding key, and a
+    // journal without them still parses and completes.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    crash_rename(&fixture);
+    let journal: Value = fs::read_dir(registry(&fixture).join(".renames"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .map(|path| serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap())
+        .expect("plain journal");
+    assert!(journal.get("bindings_action").is_none(), "{journal}");
+    assert!(journal.get("binding_bridges").is_none(), "{journal}");
+    assert!(journal.get("bindings_unchecked").is_none(), "{journal}");
+    fixture.manager().rename("worker", "reviewer").unwrap();
 }
 
 #[test]
@@ -1300,6 +1516,23 @@ fn rename_journals_validate_like_the_python_edition() {
     });
     let journal = RenameJournal::parse(&valid, path).unwrap();
     assert_eq!(journal.document(), valid);
+    // The binding keys (#2818 agentctl-rename-binding-guard) are
+    // optional on the same terms: a journal without them parses with
+    // no action, a journal with them round-trips, and a plain
+    // rename's document carries neither key.
+    assert_eq!(journal.bindings_action, None);
+    assert!(journal.document().get("bindings_action").is_none());
+    let mut with_bindings = valid.clone();
+    with_bindings["bindings_action"] = json!("move");
+    with_bindings["binding_bridges"] = json!(["/registry/bridges/bridge-1"]);
+    with_bindings["bindings_unchecked"] = json!(["/registry/bridges/stray"]);
+    let parsed = RenameJournal::parse(&with_bindings, path).unwrap();
+    assert_eq!(parsed.bindings_action.as_deref(), Some("move"));
+    assert_eq!(parsed.binding_bridges, ["/registry/bridges/bridge-1"]);
+    assert_eq!(parsed.document(), with_bindings);
+    let mut bad_action = valid.clone();
+    bad_action["bindings_action"] = json!("keep");
+    assert!(RenameJournal::parse(&bad_action, path).is_err());
     // A key a newer agentctl added is ignored (#813): the journal is read, and finishing it
     // uses the fields this build knows.
     let mut newer = valid.clone();

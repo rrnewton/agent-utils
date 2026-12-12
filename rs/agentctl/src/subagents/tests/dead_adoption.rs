@@ -1017,6 +1017,9 @@ fn dead_adoption_retirement_respects_pending_name_and_move_reservations() {
                     journal_id: new_journal_id().unwrap(),
                     started_at: unix_seconds(),
                     keep_alias_until: None,
+                    bindings_action: None,
+                    binding_bridges: Vec::new(),
+                    bindings_unchecked: Vec::new(),
                 })
                 .unwrap(),
             "move" => manager
