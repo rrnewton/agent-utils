@@ -3840,7 +3840,7 @@ rewriting a file shorter leaves its old tail, which corrupts files Git rewrites 
 submodule `.git` pointers. Provisioning therefore warns by name when `auto` falls back to fuse
 because `sudo -n true` failed, and probes every fresh fuse image before any checkout exists --
 write 41 bytes, rewrite 6 with `O_TRUNC`, compare the read-back -- refusing and unmounting it,
-naming the observed bytes, when truncation is ignored. Conversion to an image provisions the same
+naming the observed bytes, when truncation is ignored; on a successful unmount the fresh images, record, and mount point are removed too, so the slot stays plain worktrees and conversion or creation can be retried, while a failed unmount leaves the remains for recovery. Conversion to an image provisions the same
 way, so it is covered too. There is no fallback to offer on refusal (the kernel backend was
 already unavailable or fuse was chosen explicitly): use passwordless sudo, a truncate-honouring
 fuse2fs, or the worktree representation. Existing slots are never probed on remount: probing a

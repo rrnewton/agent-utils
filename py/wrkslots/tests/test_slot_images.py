@@ -2317,6 +2317,7 @@ def _fake_provision_host(
 
 def _provision_fake(tmp_path: Path, backend: str = "auto") -> slotimage.SlotImage:
     (tmp_path / "slots").mkdir(exist_ok=True)
+    slotimage.register_layout(tmp_path / "control", lambda _type, slot: tmp_path / "slots" / slot)
     return slotimage.provision(
         tmp_path / "control", "agent", "s1", tmp_path / "slots" / "s1",
         slotimage.ImageSettings(backend=backend),
@@ -2338,15 +2339,15 @@ def test_provision_refuses_a_truncate_ignoring_fuse_and_names_the_auto_fallback(
     assert "it was unmounted again" in message
     warning = capsys.readouterr().err
     assert "auto" in warning and "fuse" in warning and "sudo" in warning
-    # Only the slot image was mounted, it was undone, and the record never
-    # left provisioning; the probe file left no residue in the root.
+    # Only the slot image was mounted; destroy unmounted state (absent)
+    # then slot, and on that successful undo removed images, record, and
+    # mount point -- no provisioning IMAGE.json to trap a retry.
     assert [point.name for _image, point in mounted] == ["s1"]
-    assert unmounted == mounted
-    record = json.loads(
-        (tmp_path / "control" / "slot-images" / "agent" / "s1" / "IMAGE.json").read_text()
-    )
-    assert record["phase"] == "provisioning" and record["backend"] == "fuse"
-    assert os.listdir(tmp_path / "slots" / "s1") == []
+    assert unmounted[-1] == mounted[0]
+    assert slotimage.load(tmp_path / "control", "agent", "s1") is None
+    assert not (tmp_path / "control" / "slot-images" / "agent" / "s1").exists()
+    assert not (tmp_path / "slots" / "s1").exists()
+    assert "can be retried" in message
 
 
 def test_provision_accepts_a_truncate_honouring_fuse_without_residue(
@@ -2375,3 +2376,88 @@ def test_provision_kernel_and_explicit_fuse_do_not_warn_and_kernel_never_probes(
     with pytest.raises(slotimage.ImageError, match="ignores O_TRUNC"):
         _provision_fake(other, backend="fuse")
     assert capsys.readouterr().err == ""
+
+
+def test_probe_refusal_does_not_trap_conversion_and_retry_converts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1599 review: _convert_to_image provisions before its try, so a left
+    provisioning IMAGE.json made _slot_representation_of say "image" and
+    every retry "already image-backed". The slot must stay worktree and
+    a retry on a truncate-honouring fuse2fs must actually convert."""
+    real_open = os.open
+    _fake_provision_host(monkeypatch, sudo=False, truncate_ignoring=True)
+    monkeypatch.setattr(cli, "_refresh_owned_mounts", lambda _config: None)
+    monkeypatch.setattr(cli, "_assert_slot_unused", lambda _path: None)
+
+    def fake_relocate(image: slotimage.SlotImage, destination: Path) -> slotimage.SlotImage:
+        os.rename(image.location, destination)
+        moved = dataclasses.replace(image, location=destination)
+        slotimage._write_record(moved)
+        return moved
+
+    monkeypatch.setattr(slotimage, "relocate", fake_relocate)
+    control = tmp_path / "control"
+    slotimage.register_layout(control, lambda _type, slot: tmp_path / "slots" / slot)
+    slot_path = tmp_path / "slots" / "s1"
+    slot_path.mkdir(parents=True)
+    (slot_path / "kept").write_text("work\n", encoding="utf-8")
+    config = argparse.Namespace(
+        control=control, image_settings=slotimage.ImageSettings(backend="fuse")
+    )
+    record = argparse.Namespace(slot="s1", slot_type="agent")
+    with pytest.raises(cli.Refusal, match="ignores O_TRUNC"):
+        imagecmd._convert_to_image(config, record, slot_path, keep_original=False)  # type: ignore[arg-type]
+    assert (slot_path / "kept").read_text(encoding="utf-8") == "work\n"
+    assert slotimage.load(control, "agent", "s1") is None
+    assert cli._slot_representation_of(config, "s1", "agent") == "worktree"  # type: ignore[arg-type]
+    # No staging mount point left beside the (removed) image directory.
+    assert list((control / "slot-images" / "agent").iterdir()) == []
+
+    monkeypatch.setattr(os, "open", real_open)
+    imagecmd._convert_to_image(config, record, slot_path, keep_original=False)  # type: ignore[arg-type]
+    image = slotimage.load(control, "agent", "s1")
+    assert image is not None and image.phase == "ready" and image.location == slot_path
+    assert (slot_path / "kept").read_text(encoding="utf-8") == "work\n"
+
+
+def test_probe_refusal_with_failed_undo_keeps_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1599: cleanup only on a successful undo; a mount that will not
+    unmount keeps its provisioning record for recovery, by name."""
+    _fake_provision_host(monkeypatch, sudo=False, truncate_ignoring=True)
+
+    def stuck_unmount(image_file: Path, mount_point: Path) -> None:
+        if mount_point.name == "s1":
+            raise slotimage.ImageError("still mounted")
+
+    monkeypatch.setattr(slotimage, "unmount", stuck_unmount)
+    with pytest.raises(slotimage.ImageError) as caught:
+        _provision_fake(tmp_path)
+    assert "removing the fresh image failed too" in str(caught.value)
+    assert "left for recovery" in str(caught.value)
+    image = slotimage.load(tmp_path / "control", "agent", "s1")
+    assert image is not None and image.phase == "provisioning"
+
+
+def test_probe_writes_all_bytes_and_backend_flip_is_refused_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1599 minors: os.write may write short, and mount() re-resolving
+    to a different backend than the record must not go unprobed."""
+    real_write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real_write(fd, data[:1]))
+    slotimage._probe_truncate(tmp_path)  # 41 then 6, one byte at a time
+    assert os.listdir(tmp_path) == []
+    monkeypatch.setattr(os, "write", real_write)
+
+    _fake_provision_host(monkeypatch, sudo=True)
+    monkeypatch.setattr(
+        slotimage, "mount",
+        lambda _file, _point, _backend, *, fresh=False: "fuse",
+    )
+    with pytest.raises(slotimage.ImageError, match="backend changed during provisioning"):
+        _provision_fake(tmp_path)
+    assert slotimage.load(tmp_path / "control", "agent", "s1") is None
+    assert not (tmp_path / "slots" / "s1").exists()

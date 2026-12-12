@@ -39,7 +39,7 @@ explicit fuse included, conversion included because it provisions -- is then pro
 root before the state image mounts: 41 bytes, 6 bytes with `O_TRUNC`, read-back compared, probe file
 removed either way. A mismatch (or a probe that cannot run/clean up) refuses naming fuse2fs, the
 observed bytes, and remedies (passwordless sudo, truncate-honouring fuse2fs, worktree), undoes the
-mount, and leaves the usual provisioning-phase record for the caller's journal; there is no fallback
+mount and, only on that successful undo, removes the fresh images, record, and mount point (a failed undo leaves the remains for recovery) -- a left `provisioning` record trapped conversion, whose retry said "already image-backed" for a still-worktree slot, now covered by a conversion retry test; a create journal already tolerates no image. `mount()` re-resolving to a different backend than recorded is likewise refused/removed, and the probe writes all bytes past short `os.write`s. There is no fallback
 to offer. Kernel images are not probed. Existing slots are deliberately never probed or trapped:
 probing a populated checkout on remount would write into it and could block removal/recovery, so a
 slot provisioned before this probe on a bad fuse2fs is **not** fixed or detected -- the user guide

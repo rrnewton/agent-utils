@@ -1772,15 +1772,23 @@ def _probe_truncate(mount_point: Path) -> None:
     path = mount_point / _OTRUNC_PROBE_NAME
     longer, shorter = b"x" * 41, b"short\n"
     failure: ImageError | None = None
+
+    def write_all(descriptor: int, data: bytes) -> None:
+        while data:
+            written = os.write(descriptor, data)
+            if written <= 0:
+                raise OSError(f"os.write wrote {written} of {len(data)} probe bytes")
+            data = data[written:]
+
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(descriptor, longer)
+            write_all(descriptor, longer)
         finally:
             os.close(descriptor)
         descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC)
         try:
-            os.write(descriptor, shorter)
+            write_all(descriptor, shorter)
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
@@ -1822,6 +1830,50 @@ def _prepare_fresh_root(image_file: Path, mount_point: Path, anchor: Path | None
             _privileged("rmdir-lost-found", str(image_file), str(mount_point), anchor=anchor)
 
 
+def _remove_refused_fresh_image(image: SlotImage) -> str:
+    """Destroy a definitively refused fresh image; return what happened.
+
+    ``destroy`` unmounts both images and refuses while a fuse2fs lingers
+    *before* deleting anything, so the record is removed only on a
+    successful undo; a failed undo leaves the remains for recovery.
+    Without this, a conversion (#1599 image-fuse-otrunc) kept a
+    ``provisioning`` ``IMAGE.json`` for a slot that is still plain
+    worktrees, and every retry said "already image-backed". A create's
+    journal already tolerates no image (a crash before provision).
+    """
+
+    try:
+        destroy(image)
+    except (ImageError, OSError) as exc:
+        return (
+            f"; removing the fresh image failed too ({exc}), so what remains "
+            f"at {image.directory} is left for recovery"
+        )
+    return (
+        "; it was unmounted again and the fresh images, record, and mount "
+        "point were removed, so provisioning can be retried"
+    )
+
+
+def _mount_fresh(image: SlotImage, image_file: Path, mount_point: Path, backend: str) -> None:
+    """Mount one fresh image, refusing a backend flip (#1599).
+
+    :func:`mount` re-resolves its preference (the environment override
+    may say ``auto`` again), so transient ``sudo -n`` could mount fuse
+    under a kernel record -- unprobed -- or the reverse. The record's
+    backend is the contract; a different one is removed and refused.
+    """
+
+    actual = mount(image_file, mount_point, backend)
+    if actual != backend:
+        raise ImageError(
+            f"image backend changed during provisioning: {backend} was resolved "
+            f"and recorded, but {image_file} mounted with {actual}; refusing a "
+            f"misrecorded (and possibly O_TRUNC-unprobed) image"
+            f"{_remove_refused_fresh_image(image)}"
+        )
+
+
 def provision(
     control: Path,
     slot_type: str,
@@ -1860,18 +1912,20 @@ def provision(
     make_image_file(image.state_image, image.state_ceiling_bytes)
     image.state_mount.mkdir(mode=0o700)
     location.mkdir(mode=0o755)
-    mount(image.slot_image, image.location, backend)
+    _mount_fresh(image, image.slot_image, image.location, backend)
     _prepare_fresh_root(image.slot_image, image.location, image.directory)
     if backend == "fuse":
         # Before the state image mounts and long before a checkout: a
-        # truncate-ignoring fuse2fs (#1599) is refused and its mount
-        # undone, leaving the usual provisioning-phase record for the
-        # caller's journal to abort. One image proves the host's fuse2fs.
+        # truncate-ignoring fuse2fs (#1599) is refused and the fresh
+        # image removed (only once its unmount succeeds), so no caller
+        # -- conversion included -- is trapped by a provisioning record
+        # for a slot that never became image-backed. One image proves
+        # the host's fuse2fs.
         try:
             _probe_truncate(image.location)
         except ImageError as exc:
-            raise ImageError(f"{exc}{_undo_mount(image.slot_image, image.location)}") from exc
-    mount(image.state_image, image.state_mount, backend)
+            raise ImageError(f"{exc}{_remove_refused_fresh_image(image)}") from exc
+    _mount_fresh(image, image.state_image, image.state_mount, backend)
     _prepare_fresh_root(image.state_image, image.state_mount, image.directory)
     for name in STATE_SUBDIRECTORIES:
         (image.state_mount / name).mkdir(mode=0o700, exist_ok=True)
