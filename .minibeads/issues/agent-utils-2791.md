@@ -8,7 +8,7 @@ labels:
 - watch
 - headless
 created_at: 2026-12-04T14:03:11-05:00
-updated_at: 2026-12-04T14:03:11-05:00
+updated_at: 2026-12-12T07:26:37-08:00
 ---
 
 # Description
@@ -40,3 +40,5 @@ A running headless agent's recorded viewer tab fell back to a bare shell: the ta
 Related: #2214 (restore proves and recreates headless viewers), #1973 (the headless start path ensures the console tab), #1971 (scheduled tab hygiene), #1879 (console is the paved view). Cloud `agentterm -s` viewer panes for cloud records are the follow-up #2793; today only a manual viewer command is printed for them.
 
 Settled while implementing: healing is watch-only among hygiene passes, so a timer-only registry's dead viewer stays unhealed by its timer pass until `repair`, `restore`, the wrapper, or a watch pass; a pin reports a dead viewer without healing it; a duty-off dead viewer alerts through the ordinary hourly dedupe and check-only never alerts; an unproven viewer is never a failing finding or an alert, although a `--once` pass still exits 1 because not every check passed; and Python refuses the harness-wrapper repair class by name as Rust-only.
+
+[spacecraft-preview] Bookkeeping, 2026-12-12: implemented in this stack, but left open pending the green gate. The first acceptance criterion asks for its test shown failing on the pre-fix tree, and no pre-fix evidence is recorded in this issue or in the delivering commit bodies, so closure waits for that evidence to be recorded alongside the green gate rather than being claimed here.
