@@ -25,3 +25,5 @@ Owner rule: no O(N) collections next to fixed state. agent-teams' state director
 # Notes
 
 P3, owner rule via the lead (2026-11-04). No lane yet.
+
+[spacecraft-preview] Partial: explicit fixed-state set (seq, relay alarms/quarantine/peers/body-hash-warnings/unparseable-delivered, declaration) bounded in backups/<stem>, strays migrate, newest 20; link heartbeat state opts into bounded backups; ledger/outbox entry backups stay beside entries for pruning. Remainder: team-log.jsonl append is unbounded; rare notices/keys backups are unpruned, and a stuck non-terminal outbox entry rewritten every pump accumulates unbounded backups beside it (pruning only removes terminal entries).

@@ -97,16 +97,64 @@ pub fn unknown_keys<'a>(obj: &'a Map<String, Value>, known: &[&str]) -> Vec<&'a 
         .collect()
 }
 
+/// Fixed state files rewritten per event (#856): their backups are bounded
+/// in `backups/<stem>/`. Per-entry files in collections are not listed;
+/// their backups stay beside the entry (terminal ledger/outbox pruning
+/// finds theirs; stuck entries and rare notices/keys are #856's remainder).
+const BOUNDED_FIXED: &[&str] = &[
+    "seq.json",
+    "alarms.json",
+    "quarantine.json",
+    "peers.json",
+    "body-hash-warnings.json",
+    "unparseable-delivered.json",
+    "declaration.json",
+];
+
 /// Write JSON atomically: two-space indent, trailing newline, previous file kept as
-/// `<name>.<timestamp>` when it exists. Key order is preserved by `preserve_order`.
+/// `<name>.<timestamp>` beside it when it exists, except [`BOUNDED_FIXED`]
+/// files, whose backups live bounded in `backups/<stem>/`. Key order is
+/// preserved by `preserve_order`.
 pub fn write_json_atomic(path: &Path, value: &Value) -> DataResult<()> {
+    let bounded = path
+        .file_name()
+        .is_some_and(|n| BOUNDED_FIXED.iter().any(|f| n == *f));
+    write_json(path, value, bounded)
+}
+
+/// [`write_json_atomic`] with bounded backups regardless of name, for a
+/// frequently rewritten per-route file such as link heartbeat state.
+pub fn write_json_atomic_bounded(path: &Path, value: &Value) -> DataResult<()> {
+    write_json(path, value, true)
+}
+
+fn write_json(path: &Path, value: &Value, bounded: bool) -> DataResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    if bounded {
+        migrate_and_prune_backups(path);
+    }
     if path.exists() {
-        let stamp = crate::timeutil::now_unix();
-        let backup = backup_path(path, stamp);
-        fs::copy(path, &backup)?;
+        let backup = if bounded {
+            backup_path(path, crate::timeutil::now_unix())
+        } else {
+            path.with_file_name(format!(
+                "{}.{}",
+                path.file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default(),
+                crate::timeutil::now_unix()
+            ))
+        };
+        if bounded {
+            if fs::create_dir_all(backup.parent().unwrap()).is_ok() {
+                let _ = fs::copy(path, &backup);
+            }
+            migrate_and_prune_backups(path);
+        } else {
+            fs::copy(path, &backup)?;
+        }
     }
     let mut text =
         serde_json::to_string_pretty(value).map_err(|e| DataError::new("io", e.to_string()))?;
@@ -118,13 +166,55 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> DataResult<()> {
     Ok(())
 }
 
-/// The backup path used by [`write_json_atomic`].
-pub fn backup_path(path: &Path, stamp: i64) -> PathBuf {
+/// The bounded backup path for a [`BOUNDED_FIXED`] file.
+fn backup_path(path: &Path, stamp: i64) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    path.with_file_name(format!("{name}.{stamp}"))
+    path.parent()
+        .unwrap_or(Path::new("."))
+        .join("backups")
+        .join(name.trim_end_matches(".json"))
+        .join(format!("{name}.{stamp}"))
+}
+
+/// Move stray `<name>.<stamp>` backups into their subdirectory and keep
+/// only the newest 20 (#856). Best-effort: a backup never blocks a write.
+fn migrate_and_prune_backups(path: &Path) {
+    let Some(parent) = path.parent() else { return };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = parent.join("backups").join(name.trim_end_matches(".json"));
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if file
+                .strip_prefix(&format!("{name}."))
+                .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::rename(entry.path(), dir.join(file));
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix(&format!("{name}."))
+                    .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .collect();
+        files.sort_by_key(|e| e.file_name());
+        for old in files.iter().take(files.len().saturating_sub(20)) {
+            let _ = fs::remove_file(old.path());
+        }
+    }
 }
 
 /// Create `path` and any missing parents as directories private to the caller (mode 0700),
@@ -256,5 +346,50 @@ pub fn write_new_atomic(path: &Path, contents: &[u8]) -> io::Result<bool> {
             let _ = fs::remove_file(&tmp);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    #[test]
+    fn backups_migrate_and_stay_bounded() {
+        let root = std::env::temp_dir().join(format!("agent-teams-backups-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for n in 0..30 {
+            fs::write(root.join(format!("seq.json.{}", 1000 + n)), "{}").unwrap();
+        }
+        let path = root.join("seq.json");
+        write_json_atomic(&path, &serde_json::json!({"seq": 1})).unwrap();
+        write_json_atomic(&path, &serde_json::json!({"seq": 2})).unwrap();
+        assert_eq!(fs::read_dir(root.join("backups/seq")).unwrap().count(), 20);
+        assert!(!fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("seq.json.")));
+        // A fixed relay file is bounded the same way.
+        fs::write(root.join("alarms.json.1000"), "{}").unwrap();
+        write_json_atomic(&root.join("alarms.json"), &serde_json::json!({})).unwrap();
+        assert!(root.join("backups/alarms/alarms.json.1000").exists());
+        // A per-entry backup stays beside its entry for entry pruning.
+        let entry = root.join("entry-1.json");
+        write_json_atomic(&entry, &serde_json::json!({"n": 1})).unwrap();
+        write_json_atomic(&entry, &serde_json::json!({"n": 2})).unwrap();
+        assert!(fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("entry-1.json.")));
+        assert!(!root.join("backups/entry-1").exists());
+        // Opt-in bounded: link heartbeat strays migrate and stay bounded.
+        for n in 0..30 {
+            fs::write(root.join(format!("route.json.{}", 1000 + n)), "{}").unwrap();
+        }
+        write_json_atomic_bounded(&root.join("route.json"), &serde_json::json!({})).unwrap();
+        assert_eq!(
+            fs::read_dir(root.join("backups/route")).unwrap().count(),
+            20
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

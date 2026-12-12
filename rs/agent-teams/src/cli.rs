@@ -4219,7 +4219,10 @@ fn write_link_state(
         "peer_boot_id": boot_id,
         "consecutive_failures": failures,
     });
-    let _ = write_json_atomic(&globals.links_dir().join(format!("{route}.json")), &value);
+    let _ = crate::jsonfile::write_json_atomic_bounded(
+        &globals.links_dir().join(format!("{route}.json")),
+        &value,
+    );
 }
 
 fn link_run(
