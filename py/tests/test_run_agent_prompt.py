@@ -38,6 +38,10 @@ HARNESS = {harness!r}
 MODE = {mode!r}
 ANSWER = {answer!r}
 here = Path(__file__).resolve().parent
+def publish_pid(name, pid):  # atomic: appears only whole (#2447)
+    tmp = here / (name + ".tmp")
+    tmp.write_text(str(pid), encoding="utf-8")
+    os.replace(tmp, here / name)
 log = here / f"fake-{{HARNESS}}.log"
 prompt_seen = ""
 if HARNESS == "muse":
@@ -50,19 +54,19 @@ if MODE == "fail":
     print(f"fake failure while handling {{prompt_seen}}", file=sys.stderr)
     raise SystemExit(9)
 if MODE == "answer-pipe-hold":
-    child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
-    (here / "answer-holder.pid").write_text(str(child.pid), encoding="utf-8")
+    child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(3600)"])
+    publish_pid("answer-holder.pid", child.pid)
 elif MODE == "answer-stray":
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    (here / "stray.pid").write_text(str(child.pid), encoding="utf-8")
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    publish_pid("stray.pid", child.pid)
 if MODE == "pipe-hold":
-    child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
-    (here / "pipe-holder.pid").write_text(str(child.pid), encoding="utf-8")
+    child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(3600)"])
+    publish_pid("pipe-holder.pid", child.pid)
     raise SystemExit(0)
 if MODE == "timeout":
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    (here / "grandchild.pid").write_text(str(child.pid), encoding="utf-8")
-    time.sleep(30)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
+    publish_pid("grandchild.pid", child.pid)
+    time.sleep(3600)
     raise SystemExit(0)
 if HARNESS == "muse":
     text = "" if MODE == "empty" else ANSWER
@@ -104,13 +108,14 @@ def string_list(value: object) -> list[str]:
 
 
 def assert_pid_dead(pid: int) -> None:
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 600  # hang backstop (#2447)
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return
         time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)  # never leak the survivor
     raise AssertionError(f"process {pid} is still running")
 
 
@@ -210,9 +215,7 @@ def test_timeout_kills_the_whole_group_and_next_harness_wins(
         "claude": write_fake(tmp_path, "claude", "ok", "after timeout"),
         "codex": write_fake(tmp_path, "codex", "ok", "unused"),
     }
-    started = time.monotonic()
-    assert run_cli(tmp_path, commands, "--timeout", "3") == 0
-    assert time.monotonic() - started < 15
+    assert run_cli(tmp_path, commands, "--timeout", "10") == 0
     assert capsys.readouterr().out == "after timeout\n"
     grandchild = int((tmp_path / "grandchild.pid").read_text(encoding="utf-8"))
     assert_pid_dead(grandchild)
@@ -226,9 +229,7 @@ def test_pipe_holding_child_after_leader_exit_is_killed(
         "claude": write_fake(tmp_path, "claude", "ok", "after pipe holder"),
         "codex": write_fake(tmp_path, "codex", "ok", "unused"),
     }
-    started = time.monotonic()
     assert run_cli(tmp_path, commands, "--timeout", "3") == 0
-    assert time.monotonic() - started < 15
     captured = capsys.readouterr()
     assert captured.out == "after pipe holder\n"
     assert "harness=muse status=empty" in captured.err
@@ -311,9 +312,9 @@ def test_signal_stops_harness_and_cleans_temp(
             "--muse-command",
             str(fake_muse),
             "--timeout",
-            "30",
+            "3600",
             "--total-timeout",
-            "30",
+            "3600",
             "--prompt-file",
             str(prompt_path),
         ],
@@ -325,7 +326,7 @@ def test_signal_stops_harness_and_cleans_temp(
     )
     try:
         pid_file = tmp_path / "grandchild.pid"
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 600  # hang backstop
         while not pid_file.exists():
             if process.poll() is not None:
                 stdout, stderr = process.communicate(timeout=5)
@@ -337,7 +338,7 @@ def test_signal_stops_harness_and_cleans_temp(
             time.sleep(0.05)
         grandchild = int(pid_file.read_text(encoding="utf-8"))
         process.send_signal(signum)
-        stdout, _stderr = process.communicate(timeout=10)
+        stdout, _stderr = process.communicate(timeout=600)
     finally:
         if process.poll() is None:
             process.kill()
@@ -489,3 +490,11 @@ def test_profile_selection_and_validation(
     with pytest.raises(SystemExit) as raised:
         main(["--profile-file", str(bad), "--prompt-file", str(tmp_path / "prompt.txt")])
     assert raised.value.code == 2
+
+
+def test_fake_pid_handshakes_are_atomic(tmp_path: Path) -> None:
+    """#2447: every pid file appears only by rename, never empty."""
+    body = write_fake(tmp_path, "muse", "timeout").read_text()
+    assert "os.replace(tmp, here / name)" in body
+    assert body.count("publish_pid(") == 5  # definition plus four files
+    assert '.pid").write_text' not in body

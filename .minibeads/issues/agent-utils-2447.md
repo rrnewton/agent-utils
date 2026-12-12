@@ -47,3 +47,5 @@ Filed at the liaison's request (1146, 2026-11-28), from the 04516726 gate's red-
 
 - Only the [2-130] (SIGINT) case was seen failing; the race applies to all three parameters.
 - The neighbouring `test_timeout_kills_the_whole_group_and_next_harness_wins` reads the same `grandchild.pid` after the run, but its fake is killed at a 3 s harness timeout, so on a slow host the file can be missing or empty there too; it also asserts `time.monotonic() - started < 15`. Not seen failing yet; fix it in the same change.
+
+[spacecraft-preview] 2026-12-12: all fake pid files publish by atomic rename, start/dead waits are hang backstops, elapsed budgets removed, timeout fake gets 10s. Six focused tests pass at load about 34; 20 runs above 237 remain, so open. The timeout test's missing-pid window is only widened, not eliminated.
