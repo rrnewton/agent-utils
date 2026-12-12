@@ -422,8 +422,9 @@ def test_zero_timeout_does_not_cut_a_started_confirmation(tmp_path: object) -> N
     def fake_sleep(_seconds: float) -> None:
         sleeps["n"] += 1
         if sleeps["n"] >= 2:
+            fake.pane_text = "$\n"  # rendered, still busy: startup stays latched
+        if sleeps["n"] >= 4:
             fake.busy_panes.discard(target.pane_id)
-            fake.pane_text = "$\n"
 
     readiness = wait_ready(
         _client(fake), config, target, prompt_tail="$ ", timeout=0.0,

@@ -228,12 +228,14 @@ fn wait_ready_with<A: HerdrApi + ?Sized>(
     // the caller's timeout exactly.
     let startup_deadline = start.checked_add(seconds_duration(timeout).max(startup_window));
     let mut starting = false;
+    let mut saw_starting = false;
     let mut consecutive = 0;
     let mut readings = 0;
     let last = loop {
         let reading = assess(client, &target.pane_id, config, prompt_tail, 4)?;
         readings += 1;
         starting = reading.prompt.reason == "pane has no rendered output yet";
+        saw_starting |= starting;
         if reading.ready && !starting {
             consecutive += 1;
             if consecutive >= required_consecutive {
@@ -242,7 +244,10 @@ fn wait_ready_with<A: HerdrApi + ?Sized>(
         } else {
             consecutive = 0;
         }
-        if starting && startup_deadline.is_some_and(|value| Instant::now() < value) {
+        if saw_starting
+            && consecutive == 0
+            && startup_deadline.is_some_and(|value| Instant::now() < value)
+        {
             thread::sleep(poll_interval);
             continue;
         }
@@ -1101,7 +1106,7 @@ mod tests {
             FakeApi.pane_exists(pane)
         }
         fn process_info(&self, pane: &str) -> Result<ProcessInfo> {
-            let busy = self.1 || self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2;
+            let busy = self.1 || self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 4;
             Ok(ProcessInfo {
                 pane_id: pane.to_owned(),
                 shell_pid: 7,
@@ -1111,7 +1116,7 @@ mod tests {
         }
         fn read(&self, _pane: &str, _source: &str, _lines: Option<usize>) -> Result<String> {
             Ok(
-                if self.1 || self.0.load(std::sync::atomic::Ordering::SeqCst) > 2 {
+                if !self.2 && (self.1 || self.0.load(std::sync::atomic::Ordering::SeqCst) > 2) {
                     "$\n".to_owned()
                 } else {
                     String::new()
@@ -1155,9 +1160,9 @@ mod tests {
             &target(),
             Some("$ "),
             0.0,
-            Duration::ZERO,
+            Duration::from_millis(5),
             2,
-            Duration::ZERO,
+            Duration::from_millis(20),
         );
         assert!(empty.is_err());
     }

@@ -276,17 +276,19 @@ def wait_ready(
     readings = 0
     last: Readiness | None = None
     starting = False
+    saw_starting = False
     while True:
         last = assess(client, target.pane_id, config, prompt_tail=prompt_tail)
         readings += 1
         starting = last.prompt.reason == "pane has no rendered output yet"
+        saw_starting = saw_starting or starting
         if last.ready and not starting:
             consecutive += 1
             if consecutive >= required_consecutive:
                 return last
         else:
             consecutive = 0
-        if starting and monotonic() < startup_deadline:
+        if saw_starting and monotonic() < startup_deadline and consecutive == 0:
             sleep(poll_interval)
             continue
         # The deadline governs how long we WAIT for a busy pane, but it must never cut the
