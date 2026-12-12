@@ -1643,7 +1643,7 @@ def test_stop_refusal_legacy_prepass_preserves_valid_intermixed_syntax(
         "registry": registry, "binary": binary, "name": "worker",
         "options": {"expected_token": None, "recover_legacy_adoption": False,
                     "retire_dead_adoption": False, "retire_dead_native": False,
-                    "expected_record_sha256": None},
+                    "expected_record_sha256": None, "keep_slot": False},
     }
     assert not (tmp_path / "unused-registry").exists()
 
