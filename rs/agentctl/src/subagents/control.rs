@@ -1666,8 +1666,10 @@ fn viewer_proof_from_states(
 pub(crate) enum ViewerEnsureError {
     /// Any action failure; the caller reports it and may retry.
     Failed(AgentError),
-    /// `create_tab_with_pane` itself failed in the attempted workspace.
-    CreationFailed(AgentError),
+    /// `create_tab_with_pane` itself failed in the attempted
+    /// workspace. `closed` says that attempt already closed the
+    /// recorded tab, so no later error of the ensure is pre-action.
+    CreationFailed { error: AgentError, closed: bool },
     /// A record or pane listing read before any action could not be
     /// read, so the viewer state is unproven, never failed.
     InspectionUnproven(AgentError),
@@ -1676,9 +1678,9 @@ pub(crate) enum ViewerEnsureError {
 impl ViewerEnsureError {
     pub(crate) fn error(self) -> AgentError {
         match self {
-            Self::Failed(error) | Self::CreationFailed(error) | Self::InspectionUnproven(error) => {
-                error
-            }
+            Self::Failed(error)
+            | Self::CreationFailed { error, .. }
+            | Self::InspectionUnproven(error) => error,
         }
     }
 }
@@ -3280,6 +3282,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .load(agent_name)
             .map_err(ViewerEnsureError::InspectionUnproven)?;
         let recorded = snapshot.viewer_tab();
+        let mut closed = false;
         if let Some(tab) = recorded.as_deref() {
             let panes = self
                 .client
@@ -3363,6 +3366,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     if closable {
                         // A close is an action: its error stays a failure.
                         self.client.close_tab(tab)?;
+                        closed = true;
                     }
                 }
             }
@@ -3370,9 +3374,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let (tab, pane) = self
             .client
             .create_tab_with_pane(workspace, agent_name, &snapshot.cwd, &[])
-            .map_err(|error: crate::error::AdapterError| {
-                ViewerEnsureError::CreationFailed(error.into())
-            })?;
+            .map_err(
+                |error: crate::error::AdapterError| ViewerEnsureError::CreationFailed {
+                    error: error.into(),
+                    closed,
+                },
+            )?;
         // Anything that fails after the tab exists closes it again (it is ours,
         // single-pane, labelled for this agent), so a failed ensure never leaks
         // a tab the record does not name. Typing and the record load and save
@@ -3478,7 +3485,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// [`Self::ensure_headless_console_tab_with_close`]; the caller
     /// holds the viewer lock. The record read that resolves the
     /// workspace is pre-action inspection (#2791), as is the ensure
-    /// path's own, in the fallback workspace too; knowing no
+    /// path's own, in the fallback workspace too unless the first
+    /// attempt already closed the recorded tab; knowing no
     /// workspace, and every action error, stays a failure.
     fn ensure_headless_console_tab_locked(
         &self,
@@ -3504,12 +3512,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // creating the tab there failed at all; a later failure has already
         // closed the tab it created and is reported as-is (#1973).
         match self.ensure_headless_viewer_inner(agent_name, &workspace, allow_close) {
-            Err(ViewerEnsureError::CreationFailed(error)) => match self.viewer_workspace() {
-                Some(fallback) if fallback != workspace => {
-                    self.ensure_headless_viewer_inner(agent_name, &fallback, allow_close)
+            Err(ViewerEnsureError::CreationFailed { error, closed }) => {
+                match self.viewer_workspace() {
+                    Some(fallback) if fallback != workspace => {
+                        match self.ensure_headless_viewer_inner(agent_name, &fallback, allow_close)
+                        {
+                            // The close already changed the viewer, so
+                            // an unreadable fallback inspection is not
+                            // pre-action unproven (#2791); with nothing
+                            // closed it stays unproven.
+                            Err(ViewerEnsureError::InspectionUnproven(error)) if closed => {
+                                Err(ViewerEnsureError::Failed(error))
+                            }
+                            outcome => outcome,
+                        }
+                    }
+                    _ => Err(ViewerEnsureError::CreationFailed { error, closed }),
                 }
-                _ => Err(ViewerEnsureError::CreationFailed(error)),
-            },
+            }
             outcome => outcome,
         }
     }

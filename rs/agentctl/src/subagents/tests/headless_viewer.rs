@@ -1169,3 +1169,64 @@ fn viewer_close_create_typing_and_save_errors_stay_failures() {
         "the unrecorded tab is closed again"
     );
 }
+
+#[test]
+fn a_fallback_inspection_error_after_a_close_is_a_failure_not_unproven() {
+    // #2791: creation failing in the recorded workspace falls back to
+    // the resolved workspace, whose pane listing then cannot be read.
+    // That inspection is pre-action only when nothing was closed: a
+    // recorded tab the first attempt already closed makes it a
+    // failure, never an unproven outcome that claims nothing changed.
+    for closed in [true, false] {
+        let fixture = Fixture::new();
+        let manager = tail_viewer(&fixture);
+        if closed {
+            // Herdr's report proves the close; without it nothing is.
+            report(&fixture, "w1:t5", "w1", 1);
+        }
+        // The recorded tab names w1; the designated record resolves
+        // the fallback workspace to w2.
+        let mut record = manager.load("lead").unwrap();
+        record.workspace_id = Some("w2".to_owned());
+        manager.save(&record).unwrap();
+        fs::write(
+            manager.registry.join(DESIGNATION_FILE),
+            json!({"name": "lead"}).to_string(),
+        )
+        .unwrap();
+        fixture
+            .client
+            .fail_create_tab
+            .store(true, Ordering::Relaxed);
+        // Proof, in-place recheck, recorded-workspace ensure, then
+        // the fallback inspection, which fails.
+        let calls = fixture.client.panes_calls.load(Ordering::Relaxed);
+        fixture
+            .client
+            .panes_fail_on_call
+            .store(calls + 4, Ordering::Relaxed);
+        let outcome = manager.recreate_headless_viewer("lead", true);
+        if closed {
+            let error = outcome.unwrap_err().to_string();
+            assert!(
+                error.contains("pane query failed on the numbered call"),
+                "{error}"
+            );
+            assert_eq!(
+                *fixture.client.closed_tabs.lock().unwrap(),
+                ["w1:t5".to_owned()]
+            );
+        } else {
+            let (tab, how) = outcome.unwrap();
+            assert_eq!(tab.as_deref(), Some("w1:t5"));
+            assert!(
+                matches!(&how, ViewerRecreation::Unproven(reason)
+                    if reason.contains("pane query failed on the numbered call")),
+                "{how:?}"
+            );
+            assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+        }
+        assert_eq!(creates(&fixture), 0, "closed={closed}");
+        assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    }
+}
