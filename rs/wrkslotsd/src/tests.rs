@@ -1699,24 +1699,44 @@ fn snapshot_config_digest_matches_python_with_a_worktrees_image() {
     let scratch = Scratch::new();
     let events = scratch.events();
     one_event_log(&events);
-    let digest = write_snapshot_project(
-        &events,
-        "worktrees_image:\n  path: ./images//slots.img\n  size_bytes: 1073741824\n  \
-         slot_quota_bytes: 4096\n  machines: [node-a]\n  eden_backing_repo: [repo-a]\n",
-    );
-    let output = python_event_oracle(
-        &events,
-        r#"
+    // One- and multi-entry lists (list order is the config's own, so an
+    // unsorted list must digest unsorted in both editions) and a
+    // multi-entry map with distinct suffixes. The map keys are sorted:
+    // an unsorted map's order here depends on serde_json's
+    // `preserve_order`, which this crate does not declare, so that
+    // spelling may mismatch Python's insertion order and fall back to
+    // a full replay -- qualified at `snapshot_config_digest`, never
+    // claimed exact.
+    for backing in [
+        "  eden_backing_repo: [repo-a]\n",
+        "  eden_backing_repo: [repo-z, repo-a, repo-m]\n",
+        "  eden_backing_repo:\n    alpha: team/alpha-store\n    zeta: zeta-store\n",
+    ] {
+        let digest = write_snapshot_project(
+            &events,
+            &format!(
+                "worktrees_image:\n  path: ./images//slots.img\n  size_bytes: 1073741824\n  \
+                 slot_quota_bytes: 4096\n  machines: [node-a, node-b]\n{backing}"
+            ),
+        );
+        let output = python_event_oracle(
+            &events,
+            r#"
 config = w._load_config(str(root), 'node-a', mount_images=False, establish_binds=False)
 print(w._snapshot_config_digest(config, 'node-a'))
 "#,
-    );
-    assert!(
-        output.status.success(),
-        "Python digest oracle failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), digest);
+        );
+        assert!(
+            output.status.success(),
+            "Python digest oracle failed for {backing:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            digest,
+            "digest mismatch for {backing:?}"
+        );
+    }
 }
 
 #[test]

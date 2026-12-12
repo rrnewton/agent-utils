@@ -641,3 +641,58 @@ def test_busy_snapshot_stays_inside_the_schema_one_older_reader_domain(
     assert companions["pending-operations"]
     with cli._event_memo_scope():
         assert cli._load_event_snapshot(config, config.machine) is not None
+
+
+def test_verified_snapshot_parsed_once_per_scope_until_append_or_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The locked list read plus threshold check parse once (#2705).
+
+    Every later below-threshold locked read in the scope reuses the
+    verified load; this scope's own append forgets it (one re-parse),
+    and a prefix file touched while no lock was held is caught by the
+    reuse revalidation on reacquire, never served.
+    """
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    snapshot_parses: list[int] = []
+    loads = json.loads
+
+    def counted(text: str, **kwargs: object) -> object:
+        if isinstance(text, str) and '"identities"' in text:
+            snapshot_parses.append(1)
+        return loads(text, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(json, "loads", counted)  # cli reads the same module
+    with cli._event_memo_scope():
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            # Cold list read (snapshot load, then the writer's verified
+            # threshold load in the same call) and later locked reads.
+            answers = [cli._states_from_events(config, config.machine) for _ in range(3)]
+            assert answers[0] == answers[1] == answers[2]
+            assert len(snapshot_parses) == 1, snapshot_parses
+            held = cli._load_event_snapshot(config, config.machine)
+            assert held is not None
+            # Callers fold tails into the answer; the kept fold is a copy.
+            revision = held[2].active_revision
+            held[2].active_revision = -1
+            held[2].active_records.clear()
+            again = cli._load_event_snapshot(config, config.machine)
+            assert again is not None and again[2].active_revision == revision
+            assert len(snapshot_parses) == 1
+            # This scope's own append forgets the entry outright.
+            writer = cli._event_writer(config, "testhost")
+            writer.append("slot-held", {"slot": "bench", "reason": "again"})
+            after_append = cli._load_event_snapshot(config, config.machine)
+            assert after_append is not None and after_append[0] == held[0]
+            assert len(snapshot_parses) == 2
+            assert cli._load_event_snapshot(config, config.machine) is not None
+            assert len(snapshot_parses) == 2
+        # Touched while no lock was held: reuse revalidation on
+        # reacquire refuses the kept snapshot instead of serving it.
+        prefix = cli._event_files(cli._event_directory(config))[0]
+        status = prefix.stat()
+        os.utime(prefix, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000_000))
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            assert cli._load_event_snapshot(config, config.machine) is None
+            assert len(snapshot_parses) == 2

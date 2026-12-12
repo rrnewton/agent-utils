@@ -12569,6 +12569,24 @@ class _EventMemo:
     )
     #: Machines whose unusable snapshot already warned in this command.
     snapshot_warnings: set[str] = dataclasses.field(default_factory=set)
+    #: Verified event snapshots (#2705): (snapshot file identity, count,
+    #: tip, fold, prefix identities, companions) by (config, machine).
+    #: The held fold and companions are never handed out; every reuse
+    #: revalidates the snapshot identity, the fresh event names, every
+    #: prefix identity and the tip digest, then copies. This scope's
+    #: own appends forget the entry (see _forget_event_chain), and the
+    #: disk revalidation covers changes made while no lock was held.
+    snapshots: dict[
+        tuple[Config, str],
+        tuple[
+            _EventFileIdentity,
+            int,
+            str,
+            _ReplayFold,
+            tuple[_EventFileIdentity | None, ...],
+            dict[str, object],
+        ],
+    ] = dataclasses.field(default_factory=dict)
     #: Derived states of _resumable_event_fold at a verified tip (#2468):
     #: (count, tip digest, state, file identities), keyed by (config,
     #: machine, fold name). Small: a fold keeps what it derives, never events.
@@ -12757,6 +12775,12 @@ def _forget_event_chain(directory: Path, machine: str) -> None:
             k for k in memo.bracketed if k[0].startswith(prefix)
         ]:
             del memo.bracketed[bracketed_key]
+        for snapshot_key in [
+            k
+            for k in memo.snapshots
+            if k[1] == machine and _event_directory(k[0], k[1]) == directory
+        ]:
+            del memo.snapshots[snapshot_key]
 
 
 def _scandir_identities(directory: Path) -> dict[str, _EventFileIdentity | None]:
@@ -13155,16 +13179,71 @@ def _snapshot_identity(value: object) -> _EventFileIdentity | None:
     )
 
 
+def _remember_snapshot_companions(
+    config: Config,
+    machine: str,
+    count: int,
+    tip: str,
+    identities: tuple[_EventFileIdentity | None, ...],
+    companions: Mapping[str, object],
+) -> None:
+    specs = {spec.name: spec for spec in _COMPANION_FOLDS}
+    for name, state in companions.items():
+        spec = specs.get(name)
+        if spec is not None:
+            # _remember_fold copies, so a memoized companion stays held.
+            _remember_fold(config, machine, spec, count, tip, state, identities)
+
+
 def _load_event_snapshot(
     config: Config, machine: str, *, remember: bool = True
 ) -> tuple[int, str, _ReplayFold, tuple[_EventFileIdentity | None, ...]] | None:
     """A verified snapshot's (count, tip, fold, identities), or None.
 
     Any defect falls back to a full replay with a named warning; state is
-    never served from an unverified snapshot.
+    never served from an unverified snapshot. A verified result is kept
+    for this memo scope (#2705), so the locked list read and the writer's
+    threshold check that follows it do not each re-read, re-parse,
+    re-hash and re-deserialize up to 64 MiB: reuse still revalidates the
+    snapshot file's identity, the fresh event names, every prefix
+    identity (one scandir, never the remembered-prefix shortcut) and
+    the tip digest, and rechecks repositories, so a change made while
+    no lock was held is seen on reacquire exactly as a fresh load sees
+    it. This scope's own appends forget the entry outright.
     """
 
     path = _snapshot_path(config, machine)
+    if _ACTIVE_EVENT_MEMO:
+        snapshots = _ACTIVE_EVENT_MEMO[-1].snapshots
+        held = snapshots.get((config, machine))
+        if held is not None:
+            file_identity, count, tip, fold, identities, companions = held
+            if _event_file_identity(path) != file_identity:
+                del snapshots[(config, machine)]
+            else:
+                directory = _event_directory(config, machine)
+                try:
+                    names = _event_file_names(directory)
+                except (OSError, Refusal):
+                    del snapshots[(config, machine)]
+                    _warn_snapshot_unusable(machine, "corrupt")
+                    return None
+                if (
+                    not 0 < count <= len(names)
+                    or not _prefix_identities_match(
+                        directory, names, count, identities
+                    )
+                    or not _prefix_tip_trusted(directory, names, count, tip)
+                ):
+                    del snapshots[(config, machine)]
+                    _warn_snapshot_unusable(machine, "stale")
+                    return None
+                _recheck_replay_repositories(config, fold)
+                if remember:
+                    _remember_snapshot_companions(
+                        config, machine, count, tip, identities, companions
+                    )
+                return count, tip, fold.copy(), identities
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -13181,7 +13260,24 @@ def _load_event_snapshot(
             if status.st_size > _SNAPSHOT_MAX_BYTES:
                 _warn_snapshot_unusable(machine, "oversize")
                 return None
+            snapshot_identity: _EventFileIdentity | None = (
+                status.st_dev,
+                status.st_ino,
+                status.st_size,
+                status.st_mtime_ns,
+                status.st_ctime_ns,
+            )
             encoded = stream.read(_SNAPSHOT_MAX_BYTES + 1)
+            after = os.fstat(stream.fileno())
+            if (
+                after.st_dev,
+                after.st_ino,
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ) != snapshot_identity:
+                # Moved during the read: verified below as read, never kept.
+                snapshot_identity = None
         if len(encoded) > _SNAPSHOT_MAX_BYTES:
             _warn_snapshot_unusable(machine, "oversize")
             return None
@@ -13225,13 +13321,30 @@ def _load_event_snapshot(
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     _recheck_replay_repositories(config, fold)
+    kept = False
+    if (
+        _ACTIVE_EVENT_MEMO
+        and snapshot_identity is not None
+        and _event_file_identity(path) == snapshot_identity
+    ):
+        snapshots = _ACTIVE_EVENT_MEMO[-1].snapshots
+        snapshots.pop((config, machine), None)
+        if len(snapshots) >= _REPLAY_MEMO_ENTRIES_LIMIT:
+            snapshots.pop(next(iter(snapshots)))
+        snapshots[(config, machine)] = (
+            snapshot_identity,
+            count,
+            tip,
+            fold,
+            identities,
+            companions,
+        )
+        kept = True
     if remember and _ACTIVE_EVENT_MEMO:
-        specs = {spec.name: spec for spec in _COMPANION_FOLDS}
-        for name, state in companions.items():
-            spec = specs.get(name)
-            if spec is not None:
-                _remember_fold(config, machine, spec, count, tip, state, identities)
-    return count, tip, fold, identities
+        _remember_snapshot_companions(config, machine, count, tip, identities, companions)
+    # Callers fold the tail into what they are handed; the kept fold must
+    # stay the verified prefix, so a kept snapshot answers with a copy.
+    return count, tip, fold.copy() if kept else fold, identities
 
 
 def _maybe_write_event_snapshot(
@@ -14239,6 +14352,24 @@ def _prefix_identities_match(
     )
 
 
+def _prefix_tip_trusted(
+    directory: Path, names: Sequence[str], count: int, tip: str
+) -> bool:
+    """Whether the file at ``count`` still carries ``tip``, digest checked."""
+
+    try:
+        tip_mapping = _as_mapping(
+            _read_json(directory / names[count - 1], "append-only event"),
+            "append-only event",
+        )
+        raw_tip = _as_str(tip_mapping["sha256"], "append-only event.sha256")
+        return raw_tip == tip and _event_digest(
+            {key: value for key, value in tip_mapping.items() if key != "sha256"}
+        ) == raw_tip
+    except StateError:
+        return False
+
+
 def _stream_prefix_trusted(
     directory: Path,
     names: Sequence[str],
@@ -14271,17 +14402,7 @@ def _stream_prefix_trusted(
         return False
     if not (0 < count <= len(names)) or len(identities) != count:
         return False
-    try:
-        tip_mapping = _as_mapping(
-            _read_json(directory / names[count - 1], "append-only event"),
-            "append-only event",
-        )
-        raw_tip = _as_str(tip_mapping["sha256"], "append-only event.sha256")
-        trusted = raw_tip == tip and _event_digest(
-            {key: value for key, value in tip_mapping.items() if key != "sha256"}
-        ) == raw_tip
-    except StateError:
-        return False
+    trusted = _prefix_tip_trusted(directory, names, count, tip)
     if trusted and _ACTIVE_EVENT_MEMO:
         _ACTIVE_EVENT_MEMO[-1].trusted_prefixes[(str(directory), count, tip)] = (
             tuple(names),

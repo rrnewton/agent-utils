@@ -238,11 +238,18 @@ pub fn replay(events_dir: &Path) -> Result<ReplaySummary, ObserverError> {
 const SNAPSHOT_SCHEMA: u64 = 1;
 const SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Python `_snapshot_config_digest`, reproduced exactly (#2705).
+/// Python `_snapshot_config_digest` (#2705), differential-tested but
+/// not exact for every spelling.
 ///
 /// Python digests `str(WorktreesImageSettings)`, so the image object
-/// is rendered as that dataclass repr, not as JSON. Any spelling this
-/// edition cannot reproduce simply mismatches and falls back.
+/// is rendered as that dataclass repr, not as JSON. The differential
+/// covers no image and an image with one- and multi-entry
+/// `eden_backing_repo` lists and a sorted multi-entry map. An unsorted
+/// map is the known gap: Python keeps insertion order, while the
+/// order here depends on serde_json's `preserve_order`, which this
+/// crate does not declare (a workspace build may unify it in). Any
+/// spelling this edition cannot reproduce simply mismatches and
+/// falls back to a full replay, never serves wrongly.
 pub(crate) fn snapshot_config_digest(
     cfg: &crate::active_state::Cfg,
     machine: &str,

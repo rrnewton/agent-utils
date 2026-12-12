@@ -5,7 +5,7 @@ priority: 1
 issue_type: bug
 assignee: mu-eventscompact
 created_at: 2026-12-01T18:50:00-05:00
-updated_at: 2026-12-01T18:50:00-05:00
+updated_at: 2026-12-12T00:00:00-08:00
 ---
 
 # Description
@@ -78,10 +78,14 @@ snapshot at count K plus the verified tail K+1..N is byte-identical to
 replaying events 1..N in full. The snapshot is never a trust boundary:
 its self-hash catches corruption, and load-time verification (the
 prefix identity sweep plus the tip digest, whose hash chain covers
-every earlier event) makes a stale or forged snapshot fall back to a
-full replay. Anything a reader must judge fresh (process liveness,
-journal files on disk, repository existence) is not frozen in the
-snapshot and is still judged fresh.
+every earlier event) makes a stale snapshot fall back to a full
+replay. Forgery is not caught (corrected 2026-12-12): a local writer
+who re-signs a tampered fold with a fresh self-hash is served, as the
+re-signed tamper tests prove — the accepted local-writer trust model,
+stated in the code; an unverified or un-re-signed field is never
+trusted (the threshold uses only the verified loader). Anything a
+reader must judge fresh (process liveness, journal files on disk,
+repository existence) is not frozen in the snapshot and is still judged fresh.
 
 Precondition relaxations, and why each stays correct:
 
@@ -123,15 +127,31 @@ Precondition relaxations, and why each stays correct:
   seed from it: a missing companion cannot be re-derived after the
   prefix is skipped, so computing it is the only correct relaxation.
 
-Rust port: `replay.rs` learns to read the same
-`SNAPSHOT.<machine>.json` (schema 1) the Python edition writes, verify
-it the same way (self-hash, machine, config digest, prefix identities,
-tip), resume the fold from it, and fall back to today's full replay on
-any defect, with the same warning behaviour. The config digest
-(`_snapshot_config_digest`) must be reproduced exactly in Rust, or a
-snapshot written by one edition is silently unusable by the other;
-the differential tests cover both directions. Rust writers follow the
-same write preconditions as Python after the relaxations above.
+Rust port (as amended 2026-12-12; the delivered slice is narrower
+than this paragraph first designed): `replay.rs` reads the same
+`SNAPSHOT.<machine>.json` (schema 1) the Python edition writes and
+verifies it (self-hash, machine, config digest, prefix identities,
+tip, every prefix envelope), falling back to full replay on any
+defect — but only a snapshot exactly at the tip serves, only the
+public summary `replay` calls it (no in-repo production caller), the
+streamed replay never resumes, and `prefix_revisions` still opens,
+parses and canonically hashes every event, so the dominant per-event
+cost remains and a late defect repeats the full replay. Since Python
+rewrites only past `max(1024, existing//10)` events and the writing
+mutation commonly appends afterwards, a settled snapshot is normally
+behind the tip, so this does NOT bound the Rust replay cost in
+production. The tail resume (snapshot at K plus verified K+1..N
+without re-parsing the prefix), its production caller, and the
+real-log measurement are unmet and stay open in this issue (below);
+they are not implemented by the Python-write change and must not be
+read as delivered by it. The config digest
+(`_snapshot_config_digest`) is differential-tested, not proven exact
+for every spelling: no image, one- and multi-entry `eden_backing_repo`
+lists, and a sorted multi-entry map match; an unsorted map may
+mismatch (Python insertion order against an order that depends on
+serde_json `preserve_order`, which wrkslotsd does not declare), which
+safely falls back to full replay rather than serving wrongly. A Rust
+snapshot writer is #2781 wrkslotsd-event-snapshot-rust-writer.
 
 Cheaper per-event costs (no behaviour change):
 
@@ -158,8 +178,8 @@ so on rollback it may resume the new-domain snapshot rather than
 replay in full. That is safe only because schema, key sets and event
 bytes are unchanged, which the older-reader test pins; a real
 pre-change checkout was also probed (Notes). This is the #1124
-lesson: both editions validate events with exact key sets, so any new persisted event field bricks a pinned older
-reader on every command sharing the registry. Stage 2 (deleting events
+lesson: both editions validate events with exact key sets, so any
+new persisted event field bricks a pinned older reader on every command sharing the registry. Stage 2 (deleting events
 1..K) is not skew-safe — both loaders require sequence 1..N contiguous
 from `previous = 0*64` and an older reader on a compacted log refuses
 with a gap error — so Stage 2 ships readers that accept a snapshot
@@ -176,10 +196,21 @@ the consumer lead's OK.
 
 # Acceptance Criteria
 
-- On a copy of a 103k-event log, the before/after cost of a cold
-  `status`-class read and of a mutating command is recorded in Notes,
-  split by load, validation, per-event parse/hash, fold, sort and
-  filesystem metadata, for both editions.
+- UNMET, stays open (2026-12-12): on a copy of a real 103k-event log,
+  the before/after cost of a cold `status`-class read and of a
+  mutating command is recorded in Notes, split by load, validation,
+  per-event parse/hash, fold, sort and filesystem metadata, for both
+  editions. Only the synthetic measurement in Notes exists; the real
+  after-change log was not run in either edition, and this issue does
+  not close on the synthetic result.
+- UNMET, stays open (2026-12-12): the Rust replay cost is bounded in
+  production — a behind-tip snapshot resumes as the fold at K plus
+  the verified tail K+1..N without opening, parsing or hashing every
+  prefix event, on a production caller (not only the public summary
+  `replay`, which has no in-repo production caller), measured before
+  and after. The delivered at-tip-only, full-envelope summary slice
+  meets none of that; bounding the cost in both editions remains the
+  design, with the Python half delivered and this half open.
 - A snapshot is written on a busy-host fixture (pending operation
   present, journal outstanding, tail file under 2 s old, companion
   folds not previously cached) by the mutation paths that hold the
@@ -192,8 +223,10 @@ the consumer lead's OK.
   and release events compared whole). A rewritten prefix file and a
   rewritten tail each make the snapshot fall back to a full replay,
   never a wrong fold.
-- Cross-edition differential: a snapshot written by the Python edition
-  resumes in Rust with byte-identical results, a snapshot with a
+- Cross-edition differential, delivered slice only (at-tip Rust
+  summary; the tail/production criterion above is the rest): a
+  snapshot written by the Python edition at the tip resumes in the
+  Rust summary with byte-identical results, a snapshot with a
   mismatched config digest falls back in both, and Rust never serves
   a prefix whose envelopes, kinds, journal operations or revisions
   its full replay refuses (a completed `create-eden` included).
@@ -302,3 +335,20 @@ real snapshot size (whole release events and archives included),
 status/mutation split by phase, and Rust numbers remain unrun. The
 synthetic size cannot prove the real fold fits the cap; oversize now
 warns by name instead of skipping silently.
+
+Review fold (2026-12-12): the verified Python snapshot load is now
+memoized per command scope, keyed by the snapshot file's identity,
+so the cold list read, the writer's threshold check in the same call,
+and every later below-threshold locked read parse, hash and
+deserialize the snapshot once in total (parse-count test, never wall
+time). Reuse revalidates the snapshot identity, fresh event names,
+every prefix identity by scandir (not the remembered-prefix
+shortcut) and the tip digest, copies the fold, is forgotten by this
+scope's own appends, and refuses a prefix touched while no lock was
+held on reacquire. The forged-snapshot and exact-config-digest
+claims above are corrected/qualified, with multi-entry list and
+sorted-map digest differentials added. Acceptance is amended to say
+plainly that the Rust tail resume, its production caller, and the
+real 103k after-change measurement in either edition are unmet:
+this issue stays open for them, and landing the Python busy-host
+write plus the at-tip Rust summary does not close it.
