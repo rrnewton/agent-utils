@@ -409,6 +409,24 @@ def test_default_zero_ready_timeout_still_confirms_twice(tmp_path: object) -> No
     assert readiness.ready is True
 
 
+def test_zero_timeout_does_not_cut_a_started_confirmation(tmp_path: object) -> None:
+    """#2554: a fresh pane busy on reading one and idle on reading two
+    still gets its confirming reading, instead of failing within 0s."""
+    fake = FakeHerdrClient(pane_text="")
+    config = _config(str(tmp_path))
+    target = resolve_target(_client(fake), config, "agent")
+    fake.busy_panes.add(target.pane_id)
+
+    def fake_sleep(_seconds: float) -> None:
+        fake.busy_panes.discard(target.pane_id)
+
+    readiness = wait_ready(
+        _client(fake), config, target, prompt_tail="$ ", timeout=0.0,
+        sleep=fake_sleep, poll_interval=0.0,
+    )
+    assert readiness.ready is True
+
+
 @pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -1.0, MAX_TIMEOUT_SECONDS + 1])
 def test_public_readiness_api_rejects_invalid_timeouts(
     tmp_path: object, timeout: float

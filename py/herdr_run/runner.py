@@ -281,8 +281,11 @@ def wait_ready(
         # The deadline governs how long we WAIT for a busy pane, but it must never cut the
         # confirmation short: with the default `ready_timeout_seconds: 0` a single reading would
         # otherwise be taken and then rejected for not being two, so an idle pane could never be
-        # declared ready. Always allow at least `required_consecutive` readings.
-        if readings >= required_consecutive and monotonic() >= deadline:
+        # declared ready. Always allow at least `required_consecutive` readings, and
+        # never cut a started streak (#2554): a fresh pane busy on reading one and
+        # idle on reading two still gets its confirming reading. A not-ready
+        # reading after the deadline ends it, so this adds at most one poll.
+        if readings >= required_consecutive and consecutive == 0 and monotonic() >= deadline:
             break
         sleep(poll_interval)
 

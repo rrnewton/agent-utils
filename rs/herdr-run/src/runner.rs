@@ -234,7 +234,11 @@ fn wait_ready_with<A: HerdrApi + ?Sized>(
         } else {
             consecutive = 0;
         }
-        if readings >= required_consecutive && deadline.is_some_and(|value| Instant::now() >= value)
+        // Never cut a started confirmation streak (#2554); a not-ready
+        // reading after the deadline ends it, adding at most one poll.
+        if readings >= required_consecutive
+            && consecutive == 0
+            && deadline.is_some_and(|value| Instant::now() >= value)
         {
             break reading;
         }
@@ -1050,6 +1054,71 @@ mod tests {
         );
         assert!(identity.is_some());
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// #2554: busy on the first reading, then an idle shell with no
+    /// rendered output yet.
+    struct FreshApi(std::sync::atomic::AtomicUsize);
+
+    impl HerdrApi for FreshApi {
+        fn ensure_server(&self) -> Result<bool> {
+            FakeApi.ensure_server()
+        }
+        fn server_running(&self) -> bool {
+            FakeApi.server_running()
+        }
+        fn workspace_id_for_label(&self, label: &str) -> Result<Option<String>> {
+            FakeApi.workspace_id_for_label(label)
+        }
+        fn create_workspace(&self, label: &str, cwd: &str) -> Result<(String, String, String)> {
+            FakeApi.create_workspace(label, cwd)
+        }
+        fn tab_id_for_label(&self, workspace: &str, label: &str) -> Result<Option<String>> {
+            FakeApi.tab_id_for_label(workspace, label)
+        }
+        fn create_tab(&self, workspace: &str, label: &str, cwd: &str) -> Result<String> {
+            FakeApi.create_tab(workspace, label, cwd)
+        }
+        fn rename_tab(&self, tab: &str, label: &str) -> Result<()> {
+            FakeApi.rename_tab(tab, label)
+        }
+        fn panes(&self, workspace: Option<&str>) -> Result<Vec<Pane>> {
+            FakeApi.panes(workspace)
+        }
+        fn pane_exists(&self, pane: &str) -> bool {
+            FakeApi.pane_exists(pane)
+        }
+        fn process_info(&self, pane: &str) -> Result<ProcessInfo> {
+            let first = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            Ok(ProcessInfo {
+                pane_id: pane.to_owned(),
+                shell_pid: 7,
+                foreground_pgid: if first { 8 } else { 7 },
+                foreground: vec![(7, "bash".to_owned(), "bash".to_owned())],
+            })
+        }
+        fn read(&self, pane: &str, source: &str, lines: Option<usize>) -> Result<String> {
+            FakeApi.read(pane, source, lines)
+        }
+        fn run(&self, pane: &str, command: &str) -> Result<()> {
+            FakeApi.run(pane, command)
+        }
+    }
+
+    #[test]
+    fn zero_timeout_does_not_cut_a_started_confirmation() {
+        let api = FreshApi(std::sync::atomic::AtomicUsize::new(0));
+        let ready = wait_ready_with(
+            &api,
+            &Config::default(),
+            &target(),
+            Some("$ "),
+            0.0,
+            Duration::ZERO,
+            2,
+        )
+        .expect("fresh pane confirms");
+        assert!(ready.ready);
     }
 
     #[test]
