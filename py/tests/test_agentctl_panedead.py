@@ -273,10 +273,11 @@ def test_revive_live_session_holder_refuses(
     manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude")
     assert old.pane_id is not None and old.harness_anchor is not None
     object.__setattr__(old.harness_anchor, "boot_id", OLD_BOOT)
-    token = "panedead-holder-session-1944"
-    old.session_value = token
-    if old.native_session is not None:
-        old.native_session = {**old.native_session, "value": token}
+    # Hold the session the record itself names: rewriting some selectors
+    # to a fresh token leaves launch_spec.native_session disagreeing,
+    # which #1603 agentctl-orphaned-harness refuses before this scan.
+    assert old.native_session is not None
+    token = old.native_session["value"]
     manager._save(old)
     fake.presentations = [item for item in fake.presentations if item.pane_id != old.pane_id]
     holder = subprocess.Popen(["sleep", "30"], env={"HOLDER_SESSION": token, "PATH": "/usr/bin:/bin"})

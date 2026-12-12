@@ -1375,9 +1375,12 @@ def test_recovery_refuses_request_feedback_queue_identity_collision(
     assert not rig.harness.prompts and not rig.transport.requests
 
 
-def test_bounded_json_refuses_unlinked_open_inode_and_oversized_replacement(
+def test_bounded_json_reads_unlinked_open_inode_and_refuses_oversized_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # #398 py-lockless-read-replaced: a rename over the opened record
+    # leaves a complete earlier copy, so it reads as that copy; a fresh
+    # read of the oversized replacement still refuses its limit.
     path = tmp_path / "artifact.json"
     replacement = tmp_path / "replacement.json"
     original: dict[str, object] = {"value": "original"}
@@ -1399,9 +1402,9 @@ def test_bounded_json_refuses_unlinked_open_inode_and_oversized_replacement(
         return metadata
 
     monkeypatch.setattr(os, "fstat", replace_after_fstat)
-    with pytest.raises(ValueError, match="changed while it was read"):
-        chat_module._read_bounded_json(path, limit, "test artifact")
-    assert path.stat().st_size > limit
+    assert chat_module._read_bounded_json(path, limit, "test artifact") == (
+        original, original_size)
+    assert replaced and path.stat().st_size > limit
 
     with pytest.raises(ValueError, match=f"exceeds its {limit}-byte encoded file limit"):
         chat_module._read_bounded_json(path, limit, "test artifact")
