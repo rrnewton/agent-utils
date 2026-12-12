@@ -8914,7 +8914,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Wait for an agent's lifecycle lock at `rank` (#2834
     /// agentctl-delivery-lag): while this manager waits registered, lower
-    /// ranked waiters -- Python ordinary work included -- stop competing
+    /// ranked waiters -- ordinary work however launched included -- stop
+    /// competing
     /// for the lock before the deference cap, across a layout migration
     /// too, because a layout-1 set registers on both layouts' gates in
     /// one acquisition.

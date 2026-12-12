@@ -2090,10 +2090,10 @@ fn refuse_session_disagreement(record: &AgentRecord, action: &str) -> Result<()>
 /// record's own. A top field naming the spec's conversation keeps
 /// its own provenance. Otherwise, when the record fallback names
 /// that conversation, the pin carries exactly an unpinned row's
-/// provenance (#1603 agentctl-orphaned-harness), as in the Python
-/// edition; only when the fallback names another conversation or
-/// none does the spec's mapped source decide, so the spec's value
-/// still verifies a journal already launched.
+/// provenance (#1603 agentctl-orphaned-harness); only when the
+/// fallback names another conversation or none does the spec's
+/// mapped source decide, so the spec's value still verifies a
+/// journal already launched.
 fn recorded_conversation(record: &AgentRecord, pinned: Option<&str>) -> Result<NativeSession> {
     match record.launch_spec_native_session() {
         Some(spec) => Ok(match &record.native_session {

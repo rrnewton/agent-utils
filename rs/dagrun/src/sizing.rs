@@ -168,7 +168,7 @@ pub(crate) fn step_mem_cap_for_inner_jobs_optional(
 /// The cap one step charges to a modeled footprint at `inner_jobs`.
 ///
 /// Static sizing and runtime packing share this, so a step cannot be
-/// planned at one width-scaled cap and admitted at another. A step with
+/// sized at one width-scaled cap and admitted at another. A step with
 /// no hard, RSS-derived, or default cap is unbounded, never free.
 pub(crate) fn modeled_step_mem_cap_bytes(
     step: &Step,
