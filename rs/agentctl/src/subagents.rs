@@ -18529,7 +18529,6 @@ its drain would also type, so it was not queued",
             || self.cloud_input_accepted(&effective, message_id)
     }
 
-
     #[allow(clippy::too_many_arguments)]
     fn send_record(
         &self,
