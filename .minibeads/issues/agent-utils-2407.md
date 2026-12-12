@@ -1,6 +1,6 @@
 ---
 title: 'validate-coverage-report-on-red: validate prints its cross-coverage report only when the DAG passes, so a red row never shows what was skipped or measured'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -51,3 +51,9 @@ A red row is exactly when a reviewer most needs to know what the green steps cov
 - Frequent-red candidates seen on the same row, for cl-tmpfix's audit annex:
   - agentctl `queue_retire::tests::dry_run_lists_without_moving_and_all_pending_takes_every_lane` (queue_retire.rs:221);
   - wrkviz `summarize_core::tests::claude_backend_receives_each_callers_own_schema` (ETXTBSY starting its fake backend).
+
+[spacecraft-preview] Closed: a failed DAG prints informational cross
+coverage and case timings, including measured skips, skip kinds, and
+nodes with no record, then returns its own code. Validate does not know
+each step outcome, so missing nodes are not guessed. Accounting file:
+90 passed.

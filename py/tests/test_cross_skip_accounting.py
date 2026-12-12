@@ -1650,6 +1650,8 @@ def _validate_with_one_cross_node(
     *,
     skips: int,
     expected: list[str] | None = None,
+    code: int = 0,
+    extra_records: list[dict[str, object]] | None = None,
 ) -> tuple[ModuleType, list[Path]]:
     """Make ``validate.main`` run a fake graph whose one cross node writes a real record.
 
@@ -1686,7 +1688,11 @@ def _validate_with_one_cross_node(
             report.skip("run:signal-status", "delegated-live-scope", "delegated root")
         allowed = frozenset({"delegated-live-scope"})
         assert differential.coverage_verdict("cpuset-alloc", report, "1 checks", allowed) == 0
-        return 0
+        for index, record in enumerate(extra_records or []):
+            (coverage_dir / f"extra-{index}.json").write_text(
+                json.dumps(record), encoding="utf-8"
+            )
+        return code
 
     nodes = ["cross.dagrun.cpuset-differential"] if expected is None else expected
     monkeypatch.setattr(validate, "run", fake_run)
@@ -1836,6 +1842,55 @@ def test_validate_prints_no_summary_after_a_failed_graph(
 
     assert "validate: OK" not in out
     assert "validate: PARTIAL" not in out
+
+
+def test_a_failed_dag_still_prints_coverage_and_keeps_its_code(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate, _seen = _validate_with_one_cross_node(
+        monkeypatch,
+        skips=1,
+        code=7,
+        extra_records=[
+            {
+                "tool": "cpuset-alloc",
+                "node": "cross.dagrun.live-scope",
+                "verdict": "OK",
+                "checks": 1,
+                "skipped": [],
+                "only_kind": "delegated-live-scope",
+                "passed": ["run:signal-status"],
+            },
+            {
+                "tool": "dagrun",
+                "node": "cross.dagrun.differential",
+                "verdict": "PARTIAL",
+                "checks": 2,
+                "skipped": [{"label": "profile", "kind": "boxing"}],
+            },
+        ],
+    )
+    assert validate.main(["--all"]) == 7
+    out = capsys.readouterr().out
+    assert "informational" in out and "failed" in out
+    assert "measured by cross.dagrun.live-scope" in out
+    assert "[boxing 1]: profile" in out
+    assert "validate: OK" not in out
+
+
+def test_a_failed_node_without_a_record_is_named_on_a_red_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate, _seen = _validate_with_one_cross_node(
+        monkeypatch,
+        skips=0,
+        code=3,
+        expected=["cross.dagrun.differential", "cross.dagrun.cpuset-differential"],
+    )
+    assert validate.main(["--all"]) == 3
+    out = capsys.readouterr().out
+    assert "cross.dagrun.differential" in out
+    assert "failed, was cancelled, or never started" in out
 
 
 def test_each_validation_lane_states_its_coverage_policy() -> None:

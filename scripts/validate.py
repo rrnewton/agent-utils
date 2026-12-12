@@ -1087,6 +1087,58 @@ def case_timing_report(
     )
 
 
+def _print_failed_run_coverage(
+    coverage_state: CrossCoverage,
+    timing_lines: Sequence[str],
+    timing_problems: Sequence[str],
+    timing_missing: Sequence[str],
+) -> None:
+    """Coverage a failed run left (#2407), informational only.
+
+    Validate knows the DAG code, not each step's outcome, so a node with
+    no record is named without guessing which of those it was.
+    """
+    print(
+        "\nvalidate: the run failed; cross-language coverage and case "
+        "timings below are informational and do not change its exit code:"
+    )
+    for line in timing_lines:
+        print(line)
+    for problem in timing_problems[:50]:
+        print(f"validate: case timings: {problem}", file=sys.stderr)
+    if len(timing_problems) > 50:
+        print(
+            f"validate: case timings: ... and {len(timing_problems) - 50} more",
+            file=sys.stderr,
+        )
+    for gate in timing_missing:
+        print(
+            f"  {gate}: no primary timing record; it failed, was cancelled, "
+            "or never started, or left no record"
+        )
+    if coverage_state.measured:
+        print("validate: delegated-live-scope skips measured by the live-scope node:")
+        for line in coverage_state.measured:
+            print(line)
+    missing = set(coverage_state.missing)
+    for line in coverage_state.lines:
+        if any(line.startswith(f"  {node}: no readable") for node in missing):
+            continue
+        print(line)
+    for node in coverage_state.missing:
+        print(
+            f"  {node}: no readable coverage record; it failed, was "
+            "cancelled, or never started, or left no record"
+        )
+    if coverage_state.skipped:
+        print(
+            f"  {coverage_state.skipped} cross check(s) were skipped "
+            f"({_kind_counts(dict(coverage_state.by_kind))})"
+        )
+    if coverage_state.unreadable:
+        print(f"  {coverage_state.unreadable} coverage record(s) could not be read")
+
+
 def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
     """--skip arguments for setup.node22 when Node 22 cannot be provisioned (#867).
 
@@ -2786,12 +2838,15 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             gate_exclusive_phases=phases,
             pytest_root=pytest_root,
         )
-        if code != 0:
-            return code
         coverage_state = cross_coverage_report(Path(coverage), expected)
         timing_lines, timing_problems, timing_missing = case_timing_report(
             Path(timings), expected_timing
         )
+        if code != 0:
+            _print_failed_run_coverage(
+                coverage_state, timing_lines, timing_problems, timing_missing
+            )
+            return code
     print()
     for line in timing_lines:
         print(line)
