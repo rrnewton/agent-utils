@@ -2712,6 +2712,66 @@ impl AgentRecord {
         }
     }
 
+    /// Why this running agent's slot-owner bind is still owed (#1604),
+    /// from the flat record or a nested row's extensions. Only a running
+    /// slotted record owes one: a stopped or failed lane has no live
+    /// harness to bind, whatever an older write left behind.
+    fn slot_owner_owed(&self) -> Option<String> {
+        if self.lifecycle != "running" || self.slot.is_none() {
+            return None;
+        }
+        let value = match &self.nested {
+            Some(nested) => nested.extensions().get(SLOT_OWNER_OWED),
+            None => self.extra.get(SLOT_OWNER_OWED),
+        }?;
+        value
+            .as_str()
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// [`Self::slot_owner_owed`] as status and doctor report it, with the
+    /// exact remedy for the agent's current name.
+    fn slot_owner_owed_row(&self) -> Option<Value> {
+        Some(json!({
+            "slot": self.slot,
+            "reason": self.slot_owner_owed()?,
+            "remedy": format!("agentctl rebind-slot {}", self.name),
+        }))
+    }
+
+    /// Record the owed slot-owner bind's last reason, or clear it once a
+    /// bind succeeds; a bound record carries no key.
+    fn set_slot_owner_owed(&mut self, reason: Option<&str>) {
+        let reason = reason.map(|reason| {
+            reason
+                .chars()
+                .take(SLOT_OWNER_OWED_MAX_CHARS)
+                .collect::<String>()
+        });
+        match &mut self.nested {
+            Some(nested) => {
+                let map = nested.extensions_mut();
+                match reason {
+                    Some(reason) => {
+                        map.insert(SLOT_OWNER_OWED.to_owned(), json!(reason));
+                    }
+                    None => {
+                        map.remove(SLOT_OWNER_OWED);
+                    }
+                }
+            }
+            None => match reason {
+                Some(reason) => {
+                    self.extra.insert(SLOT_OWNER_OWED.to_owned(), json!(reason));
+                }
+                None => {
+                    self.extra.remove(SLOT_OWNER_OWED);
+                }
+            },
+        }
+    }
+
     /// Capture only the native identity the launched pane reports, and reject a different
     /// conversation before any startup brief can be delivered.
     fn capture_native_session(&mut self, info: &AgentPaneInfo) -> Result<()> {
@@ -7952,6 +8012,18 @@ const LAUNCH_ENV_RELAY_REFUSAL: &str = "profile config launch_env does not apply
 /// Environment variable naming the wrkslots executable.
 pub const WRKSLOTS_BIN_ENV: &str = "AGENTCTL_WRKSLOTS_BIN";
 
+/// Extension key for a slot-owner bind that still refused after its
+/// retries (#1604 start-bind-retry-loud): the last refusal reason only.
+/// The slot is the record's own `slot` and the remedy is derived from
+/// the current name, so neither can go stale; a successful bind removes
+/// the key. An extension like `purpose`, not `startup_warning` (the
+/// harness's own startup note, length-capped) or `error` (a failed
+/// launch's), so a running agent keeps both fields' meanings.
+const SLOT_OWNER_OWED: &str = "slot_owner_owed";
+/// Longest owed-bind reason kept, in characters: wrkslots' stderr is not
+/// agentctl's to store unbounded in a record.
+const SLOT_OWNER_OWED_MAX_CHARS: usize = 2000;
+
 /// The project root holding `slot_dir`, discovered the way the slot manager
 /// resolves it when no root is forced: the nearest ancestor (never the slot
 /// directory itself, whose worktree copy of the config names the nested
@@ -11898,12 +11970,21 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             {
                 findings.push("terminal-shared-across-registries");
             }
+            // #1604: a slot-owner bind that refused past its retries stays
+            // a finding, with its remedy, until a bind lands.
+            let owed = record.slot_owner_owed_row();
+            if owed.is_some() {
+                findings.push("slot-owner-bind-owed");
+            }
             let mut row = json!({
                 "name": record.name,
                 "adapter": record.adapter,
                 "pane_id": record.pane_id,
                 "findings": findings,
             });
+            if let Some(owed) = owed {
+                row[SLOT_OWNER_OWED] = owed;
+            }
             if findings.contains(&"viewer-reexecuted") {
                 row["detail"] = json!(self.cloud_viewer_detail(record));
             }
@@ -13070,7 +13151,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // A coordinator usually creates the slot with no owner bound, so wrkslots could judge
         // it only by its agent name. Bind the harness agentctl just pinned, so ordinary owner
         // death detection covers the slot. A refusal does not undo a running launch; it is
-        // reported in the returned status.
+        // reported in the returned status and recorded owed below (#1604).
         let has_slot_owner_target = slot_owner_target.is_some();
         let (slot_owner, slot_purpose) = match slot_owner_target {
             Some((wrkslots, project, slot)) => {
@@ -13103,6 +13184,28 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         agent_queue::error::display_path(&directory)
                     )));
                 }
+            }
+        }
+        // #1604: a bind that still refused after its retries is owed,
+        // recorded on the running agent (already saved by the launch,
+        // brief still delivered below) so status and doctor keep naming
+        // it, instead of failing a start whose agent is up or dropping
+        // the refusal with this result. In memory, so the saves below
+        // cannot clobber it; a failed note is a warning, not a lost brief.
+        if let Some(owner) = slot_owner
+            .as_ref()
+            .filter(|owner| owner["action"] == "refused")
+        {
+            record.set_slot_owner_owed(Some(
+                owner["reason"]
+                    .as_str()
+                    .unwrap_or("slot-owner bind refused"),
+            ));
+            if let Err(error) = self.save(&record) {
+                eprintln!(
+                    "agentctl: warning: could not record the owed slot-owner bind for \
+                     {agent_name}: {error}"
+                );
             }
         }
         // #1342: the slot's recorded purpose outranks the brief line the
@@ -13257,8 +13360,41 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
     }
 
+    /// Persist one bind outcome (#1604): `Some(reason)` records the bind
+    /// owed, `None` clears it. The record is re-read, so a bind that took
+    /// minutes never writes its stale copy back, and a generation that
+    /// changed under it is left alone. Best-effort with a warning: the
+    /// bind's own outcome must not be masked by the note about it. No
+    /// lifecycle lock, which revive already holds when it rebinds.
+    pub(crate) fn note_slot_owner_bind(
+        &self,
+        agent_name: &str,
+        token: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        let outcome = (|| -> Result<()> {
+            let record = self.read_record(agent_name)?;
+            if token.is_some_and(|token| token != record.token) {
+                return Ok(());
+            }
+            let mut updated = record.clone();
+            updated.set_slot_owner_owed(reason);
+            if updated != record {
+                self.save(&updated)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            eprintln!(
+                "agentctl: warning: could not record the slot-owner bind outcome for \
+                 {agent_name}: {error}"
+            );
+        }
+    }
+
     /// Redo a slot launch's owner bind from outside its box (#786): bind the recorded
-    /// harness process as the wrkslots owner of the record's slot.
+    /// harness process as the wrkslots owner of the record's slot. A success
+    /// clears any owed bind; a refusal records its reason owed (#1604).
     pub fn rebind_slot(&self, agent_name: &str) -> Result<Value> {
         let record = self.read_record(agent_name)?;
         let (Some(slot), Some(project)) = (record.slot.as_deref(), record.slot_project.as_deref())
@@ -13273,11 +13409,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .bind_launched_slot_owner(&record, &wrkslots, &project, slot)
             .0
         {
-            value if value["action"] == "transferred" => Ok(value),
-            value => Err(fail(format!(
-                "slot rebind refused: {}",
-                value["reason"].as_str().unwrap_or("unknown reason")
-            ))),
+            value if value["action"] == "transferred" => {
+                self.note_slot_owner_bind(agent_name, Some(&record.token), None);
+                Ok(value)
+            }
+            value => {
+                let reason = value["reason"].as_str().unwrap_or("unknown reason");
+                self.note_slot_owner_bind(agent_name, Some(&record.token), Some(reason));
+                Err(fail(format!("slot rebind refused: {reason}")))
+            }
         }
     }
 
@@ -15383,6 +15523,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         if let Some(purpose) = record.purpose() {
             result[control::PURPOSE] = json!(purpose);
+        }
+        // #1604: the stored key is only the reason; the row names the
+        // slot and the current remedy, and only while the agent runs.
+        if let Some(object) = result.as_object_mut() {
+            object.remove(SLOT_OWNER_OWED);
+        }
+        if let Some(owed) = record.slot_owner_owed_row() {
+            result[SLOT_OWNER_OWED] = owed;
         }
         // Declared vs effective (#1396): the record declares, the harness
         // reports what it actually runs; both overrides ride along.
@@ -25538,17 +25686,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_transient_owner_refusal_is_retried_until_the_start_is_bound() {
+        // #1604: one non-lock refusal needs no operator step and owes nothing.
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("owner-refuse-once"), b"").unwrap();
+        let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
+        let status = start_in_slot(&fixture, executable, None);
+        assert_eq!(status["slot_owner"]["action"], "transferred", "{status}");
+        assert!(status.get("slot_owner_owed").is_none(), "{status}");
+        assert_eq!(
+            owner_calls(&fixture, "root").len(),
+            3,
+            "status, refusal, retry"
+        );
+    }
+
+    #[test]
     fn a_refused_owner_binding_keeps_the_launch_and_reports_why() {
         let fixture = Fixture::new();
         fs::write(fixture.root.join("owner-refuse"), b"").unwrap();
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
-        let status = start_in_slot(&fixture, executable, None);
+        let status = start_in_slot(&fixture, executable.clone(), None);
         assert_eq!(status["lifecycle"], "running");
         assert_eq!(status["slot_owner"]["action"], "refused", "{status}");
         assert_eq!(status["slot_owner"]["owner_pid"], 4242);
         assert_eq!(
             status["slot_owner"]["reason"],
             "transfer-owner refused: REFUSED: slot s1 owner is live"
+        );
+        // #1604: three attempts, then the owed bind is persisted on the
+        // running agent and keeps showing in status and doctor, with the
+        // exact remedy, until a rebind lands.
+        assert_eq!(
+            owner_calls(&fixture, "root").len(),
+            4,
+            "status plus 3 transfers"
+        );
+        let owed = json!({
+            "slot": "s1",
+            "reason": "transfer-owner refused: REFUSED: slot s1 owner is live",
+            "remedy": "agentctl rebind-slot worker",
+        });
+        assert_eq!(status["slot_owner_owed"], owed, "{status}");
+        let manager = fixture.manager();
+        assert_eq!(manager.status("worker").unwrap()["slot_owner_owed"], owed);
+        let report = manager.doctor(false).unwrap();
+        assert_eq!(report["clean"], false, "{report}");
+        let row = report["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "worker")
+            .unwrap();
+        assert!(
+            row["findings"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row == "slot-owner-bind-owed")),
+            "{row}"
+        );
+        assert_eq!(row["slot_owner_owed"], owed, "{row}");
+        fs::remove_file(fixture.root.join("owner-refuse")).unwrap();
+        fs::create_dir_all(fixture.root.join("bin")).unwrap();
+        fs::copy(&executable, fixture.root.join("bin/wrkslots")).unwrap();
+        assert_eq!(
+            manager.rebind_slot("worker").unwrap()["action"],
+            "transferred"
+        );
+        assert!(
+            manager
+                .status("worker")
+                .unwrap()
+                .get("slot_owner_owed")
+                .is_none(),
+            "a landed bind owes nothing"
         );
     }
 
@@ -25597,9 +25807,10 @@ pub(crate) mod tests {
         // `status` and `transfer-owner` (the owner binding after a slot launch) append to
         // owner-calls-BEHAVIOUR instead, so argv-BEHAVIOUR keeps the shell-command call.
         // `status` answers generation 3 for agent slot-agent; `transfer-owner` refuses while
-        // ROOT/owner-refuse exists.
+        // ROOT/owner-refuse exists, and once (removing it) for ROOT/owner-refuse-once.
         let owner_calls = root.join(format!("owner-calls-{behaviour}"));
         let refuse = root.join("owner-refuse");
+        let refuse_once = root.join("owner-refuse-once");
         let owner = r#"owner_call=; previous=; slot=
 for argument in "$@"; do
   case "$argument" in status|transfer-owner) [ -z "$owner_call" ] && owner_call=$argument ;; esac
@@ -25612,12 +25823,14 @@ if [ -n "$owner_call" ]; then
     printf '{"active": [{"slot": "%s", "generation": 3, "agent": "slot-agent", "purpose": "the slot purpose"}]}\n' "$slot"
     exit 0
   fi
+  if [ -e '@ONCE@' ]; then rm '@ONCE@'; echo 'REFUSED: owner generation not yet visible' >&2; exit 3; fi
   if [ -e '@REFUSE@' ]; then echo 'REFUSED: slot s1 owner is live' >&2; exit 3; fi
   echo transferred
   exit 0
 fi
 "#
         .replace("@CALLS@", &owner_calls.display().to_string())
+        .replace("@ONCE@", &refuse_once.display().to_string())
         .replace("@REFUSE@", &refuse.display().to_string());
         write_executable(
             &script,

@@ -430,7 +430,9 @@ enum Commands {
     )]
     BindProfile(BindProfile),
     /// Redo a slot launch's wrkslots owner bind from outside its box (#786)
-    #[command(after_help = "Example: agentctl rebind-slot reviewer")]
+    #[command(
+        after_help = "Example: agentctl rebind-slot reviewer\n\nEach wrkslots command's non-zero refusal is retried twice (a busy lock 2 seconds apart, any other after 2 then 4 seconds). A bind that lands clears the record's owed bind; one that still refuses records its last reason owed, so status and doctor keep naming it (#1604)."
+    )]
     RebindSlot(Named),
     /// Read, set, or clear a native Codex goal through the app-server protocol, without resuming or prompting its thread
     #[command(after_help = crate::codex_goal::command::AFTER_HELP)]

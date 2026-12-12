@@ -22,7 +22,7 @@ from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, P
 from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable, RecoveryAction, _with_recovery
 from agentctl.profiles import LaunchProfile, check_required_env, check_stored_override, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
-    AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256,
+    AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256, _bind_command,
     _PinnedAgentDirectory, _WorkspaceClient, _missing_target, _name, _native_session,
     _rename_directory_noreplace_at, _slot_shell_command, _with_model_override,
     discovered_slot_project,
@@ -871,9 +871,10 @@ def _live_slot_owner(manager: ManagedAgents, record: AgentRecord) -> object | No
     if not executable:
         return owed(f"slot {slot} ownership is unverified: no wrkslots found")
     try:
-        listed = subprocess.run(
-            [executable, "--project-root", project, "status", "--slot", slot, "--format", "json"],
-            cwd=project, capture_output=True, text=True, timeout=120, check=False,
+        # The bind loops' wait and retries (#786, #1604), as Rust's slot_row.
+        listed = _bind_command(
+            [executable, "--project-root", project, "--wait-lock", "30",
+             "status", "--slot", slot, "--format", "json"], project,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return owed(f"slot {slot} ownership is unverified: wrkslots status failed: {exc}")

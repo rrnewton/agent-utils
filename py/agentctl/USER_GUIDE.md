@@ -3459,15 +3459,23 @@ Slot problems are refused before any registry record or tab is created.
 
 Once the harness runs, agentctl makes its pinned process (the relayed program
 under `root`, the harness anchor otherwise) the slot's wrkslots owner: it reads
-the slot's row with `wrkslots status --slot SLOT --format json`, then runs
-`wrkslots --wait-lock 30 transfer-owner SLOT --agent AGENT --owner-pid PID
---expected-generation N` with the row's agent and generation. wrkslots then
-sees the agent's exit through that exact process generation instead of judging
-the slot only by its agent name. wrkslots accepts the transfer only while the
-slot has no owner or a provably dead one, and only for a process inside the
-slot's box. The start status reports the outcome as `slot_owner`:
-`transferred`, or `refused` with wrkslots' reason. A refusal leaves the running
-agent in place.
+the slot's row with `wrkslots --wait-lock 30 status --slot SLOT --format json`,
+then runs `wrkslots --wait-lock 30 transfer-owner SLOT --agent AGENT
+--owner-pid PID --expected-generation N` with the row's agent and generation.
+wrkslots then sees the agent's exit through that exact process generation
+instead of judging the slot only by its agent name. wrkslots accepts the
+transfer only while the slot has no owner or a provably dead one, and only for
+a process inside the slot's box. Either command's non-zero refusal is retried
+twice (#1604): a busy lock 2 seconds apart, any other refusal after 2 then 4
+seconds, since a transient refusal cannot be told from a permanent one by its
+message; a command that times out or cannot run is not retried. The start
+status reports the outcome as `slot_owner`: `transferred`, or `refused` with
+wrkslots' last reason. A refusal leaves the running agent in place, brief
+delivered, and records the bind owed on its record: `status` and `list` carry
+`slot_owner_owed` (slot, reason, and the exact `agentctl rebind-slot NAME`
+remedy) and `doctor` reports `slot-owner-bind-owed` until a bind lands, which
+clears it. Start does not fail for this: the agent is already up and recorded,
+so a non-zero exit would only invite a duplicate start.
 
 ## Boxing a (sub)coordinator
 
@@ -3792,7 +3800,10 @@ per record `workspace-missing`, `tab-missing` and `pane-missing` (Herdr has
 closed it; doctor reports it and goes on to the other records), `harness-exited`, `harness-kind-mismatch`,
 `harness-replaced`, `terminal-mismatch`, `tab-moved`, `label-mismatch`,
 `herdr-name-mismatch`, `workspace-mismatch`, `rename-incomplete`,
-`unanchored`, `duplicate-claim`, and the informational `viewer-reexecuted`
+`unanchored`, `duplicate-claim`, `slot-owner-bind-owed` (a running slotted
+agent whose wrkslots owner bind refused past its retries, #1604; the row's
+`slot_owner_owed` names the slot, the last reason and the exact
+`agentctl rebind-slot NAME` remedy), and the informational `viewer-reexecuted`
 (Rust distribution: an agentcloud tab's agentterm re-executed itself, as an
 in-place upgrade does, so it runs another executable than the one recorded; the
 row's `detail` names the recorded and current device and inode and the new

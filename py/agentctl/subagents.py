@@ -955,6 +955,15 @@ EFFECTIVE_ARGS_REFUSED = (
 PURPOSE = "purpose"
 #: Longest purpose line, in characters.
 PURPOSE_MAX_CHARS = 200
+#: Extension key for a slot-owner bind that still refused after its
+#: retries (#1604 start-bind-retry-loud): the last refusal reason only,
+#: as the Rust edition stores it. The slot is the record's own and the
+#: remedy is derived from the current name; a successful bind removes
+#: the key. Not ``startup_warning`` (the harness's own startup note) or
+#: ``error`` (a failed launch's), so both keep their meanings.
+SLOT_OWNER_OWED = "slot_owner_owed"
+#: Longest owed-bind reason kept, in characters.
+SLOT_OWNER_OWED_MAX_CHARS = 2000
 
 
 def validated_purpose(text: str) -> str:
@@ -1133,6 +1142,48 @@ class AgentRecord:
             self._unknown.pop(PURPOSE, None)
         else:
             self._unknown[PURPOSE] = purpose
+
+    @property
+    def slot_owner_owed(self) -> str | None:
+        """Why this running agent's slot-owner bind is still owed (#1604).
+
+        Only a running slotted record owes one: a stopped or failed lane
+        has no live harness to bind, whatever an older write left.
+        """
+        if self.lifecycle != "running" or self.slot is None:
+            return None
+        if self._nested_storage is not None:
+            extensions = self._nested_storage.get("extensions")
+            value = extensions.get(SLOT_OWNER_OWED) if isinstance(extensions, dict) else None
+        else:
+            value = self._unknown.get(SLOT_OWNER_OWED)
+        return value if isinstance(value, str) and value else None
+
+    def slot_owner_owed_row(self) -> dict[str, object] | None:
+        """``slot_owner_owed`` as status and doctor report it, with the
+        exact remedy for the agent's current name."""
+        reason = self.slot_owner_owed
+        if reason is None:
+            return None
+        return {"slot": self.slot, "reason": reason,
+                "remedy": f"agentctl rebind-slot {self.name}"}
+
+    def set_slot_owner_owed(self, reason: str | None) -> None:
+        """Record the owed bind's last reason, or clear it; no key when bound."""
+        kept = None if reason is None else reason[:SLOT_OWNER_OWED_MAX_CHARS]
+        if self._nested_storage is not None:
+            extensions = self._nested_storage.get("extensions")
+            if not isinstance(extensions, dict):
+                extensions = {}
+                self._nested_storage["extensions"] = extensions
+            if kept is None:
+                extensions.pop(SLOT_OWNER_OWED, None)
+            else:
+                extensions[SLOT_OWNER_OWED] = kept
+        elif kept is None:
+            self._unknown.pop(SLOT_OWNER_OWED, None)
+        else:
+            self._unknown[SLOT_OWNER_OWED] = kept
 
     _unknown: dict[str, object] = field(default_factory=dict, init=False, repr=False)
     _nested_storage: dict[str, object] | None = field(
@@ -5064,7 +5115,8 @@ class ManagedAgents:
                     ) from exc
             # A coordinator usually creates the slot with no owner bound, so wrkslots
             # could judge it only by agent name. Bind the harness just pinned, so ordinary
-            # owner death detection covers the slot; a refusal is reported, not raised.
+            # owner death detection covers the slot; a refusal is reported and
+            # recorded owed below (#1604), not raised.
             slot_owner, slot_purpose = (
                 (None, None) if slot is None or launch_project is None
                 else _bind_launched_slot_owner(record, slot, launch_project, self.registry)
@@ -5086,6 +5138,20 @@ class ManagedAgents:
                         f"launch of {name!r} failed: {record.error}; record and any "
                         f"created tab retained at {directory}"
                     )
+            # #1604: a bind that still refused after its retries is owed,
+            # recorded on the running agent (already saved by the launch,
+            # brief still delivered below) so status and doctor keep naming
+            # it, instead of failing a start whose agent is up. In memory,
+            # so the saves below cannot clobber it; a failed note warns.
+            if slot_owner is not None and slot_owner.get("action") == "refused":
+                reason = slot_owner.get("reason")
+                record.set_slot_owner_owed(
+                    reason if isinstance(reason, str) else "slot-owner bind refused")
+                try:
+                    self._save(record)
+                except (AgentDeliveryError, HerdrRunError, OSError) as exc:
+                    print(f"agentctl: warning: could not record the owed slot-owner "
+                          f"bind for {name}: {exc}", file=sys.stderr)
             # #1342: the slot's recorded purpose outranks the brief line, but
             # never an explicit purpose; the bind already read the status row.
             if purpose is None and slot_purpose is not None and record.purpose != slot_purpose:
@@ -6989,6 +7055,12 @@ class ManagedAgents:
             result["resolved_model"] = record.resolved_model
         if record.purpose is not None:
             result["purpose"] = record.purpose
+        # #1604: the stored key is only the reason; the row names the slot
+        # and the current remedy, and only while the agent runs.
+        result.pop(SLOT_OWNER_OWED, None)
+        owed = record.slot_owner_owed_row()
+        if owed is not None:
+            result[SLOT_OWNER_OWED] = owed
         result["queued_archived_undelivered"] = self._queued_archived_undelivered(name)
         declared_model = record.model_override if record.model_override is not None else record.model
         result["declared_effort"] = record.reasoning_effort
@@ -10595,8 +10667,15 @@ class ManagedAgents:
                 findings.append("duplicate-claim")
             if any(entry["agent"] == record.name for entry in shared_terminals):
                 findings.append("terminal-shared-across-registries")
+            # #1604: a slot-owner bind that refused past its retries stays
+            # a finding, with its remedy, until a bind lands.
+            owed = record.slot_owner_owed_row()
+            if owed is not None:
+                findings.append("slot-owner-bind-owed")
             row: dict[str, object] = {"name": record.name, "adapter": record.adapter,
                                       "pane_id": record.pane_id, "findings": findings}
+            if owed is not None:
+                row[SLOT_OWNER_OWED] = owed
             if (repair_labels and findings
                     and set(findings) <= {"label-mismatch", "herdr-name-mismatch"}
                     and record.adapter == "herdr" and not journals):
@@ -10778,6 +10857,33 @@ def _wrkslots_slot_blockers_skew(returncode: int, stderr: str) -> bool:
     )
 
 
+def _bind_retry_delay(attempt: int, reason: str) -> float:
+    """Delay before bind retry ``attempt`` (0-based failure index, #1604).
+
+    A busy lock keeps the Rust edition's exact 2-second spacing (#786);
+    any other refusal backs off 2 then 4 seconds, since a transient
+    refusal cannot be told from a permanent one by its message.
+    """
+    return 2.0 if "lock is busy" in reason else float(2 << attempt)
+
+
+def _bind_command(argv: list[str], project: str) -> subprocess.CompletedProcess[str]:
+    """One bind command, its non-zero refusal retried twice (#1604).
+
+    A command that never exited is not retried: ``OSError`` and a timeout
+    raise to the caller, and a signal death returns at once, so one
+    120-second timeout never becomes three. Mirrors the Rust loops.
+    """
+    for attempt in range(3):
+        completed = subprocess.run(
+            argv, cwd=project, capture_output=True, text=True, timeout=120, check=False,
+        )
+        if completed.returncode <= 0 or attempt == 2:
+            return completed
+        time.sleep(_bind_retry_delay(attempt, completed.stderr.strip()))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _bind_launched_slot_owner(
     record: AgentRecord, slot: str, project: str, registry: str | Path | None,
 ) -> tuple[dict[str, object], str | None]:
@@ -10804,9 +10910,9 @@ def _bind_launched_slot_owner(
 
     base = [executable, "--project-root", project]
     try:
-        listed = subprocess.run(
-            [*base, "status", "--slot", slot, "--format", "json"], cwd=project,
-            capture_output=True, text=True, timeout=120, check=False,
+        # --wait-lock as the Rust edition (#786), which this read lacked.
+        listed = _bind_command(
+            [*base, "--wait-lock", "30", "status", "--slot", slot, "--format", "json"], project,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return refused(f"wrkslots status failed: {exc}")
@@ -10824,10 +10930,9 @@ def _bind_launched_slot_owner(
     # name; transfer-owner checks it against the row.
     slot_agent = row.get("agent") if isinstance(row.get("agent"), str) else record.name
     try:
-        moved = subprocess.run(
+        moved = _bind_command(
             [*base, "--wait-lock", "30", "transfer-owner", slot, "--agent", slot_agent,
-             "--owner-pid", str(pid), "--expected-generation", str(generation)],
-            cwd=project, capture_output=True, text=True, timeout=120, check=False,
+             "--owner-pid", str(pid), "--expected-generation", str(generation)], project,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return refused(f"transfer-owner refused: {exc}")

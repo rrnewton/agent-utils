@@ -3692,6 +3692,20 @@ fn wrkslots_argv(wrkslots: &Path, project: &Path, arguments: &[&str]) -> Vec<Str
     argv
 }
 
+/// Delay before bind retry `attempt` (0-based failure index, #1604).
+///
+/// A busy lock keeps #786's exact 2-second spacing. Any other refusal
+/// backs off 2 then 4 seconds: agentctl cannot tell a transient refusal
+/// from a permanent one by its message, so every non-zero exit gets the
+/// same bounded three attempts and the caller records what still fails.
+fn bind_retry_delay(attempt: u32, reason: &str) -> Duration {
+    if reason.contains("lock is busy") {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(2 << attempt)
+    }
+}
+
 /// One slot's active row in `project`, read with `wrkslots status --slot SLOT --format json`.
 pub(crate) fn slot_row(
     host: &dyn Host,
@@ -3701,11 +3715,11 @@ pub(crate) fn slot_row(
 ) -> Result<Value> {
     // Wait on a busy state lock instead of dropping the bind (#786): `--wait-lock 30`
     // plus two retries cover the separate config lock, which reports the same refusal.
+    // A transient non-lock refusal gets the same retries (#1604); a command
+    // that never exited (spawn failure, timeout, signal) is not retried, so
+    // one 120-second timeout never becomes three.
     let mut last_error = String::new();
     for attempt in 0..3 {
-        if attempt > 0 {
-            host.sleep(Duration::from_secs(2));
-        }
         let outcome = host.run(
             &wrkslots_argv(
                 wrkslots,
@@ -3727,9 +3741,10 @@ pub(crate) fn slot_row(
             return slot_row_document(&outcome.stdout, slot);
         }
         last_error = outcome.stderr.trim().to_owned();
-        if !last_error.contains("lock is busy") {
+        if attempt == 2 || outcome.status.is_none() {
             break;
         }
+        host.sleep(bind_retry_delay(attempt, &last_error));
     }
     Err(fail(format!("wrkslots status failed: {last_error}")))
 }
@@ -3755,8 +3770,9 @@ fn slot_row_document(stdout: &str, slot: &str) -> Result<Value> {
 /// wrkslots accepts it only while the recorded owner is unbound or provably dead, and only for
 /// a process in this command's ancestry or inside the slot's own box, which is where a slot
 /// launch runs its harness. A busy registry lock is waited on for up to 30 seconds. Returns
-/// the slot's status row read before the transfer. A refusal is returned as an error carrying
-/// wrkslots' own reason; nothing here retries or overrides it.
+/// the slot's status row read before the transfer. Each command's non-zero
+/// refusal is retried twice with backoff (#1604); what still refuses is
+/// returned as an error carrying wrkslots' own last reason, never overridden.
 pub(crate) fn bind_slot_owner(
     host: &dyn Host,
     wrkslots: &Path,
@@ -3774,7 +3790,8 @@ pub(crate) fn bind_slot_owner(
     // name; transfer-owner checks it against the row.
     let slot_agent = row["agent"].as_str().unwrap_or(agent).to_owned();
     let pid_text = pid.to_string();
-    // Retry a busy config lock, which `--wait-lock` on the state lock does not cover (#786).
+    // Retry a busy config lock, which `--wait-lock` on the state lock does
+    // not cover (#786), and a transient non-lock refusal alike (#1604).
     for attempt in 0..3 {
         let moved = host.run(
             &wrkslots_argv(
@@ -3800,10 +3817,10 @@ pub(crate) fn bind_slot_owner(
             return Ok(row);
         }
         let reason = moved.stderr.trim().to_owned();
-        if attempt == 2 || !reason.contains("lock is busy") {
+        if attempt == 2 || moved.status.is_none() {
             return Err(fail(format!("transfer-owner refused: {reason}")));
         }
-        host.sleep(Duration::from_secs(2));
+        host.sleep(bind_retry_delay(attempt, &reason));
     }
     unreachable!()
 }
@@ -3835,8 +3852,10 @@ fn transfer_slot<A: ManagedApi + ?Sized>(
     wrkslots: &Path,
     agent: &SlotAgent,
 ) -> Value {
+    let mut token = None;
     let result = (|| -> Result<Value> {
         let status = manager.status(&agent.name)?;
+        token = status["token"].as_str().map(str::to_owned);
         let pid = ["harness_identity", "custom_process_identity"]
             .iter()
             .find_map(|key| status[*key]["pid"].as_u64())
@@ -3866,15 +3885,27 @@ fn transfer_slot<A: ManagedApi + ?Sized>(
         }))
     })();
     match result {
-        Ok(value) => value,
+        Ok(value) => {
+            // A bind that lands here owes nothing, whatever start left.
+            if let Some(token) = token.as_deref() {
+                manager.note_slot_owner_bind(&agent.name, Some(token), None);
+            }
+            value
+        }
         // #1130: a refused transfer is named with the exact remedy an
-        // operator (or the lane itself) runs to rebind from outside the box.
-        Err(error) => json!({
-            "action": "refused",
-            "slot": agent.slot,
-            "reason": error.to_string(),
-            "remedy": format!("agentctl rebind-slot {}", agent.name),
-        }),
+        // operator (or the lane itself) runs to rebind from outside the box,
+        // and recorded owed so status and doctor keep naming it (#1604).
+        Err(error) => {
+            if let Some(token) = token.as_deref() {
+                manager.note_slot_owner_bind(&agent.name, Some(token), Some(&error.to_string()));
+            }
+            json!({
+                "action": "refused",
+                "slot": agent.slot,
+                "reason": error.to_string(),
+                "remedy": format!("agentctl rebind-slot {}", agent.name),
+            })
+        }
     }
 }
 
@@ -10944,6 +10975,131 @@ mod tests {
         .unwrap();
         assert_eq!(row["generation"], 3);
         assert_eq!(*host.status_calls.borrow(), 2);
+    }
+
+    /// A fake slot manager refusing each command as scripted, then
+    /// succeeding; records call counts and the sleeps between attempts.
+    struct BindHost {
+        status_failures: RefCell<Vec<(Option<i32>, String)>>,
+        transfer_failures: RefCell<Vec<(Option<i32>, String)>>,
+        calls: RefCell<(u32, u32)>,
+        sleeps: RefCell<Vec<Duration>>,
+    }
+    impl BindHost {
+        fn new(status: &[(Option<i32>, &str)], transfer: &[(Option<i32>, &str)]) -> Self {
+            let owned = |rows: &[(Option<i32>, &str)]| {
+                rows.iter()
+                    .map(|(status, reason)| (*status, (*reason).to_owned()))
+                    .collect()
+            };
+            Self {
+                status_failures: RefCell::new(owned(status)),
+                transfer_failures: RefCell::new(owned(transfer)),
+                calls: RefCell::new((0, 0)),
+                sleeps: RefCell::new(Vec::new()),
+            }
+        }
+        fn bind(&self) -> Result<Value> {
+            bind_slot_owner(
+                self,
+                Path::new("/wrkslots"),
+                Path::new("/project"),
+                "s1",
+                "worker",
+                4242,
+            )
+        }
+    }
+    impl Host for BindHost {
+        fn boot_id(&self) -> Result<String> {
+            Ok("boot".to_owned())
+        }
+        fn boot_time(&self) -> Option<u64> {
+            Some(0)
+        }
+        fn now(&self) -> f64 {
+            0.0
+        }
+        fn sleep(&self, duration: Duration) {
+            self.sleeps.borrow_mut().push(duration);
+        }
+        fn run(&self, argv: &[String], _cwd: Option<&Path>, _t: Duration) -> CommandOutcome {
+            let status = argv.join(" ").contains(" status ");
+            let failures = if status {
+                self.calls.borrow_mut().0 += 1;
+                &self.status_failures
+            } else {
+                self.calls.borrow_mut().1 += 1;
+                &self.transfer_failures
+            };
+            if !failures.borrow().is_empty() {
+                let (code, stderr) = failures.borrow_mut().remove(0);
+                return CommandOutcome {
+                    status: code,
+                    stdout: String::new(),
+                    stderr,
+                };
+            }
+            CommandOutcome {
+                status: Some(0),
+                stdout: if status {
+                    "{\"active\":[{\"slot\":\"s1\",\"generation\":3,\"agent\":\"slot-agent\"}]}"
+                        .to_owned()
+                } else {
+                    "transferred".to_owned()
+                },
+                stderr: String::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn bind_retries_transient_non_lock_refusals_and_bounds_permanent_ones() {
+        // #1604: each loop refusing once transiently still ends bound.
+        let host = BindHost::new(
+            &[(Some(3), "REFUSED: registry is being rebuilt")],
+            &[(Some(3), "REFUSED: owner generation not yet visible")],
+        );
+        assert_eq!(host.bind().unwrap()["generation"], 3);
+        assert_eq!(*host.calls.borrow(), (2, 2));
+        assert_eq!(
+            *host.sleeps.borrow(),
+            [Duration::from_secs(2), Duration::from_secs(2)]
+        );
+        // A permanent refusal stops at three attempts, backing off, and
+        // carries the last reason for the caller to record owed.
+        let host = BindHost::new(
+            &[],
+            &[
+                (Some(3), "REFUSED: slot s1 owner is live"),
+                (Some(3), "REFUSED: slot s1 owner is live"),
+                (Some(3), "REFUSED: slot s1 owner is live"),
+            ],
+        );
+        let error = host.bind().unwrap_err().to_string();
+        assert!(error.contains("slot s1 owner is live"), "{error}");
+        assert_eq!(*host.calls.borrow(), (1, 3));
+        assert_eq!(
+            *host.sleeps.borrow(),
+            [Duration::from_secs(2), Duration::from_secs(4)]
+        );
+        // A busy lock behaves as #786 left it: three attempts, 2 seconds
+        // apart, in either loop.
+        for host in [
+            BindHost::new(&[(Some(3), "REFUSED: state lock is busy"); 3], &[]),
+            BindHost::new(&[], &[(Some(3), "REFUSED: config lock is busy"); 3]),
+        ] {
+            assert!(host.bind().is_err());
+            assert_eq!(
+                *host.sleeps.borrow(),
+                [Duration::from_secs(2), Duration::from_secs(2)]
+            );
+        }
+        // A command that never exited (timeout) is not retried.
+        let host = BindHost::new(&[(None, "timed out")], &[]);
+        assert!(host.bind().is_err());
+        assert_eq!(*host.calls.borrow(), (1, 0));
+        assert!(host.sleeps.borrow().is_empty());
     }
 
     #[cfg(unix)]

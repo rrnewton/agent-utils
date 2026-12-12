@@ -3849,7 +3849,10 @@ fn restore_counts_a_refused_slot_transfer_toward_74_with_its_remedy() {
     promotable_slotted(&fixture, "slotted", "slotted-slot");
     let host = ScriptedHost::new();
     script_slot_transfer(&host, "slotted-slot", "slotted");
-    host.answer("transfer-owner", 1, "", "recorded owner is still alive\n");
+    // Permanent: refused past the bind retries (#1604).
+    for _ in 0..3 {
+        host.answer("transfer-owner", 1, "", "recorded owner is still alive\n");
+    }
     let registry = fixture.root.join("registry");
     let report = restore(
         &fixture.client,
@@ -3873,6 +3876,15 @@ fn restore_counts_a_refused_slot_transfer_toward_74_with_its_remedy() {
     assert_eq!(report["refused"], 1, "{report}");
     assert_eq!(report["refused_lanes"], json!(["slotted"]), "{report}");
     assert_eq!(restore_exit_code(&report, false), 74, "{report}");
+    // And recorded owed, so a later status or doctor still names it (#1604).
+    let owed = fixture.manager().status("slotted").unwrap()["slot_owner_owed"].clone();
+    assert_eq!(owed["remedy"], "agentctl rebind-slot slotted", "{owed}");
+    assert!(
+        owed["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("recorded owner is still alive")),
+        "{owed}"
+    );
 }
 
 const BRIEF_TEMPLATE: &str = "Resume {{agent}}: boot {{boot_id}} at {{boot_time}}, restored {{finished_at}}; slot {{slot}} ({{slot_outcome}}); coordinator {{coordinator}}; report {{report}}.";
@@ -3961,7 +3973,10 @@ fn restore_brief_names_a_refused_slot_transfer_instead_of_claiming_rebind() {
     promotable_slotted(&fixture, "slotted", "slotted-slot");
     let host = ScriptedHost::new();
     script_slot_transfer(&host, "slotted-slot", "slotted");
-    host.answer("transfer-owner", 1, "", "recorded owner is still alive\n");
+    // Permanent: refused past the bind retries (#1604).
+    for _ in 0..3 {
+        host.answer("transfer-owner", 1, "", "recorded owner is still alive\n");
+    }
     let registry = fixture.root.join("registry");
     let config = RestoreConfig {
         resume_brief: Some(BRIEF_TEMPLATE.to_owned()),

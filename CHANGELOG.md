@@ -9,6 +9,7 @@ Older changes are in the git history. If your team went down, start with the
 
 **agentctl**
 - A failed `agentctl services turnover` alert names each failing unit and why, never a blank unit; needs-daemon-reload and inactive skips carry their reasons and do not fail the run, and notify reasons carry no raw unit values and are bounded with a truncation marker (#3010 services-turnover-blank-unit).
+- A slot-owner bind refused for a transient non-lock reason is retried with backoff in both editions, and a bind that still refuses is recorded owed on the running agent, so `status` and `doctor` keep naming it with the `agentctl rebind-slot NAME` remedy until it lands (#1604 start-bind-retry-loud).
 - Tab hygiene no longer depends on restore finishing: the watch daemon reorders a recreated workspace and closes only verified orphan shells after a refused restore, grace clocks from another boot restart, and health.json and `tabs --apply` name anything unprocessed in `unprocessed_workspaces` (#2912 tab-hygiene-after-refused-restore).
 - A message starting with / is now delivered as text unless sent with --raw-slash by a proven sender; the Python edition refuses --raw-slash, which only Rust types, idle-gated and proved by the harness's answer (#2838 agentctl-model-failure-idle).
 - `agentctl services turnover --global-only` moves only the global binary, with `--adopt-unknown-global` as separate consent for a binary reporting no commit (#2997 services-global-only-adopt).

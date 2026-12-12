@@ -1078,9 +1078,12 @@ def _fake_wrkslots(tmp_path: Path, slot_path: Path, behaviour: str = "ok") -> Pa
         'if [ -n "$owner_call" ]; then\n'
         f'  printf \'%s\\n\' "$*" >> {str(tmp_path / f"owner-calls-{behaviour}")!r}\n'
         '  if [ "$owner_call" = status ]; then\n'
+        f'    if [ -e {str(tmp_path / "status-refuse-once")!r} ]; then rm {str(tmp_path / "status-refuse-once")!r}; echo \'REFUSED: registry is being rebuilt\' >&2; exit 3; fi\n'
         '    printf \'{"active": [{"slot": "%s", "generation": 3, "agent": "slot-agent"}]}\\n\' "$slot"\n'
         '    exit 0\n'
         '  fi\n'
+        f'  if [ -e {str(tmp_path / "owner-refuse-once")!r} ]; then rm {str(tmp_path / "owner-refuse-once")!r}; echo \'REFUSED: owner generation not yet visible\' >&2; exit 3; fi\n'
+        f'  if [ -e {str(tmp_path / "owner-busy")!r} ]; then echo \'REFUSED: config lock is busy\' >&2; exit 3; fi\n'
         f'  if [ -e {str(tmp_path / "owner-refuse")!r} ]; then echo \'REFUSED: slot s1 owner is live\' >&2; exit 3; fi\n'
         '  echo transferred\n'
         '  exit 0\n'
@@ -1100,6 +1103,21 @@ def _fake_wrkslots(tmp_path: Path, slot_path: Path, behaviour: str = "ok") -> Pa
 def _owner_calls(tmp_path: Path, behaviour: str) -> list[str]:
     path = tmp_path / f"owner-calls-{behaviour}"
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+def _record_bind_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The bind retries' would-be delays (#1604), without sleeping them."""
+    from agentctl import subagents as subagents_mod
+
+    delays: list[float] = []
+    original = subagents_mod._bind_retry_delay
+
+    def delay(attempt: int, reason: str) -> float:
+        delays.append(original(attempt, reason))
+        return 0.0
+
+    monkeypatch.setattr(subagents_mod, "_bind_retry_delay", delay)
+    return delays
 
 
 def test_slot_start_boxes_the_pane_before_the_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1134,6 +1152,56 @@ def test_slot_start_boxes_the_pane_before_the_harness(tmp_path: Path, monkeypatc
     assert len(calls) == 2 and calls[1].endswith(
         "transfer-owner s1 --agent slot-agent --owner-pid 300 --expected-generation 3"
     ), calls
+
+
+@pytest.mark.parametrize("refusal", ["once", "permanent", "busy"])
+def test_slot_bind_retries_transient_refusals_and_records_an_owed_bind(
+    refusal: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1604: one non-lock refusal ends bound with no operator step; a
+    # permanent one keeps the running agent and persists the owed bind
+    # status and doctor name, with the exact remedy; a busy lock keeps
+    # its 2-second spacing.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    delays = _record_bind_delays(monkeypatch)
+
+    def enter(pane_id: str, command_line: str, *, timeout: float = 30.0) -> int:
+        return 4242
+
+    monkeypatch.setattr(fake, "enter_slot_sandbox", enter, raising=False)
+    project = tmp_path / "project"
+    project.mkdir()
+    marker = {"once": "owner-refuse-once", "permanent": "owner-refuse",
+              "busy": "owner-busy"}[refusal]
+    (tmp_path / marker).write_text("", encoding="utf-8")
+    if refusal == "once":
+        (tmp_path / "status-refuse-once").write_text("", encoding="utf-8")
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path)))
+    status = sessions.start_session(
+        "worker", cwd=str(tmp_path), slot="s1", slot_isolation="cgroup", slot_project=str(project)
+    )
+    assert status["lifecycle"] == "running"
+    if refusal == "once":
+        owner = status["slot_owner"]
+        assert isinstance(owner, dict) and owner["action"] == "transferred"
+        assert "slot_owner_owed" not in status
+        assert delays == [2.0, 2.0] and len(_owner_calls(tmp_path, "ok")) == 4
+        return
+    assert delays == ([2.0, 2.0] if refusal == "busy" else [2.0, 4.0])
+    assert len(_owner_calls(tmp_path, "ok")) == 4, "status plus three transfers"
+    owed = status["slot_owner_owed"]
+    assert isinstance(owed, dict) and owed["slot"] == "s1"
+    assert owed["remedy"] == "agentctl rebind-slot worker"
+    assert ("lock is busy" if refusal == "busy" else "owner is live") in str(owed["reason"])
+    assert sessions.status("worker")["slot_owner_owed"] == owed
+    report = sessions.doctor()
+    assert report["clean"] is False
+    rows = report["records"]
+    assert isinstance(rows, list)
+    row = next(item for item in rows if isinstance(item, dict) and item["name"] == "worker")
+    findings = row["findings"]
+    assert isinstance(findings, list) and "slot-owner-bind-owed" in findings
+    assert row["slot_owner_owed"] == owed
 
 
 def test_discovered_slot_project_finds_the_holding_root_never_the_slot_itself(tmp_path: Path) -> None:
@@ -1261,7 +1329,7 @@ def test_root_slot_starts_the_harness_behind_the_relay(tmp_path: Path, monkeypat
     }
     project = str(holding.resolve())
     assert _owner_calls(tmp_path, "root") == [
-        f"--project-root {project} status --slot s1 --format json",
+        f"--project-root {project} --wait-lock 30 status --slot s1 --format json",
         f"--project-root {project} --wait-lock 30 transfer-owner s1 --agent slot-agent "
         "--owner-pid 4242 --expected-generation 3",
     ]
@@ -1269,11 +1337,13 @@ def test_root_slot_starts_the_harness_behind_the_relay(tmp_path: Path, monkeypat
     (tmp_path / "owner-refuse").write_text("", encoding="utf-8")
     from agentctl.subagents import AgentRecord, _bind_launched_slot_owner
 
+    delays = _record_bind_delays(monkeypatch)
     loaded = AgentRecord.load(sessions.registry / "agents" / "worker" / "agent.json", "worker")
     assert _bind_launched_slot_owner(loaded, "s1", project, sessions.registry) == ({
         "slot": "s1", "action": "refused", "owner_pid": 4242,
         "reason": "transfer-owner refused: REFUSED: slot s1 owner is live",
     }, None)
+    assert delays == [2.0, 4.0], "a permanent refusal backs off, bounded (#1604)"
 
 
 def test_explain_agent_parses_herdr_screen_rule_verdicts() -> None:
