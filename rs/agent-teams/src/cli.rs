@@ -2583,13 +2583,68 @@ fn cmd_resolve(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     Ok(0)
 }
 
+/// A hook-inbox item its writer deliberately gave no ledger entry (#2766).
+///
+/// The key shape, topic, and recorded ID must all agree. A filename alone
+/// does not earn printing: an unrecognised ledgerless file is refused by
+/// name instead of having its text presented as a delivery.
+fn ledgerless_hook_kind(name: &str, item: &Value) -> Option<&'static str> {
+    fn hex12(value: &str) -> bool {
+        value.len() == 12
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+    let topic = item
+        .get("topic")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id == name && topic == "late-body-parts" {
+        let (base, hash) = name.rsplit_once("-rest-")?;
+        return (!base.is_empty() && hex12(hash)).then_some("late parts");
+    }
+    if id == name && topic == "unverified-relay-post" {
+        return name
+            .strip_prefix("unverified-")
+            .is_some_and(hex12)
+            .then_some("unverified relay post");
+    }
+    if id == name && topic == "unparseable-relay-post" {
+        return name
+            .strip_prefix("unparseable-")
+            .is_some_and(hex12)
+            .then_some("unparseable relay post");
+    }
+    if topic == "stranger-alarm" && id.starts_with("alarm-") {
+        let rest = name.strip_prefix("stranger-")?;
+        let (hash, raised) = rest.split_once('-')?;
+        return (hex12(hash)
+            && !raised.is_empty()
+            && raised.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some("stranger alarm");
+    }
+    None
+}
+
 fn cmd_hook(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    // Stream: a later item's error must not take earlier claimed items
+    // with it.
+    let stdout = std::io::stdout();
+    hook_output(globals, args, &mut stdout.lock())?;
+    Ok(0)
+}
+
+fn hook_output(
+    globals: &Globals,
+    args: &[String],
+    output: &mut dyn Write,
+) -> Result<(), DataError> {
     // The hook claims items by rename, re-checks expiry and tombstones, and
     // prints what survives (section 9.5). A later run in the same harness
     // upgrades `presented` to `delivered`.
     let wanted = flag_value(args, "--team");
     let declarations = load_declarations(&globals.state)?;
-    let mut printed_any = false;
     for (team, _, declaration) in &declarations {
         if wanted.as_deref().is_some_and(|w| w != team) {
             continue;
@@ -2633,24 +2688,54 @@ fn cmd_hook(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             if std::fs::rename(&path, &claimed).is_err() {
                 continue; // another hook run claimed it
             }
+            if inbox.join("cancel").join(format!("{name}.json")).exists() {
+                continue; // a deliberate cancellation
+            }
+            let ledger = read_entry(&globals.state, team, &name);
+            if let Some(entry) = &ledger {
+                if !matches!(
+                    entry["state"].as_str().unwrap_or("?"),
+                    "accepted" | "claimed"
+                ) {
+                    continue; // settled or retracted; never printed twice
+                }
+            }
+            // #2766: claiming is the point no item may vanish at. Writers
+            // give late parts, unverified and unparseable posts, and alarms
+            // no ledger entry, so the ledger cannot be the print gate.
+            // Anything not printed is named here, with where it is kept.
+            let refuse = |output: &mut dyn Write, reason: &str| -> Result<(), DataError> {
+                write!(
+                    output,
+                    "{}",
+                    crate::envelope::sanitize_controls(&format!(
+                        "[relay warning: hook inbox item {} not printed: {reason}; kept at {}]\n",
+                        crate::envelope::escape_field(&name),
+                        claimed.display()
+                    ))
+                )?;
+                output.flush()?;
+                Ok(())
+            };
             let Ok(text) = std::fs::read_to_string(&claimed) else {
+                refuse(output, "it could not be read")?;
                 continue;
             };
             let Ok(item) = serde_json::from_str::<Value>(&text) else {
+                refuse(output, "it is not readable JSON")?;
                 continue;
             };
-            let ledger = read_entry(&globals.state, team, &name);
-            let ledger_state = ledger
-                .as_ref()
-                .map(|e| e["state"].as_str().unwrap_or("?").to_string())
-                .unwrap_or_default();
-            let tombstoned = inbox.join("cancel").join(format!("{name}.json")).exists();
-            if tombstoned || !matches!(ledger_state.as_str(), "accepted" | "claimed") {
-                continue; // moved aside by the claim; never printed twice
+            if ledger.is_none() && ledgerless_hook_kind(&name, &item).is_none() {
+                refuse(output, "no ledger entry and no recognised ledgerless kind")?;
+                continue;
             }
             // An item past its not_after was moved aside unprinted (#2420 R4b): it is printed
             // late, the late warning on its first line, never dropped.
             let mut text = item["text"].as_str().unwrap_or_default().to_string();
+            if text.is_empty() {
+                refuse(output, "it carries no text")?;
+                continue;
+            }
             // A newer message superseded it after it was queued (#2420 R7): printed with
             // "superseded by <id>: reconfirm before acting" on its first line.
             if let Some(newer) = ledger
@@ -2683,12 +2768,11 @@ fn cmd_hook(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                     &entry,
                 )?;
             }
-            print!("{}", crate::envelope::sanitize_controls(&text));
-            printed_any = true;
+            write!(output, "{}", crate::envelope::sanitize_controls(&text))?;
+            output.flush()?;
         }
     }
-    let _ = printed_any;
-    Ok(0)
+    Ok(())
 }
 
 /// `drain-one`: the detached delivery-on-arrival helper. Spawned by the
@@ -4354,6 +4438,139 @@ mod relay_gate_tests {
             "relay-coord",
             false
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn hook_prints_ledgerless_kinds_and_names_refusals() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-hook-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let team_dir = dir.join("teams.d/tools");
+        let inbox = team_dir.join("hook-inbox");
+        std::fs::create_dir_all(&inbox).expect("mkdir");
+        std::fs::write(
+            team_dir.join("declaration.json"),
+            serde_json::to_string(&json!({
+                "schema": "agent-teams-declaration/v1", "team": "tools",
+                "deliverer": {"kind": "hook-inbox"}, "relay_channels": [],
+            }))
+            .expect("json"),
+        )
+        .expect("declaration");
+        let globals = Globals {
+            teams_path: None,
+            routes_extra: Vec::new(),
+            state: dir.clone(),
+            config: dir.clone(),
+            host: "host-a".to_string(),
+            json: false,
+        };
+        let ledger = |id: &str, state: &str| {
+            let path = crate::ledger::entry_path(&dir, "tools", id);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                path,
+                serde_json::to_string(&json!({"id": id, "state": state})).expect("json"),
+            )
+            .expect("ledger");
+        };
+        let item = |key: &str, id: &str, topic: &str, text: &str| {
+            std::fs::write(
+                inbox.join(format!("{key}.json")),
+                serde_json::to_string(&json!({
+                    "id": id, "text": text, "topic": topic,
+                    "not_after": "2999-01-01T00:00:00Z", "envelope": {"id": id},
+                }))
+                .expect("json"),
+            )
+            .expect("item");
+        };
+        ledger("tm-a-1", "accepted");
+        item("tm-a-1", "tm-a-1", "work", "accepted body\n");
+        ledger("tm-a-2", "delivered");
+        item("tm-a-2", "tm-a-2", "work", "delivered again\n");
+        item(
+            "tm-a-1-rest-0123456789ab",
+            "tm-a-1-rest-0123456789ab",
+            "late-body-parts",
+            "late parts body\n",
+        );
+        item(
+            "unverified-0123456789ab",
+            "unverified-0123456789ab",
+            "unverified-relay-post",
+            "unverified body\n",
+        );
+        item(
+            "unparseable-0123456789ab",
+            "unparseable-0123456789ab",
+            "unparseable-relay-post",
+            "unparseable body\n",
+        );
+        item(
+            "stranger-0123456789ab-123",
+            "alarm-sender",
+            "stranger-alarm",
+            "alarm body\n",
+        );
+        item("mystery", "mystery", "work", "mystery body\n");
+        std::fs::write(inbox.join("broken.json"), "{not json").expect("broken");
+        // A tombstone is a deliberate cancellation, not a drop.
+        ledger("tm-a-3", "accepted");
+        item("tm-a-3", "tm-a-3", "work", "cancelled body\n");
+        std::fs::create_dir_all(inbox.join("cancel")).expect("cancel");
+        std::fs::write(inbox.join("cancel/tm-a-3.json"), "{}").expect("tombstone");
+
+        let mut bytes = Vec::new();
+        hook_output(&globals, &[], &mut bytes).expect("hook");
+        let output = String::from_utf8(bytes).expect("utf8");
+        for body in [
+            "accepted body",
+            "late parts body",
+            "unverified body",
+            "unparseable body",
+            "alarm body",
+        ] {
+            assert!(output.contains(body), "{body} missing from {output:?}");
+        }
+        assert!(!output.contains("delivered again"), "{output:?}");
+        assert!(!output.contains("cancelled body"), "{output:?}");
+        assert!(!output.contains("mystery body"), "{output:?}");
+        assert!(
+            output.contains("mystery") && output.contains("not printed"),
+            "{output:?}"
+        );
+        assert!(
+            output.contains("broken") && output.contains("not printed"),
+            "{output:?}"
+        );
+        for key in [
+            "tm-a-1-rest-0123456789ab",
+            "unverified-0123456789ab",
+            "unparseable-0123456789ab",
+            "stranger-0123456789ab-123",
+            "mystery",
+            "broken",
+        ] {
+            assert!(inbox.join(format!("claimed/{key}.json")).exists(), "{key}");
+        }
+        assert_eq!(
+            read_entry(&dir, "tools", "tm-a-1").expect("entry")["state"],
+            "presented"
+        );
+        let mut again = Vec::new();
+        hook_output(&globals, &[], &mut again).expect("second hook");
+        assert_eq!(again, b"");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

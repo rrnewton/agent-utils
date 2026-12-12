@@ -166,8 +166,10 @@ explicit rule.
 - `resolve ID (--fence | --mark-delivered)` — human-only settlement on the
   receiving host.
 - `hook [--team TEAM]` — the harness hook for `hook-inbox`: claims items by
-  rename, re-checks expiry and tombstones, prints what survives. Hook
-  delivery never wakes an idle agent.
+  rename, re-checks expiry and tombstones, prints what survives, including
+  ledgerless late parts, unverified and unparseable posts, and alarms. An
+  item it cannot print is named with the reason and where it is kept, never
+  dropped silently. Hook delivery never wakes an idle agent.
 
 With the `agentctl-queue` deliverer, delivery starts on arrival: after an
 item is enqueued, accept starts one bounded `agentctl drain

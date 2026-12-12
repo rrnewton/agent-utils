@@ -1,6 +1,6 @@
 ---
 title: 'agent-teams-hook-inbox-misses-late-parts: the hook inbox silently drops late-parts and unverified keys'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: unassigned
@@ -28,3 +28,9 @@ That is a silent drop for those teams, against the no-lossy-transport rule. Foun
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-04 by cl-flaketriage in the reserved-number batch. Unstaffed; to be staffed after #2566. Related: #2566.
+
+[spacecraft-preview] Closed: the hook prints recognised ledgerless late
+parts, unverified and unparseable posts, and stranger alarms (key shape,
+topic, and recorded ID must agree). Unreadable, malformed, empty, or
+unrecognised items get a named refusal with the claimed path. Tombstones
+and settled ledger entries stay unprinted. Output streams per item.
