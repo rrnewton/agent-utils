@@ -109,4 +109,4 @@ One documented coordinator path per case (user guide, skills):
 
 Verified on main: keep-slot Rust 7 and Python slot-retire 21 tests pass.
 
-Review: Legacy coordinator guard bypass and help/matrix sequence remain. This issue stays open.
+Review gap fixed: legacy coordinator guard and exact help/matrix sequence.
