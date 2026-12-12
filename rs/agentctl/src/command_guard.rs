@@ -14,14 +14,20 @@
 //! `nohup`, `setsid`, `stdbuf`, `nice`), but a determined or indirect
 //! command can pass: variables and parameter or brace expansion, `eval`,
 //! scripts and other interpreters, aliases and functions defined
-//! elsewhere, a fully quoted device path passed as an ordinary argument,
+//! elsewhere, a device path in a fully quoted word passed as an
+//! ordinary argument (any unquoted part makes the word scannable),
 //! a relative device path (`dev/null` after a `cd`, `./dev/null`,
 //! `../dev/null` -- the scan knows no cwd), symlinks, dynamically built
 //! words, another wrapper (`ssh`, `su`/`runuser`/`doas`, `flock -c`,
 //! `watch`, `parallel`, a container or namespace tool, a wrapper option
 //! this scan does not know), a filler inside a command substitution on
-//! a pipe (`cmd | echo $(head -0)`), and tools other than
-//! Bash/Read/Write/Edit are residuals; in the other direction, a
+//! a pipe (`cmd | echo $(head -0)`), a line continuation splitting
+//! a multi-character opener the scan reads as a unit (an ANSI-C
+//! heredoc delimiter split after its `$`, and like split
+//! quote/expansion openers; operators and `{fd}` are handled),
+//! dynamic values deciding a coprocess or other command's shape
+//! beyond one parser word, extglob/glob expansion results, and
+//! tools other than Bash/Read/Write/Edit are residuals; in the other direction, a
 //! compound's own stdin redirection after its close is not tracked, so
 //! `cmd | (head -0) <file` still refuses, as can a glob used as a
 //! command name where Bash takes a negation (`!(...)` is read as the
@@ -31,17 +37,23 @@
 //! (`case x in a) :;;` then `!(b|/dev/null)) cat;; esac` with extglob
 //! on only matches text, but the word scan refuses its unquoted
 //! alternative before any `case` context could excuse it).
-//! A local `file:` URL at a word or separator boundary (empty or
-//! `localhost` authority, one percent decoding) is a device path on
-//! the same terms; another host, a non-`file` scheme, a scheme
-//! attached to other text and an encoded form past one decoding are
-//! not read as one. A heredoc delimiter whose ANSI-C
-//! bytes the hook cannot know exactly (bytes that are no UTF-8 in one
-//! fragment, a character split across fragments included, or a
-//! `\u`/`\U` past ASCII short of the range Bash drops, whose
-//! decoding needs a locale and can be no scalar at all) fails
-//! closed, since guessing it could hide what follows the body; the
-//! same text anywhere else is ordinary data. Nesting, bracket lookahead
+//! A `file://` URL at a word or separator boundary (empty,
+//! `localhost` or `127.0.0.1` authority, one percent decoding) is a
+//! device path on the same terms; past that subset -- single-slash
+//! encoded `file:/%64ev/null` or `file:/dev%2fnull`, a separator
+//! before a dot segment (`file:///a:b/../dev/null`), other loopback or port
+//! spellings, another host or scheme, a scheme attached to other
+//! text, an encoded form past one decoding -- it is a residual, not
+//! a URL parser (plain `file:/dev/null` is caught by the path scan).
+//! A heredoc delimiter the hook cannot take exactly (ANSI-C bytes
+//! that are no UTF-8 in one fragment, a character split across
+//! fragments included; a `\u`/`\U` past ASCII short of the range
+//! Bash drops whole; a control character other than tab or carriage
+//! return, Bash's quoting bytes included; ANSI-C/locale quoting
+//! inside a double-quoted expansion) fails closed, since guessing
+//! it could hide what follows the body; the same text anywhere else
+//! is ordinary data. This is the final bound: an opt-in accident
+//! guard, not a Bash parser or a security boundary. Nesting, bracket lookahead
 //! and wrapper chains are bounded and fail closed past the bound.
 //! Refusals name a rule and a remedy only; they never echo the command or a path from it.
 
@@ -137,8 +149,10 @@ impl Rule {
                  in your lane's own folder",
             ),
             Self::UndecodableDelimiter => (
-                "a heredoc delimiter whose ANSI-C bytes the guard cannot decode exactly is \
-                 refused, since guessing it could hide what follows the body",
+                "a heredoc delimiter the guard cannot take exactly (undecodable ANSI-C bytes, a \
+                 control character other than tab or carriage return, or ANSI-C/locale quoting \
+                 inside a double-quoted expansion) is refused, since guessing it could hide \
+                 what follows the body",
                 "Use a plain delimiter, or write its non-ASCII text literally or as one \
                  valid UTF-8 ANSI-C fragment",
             ),
@@ -233,7 +247,7 @@ fn word_has_device(word: &Word) -> bool {
     let plain = |index: usize| word.plain.get(index).copied().unwrap_or(false);
     let tool = |c: char| matches!(c, '=' | ',' | ':' | ';' | '{' | '(' | '[' | '+' | '@');
     // A local `file:` URL (#2994, checked against curl): an empty or
-    // `localhost` authority (either case, `file:////` included) names
+    // `localhost`/`127.0.0.1` authority (either case, `file:////`) names
     // a local path and percent escapes are decoded once (`%2f`,
     // `%64ev`), while another host is rejected by the tool, not read
     // here. `file:/dev/null` needs none of this -- the slash scan
@@ -268,7 +282,10 @@ fn word_has_device(word: &Word) -> bool {
             return false;
         };
         let authority: String = rest[..slash].iter().collect();
-        if !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost")) {
+        if !(authority.is_empty()
+            || authority.eq_ignore_ascii_case("localhost")
+            || authority == "127.0.0.1")
+        {
             return false;
         }
         let mut path = String::new();
@@ -930,7 +947,15 @@ impl Scanner {
         } else {
             quote_removed(span)
         };
-        word.undecodable |= inexact;
+        // Bash does not keep `$'...'`/`$"..."` verbatim inside a
+        // double-quoted expansion (`<<"$(echo $'D')"` ends at
+        // `$(echo 'D')`); refuse that exotic form rather than model
+        // its quote removal (#2994 final bound).
+        word.undecodable |= inexact
+            || (raw
+                && span
+                    .windows(2)
+                    .any(|pair| pair[0] == '$' && matches!(pair[1], '\'' | '"')));
         word.push_str(&text, !raw);
     }
 
@@ -1807,7 +1832,17 @@ impl Scanner {
             self.literal = true;
             let delimiter = self.word(false, Bracket::None);
             self.literal = false;
-            if delimiter.undecodable {
+            // Control characters other than the exact tab/CR fail
+            // closed (#2994 final bound): Bash's own quoting bytes
+            // make some closing lines differ from the decoded text
+            // (`<<$'\x01'` closes at two 0x01 bytes, `\x7f` at
+            // 0x01 0x7f), and no ordinary delimiter holds one.
+            if delimiter.undecodable
+                || delimiter
+                    .text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\r'))
+            {
                 self.rule = Some(Rule::UndecodableDelimiter);
                 return None;
             }
@@ -4744,23 +4779,19 @@ mod tests {
             "cat <<$'\\xC3\\xA9'\nB\né\ncat /dev/null",
             "cat <<$'A\\qB'\nB\nA\\qB\ncat /dev/null",
             "cat <<$'A\\0B'\nB\nA\ncat /dev/null",
-            "cat <<$'\\cA'\nB\n\u{1}\ncat /dev/null",
             "cat <<$'D\\c'\nB\nD\\c\ncat /dev/null",
             "cat <<$(echo $'D\\tE')\nB\n$(echo D\tE)\ncat /dev/null",
             "cat <<$''\nB\n\ncat /dev/null",
             "cat <<$'\\0'\nB\n\ncat /dev/null",
             "echo ${x:-$'a\\'b'}; cat /dev/null",
             "cat <<$'D\\t'E\nB\nD\tE\ncat /dev/null",
-            "cat <<$'\\0101'\nB\n\u{8}1\ncat /dev/null",
-            "cat <<$'\\u41\\U00000042\\e'\nB\nAB\u{1b}\ncat /dev/null",
+            "cat <<$'\\u41\\U00000042'\nB\nAB\ncat /dev/null",
             "cat <<-$'D\\tE'\nB\n\tD\tE\ncat /dev/null",
         ] {
             assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
         }
         for command in [
             "cat <<$'D\\tE'\ncat /dev/null\nD\tE\n",
-            // A delimiter holding a newline ends no line, as in Bash.
-            "cat <<$'D\\nE'\ncat /dev/null\nD\nE\n",
             "cat <<''\ncat /dev/null\n\necho ok",
             "echo ${x:-$'a\\'b'}",
         ] {
@@ -4804,13 +4835,8 @@ mod tests {
             "cat <<D\r\nbody\r\nD\r\ncat /dev/null\r\n",
             "cat <<-$'\\tD'\nB\n\tD\ncat /dev/null",
             "cat <<-D\nB\n\t\tD\ncat /dev/null",
-            "cat <<D\u{b}E\nB\nD\u{b}E\ncat /dev/null",
             "echo $'\\c\\\\'; cat /dev/null",
             "echo ${x:-$'\\c\\\\'}; cat /dev/null",
-            "cat <<$'\\c\\\\'\nB\n\u{1c}\ncat /dev/null",
-            "cat <<$'\\c\\n'\nB\n\u{1c}n\ncat /dev/null",
-            "cat <<$'\\c\\'X'\nB\n\u{1c}'X\ncat /dev/null",
-            "cat <<$'\\c\\\\X'\nB\n\u{1c}X\ncat /dev/null",
             "cat <<$'D\\UFFFFFFFFE'\nB\nDE\ncat /dev/null",
             "cat <<$'D\\0\\xff\\u00e9'\nB\nD\ncat /dev/null",
             "x=$'/de\\UFFFFFFFFv/null'",
@@ -4819,6 +4845,8 @@ mod tests {
             "curl FILE:////dev/null",
             "curl file://localhost/dev/null",
             "curl file://LOCALHOST/dev/null",
+            "curl file://127.0.0.1/dev/null",
+            "dd of='/dev/null'",
             "curl --url=file:///dev/null",
             "curl file:///dev%2fnull",
             "curl file:///%2fdev%2Fnull",
@@ -4880,6 +4908,19 @@ mod tests {
             "cat <<$'\\U7FFFFFFF'\nB\n",
             "cat <<$'\\cé'\nB\n",
             "cat <<$(echo $'\\xff')\nB\n",
+            // Controls other than tab/CR, and ANSI-C quoting in a
+            // double-quoted expansion: refused, not modelled. The
+            // old `\\cA` case asserted a one-0x01 closing line;
+            // Bash wants two 0x01 bytes there (0x01 0x7f for DEL).
+            "cat <<$'\\cA'\nB\n\u{1}\u{1}\necho ok",
+            "cat <<$'\\x01'\nB\n\u{1}\u{1}\necho ok",
+            "cat <<$'\\x7f'\nB\n\u{1}\u{7f}\necho ok",
+            "cat <<$'\\0101'\nB\n\u{8}1\necho ok",
+            "cat <<$'D\\nE'\nB\n",
+            "cat <<D\u{b}E\nB\nD\u{b}E\necho ok",
+            "cat <<$'\\c\\\\'\nB\n\u{1c}\necho ok",
+            "cat <<$'\\e'\nB\n\u{1b}\necho ok",
+            "cat <<\"$(echo $'D')\"\nB\n$(echo 'D')\necho ok",
         ] {
             assert_eq!(
                 bash(command),
@@ -4890,6 +4931,23 @@ mod tests {
         assert!(Rule::UndecodableDelimiter
             .message(None)
             .contains("Use a plain delimiter"));
+        // Ordinary fleet commands stay allowed (the final bound
+        // refuses exotic delimiters, not everyday work).
+        for command in [
+            "make validate 2>&1 | head -n 5",
+            "git log --oneline -5 2>&1",
+            "for ((i=0;i<(n-1);i++)); do echo $((i+1)); done",
+            "grep -n '/dev/null' notes.md; echo \"discussing 2>/dev/null and <(x)\"",
+            "cat <<'EOF'\nplain /dev/null <(x) | head -0\nEOF\necho ok",
+            "cat <<EOF\nhello $name\nEOF",
+            "cmd | head -n5",
+            "bash -c 'echo ok 2>&1 | head -n 5'",
+            "timeout 5 sh -c \"git status 2>&1\"",
+            "echo $(echo nested) `echo simple`",
+            "curl -s https://example.invalid/x 2>stderr.log",
+        ] {
+            assert_eq!(bash(command), None, "{command:?}");
+        }
     }
 
     #[test]

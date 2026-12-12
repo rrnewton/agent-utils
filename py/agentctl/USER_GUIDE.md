@@ -4312,21 +4312,27 @@ headless wrapper) agentctl renders a PreToolUse hook into the agent's one
 also `coordinator_lean` keeps the lean file with both hooks in it. The
 hook refuses process substitution (`<(...)`, `>(...)`), `/dev/` device
 paths (including discarding stderr to a device, an attached option
-such as `curl -so/dev/null`, and a local `file:///dev/null` URL, empty
-or `localhost` authority and one percent decoding included), a filler
+such as `curl -so/dev/null`, and a `file:///dev/null` URL, empty,
+`localhost` or `127.0.0.1` authority and one percent decoding
+included), a filler
 pipe whose last `head` count keeps
 zero lines (`| head -0`, and the `-n 0` and `--lines=0` forms; `-n0 -c5`
 keeps output and passes), and Read, Write or Edit under `/dev/`. Merging
 stderr with `2>&1` is never refused. The Bash scan is shell-aware, on
-narrower terms than "quoted text passes": a fully quoted device path as
-an ordinary argument or a quoted grep pattern (`grep '/dev/null' file`),
+narrower terms than "quoted text passes": a device path in a fully
+quoted word as an ordinary argument (any unquoted part makes the word
+scannable, so `of='/dev/null'` refuses) or a quoted grep pattern
+(`grep '/dev/null' file`),
 comments, heredoc bodies and arithmetic
 (`for ((i=0;i<(n-1);i++))`, `a[i<(j)]=1`) pass, but a quoted redirection
 target (`>'/dev/null'`), an escaped device (`\/dev/null`), a quoted or
 escaped tool separator (`dd of\=/dev/null`) and an unquoted grep device
-argument (`grep x /dev/null`) refuse, as does a heredoc delimiter whose
-ANSI-C bytes the guard cannot decode exactly (invalid or split UTF-8, a
-`\u`/`\U` past ASCII), while command
+argument (`grep x /dev/null`) refuse, as does a heredoc delimiter the
+guard cannot take exactly (invalid or split UTF-8; a `\u`/`\U` past
+ASCII short of the range Bash drops whole, `\U` at or past `0x80000000`
+being that dropped range and ASCII exact; a control character other
+than tab or carriage return; ANSI-C/locale quoting inside a
+double-quoted expansion), while command
 substitution, a double-quoted `$(...)` and a nested `bash` or `sh -c` are
 scanned, behind shell grammar and the common wrappers (`env` including
 `-S`, `time`, `timeout`, `xargs`, `find -exec`, `sudo`, `nohup`,
@@ -4340,10 +4346,23 @@ keeps them beside the hook, and losing the key restores them without the
 rendered hooks; a named profile that cannot be read or is no longer defined refuses every real launch
 rather than replaying the recorded vector stale.
 This is an accident guard, not a security boundary: variables and
-expansions, `eval`, scripts and other interpreters, a fully quoted or
-relative (`dev/null` after a `cd`, `./dev/null`) device path, another
-wrapper (`ssh`, `su`, `flock -c`, `watch`, a container tool), and
-symlinks can pass; in the other direction a device path in a `case`
+expansions, `eval`, scripts and other interpreters, a device path in a
+fully quoted word or a relative one (`dev/null` after a `cd`,
+`./dev/null`), another wrapper (`ssh`, `su`, `flock -c`, `watch`, a
+container tool), symlinks, encoded or dot-segment `file:` URLs past
+the `file://` empty/`localhost`/`127.0.0.1` + one-decoding subset
+(single-slash `file:/%64ev/null` and `file:/dev%2fnull`, a separator
+before a dot segment as in `file:///a:b/../dev/null`, other loopback or port
+spellings, an encoded form past one decoding, another host or scheme,
+a scheme attached to other text; plain `file:/dev/null` is caught by
+the path scan), a line continuation splitting a multi-character opener
+the scan reads as a unit (`<<$\<newline>'D'`, and like split
+quote/expansion openers; continuations in operators and `{fd}`
+prefixes are handled), dynamic values deciding a coprocess or other
+command's shape beyond one parser word, and extglob/glob expansion
+results (no shell option state reaches the hook) can pass -- accepted
+residuals of the final bound, not spellings to model with another
+parser layer; in the other direction a device path in a `case`
 extglob pattern refuses, multiline included (`case x in a) :;;` then
 `!(b|/dev/null)) cat;; esac` only matches text with extglob on, but
 the word scan refuses its unquoted alternative). `agentctl status

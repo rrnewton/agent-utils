@@ -54,8 +54,9 @@ The hook refuses:
   quoted redirection targets, repeated separators and `..` forms, a
   path after `=` such as `--output=/dev/null`, an attached option
   such as `curl -so/dev/null`, and a local `file:` URL at a word or
-  separator boundary (empty or `localhost` authority, either case,
-  one percent decoding; another host or scheme is no local path),
+separator boundary (`file://`, empty, `localhost` or `127.0.0.1`
+  authority, either case, one percent decoding; past that subset
+  is a named residual below),
   the suffix scan linear either way, so a long candidate-filled word
   cannot run out the hook timeout;
 - a filler pipe keeping zero lines. The asked form is `| head -0`;
@@ -94,8 +95,10 @@ The hook refuses:
 
 Merging stderr with `2>&1` is the mandated form and is never
 refused. The Bash scan is shell-aware, on narrower terms than
-"quoted text passes": a fully quoted device path as an ordinary
-argument or a quoted grep pattern (`grep '/dev/null' file`),
+"quoted text passes": a device path in a fully quoted word as an
+ordinary argument (any unquoted part makes the word scannable, so
+`of='/dev/null'` refuses) or a quoted grep pattern
+(`grep '/dev/null' file`),
 comments and heredoc bodies pass, but a quoted redirection target,
 an escaped device (`\/dev/null`), a quoted or escaped tool separator
 (`dd of\=/dev/null`) and an unquoted grep device argument
@@ -133,10 +136,14 @@ an ANSI-C `<<$'D\tE'` ends at the decoded line -- a line equals the
 delimiter exactly, or tab-stripped under `<<-`, a CRLF script's
 carriage return staying in both, and an ANSI-C span closes by
 backslash pairs before decoding, so `$'\c\\'` eats nothing after it);
-a delimiter whose ANSI-C bytes one string cannot hold exactly
+a delimiter the hook cannot take exactly
 (invalid or fragment-split UTF-8, byte-oriented `\cé`, a `\u`/`\U`
-past ASCII short of the range Bash drops whole, where locale and
-scalar range decide) refuses by name rather than being guessed, the
+past ASCII short of the range Bash drops whole -- `\U` at or past
+`0x80000000` is that dropped range, ASCII is exact -- a control
+character other than tab or carriage return, since Bash's quoting
+bytes close `<<$'\x01'` at two 0x01 bytes and `\x7f` at 0x01 0x7f,
+or ANSI-C/locale quoting inside a double-quoted expansion such as
+`<<"$(echo $'D')"`) refuses by name rather than being guessed, the
 same text elsewhere ordinary data; a
 line continuation inside an operator is removed (`<\<newline>(` is a
 process substitution, and one inside or around a `{fd}` prefix leaves
@@ -156,8 +163,8 @@ shell through -- it is the line past which more parser stops paying.
 
 Named residuals, because this is an accident guard: variables and
 parameter, brace or arithmetic expansion values, `eval`, scripts and
-other interpreters, aliases and functions defined elsewhere, a fully
-quoted device path passed as an ordinary argument (a quoted
+other interpreters, aliases and functions defined elsewhere, a device
+path in a fully quoted word passed as an ordinary argument (a quoted
 redirection target is refused), a relative device path (`dev/null`
 after a `cd`, `./dev/null`, `../dev/null` — the scan knows no cwd),
 another wrapper (`ssh`, `su`/`runuser`/`doas`, `flock -c`, `watch`,
@@ -165,6 +172,19 @@ another wrapper (`ssh`, `su`/`runuser`/`doas`, `flock -c`, `watch`,
 does not know), a filler inside a command substitution on a pipe,
 symlinks (file paths are normalised lexically, never resolved),
 dynamically built words, a heredoc inside a command substitution,
+encoded or dot-segment `file:` URLs past the
+`file://` empty/`localhost`/`127.0.0.1` + one-decoding subset
+(single-slash `file:/%64ev/null` and `file:/dev%2fnull`, a
+separator before a dot segment as in `file:///a:b/../dev/null`,
+other loopback or port spellings, an encoded form past one decoding,
+another host or scheme, a scheme attached to other text; plain
+`file:/dev/null` is caught by the path scan), a line continuation
+splitting a multi-character opener the scan reads as a unit
+(`<<$\<newline>'D'`, and like split quote/expansion openers;
+continuations in operators and `{fd}` prefixes are handled),
+dynamic values deciding a coprocess or other command's shape
+beyond one parser word, and extglob/glob expansion results (no
+shell option state reaches the hook),
 tools other than Bash/Read/Write/Edit,
 and byte-count filler such as `| head -c 0`. In the other direction,
 a compound's own stdin
@@ -174,7 +194,10 @@ too, multiline included: with extglob on, `case x in a) :;;` then
 `!(b|/dev/null)) cat;; esac` only matches text, but the word scan
 refuses its unquoted alternative before any `case` context could
 excuse it. That is the named cost of scanning words where they sit,
-not a claim the pattern runs anything.
+not a claim the pattern runs anything. This is the final bound:
+the sound subset ships as an opt-in accident guard, with no further
+parser layer or example chase; the residuals above are accepted,
+not a queue of spellings to model.
 
 The Python edition parses and reports the key and refuses to launch
 or relaunch it, like `coordinator_lean`, a legacy record with no
