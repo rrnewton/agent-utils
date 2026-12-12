@@ -1,6 +1,6 @@
 ---
 title: 'bind-archived-session-transfer: explicit bind-session cannot reclaim a session from a same-seat archived generation'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -72,3 +72,5 @@ Code shape today:
   refuses (existing reported-pane check unchanged).
 - Python edition mirrors the transfer (bind path parity);
   differentials cover transfer and cross-seat refusal.
+
+Verified on main: transfer landed in b434f501b plus review fixes; archived tests pass both editions.
