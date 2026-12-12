@@ -17980,13 +17980,21 @@ its drain would also type, so it was not queued",
         )
     }
 
-    /// Whether the queue of `agent_name` holds `message_id` processed with
-    /// verified-submission proof (#2615 chat-receipt-reaction-missing): see
-    /// [`agent::verified_submission`]. A queue that cannot be named proves
-    /// nothing.
+    /// Whether `message_id` to `agent_name` is proved admitted (#2615
+    /// chat-receipt-reaction-missing): its queue holds it processed with
+    /// verified-submission proof (see [`agent::verified_submission`]), or
+    /// its `cloud-inputs/` records it accepted — the only record of an
+    /// unknown TUI's agentterm prompt its session history showed, which
+    /// the queue still files failed, and of a cloud agent's journaled
+    /// input. A queue that cannot be named proves nothing by itself.
+    /// Callers ask only once a delivery has settled — `message_state`
+    /// showed the prompt processed, or its submission succeeded — so an
+    /// accepted record alone never delivers a prompt the queue and the
+    /// history between them did not settle.
     pub(crate) fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
         self.queue(agent_name)
             .is_ok_and(|queue| agent::verified_submission(&queue, message_id))
+            || self.cloud_input_accepted(agent_name, message_id)
     }
 
     fn send_record(
@@ -26016,26 +26024,64 @@ fi
         );
         let text = "[from U0OWNER via slack C0CHANNEL · sent: 2026.11.05:14:11 EST · reply: \
                     <CHAT_REPLY_052>]\n\n<chat_message>\nping\n</chat_message>";
+        // A bridge serving this pane, holding the request whose prompt the
+        // pane path filed failed (#2615 chat-receipt-reaction-missing).
+        let (state, key, state_root) = {
+            use crate::chat_runtime::tests::{config, indexed_delivery, temporary};
+            let root = temporary("agentterm-view-chat");
+            let mut configuration = config();
+            configuration.agent_name = "foreign".to_owned();
+            let state = crate::chat_runtime::BridgeState::initialize(&root, configuration).unwrap();
+            let key = state
+                .admit_batch(&indexed_delivery(1, 1))
+                .unwrap()
+                .new_request_keys
+                .remove(0);
+            (state, key, root)
+        };
+        let message_id = format!("chat-{key}");
         let queue = manager.queue("foreign").unwrap();
         let directories = agent_queue::queue::prepare(&queue).unwrap();
         agent::atomic_json(
-            &directories.failed.join("chat-1.json"),
-            &agent_queue::queue::plain_item("chat-1", text),
+            &directories.failed.join(format!("{message_id}.json")),
+            &agent_queue::queue::plain_item(&message_id, text),
         )
         .unwrap();
         assert_eq!(
-            manager.message_state("foreign", "chat-1").unwrap(),
+            manager.message_state("foreign", &message_id).unwrap(),
             Some(agent::QueueMessageState::Failed),
             "no evidence yet: uncertain"
         );
+        assert!(!manager.verified_submission("foreign", &message_id));
         // The history shows it, after the colour replies the terminal put ahead of it.
         let frame = serde_json::json!({"frame": "durable", "seq": 565_630, "event": {
             "type": "user_input",
             "text": format!("]10;rgb:dcdc/dcdc/dcdc\\]11;rgb:0000/0000/0000\\{text}")}});
         fs::write(&history, format!("{frame}\n")).unwrap();
         assert_eq!(
-            manager.message_state("foreign", "chat-1").unwrap(),
+            manager.message_state("foreign", &message_id).unwrap(),
             Some(agent::QueueMessageState::Processed)
+        );
+        // #2615 chat-receipt-reaction-missing: no queue record processed
+        // this prompt, so the accepted cloud input is the whole proof, and
+        // the bridge pass it settles saves the receipt from that proof.
+        assert!(manager.verified_submission("foreign", &message_id));
+        let result = crate::chat_service::with_service_delivery(&state, &manager, |delivery| {
+            crate::chat_runtime::deliver_request_with(
+                &state,
+                delivery,
+                &key,
+                DrainOptions::default(),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            result,
+            crate::chat_runtime::CoordinatorDeliveryResult::Delivered
+        );
+        assert_eq!(
+            state.pending_receipt_reactions().unwrap(),
+            vec![key.clone()]
         );
         let block = serde_json::json!({"frame": "durable", "event": {"type": "block",
             "block": {"kind": "text", "text": "<CHAT_REPLY_052>\npong\n</CHAT_REPLY_052>"}}});
@@ -26045,9 +26091,10 @@ fi
         // Recorded: the receipt stays without reading the history again.
         fs::write(&history, "").unwrap();
         assert_eq!(
-            manager.message_state("foreign", "chat-1").unwrap(),
+            manager.message_state("foreign", &message_id).unwrap(),
             Some(agent::QueueMessageState::Processed)
         );
+        fs::remove_dir_all(state_root).ok();
         cloud::PROC_ROOT.with(|root| *root.borrow_mut() = None);
     }
 

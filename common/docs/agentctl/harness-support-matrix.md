@@ -1003,10 +1003,19 @@ submission it proved: typed and submitted with the composer checked,
 taken on Muse's screen-proving working wait, or recorded accepted in
 the transcript. The bridge earns the receipt at reconciliation from
 that stamp, from the `transcript_proof` or `paste_label` an older
-drainer wrote, or from the agent's captured answer. A prompt processed
-on a lifecycle wait alone, stranded, failed, cancelled, or superseded
-earns none, on every harness. Headless and cloud targets keep their
-receipt when the model starts the prompt.
+drainer wrote, from an accepted `cloud-inputs/` record (an unknown
+TUI's agentterm prompt its session history showed, which the queue
+still files failed, or a cloud agent's journaled input), or, only when
+an uncertain delivery is resolved, from the agent's captured answer; a
+later answer does not repair an unproved processed delivery. A prompt
+processed on a lifecycle wait alone, stranded, failed, cancelled, or
+superseded earns none, on every harness. The request is stamped when
+its receipt is saved, so no later pass, scan, or process saves a second
+one once the worker removes the first. Headless and cloud targets keep
+their receipt when the model starts the prompt, and a repoint applied
+in the running loop can now save a deserved one too; a startup or
+command repoint starts without that receipt-when-started state, so
+there a previous prompt earns one only from proof its record carries.
 
 - **Claude Code, Codex, Muse**: supported, including delivery while
   working under each harness's follow-up policy.

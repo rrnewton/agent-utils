@@ -3134,6 +3134,15 @@ struct RequestRecord {
     /// channel, so it is reported once, not on every pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uncertain_reported_at_millis: Option<u64>,
+    /// When this request's ✅ receipt reaction was saved, or found already
+    /// waiting (#2615 chat-receipt-reaction-missing): the durable exclusion
+    /// that stops another pass, scan, or process saving a second one under a
+    /// fresh operation ID once the worker has added and removed the first.
+    /// Absent until a receipt is saved — a receipt lost to the waiting cap
+    /// leaves it absent, so a later pass can still save one — and in records
+    /// written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_saved_at_millis: Option<u64>,
     /// #801 profile tagged at delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     latency_model: Option<String>,
@@ -3294,6 +3303,7 @@ impl RequestRecord {
             ack_completed_at_millis: None,
             delivery_error: None,
             uncertain_reported_at_millis: None,
+            receipt_saved_at_millis: None,
             latency_model: None,
             reply_mode: None,
             stamp: None,
@@ -3412,6 +3422,7 @@ impl RequestRecord {
             ("delivered", self.delivered_at_millis),
             ("ack_started", self.ack_started_at_millis),
             ("ack_completed", self.ack_completed_at_millis),
+            ("receipt_saved", self.receipt_saved_at_millis),
         ] {
             if timestamp.is_some_and(|value| value < self.admitted_at_millis) {
                 return Err(ChatRuntimeError::invalid(format!(
@@ -6734,15 +6745,18 @@ pub(crate) trait CoordinatorDelivery {
     /// Note that the prompt `message_id` is proved admitted: the coordinator's queue shows
     /// that the model started it, for a state that gives the ✅ receipt then (see
     /// [`BridgeState::with_receipt_when_started`]), its processed record carries
-    /// verified-submission proof whoever drained it (#2615
-    /// chat-receipt-reaction-missing), or the agent answered it. Called before the request
+    /// verified-submission proof whoever drained it, its session history showed it
+    /// accepted, or, at uncertain-delivery resolution, the agent answered it (#2615
+    /// chat-receipt-reaction-missing). Called before the request
     /// is recorded as delivered, so a crash between the two notes it again at the next pass,
-    /// which finds the request still waiting. A delivery that keeps no receipts ignores it.
+    /// which finds the request still waiting and its receipt already stamped saved. A
+    /// delivery that keeps no receipts ignores it.
     fn prompt_started(&self, message_id: &str) {
         let _ = message_id;
     }
-    /// Whether `agent_name`'s queue holds `message_id` processed with
-    /// verified-submission proof: see [`agent::verified_submission`]. A delivery that
+    /// Whether `message_id` to `agent_name` is proved admitted: a processed
+    /// queue record's verified-submission proof (see
+    /// [`agent::verified_submission`]), or an accepted cloud input. A delivery that
     /// cannot tell gives `false`, so `Processed` alone never earns a receipt.
     fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
         let _ = (agent_name, message_id);
@@ -11809,12 +11823,20 @@ impl BridgeState {
 
     /// Save a ✅ receipt reaction for each request whose queue message ID is in `message_ids`:
     /// the prompts proved admitted, at a drain that verified them against the agent's
-    /// composer or at a reconciliation from the processed record's proof or the agent's
-    /// answer (#2615 chat-receipt-reaction-missing). See [`ReceiptReactionRecord`]. An ID that is not a request's is ignored, as
-    /// is a request that is retired, was admitted without an acknowledgement reaction, or already
-    /// has a ✅ waiting. Nothing is saved when this state has no acknowledgement reaction. A ✅
+    /// composer or at a reconciliation from the processed record's proof, or from the agent's
+    /// answer when an uncertain delivery is resolved (#2615 chat-receipt-reaction-missing).
+    /// See [`ReceiptReactionRecord`]. An ID that is not a request's is ignored, as
+    /// is a request that is retired, was admitted without an acknowledgement reaction, already
+    /// has a ✅ waiting, or carries `receipt_saved_at_millis` from one saved earlier, however
+    /// that one ended. Nothing is saved when this state has no acknowledgement reaction. A ✅
     /// that finds `MAX_RECEIPT_REACTIONS` already waiting is lost and counted in
-    /// [`ReceiptReactionLoss`].
+    /// [`ReceiptReactionLoss`], and stamps nothing, so a later pass can still save one.
+    ///
+    /// The reaction file is written before the request is stamped, both under the state lock
+    /// the worker also takes to remove it, so no removal can fall between them. A crash in
+    /// between leaves the file waiting and no stamp: the next save that finds it, and the
+    /// worker before it tries it, stamp the request first
+    /// ([`Self::note_receipt_saved_locked`]), so the receipt is neither lost nor saved twice.
     pub(crate) fn save_receipt_reactions(&self, message_ids: &[String]) -> Result<ReceiptSaves> {
         let Some(receipt) = self.config.receipt_emoji_in_use() else {
             return Ok(ReceiptSaves::default());
@@ -11845,7 +11867,8 @@ impl BridgeState {
                 }
                 Err(error) => return Err(error),
             };
-            if request.ack_phase == AckPhase::Disabled {
+            if request.ack_phase == AckPhase::Disabled || request.receipt_saved_at_millis.is_some()
+            {
                 continue;
             }
             if !prepared {
@@ -11868,6 +11891,10 @@ impl BridgeState {
             }
             let path = directory.join(format!("{key}.json"));
             if !path_is_absent(&path)? {
+                // Waiting with no stamp: a crash between the two writes, or
+                // a receipt an older build saved. Stamp it, so its removal
+                // cannot let a later pass save a second one.
+                self.note_receipt_saved_locked(key)?;
                 continue;
             }
             if fs::read_dir(&directory)?.count() >= MAX_RECEIPT_REACTIONS {
@@ -11905,6 +11932,7 @@ impl BridgeState {
             };
             record.validate(key)?;
             write_document(&path, &record)?;
+            self.note_receipt_saved_locked(key)?;
             saves.saved.push(key.to_owned());
         }
         let loss_path = self.root.join(RECEIPT_REACTION_LOSS_FILE);
@@ -11940,6 +11968,28 @@ impl BridgeState {
             }
         }
         Ok(saves)
+    }
+
+    /// Stamp `receipt_saved_at_millis` on request `key`, whose ✅ receipt reaction is waiting,
+    /// if it carries none yet (#2615 chat-receipt-reaction-missing). A retired request needs
+    /// no stamp: no pass can save it a receipt again, and its waiting reaction still runs.
+    /// The caller holds the state lock, as every removal of a reaction file does, so a stamp
+    /// made before a removal cannot be overtaken by it.
+    fn note_receipt_saved_locked(&self, key: &str) -> Result<()> {
+        let mut request = match self.read_request(key) {
+            Ok(request) => request,
+            Err(ChatRuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if request.receipt_saved_at_millis.is_some() {
+            return Ok(());
+        }
+        request.receipt_saved_at_millis = Some(causal_wall_millis(request.admitted_at_millis));
+        let mut checkpoint = self.read_checkpoint()?;
+        self.write_request_accounted(&request, &mut checkpoint)?;
+        self.persist_checkpoint(&mut checkpoint)
     }
 
     /// Read `receipt-reactions-lost.json`, if this state has lost a ✅. The caller holds the state
@@ -12173,7 +12223,14 @@ impl BridgeState {
             let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
             self.finish_receipt_reaction_refusal_locked()?;
             match self.read_receipt_reaction(key)? {
-                Some(record) => record,
+                Some(record) => {
+                    // Before the attempt can remove the file: a receipt a
+                    // crash or an older build left unstamped is stamped
+                    // now, so no later pass saves a second one (#2615
+                    // chat-receipt-reaction-missing).
+                    self.note_receipt_saved_locked(key)?;
+                    record
+                }
                 None => return Ok(None),
             }
         };
@@ -12322,6 +12379,9 @@ impl BridgeState {
             .read_receipt_reaction(&finalizing.key)?
             .is_some_and(|record| record.request_id == finalizing.request_id)
         {
+            // As in `ensure_receipt_reaction`: no removal leaves a request
+            // unstamped for a later pass to receipt again.
+            self.note_receipt_saved_locked(&finalizing.key)?;
             fs::remove_file(
                 self.root
                     .join(RECEIPT_REACTION_DIRECTORY)

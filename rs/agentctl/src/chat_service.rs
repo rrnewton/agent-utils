@@ -4794,9 +4794,11 @@ impl AgentRuntime for StopRuntime<'_> {
     }
 }
 
-/// Run `run` with the delivery `chat run` uses for `manager`, for tests elsewhere in the crate.
+/// Run `run` with the delivery `chat run` uses for `manager` and `state`, receipt
+/// reactions saved as a pass saves them, for tests elsewhere in the crate.
 #[cfg(test)]
 pub(crate) fn with_service_delivery<A: ManagedApi + ?Sized, T>(
+    state: &BridgeState,
     manager: &ManagedAgents<'_, A>,
     run: impl FnOnce(&dyn chat_runtime::CoordinatorDelivery) -> T,
 ) -> T {
@@ -4805,7 +4807,13 @@ pub(crate) fn with_service_delivery<A: ManagedApi + ?Sized, T>(
         manager,
         runtime: StopRuntime::new(&stop),
     };
-    run(&delivery)
+    let notes = TypingNotes::default();
+    run(&TypingWatch {
+        delivery: &delivery,
+        notes: &notes,
+        state,
+        receipts: None,
+    })
 }
 
 struct CancellableDelivery<'a, A: ManagedApi + ?Sized> {
@@ -4970,10 +4978,11 @@ struct TypingNotes {
     receipts_lost: RefCell<Vec<String>>,
     /// A line for the service log for each time such losses started.
     log_lines: RefCell<Vec<String>>,
-    /// Prompts whose receipt this pass already saved or counted lost, so the
-    /// reconciliation that follows a drain-time callback saves no second one
-    /// even when the worker added and removed the first meanwhile (#2615
-    /// chat-receipt-reaction-missing).
+    /// Prompts whose receipt this pass already saved or counted lost, so one
+    /// pass counts a receipt lost to the waiting cap once. A saved receipt
+    /// needs no such note beyond the pass: the request's durable
+    /// `receipt_saved_at_millis` stops every later pass, scan, and process
+    /// saving a second one (#2615 chat-receipt-reaction-missing).
     receipts_noted: RefCell<BTreeSet<String>>,
 }
 
@@ -11199,6 +11208,121 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             .is_empty());
         assert_eq!(submissions.try_iter().count(), 1);
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// Note `key`'s prompt proved in a notes scope of its own, as a feedback
+    /// drain or another request's pass does, then drop that scope.
+    fn note_receipt_in_its_own_scope(state: &BridgeState, key: &str) {
+        let recording = RecordingDelivery::default();
+        let notes = TypingNotes::default();
+        TypingWatch {
+            delivery: &recording,
+            notes: &notes,
+            state,
+            receipts: None,
+        }
+        .note_printed(&format!("chat-{key}"));
+    }
+
+    /// `key`'s own delivery pass, with the queue showing its prompt
+    /// processed with verified-submission proof.
+    fn proved_delivery_pass(state: &BridgeState, key: &str) -> CycleReport {
+        let recording = RecordingDelivery::default();
+        recording
+            .states
+            .lock()
+            .expect("states")
+            .insert(format!("chat-{key}"), QueueMessageState::Processed);
+        recording
+            .verified
+            .lock()
+            .expect("verified")
+            .insert(format!("chat-{key}"));
+        let mut transport = None;
+        process_keys_with_delivery(
+            state,
+            &recording,
+            DrainOptions::default(),
+            std::slice::from_ref(&key.to_owned()),
+            &mut PassControl {
+                transport: &mut transport,
+                stop: None,
+            },
+        )
+        .expect("delivery pass")
+    }
+
+    #[test]
+    fn a_receipt_removed_after_another_scope_is_not_saved_again_by_its_own_pass() {
+        // #2615 chat-receipt-reaction-missing: a feedback drain or another
+        // request's pass carries this request in and its callback saves the
+        // receipt in that scope's notes. The worker adds and removes it
+        // before this request's own proved pass, whose notes are fresh, so
+        // only the durable stamp on the request can stop a second receipt
+        // under a fresh operation ID, with a recomputed latency emoji.
+        let (state, key, root) = state_with_request();
+        note_receipt_in_its_own_scope(&state, &key);
+        let (submitted, submissions) = mpsc::channel();
+        let mut outbound = EmojiObservingTransport { submitted };
+        assert!(state
+            .ensure_receipt_reaction(&key, &mut outbound)
+            .expect("add the receipt")
+            .is_some());
+        let report = proved_delivery_pass(&state, &key);
+        assert_eq!(report.delivered, vec![key.clone()], "{report:?}");
+        assert!(state
+            .pending_receipt_reactions()
+            .expect("no second receipt")
+            .is_empty());
+        assert_eq!(submissions.try_iter().count(), 1);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_crash_between_the_receipt_file_and_its_stamp_neither_loses_nor_doubles_it() {
+        // #2615 chat-receipt-reaction-missing: the reaction file is written
+        // first, under the lock its removal also takes. Restoring the
+        // request and checkpoint from before the save, receipt file kept, is
+        // exactly the state that crash leaves. After a restart, whoever
+        // touches it first — the worker, or another save — stamps the
+        // request, so the one saved operation runs and no pass earns another.
+        for repair in ["worker", "save"] {
+            let (state, key, root) = state_with_request();
+            let request = root.join(format!("requests/{key}.json"));
+            let checkpoint = root.join("checkpoint.json");
+            let before = (
+                fs::read(&request).expect("request before"),
+                fs::read(&checkpoint).expect("checkpoint before"),
+            );
+            note_receipt_in_its_own_scope(&state, &key);
+            let waiting = root.join(format!("receipt-reactions/{key}.json"));
+            let saved = fs::read(&waiting).expect("saved receipt");
+            fs::write(&request, &before.0).expect("crash before the stamp");
+            fs::write(&checkpoint, &before.1).expect("crash before the stamp");
+            drop(state);
+            let state = BridgeState::open(&root).expect("restart");
+            if repair == "save" {
+                note_receipt_in_its_own_scope(&state, &key);
+                assert_eq!(fs::read(&waiting).expect("same receipt"), saved);
+            }
+            let (submitted, submissions) = mpsc::channel();
+            let mut outbound = EmojiObservingTransport { submitted };
+            assert!(state
+                .ensure_receipt_reaction(&key, &mut outbound)
+                .expect("add the receipt")
+                .is_some());
+            let report = proved_delivery_pass(&state, &key);
+            assert_eq!(report.delivered, vec![key.clone()], "{repair}: {report:?}");
+            assert!(
+                state
+                    .pending_receipt_reactions()
+                    .expect("no second receipt")
+                    .is_empty(),
+                "{repair}"
+            );
+            assert_eq!(submissions.try_iter().count(), 1, "{repair}");
+            fs::remove_dir_all(root).expect("cleanup");
+        }
     }
 
     #[test]

@@ -190,14 +190,23 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for PreviousQueue
 
     fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
         // A stopped agent's proof lives in its archived queue, as its queue
-        // state does (#2615 chat-receipt-reaction-missing).
+        // state does (#2615 chat-receipt-reaction-missing): the newest
+        // archived queue that holds the prompt at all answers for it, as
+        // `message_state` reads them, so an older generation's proof never
+        // receipts a newer one's bare filing.
         match self.manager.archived_queues(agent_name) {
-            Ok(Some(queues)) => queues.iter().any(|queue| {
-                matches!(
-                    crate::agent::message_state(queue, message_id),
-                    Ok(Some(QueueMessageState::Processed))
-                ) && crate::agent::verified_submission(queue, message_id)
-            }),
+            Ok(Some(queues)) => queues
+                .iter()
+                .find_map(|queue| {
+                    crate::agent::message_state(queue, message_id)
+                        .ok()
+                        .flatten()
+                        .map(|state| (queue, state))
+                })
+                .is_some_and(|(queue, state)| {
+                    state == QueueMessageState::Processed
+                        && crate::agent::verified_submission(queue, message_id)
+                }),
             _ => self.inner.verified_submission(agent_name, message_id),
         }
     }
@@ -540,6 +549,59 @@ mod tests {
         assert!(!chat_runtime::CoordinatorDelivery::cancelled(&previous));
         stop.stop();
         assert!(chat_runtime::CoordinatorDelivery::cancelled(&previous));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_previous_queue_reads_a_stopped_agents_proof_from_its_archived_queue() {
+        // #2615 chat-receipt-reaction-missing: a repoint away from a stopped
+        // agent receipts only the prompt its archived queue proves admitted.
+        // The newest archived queue holding a prompt answers for it, as its
+        // state is read, so an older generation's proof receipts no bare or
+        // failed filing of a newer one.
+        let root = std::env::temp_dir().join(format!("agentctl-rp-proof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::agent::create_private_directory(&root, "test state", false, true).expect("root");
+        let registry = root.join("registry");
+        let file = |generation: &str, phase: &str, id: &str, verified: bool| {
+            let queue = registry.join("archive").join(generation).join("queue");
+            agent_queue::queue::prepare(&queue).expect("archived queue");
+            let directory = queue.join(phase);
+            let mut item = agent_queue::queue::plain_item(id, "a prompt");
+            if verified {
+                item["verified_submission"] = json!(true);
+            }
+            crate::agent::atomic_json(&directory.join(format!("{id}.json")), &item)
+                .expect("archived prompt");
+        };
+        file("old-agent-100-1", "processed", "chat-proved", true);
+        file("old-agent-100-1", "processed", "chat-shadowed", true);
+        file("old-agent-200-1", "processed", "chat-shadowed", false);
+        file("old-agent-200-1", "processed", "chat-bare", false);
+        file("old-agent-200-1", "failed", "chat-failed", true);
+        let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+            .expect("construct client");
+        let manager = ManagedAgents::new(&client, &registry).expect("manager");
+        let stop = super::super::StopState::default();
+        let inner = super::super::CancellableDelivery {
+            manager: &manager,
+            runtime: super::super::StopRuntime::new(&stop),
+        };
+        let previous = PreviousQueue {
+            inner: &inner,
+            manager: &manager,
+        };
+        use chat_runtime::CoordinatorDelivery as _;
+        assert_eq!(
+            previous
+                .message_state("old-agent", "chat-proved")
+                .expect("state"),
+            Some(QueueMessageState::Processed)
+        );
+        assert!(previous.verified_submission("old-agent", "chat-proved"));
+        for id in ["chat-shadowed", "chat-bare", "chat-failed", "chat-absent"] {
+            assert!(!previous.verified_submission("old-agent", id), "{id}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

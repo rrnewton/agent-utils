@@ -59,18 +59,33 @@ record whose submission they proved, and remove a stale stamp from an
 unproven one. The bridge earns the receipt at every reconciliation — a
 delivery pass, the delivery scan, uncertain-delivery resolution, and a
 repoint, archived queues included — from that stamp, from an older
-drainer's `transcript_proof` or `paste_label`, or from the agent's captured
-answer. Processed on a lifecycle wait alone, stranded, failed, cancelled,
-and superseded prompts earn none. One pass notes a prompt once, so a worker
-that adds the drain-time receipt before reconciliation gets no second one;
-the delivered phase stops later passes. Headless and cloud targets are
-unchanged.
+drainer's `transcript_proof` or `paste_label`, from an accepted
+`cloud-inputs/` record (an unknown TUI's agentterm prompt its session
+history showed, which the queue still files failed, or a cloud agent's
+journaled input), or, only at uncertain-delivery resolution, from the
+agent's captured answer; a later answer does not repair an unproved
+processed delivery. Processed on a lifecycle wait alone, stranded, failed,
+cancelled, and superseded prompts earn none. The request is stamped
+`receipt_saved_at_millis` when its receipt is saved — the reaction file
+first, both under the lock its removal also takes, and a waiting file a
+crash or an older build left unstamped is stamped by the next save or by
+the worker before it tries it — so no later pass, scan, or process saves a
+second one once the worker removes the first. A receipt lost to the
+waiting cap stamps nothing, so a later pass can still save one. Requests
+already delivered before the stamp existed are not revisited by passes or
+scans, so they gain no receipt and no second one. Headless and cloud
+targets keep their receipt when the model starts the prompt, and a repoint
+applied in the running loop can now save a deserved one too; a startup or
+command repoint starts without that receipt-when-started state, so there a
+previous prompt earns one only from proof its record carries.
 
 Processed queue records are read by the Rust `agentctl` bridge, watcher,
 receipt, turn-state, stale-draft, and headless-wrapper paths, by the Python
 `agentctl`, and by the `agent-teams` ledger. All read a JSON object and
 ignore fields they do not know, and the queue schema allows additional
-properties, so older readers tolerate the stamp. Deploy is therefore not
+properties, so older readers tolerate the stamp. The request's
+`receipt_saved_at_millis` is an optional field an older bridge keeps as an
+unknown key when it writes the record back. Deploy is therefore not
 bridge-only for the full fix: a refreshed bridge earns receipts from old
 proof fields at once, and from every proved delivery once the drainers that
 type for it are refreshed too.

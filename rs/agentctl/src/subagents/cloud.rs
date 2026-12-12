@@ -1910,6 +1910,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         .map_err(|error| fail(error.to_string()))
     }
 
+    /// Whether a `cloud-inputs/` record proves `message_id` was accepted: this schema, this
+    /// message, and the accepted state a journaled send or a session history showing the
+    /// input recorded. An attempted, foreign, or malformed record proves nothing.
+    fn noted_cloud_input_accepted(noted: &Value, message_id: &str) -> bool {
+        noted["schema"] == CLOUD_INPUT_SCHEMA
+            && noted["message_id"] == message_id
+            && noted["state"] == CloudInputState::Accepted.as_str()
+    }
+
+    /// Whether agent `agent_name`'s `cloud-inputs/` proves `message_id` was accepted (#2615
+    /// chat-receipt-reaction-missing). This is the whole proof for a prompt no queue record
+    /// processed: an unknown TUI's agentterm view, whose failed queue prompt the session
+    /// history showed ([`Self::viewed_message_state`]), and a cloud agent's journaled input.
+    pub(super) fn cloud_input_accepted(&self, agent_name: &str, message_id: &str) -> bool {
+        if !super::message_id(message_id) {
+            return false;
+        }
+        self.cloud_input_path(agent_name, message_id)
+            .ok()
+            .and_then(|path| agent::read_private_json(&path).ok())
+            .is_some_and(|noted| Self::noted_cloud_input_accepted(&noted, message_id))
+    }
+
     /// What became of the input `message_id` to cloud agent `record`, from evidence alone (#896
     /// chat-receipt-needs-evidence): `Processed` once agentcloud journaled it, which a send
     /// that exited 0 recorded, or the session history shows under that idempotency key;
@@ -1929,7 +1952,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Ok(document) => document,
             Err(_) => return Ok(None),
         };
-        if noted["state"] == CloudInputState::Accepted.as_str() {
+        if Self::noted_cloud_input_accepted(&noted, message_id) {
             return Ok(Some(agent::QueueMessageState::Processed));
         }
         match self.cloud_history_seq(record, message_id) {
@@ -1997,7 +2020,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Ok(queued);
         };
         let noted = agent::read_private_json(&self.cloud_input_path(&record.name, message_id)?);
-        if noted.is_ok_and(|noted| noted["state"] == CloudInputState::Accepted.as_str()) {
+        if noted.is_ok_and(|noted| Self::noted_cloud_input_accepted(&noted, message_id)) {
             return Ok(Some(agent::QueueMessageState::Processed));
         }
         let failed = agent_queue::queue::QueueDirectories::new(&self.queue(&record.name)?)
@@ -5150,7 +5173,7 @@ exit 0
         let manager = fixture.manager();
         let sends = |fixture: &Fixture| fixture.verbs().iter().filter(|v| *v == "send").count();
         let before = sends(&fixture);
-        let result = crate::chat_service::with_service_delivery(&manager, |delivery| {
+        let result = crate::chat_service::with_service_delivery(&state, &manager, |delivery| {
             crate::chat_runtime::deliver_request_with(
                 &state,
                 delivery,
@@ -5205,7 +5228,7 @@ exit 0
         fixture.respond("send", None, Some("orchestrator unavailable\n"), Some(1));
         fixture.respond("history", Some(""), None, None);
         let deliver = || {
-            crate::chat_service::with_service_delivery(&manager, |delivery| {
+            crate::chat_service::with_service_delivery(&state, &manager, |delivery| {
                 crate::chat_runtime::deliver_request_with(
                     &state,
                     delivery,
@@ -5221,6 +5244,10 @@ exit 0
             "{result:?}"
         );
         assert_eq!(phase(&state, &key), "pending");
+        assert!(
+            state.pending_receipt_reactions().unwrap().is_empty(),
+            "an attempted cloud input proves nothing"
+        );
         let entries = state.delivery_entries().expect("delivery entries");
         let entry = entries
             .iter()
@@ -5249,6 +5276,13 @@ exit 0
             "not sent twice"
         );
         assert_eq!(phase(&state, &key), "delivered");
+        // #2615 chat-receipt-reaction-missing: the accepted cloud input is
+        // the proof, so the receipt is saved even though this state was not
+        // told to receipt a prompt when the model starts it.
+        assert_eq!(
+            state.pending_receipt_reactions().unwrap(),
+            vec![key.clone()]
+        );
         fs::remove_dir_all(root).ok();
     }
 
