@@ -1,6 +1,6 @@
 ---
 title: 'gate-refuses-slot-root-cwd: gate.py must not silently gate a slot root''s stale branch'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -24,3 +24,8 @@ Refuse to run from a directory that hosts nested lane worktrees unless --allow-s
 # Notes
 
 Filed by the coordinator so the issue link resolves on main; the owning lane refines this file as it works.
+
+[spacecraft-preview] Closed: a top-level full gate prints checkout head
+and branch, and refuses a checkout hosting nested linked worktrees unless
+`--allow-slot-root` is given. Nested phases and non-full commands are
+untouched. Focused tests passed.

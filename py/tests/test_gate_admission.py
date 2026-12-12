@@ -4254,3 +4254,26 @@ def test_a_hold_read_that_errors_then_reads_a_live_hold_is_held(
         held = gate.active_hold(now=1000.0)
     assert held is not None and held["reason"] == "cpu reading"
     assert held["until"] == 4102444800.0
+
+
+def test_a_full_gate_refuses_a_slot_root_with_nested_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#2044: a slot root's stale branch is never gated silently."""
+    gate = _gate_module()
+    repo = tmp_path / "slot"
+    repo.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    for words in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "x"],
+                  ["worktree", "add", "-q", "-b", "lane", "nested/lane"]):
+        subprocess.run(["git", "-C", str(repo), *words], env=env, check=True, capture_output=True)
+    assert gate._slot_root_problem(repo) is not None
+    assert gate._slot_root_problem(repo, allow=True) is None
+    assert gate._slot_root_problem(repo / "nested/lane") is None
+    monkeypatch.setattr(gate, "_repo_root", lambda: repo)
+    monkeypatch.delenv("GATE_ADMISSION_RUN_ID", raising=False)
+    args = type("A", (), {"allow_slot_root": False, "blackout_config": None})()
+    assert gate.run_admitted(args, [PY, "scripts/validate.py", "--all"]) == 2
+    out = capsys.readouterr().out
+    assert " on main" in out and "refusing a slot root" in out and "--allow-slot-root" in out

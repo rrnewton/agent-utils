@@ -4455,6 +4455,56 @@ def run_preflight(slice_name: str | None = None,
     return False, seconds, failed, shown or lines[-40:]
 
 
+def _checkout_head(root: Path) -> str:
+    """Head and branch of *root*, for the gate's opening line (#2044)."""
+
+    def git(*words: str) -> str:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(root), *words],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        return done.stdout.strip() or "unknown" if done.returncode == 0 else "unknown"
+
+    return f"{git('rev-parse', '--short=12', 'HEAD')} on {git('branch', '--show-current') or 'detached'}"
+
+
+def _slot_root_problem(root: Path, *, allow: bool = False) -> str | None:
+    """Why a full gate must not run from *root* (#2044), or None.
+
+    A checkout hosting nested linked worktrees is a slot root whose own
+    branch is usually stale; the lane's change is in a nested tree.
+    """
+
+    if allow:
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    resolved = root.resolve()
+    nested = [
+        Path(line.removeprefix("worktree ")).resolve()
+        for line in done.stdout.splitlines()
+        if line.startswith("worktree ")
+    ]
+    nested = [path for path in nested if path != resolved and path.is_relative_to(resolved)]
+    if not nested:
+        return None
+    return (
+        f"{resolved} hosts nested worktrees ({', '.join(str(p) for p in nested)}), "
+        "so its own branch may be stale; run the gate in the lane worktree, "
+        "or pass --allow-slot-root"
+    )
+
+
 def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     try:
         windows = load_blackout_windows(getattr(args, "blackout_config", None))
@@ -4469,6 +4519,13 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     # alone also leaks into unrelated children of a running gate (tests,
     # shells), and those are fresh starts the blackout still refuses.
     nested = bool(parent_run) and (state_dir() / "runs" / f"{parent_run}.json").is_file()
+    if not nested and _is_full_gate(command):
+        root = _repo_root()
+        print(f"gate: checkout {root} at {_checkout_head(root)}", flush=True)
+        problem = _slot_root_problem(root, allow=getattr(args, "allow_slot_root", False))
+        if problem:
+            print(f"gate: refusing a slot root: {problem}", flush=True)
+            return 2
     # #1370: the hold comes before everything a new gate would run, the
     # preflight included; a nested phase belongs to a gate already running
     # when the hold was set, and running gates are never touched.
@@ -6313,6 +6370,10 @@ def main(argv: list[str] | None = None) -> int:
                              "measured peak, then 32 GiB heavy / 8 GiB light)")
     parser.add_argument("--ledger", default=None,
                         help="durable ledger path (default ~/.local/state/agent-utils/gate-ledger.jsonl, or $GATE_LEDGER)")
+    parser.add_argument("--allow-slot-root", action="store_true",
+                        help="run a full gate from a checkout hosting nested worktrees (#2044); "
+                             "without it that slot root is refused, because its own branch "
+                             "may be stale. The head and branch print either way")
     parser.add_argument("--no-prune", action="store_true",
                         help="skip the cargo target prune a finished run does (also $GATE_PRUNE_TARGETS=off; "
                              "see `gate prune --help`)")
