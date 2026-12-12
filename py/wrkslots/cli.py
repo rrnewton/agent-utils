@@ -79865,11 +79865,7 @@ def _path_forms(path: Path) -> set[str]:
 
 
 def _retire_exact_registrations(
-    vcs: _GitVcs,
-    repositories: Sequence[Path],
-    checkouts: Sequence[Path],
-    *,
-    recheck: Callable[[], str | None] | None = None,
+    vcs: _GitVcs, repositories: Sequence[Path], checkouts: Sequence[Path]
 ) -> list[tuple[Path, Path, str]]:
     """Retire exactly the registrations of ``checkouts`` in each repository (#2392 F2).
 
@@ -79916,7 +79912,7 @@ def _retire_exact_registrations(
             admin_root_fd = _open_dir_on_mount(common_fd, "worktrees", base, common / "worktrees")
             try:
                 _finish_retired_leftovers(common_fd, admin_root_fd, base, common, repository)
-                rows.extend(_retire_exact_in(common_fd, admin_root_fd, base, common, repository, targets, recheck))
+                rows.extend(_retire_exact_in(common_fd, admin_root_fd, base, common, repository, targets))
             finally:
                 os.close(admin_root_fd)
         except (Refusal, OSError) as exc:
@@ -79936,7 +79932,6 @@ def _retire_exact_in(
     common: Path,
     repository: Path,
     targets: set[str],
-    recheck: Callable[[], str | None] | None = None,
 ) -> list[tuple[Path, Path, str]]:
     """Retire, in one ``<common>/worktrees``, each admin directory naming a target.
 
@@ -79969,7 +79964,7 @@ def _retire_exact_in(
                 continue  # another path: never touched
             try:
                 rows.append((repository, registered, _retire_one(
-                    common_fd, admin_root_fd, admin_fd, name, base, common, registered, targets, recheck
+                    common_fd, admin_root_fd, admin_fd, name, base, common, registered, targets
                 )))
             except (Refusal, OSError) as exc:
                 rows.append((repository, registered, f"kept: {exc}"))
@@ -79995,7 +79990,6 @@ def _retire_one(
     common: Path,
     registered: Path,
     targets: set[str],
-    recheck: Callable[[], str | None] | None = None,
 ) -> str:
     """Move one inspected admin directory out and delete it; the row's outcome."""
 
@@ -80033,8 +80027,6 @@ def _retire_one(
                     why = "kept-locked"
                 elif os.path.lexists(registered):
                     why = "kept-path-exists"
-                elif recheck is not None and (again_unproven := recheck()) is not None:
-                    why = f"kept: {again_unproven}"
             if why is None:
                 _write_retirement_proof(retired_fd, moved, identity)
         except BaseException as exc:
