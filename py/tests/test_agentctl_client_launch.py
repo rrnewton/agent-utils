@@ -992,6 +992,8 @@ def test_muse_trust_dialog_needs_its_question_and_options() -> None:
     )
     # A question with no selectable options is prose, not a dialog.
     assert not muse_trust_prompt("Do you trust this workspace?\n")
+    assert not muse_trust_prompt("Do you trust me?\n❯ Yes\n  No\n")
+    assert muse_trust_prompt("Do you trust the folder?\n❯ Yes\n  No\n")
     assert not muse_trust_prompt("Do you trust this workspace? yes / no\n")
     # Muse's form widget numbers its options and pads with blanks
     # and body lines between the question and the block.

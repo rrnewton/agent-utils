@@ -781,9 +781,10 @@ pub(crate) fn muse_trust_prompt(screen: &str) -> bool {
             None => line.trim().to_owned(),
         };
         let lowered = joined.to_ascii_lowercase();
-        let question = lowered.contains("do you trust")
-            || lowered.contains("trust this workspace")
-            || lowered.contains("trust this folder");
+        let question = lowered.contains("trust this workspace")
+            || lowered.contains("trust this folder")
+            || (lowered.contains("do you trust")
+                && (lowered.contains("workspace") || lowered.contains("folder")));
         if !question {
             continue;
         }
@@ -5225,6 +5226,8 @@ mod tests {
         )));
         // A question with no selectable options is prose, not a dialog.
         assert!(!muse_trust_prompt("Do you trust this workspace?\n"));
+        assert!(!muse_trust_prompt("Do you trust me?\n❯ Yes\n  No\n"));
+        assert!(muse_trust_prompt("Do you trust the folder?\n❯ Yes\n  No\n"));
         // Muse's form widget numbers its options and pads with blanks
         // and body lines between the question and the block.
         assert!(muse_trust_prompt(

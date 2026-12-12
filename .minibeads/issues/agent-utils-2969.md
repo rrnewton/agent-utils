@@ -1,6 +1,6 @@
 ---
 title: 'muse-trust-prompt-false-positive: transcript prose containing "workspace trust" blocks all delivery'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:

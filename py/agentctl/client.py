@@ -245,9 +245,9 @@ def muse_trust_prompt(screen: str) -> bool:
             joined = _rust_strip(line)
         lowered = _ascii_lower(joined)
         if not (
-            "do you trust" in lowered
-            or "trust this workspace" in lowered
+            "trust this workspace" in lowered
             or "trust this folder" in lowered
+            or ("do you trust" in lowered and ("workspace" in lowered or "folder" in lowered))
         ):
             continue
         # A turn marker on or above the question means a conversation
