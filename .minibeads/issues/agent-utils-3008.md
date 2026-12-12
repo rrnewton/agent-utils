@@ -78,7 +78,25 @@ backends so reversal replaces only the queue and claim middle.
   capacity and a runner-population controller (ephemeral one-job runners
   managed by population size, not one farm job per hosted job).
 
-No code accompanies this issue; it is the design and the slice 1
+Amended 2026-12-12 for six later GitHub
+[#401 farmd](https://github.com/rrnewton/agent-utils/issues/401) comments
+(detailed in `ai_docs/plans/2026-12-12-job-farm-containers-wan.md`): the
+owner decided option B — every job in its own hermetic base image, the
+HTCondor worker outside it, siblings through farmd (preferably a restricted
+docker-compatible shim; never the Podman socket), HTCondor fully in charge
+of scheduling and lifecycle where used, option A's slot toolchain container
+dropped; digest-pinned registry images with HTCondor owning pull/LRU through
+the shim, farmd guarding disk bytes and optionally publishing
+`CachedImages` for warm rank; the governor owning desktop detection and
+graduated throttling behind one `FarmLevel`-shaped attribute. The comments'
+ClassAd/HTCondor 25 mechanics are from memory and are a spike verification
+list, not facts. The prototype as built already launches per-attempt
+siblings but never pulls or prunes, keeps a host tier, and has no slice,
+level, or warm ranking; whether option B also adopts HTCondor, the
+hand-rolled pull policy, eviction per class, daemon placement, attribute
+shape, and registry are owner decisions in that note.
+
+Originally no code accompanied this issue; it was the design and the slice 1
 specification. `common/docs/farmd/RELATED_WORK.md` must land with the first
 code — the plan compares HTCondor, Slurm, Nomad, Kubernetes, BOINC,
 Buildbot, Jenkins, Buildkite, and hosted runners, but user documentation
@@ -111,8 +129,12 @@ should not precede the tool.
 - The HTCondor spike report exists within its time box, states pass or fail
   for each of the eight checks with denominators and measurements, prices
   rootless deployment and operator cost, and makes no claim from the
-  unenumerated two-of-ten trial. Scratch only; nothing installed
-  system-wide.
+  unenumerated two-of-ten trial. Per the amendment it proves option B or
+  fails it: ClassAd mechanics verified against the pinned HTCondor 25,
+  siblings through the shim with no socket, per-job limits nesting under
+  the slice, HTCondor's suspend/vacate/remove reaching a sacrificial
+  sibling, no unrecorded container or image touchable, and a cold
+  digest-pinned pull. Scratch only; nothing installed system-wide.
 - Nothing in slice 1 claims wide-area safety, container isolation, or real
   validation, and no consuming project's names or settings enter the tree.
 

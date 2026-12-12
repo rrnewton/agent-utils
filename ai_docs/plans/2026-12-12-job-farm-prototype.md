@@ -9,6 +9,27 @@ handoff plan), a 2026-12-12 survey of this tree and of HTCondor's upstream
 manual, and a read of that branch. Where a claim below rests on the branch
 or on an issue rather than on code in this tree, it says so.
 
+Amended 2026-12-12 for six later GitHub
+[#401 farmd](https://github.com/rrnewton/agent-utils/issues/401) comments
+(10:01:24Z–10:32:13Z), detailed in
+`2026-12-12-job-farm-containers-wan.md`: the owner decided **option B** —
+every job in its own hermetic base image, the HTCondor worker outside that
+image, siblings launched through farmd (preferably a restricted
+docker-compatible shim), HTCondor fully in charge of scheduling and
+lifecycle where it is used, option A's slot toolchain container dropped,
+images digest-pinned in a registry with HTCondor owning pull and LRU
+through the shim and farmd guarding disk bytes, and the governor owning
+desktop detection behind one `FarmLevel`-shaped attribute. The comments'
+ClassAd and HTCondor 25 mechanics are from memory and unverified; the
+spike verifies them before building on them. Option B settles the
+integration shape, conditionally on the hooks existing — whether it also
+adopts HTCondor over the hand-rolled farm is an owner decision in the
+containers note, so the gated spike below stands until answered. The
+prototype as built already runs per-attempt siblings but **never pulls**;
+its pull policy is likewise a decision there, not changed by this
+amendment. Where text below still prices a slot container or treats
+eviction as simply off, this amendment and the containers note win.
+
 ## Recommendation, first
 
 Build a small **hand-rolled pull-worker farm** as the prototype that can run
@@ -226,22 +247,25 @@ The disqualifiers are deployment and fit, not capability:
   the handoff examples negotiate every 10 s — tunable, never the
   sub-second claim a poll loop gives, and possibly dominant for small
   checks. Preemption enforces share against running jobs; evicting a
-  nearly-done validation is usually a loss, and the handoff rightly turns
-  it off, giving up part of what was bought.
+  nearly-done validation is usually a loss, and the handoff turns it off.
+  The later comments name preemption as part of HTCondor's value and gate
+  suspend/vacate/remove reaching the sibling, so the spike proves the
+  mechanism on a sacrificial job while production eviction stays off until
+  the owner decides which classes it may touch.
 - **Containment collision.** HTCondor creates job cgroups itself, not via
   systemd, while dagrun re-execs into a `systemd-run --user` scope and
   wrkslots expects its own slices. Whether boxed dagrun inside a job keeps
   its caps, `cgroup.kill`, and orphan custody is a probe, not an
   assumption, and the failure mode is silent unboxed fallback.
-- **Container per slot is a compromise, not a virtue.** The handoff's
-  option A puts the execute daemon plus a job toolchain in one container
-  per slot inside the governor's slice, accepting a shared worker image
-  or job-supplied software, because the daemon must live somewhere.
-  Jobs in a slot share its lifecycle and image; that is neither the
-  owner's "every job in a container from a pinned image" nor an ephemeral
-  one-job runner. The three lifecycles in the inputs — persistent slot,
-  per-job container, one-job runner — are unreconciled, and only the
-  slot is HTCondor-shaped.
+- **Container per slot was a compromise, and is dropped.** The handoff's
+  option A put the execute daemon plus a job toolchain in one container
+  per slot, so jobs shared its lifecycle and image and the slot was typed
+  by that image. The owner has since decided option B (amendment above):
+  per-job hermetic siblings through farmd, HTCondor keeping lifecycle.
+  What the spike must now price is the seam — a restricted
+  docker-compatible shim, wrapper/hooks, or a configured container
+  universe, none verified against HTCondor 25 — plus where the daemon
+  itself runs, which the decision leaves unstated.
 - **What it never gives:** exact-commit inputs, receipts and could-not-run
   semantics, known-red evidence, merge-queue protection, lane
   provisioning, queue explanations in our vocabulary. The wrapper is most
@@ -390,9 +414,11 @@ own-code on own boxes; that containment is an accident boundary, not a
 security boundary. A per-job container from a digest-pinned image, limits
 at the container or slice layer, is required before untrusted code,
 unowned boxes, or opportunistic desktop capacity, and its cold-cache cost
-is measured before CI is forced into it. A persistent per-slot container
-exists only to house an HTCondor execute daemon and is not baked into the
-job contract.
+is measured before CI is forced into it. Option B makes that per-job
+sibling the HTCondor lifecycle too — no persistent slot toolchain
+container — while whether "virtually every job" retires the host tier, and
+whether the hand-rolled farm ever pulls an image, stay owner decisions in
+the containers note.
 
 **Runner population, not jobs.** Running a hosted CI system's work on the
 farm is two-level scheduling: the farm schedules ephemeral runner
@@ -589,44 +615,65 @@ flag.
 Scratch only, nothing installed system-wide, no broad installs on a shared
 box: a digest-pinned rootless container image built from a checksum-pinned
 HTCondor tarball, usable as central manager plus submit point or as execute
-client, reusing the handoff's execute template, allow-list, and
-`PREEMPT = False`, with the probe's staleness fixed. Time box: two
+client (scratch packaging, which does not decide whether a production
+daemon is boxed or a host process), reusing the handoff's execute
+template, allow-list, and
+`PREEMPT = False` (check 6's sacrificial lifecycle job is the one named
+exception, in scratch configuration only), with the probe's staleness
+fixed. Time box: two
 engineer-days inside one week, stopping at the first hard failure, ending in
 a written report with denominators whether it passes or not. The
 handoff's two-of-ten trial is not credited; these checks replace it.
 
-1. **Provenance and rootless build.** Pass: pinned version, checksum, and
-   licence recorded; image builds and runs with no sudo and no system
-   package; image and tarball sizes measured. Fail: any step needs root or
-   an unpinned download.
-2. **Pool forms, authenticated.** One server and two client containers on a
-   private network, two 1-CPU slots per client, separate IDTOKENS,
-   encryption and integrity required, no filesystem trust between
-   containers. Pass: both clients advertise; a wrong token and a disallowed
-   project never run. Fail: the manager or token issuance needs root, a
-   root-owned path, or shared-filesystem trust to work at all.
+1. **Provenance, rootless build, and ClassAd verification.** Pass: pinned
+   version, checksum, and licence recorded; image builds and runs with no
+   sudo and no system package; sizes measured; and the containers note's
+   verification list answered against the pinned HTCondor 25 — requests
+   and duration, partitionable slots, cgroup share versus cap, the
+   `DOCKER` shim knob and its real command set, wrapper/hooks, container
+   universe, image pull/LRU and `CachedImages`, startd cron/`START`/
+   `KeyboardIdle`. Fail: any step needs root or an unpinned download, or a
+   remembered mechanic the design needs does not exist.
+2. **Pool forms, authenticated, in option B's shape.** One server and two
+   clients, separate IDTOKENS, encryption and integrity required, no
+   filesystem trust between them, jobs as per-job siblings through farmd
+   with no runtime socket and no slot toolchain image; the daemon's own
+   placement (host process or its own container, and the shim channel if
+   boxed) named. Pass: both clients advertise; a wrong token and a
+   disallowed project never run. Fail: the manager or token issuance needs
+   root, a root-owned path, or shared-filesystem trust to work at all.
 3. **Spread and latency.** Eight identical self-contained jobs with an input
    file and a returned checksum. Pass: all return, both clients ran work,
    wall time beats serial, and submit-to-start p95 is at most 15 s with
    tuned intervals, pool CPU cost recorded. Fail: p95 over 30 s (it may
    still suit batch; it does not suit small CI checks, and the report must
    say which).
-4. **Governor and veto.** Pass: busy blocks new jobs while running jobs
-   finish; a stale or missing decision fails closed within its bound; no
-   eviction occurs. Fail: policy needs a second, divergent copy of local
-   admission arithmetic.
-5. **Containment.** Pass: per-slot cgroup limits hold under a memory and
-   CPU hog, and dagrun inside a job either keeps its caps and `cgroup.kill`
-   or a proven equivalent is shown, with no silent unboxed fallback. Fail:
-   limits or kill custody are lost quietly.
-6. **Failure and cancellation.** Pass: killing a client mid-job requeues and
-   completes elsewhere, duplicate execution is visible and harmless under
-   our idempotency, and cancel latency is measured. Fail: a job is lost,
-   or a stale result can overwrite a current one.
-7. **Real input.** One hermetic repository check delivered as a bundle with
-   no shared filesystem, logs and artifacts back, transfer size and time
-   measured. Pass: exact commit verified in the job. Fail: the wrapper
-   needs a shared checkout to be practical.
+4. **Governor and veto.** Pass: the governor's one attribute
+   (`FarmLevel` or `FarmBackfillAllowed`) blocks the classes it should
+   while running jobs finish or throttle; a stale or missing level fails
+   closed within its bound; no production eviction occurs. Fail: policy
+   needs a second, divergent copy of local admission arithmetic.
+5. **Containment and the shim boundary.** Pass: per-job limits nest under
+   the governor slice under a memory and CPU hog, with one authority per
+   layer; the shim refuses an unrecorded container however labelled, an
+   unrecorded or in-use image, a tag, an unconfigured registry, and a
+   socket/host-network/unlisted mount; dagrun inside a job keeps its caps
+   and `cgroup.kill` or a proven equivalent, with no silent unboxed
+   fallback. Fail: limits or kill custody are lost quietly.
+6. **Failure, cancellation, and lifecycle.** Pass: killing a client mid-job
+   requeues and completes elsewhere, duplicate execution is visible and
+   harmless under our idempotency, cancel latency is measured, and
+   HTCondor's own suspend, vacate, and remove reach a sacrificial sibling
+   with exit codes and file transfer still HTCondor's (capability only;
+   eviction policy stays off). Fail: a job is lost, or a stale result can
+   overwrite a current one.
+7. **Real input and images.** One hermetic repository check delivered as a
+   bundle with no shared filesystem, logs and artifacts back, transfer
+   size and time measured; a cold machine pays a digest-pinned registry
+   pull through the shim, a warm one is preferred if `CachedImages` is
+   built, and LRU-by-count plus the disk-budget guard are observed. Pass:
+   exact commit verified in the job. Fail: the wrapper needs a shared
+   checkout to be practical.
 8. **Second machine and admin cost.** Only if 1-7 pass: one unchanged client
    on a second machine, changing only server address and token, dialling out
    through CCB with no inbound client port, token renewal and revocation
@@ -635,7 +682,9 @@ handoff's two-of-ten trial is not credited; these checks replace it.
    running a pool upstream documents as an administrator install. Windows
    is not in the spike and no claim is made about it.
 
-Passing does not auto-adopt HTCondor. Adoption needs the spike green *and* a
+Passing does not auto-adopt HTCondor, unless the owner answers the
+containers note's first decision by saying option B already adopted it.
+Otherwise adoption needs the spike green *and* a
 need the pull farm cannot meet: root or administrator installs with an open
 pool port actually granted, a fleet past roughly ten hosts, opportunistic or
 Windows capacity we do not administer as our own user, two pools wanting
@@ -644,16 +693,14 @@ queue, claim, and lease code is replaced by pool config and a submit
 wrapper; job records, profiles, bundles, evidence, and verdicts carry over,
 and the acceptance tests above become the wrapper's contract tests.
 
-Container and wide-area design, coverage of #401 farmd row by row, and the
-updated spike content: `2026-12-12-job-farm-containers-wan.md`. The spike
-checks below stand with that note's amendments: check 1 records runtime
-support (Podman supported or merely CLI-compatible), check 2 tries the
-supported container universe before a slot container and forbids a mounted
-runtime socket in the passing shape, check 5 names the one limit authority
-and proves a planted host file and socket invisible, a tag refused, and
-cancel removing the recorded container, and check 8 prices rootless
-signing-key custody. A shape that passes only rootful or socket-mounted
-fails the owner's rules.
+Container and wide-area design, coverage of #401 farmd row by row, the
+option B shim/registry/`CachedImages`/`FarmLevel` design, the ClassAd
+verification list, prototype alignment and gaps, and the decisions still
+needing the owner: `2026-12-12-job-farm-containers-wan.md`. The checks
+above carry that note's amendments; check 8 also prices rootless
+signing-key custody and registry reachability from a second machine. A
+shape that passes only rootful, socket-mounted, in a slot toolchain image,
+or with farmd taking over lifecycle fails the owner's rules.
 
 ## After slice 1, in gate order
 

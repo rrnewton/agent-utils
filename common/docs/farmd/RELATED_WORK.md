@@ -25,7 +25,12 @@ most of the job record anyway. What it would save is claim, lease, reaper,
 and transport. Adoption needs the spike green and a need the pull farm
 cannot meet — a larger fleet, opportunistic or Windows capacity, flocking,
 or thousands of jobs a day. The job, profile, bundle, and result contracts
-are kept backend-neutral so reversal replaces only that middle.
+are kept backend-neutral so reversal replaces only that middle. If the
+spike runs, its decided shape is per-job hermetic sibling containers
+launched through farmd — preferably a restricted docker-compatible shim,
+never a runtime socket or a shared slot toolchain image — with HTCondor
+keeping scheduling and lifecycle and owning image pull and cache eviction;
+none of that is built, and the shipped prototype never pulls an image.
 
 ## Cluster and container schedulers
 
