@@ -1,6 +1,6 @@
 ---
 title: 'lock-wait-test-late-waiter-race: the blocking lock-wait test probes the lock right after the holder lets go, while its own timed-out waiter can still be taking and dropping it'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: cl-flaketriage
@@ -43,3 +43,9 @@ Filed by `cl-flaketriage` at the coordinator's request (2026-11-28; number pre-a
 
 Related:
 - #1808: the kernel-blocking lock wait (`_flock_blocking`).
+
+[spacecraft-preview] Closed after verification. The test joins every
+cancelled `wait_in_kernel` thread under a 300 s hang backstop before it
+probes. Focused file passed 5 tests at load about 46. Gate
+1797070533099310268-86ac0a5f ran all Python wrkslots shards green; its sole
+failure was a screenshots step.
