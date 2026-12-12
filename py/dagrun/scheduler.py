@@ -2002,8 +2002,14 @@ class Runner:
             # Inside the cgroup prefix below, never outside it: prepare_*
             # prepends the leader's host-pid self-move, then this execs
             # unshare, so the namespace is created in the step cgroup and
-            # the reported pid stays the wrapper host pid.
-            base_cmd = self._pid_namespace_wrapper.wrap(base_cmd)
+            # the reported pid stays the wrapper host pid. BASH_ENV leaves
+            # the outer environment first -- the host bash would source it
+            # before the cgroup move and the exec, host pids and all --
+            # and wrap reintroduces it immediately before the exec, so
+            # only the inner bash sources it.
+            base_cmd = self._pid_namespace_wrapper.wrap(
+                base_cmd, bash_env=env.pop("BASH_ENV", None)
+            )
 
         # When per-step cgroups are enabled, prepare_command wraps the command so the bash
         # leader self-moves into the step's child cgroup BEFORE forking any grandchild (the

@@ -13,7 +13,9 @@
 //! step starts, and an unavailable namespace refuses the run rather than
 //! degrading it to host processes.
 
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -82,9 +84,22 @@ impl PidNamespaceWrapper {
     /// `exec` replaces the step's bash leader, so the PID the runner reports
     /// is the wrapper (unshare parent) host PID: the process-group leader and
     /// tree root, not a namespace PID.
-    pub(crate) fn wrap(&self, base_cmd: &str) -> String {
+    ///
+    /// `bash_env` is the `BASH_ENV` the caller held out of the outer bash's
+    /// environment, reintroduced quoted immediately before the `exec` so
+    /// only the inner bash sources it. Both shells are non-interactive
+    /// `bash -c`, and `BASH_ENV` is the one file such a bash sources at
+    /// startup: `ENV` needs an interactive POSIX shell, `ZDOTDIR` is zsh's,
+    /// and POSIX mode suppresses `BASH_ENV` itself. Quoting keeps a value
+    /// holding expansions literal until the inner bash expands it, as bash
+    /// would anyway.
+    pub(crate) fn wrap(&self, base_cmd: &str, bash_env: Option<&str>) -> String {
         let quoted: Vec<String> = self.argv(base_cmd).iter().map(|a| shell_quote(a)).collect();
-        format!("exec {}", quoted.join(" "))
+        let command = format!("exec {}", quoted.join(" "));
+        match bash_env {
+            Some(value) => format!("export BASH_ENV={}\n{command}", shell_quote(value)),
+            None => command,
+        }
     }
 }
 
@@ -129,21 +144,59 @@ fn absolute(path: PathBuf) -> PathBuf {
     }
 }
 
-fn resolve_unshare(unshare_override: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = unshare_override {
-        return Ok(absolute(path.to_path_buf()));
+/// The platform default search path, `confstr(_CS_PATH)`.
+///
+/// The same default the Python edition's `shutil.which` and `execvp` use,
+/// with the same `/bin:/usr/bin` fallback Python keeps as `os.defpath`.
+fn platform_default_path() -> OsString {
+    let mut buffer: Vec<libc::c_char> = vec![0; 256];
+    loop {
+        // SAFETY: `buffer` is a live, writable allocation of the length
+        // passed, and `_CS_PATH` is a documented confstr name. The return
+        // is the size the value needs including its NUL, or 0 on error.
+        let needed = unsafe { libc::confstr(libc::_CS_PATH, buffer.as_mut_ptr(), buffer.len()) };
+        if needed == 0 {
+            return OsString::from("/bin:/usr/bin");
+        }
+        if needed > buffer.len() {
+            buffer.resize(needed, 0);
+            continue;
+        }
+        buffer.truncate(needed - 1);
+        return OsString::from_vec(buffer.iter().map(|&byte| byte.to_ne_bytes()[0]).collect());
     }
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path_var) {
+}
+
+/// The search path for `unshare`: the platform default only when `PATH` is
+/// unset. A `PATH` set empty stays empty and finds nothing.
+fn unshare_search_path(path_var: Option<OsString>) -> OsString {
+    path_var.unwrap_or_else(platform_default_path)
+}
+
+fn find_unshare(path_var: &OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        // An empty entry is skipped, never read as the current directory:
+        // the wrapper binary must not be whatever a checkout holds.
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join("unshare");
         let executable = std::fs::metadata(&candidate)
             .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
             .unwrap_or(false);
         if executable {
-            return Ok(absolute(candidate));
+            return Some(absolute(candidate));
         }
     }
-    Err("unshare was not found on PATH".to_string())
+    None
+}
+
+fn resolve_unshare(unshare_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = unshare_override {
+        return Ok(absolute(path.to_path_buf()));
+    }
+    find_unshare(&unshare_search_path(std::env::var_os("PATH")))
+        .ok_or_else(|| "unshare was not found on PATH".to_string())
 }
 
 fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<String> {
@@ -479,7 +532,7 @@ mod tests {
                 "echo hi",
             ]
         );
-        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)");
+        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", None);
         assert!(
             wrapped.starts_with("exec '/usr/bin/unshare' '--user' "),
             "{wrapped}"
@@ -491,6 +544,40 @@ mod tests {
             wrapped.ends_with("'echo '\"'\"'hi there'\"'\"'; x=$(y)'"),
             "{wrapped}"
         );
+        // A held-back BASH_ENV comes back quoted, immediately before the
+        // exec, never as shell syntax of its own.
+        let held = wrapper().wrap("true", Some("/tmp/a b/$(danger)'quoted"));
+        assert!(
+            held.starts_with(
+                "export BASH_ENV='/tmp/a b/$(danger)'\"'\"'quoted'\nexec '/usr/bin/unshare' "
+            ),
+            "{held}"
+        );
+        assert_eq!(
+            wrapper().wrap("true", Some("")).lines().next(),
+            Some("export BASH_ENV=''")
+        );
+    }
+
+    #[test]
+    fn unshare_path_default_is_unset_only_and_empty_entries_are_not_cwd() {
+        // Unset gets the platform default; set, even empty, is kept as set.
+        let default = unshare_search_path(None);
+        assert_eq!(default, platform_default_path());
+        assert!(!default.is_empty());
+        assert!(
+            std::env::split_paths(&default).all(|dir| dir.is_absolute()),
+            "{default:?}"
+        );
+        assert_eq!(unshare_search_path(Some(OsString::new())), OsString::new());
+        assert_eq!(find_unshare(OsStr::new("")), None);
+        // Empty entries find nothing by themselves, whatever the current
+        // directory holds, and do not shadow a real entry after them.
+        assert_eq!(find_unshare(OsStr::new("::")), None);
+        let (dir, script) = fake_unshare("path", "exit 0");
+        let search = OsString::from(format!("::{}:", dir.display()));
+        assert_eq!(find_unshare(&search), Some(script));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -152,7 +152,12 @@ jobs:
           # local boxed validation.
           # Hosted runners also have fewer than eight CPUs, so the CPA planner's memory-cap check
           # (which needs a core budget of eight) is skipped as eight-cpu and is covered locally.
-          AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu
+          # Unprivileged user namespaces are likewise the runner image's to grant or refuse
+          # (kernel, sysctl and AppArmor policy), and no hosted run has proved them either way:
+          # if both engines refuse them, the live pid-namespace check is a listed pid-namespace
+          # skip here and stays required locally. A probe timeout is a no-result failure in the
+          # harness, so this allowance cannot hide a hang.
+          AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
           VALIDATE_ARGS: ${{ needs.plan.outputs.validate_args }}
         # --keep-going: one failed step no longer aborts the independent ones, so a run names
         # every failure instead of the first and "N not launched". Steps that depend on a failed

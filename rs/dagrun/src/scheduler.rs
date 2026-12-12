@@ -4001,12 +4001,26 @@ fn run_step(ctx: StepCtx) {
     // the bash leader still self-moves into the step cgroup from the host and
     // then `exec`s the wrapper: the reported PID is the wrapper host PID.
     // A reported opt-out is the only step a requested run leaves on the host.
+    // BASH_ENV is held out of the outer environment below -- the host bash
+    // would source it before the cgroup move and the exec, host PIDs and
+    // all -- and `wrap` reintroduces it immediately before the exec, so
+    // only the inner bash sources it. The step's own value wins over the
+    // ambient one, as it would in the spawn environment; a non-UTF-8
+    // ambient value cannot be quoted into the command and is dropped
+    // rather than sourced on the host.
+    let mut namespaced = false;
     if let (true, None, Some(wrapper)) = (
         pid_namespaces,
         &step.pid_namespace_opt_out_reason,
         &pid_namespace_wrapper,
     ) {
-        base_cmd = wrapper.wrap(&base_cmd);
+        namespaced = true;
+        let bash_env = step
+            .env
+            .get("BASH_ENV")
+            .cloned()
+            .or_else(|| std::env::var("BASH_ENV").ok());
+        base_cmd = wrapper.wrap(&base_cmd, bash_env.as_deref());
     }
     // cpu.max core cap. `inner_jobs` (declared width) still keys the command's `-j` flag above;
     // the cgroup core cap falls back to the small default so an undeclared step is 1-core-boxed
@@ -4102,6 +4116,11 @@ fn run_step(ctx: StepCtx) {
     cmd.arg("-c").arg(&run_cmd);
     for (k, v) in &step.env {
         cmd.env(k, v);
+    }
+    if namespaced {
+        // Held back above and reintroduced immediately before the namespace
+        // exec; the outer host bash must never source it.
+        cmd.env_remove("BASH_ENV");
     }
     // Delegation is one-step authority, not an ambient capability. An ordinary descendant must
     // not inherit its parent's path and silently bypass the nested-run refusal.

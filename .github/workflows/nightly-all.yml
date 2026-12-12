@@ -141,6 +141,11 @@ jobs:
       # boxed validation.
       # Hosted runners also have fewer than eight CPUs, so the CPA planner's memory-cap check
       # (which needs a core budget of eight) is skipped as eight-cpu and is covered locally.
+      # Unprivileged user namespaces are likewise the runner image's to grant or refuse
+      # (kernel, sysctl and AppArmor policy), and no hosted run has proved them either way:
+      # if both engines refuse them, the live pid-namespace check is a listed pid-namespace
+      # skip here and stays required locally. A probe timeout is a no-result failure in the
+      # harness, so this allowance cannot hide a hang.
       #
       # `make validate-all` plus --keep-going: one failed step no longer aborts every independent
       # one, so a red night names all of its failures rather than the first and "131 not
@@ -148,7 +153,7 @@ jobs:
       - name: the entire portable current-toolchain contract
         env:
           BOX_FLAGS: --allow-cgroup-failure
-          AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu
+          AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
         run: python3 scripts/validate.py --groups ${{ matrix.groups }} --keep-going
 
       # Same reasoning as the per-push workflow: the gate is a completely-broken detector, so the

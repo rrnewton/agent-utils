@@ -72,8 +72,9 @@ asserts:
   diverge.
 * Opt-in ``--pid-namespaces`` agrees on its step schema and, where the host permits unprivileged
   user+pid+mount namespaces, on live guest evidence (a step behind a namespace PID 1 with its own
-  ``/proc``, beside a reported opt-out). Where both engines refuse the capability before any step,
-  that refusal parity is a pass and the live check is listed as skipped.
+  ``/proc``, beside a reported opt-out). Where both engines refuse the capability before any step
+  with the same normalized refusal detail, that parity is a pass and the live check is listed as
+  skipped; a probe timeout is a no-result failure, never a skip.
 * The remaining ``run`` comparisons pass ``--no-profile`` (no store WRITE into the harness CWD) and
   ``--no-profile-feedback`` (no store READ / hint refinement), so the base scheduling behavior under
   test stays hermetic and hint-only; feedback parity is asserted separately (above).
@@ -8473,6 +8474,41 @@ def compare_boxed_cpu_bandwidth(
             rep.ok("boxed-cpu-bandwidth")
 
 
+_PID_NAMESPACE_REFUSAL_RE = re.compile(
+    r"pid namespaces are unavailable: (.*?); no step was started and the run "
+    r"was not degraded to host processes",
+    re.DOTALL,
+)
+
+
+def _pid_namespace_refusal_detail(stderr: str) -> str | None:
+    """One engine's refusal detail, in the spelling both editions share.
+
+    Only the edition spellings of the same fact are normalized: Python
+    reports a signal death as a negative return code and an OS error as
+    ``[Errno N] text: 'path'``, Rust as ``signal N`` and
+    ``text (os error N)``. Everything else -- the probe's own stderr
+    included -- must already agree word for word.
+    """
+    match = _PID_NAMESPACE_REFUSAL_RE.search(stderr)
+    if match is None:
+        return None
+    detail = match.group(1).strip()
+    detail = re.sub(
+        r"^unshare probe exited -(\d+):", r"unshare probe exited signal \1:", detail
+    )
+    detail = re.sub(
+        r"^(unshare probe could not start): \[Errno (\d+)\] ([^:\n]+)(?:: [^\n]*)?$",
+        r"\1: os error \2: \3",
+        detail,
+    )
+    return re.sub(
+        r"^(unshare probe could not start): (.+) \(os error (\d+)\)$",
+        r"\1: os error \3: \2",
+        detail,
+    )
+
+
 def compare_pid_namespaces(py: list[str], rs: list[str], rep: Report) -> None:
     """Exercise ``run --pid-namespaces`` live, unboxed, through guest evidence.
 
@@ -8484,8 +8520,11 @@ def compare_pid_namespaces(py: list[str], rs: list[str], rep: Report) -> None:
     pids are namespace pids, and the same numbers on the host name unrelated processes.
 
     A host that refuses unprivileged namespaces is not a divergence when both engines refuse
-    before any step starts: that parity is a pass under its own label, and the live check is a
-    ``pid-namespace`` skip. A one-sided refusal, or success without guest proof, is a failure.
+    before any step starts, with the same exit status and the same refusal detail once the
+    edition spellings of a signal and an OS error are normalized: that parity is a pass under
+    its own label, and the live check is a ``pid-namespace`` skip. A probe timeout is a
+    no-result, never that skip, and a one-sided or differently worded refusal, or success
+    without guest proof, is a failure.
     """
     label = "pid-namespaces:live"
     reason = "needs the host process table"
@@ -8543,11 +8582,30 @@ def compare_pid_namespaces(py: list[str], rs: list[str], rep: Report) -> None:
             )
             for name, command in (("py", py), ("rs", rs))
         }
-        unavailable = {
-            name: outcome.returncode != 0
-            and "pid namespaces are unavailable" in outcome.stderr
+        refusal = {
+            name: (
+                _pid_namespace_refusal_detail(outcome.stderr)
+                if outcome.returncode != 0
+                else None
+            )
             for name, outcome in outcomes.items()
         }
+        if any(
+            detail is not None
+            and detail.startswith("unshare probe timed out after ")
+            and "(no result; availability unknown)" in detail
+            for detail in refusal.values()
+        ):
+            # The probe timeout the engines name a no-result stays one here:
+            # availability was never measured, so it is neither the refusal
+            # parity nor a pid-namespace skip a lane could allow.
+            rep.bad(
+                label,
+                f"unshare probe timed out (no result; availability unknown) "
+                f"py={outcomes['py']}\nrs={outcomes['rs']}",
+            )
+            return
+        unavailable = {name: detail is not None for name, detail in refusal.items()}
         evidence_files = [
             os.path.join(directory, filename)
             for directory in evidence.values()
@@ -8563,7 +8621,18 @@ def compare_pid_namespaces(py: list[str], rs: list[str], rep: Report) -> None:
                     f"{evidence_files!r}\npy={outcomes['py']}\nrs={outcomes['rs']}",
                 )
                 return
-            # The identical refusal is a real parity check. The namespace itself never ran.
+            if (
+                refusal["py"] != refusal["rs"]
+                or outcomes["py"].returncode != outcomes["rs"].returncode
+            ):
+                rep.bad(
+                    label,
+                    f"both engines refused pid namespaces differently: "
+                    f"py detail={refusal['py']!r} rs detail={refusal['rs']!r}\n"
+                    f"py={outcomes['py']}\nrs={outcomes['rs']}",
+                )
+                return
+            # The matching refusal is a real parity check. The namespace itself never ran.
             rep.ok("pid-namespaces:unavailable-refused")
             rep.skip(
                 label,

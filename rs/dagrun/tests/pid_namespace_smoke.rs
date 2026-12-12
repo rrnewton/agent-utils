@@ -141,6 +141,23 @@ fn pid_namespaces_default_off_then_namespaced_with_reported_opt_out() {
         "{journal}"
     );
 
+    // BASH_ENV is sourced only by the inner bash: appending its parent
+    // would leave a host line first if the outer bash sourced it too.
+    let startup = dir.join("startup.sh");
+    let sourced = dir.join("sourced.txt");
+    std::fs::write(
+        &startup,
+        format!("printf 'ppid=%s\\n' \"$PPID\" >> {}\n", sourced.display()),
+    )
+    .unwrap();
+    let held = serde_json::json!({"steps": [
+        {"group": "g", "job": "held", "cmd": "true", "timeout": 60,
+         "env": {"BASH_ENV": startup.to_str().unwrap()}}
+    ]});
+    let (code, text, _journal) = run(&dir, "held", &held, &["--pid-namespaces"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(std::fs::read_to_string(&sourced).unwrap(), "ppid=1\n");
+
     // Exit and signal translation through PID 1: 7 stays 7, SIGTERM is 143.
     let failing = serde_json::json!({"steps": [
         {"group": "g", "job": "seven", "cmd": "exit 7", "timeout": 60},

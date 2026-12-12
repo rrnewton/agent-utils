@@ -429,6 +429,115 @@ def test_delegated_pin_run_lists_both_live_checks_it_did_not_run(
     ]
 
 
+# ------------------------------------------------------------- pid-namespace refusals
+
+
+def _pid_namespace_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    py: tuple[int, str],
+    rs: tuple[int, str],
+) -> tuple[int, list[str], list[tuple[str, str]]]:
+    """Drive ``compare_pid_namespaces`` against fake refusals (code 0: raw stderr)."""
+
+    differential = _differential()
+
+    def outcome(code: int, detail: str) -> object:
+        stderr = (
+            detail
+            if code == 0
+            else (
+                "[scheduler] ERROR: REFUSING to run before any node starts: "
+                "--pid-namespaces was requested but pid namespaces are "
+                f"unavailable: {detail}; no step was started and the run was "
+                "not degraded to host processes\n"
+            )
+        )
+        return differential.Outcome(code, "", stderr)
+
+    outcomes = {"python": outcome(*py), "rust": outcome(*rs)}
+
+    def fake_run(cmd: list[str], *_rest: object, **_kw: object) -> object:
+        return outcomes[cmd[0]]
+
+    monkeypatch.setattr(differential, "run", fake_run)
+    report = differential.Report()
+    differential.compare_pid_namespaces(["python"], ["rust"], report)
+    return (
+        report.checks,
+        report.failures,
+        [(skip.label, skip.kind) for skip in report.skipped],
+    )
+
+
+@pytest.mark.parametrize(
+    ("py_detail", "rs_detail"),
+    [
+        (
+            "unshare probe exited 1: unshare: write failed: Operation not permitted",
+            "unshare probe exited 1: unshare: write failed: Operation not permitted",
+        ),
+        # The edition spellings of one signal death and one OS error.
+        ("unshare probe exited -9: <no stderr>", "unshare probe exited signal 9: <no stderr>"),
+        (
+            "unshare probe could not start: [Errno 13] Permission denied: '/usr/bin/unshare'",
+            "unshare probe could not start: Permission denied (os error 13)",
+        ),
+    ],
+)
+def test_a_matching_pid_namespace_refusal_is_parity_but_the_live_check_is_skipped(
+    monkeypatch: pytest.MonkeyPatch, py_detail: str, rs_detail: str
+) -> None:
+    checks, failures, skipped = _pid_namespace_verdict(
+        monkeypatch, py=(1, py_detail), rs=(1, rs_detail)
+    )
+    assert (checks, failures) == (1, [])
+    assert skipped == [("pid-namespaces:live", "pid-namespace")]
+
+
+@pytest.mark.parametrize(
+    ("py", "rs"),
+    [
+        # Differently worded refusals, and one exit status apart.
+        ((1, "unshare probe exited 1: denied here"), (1, "unshare probe exited 1: denied there")),
+        ((1, "unshare probe exited 1: denied"), (2, "unshare probe exited 1: denied")),
+        ((1, "unshare probe exited -9: x"), (1, "unshare probe exited signal 15: x")),
+        (
+            (1, "unshare probe could not start: [Errno 13] Permission denied: '/u'"),
+            (1, "unshare probe could not start: No such file or directory (os error 2)"),
+        ),
+    ],
+)
+def test_pid_namespace_refusals_that_differ_are_a_failure_not_a_skip(
+    monkeypatch: pytest.MonkeyPatch, py: tuple[int, str], rs: tuple[int, str]
+) -> None:
+    checks, failures, skipped = _pid_namespace_verdict(monkeypatch, py=py, rs=rs)
+    assert checks == 1 and len(failures) == 1 and skipped == []
+    assert "refused pid namespaces differently" in failures[0]
+
+
+@pytest.mark.parametrize(
+    ("py", "rs"),
+    [
+        (
+            (1, "unshare probe timed out after 10s (no result; availability unknown)"),
+            (1, "unshare probe timed out after 10s (no result; availability unknown)"),
+        ),
+        (
+            (1, "unshare probe timed out after 10s (no result; availability unknown)"),
+            (1, "unshare probe exited 1: denied"),
+        ),
+        ((0, ""), (1, "unshare probe timed out after 10s (no result; availability unknown)")),
+    ],
+)
+def test_a_pid_namespace_probe_timeout_stays_a_no_result(
+    monkeypatch: pytest.MonkeyPatch, py: tuple[int, str], rs: tuple[int, str]
+) -> None:
+    checks, failures, skipped = _pid_namespace_verdict(monkeypatch, py=py, rs=rs)
+    assert checks == 1 and len(failures) == 1 and skipped == []
+    assert "no result; availability unknown" in failures[0]
+
+
 # ------------------------------------------------------------------ boxed jobs-env legs
 
 
@@ -1921,7 +2030,9 @@ def test_each_validation_lane_states_its_coverage_policy() -> None:
 
 
 def test_hosted_lanes_that_cannot_box_declare_themselves_partial() -> None:
-    """Hosted runners cannot box and have fewer than eight CPUs; they declare exactly that."""
+    """Hosted runners cannot box, have fewer than eight CPUs, and may refuse
+    unprivileged user namespaces; they declare exactly that, and the local
+    nodes above keep every one of those kinds required."""
 
     workflows = REPO_ROOT / ".github" / "workflows"
     for name in ("cross-dagrun.yml", "nightly-all.yml"):
@@ -1932,7 +2043,7 @@ def test_hosted_lanes_that_cannot_box_declare_themselves_partial() -> None:
             for line in text.splitlines()
             if line.strip().startswith("AGENT_UTILS_CROSS_ALLOW_SKIP:")
         ]
-        assert allowances == ["boxing,eight-cpu"], name
+        assert allowances == ["boxing,eight-cpu,pid-namespace"], name
 
 
 def test_the_memory_cap_node_gets_fewer_than_eight_cores_only_from_explicit_inputs(

@@ -37,6 +37,7 @@ from dagrun.pid_namespace import (
     CANCELLATION_GRACE_S,
     PidNamespaceUnavailable,
     PidNamespaceWrapper,
+    _unshare_on_path,
     preflight_pid_namespaces,
 )
 from dagrun.protocols import RunResult
@@ -247,6 +248,7 @@ def test_wrapper_argv_exact_and_shell_quoted() -> None:
         "slave",
         "--",
         "/usr/bin/python3",
+        "-I",
         "/pkg/pid_namespace_init.py",
         "--cancellation-grace-seconds",
         f"{REAP_TERM_GRACE_S + 2.0:g}",
@@ -256,6 +258,17 @@ def test_wrapper_argv_exact_and_shell_quoted() -> None:
         cmd,
     ]
     assert shlex.split(wrapper.wrap(cmd)) == ["exec", *wrapper.argv(cmd)]
+    # A held-back BASH_ENV comes back quoted, immediately before the exec,
+    # never as shell syntax of its own.
+    bash_env = "/tmp/a b/$(danger)'quoted"
+    wrapped = wrapper.wrap(cmd, bash_env=bash_env)
+    assert shlex.split(wrapped) == [
+        "export",
+        f"BASH_ENV={bash_env}",
+        "exec",
+        *wrapper.argv(cmd),
+    ]
+    assert wrapped.index("export BASH_ENV=") < wrapped.index("\nexec ")
 
 
 # --- preflight refusals (fakes) -------------------------------------------
@@ -317,6 +330,29 @@ def test_preflight_missing_unshare(
     with pytest.raises(PidNamespaceUnavailable) as raised:
         preflight_pid_namespaces(Lane.UNCONTAINED, unshare=str(tmp_path / "absent"))
     assert raised.value.detail.startswith("unshare probe could not start: ")
+
+
+def test_unshare_path_empty_entries_never_mean_the_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd, tools = tmp_path / "cwd", tmp_path / "tools"
+    cwd.mkdir()
+    tools.mkdir()
+    for directory in (cwd, tools):
+        fake = directory / "unshare"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATH", ":")
+    assert _unshare_on_path() is None
+    monkeypatch.setenv("PATH", f"::{tools}:")
+    assert _unshare_on_path() == str(tools / "unshare")
+    # Unset is the one case that gets the platform default, never the cwd.
+    monkeypatch.delenv("PATH")
+    found = _unshare_on_path()
+    assert found != str(cwd / "unshare")
+    if found is not None:
+        assert Path(found).is_absolute()
 
 
 def test_preflight_capability_flag_is_load_bearing(tmp_path: Path) -> None:
@@ -491,6 +527,80 @@ def test_confinement_opt_out_and_reporting(
     host_start = _record(log_dir, "step_start", "g.host")
     assert host_start["pid_namespace"] == "host-opt-out"
     assert host_start["pid_namespace_opt_out_reason"] == "needs host pids"
+
+
+def test_bash_env_is_sourced_only_inside_the_namespace(
+    live_wrapper: PidNamespaceWrapper,
+    sentinel: tuple[int, Path],
+    tmp_path: Path,
+    log_dir: Path,
+) -> None:
+    """Step ``BASH_ENV`` must not run in the outer host bash before the exec.
+
+    The startup file itself decides where it ran, by pid-namespace inode:
+    on the host it only leaves the sentinel file this test forbids, and it
+    signals the test's own sentinel only after proving the namespace (PID 1
+    as parent, the sentinel absent from its ``/proc``). Appending makes a
+    second, outer sourcing visible as a second line wherever it landed.
+    """
+    sentinel_pid, signalled = sentinel
+    if sentinel_pid <= 2:
+        pytest.skip(f"sentinel host pid {sentinel_pid} is not distinguishable")
+    host_inode = os.stat("/proc/self/ns/pid").st_ino
+    host_file, inside_file = tmp_path / "host-sentinel", tmp_path / "inside"
+    startup = _script(
+        tmp_path,
+        "startup.sh",
+        "ns=$(stat -Lc %i /proc/self/ns/pid)\n"
+        f'if [ "$ns" = {host_inode} ]; then\n'
+        f"  printf 'host ppid=%s\\n' \"$PPID\" >> {shlex.quote(str(host_file))}\n"
+        f'elif [ "$PPID" = 1 ] && [ ! -e /proc/{sentinel_pid} ]; then\n'
+        f"  if kill -TERM {sentinel_pid} 2>/dev/null; then verdict=delivered; "
+        "else verdict=refused; fi\n"
+        "  printf 'ns=%s ppid=%s verdict=%s\\n' \"$ns\" \"$PPID\" \"$verdict\" "
+        f">> {shlex.quote(str(inside_file))}\n"
+        "else\n"
+        "  printf 'unproven ns=%s ppid=%s\\n' \"$ns\" \"$PPID\" "
+        f">> {shlex.quote(str(inside_file))}\n"
+        "fi\n",
+    )
+    step = Step(
+        "g", "confined", "", "true", timeout=60, env={"BASH_ENV": str(startup)}
+    )
+    assert _run(DagConfig(steps=(step,))).ok
+    assert not host_file.exists(), "BASH_ENV ran in the outer host bash"
+    lines = inside_file.read_text().splitlines()
+    assert len(lines) == 1, lines
+    facts = dict(item.split("=", 1) for item in lines[0].split())
+    assert facts["ppid"] == "1" and facts["verdict"] == "refused"
+    assert int(facts["ns"]) != host_inode
+    assert not signalled.exists(), "the sentinel was signalled from BASH_ENV"
+
+
+def test_step_python_environment_cannot_break_pid_one(
+    live_wrapper: PidNamespaceWrapper, tmp_path: Path, log_dir: Path
+) -> None:
+    """PID 1 runs isolated (``-I``): a step's ``PYTHONHOME``/``PYTHONPATH``
+    neither breaks nor customizes it, and still reaches the step itself."""
+    marker = tmp_path / "sitecustomize-ran"
+    _script(
+        tmp_path,
+        "sitecustomize.py",
+        f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n",
+    )
+    out = tmp_path / "inside"
+    step = Step(
+        "g",
+        "confined",
+        "",
+        "printf 'ppid=%s pythonhome=%s\\n' \"$PPID\" \"$PYTHONHOME\" "
+        f"> {shlex.quote(str(out))}",
+        timeout=60,
+        env={"PYTHONHOME": "/nonexistent-dagrun", "PYTHONPATH": str(tmp_path)},
+    )
+    assert _run(DagConfig(steps=(step,))).ok
+    assert out.read_text() == "ppid=1 pythonhome=/nonexistent-dagrun\n"
+    assert not marker.exists(), "the step PYTHONPATH customized PID 1"
 
 
 def test_host_default_console_and_journal(

@@ -242,9 +242,12 @@ The opt-in pid-namespace check runs unboxed, because the namespace wrapper
 is independent of cgroup boxing. The namespaced guest records its parent,
 its own pid, and what its `/proc` says, beside a reported opt-out step, so
 success without guest proof is a failure. When a host refuses unprivileged
-namespaces and both editions refuse before any step starts, the identical
-refusal counts as a pass and the live check is listed as skipped
-(`pid-namespace`); a one-sided refusal is a failure.
+namespaces and both editions refuse before any step starts, with the same
+exit status and the same refusal detail once the edition spellings of a
+signal and an OS error are normalized, that refusal counts as a pass and
+the live check is listed as skipped (`pid-namespace`); a one-sided or
+differently worded refusal is a failure, and a probe timeout stays the
+no-result the engines name it, never a skip.
 
 ## Skipped checks and partial runs
 
@@ -282,7 +285,7 @@ kind: eight-cpu 1, multi-cpu 2)`. An unknown kind is refused.
 | `make cross`, invoked by hand | full: every skip fails. No workflow or scheduled job runs it ([agent-utils issue 165](https://github.com/rrnewton/agent-utils/issues/165)) |
 | validation nodes `cross.dagrun.differential` and `cross.dagrun.cpuset-differential` | partial for `delegated-live-scope` only; boxing stays required |
 | validation node `cross.dagrun.live-scope` | full: it runs, with `--only-kind delegated-live-scope`, exactly the seven live-scope checks the two nodes above skip, outside their delegated cgroup, and allows no skip. `scripts/validate.py` counts a delegated node's `delegated-live-scope` skip as measured only when this node's record of the same run lists that check as passed, so a full validation with every step green ends `OK` (#2388) |
-| hosted repository CI and the nightly full run | additionally partial for `boxing`, because hosted runners run the graph with `--allow-cgroup-failure`, and for `eight-cpu`, because hosted runners have fewer than eight CPUs |
+| hosted repository CI and the nightly full run | additionally partial for `boxing`, because hosted runners run the graph with `--allow-cgroup-failure`, for `eight-cpu`, because hosted runners have fewer than eight CPUs, and for `pid-namespace`, because unprivileged user namespaces are the runner image's to grant or refuse |
 
 The CPA memory-cap check needs a core budget of eight inside the
 `cross.dagrun.differential` node. The node asks for eight
@@ -298,14 +301,16 @@ the local validate run, fails `INCOMPLETE` until the caller declares
 rather than fixed at eight, because dagrun refuses a fixed width above the
 run's `--max-cpus`, and four-core hosted runners must still run it.
 
-No lane in the table above allows `pid-namespace`. On a host that refuses
-unprivileged namespaces the
-`cross.dagrun.differential` node therefore lists the live check as skipped
-and fails `INCOMPLETE`, hosted CI included, until a caller declares
-`AGENT_UTILS_CROSS_ALLOW_SKIP=pid-namespace` or a lane is deliberately
-changed to allow it. That is the honest default: an allowance written before
-any lane was seen to need one would turn a missing capability into a green
-run nobody chose.
+Only the hosted lanes allow `pid-namespace`. Unprivileged user namespaces
+depend on the runner image's kernel, sysctl and AppArmor policy, and no
+hosted run has proved them either way, so a hosted lane that required the
+live check would go red or green on image policy alone; there, both engines
+refusing is a listed skip. Locally the kind stays required: on a host that
+refuses unprivileged namespaces the `cross.dagrun.differential` node lists
+the live check as skipped and fails `INCOMPLETE` until a caller declares
+`AGENT_UTILS_CROSS_ALLOW_SKIP=pid-namespace`. The allowance covers only the
+matching refusal — a probe timeout is a no-result failure on every lane, so
+it cannot hide a hang.
 
 A boxed check counts only when both engines print `cgroup boxing ACTIVE`, which
 they do exactly when they have set up per-step cgroups. When the outer scheduler

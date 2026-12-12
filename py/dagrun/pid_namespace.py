@@ -125,6 +125,12 @@ class PidNamespaceWrapper:
             "slave",
             "--",
             self.python,
+            # Isolated: PID 1 must not depend on the step's Python
+            # environment, which preflight (ambient only) never saw. A
+            # step PYTHONHOME would break the interpreter outright and a
+            # PYTHONPATH could customize it; -I ignores both here while
+            # leaving them in the environment the step itself inherits.
+            "-I",
             self.init_path,
             "--cancellation-grace-seconds",
             f"{CANCELLATION_GRACE_S:g}",
@@ -134,19 +140,51 @@ class PidNamespaceWrapper:
             base_cmd,
         ]
 
-    def wrap(self, base_cmd: str) -> str:
+    def wrap(self, base_cmd: str, *, bash_env: str | None = None) -> str:
         """``base_cmd`` as a shell command that ``exec``\\ s the wrapper.
 
         ``exec`` keeps the spawned pid the wrapper (unshare parent) host
         pid. Every argv element is shell-quoted, the command included, so
         no step text becomes wrapper syntax.
+
+        ``bash_env`` is the ``BASH_ENV`` the caller held out of the outer
+        bash's environment, reintroduced quoted immediately before the
+        ``exec`` so only the inner bash sources it. Both shells are
+        non-interactive ``bash -c``, and ``BASH_ENV`` is the one file such
+        a bash sources at startup: ``ENV`` needs an interactive POSIX
+        shell, ``ZDOTDIR`` is zsh's, and POSIX mode suppresses
+        ``BASH_ENV`` itself. Quoting keeps a value holding expansions
+        literal until the inner bash expands it, as bash would anyway.
         """
-        return "exec " + " ".join(shlex.quote(part) for part in self.argv(base_cmd))
+        command = "exec " + " ".join(shlex.quote(part) for part in self.argv(base_cmd))
+        if bash_env is None:
+            return command
+        return f"export BASH_ENV={shlex.quote(bash_env)}\n{command}"
+
+
+def _unshare_on_path() -> str | None:
+    """``unshare`` from ``PATH``, the platform default only when it is unset.
+
+    The same default ``shutil.which`` would use (``confstr(CS_PATH)``,
+    then ``os.defpath``), but empty entries are skipped rather than read
+    as the current directory: the wrapper binary must never be whatever
+    a checkout happens to hold. A ``PATH`` set empty finds nothing.
+    """
+    raw = os.environ.get("PATH")
+    if raw is None:
+        try:
+            raw = os.confstr("CS_PATH") or os.defpath
+        except (AttributeError, OSError, ValueError):
+            raw = os.defpath
+    entries = [entry for entry in raw.split(os.pathsep) if entry]
+    if not entries:
+        return None
+    return shutil.which("unshare", path=os.pathsep.join(entries))
 
 
 def _resolved_wrapper(unshare: str | None) -> PidNamespaceWrapper:
     if unshare is None:
-        found = shutil.which("unshare")
+        found = _unshare_on_path()
         if found is None:
             raise PidNamespaceUnavailable("unshare was not found on PATH")
         unshare = found
