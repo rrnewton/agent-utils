@@ -4,6 +4,23 @@
 //! that refuses a small set of command forms agents reach for by accident:
 //! process substitution, `/dev/` device paths (including discarding stderr
 //! to a device), a filler `| head -0`, and Read/Write/Edit under `/dev/`.
+//! The object form may also name `protected_roots` (and `allowed_roots`)
+//! (#2999): an ordinary recursive walk (`grep -r`, `rg`, `ugrep -r`,
+//! `find`/`bfs`, `du`) rooted at, above or unallowed under a protected
+//! root is refused too. Roots are explicit absolute paths only -- no
+//! filesystem-root or home default, so a fleet that wants those spells
+//! them -- and the lane's own folder, embedded at render time from the
+//! registered working directory (never the ambient hook cwd), is exempt
+//! only under the same per-protected-root precedence as an allowed root.
+//! That case is the same final bound, not a tool grammar: literal roots
+//! in the ordinary forms, judged lexically against the hook cwd after a
+//! metadata check that the root is a directory; a `cd` earlier in the
+//! command, dynamic, glob, `~`, variables, `du --files0-from`, GNU
+//! long-option abbreviations, unknown options taking a value, aliases,
+//! scripts, symlinks' targets and other spellings of one tree are named
+//! residuals, no traversal-depth or prune form is a pass, and a
+//! redirected-stdin `rg` with no path in an unallowed cwd can refuse
+//! (an explicit `-` says stdin plainly).
 //! Merging stderr with `2>&1` is the mandated form and is never refused.
 //!
 //! This is an accident guard, not a security boundary. The Bash scan is
@@ -59,6 +76,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::lean::{shell_quote, Decision};
@@ -74,6 +92,123 @@ const MAX_DEPTH: usize = 16;
 /// Bracket/quote lookahead recursion bound, likewise fail-closed:
 /// alternating `${$(...` recurses once per opener in `matching`.
 const MAX_BRACKETS: usize = 64;
+/// Most roots one profile may name per list (#2999): the hook command
+/// carries them, so an unbounded list is an unbounded settings file.
+const MAX_ROOTS: usize = 64;
+
+/// One profile's `command_guard` setting (#2994/#2999). Both lists empty
+/// is the plain `true` guard; `protected_roots` adds the recursive-walk
+/// case, with `allowed_roots` its configured exemptions.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub(crate) struct GuardPolicy {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) protected_roots: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) allowed_roots: Vec<String>,
+}
+
+/// Parse a profile's `command_guard` value: absent, `null` or `false`
+/// is off, `true` is the guard alone, and an object may set
+/// `protected_roots` and `allowed_roots`, absolute paths the fleet
+/// spells itself (#2999; no root or home default is derived).
+pub(crate) fn policy_from_value(
+    value: Option<&Value>,
+    label: &str,
+) -> Result<Option<GuardPolicy>, String> {
+    let object = match value {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => return Ok(Some(GuardPolicy::default())),
+        Some(Value::Object(object)) => object,
+        Some(_) => {
+            return Err(format!(
+                "{label} command_guard must be true, false, or an object"
+            ))
+        }
+    };
+    let mut policy = GuardPolicy::default();
+    for (key, item) in object {
+        let list = match key.as_str() {
+            "protected_roots" => &mut policy.protected_roots,
+            "allowed_roots" => &mut policy.allowed_roots,
+            _ => {
+                return Err(format!(
+                    "{label} command_guard has unknown key {key:?}; use protected_roots \
+                     and/or allowed_roots"
+                ))
+            }
+        };
+        let items = item.as_array().ok_or_else(|| {
+            format!("{label} command_guard.{key} must be an array of absolute paths")
+        })?;
+        if items.len() > MAX_ROOTS {
+            return Err(format!(
+                "{label} command_guard.{key} lists more than {MAX_ROOTS} roots"
+            ));
+        }
+        for item in items {
+            let path = item
+                .as_str()
+                .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
+                .ok_or_else(|| {
+                    format!("{label} command_guard.{key} entries must be absolute paths")
+                })?;
+            if list.iter().any(|existing| existing == path) {
+                return Err(format!("{label} command_guard.{key} names {path:?} twice"));
+            }
+            list.push(path.to_owned());
+        }
+    }
+    if policy.protected_roots.is_empty() && !policy.allowed_roots.is_empty() {
+        return Err(format!(
+            "{label} command_guard.allowed_roots needs protected_roots: an allowed \
+             root exempts a walk only from a protected one"
+        ));
+    }
+    Ok(Some(policy))
+}
+
+/// The roots one hook call judges walks against (#2999), normalised to
+/// lexical path parts: the configured lists, the lane's own folder as
+/// one more exemption, and the hook input's cwd once `decide` reads it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Roots {
+    protected: Vec<Vec<String>>,
+    exempt: Vec<Vec<String>>,
+    cwd: Option<Vec<String>>,
+}
+
+impl Roots {
+    pub(crate) fn new(protected: &[String], allowed: &[String], own: Option<&str>) -> Self {
+        Self {
+            protected: protected.iter().map(|path| path_parts(path)).collect(),
+            exempt: allowed
+                .iter()
+                .map(String::as_str)
+                .chain(own)
+                .filter(|path| path.starts_with('/'))
+                .map(path_parts)
+                .collect(),
+            cwd: None,
+        }
+    }
+}
+
+/// An absolute path's lexical parts, `.`, `..` and repeated separators
+/// resolved. Symlinks are not followed, so another spelling of one
+/// tree is a named residual (#2999).
+fn path_parts(path: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part.to_owned()),
+        }
+    }
+    parts
+}
 
 /// Where guard-only rendered settings live. A launch that is also
 /// coordinator-lean keeps the lean file and puts both hooks in it.
@@ -84,9 +219,19 @@ pub(crate) fn settings_path(registry: &Path, agent: &str) -> PathBuf {
 }
 
 /// The PreToolUse settings the guard adds. The command ends in
-/// `|| exit 2`, so a hook that cannot run blocks the call.
-pub(crate) fn guard_settings(agentctl: &Path, registry: &Path, agent: &str) -> Value {
-    let words = [
+/// `|| exit 2`, so a hook that cannot run blocks the call. Configured
+/// roots and the lane's own folder -- the registered working directory
+/// at render time, never an ambient cwd a walk could move (#2999) --
+/// ride in the command, as the lean policy's lanes do; the plain guard
+/// renders exactly the command it always did.
+pub(crate) fn guard_settings(
+    agentctl: &Path,
+    registry: &Path,
+    agent: &str,
+    policy: &GuardPolicy,
+    own_folder: &Path,
+) -> Value {
+    let mut words = vec![
         agentctl.display().to_string(),
         "--registry".to_owned(),
         registry.display().to_string(),
@@ -94,6 +239,19 @@ pub(crate) fn guard_settings(agentctl: &Path, registry: &Path, agent: &str) -> V
         "--agent".to_owned(),
         agent.to_owned(),
     ];
+    if !policy.protected_roots.is_empty() {
+        for (flag, roots) in [
+            ("--protected-root", &policy.protected_roots),
+            ("--allowed-root", &policy.allowed_roots),
+        ] {
+            for root in roots {
+                words.push(flag.to_owned());
+                words.push(root.clone());
+            }
+        }
+        words.push("--own-folder".to_owned());
+        words.push(own_folder.display().to_string());
+    }
     let quoted: Vec<String> = words.iter().map(String::as_str).map(shell_quote).collect();
     json!({
         "hooks": {"PreToolUse": [{
@@ -115,6 +273,7 @@ enum Rule {
     DeviceFile,
     TooDeep,
     UndecodableDelimiter,
+    RecursiveRoot,
 }
 
 impl Rule {
@@ -156,6 +315,14 @@ impl Rule {
                 "Use a plain delimiter, or write its non-ASCII text literally or as one \
                  valid UTF-8 ANSI-C fragment",
             ),
+            Self::RecursiveRoot => (
+                "a recursive walk (grep -r, rg, ugrep -r, find/bfs or du) rooted at, above, \
+                 or unallowed under a configured protected root is refused (a depth limit \
+                 or prune is no pass, and a relative or default root with no usable cwd \
+                 refuses rather than passing unjudged)",
+                "Root the walk at your lane's own folder or a configured allowed root, \
+                 name the one subtree or file you need, or read stdin with an explicit -",
+            ),
         };
         let report = match coordinator {
             Some(name) => format!(
@@ -172,7 +339,11 @@ impl Rule {
 
 /// Decide one PreToolUse call. `coordinator` is the lane coordinator's name
 /// when the registry records one, for a false-positive report.
-pub(crate) fn decide(input: &Value, coordinator: Option<&str>) -> Result<Decision, String> {
+pub(crate) fn decide(
+    input: &Value,
+    coordinator: Option<&str>,
+    roots: &Roots,
+) -> Result<Decision, String> {
     let tool = input["tool_name"]
         .as_str()
         .ok_or("the hook input has no tool_name")?;
@@ -181,7 +352,12 @@ pub(crate) fn decide(input: &Value, coordinator: Option<&str>) -> Result<Decisio
             let command = input["tool_input"]["command"]
                 .as_str()
                 .ok_or("the Bash call has no command")?;
-            scan(command, 0)
+            let mut roots = roots.clone();
+            roots.cwd = input["cwd"]
+                .as_str()
+                .filter(|cwd| cwd.starts_with('/'))
+                .map(path_parts);
+            scan(command, 0, &roots)
         }
         "Read" | "Write" | "Edit" => {
             let path = input["tool_input"]["file_path"]
@@ -459,10 +635,11 @@ struct Scanner {
     /// Reading a heredoc delimiter: Bash expands nothing there, so an
     /// expansion or backtick is literal delimiter text, not a run.
     literal: bool,
+    roots: Roots,
 }
 
 impl Scanner {
-    fn new(text: &str, depth: usize) -> Self {
+    fn new(text: &str, depth: usize, roots: &Roots) -> Self {
         let chars: Vec<char> = text.chars().collect();
         let lookahead = chars.len().saturating_mul(16).saturating_add(1024);
         Self {
@@ -473,6 +650,7 @@ impl Scanner {
             lookahead,
             brackets: 0,
             literal: false,
+            roots: roots.clone(),
         }
     }
 
@@ -486,32 +664,32 @@ impl Scanner {
     }
 }
 
-fn scan(command: &str, depth: usize) -> Option<Rule> {
-    scan_piped(command, depth, false)
+fn scan(command: &str, depth: usize, roots: &Roots) -> Option<Rule> {
+    scan_piped(command, depth, false, roots)
 }
 
 /// Scan a command whose stdin is a pipe when `piped`: a nested shell or
 /// an `env -S` string after a pipe inherits it, so its `head -0` is the
 /// same filler as a direct one (#2994).
-fn scan_piped(command: &str, depth: usize, piped: bool) -> Option<Rule> {
+fn scan_piped(command: &str, depth: usize, piped: bool, roots: &Roots) -> Option<Rule> {
     if depth > MAX_DEPTH {
         return Some(Rule::TooDeep);
     }
-    let mut scanner = Scanner::new(command, depth);
+    let mut scanner = Scanner::new(command, depth, roots);
     let tokens = scanner.tokenize();
     scanner
         .rule
-        .or_else(|| segments_rule(&tokens, depth, piped))
+        .or_else(|| segments_rule(&tokens, depth, piped, roots))
 }
 
 /// Scan only the substitutions in `text`: an unquoted heredoc body, a
 /// here-string's expansion, arithmetic, or a parameter expansion, where
 /// the surrounding text is data or arithmetic rather than commands.
-fn scan_substitutions(text: &str, depth: usize) -> Option<Rule> {
+fn scan_substitutions(text: &str, depth: usize, roots: &Roots) -> Option<Rule> {
     if depth > MAX_DEPTH {
         return Some(Rule::TooDeep);
     }
-    let mut scanner = Scanner::new(text, depth);
+    let mut scanner = Scanner::new(text, depth, roots);
     while scanner.position < scanner.chars.len() && scanner.rule.is_none() {
         match scanner.chars[scanner.position] {
             '\\' => scanner.position += 2,
@@ -970,9 +1148,9 @@ impl Scanner {
         let inner = self.text(start + 2, inner_end);
         self.position = end;
         let rule = if open == '(' && !arithmetic {
-            scan(&inner, self.depth + 1)
+            scan(&inner, self.depth + 1, &self.roots)
         } else {
-            scan_substitutions(&inner, self.depth + 1)
+            scan_substitutions(&inner, self.depth + 1, &self.roots)
         };
         self.note(rule);
     }
@@ -990,7 +1168,7 @@ impl Scanner {
             .replace("\\`", "`")
             .replace("\\$", "$");
         self.position = end;
-        self.note(scan(&inner, self.depth + 1));
+        self.note(scan(&inner, self.depth + 1, &self.roots));
     }
 
     fn single_quoted(&mut self, word: &mut Word, ansi: bool) {
@@ -1097,7 +1275,7 @@ impl Scanner {
         word.push(']', true);
         word.push_str(&operator, true);
         self.position = end + suffix;
-        self.note(scan_substitutions(&inner, self.depth + 1));
+        self.note(scan_substitutions(&inner, self.depth + 1, &self.roots));
         true
     }
 
@@ -1242,7 +1420,7 @@ impl Scanner {
             end
         };
         let inner = self.text(open + 1, inner_end);
-        let mut scanner = Scanner::new(&inner, self.depth + 1);
+        let mut scanner = Scanner::new(&inner, self.depth + 1, &self.roots);
         let inner_tokens = scanner.tokenize();
         self.note(scanner.rule);
         let mut negation = Word {
@@ -1414,7 +1592,7 @@ impl Scanner {
                 body.push('\n');
             }
             if !heredoc.quoted {
-                self.note(scan_substitutions(&body, self.depth + 1));
+                self.note(scan_substitutions(&body, self.depth + 1, &self.roots));
             }
         }
     }
@@ -1630,7 +1808,7 @@ impl Scanner {
                         Some(end) => {
                             let inner = self.text(self.position + 2, end - 2);
                             self.position = end;
-                            self.note(scan_substitutions(&inner, self.depth + 1));
+                            self.note(scan_substitutions(&inner, self.depth + 1, &self.roots));
                             command_position = false;
                             arithmetic_ok = false;
                             body_ok = false;
@@ -2458,8 +2636,8 @@ fn env_expansion(chars: &[char], index: &mut usize, word: &mut Word) -> Option<(
 /// assignment or a `-` is the command's name, never an option, and
 /// `-0` with a command is an error that runs nothing. An option this
 /// does not know is read as a flag, as for the other wrappers.
-fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule> {
-    env_arguments(arguments, after_pipe, depth, false, false)
+fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize, roots: &Roots) -> Option<Rule> {
+    env_arguments(arguments, after_pipe, depth, false, false, roots)
 }
 
 fn env_arguments(
@@ -2468,6 +2646,7 @@ fn env_arguments(
     depth: usize,
     mut null: bool,
     mut split_device: bool,
+    roots: &Roots,
 ) -> Option<Rule> {
     if depth > MAX_DEPTH {
         return Some(Rule::TooDeep);
@@ -2524,7 +2703,7 @@ fn env_arguments(
                     .map(|word| (*word).clone()),
             );
             let split: Vec<&Word> = split.iter().collect();
-            return env_arguments(&split, after_pipe, depth + 1, null, split_device);
+            return env_arguments(&split, after_pipe, depth + 1, null, split_device, roots);
         }
         if text == "--" {
             index += 1;
@@ -2590,12 +2769,327 @@ fn env_arguments(
     if split_device {
         return Some(Rule::DevicePath);
     }
-    (!rest.is_empty()).then(|| segment_rule(rest, after_pipe, depth + 1))?
+    (!rest.is_empty()).then(|| segment_rule(rest, after_pipe, depth + 1, roots))?
+}
+
+/// A word that is one literal path (#2999): no expansion placeholder,
+/// no unquoted glob, brace, variable or leading `~`, no inexact ANSI-C.
+/// A quoted path is a path all the same; anything else is a residual.
+fn literal_path(word: &Word) -> bool {
+    !word.undecodable
+        && !word.text.contains('\u{1}')
+        && !word.text.is_empty()
+        && word
+            .text
+            .chars()
+            .zip(&word.plain)
+            .enumerate()
+            .all(|(at, (c, plain))| !plain || !("*?[{$\u{60}".contains(c) || (at == 0 && c == '~')))
+}
+
+/// Whether `path` is at or under `root`, by lexical parts.
+fn at_or_under(path: &[String], root: &[String]) -> bool {
+    path.len() >= root.len() && path[..root.len()] == root[..]
+}
+
+/// Judge walk roots (#2999): `None` is a tool's default cwd root. Per
+/// protected root, so precedence cannot be had by accident: a walk
+/// properly above one refuses however allowed or own it is, and a walk
+/// at or under one passes only when an exemption is itself at or under
+/// that protected root and the walk is at or under it. Only an existing
+/// directory is a walk (metadata alone; a file, a missing root and
+/// anything else pass), a dynamic root is a residual, and a relative
+/// or default root with no usable cwd refuses unjudged.
+fn judge_roots(roots: &Roots, walks: &[Option<&Word>]) -> Option<Rule> {
+    for walk in walks {
+        let path = match walk {
+            None => match &roots.cwd {
+                Some(cwd) => cwd.clone(),
+                None => return Some(Rule::RecursiveRoot),
+            },
+            Some(word) if !literal_path(word) => continue,
+            Some(word) if word.text.starts_with('/') => path_parts(&word.text),
+            Some(word) => match &roots.cwd {
+                Some(cwd) => path_parts(&format!("/{}/{}", cwd.join("/"), word.text)),
+                None => return Some(Rule::RecursiveRoot),
+            },
+        };
+        if !std::fs::metadata(format!("/{}", path.join("/")))
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            continue;
+        }
+        let refused = roots.protected.iter().any(|protected| {
+            (at_or_under(protected, &path) && protected != &path)
+                || (at_or_under(&path, protected)
+                    && !roots
+                        .exempt
+                        .iter()
+                        .any(|exempt| at_or_under(exempt, protected) && at_or_under(&path, exempt)))
+        });
+        if refused {
+            return Some(Rule::RecursiveRoot);
+        }
+    }
+    None
+}
+
+/// One walker's options in order, as (name, value) with a short option
+/// one letter and a long one its `--name`, and its positionals (#2999).
+/// Only the ordinary grammar: a known value option takes an attached,
+/// `=` or following value, `--` ends options, and an unknown option is
+/// a flag -- so a value an unknown option takes, and a GNU long-option
+/// abbreviation, are residuals rather than another grammar layer.
+/// Options may follow positionals, as these tools take them.
+fn walker_options<'a>(
+    arguments: &[&'a Word],
+    short_values: &str,
+    long_values: &[&str],
+) -> (Vec<(String, Option<String>)>, Vec<&'a Word>) {
+    let mut options = Vec::new();
+    let mut positionals = Vec::new();
+    let mut index = 0;
+    let mut ended = false;
+    while index < arguments.len() {
+        let word = arguments[index];
+        index += 1;
+        let text = word.text.as_str();
+        if ended || text == "-" || !text.starts_with('-') || text.is_empty() {
+            positionals.push(word);
+            continue;
+        }
+        if text == "--" {
+            ended = true;
+            continue;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (long, None),
+            };
+            let value = if attached.is_none() && long_values.contains(&name) {
+                let value = arguments.get(index).map(|word| word.text.clone());
+                index += usize::from(value.is_some());
+                value
+            } else {
+                attached
+            };
+            options.push((format!("--{name}"), value));
+            continue;
+        }
+        let short = &text[1..];
+        for (at, option) in short.char_indices() {
+            if short_values.contains(option) {
+                let rest = &short[at + option.len_utf8()..];
+                let value = if rest.is_empty() {
+                    let value = arguments.get(index).map(|word| word.text.clone());
+                    index += usize::from(value.is_some());
+                    value
+                } else {
+                    Some(rest.strip_prefix('=').unwrap_or(rest).to_owned())
+                };
+                options.push((option.to_string(), value));
+                break;
+            }
+            options.push((option.to_string(), None));
+        }
+    }
+    (options, positionals)
+}
+
+/// A search walker (`grep`/`ugrep`/`rg` and the grep spellings) or `du`
+/// against the configured roots (#2999), ordinary forms only. A pattern
+/// and a known option's value are not roots (`-e`/`-f` move the pattern,
+/// `rg --files` has none); no depth, prune, exclude or ignore form is a
+/// pass; an explicit `-` is stdin for a search and a literal name for
+/// `du`; a missing root is the cwd, except that `rg` searching a pipe
+/// (and a piped `ugrep`) reads stdin instead. `du --files0-from` takes
+/// roots this scan does not read, a named residual with no default root
+/// judged in its place.
+fn walker_rule(tool: &str, arguments: &[&Word], after_pipe: bool, roots: &Roots) -> Option<Rule> {
+    if roots.protected.is_empty() {
+        return None;
+    }
+    // Common value options, checked against the real grep, du and rg
+    // help; ugrep shares grep's ordinary forms. An optional value
+    // (`grep --color`, `du --time`) consumes no following word.
+    let (short_values, long_values): (&str, &[&str]) = match tool {
+        "rg" => (
+            "efEmjgdtTABCMr",
+            &[
+                "regexp",
+                "file",
+                "pre",
+                "pre-glob",
+                "dfa-size-limit",
+                "encoding",
+                "engine",
+                "max-count",
+                "regex-size-limit",
+                "threads",
+                "glob",
+                "iglob",
+                "ignore-file",
+                "max-depth",
+                "maxdepth",
+                "max-filesize",
+                "type",
+                "type-not",
+                "type-add",
+                "type-clear",
+                "after-context",
+                "before-context",
+                "color",
+                "colors",
+                "context",
+                "context-separator",
+                "field-context-separator",
+                "field-match-separator",
+                "hostname-bin",
+                "hyperlink-format",
+                "max-columns",
+                "path-separator",
+                "replace",
+                "sort",
+                "sortr",
+                "generate",
+            ],
+        ),
+        "du" => (
+            "BdtX",
+            &[
+                "block-size",
+                "max-depth",
+                "threshold",
+                "exclude-from",
+                "exclude",
+                "time-style",
+                "files0-from",
+            ],
+        ),
+        _ => (
+            "efmABCdD",
+            &[
+                "regexp",
+                "file",
+                "max-count",
+                "label",
+                "binary-files",
+                "directories",
+                "devices",
+                "include",
+                "exclude",
+                "exclude-from",
+                "exclude-dir",
+                "before-context",
+                "after-context",
+                "context",
+                "group-separator",
+                "depth",
+                "max-depth",
+                "glob",
+                "ignore-file",
+            ],
+        ),
+    };
+    let (options, positionals) = walker_options(arguments, short_values, long_values);
+    let seen = |names: &[&str]| {
+        options
+            .iter()
+            .any(|(name, _)| names.contains(&name.as_str()))
+    };
+    if seen(&["--help", "--version"])
+        || (tool == "rg" && seen(&["h", "V", "--generate", "--type-list", "--pcre2-version"]))
+        || (tool != "du" && seen(&["V"]))
+        || options.iter().any(|(name, _)| name.starts_with("--files0"))
+    {
+        return None; // runs no walk, or roots the scan does not read
+    }
+    if tool == "du" {
+        let walks: Vec<Option<&Word>> = if positionals.is_empty() {
+            vec![None]
+        } else {
+            positionals.into_iter().map(Some).collect()
+        };
+        return judge_roots(roots, &walks);
+    }
+    let files = tool == "rg" && seen(&["--files"]);
+    let mut recursive = tool == "rg" || tool == "rgrep";
+    for (name, value) in &options {
+        match name.as_str() {
+            "r" | "R" | "--recursive" | "--dereference-recursive" if tool != "rg" => {
+                recursive = true;
+            }
+            // GNU grep's last directories action wins; ugrep's -d is a
+            // depth, so only grep's own spellings toggle here.
+            "d" | "--directories" if matches!(tool, "grep" | "egrep" | "fgrep" | "rgrep") => {
+                recursive = value.as_deref() == Some("recurse");
+            }
+            _ => {}
+        }
+    }
+    if !recursive {
+        return None;
+    }
+    let pattern_given = seen(&["e", "f", "--regexp", "--file"]);
+    let paths: &[&Word] = if files || pattern_given {
+        &positionals
+    } else {
+        // No pattern is the tool's own error, not a walk.
+        positionals.get(1..)?
+    };
+    if paths.is_empty() {
+        let stdin = after_pipe && !files && matches!(tool, "rg" | "ugrep");
+        return (!stdin).then(|| judge_roots(roots, &[None])).flatten();
+    }
+    let walks: Vec<Option<&Word>> = paths
+        .iter()
+        .filter(|word| word.text != "-")
+        .map(|word| Some(*word))
+        .collect();
+    judge_roots(roots, &walks)
+}
+
+/// `find`/`bfs` roots (#2999): the paths before the expression, past
+/// the ordinary leading `-H`/`-L`/`-P`, `-D`/`-O` and `--`, or the cwd
+/// when none is named. An expression word is never a root, and no
+/// `-maxdepth` or `-prune` in it is a pass.
+fn find_walker_rule(arguments: &[&Word], roots: &Roots) -> Option<Rule> {
+    if roots.protected.is_empty() {
+        return None;
+    }
+    let mut index = 0;
+    while let Some(word) = arguments.get(index) {
+        match word.text.as_str() {
+            "-H" | "-L" | "-P" | "--" => index += 1,
+            "-D" | "-O" => index += 2,
+            text if text.starts_with("-O") || text.starts_with("-D") => index += 1,
+            _ => break,
+        }
+    }
+    let mut paths = Vec::new();
+    for word in arguments.get(index..).unwrap_or_default() {
+        let text = word.text.as_str();
+        if (text.starts_with('-') && text.len() > 1) || matches!(text, "!" | "(" | ",") {
+            if paths.is_empty() && matches!(text, "-help" | "--help" | "-version" | "--version") {
+                return None;
+            }
+            break;
+        }
+        paths.push(Some(*word));
+    }
+    if paths.is_empty() {
+        paths.push(None);
+    }
+    judge_roots(roots, &paths)
 }
 
 /// Every `find -exec`/`-execdir`/`-ok`/`-okdir` command in `arguments`,
 /// each ending at its `;` or `+` (#2994). The pipe is find's, not theirs.
-fn find_rule(arguments: &[&Word], depth: usize) -> Option<Rule> {
+fn find_rule(arguments: &[&Word], depth: usize, roots: &Roots) -> Option<Rule> {
+    if let Some(rule) = find_walker_rule(arguments, roots) {
+        return Some(rule);
+    }
     let mut index = 0;
     while index < arguments.len() {
         if matches!(
@@ -2607,7 +3101,7 @@ fn find_rule(arguments: &[&Word], depth: usize) -> Option<Rule> {
                 .iter()
                 .position(|word| matches!(word.text.as_str(), ";" | "+"))
                 .map_or(arguments.len(), |at| start + at);
-            if let Some(rule) = segment_rule(&arguments[start..end], false, depth + 1) {
+            if let Some(rule) = segment_rule(&arguments[start..end], false, depth + 1, roots) {
                 return Some(rule);
             }
             index = end;
@@ -2728,13 +3222,14 @@ fn shell_segment_rule(
     after_pipe: bool,
     depth: usize,
     redirect_at: Option<usize>,
+    roots: &Roots,
 ) -> Option<Rule> {
-    segment_rule(command_words(words, redirect_at), after_pipe, depth)
+    segment_rule(command_words(words, redirect_at), after_pipe, depth, roots)
 }
 
 /// One command and its arguments, as argv: no shell grammar is
 /// skipped here, so a wrapper's `a=1`, `if` or `time` is a name.
-fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule> {
+fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize, roots: &Roots) -> Option<Rule> {
     // Every wrapper, env and find -exec hop charges a level, so a
     // `command command ...` chain refuses instead of overflowing.
     if depth > MAX_DEPTH {
@@ -2744,13 +3239,21 @@ fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
     match basename(&command.text) {
         "head" if after_pipe && filler_head(arguments) => Some(Rule::FillerHead),
         "bash" | "sh" => nested_shell_command(arguments)
-            .and_then(|inner| scan_piped(inner, depth + 1, after_pipe)),
-        "env" => env_rule(arguments, after_pipe, depth),
-        "find" => find_rule(arguments, depth),
+            .and_then(|inner| scan_piped(inner, depth + 1, after_pipe, roots)),
+        "env" => env_rule(arguments, after_pipe, depth, roots),
+        "find" | "bfs" => find_rule(arguments, depth, roots),
+        "grep" | "egrep" | "fgrep" | "rgrep" | "ugrep" | "rg" | "du" => {
+            walker_rule(basename(&command.text), arguments, after_pipe, roots)
+        }
         kind => {
             let wrapper = wrapper(kind)?;
             let at = wrapper_command(&wrapper, arguments)?;
-            segment_rule(&arguments[at..], after_pipe && wrapper.stdin, depth + 1)
+            segment_rule(
+                &arguments[at..],
+                after_pipe && wrapper.stdin,
+                depth + 1,
+                roots,
+            )
         }
     }
 }
@@ -3080,7 +3583,7 @@ fn array_bracket(frame: &mut Frame, word: &Word) {
 /// multiline `a|if)` pattern) opens no compound and its `|` is no
 /// pipe. A compound's own stdin redirection, after its close, is not
 /// tracked (a named residual in the other direction).
-fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
+fn segments_rule(tokens: &[Token], depth: usize, piped: bool, roots: &Roots) -> Option<Rule> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut after_pipe = false;
     let mut pending_function = false;
@@ -3225,7 +3728,9 @@ fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
                 }
                 Some(true) => {}
                 None if shape.case_at.is_none() => {
-                    if let Some(rule) = shell_segment_rule(&words, current, depth, redirect_at) {
+                    if let Some(rule) =
+                        shell_segment_rule(&words, current, depth, redirect_at, roots)
+                    {
                         return Some(rule);
                     }
                 }
@@ -3348,7 +3853,7 @@ mod tests {
     use super::*;
 
     fn bash(command: &str) -> Option<Rule> {
-        scan(command, 0)
+        scan(command, 0, &Roots::default())
     }
 
     #[test]
@@ -3655,7 +4160,10 @@ mod tests {
             let input = json!({"tool_name": tool, "cwd": "/work",
                 "tool_input": {"file_path": path}});
             assert!(
-                matches!(decide(&input, Some("lead")).unwrap(), Decision::Deny(_)),
+                matches!(
+                    decide(&input, Some("lead"), &Roots::default()).unwrap(),
+                    Decision::Deny(_)
+                ),
                 "{tool} {path}"
             );
         }
@@ -3664,13 +4172,22 @@ mod tests {
             json!({"tool_name": "WebFetch", "tool_input": {"url": "x"}}),
             json!({"tool_name": "Bash", "tool_input": {"command": "cmd 2>&1"}}),
         ] {
-            assert_eq!(decide(&input, Some("lead")).unwrap(), Decision::Pass);
+            assert_eq!(
+                decide(&input, Some("lead"), &Roots::default()).unwrap(),
+                Decision::Pass
+            );
         }
-        assert!(decide(&json!({"tool_name": "Bash", "tool_input": {}}), None).is_err());
+        assert!(decide(
+            &json!({"tool_name": "Bash", "tool_input": {}}),
+            None,
+            &Roots::default()
+        )
+        .is_err());
         // A relative path with no cwd blocks rather than passing (#2994).
         assert!(decide(
             &json!({"tool_name": "Read", "tool_input": {"file_path": "../dev/null"}}),
-            None
+            None,
+            &Roots::default()
         )
         .is_err());
     }
@@ -3679,7 +4196,8 @@ mod tests {
     fn a_refusal_names_the_rule_remedy_and_coordinator_never_the_command() {
         let input = json!({"tool_name": "Bash", "tool_input": {
             "command": "cmd --token secret-value 2>/dev/null"}});
-        let Decision::Deny(reason) = decide(&input, Some("lead")).unwrap() else {
+        let Decision::Deny(reason) = decide(&input, Some("lead"), &Roots::default()).unwrap()
+        else {
             panic!("expected a deny");
         };
         assert!(reason.contains("/dev/ device paths"), "{reason}");
@@ -3699,6 +4217,8 @@ mod tests {
             Path::new("/snap/bin/agentctl"),
             Path::new("/registry"),
             "worker",
+            &GuardPolicy::default(),
+            Path::new("/lane"),
         );
         let entry = &settings["hooks"]["PreToolUse"][0];
         assert_eq!(entry["matcher"], "Bash|Read|Write|Edit");
@@ -4973,5 +5493,294 @@ mod tests {
         assert_eq!(bash("sudo timeout 5 env FOO=1 command echo x"), None);
         assert_eq!(bash("echo $(echo $(echo $(echo x)))"), None);
         assert_eq!(bash("echo ${a:-$(echo ${b:-x})}"), None);
+    }
+
+    /// A temporary tree for #2999: `protected/{child,allowed/sub,
+    /// own/{src,secret},file.txt}` under one base, so no host, user or
+    /// team path appears and every root judged really is a directory.
+    fn walk_tree(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-guard-roots-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        for directory in [
+            "protected/child",
+            "protected/allowed/sub",
+            "protected/own/src",
+            "protected/own/secret",
+        ] {
+            std::fs::create_dir_all(base.join(directory)).unwrap();
+        }
+        std::fs::write(base.join("protected/file.txt"), "x\n").unwrap();
+        base
+    }
+
+    #[test]
+    fn recursive_walks_of_protected_roots_are_refused_and_ordinary_work_passes() {
+        // #2999 bounded subset: literal roots in the ordinary forms.
+        let base = walk_tree("walks");
+        let p = base.join("protected").display().to_string();
+        let own = format!("{p}/own");
+        let roots = Roots::new(
+            std::slice::from_ref(&p),
+            &[format!("{p}/allowed")],
+            Some(&own),
+        );
+        let decide_in = |command: &str, cwd: Option<&str>, roots: &Roots| {
+            let mut input = json!({"tool_name": "Bash",
+                "tool_input": {"command": command}});
+            if let Some(cwd) = cwd {
+                input["cwd"] = json!(cwd);
+            }
+            decide(&input, Some("lead"), roots).unwrap()
+        };
+        let refused = [
+            format!("grep -r pat {p}"),
+            format!("grep -Rn pat {p}/child"),
+            format!("grep --recursive --exclude-dir=x pat {p}"),
+            format!("grep -d recurse pat {p}"),
+            format!("ugrep -r pat {p}"),
+            format!("rg pat {p}"),
+            format!("rg --max-depth 1 -g '!x' pat {p}/child"),
+            format!("rg --files {p}"),
+            format!("rg -e pat {p}"),
+            format!("rg -f patterns {p}"),
+            format!("rg pat '{p}'"),
+            format!("rg pat src {p}"),
+            format!("rg pat {p}/child/../child"),
+            format!("find {p}"),
+            format!("find -L {p} -maxdepth 1 -name x"),
+            format!("find {p} -name x -prune"),
+            format!("bfs {p}/child"),
+            format!("du {p}"),
+            format!("du -sh {p}"),
+            format!("du --max-depth=0 {p}/child"),
+            // Properly above a protected root walks it, own or not.
+            format!("find {}", base.display()),
+            format!("rg pat {}", base.display()),
+            // Relative to the hook cwd, and behind the ordinary nesting.
+            "find ..".to_owned(),
+            "rg pat ../child".to_owned(),
+            format!("sh -c 'rg pat {p}'"),
+            format!("timeout 5 rg pat {p}"),
+            format!("env X=1 du -s {p}"),
+            format!("echo $(find {p})"),
+            format!("grep --color -r pat {p}"),
+            format!("du --time {p}"),
+            format!("sudo -n rg pat {p}"),
+            format!("rg pat {p} 2>&1"),
+        ];
+        for command in &refused {
+            assert!(
+                matches!(decide_in(command, Some(&own), &roots), Decision::Deny(_)),
+                "{command}"
+            );
+        }
+        let passes = [
+            "rg pat".to_owned(),
+            "rg pat src".to_owned(),
+            "rg --files src".to_owned(),
+            "rg --files".to_owned(),
+            "grep -r pat src".to_owned(),
+            "grep -r pat".to_owned(),
+            "find . -name x".to_owned(),
+            "find".to_owned(),
+            "du -sh .".to_owned(),
+            "du".to_owned(),
+            format!("find {own} -name x"),
+            format!("rg pat {p}/allowed/sub"),
+            format!("grep pat {p}/file.txt"),
+            format!("rg pat {p}/file.txt"),
+            format!("find {p}/file.txt"),
+            format!("du {p}/file.txt"),
+            format!("rg pat {p}/missing"),
+            // A pattern, a known option's value and an expression are
+            // not roots; quoted discussion runs nothing.
+            format!("rg '{p}' src"),
+            format!("rg -g {p} pat src"),
+            format!("grep -r --exclude-dir={p} pat src"),
+            format!("find src -name '{p}'"),
+            format!("echo 'rg pat {p}'"),
+            "cmd | rg pat".to_owned(),
+            "rg pat -".to_owned(),
+            // Named residuals, not guesses.
+            "rg pat $DIR".to_owned(),
+            "rg pat ~/tree".to_owned(),
+            format!("rg pat {p}/*"),
+            "du --files0-from=list".to_owned(),
+            "rg --type-list".to_owned(),
+            "find -help".to_owned(),
+            "rg -n -C2 --color=never pat src".to_owned(),
+            "grep -rn -A 2 --include='*.rs' pat .".to_owned(),
+            "find . -type f -name '*.rs' -exec grep -l pat {} +".to_owned(),
+            "rg --hidden -g '!.git' pat".to_owned(),
+        ];
+        for command in &passes {
+            assert_eq!(
+                decide_in(command, Some(&own), &roots),
+                Decision::Pass,
+                "{command}"
+            );
+        }
+        // Default roots judge the hook cwd, per tool: a piped rg reads
+        // stdin, a piped grep -r still walks the cwd.
+        let child = format!("{p}/child");
+        for command in [
+            "find",
+            "du -s",
+            "grep -r pat",
+            "cmd | grep -r pat",
+            "rg pat",
+            "rg --files",
+        ] {
+            assert!(
+                matches!(decide_in(command, Some(&child), &roots), Decision::Deny(_)),
+                "{command}"
+            );
+        }
+        for command in ["cmd | rg pat", "rg pat -"] {
+            assert_eq!(
+                decide_in(command, Some(&child), &roots),
+                Decision::Pass,
+                "{command}"
+            );
+        }
+        // No usable cwd: a relative or default root refuses unjudged,
+        // an absolute one is still judged.
+        for command in ["find .", "rg pat", "du src"] {
+            assert!(
+                matches!(decide_in(command, None, &roots), Decision::Deny(_)),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            decide_in(&format!("find {own}"), None, &roots),
+            Decision::Pass
+        );
+        // Precedence, both ways (#2999): an allowed ancestor exempts
+        // nothing inside the protected root, an allowed root equal to
+        // it does, and overlapping protected roots each need a pass --
+        // a protected tree inside the own folder stays protected, and
+        // the own folder itself is above it.
+        let ancestor = Roots::new(
+            std::slice::from_ref(&p),
+            &[base.display().to_string()],
+            None,
+        );
+        for command in [
+            format!("find {}", base.display()),
+            format!("find {p}"),
+            format!("find {p}/child"),
+        ] {
+            assert!(
+                matches!(
+                    decide_in(&command, Some(&own), &ancestor),
+                    Decision::Deny(_)
+                ),
+                "{command}"
+            );
+        }
+        let equal = Roots::new(std::slice::from_ref(&p), std::slice::from_ref(&p), None);
+        assert_eq!(
+            decide_in(&format!("find {p}/child"), Some(&own), &equal),
+            Decision::Pass
+        );
+        assert!(matches!(
+            decide_in(&format!("find {}", base.display()), Some(&own), &equal),
+            Decision::Deny(_)
+        ));
+        let overlapping = Roots::new(&[p.clone(), format!("{own}/secret")], &[], Some(&own));
+        assert_eq!(
+            decide_in(&format!("find {own}/src"), Some(&own), &overlapping),
+            Decision::Pass
+        );
+        for command in [format!("find {own}/secret"), "find .".to_owned()] {
+            assert!(
+                matches!(
+                    decide_in(&command, Some(&own), &overlapping),
+                    Decision::Deny(_)
+                ),
+                "{command}"
+            );
+        }
+        // The refusal names the rule and remedy, never the command or
+        // a root from it; the plain guard judges no walk at all.
+        let Decision::Deny(reason) = decide_in(&format!("rg secret-value {p}"), Some(&own), &roots)
+        else {
+            panic!("expected a deny");
+        };
+        assert!(reason.contains("recursive walk"), "{reason}");
+        assert!(reason.contains("own folder"), "{reason}");
+        assert!(
+            !reason.contains("secret-value") && !reason.contains(&p),
+            "{reason}"
+        );
+        assert_eq!(
+            decide_in(&format!("rg pat {p}"), Some(&own), &Roots::default()),
+            Decision::Pass
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_guard_policy_parses_roots_and_the_settings_carry_them() {
+        // #2999: true is the plain guard, an object spells absolute
+        // roots itself, and the rendered hook carries them with the
+        // registered own folder -- never an ambient cwd.
+        assert_eq!(policy_from_value(None, "p").unwrap(), None);
+        assert_eq!(
+            policy_from_value(Some(&json!(true)), "p").unwrap(),
+            Some(GuardPolicy::default())
+        );
+        let policy = policy_from_value(
+            Some(&json!({"protected_roots": ["/data", "/shared"],
+                         "allowed_roots": ["/data/mine"]})),
+            "p",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(policy.protected_roots, ["/data", "/shared"]);
+        for bad in [
+            json!("on"),
+            json!({"protected_roots": ["relative"]}),
+            json!({"protected_roots": "/data"}),
+            json!({"protected_roots": ["/data", "/data"]}),
+            json!({"allowed_roots": ["/data"]}),
+            json!({"roots": []}),
+        ] {
+            assert!(policy_from_value(Some(&bad), "p").is_err(), "{bad}");
+        }
+        let settings = guard_settings(
+            Path::new("/snap/bin/agentctl"),
+            Path::new("/registry"),
+            "worker",
+            &policy,
+            Path::new("/lane folder"),
+        );
+        let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            command.contains(
+                "'--protected-root' '/data' '--protected-root' '/shared' \
+                 '--allowed-root' '/data/mine' '--own-folder' '/lane folder'"
+            ),
+            "{command}"
+        );
+        let plain = guard_settings(
+            Path::new("/snap/bin/agentctl"),
+            Path::new("/registry"),
+            "worker",
+            &GuardPolicy::default(),
+            Path::new("/lane"),
+        );
+        assert!(
+            !plain["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("root"),
+            "the plain guard renders as before"
+        );
     }
 }

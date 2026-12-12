@@ -39,7 +39,7 @@ fn required_env_check_names_missing_variables_and_sources() {
         strict_mcp_config: None,
         no_mcp_servers: false,
         coordinator_lean: None,
-        command_guard: false,
+        command_guard: None,
     };
     let empty: BTreeMap<String, String> = BTreeMap::new();
     let error =

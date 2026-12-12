@@ -1455,6 +1455,15 @@ struct CommandGuardHook {
     /// The agent this hook guards; a refusal names its recorded lane coordinator for a false-positive report
     #[arg(long, value_name = "NAME")]
     agent: String,
+    /// A configured protected root a recursive walk is refused at, above, or unallowed under (repeatable, absolute)
+    #[arg(long = "protected-root", value_name = "PATH")]
+    protected_roots: Vec<String>,
+    /// A configured allowed root exempting a walk under a protected root (repeatable, absolute)
+    #[arg(long = "allowed-root", value_name = "PATH")]
+    allowed_roots: Vec<String>,
+    /// The lane's own folder, its registered working directory at render time
+    #[arg(long, value_name = "PATH")]
+    own_folder: Option<String>,
 }
 
 #[derive(Args)]
@@ -4702,7 +4711,12 @@ fn run_command_guard_hook(
 ) -> Result<i32, Failure> {
     let failed = |message: String| Failure::Agent(AgentError::Delivery(message));
     let input = read_hook_input("command-guard-hook")?;
-    let decision = crate::command_guard::decide(&input, None)
+    let roots = crate::command_guard::Roots::new(
+        &value.protected_roots,
+        &value.allowed_roots,
+        value.own_folder.as_deref(),
+    );
+    let decision = crate::command_guard::decide(&input, None, &roots)
         .map_err(|error| failed(format!("command-guard-hook: {error}")))?;
     // Only a refusal reads the registry, to name the coordinator.
     let decision = if matches!(decision, crate::lean::Decision::Deny(_)) {
@@ -4712,7 +4726,7 @@ fn run_command_guard_hook(
             .and_then(|client| ManagedAgents::new(client, registry).ok())
             .and_then(|manager| manager.manager_target(&value.agent).ok())
             .map(|(name, _)| name);
-        crate::command_guard::decide(&input, coordinator.as_deref())
+        crate::command_guard::decide(&input, coordinator.as_deref(), &roots)
             .map_err(|error| failed(format!("command-guard-hook: {error}")))?
     } else {
         decision
@@ -10489,12 +10503,21 @@ mod tests {
             "command-guard-hook",
             "--agent",
             "worker",
+            "--protected-root",
+            "/data",
+            "--allowed-root",
+            "/data/mine",
+            "--own-folder",
+            "/lane",
         ])
         .unwrap();
         let Some(Commands::CommandGuardHook(hook)) = cli.command else {
             panic!("not the command guard hook")
         };
         assert_eq!(hook.agent, "worker");
+        assert_eq!(hook.protected_roots, ["/data"]);
+        assert_eq!(hook.allowed_roots, ["/data/mine"]);
+        assert_eq!(hook.own_folder.as_deref(), Some("/lane"));
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("command-guard-hook"), "{help}");
     }

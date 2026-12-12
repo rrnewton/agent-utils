@@ -4406,6 +4406,36 @@ the word scan refuses its unquoted alternative). `agentctl status
 NAME` shows `command_guard` for a guarded agent. The harness support
 matrix records what a Muse plugin route would cost and what Codex lacks.
 
+The object form adds recursive-walk roots (#2999):
+`"command_guard": {"protected_roots": ["/", "/data"], "allowed_roots":
+["/data/shared-read"]}`. Roots are explicit absolute paths only -- no
+filesystem-root or home default is derived, so spell `/` or a home
+directory yourself, knowing that `/` allows recursive walks only in the
+lane's own folder and the allowed roots. The own folder is the
+registered working directory embedded when the settings are rendered,
+never the ambient cwd. Judged per protected root, a walk properly
+above one refuses however allowed or own it is, and a walk at or under
+one passes only when an allowed root or the own folder is itself at or
+under that protected root and the walk is at or under it; overlapping
+protected roots each need a pass, so a protected tree inside the own
+folder stays protected. The walkers are the ordinary forms of `grep -r`
+(including `-R`, `--recursive` and `-d recurse`), `rg` (`--files`
+included), `ugrep -r`, `find`/`bfs` and `du` (`-s` included), nested
+`sh -c` and the common wrappers included; a pattern, a known option's
+value and a `find` expression are not roots, no depth limit, prune,
+exclude or ignore form is a pass, a missing root is the hook cwd except
+that a piped `rg` search reads stdin, and only an existing directory
+is a walk, so a named file passes. The same final bound applies, not a
+tool grammar: roots are lexical (another symlink spelling of one tree
+is not unified), and a `cd` earlier in the command, dynamic, glob or
+`~` roots, variables, `du --files0-from`, GNU long-option
+abbreviations, a value an unknown option takes, aliases and scripts
+are residuals, while a relative or default root with no usable cwd
+refuses and a redirected-stdin `rg` with no path in an unallowed cwd
+can refuse (an explicit `-` says stdin plainly). `status` shows the
+configured roots; the Python edition parses and reports them and still
+refuses the launch.
+
 ## Headless worker extension
 
 When listed by `agentctl capabilities`, headless workers use the same names and

@@ -202,6 +202,10 @@ class LaunchProfile:
     strict_mcp_config: str | None = None
     #: Whether control edges are recorded (#2996); None keeps the default.
     record_edges: bool | None = None
+    #: The guard's configured walk roots (#2999), parsed and reported
+    #: here; only the Rust edition renders the hook that judges them.
+    command_guard_protected_roots: tuple[str, ...] = ()
+    command_guard_allowed_roots: tuple[str, ...] = ()
 
     def public(self) -> dict[str, object]:
         """Return discovery metadata without argument or environment values."""
@@ -229,6 +233,10 @@ class LaunchProfile:
         if self.command_guard:
             result["command_guard"] = True
             result["requires_edition"] = "rust"
+        if self.command_guard_protected_roots:
+            result["command_guard_protected_roots"] = list(self.command_guard_protected_roots)
+        if self.command_guard_allowed_roots:
+            result["command_guard_allowed_roots"] = list(self.command_guard_allowed_roots)
         if self.agentcloud is not None:
             result["agentcloud"] = dict(self.agentcloud)
             result["requires_edition"] = "rust"
@@ -759,9 +767,7 @@ def _profile(name: str, raw: object) -> LaunchProfile:
         raise AgentDeliveryError(f"profile {name!r} coordinator_lean must be true, false, or an object")
     if lean and harness != "claude":
         raise AgentDeliveryError(f"profile {name!r} coordinator_lean applies only to harness claude")
-    guard = raw.get("command_guard")
-    if guard is not None and not isinstance(guard, bool):
-        raise AgentDeliveryError(f"profile {name!r} command_guard must be true or false")
+    guard, guard_protected, guard_allowed = _command_guard(raw.get("command_guard"), name)
     if guard and harness != "claude":
         raise AgentDeliveryError(f"profile {name!r} command_guard applies only to harness claude")
     strict_mcp = raw.get("strict_mcp_config")
@@ -776,8 +782,48 @@ def _profile(name: str, raw: object) -> LaunchProfile:
     return LaunchProfile(
         name, harness, mode, model, effort, argv, tuple(environment), agentcloud,
         required, hooks_trust, tuple(masked or ()), tuple(unset or ()), bool(no_mcp) or bool(lean),
-        bool(lean), bool(guard), strict_mcp, raw.get("record_edges"),
+        bool(lean), guard, strict_mcp, raw.get("record_edges"),
+        guard_protected, guard_allowed,
     )
+
+
+def _command_guard(value: object, name: str) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+    """A profile's ``command_guard`` (#2994/#2999), as the Rust edition
+    parses it: absent or false is off, true the plain guard, an object
+    absolute ``protected_roots`` and ``allowed_roots`` the fleet spells
+    itself. This edition reports them and refuses the launch."""
+    if value is None or value is False:
+        return False, (), ()
+    if value is True:
+        return True, (), ()
+    if not isinstance(value, dict):
+        raise AgentDeliveryError(f"profile {name!r} command_guard must be true, false, or an object")
+    lists: dict[str, tuple[str, ...]] = {}
+    for key, item in value.items():
+        if key not in ("protected_roots", "allowed_roots"):
+            raise AgentDeliveryError(
+                f"profile {name!r} command_guard has unknown key {key!r}; "
+                "use protected_roots and/or allowed_roots"
+            )
+        if not isinstance(item, list):
+            raise AgentDeliveryError(f"profile {name!r} command_guard.{key} must be an array of absolute paths")
+        if len(item) > 64:
+            raise AgentDeliveryError(f"profile {name!r} command_guard.{key} lists more than 64 roots")
+        if any(
+            not isinstance(path, str) or not path.startswith("/")
+            or any(unicodedata.category(character) == "Cc" for character in path)
+            for path in item
+        ):
+            raise AgentDeliveryError(f"profile {name!r} command_guard.{key} entries must be absolute paths")
+        if len(set(item)) != len(item):
+            raise AgentDeliveryError(f"profile {name!r} command_guard.{key} names a root twice")
+        lists[key] = tuple(cast(list[str], item))
+    if lists.get("allowed_roots") and not lists.get("protected_roots"):
+        raise AgentDeliveryError(
+            f"profile {name!r} command_guard.allowed_roots needs protected_roots: "
+            "an allowed root exempts a walk only from a protected one"
+        )
+    return True, lists.get("protected_roots", ()), lists.get("allowed_roots", ())
 
 
 def _workspace(value: object) -> str | None:

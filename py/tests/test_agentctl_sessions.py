@@ -2051,7 +2051,9 @@ def test_command_guard_profile_is_refused_at_launch_by_the_python_edition(tmp_pa
     # edition parses and reports the key and refuses the launch.
     _write_profiles(tmp_path, {
         "guarded": {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
-                    "argv": ["--dangerously-skip-permissions"], "command_guard": True},
+                    "argv": ["--dangerously-skip-permissions"],
+                    "command_guard": {"protected_roots": [str(tmp_path)],
+                                      "allowed_roots": [str(tmp_path / "mine")]}},
         "plain": {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
                   "argv": ["--dangerously-skip-permissions"]},
     })
@@ -2060,6 +2062,9 @@ def test_command_guard_profile_is_refused_at_launch_by_the_python_edition(tmp_pa
     assert profiles["guarded"].no_mcp_servers is False
     assert profiles["guarded"].public()["command_guard"] is True
     assert profiles["guarded"].public()["requires_edition"] == "rust"
+    # #2999: the object form's roots parse and are reported here too.
+    assert profiles["guarded"].command_guard_protected_roots == (str(tmp_path),)
+    assert profiles["guarded"].public()["command_guard_allowed_roots"] == [str(tmp_path / "mine")]
     assert profiles["plain"].command_guard is False
     assert "command_guard" not in profiles["plain"].public()
     import io, contextlib
@@ -2073,7 +2078,15 @@ def test_command_guard_profile_is_refused_at_launch_by_the_python_edition(tmp_pa
                    "argv": ["--yolo"], "command_guard": True}, "only to harness claude"),
         ("bad", {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
                  "argv": ["--dangerously-skip-permissions"], "command_guard": "on"},
-         "must be true or false"),
+         "true, false, or an object"),
+        ("relative", {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+                      "argv": ["--dangerously-skip-permissions"],
+                      "command_guard": {"protected_roots": ["relative"]}},
+         "absolute paths"),
+        ("allowed", {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+                     "argv": ["--dangerously-skip-permissions"],
+                     "command_guard": {"allowed_roots": ["/data"]}},
+         "needs protected_roots"),
     ]:
         root = tmp_path / label
         root.mkdir()

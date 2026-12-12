@@ -94,7 +94,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
 | No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude only) |
 | Coordinator-lean launch (`coordinator_lean`, #2322) | supported | none | none | none | partial (Claude only) |
-| Command guard (`command_guard`, #2994) | supported | none | none | none | partial (Claude only) |
+| Command guard (`command_guard`, #2994, roots #2999) | supported | none | none | none | partial (Claude only) |
 | Launch-argument overrides (`agentctl set --args`, #2558) | supported | partial (effort only) | partial (effort only) | none | supported (Claude and Muse) |
 | Strict MCP pin (`strict_mcp_config`, #2558) | supported | none | none | none | partial (Claude only) |
 | Transient-failure recovery | supported | supported | none | none | none |
@@ -1292,14 +1292,21 @@ with Claude Code 2.1.319).
   the no-MCP arguments. A takeover's interactive session is the owner's
   own and is not lean.
 
-### Command guard (`command_guard`, #2994)
+### Command guard (`command_guard`, #2994, roots #2999)
 
 An opt-in Claude launch-profile key (`command_guard: true` in
 `rs/agentctl/src/profiles.rs`) renders a PreToolUse hook
 (`rs/agentctl/src/command_guard.rs`, the hidden `command-guard-hook`,
 ending in `|| exit 2`) refusing process substitution, `/dev/` device
 paths, a filler `| head -0` (with its `-n 0` / `--lines=0` forms), and
-Read/Write/Edit under `/dev/`. `2>&1` is never refused. The scan is
+Read/Write/Edit under `/dev/`. The object form's explicit
+`protected_roots`/`allowed_roots` (#2999, no root or home default)
+also refuse an ordinary recursive walk (`grep -r`, `rg`, `ugrep -r`,
+`find`/`bfs`, `du`) at, above or unallowed under a protected root,
+the lane's registered own folder embedded at render time; lexical
+literal roots only, with a `cd` earlier in the command, dynamic
+roots, `du --files0-from` and the module's other named residuals.
+`2>&1` is never refused. The scan is
 shell-aware for quotes, comments, escapes, heredocs, substitutions,
 arithmetic and a nested `bash`/`sh -c` behind shell grammar and the
 common wrappers; variables, `eval`, scripts, a relative device path,

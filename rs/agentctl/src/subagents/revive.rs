@@ -3573,7 +3573,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .is_some_and(|profile| profile.coordinator_lean.is_some());
         let guard = profile
             .as_ref()
-            .is_some_and(|profile| profile.command_guard);
+            .is_some_and(|profile| profile.command_guard.is_some());
         let comparable = |arguments: &[String]| -> Vec<String> {
             if lean || guard {
                 // Guard-only keeps its MCP arguments in the comparison.

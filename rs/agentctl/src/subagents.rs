@@ -12253,13 +12253,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // Coordinator-lean (#2322) and command-guard (#2994) rendering, from
         // the named profile's settings, in one settings file.
         let (lean, guard) = self.settings_policy(options.profile.as_deref(), &cwd)?;
-        if lean.is_some() || guard {
+        if lean.is_some() || guard.is_some() {
             structured_arguments = self.rendered_settings_arguments(
                 &structured_arguments,
                 None,
                 lean.as_ref(),
-                guard,
+                guard.as_ref(),
                 agent_name,
+                &cwd,
             )?;
         }
         // A harness with its own folder-trust screen trusts this launch's directory for the
@@ -14114,10 +14115,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .and_then(|profile| profile.coordinator_lean.clone()),
                 profile
                     .as_ref()
-                    .is_some_and(|profile| profile.command_guard),
+                    .and_then(|profile| profile.command_guard.clone()),
             )
         } else {
-            (None, false)
+            (None, None)
         };
         let lean = profile
             .as_ref()
@@ -14162,13 +14163,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // vector, which a rendered launch already rewrote (#2994).
             if let Some(profile) = &profile {
                 let source = record.args_override.as_deref().unwrap_or(&profile.argv);
-                arguments = if lean_policy.is_some() || guard {
+                arguments = if lean_policy.is_some() || guard.is_some() {
                     self.rendered_settings_arguments(
                         &arguments,
                         Some(source),
                         lean_policy.as_ref(),
-                        guard,
+                        guard.as_ref(),
                         &record.name,
+                        Path::new(&record.cwd),
                     )?
                 } else {
                     // Both policies lost: the stale rendered hooks go, the
@@ -14217,19 +14219,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         &self,
         profile: Option<&str>,
         cwd: &Path,
-    ) -> Result<(Option<crate::lean::LeanPolicy>, bool)> {
+    ) -> Result<(
+        Option<crate::lean::LeanPolicy>,
+        Option<crate::command_guard::GuardPolicy>,
+    )> {
         // Fail closed (#2994): an unreadable profiles file must not
         // silently launch a lean or guarded lane without its hooks. A
         // profile the file does not name stays the caller's own check,
         // as the strict-MCP rendering above it does.
         let Some(name) = profile else {
-            return Ok((None, false));
+            return Ok((None, None));
         };
         let root = crate::profiles::configuration_root(cwd, &self.registry, false)?;
         let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
         Ok(match profiles.get(name) {
-            Some(profile) => (profile.coordinator_lean.clone(), profile.command_guard),
-            None => (None, false),
+            Some(profile) => (
+                profile.coordinator_lean.clone(),
+                profile.command_guard.clone(),
+            ),
+            None => (None, None),
         })
     }
 
@@ -14242,8 +14250,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         arguments: &[String],
         operator_source: Option<&[String]>,
         lean: Option<&crate::lean::LeanPolicy>,
-        guard: bool,
+        guard: Option<&crate::command_guard::GuardPolicy>,
         agent_name: &str,
+        own_folder: &Path,
     ) -> Result<Vec<String>> {
         let label = if lean.is_some() {
             "lean"
@@ -14270,11 +14279,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 agent: agent_name,
             }));
         }
-        if guard {
+        if let Some(policy) = guard {
             additions.push(crate::command_guard::guard_settings(
                 &agentctl,
                 &self.registry,
                 agent_name,
+                policy,
+                own_folder,
             ));
         }
         let ours = if lean.is_some() {
@@ -14401,8 +14412,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             if let Some(policy) = &profile.coordinator_lean {
                 result["coordinator_lean"] = json!(policy);
             }
-            if profile.command_guard {
-                result["command_guard"] = json!(true);
+            if let Some(policy) = &profile.command_guard {
+                result["command_guard"] = if policy.protected_roots.is_empty() {
+                    json!(true)
+                } else {
+                    json!(policy)
+                };
             }
         }
         // Name a terminal another registry also records (#1683): two

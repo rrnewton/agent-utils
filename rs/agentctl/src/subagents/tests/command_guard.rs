@@ -195,7 +195,7 @@ fn the_guard_is_opt_in_and_claude_only() {
             "claude",
             "--dangerously-skip-permissions",
             json!("on"),
-            "must be true or false",
+            "true, false, or an object",
         ),
     ] {
         let fixture = Fixture::new();
@@ -330,7 +330,7 @@ fn operator_settings_survive_relaunch_restart_and_losing_the_policy() {
         .restart_with_resume("worker")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("must be true or false"), "{error}");
+    assert!(error.contains("true, false, or an object"), "{error}");
     write_profiles(
         &fixture,
         &json!({"other": {
@@ -470,4 +470,45 @@ fn a_set_override_carries_the_operator_settings_beside_the_hook() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("not allowed with set"), "{error}");
+}
+
+#[test]
+fn configured_roots_render_into_the_hook_with_the_registered_own_folder() {
+    // #2999: the profile spells absolute roots itself; the own folder
+    // is the registered working directory at render time, on a
+    // relaunch as at start, never an ambient cwd.
+    let fixture = Fixture::new();
+    let protected = fixture.root.parent().unwrap().display().to_string();
+    let allowed = format!("{protected}/elsewhere");
+    write_profiles(
+        &fixture,
+        &json!({"guarded": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions"],
+            "command_guard": {"protected_roots": [protected],
+                              "allowed_roots": [allowed]},
+        }}),
+    );
+    start(&fixture, "guarded", &["--dangerously-skip-permissions"]);
+    let manager = fixture.manager();
+    let record = manager.load("worker").unwrap();
+    let settings = crate::command_guard::settings_path(&manager.registry, "worker");
+    let rendered = hooks(&settings);
+    assert!(
+        rendered[0].contains(&format!(
+            "'--protected-root' '{protected}' '--allowed-root' '{allowed}' \
+             '--own-folder' '{}'",
+            record.cwd
+        )),
+        "{}",
+        rendered[0]
+    );
+    assert_eq!(
+        manager.status("worker").unwrap()["command_guard"],
+        json!({"protected_roots": [protected], "allowed_roots": [allowed]})
+    );
+    manager
+        .render_relaunch_arguments(&record, record.arguments.clone(), true)
+        .unwrap();
+    assert_eq!(hooks(&settings), rendered);
 }

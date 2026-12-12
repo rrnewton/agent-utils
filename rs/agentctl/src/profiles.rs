@@ -71,9 +71,10 @@ pub(crate) struct LaunchProfile {
     /// `no_mcp_servers`. `None` launches as before.
     pub(crate) coordinator_lean: Option<crate::lean::LeanPolicy>,
     /// Command guard (#2994): a PreToolUse hook refusing process
-    /// substitution, `/dev/` paths and a filler `| head -0`. Claude only,
-    /// off by default; composes with `coordinator_lean` in one file.
-    pub(crate) command_guard: bool,
+    /// substitution, `/dev/` paths and a filler `| head -0`, and with
+    /// configured roots (#2999) a recursive walk of a protected root.
+    /// Claude only, off by default; composes with `coordinator_lean`.
+    pub(crate) command_guard: Option<crate::command_guard::GuardPolicy>,
 }
 
 /// The roles a launch profile may give its agents (#897 chat-latency-stamps).
@@ -229,6 +230,11 @@ pub(crate) struct PublicProfile {
     /// The command guard (#2994), when the profile sets it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     command_guard: bool,
+    /// The guard's configured walk roots (#2999), when it has any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    command_guard_protected_roots: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    command_guard_allowed_roots: Vec<String>,
 }
 
 impl LaunchProfile {
@@ -256,7 +262,15 @@ impl LaunchProfile {
             no_mcp_servers: self.no_mcp_servers,
             strict_mcp_config: self.strict_mcp_config.clone(),
             coordinator_lean: self.coordinator_lean.clone(),
-            command_guard: self.command_guard,
+            command_guard: self.command_guard.is_some(),
+            command_guard_protected_roots: self
+                .command_guard
+                .as_ref()
+                .map_or_else(Vec::new, |policy| policy.protected_roots.clone()),
+            command_guard_allowed_roots: self
+                .command_guard
+                .as_ref()
+                .map_or_else(Vec::new, |policy| policy.allowed_roots.clone()),
         }
     }
 }
@@ -1323,16 +1337,12 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
             raw.harness
         )));
     }
-    let command_guard = match raw.command_guard.as_ref() {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => {
-            return Err(fail(format!(
-                "profile {name:?} command_guard must be true or false"
-            )))
-        }
-    };
-    if command_guard && raw.harness != "claude" {
+    let command_guard = crate::command_guard::policy_from_value(
+        raw.command_guard.as_ref(),
+        &format!("profile {name:?}"),
+    )
+    .map_err(fail)?;
+    if command_guard.is_some() && raw.harness != "claude" {
         return Err(fail(format!(
             "profile {name:?} command_guard applies only to harness claude (agentctl enforces \
              it through a Claude Code PreToolUse hook; {} gets no per-launch hook from agentctl)",
