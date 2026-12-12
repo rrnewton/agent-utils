@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-test-unmount-fence-scans-real-proc: worktrees-image unmount tests read the host process tree'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -24,3 +24,7 @@ Test-only: judge holders from a fake process tree (an empty fake `proc_root`, or
 # Notes
 
 Found by the coordinator from gate logs; fixed on the #2104 lane as a separate test-only commit.
+
+[spacecraft-preview] Closed after verification. Busy-unmount tests judge
+holders from a fake process tree and record every root scanned. Twelve
+fence and unmount tests passed in 3.55 seconds under load.
