@@ -1256,8 +1256,9 @@ def _parser() -> argparse.ArgumentParser:
         help="sum per-turn model token counters; counts and coverage only",
         description=(
             "sum stored per-turn token counters by team, model and day; prints only "
-            "counts and coverage (sessions read, turns without usage fields, named "
-            "gaps) and never transcript content; read-only and zero-model"
+            "counts and coverage (sessions read, sessions and turns without usage "
+            "fields, named gaps) and never transcript content; read-only and "
+            "zero-model"
         ),
     )
     query_usage.add_argument(

@@ -400,7 +400,9 @@ def test_usage_query_counts_only_with_named_gaps(
     assert "1,750" in out  # total = 1000 + 250 + 400 + 100
     assert "Gap: claude-no-usage-fields (1 turns)" in out
     assert "Turns with usage: 1" in out
-    assert "Sessions read:" in out
+    assert "Sessions read: 2" in out
+    # The Claude session has no usage-bearing turn; the Codex one does.
+    assert "Sessions without usage: 1" in out
 
     report = archive_usage(
         archive, by=parse_by("model"), since=date(2026, 1, 1), until=date(2027, 1, 1)
@@ -410,6 +412,11 @@ def test_usage_query_counts_only_with_named_gaps(
     assert group.usage.total_tokens == 1750
     assert group.usage.uncached_tokens == 1250
     assert "synthetic-codex-model" in format_usage(report, "json")
+    assert report.sessions_without_usage == 1
+    coverage = json.loads(format_usage(report, "json"))["coverage"]
+    assert coverage["sessions_read"] == 2
+    assert coverage["sessions_without_usage"] == 1
+    assert "- Sessions without usage: 1" in format_usage(report, "markdown")
 
     # An archive written before usage extraction has no stamp: stripping it from the
     # stored team relabels the same counter-less turns `pre-usage-archive`.

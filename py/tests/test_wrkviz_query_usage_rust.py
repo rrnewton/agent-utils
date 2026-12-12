@@ -203,6 +203,15 @@ def test_usage_text_matches_python(archive: Path) -> None:
     assert SECRET_TEXT not in oracle.stdout
     assert "fixture-a" in oracle.stdout
     assert "Total" in oracle.stdout and "Uncached" in oracle.stdout
+    # One mixed session: a counter-less turn is not a session without usage.
+    assert "Sessions without usage: 0" in oracle.stdout
+    assert "Turns without usage: 1" in oracle.stdout
+    coverage = json.loads(
+        _check(["query", "--output", str(archive), "--format", "json", "usage"]).stdout
+    )["coverage"]
+    assert coverage["sessions_read"] == 1
+    assert coverage["sessions_without_usage"] == 0
+    assert coverage["turns_without_usage"] == 1
 
 
 @pytest.mark.parametrize("fmt", ["json", "jsonl", "markdown"])

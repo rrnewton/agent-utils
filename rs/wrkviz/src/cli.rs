@@ -494,8 +494,8 @@ pub const QUERY_USAGE_HELP: &str = r#"usage: wrkviz query usage [-h] [--team TEA
                           [--until UNTIL]
 
 sum stored per-turn token counters by team, model and day; prints only counts
-and coverage (sessions read, turns without usage fields, named gaps) and never
-transcript content; read-only and zero-model
+and coverage (sessions read, sessions and turns without usage fields, named
+gaps) and never transcript content; read-only and zero-model
 
 options:
   -h, --help     show this help message and exit

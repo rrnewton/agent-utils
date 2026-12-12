@@ -52,6 +52,8 @@ pub struct UsageReport {
     pub teams_read: i64,
     /// Distinct sessions read.
     pub sessions_read: i64,
+    /// Sessions with no usage-bearing turn in the window.
+    pub sessions_without_usage: i64,
     /// Turns read (after the window).
     pub turns_read: i64,
     /// Turns with counters.
@@ -116,6 +118,10 @@ impl UsageReport {
         let mut coverage = Map::new();
         coverage.insert("teams_read".into(), self.teams_read.into());
         coverage.insert("sessions_read".into(), self.sessions_read.into());
+        coverage.insert(
+            "sessions_without_usage".into(),
+            self.sessions_without_usage.into(),
+        );
         coverage.insert("turns_read".into(), self.turns_read.into());
         coverage.insert("turns_with_usage".into(), self.turns_with_usage.into());
         coverage.insert(
@@ -213,6 +219,7 @@ pub fn archive_usage(
     }
     let mut totals: BTreeMap<Vec<String>, (i64, TurnUsage)> = BTreeMap::new();
     let mut sessions: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut sessions_with_usage: BTreeSet<(String, String)> = BTreeSet::new();
     let mut turns_read: i64 = 0;
     let mut turns_with_usage: i64 = 0;
     let mut gap_turns: HashMap<String, i64> = HashMap::new();
@@ -224,7 +231,8 @@ pub fn archive_usage(
                 continue;
             }
             turns_read += 1;
-            sessions.insert((team.team_slug.clone(), turn.thread_id.clone()));
+            let session = (team.team_slug.clone(), turn.thread_id.clone());
+            sessions.insert(session.clone());
             let Some(usage) = turn.usage else {
                 let gap = if team.usage_counters_recorded
                     || matches!(team.provider.as_str(), "orc" | "claude-history")
@@ -237,6 +245,7 @@ pub fn archive_usage(
                 continue;
             };
             turns_with_usage += 1;
+            sessions_with_usage.insert(session);
             let mut values: HashMap<&str, String> = HashMap::new();
             values.insert("team", team.team_slug.clone());
             values.insert(
@@ -269,6 +278,7 @@ pub fn archive_usage(
         groups,
         teams_read: slugs.len() as i64,
         sessions_read: sessions.len() as i64,
+        sessions_without_usage: sessions.difference(&sessions_with_usage).count() as i64,
         turns_read,
         turns_with_usage,
         gaps,
@@ -342,6 +352,10 @@ pub fn format_usage(report: &UsageReport, format: &str) -> Result<String, String
                 String::new(),
                 format!("- Teams read: {}", commas(report.teams_read)),
                 format!("- Sessions read: {}", commas(report.sessions_read)),
+                format!(
+                    "- Sessions without usage: {}",
+                    commas(report.sessions_without_usage)
+                ),
                 format!("- Turns read: {}", commas(report.turns_read)),
                 format!("- Turns with usage: {}", commas(report.turns_with_usage)),
                 format!(
@@ -405,6 +419,10 @@ pub fn format_usage(report: &UsageReport, format: &str) -> Result<String, String
                 "Coverage".to_string(),
                 format!("Teams read: {}", commas(report.teams_read)),
                 format!("Sessions read: {}", commas(report.sessions_read)),
+                format!(
+                    "Sessions without usage: {}",
+                    commas(report.sessions_without_usage)
+                ),
                 format!("Turns read: {}", commas(report.turns_read)),
                 format!("Turns with usage: {}", commas(report.turns_with_usage)),
                 format!(

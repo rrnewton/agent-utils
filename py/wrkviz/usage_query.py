@@ -55,6 +55,7 @@ class UsageReport:
     groups: tuple[UsageGroup, ...]
     teams_read: int
     sessions_read: int
+    sessions_without_usage: int
     turns_read: int
     turns_with_usage: int
     gaps: tuple[UsageGap, ...]
@@ -87,6 +88,7 @@ class UsageReport:
             "coverage": {
                 "teams_read": self.teams_read,
                 "sessions_read": self.sessions_read,
+                "sessions_without_usage": self.sessions_without_usage,
                 "turns_read": self.turns_read,
                 "turns_with_usage": self.turns_with_usage,
                 "turns_without_usage": self.turns_read - self.turns_with_usage,
@@ -130,7 +132,10 @@ def archive_usage(
     `since` is inclusive and `until` is exclusive, matching the other query commands'
     end-time convention. Turns without counters never enter a group: they are counted
     in coverage under a named gap (`pre-usage-archive` when a whole team has no
-    counters, otherwise `<provider>-no-usage-fields`).
+    counters, otherwise `<provider>-no-usage-fields`). A session counts as
+    without usage only when none of its turns in the window carries counters,
+    so a mixed session raises `turns_without_usage` but not
+    `sessions_without_usage`.
     """
 
     by_fields = tuple(by)
@@ -139,6 +144,7 @@ def archive_usage(
         raise ValueError(f"no ingested teams found in {root}")
     totals: dict[tuple[str, ...], tuple[int, TurnUsage]] = {}
     sessions: set[tuple[str, str]] = set()
+    sessions_with_usage: set[tuple[str, str]] = set()
     turns_read = 0
     turns_with_usage = 0
     gap_turns: dict[str, int] = {}
@@ -151,7 +157,8 @@ def archive_usage(
             if until is not None and day >= until:
                 continue
             turns_read += 1
-            sessions.add((team.team_slug, turn.thread_id))
+            session = (team.team_slug, turn.thread_id)
+            sessions.add(session)
             if turn.usage is None:
                 # The ingest stamp decides the label: an unstamped team predates
                 # usage extraction; a stamped team's source simply carried none.
@@ -166,6 +173,7 @@ def archive_usage(
                 gap_turns[gap] = gap_turns.get(gap, 0) + 1
                 continue
             turns_with_usage += 1
+            sessions_with_usage.add(session)
             values = {
                 "team": team.team_slug,
                 "model": turn.model or NO_MODEL,
@@ -189,6 +197,7 @@ def archive_usage(
         groups=groups,
         teams_read=len(slugs),
         sessions_read=len(sessions),
+        sessions_without_usage=len(sessions - sessions_with_usage),
         turns_read=turns_read,
         turns_with_usage=turns_with_usage,
         gaps=gaps,
@@ -233,6 +242,7 @@ def _format_usage_text(report: UsageReport) -> str:
             "Coverage",
             f"Teams read: {report.teams_read:,}",
             f"Sessions read: {report.sessions_read:,}",
+            f"Sessions without usage: {report.sessions_without_usage:,}",
             f"Turns read: {report.turns_read:,}",
             f"Turns with usage: {report.turns_with_usage:,}",
             f"Turns without usage: {report.turns_read - report.turns_with_usage:,}",
@@ -281,6 +291,7 @@ def _format_usage_markdown(report: UsageReport) -> str:
             "",
             f"- Teams read: {report.teams_read:,}",
             f"- Sessions read: {report.sessions_read:,}",
+            f"- Sessions without usage: {report.sessions_without_usage:,}",
             f"- Turns read: {report.turns_read:,}",
             f"- Turns with usage: {report.turns_with_usage:,}",
             f"- Turns without usage: {report.turns_read - report.turns_with_usage:,}",
