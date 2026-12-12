@@ -1087,6 +1087,10 @@ struct CheckFacts {
     duty_on: Option<bool>,
     runner: Value,
     checked_at: f64,
+    /// Why the config could not follow the registry designation
+    /// (#2733). Reported only: it is no violation or unproven row, so
+    /// the exit code still rests on the drift the rows prove.
+    designation_problem: Option<String>,
 }
 
 const APPLY_FIX: &str = "let the keeper garden it, or run one pass now: agentctl tabs --apply";
@@ -1360,7 +1364,7 @@ fn runner_json(facts: &RunnerFacts, verdict: &RunnerVerdict, registry: &Path) ->
 
 fn check_report(facts: &CheckFacts) -> CheckReport {
     let (violations, held, unproven, exit_code) = evaluate_check(facts);
-    let document = json!({
+    let mut document = json!({
         "schema": CHECK_SCHEMA,
         "ok": exit_code == 0,
         "violations": violations.iter().map(CheckRow::as_json).collect::<Vec<_>>(),
@@ -1371,7 +1375,13 @@ fn check_report(facts: &CheckFacts) -> CheckReport {
         "checked_at": facts.checked_at,
         "version": env!("CARGO_PKG_VERSION"),
     });
+    if let Some(problem) = &facts.designation_problem {
+        document["designation_problem"] = json!(problem);
+    }
     let mut lines: Vec<String> = Vec::new();
+    if let Some(problem) = &facts.designation_problem {
+        lines.push(format!("designation_problem: {problem}"));
+    }
     lines.extend(violations.iter().map(|row| row.text("violation")));
     lines.extend(held.iter().map(|row| row.text("held")));
     lines.extend(unproven.iter().map(|row| row.text("unproven")));
@@ -1759,6 +1769,11 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
     socket: Option<&Path>,
     health_path: Option<&Path>,
 ) -> CheckReport {
+    // #2733: check follows the registry designation like listing and
+    // apply, and reports a problem without letting it move the exit.
+    let mut resolved = config.clone();
+    let designation = crate::restore::designation_problem(client, registry, &mut resolved);
+    let config = &resolved;
     let facts = detect_runner(registry, host, health_path);
     let verdict = runner_verdict(&facts, registry);
     let runner = runner_json(&facts, &verdict, registry);
@@ -1780,6 +1795,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         duty_on: facts.duty_known.then_some(facts.duty_on),
         runner: runner.clone(),
         checked_at: facts.now,
+        designation_problem: designation.clone(),
     };
     let dry = match crate::restore::tabs_dry_run(client, registry, config, host, socket) {
         Ok(dry) => dry,
@@ -1866,6 +1882,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         duty_on: facts.duty_known.then_some(facts.duty_on),
         runner,
         checked_at: facts.now,
+        designation_problem: designation,
     })
 }
 
@@ -1900,6 +1917,7 @@ pub fn tabs_check_config_error(
         duty_on: facts.duty_known.then_some(facts.duty_on),
         runner: runner_json(&facts, &verdict, registry),
         checked_at: facts.now,
+        designation_problem: None,
     })
 }
 
@@ -2111,6 +2129,26 @@ fn timer_verified(facts: &RunnerFacts, started_at: f64) -> std::result::Result<(
 /// reports the failure, and exits nonzero.
 #[must_use]
 pub fn tabs_enable<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    socket: Option<&Path>,
+    options: &EnableOptions,
+) -> CommandReport {
+    // #2733: enable follows the registry designation like listing,
+    // apply, and check; a problem is reported on every outcome and
+    // refuses nothing by itself (the dry-run safety gate still judges).
+    let mut resolved = config.clone();
+    let designation = crate::restore::designation_problem(client, registry, &mut resolved);
+    let mut report = tabs_enable_resolved(client, registry, &resolved, host, socket, options);
+    if let Some(problem) = designation {
+        report.document["designation_problem"] = json!(problem);
+    }
+    report
+}
+
+fn tabs_enable_resolved<A: ManagedApi + ?Sized>(
     client: &A,
     registry: &Path,
     config: &RestoreConfig,
@@ -3391,6 +3429,7 @@ mod tests {
             duty_on: Some(true),
             runner: json!({"via": "watch"}),
             checked_at: NOW,
+            designation_problem: None,
         }
     }
 
@@ -3677,12 +3716,15 @@ mod tests {
         // proposed it: the gate is the load-bearing guard.
         let claimed = crate::tabs::AgentFacts {
             name: "lane-a".to_owned(),
+            adapter: "herdr".to_owned(),
+            backend: "herdr".to_owned(),
             pane_id: Some("w1:p9".to_owned()),
             viewer_tab_id: None,
             lifecycle: "running".to_owned(),
             headless: false,
             viewer_is_tail: false,
             viewer_created_at: None,
+            harness_anchor: false,
             cwd: "/work/slot".to_owned(),
             live_proven: true,
             workspace_id: Some("w1".to_owned()),
@@ -4088,12 +4130,15 @@ mod tests {
         };
         let claimed = crate::tabs::AgentFacts {
             name: "lane-a".to_owned(),
+            adapter: "herdr".to_owned(),
+            backend: "herdr".to_owned(),
             pane_id: Some("w1:p9".to_owned()),
             viewer_tab_id: None,
             lifecycle: "running".to_owned(),
             headless: false,
             viewer_is_tail: false,
             viewer_created_at: None,
+            harness_anchor: false,
             cwd: "/work/slot".to_owned(),
             live_proven: true,
             workspace_id: Some("w1".to_owned()),
@@ -4818,6 +4863,236 @@ mod tests {
             .iter()
             .map(|row| row["name"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    fn write_designation(registry: &Path, name: &str) {
+        write_private(
+            &registry.join("coordinator.json"),
+            &json!({"schema": "agentctl-coordinator/v1", "name": name,
+                    "token": "synthetic-fixture", "set_at": 0})
+            .to_string(),
+        );
+    }
+
+    #[test]
+    fn tabs_listing_reports_only_proven_pane_missing_records() {
+        // #2733 end to end: the designated coordinator (restore.json
+        // names none) is marked with no command; a current-rule adopted
+        // anchor gets its shape and an earlier-rule identity none; a
+        // transient lookup and another backend are not rows; no token
+        // value appears and the rows plan no action.
+        let (root, registry, mut client) = clean_fixture("pane-missing");
+        fs::write(
+            registry.join("restore.json"),
+            json!({"schema": "agentctl-restore/v1"}).to_string(),
+        )
+        .unwrap();
+        write_designation(&registry, "coord");
+        client.panes.retain(|pane| pane.pane_id == "w1:p2");
+        client.labels.remove("w1:t1");
+        let identity = json!({
+            "version": 1, "boot_id": "11111111-2222-3333-4444-555555555555",
+            "pid": 4242, "starttime_ticks": 12345,
+            "executable_device": 34, "executable_inode": 999,
+        });
+        for (name, extra) in [
+            (
+                "gone-native",
+                json!({"pane_id": "w1:p-gone", "token": "tok-gone-native"}),
+            ),
+            (
+                "gone-adopted",
+                json!({"pane_id": "w1:p-adopted", "token": "tok-gone-adopted",
+                       "adapter": "herdr-foreign", "anchor_rule": 2,
+                       "harness_identity": identity}),
+            ),
+            (
+                "old-anchor",
+                json!({"pane_id": "w1:p-old", "token": "tok-old-anchor",
+                       "adapter": "herdr-foreign", "anchor_rule": 1,
+                       "harness_identity": identity}),
+            ),
+            (
+                "flaky",
+                json!({"pane_id": "w1:p-flaky", "token": "tok-flaky"}),
+            ),
+            (
+                "tmux-lane",
+                json!({"pane_id": "w1:p-tmux", "token": "tok-tmux",
+                       "adapter": "tmux", "backend": "tmux"}),
+            ),
+        ] {
+            write_agent(&registry, name, extra);
+        }
+        for pane in [
+            "w1:p1",
+            "w1:p-gone",
+            "w1:p-adopted",
+            "w1:p-old",
+            "w1:p-tmux",
+        ] {
+            client.missing_panes.insert(pane.to_owned());
+        }
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let listing =
+            crate::restore::tabs_listing(&client, &registry, &config(&registry), &host, None)
+                .unwrap();
+        assert_eq!(listing["own_workspace"], "w1", "{listing}");
+        assert!(listing.get("designation_problem").is_none(), "{listing}");
+        let rows = listing["pane_missing"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["coord", "gone-adopted", "gone-native", "old-anchor"]
+        );
+        let by_name = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap();
+        assert_eq!(by_name("coord")["designated_coordinator"], true);
+        assert_eq!(by_name("coord")["retire_command"], Value::Null);
+        assert_eq!(by_name("coord")["note"], "revive with restore");
+        assert!(by_name("gone-adopted")["retire_command"]
+            .as_str()
+            .unwrap()
+            .contains("--retire-dead-adoption --expected-token <token>"));
+        assert!(by_name("gone-native")["retire_command"]
+            .as_str()
+            .unwrap()
+            .contains("--retire-dead-native --expected-token <token>"));
+        assert_eq!(by_name("old-anchor")["retire_command"], Value::Null);
+        let printed = listing.to_string();
+        for token in [
+            "tok-gone-native",
+            "tok-gone-adopted",
+            "tok-old-anchor",
+            "tok-flaky",
+            "tok-tmux",
+        ] {
+            assert!(!printed.contains(token), "listing leaks {token}");
+        }
+        for key in ["would_do", "preview_after_grace"] {
+            assert!(
+                !listing[key].to_string().contains("p-gone")
+                    && !listing[key].to_string().contains("p-adopted")
+                    && !listing[key].to_string().contains("p-old"),
+                "pane-missing rows plan no action in {key}: {}",
+                listing[key]
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn designation_problem_is_uniform_and_never_moves_the_check_exit() {
+        // #2733: list, check, enable, and apply all follow the registry
+        // designation and report a disagreement. A problem alone is no
+        // violation: a clean workspace checks clean with one reported.
+        let (root, registry, client) = clean_fixture("designation");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_healthy();
+        // Designation alone names the coordinator: without following
+        // it the check could not prove a coordinator at all.
+        fs::write(
+            registry.join("restore.json"),
+            json!({"schema": "agentctl-restore/v1"}).to_string(),
+        )
+        .unwrap();
+        write_designation(&registry, "coord");
+        let check = tabs_check(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            Some(&host.health_path),
+        );
+        assert_eq!(check.exit_code, 0, "{}", check.document);
+        fs::write(
+            registry.join("restore.json"),
+            json!({"schema": "agentctl-restore/v1", "coordinator": "coord"}).to_string(),
+        )
+        .unwrap();
+        write_private(&registry.join("coordinator.json"), "not json");
+        let check = tabs_check(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            Some(&host.health_path),
+        );
+        assert_eq!(check.exit_code, 0, "{}", check.document);
+        assert!(check.document["designation_problem"]
+            .as_str()
+            .unwrap()
+            .contains("unreadable"));
+        assert!(check.text.contains("designation_problem:"));
+        // restore.json names coord; the registry designates lane-a.
+        write_designation(&registry, "lane-a");
+        let listing = crate::restore::tabs_listing(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert!(
+            listing["designation_problem"]
+                .as_str()
+                .unwrap()
+                .contains("lane-a"),
+            "{listing}"
+        );
+        let check = tabs_check(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            Some(&host.health_path),
+        );
+        assert!(check.document["designation_problem"]
+            .as_str()
+            .unwrap()
+            .contains("lane-a"));
+        let enable = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, false),
+        );
+        assert!(
+            enable.document["designation_problem"]
+                .as_str()
+                .unwrap()
+                .contains("lane-a"),
+            "{}",
+            enable.document
+        );
+        assert!(
+            enable.document["dry_run"]["pane_missing"].is_array(),
+            "{}",
+            enable.document
+        );
+        let applied = crate::restore::tabs_apply(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert!(
+            applied["designation_problem"]
+                .as_str()
+                .unwrap()
+                .contains("lane-a"),
+            "{applied}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -16423,6 +16423,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if let Some(at) = record.viewer_created_at() {
             row[control::VIEWER_CREATED] = json!(at);
         }
+        // Census-only (#2733): whether a valid current-rule harness
+        // anchor stands. `harness_anchor` already applies `anchor_rule`,
+        // so an identity an earlier pinning rule wrote reads false here
+        // exactly as dead-adoption retirement judges it; no identity
+        // value rides into the census.
+        row["harness_anchor"] = json!(record
+            .harness_anchor()
+            .is_some_and(|identity| identity.valid()));
         Ok(row)
     }
 

@@ -682,7 +682,63 @@ impl RestoreConfig {
             _ => Ok(()),
         }
     }
+}
 
+/// Make `config` follow the registry's coordinator designation, or say
+/// why it cannot. A designation that cannot be read, or that disagrees
+/// with `restore.json`, never stops `restore`, `watch`, or `tabs`
+/// (list, apply, check, or enable): they go on with `restore.json`'s
+/// own coordinator and report the problem (#2733). Generic over the
+/// client so tests drive the same code the commands run.
+pub(crate) fn designation_problem<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &mut RestoreConfig,
+) -> Option<String> {
+    let manager = match ManagedAgents::new(client, registry) {
+        Ok(manager) => manager,
+        Err(error) => {
+            return Some(format!(
+                "the coordinator designation is unreadable: {error}"
+            ));
+        }
+    };
+    let designated = match manager.designated_coordinator() {
+        Ok(designated) => designated,
+        Err(error) => {
+            return Some(format!(
+                "the coordinator designation is unreadable: {error}"
+            ));
+        }
+    };
+    config.resolve_coordinator_alias(&manager, designated.as_deref());
+    config
+        .follow_designation(designated)
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// The coordinator candidates a listing marks (#2733): the configured
+/// coordinator (restore.json's, after designation following) and the
+/// registry's designated coordinator, resolved by token. When the two
+/// disagree — or `exclude` lists the designated name — both are named,
+/// so a confused configuration never offers either candidate for
+/// retirement. Reporting only: this set closes and keeps nothing.
+pub(crate) fn coordinator_candidates<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    config: &RestoreConfig,
+) -> std::collections::BTreeSet<String> {
+    let mut candidates = std::collections::BTreeSet::new();
+    if let Some(name) = &config.coordinator {
+        candidates.insert(name.clone());
+    }
+    if let Ok(Some(name)) = manager.designated_coordinator() {
+        candidates.insert(name);
+    }
+    candidates
+}
+
+impl RestoreConfig {
     fn empty() -> Self {
         Self {
             schema: CONFIG_SCHEMA.to_owned(),
@@ -7499,12 +7555,15 @@ fn agent_facts_of(name: &str, status: &Value) -> crate::tabs::AgentFacts {
     crate::tabs::AgentFacts {
         cwd: status["cwd"].as_str().unwrap_or_default().to_owned(),
         name: name.to_owned(),
+        adapter: status["adapter"].as_str().unwrap_or_default().to_owned(),
+        backend: status["backend"].as_str().unwrap_or_default().to_owned(),
         pane_id: status["pane_id"].as_str().map(str::to_owned),
         viewer_tab_id: status["viewer_tab_id"].as_str().map(str::to_owned),
         lifecycle: status["lifecycle"].as_str().unwrap_or_default().to_owned(),
         headless: status["mode"].as_str() == Some("headless"),
         viewer_is_tail: status["viewer_kind"].as_str() == Some("tail"),
         viewer_created_at: status["viewer_created_at"].as_f64(),
+        harness_anchor: status["harness_anchor"].as_bool().unwrap_or(false),
         live_proven: false,
         workspace_id: status["workspace_id"].as_str().map(str::to_owned),
         terminal_id: status["terminal_id"].as_str().map(str::to_owned),
@@ -7984,7 +8043,10 @@ fn sort_listing_rows(rows: &mut [crate::tabs::PreviewRow], facts: &crate::tab_or
 /// plans with every grace assumed elapsed and then shapes those closes
 /// into previews (#2741, [`crate::tabs::shape_preview`]); the recorded
 /// standalone clocks, when this boot's and fresh, say how much grace is
-/// really left.
+/// really left. The config follows the registry designation first
+/// (#2733, reporting `designation_problem` when it cannot), and
+/// pane-missing records ride along under `pane_missing` with placeholders
+/// in place of any token or digest; they are rows only and plan no action.
 pub fn tabs_listing<A: ManagedApi + ?Sized>(
     client: &A,
     registry: &Path,
@@ -8076,6 +8138,14 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
     socket: Option<&Path>,
     seams: &HygieneSeams<'_>,
 ) -> Result<DryRunFacts> {
+    // #2733: listing, check, and enable all take the coordinator from
+    // the registry designation when restore.json names none, exactly as
+    // restore and watch do; a problem is reported, never dropped.
+    // Callers that already resolved (check, enable) resolve the same
+    // way again, so the listing and their own report cannot disagree.
+    let mut resolved = config.clone();
+    let designation = designation_problem(client, registry, &mut resolved);
+    let config = &resolved;
     let manager = crate::subagents::ManagedAgents::new(client, registry)
         .map_err(|error| fail(error.to_string()))?;
     let census = gather_census(client, &manager, registry, config, socket, seams)?;
@@ -8161,7 +8231,30 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
     let ranked = census_ranked_entries(&census, &manager, config, &shown);
     let mut proposed = would_do.clone();
     proposed.extend(preview.iter().cloned());
-    let listing = json!({
+    // #2733: pane-missing rows only on Herdr's own proof the pane is
+    // gone: the seat's fate is `PaneFate::Gone`, which the census sets
+    // only when Herdr positively answers the pane does not exist. A
+    // pane that answers again, or whose lookup fails any other way
+    // (a code-less transient error included), is not proven missing.
+    // Deliberately narrower than stop's missing-pane proof, which also
+    // accepts a workspace- or tab-missing answer. The census reads
+    // records before the pane listing, so a lane started mid-listing is
+    // absent, never listed while live. No action above is planned from
+    // these rows.
+    let candidates = coordinator_candidates(&manager, config);
+    let pane_missing: Vec<crate::tabs::PaneMissingRow> =
+        crate::tabs::pane_missing_rows(&census.agents, &census.pane_facts, &candidates)
+            .into_iter()
+            .filter(|row| {
+                census
+                    .evidence
+                    .seats
+                    .iter()
+                    .find(|seat| seat.agent == row.name)
+                    .is_some_and(|seat| seat.fate == Some(crate::tabs::PaneFate::Gone))
+            })
+            .collect();
+    let mut listing = json!({
         "grace_assumed_elapsed": true,
         "census_truncated": census.truncated,
         "own_workspace": census.evidence.own_workspace,
@@ -8178,6 +8271,13 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
             "grace_assumed": preview_row.grace_assumed,
             "grace_remaining_seconds": preview_row.grace_remaining_seconds,
         })).collect::<Vec<_>>(),
+        "pane_missing": pane_missing.iter().map(|row| json!({
+            "name": row.name, "pane_id": row.pane_id,
+            "lifecycle": row.lifecycle, "finding": "pane-missing",
+            "retire_command": row.retire_command,
+            "designated_coordinator": row.designated_coordinator,
+            "note": if row.designated_coordinator { json!("revive with restore") } else { Value::Null },
+        })).collect::<Vec<_>>(),
         "would_do": would_do.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
         "preview_after_grace": preview.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
         "outside_findings": outside.iter().map(|duplicate| json!({
@@ -8186,6 +8286,9 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
             "detail": "reported, not acted on",
         })).collect::<Vec<_>>(),
     });
+    if let Some(problem) = designation {
+        listing["designation_problem"] = json!(problem);
+    }
     Ok(DryRunFacts {
         listing,
         own_workspace: census.evidence.own_workspace.clone(),
@@ -8354,8 +8457,27 @@ pub fn tabs_apply<A: ManagedApi + ?Sized>(
     )
 }
 
-/// [`tabs_apply`] with explicit [`HygieneSeams`].
+/// [`tabs_apply`] with explicit [`HygieneSeams`]. The config follows
+/// the registry designation first (#2733), and every outcome — a pass, a
+/// pin, or a held lock — reports `designation_problem` when it cannot.
 pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    socket: Option<&Path>,
+    seams: &HygieneSeams<'_>,
+) -> Result<Value> {
+    let mut resolved = config.clone();
+    let designation = designation_problem(client, registry, &mut resolved);
+    let mut applied = tabs_apply_resolved(client, registry, &resolved, host, socket, seams)?;
+    if let Some(problem) = designation {
+        applied["designation_problem"] = json!(problem);
+    }
+    Ok(applied)
+}
+
+fn tabs_apply_resolved<A: ManagedApi + ?Sized>(
     client: &A,
     registry: &Path,
     config: &RestoreConfig,
@@ -9915,12 +10037,15 @@ mod tests {
         ]);
         let mut agents = vec![crate::tabs::AgentFacts {
             name: "agent-a".to_owned(),
+            adapter: "herdr".to_owned(),
+            backend: "herdr".to_owned(),
             pane_id: Some("w1:p1".to_owned()),
             viewer_tab_id: Some("w1:t2".to_owned()),
             lifecycle: "running".to_owned(),
             headless: false,
             viewer_is_tail: false,
             viewer_created_at: None,
+            harness_anchor: false,
             cwd: "/work/slot".to_owned(),
             live_proven: false,
             workspace_id: Some("w1".to_owned()),

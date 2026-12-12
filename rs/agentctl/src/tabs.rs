@@ -63,6 +63,12 @@ pub struct PaneFacts {
 pub struct AgentFacts {
     /// The agent's registered name.
     pub name: String,
+    /// Its record's adapter (`herdr`, `herdr-foreign`, `agentcloud`, ...).
+    pub adapter: String,
+    /// Its record's terminal backend (`herdr`, `tmux`, ...). The tab
+    /// census is Herdr's, so a record of another backend is invisible to
+    /// it, never pane-missing (doctor's `backend-mismatch` guard, #2733).
+    pub backend: String,
     /// Its registered pane, when it has one.
     pub pane_id: Option<String>,
     /// Its recorded viewer tab, when named.
@@ -79,6 +85,11 @@ pub struct AgentFacts {
     /// recorded (#2791: a just-created viewer is never judged blank,
     /// in a dry run either).
     pub viewer_created_at: Option<f64>,
+    /// Whether the record carries a valid harness anchor from the
+    /// current pinning rule (`anchor_rule`): the identity a
+    /// dead-adoption retirement proves from. An identity written under
+    /// an earlier rule, or none, is no anchor and no retire flag fits.
+    pub harness_anchor: bool,
     /// Its recorded working directory.
     pub cwd: String,
     /// The pinned process is proven live as the pane's foreground process.
@@ -1005,6 +1016,111 @@ pub fn outside_duplicates(
         .collect()
 }
 
+/// The retire flag that fits one record kind, when a dead-record retire
+/// form applies at all (#2733, shapes from #2716/#2662 as the stop code
+/// accepts them): an owned native record (`herdr`, `herdr-pane` or
+/// `herdr-relay` adapter, running or launch-failed, interactive) takes
+/// `--retire-dead-native`; an adopted record (`herdr-foreign`, running,
+/// interactive) with a valid current-rule harness anchor takes
+/// `--retire-dead-adoption`. Anything else — another lifecycle, a
+/// headless or cloud record, another backend, an adopted record with no
+/// such identity (whose form is a different proof) — has no such form,
+/// and its row names none rather than a command that would refuse.
+fn pane_missing_retire_flag(agent: &AgentFacts) -> Option<&'static str> {
+    if agent.backend != "herdr" || agent.headless {
+        return None;
+    }
+    match agent.adapter.as_str() {
+        "herdr" | "herdr-pane" | "herdr-relay"
+            if matches!(agent.lifecycle.as_str(), "running" | "launch_failed") =>
+        {
+            Some("--retire-dead-native")
+        }
+        "herdr-foreign" if agent.lifecycle == "running" && agent.harness_anchor => {
+            Some("--retire-dead-adoption")
+        }
+        _ => None,
+    }
+}
+
+/// The retire command shape for a pane-missing record (#2733): command
+/// shape only, with placeholders — a listing never prints a record's
+/// token or digest values.
+#[must_use]
+pub fn pane_missing_retire_command(name: &str, flag: &str) -> String {
+    format!(
+        "agentctl stop {name} {flag} --expected-token <token> \
+         --expected-record-sha256 <sha256-of-agent.json>"
+    )
+}
+
+/// One pane-missing record for an `agentctl tabs` listing (#2733): a
+/// Herdr-backend record of this registry whose recorded pane is absent
+/// from the live census. The caller keeps only rows Herdr itself proves
+/// gone. Listing only: hygiene never retires a record; the named stop
+/// form does, and plans no action from a row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneMissingRow {
+    /// The registered agent whose pane is missing.
+    pub name: String,
+    /// Its recorded pane, absent from the census.
+    pub pane_id: String,
+    /// Its recorded lifecycle.
+    pub lifecycle: String,
+    /// The exact retire command shape for this record's kind, with
+    /// placeholders in place of its token and digest; `None` when no
+    /// dead-record retire form applies, and for a coordinator, which is
+    /// revived, not retired.
+    pub retire_command: Option<String>,
+    /// Whether this record is a coordinator candidate (the designated
+    /// coordinator, or restore.json's when the two disagree): its row
+    /// is marked and names no retire command, because acting on one
+    /// would archive the coordinator instead of reviving it with
+    /// `restore` (#2733).
+    pub designated_coordinator: bool,
+}
+
+/// The pane-missing rows of one listing, by agent name: every agent in
+/// `agents` (this registry's records only) whose recorded pane no live
+/// pane in `panes` carries. A record of another terminal backend is
+/// never a row: this census is Herdr's and cannot see its pane, so it is
+/// backend-mismatched, not missing (doctor's guard). Records with no
+/// recorded pane hold no pane that could be missing. A coordinator
+/// candidate's row (`coordinators`) is marked and names no command.
+#[must_use]
+pub fn pane_missing_rows(
+    agents: &[AgentFacts],
+    panes: &[PaneFacts],
+    coordinators: &BTreeSet<String>,
+) -> Vec<PaneMissingRow> {
+    let live: BTreeSet<&str> = panes.iter().map(|pane| pane.pane_id.as_str()).collect();
+    let mut rows: Vec<PaneMissingRow> = agents
+        .iter()
+        .filter(|agent| agent.backend == "herdr")
+        .filter_map(|agent| {
+            let pane_id = agent.pane_id.as_ref()?;
+            if live.contains(pane_id.as_str()) {
+                return None;
+            }
+            let designated_coordinator = coordinators.contains(&agent.name);
+            Some(PaneMissingRow {
+                name: agent.name.clone(),
+                pane_id: pane_id.clone(),
+                lifecycle: agent.lifecycle.clone(),
+                retire_command: if designated_coordinator {
+                    None
+                } else {
+                    pane_missing_retire_flag(agent)
+                        .map(|flag| pane_missing_retire_command(&agent.name, flag))
+                },
+                designated_coordinator,
+            })
+        })
+        .collect();
+    rows.sort_by(|left, right| left.name.cmp(&right.name));
+    rows
+}
+
 /// One row of an `agentctl tabs` listing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabRow {
@@ -1628,12 +1744,15 @@ mod tests {
     fn agent(name: &str, pane: Option<&str>) -> AgentFacts {
         AgentFacts {
             name: name.into(),
+            adapter: "herdr".into(),
+            backend: "herdr".into(),
             pane_id: pane.map(str::to_owned),
             viewer_tab_id: None,
             lifecycle: "running".into(),
             headless: false,
             viewer_is_tail: false,
             viewer_created_at: None,
+            harness_anchor: false,
             cwd: "/work/slot".into(),
             live_proven: pane.is_some(),
             workspace_id: Some("w1".into()),
@@ -2922,6 +3041,81 @@ mod tests {
                 .any(|a| matches!(a, TabAction::CreateViewer { .. })),
             "{actions:?}"
         );
+    }
+
+    #[test]
+    fn pane_missing_rows_name_the_record_and_the_retire_shape_without_a_token() {
+        // #2733: the retire shape fits the record kind (#2716/#2662), a
+        // kind no form fits names none, and shapes carry placeholders.
+        // A live pane, no pane, and another backend are not rows; both
+        // coordinator candidates are marked and name no command.
+        let panes = vec![pane("w1:p1", "w1:t1", "w1", "live", false, false)];
+        let mut adopted = agent("adopted", Some("w1:p7"));
+        adopted.adapter = "herdr-foreign".into();
+        adopted.harness_anchor = true;
+        let mut identityless = agent("identityless", Some("w1:p4"));
+        identityless.adapter = "herdr-foreign".into();
+        let mut headless = agent("headless", Some("w1:p3"));
+        headless.headless = true;
+        let mut stopped = agent("stopped", Some("w1:p6"));
+        stopped.lifecycle = "stopped".into();
+        let mut beta = agent("beta", Some("w1:p2"));
+        beta.lifecycle = "launch_failed".into();
+        let mut tmux_lane = agent("tmux-lane", Some("w1:p5"));
+        tmux_lane.adapter = "tmux".into();
+        tmux_lane.backend = "tmux".into();
+        let agents = vec![
+            agent("zeta", Some("w1:p9")),
+            agent("alpha", Some("w1:p8")),
+            beta,
+            adopted,
+            identityless,
+            headless,
+            stopped,
+            tmux_lane,
+            agent("live", Some("w1:p1")),
+            agent("paneless", None),
+        ];
+        let rows = pane_missing_rows(
+            &agents,
+            &panes,
+            &BTreeSet::from(["alpha".to_owned(), "zeta".to_owned()]),
+        );
+        let shape = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .unwrap()
+                .retire_command
+                .clone()
+        };
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            [
+                "adopted",
+                "alpha",
+                "beta",
+                "headless",
+                "identityless",
+                "stopped",
+                "zeta"
+            ]
+        );
+        assert_eq!(
+            shape("adopted").as_deref(),
+            Some(
+                "agentctl stop adopted --retire-dead-adoption --expected-token <token> \
+                 --expected-record-sha256 <sha256-of-agent.json>"
+            )
+        );
+        assert!(shape("beta").unwrap().contains("--retire-dead-native"));
+        for name in ["alpha", "headless", "identityless", "stopped", "zeta"] {
+            assert_eq!(shape(name), None, "{name}");
+        }
+        assert!(rows
+            .iter()
+            .filter(|row| row.designated_coordinator)
+            .map(|row| row.name.as_str())
+            .eq(["alpha", "zeta"]));
     }
 
     #[test]

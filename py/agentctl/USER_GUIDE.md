@@ -2286,7 +2286,26 @@ kernel proves is an idle shell with an empty composer, past
 `bare_shell_grace_seconds` in the clocks recorded in
 `REGISTRY/tab-hygiene.json` (schema `agentctl-tab-hygiene/v1`; a watch
 daemon keeps the same clocks in its own health file). A claimed pane is
-never closed. `restore` runs one such pass at its end, on by default
+never closed. `tabs` list, `--apply`, `check`, and `enable` all
+follow the registry coordinator designation like `restore` does: when
+`restore.json` names no coordinator the designated one is used, and
+when they disagree — or `exclude` lists the designated name, or the
+designation cannot be read — `restore.json`'s coordinator stands and
+every form reports `designation_problem`; on `check` that field is no
+violation by itself, so the exit still rests on the drift its rows
+prove. The listing's `pane_missing` rows name each Herdr-backend
+record whose recorded pane Herdr itself proves gone (a transient
+lookup failure proves nothing), with the retire command shape that
+fits the record: `--retire-dead-native` for an owned native record,
+`--retire-dead-adoption` for an adopted one carrying a valid harness
+anchor from the current pinning rule, and no command when neither
+form fits — placeholders only, never the record's token or digest.
+A coordinator candidate's row (the designated one, and
+`restore.json`'s when they disagree) is marked
+`designated_coordinator` and names no command: revive it with
+`restore`, do not retire it. Rows plan no action; retiring stays with
+the named stop form, which re-proves the record dead.
+`restore` runs one such pass at its end, on by default
 (turn it off with `tab_hygiene: false` under `duties`), but hygiene does
 not depend on restore finishing (#2912
 tab-hygiene-after-refused-restore): the watch daemon runs the pass every

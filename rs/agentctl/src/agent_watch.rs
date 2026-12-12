@@ -14059,12 +14059,15 @@ mod tests {
         bare.insert("w1:p1".to_owned(), 0.0);
         let agents = vec![crate::tabs::AgentFacts {
             name: "other".to_owned(),
+            adapter: "herdr".to_owned(),
+            backend: "herdr".to_owned(),
             pane_id: Some("w1:p0".to_owned()),
             viewer_tab_id: None,
             lifecycle: "running".to_owned(),
             headless: false,
             viewer_is_tail: false,
             viewer_created_at: None,
+            harness_anchor: false,
             cwd: "/work/slot".to_owned(),
             live_proven: true,
             workspace_id: Some("w1".to_owned()),
