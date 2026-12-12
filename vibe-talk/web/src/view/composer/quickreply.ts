@@ -32,8 +32,9 @@ export interface QuickReplyListenersDependencies {
   watchBoxInsertions(box: HTMLElement): unknown;
   /** What is written in the box, kept as it is written. */
   noteQuickReplyInput(): unknown;
-  /** While dictation listens: the keyboard asked back, and listening stopped. */
+  /** While dictation listens: the keyboard asked back; its toggle pressed; listening stopped. */
   showKeyboard(): unknown;
+  toggleDictation(): unknown;
   stopDictation(): unknown;
   /** The Draft chip, and React in the paused read's strip, pressed. */
   pressDraftChip(): unknown;
@@ -112,11 +113,21 @@ export function mountQuickReplyListeners(deps: QuickReplyListenersDependencies):
   deps.watchBoxInsertions(box);
   // `#819`. Kept on the device as it is written, dictation included.
   listen<Event>(box, "input", () => deps.noteQuickReplyInput());
-  // `#829 voice-page-dictation-polish`. A tap in the box while it listens asks for the keyboard back; a tap on the
-  // microphone badge stops listening, the focus staying in the box.
+  // `#829 voice-page-dictation-polish`. A tap in the box while it listens asks for the keyboard back.
+  // `#3210 vt-reader-mic-toggle`. The microphone toggle stops listening or resumes it; a pointer press
+  // takes no focus, so the box keeps its focus and caret and typing carries on, while the keyboard reaches
+  // the button itself (Tab, then Enter or Space) as any button.
   listen<Event>(box, "pointerdown", () => deps.showKeyboard());
   listen<Event>(el("quick-reply-mic"), "mousedown", keepSelection);
-  listen<Event>(el("quick-reply-mic"), "click", () => deps.stopDictation());
+  listen<Event>(el("quick-reply-mic"), "click", () => deps.toggleDictation());
+  // `#3210`. Focus leaving the pop-up for another control stops the microphone: nobody is speaking into a
+  // box they have left. Focus moving inside it (the toggle, Send, the discard question) does not, and nor
+  // does focus going to nothing -- a tap on the pop-up's own words, or the browser's microphone prompt --
+  // where a tap outside the pop-up closes it (below), which stops listening as closing always has.
+  listen<FocusEvent>(el("quick-reply"), "focusout", (event) => {
+    const next = event && event.relatedTarget as Node | null;
+    if (next && !nodeWithin(el("quick-reply"), next)) deps.stopDictation();
+  });
   listen<Event>(left("draft-chip"), "click", () => deps.pressDraftChip());
   // `#821 voice-page-read-aloud-react`. React, in the paused read's strip.
   listen<Event>(el("read-react"), "click", () => deps.reactToHeldSentence());

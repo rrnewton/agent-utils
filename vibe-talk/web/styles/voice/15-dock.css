@@ -366,34 +366,37 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent), 0 4px 18px color-mix(in srgb, var(--shadow) 30%, transparent);
 }
 
-/* `#829 voice-page-dictation-polish`. The microphone badge, hanging off the listening box's lower-left corner
-   as a reaction hangs off a message: small and round, breathing gently (still where the reader asks for less
-   motion), its target a thumb's though its disc is small. */
+/* `#3210 vt-reader-mic-toggle`. The microphone toggle in the listening box, under its words: a pill of
+   icon and words ("Listening" / "Mic off") at least a thumb's 44px tall, lit and breathing gently while
+   pressed (still where the reader asks for less motion), quiet while off. In the box's flow, never hanging
+   off its corner, so placing the box keeps the whole toggle on screen. */
 #quick-reply-mic {
-  position: absolute;
-  left: -0.5rem;
-  /* Only a little below the box: placed low, the box stands 8px over the screen's foot or the keyboard. */
-  bottom: -0.25rem;
+  justify-self: start;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2rem;
-  height: 2rem;
-  padding: 0;
-  border: 2px solid var(--panel);
-  border-radius: 50%;
+  gap: 0.4rem;
+  min-width: max(44px, 2.75rem);
+  min-height: max(44px, 2.75rem);
+  padding: 0.35rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+#quick-reply-mic[aria-pressed="true"] {
   background: var(--accent);
   color: var(--on-accent);
-  box-shadow: 0 1px 4px color-mix(in srgb, var(--shadow) 40%, transparent);
-  touch-action: manipulation;
   animation: quick-reply-mic-pulse 1.6s ease-in-out infinite;
 }
 
-#quick-reply-mic::before {
-  content: "";
-  position: absolute;
-  inset: -0.45rem;
-  border-radius: 50%;
+#quick-reply-mic[aria-pressed="false"] {
+  opacity: 0.75;
 }
 
 #quick-reply-mic[hidden] {
@@ -401,8 +404,9 @@
 }
 
 #quick-reply-mic svg {
-  width: 1.1rem;
-  height: 1.1rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  flex: none;
 }
 
 @keyframes quick-reply-mic-pulse {

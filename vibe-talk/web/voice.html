@@ -4743,6 +4743,13 @@ writable = true</pre>
     <div id="quick-reply" class="quick-reply" role="group" aria-label="Quick reply" hidden>
       <blockquote id="quick-reply-quote" class="quick-reply-quote"></blockquote>
       <textarea id="quick-reply-text" enterkeyhint="send" data-lpignore="true" data-1p-ignore="true" data-form-type="other" rows="2" aria-label="Your reply to the quoted words" placeholder="Reply to these words"></textarea>
+      <!-- `#3210 vt-reader-mic-toggle`. The listening indicator is the toggle itself, in the box under the
+           words: icon and words, a thumb's target, pressed while the recognition runs. A tap stops the
+           microphone at once and it stays up saying "Mic off"; a tap again resumes. Only a reply dictation
+           was started for draws it, and closing the box puts it away. -->
+      <button id="quick-reply-mic" type="button" aria-pressed="false" title="Listening. Tap to stop." hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11Z" /></svg><span id="quick-reply-mic-label">Listening</span>
+      </button>
       <div class="quick-reply-actions">
         <!-- `#1315 floating-reply-dock`: at the actions row's start, the box's lower-left: docking
              moves the draft, its quote and its Post to main choice into the reply in the stream. -->
@@ -4764,11 +4771,6 @@ writable = true</pre>
         <button id="quick-reply-discard-yes" type="button">Yes</button>
         <button id="quick-reply-discard-no" class="secondary" type="button">No</button>
       </div>
-      <!-- `#829 voice-page-dictation-polish`. Listening: a round microphone badge hanging off the box's lower-left
-           corner, while the recognition runs and no longer. A tap on it stops listening. -->
-      <button id="quick-reply-mic" type="button" aria-label="Stop listening" title="Listening. Tap to stop." hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11Z" /></svg>
-      </button>
     </div>
 
     <!--

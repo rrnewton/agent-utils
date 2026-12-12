@@ -561,6 +561,49 @@ test("`#1967 vibe-talk-reader-pause-on-any-composer`: dictation holds a playing 
   dictation.stop();
 });
 
+test("`#3210 vt-reader-mic-toggle`: the toggle stops dictation at once, keeps its words, hears nothing late, and resumes after them", () => {
+  const { createDictation, DICTATION_LISTENING, DICTATION_STOPPED } = VIEW_COMPOSER;
+  const box = { value: "", getAttribute: () => null, setAttribute: () => {}, removeAttribute: () => {} };
+  const said = [];
+  const states = [];
+  const made = [];
+  class Fake {
+    constructor() { made.push(this); this.aborted = false; }
+    start() {}
+    abort() { this.aborted = true; }
+  }
+  const dictation = createDictation({
+    recognition: () => Fake, lang: () => "en-GB", box: () => box,
+    say: (text) => said.push(text), listening: (on, offered) => states.push([on, offered]), settled: () => {},
+  });
+  const result = (words, isFinal = true) => ({ resultIndex: 0, results: [Object.assign([{ transcript: words }], { isFinal })] });
+  assert.equal(dictation.start(), true);
+  made.at(-1).onresult(result("kept words", false));
+  // Off: the recognition (the only handle on the microphone it opened) is aborted at once, the
+  // toggle stays offered, and a result already on its way from that session appends nothing.
+  assert.equal(dictation.toggle(), false);
+  assert.deepStrictEqual([made.at(-1).aborted, dictation.active(), states.at(-1), said.at(-1), box.value],
+    [true, false, [false, true], DICTATION_STOPPED, "kept words"]);
+  made.at(-1).onresult(result(" late words"));
+  made.at(-1).onend();
+  assert.deepStrictEqual([box.value, made.length], ["kept words", 1], "a stopped session was heard or restarted");
+  // Typed while off, then on again: a fresh recognition, hearing after everything in the box.
+  box.value = "kept words, typed";
+  assert.equal(dictation.toggle(), true);
+  assert.deepStrictEqual([made.length, dictation.active(), states.at(-1), said.at(-1)], [2, true, [true, true], DICTATION_LISTENING]);
+  made.at(-1).onresult(result(" and resumed"));
+  assert.equal(box.value, "kept words, typed and resumed");
+  // No recognition, and a permission refusal, offer no toggle to resume with.
+  made.at(-1).onerror({ error: "not-allowed" });
+  assert.deepStrictEqual(states.at(-1), [false, false]);
+  const none = createDictation({
+    recognition: () => null, lang: () => "en-GB", box: () => box,
+    say: () => {}, listening: (on, offered) => states.push([on, offered]), settled: () => {},
+  });
+  assert.equal(none.toggle(), false);
+  assert.deepStrictEqual(states.at(-1), [false, false]);
+});
+
 test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's listeners mount in the page's order, reach what each names, and come down again", () => {
   const { mountQuickReplyListeners } = VIEW_COMPOSER;
   const log = [];
@@ -600,6 +643,7 @@ test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's 
       watchBoxInsertions: (box) => log.push(`watch ${box.name}`),
       noteQuickReplyInput: () => log.push("input"),
       showKeyboard: () => log.push("keyboard"),
+      toggleDictation: () => log.push("toggle dictation"),
       stopDictation: () => log.push("stop dictation"),
       pressDraftChip: () => log.push("draft chip"),
       reactToHeldSentence: () => log.push("react"),
@@ -618,7 +662,7 @@ test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's 
       "listen quick-reply-dock click", "listen quick-reply-send click", "listen quick-reply-cancel click", "listen quick-reply-discard-yes click",
       "listen quick-reply-discard-yes keydown", "listen quick-reply-discard-no keydown", "listen quick-reply-discard-no click",
       "listen quick-reply-text keydown", "watch quick-reply-text", "listen quick-reply-text input", "listen quick-reply-text pointerdown",
-      "listen quick-reply-mic mousedown", "listen quick-reply-mic click", "listen left:draft-chip click", "listen read-react click",
+      "listen quick-reply-mic mousedown", "listen quick-reply-mic click", "listen quick-reply focusout", "listen left:draft-chip click", "listen read-react click",
       "listen document pointerdown capture", "listen document pointerup capture", "listen document pointercancel capture",
       "listen document scroll capture passive", "listen viewport resize",
       "listen document scroll capture passive"], "a listener was added out of the page's order");
@@ -644,11 +688,16 @@ test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's 
     fire("quick-reply-text", "pointerdown");
     fire("quick-reply-mic", "mousedown", event({ n: 5 }));
     fire("quick-reply-mic", "click");
+    // `#3210 vt-reader-mic-toggle`: focus moving inside the box (Tab to the toggle or Send), or to
+    // nothing (a tap on its own words), keeps listening; focus leaving it for another control stops it.
+    fire("quick-reply", "focusout", { relatedTarget: target("mic-label", target("quick-reply")) });
+    fire("quick-reply", "focusout", { relatedTarget: null });
+    fire("quick-reply", "focusout", { relatedTarget: target("read-aloud") });
     fire("left:draft-chip", "click");
     fire("read-react", "click");
     assert.deepStrictEqual(log, ["note selection 0", "prevent 2", "chip 0", "prevent 6", "stop 6", "prevent 6", "stop 6", "dismiss 0", "dock", "send 0", "cancel", "discard true", "discard false",
       "prevent Escape", "stop Escape", "close", "prevent Escape", "stop Escape", "close", "box key Enter", "input", "keyboard",
-      "prevent 5", "stop dictation", "draft chip", "react"]);
+      "prevent 5", "toggle dictation", "stop dictation", "draft chip", "react"]);
     log.length = 0;
     // A tap outside puts the box down; one inside it or on any chip that opens it does not, nor any tap while it is
     // shut. The chips are the left column's, React's included, though its press is heard on the page's own.

@@ -19,6 +19,15 @@
 // recognition that ends at once forever cannot spin. A later setting may offer the keyboard's microphone
 // instead of the page's (`start` is where that choice would go, leaving `launch` and the restart below
 // as the page microphone's own); it is not built here.
+//
+// `#3210 vt-reader-mic-toggle`. The owner: the pop-up auto-listens, with no way to stop the microphone -- the
+// small unlabelled badge that stopped it said nothing, and once stopped it was gone, so nothing resumed it
+// either. The indicator is a real toggle now (the page draws it): `toggle` stops at once or starts again,
+// and `listening` says whether it is offered at all, so it stays up saying the microphone is off after a
+// stop or the empty-session cap, and never shows where no recognition can run. Speech recognition exposes
+// no media track to release; aborting the session is the release, and the session is let go first, so a
+// result already on its way from it appends nothing. Nothing is remembered: every pop-up auto-listens as
+// it always did.
 
 /** The browser's recognition, as far as this reads it (`SpeechRecognition`, `webkitSpeechRecognition`). */
 export interface Recognition {
@@ -48,8 +57,11 @@ export interface DictationDependencies {
   box(): Pick<HTMLTextAreaElement, "value" | "getAttribute" | "setAttribute" | "removeAttribute">;
   /** Say `text` on the box's state line ("" clears it). */
   say(text: string): void;
-  /** The microphone is listening now, or not: for the box's look. */
-  listening(on: boolean): void;
+  /**
+   * The microphone is listening now, or not, and whether its toggle is offered (`#3210`): offered while it
+   * listens and after a stop it can resume from, never where no recognition can run.
+   */
+  listening(on: boolean, offered: boolean): void;
   /** Words the recognition settled on were written into the box: keep them as the draft. */
   settled(): void;
   /**
@@ -60,9 +72,10 @@ export interface DictationDependencies {
 }
 
 /** What the state line says while listening, where dictation cannot run, and when it has stopped. */
-const DICTATION_LISTENING = "Listening… speak your reply.";
+// `#3210`: the toggle says "Listening" / "Mic off" itself, so the line does not repeat it.
+const DICTATION_LISTENING = "Speak your reply.";
 const DICTATION_UNAVAILABLE = "Dictation is not available here: tap the microphone on your keyboard.";
-const DICTATION_STOPPED = "Stopped listening. Tap to listen again.";
+const DICTATION_STOPPED = "Stopped listening.";
 
 /** Empty sessions in a row after which listening stops instead of restarting (`#1503`, counted, not timed). */
 const DICTATION_EMPTY_SESSION_LIMIT = 5;
@@ -76,6 +89,8 @@ export interface Dictation {
   start(): boolean;
   /** Stop listening, keeping what is in the box. */
   stop(): void;
+  /** `#3210`. The toggle: stop at once where it listens, start again where it does not. Whether it listens now. */
+  toggle(): boolean;
   /** Whether it is listening now. */
   active(): boolean;
   /**
@@ -120,16 +135,16 @@ export function createDictation(deps: DictationDependencies): Dictation {
     wantListening = false;
     recognition = null;
     restore();
-    deps.listening(false);
+    deps.listening(false, false);
     deps.say(DICTATION_UNAVAILABLE);
     return false;
   }
 
-  function finish(said: string | null): void {
+  function finish(said: string | null, offered = true): void {
     wantListening = false;
     recognition = null;
     restore();
-    deps.listening(false);
+    deps.listening(false, offered);
     deps.say(said === null ? "" : said);
   }
 
@@ -174,7 +189,7 @@ export function createDictation(deps: DictationDependencies): Dictation {
       if (recognition !== heard) return;
       const error = event && typeof event.error === "string" ? event.error : "";
       if (DICTATION_FINAL_ERRORS.has(error)) {
-        finish(DICTATION_UNAVAILABLE);
+        finish(DICTATION_UNAVAILABLE, false);
         return;
       }
       // Silence and blips end nothing here: the session's own end restarts it while listening is wanted.
@@ -212,22 +227,25 @@ export function createDictation(deps: DictationDependencies): Dictation {
       wantListening = true;
       if (!launch()) return unavailable();
       quiet();
-      deps.listening(true);
+      deps.listening(true, true);
       deps.say(DICTATION_LISTENING);
       return true;
     },
     stop() {
       const heard = recognition;
-      if (heard === null) {
-        wantListening = false;
-        return;
-      }
+      if (heard === null && !wantListening) return;
+      // Let go before the abort (`finish` clears it), so nothing this session says late is heard.
       finish(DICTATION_STOPPED);
       try {
-        heard.abort();
+        heard?.abort();
       } catch (_error) {
         // Already over.
       }
+    },
+    toggle() {
+      if (wantListening) this.stop();
+      else this.start();
+      return wantListening;
     },
     active: () => wantListening,
     quietKeyboard() {

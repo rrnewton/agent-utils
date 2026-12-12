@@ -7337,10 +7337,17 @@ const dictation = createDictation({
   lang: () => (typeof navigator === "object" && navigator && navigator.language) || "en-US",
   box: () => el("quick-reply-text"),
   say: (text) => setTextIfChanged(el("quick-reply-state"), text),
-  listening: (on) => {
+  listening: (on, offered) => {
     el("quick-reply").toggleAttribute("data-listening", on);
-    // `#829 voice-page-dictation-polish`: the microphone badge, while it listens.
-    el("quick-reply-mic").hidden = !on;
+    // `#3210 vt-reader-mic-toggle`: the toggle itself, pressed and saying so while it listens, up saying
+    // "Mic off" after a stop it can resume from, and put away where no recognition can run. In the box's
+    // flow, so the box is placed again with the toggle drawn: the whole of it on screen.
+    const mic = el("quick-reply-mic");
+    mic.hidden = !offered;
+    mic.setAttribute("aria-pressed", String(on));
+    mic.title = on ? "Listening. Tap to stop." : "Microphone off. Tap to listen again.";
+    setTextIfChanged(el("quick-reply-mic-label"), on ? "Listening" : "Mic off");
+    if (!el("quick-reply").hidden) quoteOwner.placeQuickReply();
   },
   settled: () => quoteOwner.noteQuickReplyInput(),
 });
@@ -7367,6 +7374,8 @@ const quoteOwner = createQuoting({
   // elsewhere, another reply.
   closed: () => {
     dictation.stop();
+    // `#3210`: its toggle goes with the box, so a reply no dictation was started for never draws it.
+    el("quick-reply-mic").hidden = true;
     // `#846 draft-chip-honest`. A question left unanswered goes with the box, and its draft is off screen now.
     setHiddenIfChanged(leftEl("quick-reply-discard"), true);
     renderDraftChip();
@@ -9975,6 +9984,7 @@ application.track(mountQuickReplyListeners({
   watchBoxInsertions: (box) => watchBoxInsertions(box),
   noteQuickReplyInput: () => quoteOwner.noteQuickReplyInput(),
   showKeyboard: () => dictation.showKeyboard(),
+  toggleDictation: () => dictation.toggle(),
   stopDictation: () => dictation.stop(),
   pressDraftChip: () => guardQuietly(pressDraftChip)(),
   reactToHeldSentence: () => readAloudOwner().reactToHeldSentence(),

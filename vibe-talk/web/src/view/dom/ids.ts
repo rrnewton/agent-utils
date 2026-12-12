@@ -567,6 +567,7 @@ export interface ElementById {
   "quick-reply-discard-yes": HTMLButtonElement;
   "quick-reply-dock": HTMLButtonElement;
   "quick-reply-mic": HTMLButtonElement;
+  "quick-reply-mic-label": HTMLSpanElement;
   "quick-reply-quote": HTMLElement;
   "quick-reply-send": HTMLButtonElement;
   "quick-reply-state": HTMLParagraphElement;

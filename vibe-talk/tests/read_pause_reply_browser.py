@@ -72,6 +72,12 @@ strip twin, the dock icon, React, the Draft chip, a tap into the docked box, and
 must hold the read with that composer focused, before any dictation can hear it; React's dictation
 starts over that held read; Cancel and close leave it held; and a Send from such a composer-held
 pause carries the read on from the sentence or block it was held in. Tap-to-pause times are printed.
+
+`#3210 vt-reader-mic-toggle`. React's listening indicator is the toggle itself: icon and words, at
+least 44px, pressed on open. A press aborts the recognition at once, keeps the words and the box's
+focus, hears no late result, and stays up saying "Mic off"; typing and a second press resume after
+what is there, by the keyboard too (Tab to it, Enter); focus leaving the pop-up stops it, and so
+does closing it.
 (The Draft chip is the one path a phone cannot even offer mid-play: the playing strip hides the
 scroll-tools chips by design, so it is pressed from the held read and must open its composer held.)
 """
@@ -909,13 +915,16 @@ def run_quote(browser: Browser, args: argparse.Namespace, touch: bool) -> str:
 # "please check the replica", and records that it was started.
 FAKE_RECOGNITION = """(() => {
   window.recognitionStarts = 0;
+  window.recognitions = [];
   // `#829`: the box's inputmode each time it takes the focus, to show the keyboard was down before it did.
   window.focusModes = [];
   document.addEventListener('focusin', (event) => {
     if (event.target && event.target.id === 'quick-reply-text') window.focusModes.push(event.target.getAttribute('inputmode'));
   }, true);
   class FakeRecognition {
-    constructor() { this.lang = ''; this.continuous = true; this.interimResults = false; this.onresult = null; this.onerror = null; this.onend = null; }
+    constructor() { this.lang = ''; this.continuous = true; this.interimResults = false; this.onresult = null; this.onerror = null; this.onend = null; window.recognitions.push(this); }
+    // `#3210`: words from this session, on the walk's say-so (a late result included).
+    say(words, isFinal) { this.onresult && this.onresult({resultIndex: 0, results: [Object.assign([{transcript: words}], {isFinal})]}); }
     start() {
       window.recognitionStarts += 1;
       // `#1503 react-dictation-keeps-listening`: only the first session speaks and ends; the session the
@@ -955,29 +964,36 @@ STRIP_JS = """() => {
 }"""
 
 
-# `#829`: the microphone badge's place against the quick reply's lower-left corner, and the box's keyboard.
+# `#3210 vt-reader-mic-toggle`: the microphone toggle as drawn in the quick reply, and the box's keyboard.
 MIC_JS = """() => {
   const box = document.getElementById('quick-reply').getBoundingClientRect();
   const mic = document.getElementById('quick-reply-mic');
   const m = mic.getBoundingClientRect();
   const text = document.getElementById('quick-reply-text');
   const at = document.elementFromPoint((m.left + m.right) / 2, (m.top + m.bottom) / 2);
-  return {shown: !mic.hidden && mic.getClientRects().length > 0, corner: m.left <= box.left && m.right >= box.left
-            && m.top <= box.bottom && m.bottom >= box.bottom, onScreen: m.left >= 0 && m.bottom <= innerHeight,
+  return {shown: !mic.hidden && mic.getClientRects().length > 0, inside: m.left >= box.left && m.right <= box.right
+            && m.top >= box.top && m.bottom <= box.bottom, onScreen: m.left >= 0 && m.top >= 0
+            && m.right <= innerWidth && m.bottom <= innerHeight,
           topmost: at === mic || mic.contains(at), inputmode: text.getAttribute('inputmode'),
+          width: m.width, height: m.height, pressed: mic.getAttribute('aria-pressed'),
+          label: mic.textContent.trim(), icon: !!mic.querySelector('svg'), button: mic.tagName === 'BUTTON',
+          listening: document.getElementById('quick-reply').hasAttribute('data-listening'),
+          value: text.value, starts: window.recognitionStarts || 0, aborts: window.recognitionAborts || 0,
           focused: document.activeElement === text, focusModes: window.focusModes || []};
 }"""
 
 
 def check_listening(desk: Desk, where: str) -> None:
-    """`#829 voice-page-dictation-polish`: listening, the box keeps the focus with the keyboard down, and the
-    microphone badge hangs off its lower-left corner, on screen and on top."""
+    """`#829 voice-page-dictation-polish`: listening, the box keeps the focus with the keyboard down.
+    `#3210`: the toggle is in the box, on screen and on top, a thumb's target, pressed and saying so."""
     mic = desk.page.evaluate(MIC_JS)
     desk.check(mic["inputmode"] == "none" and mic["focused"], f"{where}: the keyboard is not kept down in a focused box: {mic}")
     desk.check(bool(mic["focusModes"]) and mic["focusModes"][-1] == "none",
                f"{where}: the box took the focus before the keyboard was kept down: {mic}")
-    desk.check(mic["shown"] and mic["corner"] and mic["onScreen"] and mic["topmost"],
-               f"{where}: the microphone badge is not on the box's lower-left corner: {mic}")
+    desk.check(mic["shown"] and mic["inside"] and mic["onScreen"] and mic["topmost"] and mic["button"] and mic["icon"]
+               and mic["width"] >= 44 and mic["height"] >= 44 and mic["pressed"] == "true"
+               and mic["label"] == "Listening" and mic["listening"],
+               f"{where}: the listening toggle is not a pressed 44px button in the box: {mic}")
 
 
 # `#837`: the chip back to the message being read, drawn and on top; and where that message stands in its list.
@@ -1156,10 +1172,10 @@ def react_walk(desk: Desk, api: VoicesApi, voice: str, touch: bool, recognition:
     else:
         state = page.evaluate("() => document.getElementById('quick-reply-state').textContent")
         desk.check("microphone on your keyboard" in str(state), f"react, no recognition: the box says {state!r}")
-        # `#829`: nothing listens, so the keyboard, the way to speak here, is not kept down, and no badge shows.
+        # `#829`: nothing listens, so the keyboard, the way to speak here, is not kept down, and no toggle shows.
         unheard = page.evaluate(MIC_JS)
         desk.check(unheard["inputmode"] != "none" and not unheard["shown"],
-                   f"react, no recognition: the keyboard is kept down or the badge shows: {unheard}")
+                   f"react, no recognition: the keyboard is kept down or the toggle shows: {unheard}")
         page.keyboard.press("Escape")
     desk.check(label(page) == "Resume", f"react: the read did not stay paused: Read says {label(page)!r}")
     if voice == "agent":
@@ -1176,30 +1192,84 @@ def react_walk(desk: Desk, api: VoicesApi, voice: str, touch: bool, recognition:
         again = page.evaluate("() => document.getElementById('quick-reply-quote').textContent.replace(/\\s+/g, ' ').trim()")
         desk.check(lit is not None and again == lit, f"react, playing: the quick reply quotes {again!r}, not the lit sentence {lit!r}")
         desk.shot("react-playing")
+        closing = None
         if recognition:
-            # `#829`: a tap in the box brings the keyboard back and listens on; a tap on the badge stops it.
+            # `#829`: a tap in the box brings the keyboard back and listens on.
             # (`#1503`: the first React's restarted session already took the count to 2.)
             desk.wait_for("() => window.recognitionStarts >= 3", "react, playing: React started no recognition")
             check_listening(desk, "react, playing, listening")
             press(page, "#quick-reply-text", touch)
             tapped = page.evaluate(MIC_JS)
-            desk.check(tapped["inputmode"] != "none" and tapped["shown"],
+            desk.check(tapped["inputmode"] != "none" and tapped["shown"] and tapped["pressed"] == "true",
                        f"react: a tap in the box did not bring the keyboard back while listening on: {tapped}")
+            # `#3210 vt-reader-mic-toggle`: a press of the toggle aborts the recognition at once, keeps
+            # what it heard and the box's focus, and stays up saying the microphone is off.
+            page.evaluate("() => window.recognitions.at(-1).say(' dictated', true)")
+            heard = page.evaluate(MIC_JS)
+            desk.check(str(heard["value"]).endswith("dictated"), f"react: the live session was not heard: {heard}")
             press(page, "#quick-reply-mic", touch)
-            desk.wait_for("() => document.getElementById('quick-reply-mic').hidden"
-                          " && !document.getElementById('quick-reply').hasAttribute('data-listening')",
-                          "react: a tap on the badge did not stop listening")
-            stopped = page.evaluate("() => ({aborts: window.recognitionAborts || 0,"
-                                    " open: !document.getElementById('quick-reply').hidden,"
-                                    " focused: document.activeElement === document.getElementById('quick-reply-text'),"
-                                    " inputmode: document.getElementById('quick-reply-text').getAttribute('inputmode')})")
-            desk.check(stopped["aborts"] >= 1 and stopped["open"] and stopped["focused"] and stopped["inputmode"] != "none",
-                       f"react: the badge's tap did not stop only the listening, the box focused: {stopped}")
-            # `#1503 react-dictation-keeps-listening`: a real stop says so on the still-open box.
+            stopped = page.evaluate(MIC_JS)
+            desk.check(stopped["aborts"] == heard["aborts"] + 1 and stopped["shown"] and stopped["pressed"] == "false"
+                       and stopped["label"] == "Mic off" and stopped["icon"] and not stopped["listening"]
+                       and stopped["focused"] and stopped["inputmode"] != "none" and stopped["value"] == heard["value"]
+                       and stopped["height"] >= 44 and stopped["onScreen"],
+                       f"react: the toggle did not stop only the listening, the box focused: {stopped}")
             desk.check("Stopped listening" in str(page.evaluate("() => document.getElementById('quick-reply-state').textContent")),
-                       "react: the badge's tap left no stopped state on the open box")
-            desk.notes.append("listening kept the keyboard down under a corner badge that stopped it")
+                       "react: the toggle left no stopped state on the open box")
+            page.evaluate("() => window.recognitions.at(-1).say(' late words', true)")
+            desk.check(page.evaluate(MIC_JS)["value"] == heard["value"],
+                       "react: a result from the stopped session was appended")
+            desk.shot("react-mic-off")
+            # Typing carries on while off, and a second press resumes after everything in the box.
+            page.evaluate("() => { const t = document.getElementById('quick-reply-text');"
+                          " t.setSelectionRange(t.value.length, t.value.length); }")
+            page.keyboard.type(" typed")
+            press(page, "#quick-reply-mic", touch)
+            resumed = page.evaluate(MIC_JS)
+            desk.check(resumed["starts"] == stopped["starts"] + 1 and resumed["pressed"] == "true"
+                       and resumed["label"] == "Listening" and resumed["listening"] and resumed["focused"],
+                       f"react: a second press did not resume listening: {resumed}")
+            page.evaluate("() => window.recognitions.at(-1).say(' resumed', true)")
+            desk.check(str(page.evaluate(MIC_JS)["value"]).endswith("dictated typed resumed"),
+                       f"react: the resumed session did not hear after what was there: {page.evaluate(MIC_JS)}")
+            # By the keyboard: Tab from the box reaches the toggle, Enter stops it and Enter resumes it,
+            # focus inside the pop-up stopping nothing on the way.
+            page.keyboard.press("Tab")
+            desk.check(page.evaluate("() => document.activeElement.id") == "quick-reply-mic",
+                       "react: Tab from the box did not reach the microphone toggle")
+            page.keyboard.press("Enter")
+            keyed_off = page.evaluate(MIC_JS)
+            desk.check(keyed_off["pressed"] == "false" and keyed_off["aborts"] == resumed["aborts"] + 1,
+                       f"react: Enter on the toggle did not stop listening: {keyed_off}")
+            page.keyboard.press("Enter")
+            keyed_on = page.evaluate(MIC_JS)
+            desk.check(keyed_on["pressed"] == "true" and keyed_on["starts"] == keyed_off["starts"] + 1,
+                       f"react: Enter on the toggle did not resume listening: {keyed_on}")
+            # Focus leaving the pop-up for another control stops the microphone, the box left open.
+            page.evaluate("() => document.getElementById('read-aloud').focus()")
+            left = page.evaluate(MIC_JS)
+            desk.check(left["pressed"] == "false" and left["label"] == "Mic off" and not left["listening"]
+                       and left["aborts"] == keyed_on["aborts"] + 1 and left["shown"],
+                       f"react: focus leaving the pop-up did not stop listening: {left}")
+            page.evaluate("() => window.recognitions.at(-1).say(' after leaving', true)")
+            desk.check(page.evaluate(MIC_JS)["value"] == left["value"],
+                       "react: a session focus had stopped was still heard")
+            # Listening again, so the Escape below has a live microphone to stop by closing.
+            press(page, "#quick-reply-text", touch)
+            press(page, "#quick-reply-mic", touch)
+            closing = page.evaluate(MIC_JS)
+            desk.check(closing["pressed"] == "true" and closing["focused"],
+                       f"react: listening did not resume before the close: {closing}")
+            desk.notes.append("the microphone toggle stopped, typed, resumed, and stopped on focus leaving")
         page.keyboard.press("Escape")
+        if closing is not None:
+            closed = page.evaluate("() => ({open: !document.getElementById('quick-reply').hidden,"
+                                   " mic: !document.getElementById('quick-reply-mic').hidden,"
+                                   " listening: document.getElementById('quick-reply').hasAttribute('data-listening'),"
+                                   " aborts: window.recognitionAborts || 0})")
+            desk.check(not closed["open"] and not closed["mic"] and not closed["listening"]
+                       and closed["aborts"] == closing["aborts"] + 1,
+                       f"react: closing the pop-up did not stop its microphone: {closed}")
         desk.notes.append(f"React while playing paused and quoted {str(lit)[:30]!r}")
     desk.notes.append(f"React {'quoted the held sentence ' + repr(held[:30]) if held else 'quoted the held block'}, "
                       + ("dictation landed in the box and the Draft chip counted it" if recognition else
