@@ -462,7 +462,7 @@ is no retake to slip into. A drain yields between probes only to a ranked
 waiter at or above its own rank, a try-only session follow or bind makes the
 same one ordinary attempt on the whole set and is retried at a later scan, and
 layout migration waits as ordinary work within its own `--wait`, removing the
-legacy watcher companion with the other legacy locks.
+layout-1 watcher companion with the other layout-1 locks.
 
 A waiter record and every lock report name the waiter's `rank` (`urgent`,
 `watcher`, or `ordinary`); `priority` stays true only for urgent, and an

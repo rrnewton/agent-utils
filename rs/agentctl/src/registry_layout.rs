@@ -146,7 +146,7 @@ impl LifecycleLockFiles {
 /// builds take, and then its layout-2 lock; a layout-2 agent through that
 /// lock alone. Every current participant takes the set in one ranked
 /// acquisition, so a layout-1 waiter registers on, or checks, both layouts'
-/// gates at once instead of meeting the layout-2 gates only after the legacy
+/// gates at once instead of meeting the layout-2 gates only after the layout-1
 /// lock (#2834). It creates the lock files, never `locks/` itself.
 pub(crate) fn open_lifecycle_locks(
     registry: &Path,
@@ -189,7 +189,7 @@ pub(crate) fn ranked_lifecycle_locks(
 /// of the set does and the caller must start again. A set whose first lock
 /// is still current is kept whole. A layout-1 set whose agent a migration
 /// moved meanwhile already holds the layout-2 lock, so only the stale
-/// legacy lock is let go: retaking the current lock would reopen exactly
+/// layout-1 lock is let go: retaking the current lock would reopen exactly
 /// the window one acquisition closed, for a lower waiter to pass a ranked
 /// waiter whose gates the acquisition has just released (#2834). A lock let
 /// go here is unlocked explicitly, never by close alone.

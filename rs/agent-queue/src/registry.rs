@@ -21,7 +21,7 @@
 //!
 //! **Layout 1**, written by every build before this module, kept each agent directory at
 //! `REGISTRY/<name>/` and its locks at `REGISTRY/.<name>.lock`,
-//! `REGISTRY/.<name>.rank.lock`, and (since #2834 agentctl-delivery-lag)
+//! `REGISTRY/.<name>.rank.lock`, and (since #2834)
 //! `REGISTRY/.<name>.watcher.lock`, beside the fixed items. The rank file keeps
 //! its old name and is the urgent gate, so an older ordinary sender still
 //! defers to a new urgent waiter on the same files, apart from its own race
@@ -245,7 +245,7 @@ pub fn directory(registry: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// One agent's lifecycle lock and the two gates that rank its waiters
-/// (#2834 agentctl-delivery-lag). The urgent gate keeps the old rank
+/// (#2834). The urgent gate keeps the old rank
 /// companion's name, so older builds meet it where they always did.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockPaths {

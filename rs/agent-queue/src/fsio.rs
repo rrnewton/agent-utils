@@ -318,7 +318,7 @@ pub fn lock_exclusive(lock: &File, path: &Path, purpose: &str, waiter: &dyn Wait
 pub const PRIORITY_DEFERENCE: Duration = Duration::from_secs(300);
 
 /// One of the three ranks a waiter for a ranked lock can hold
-/// (#2834 agentctl-delivery-lag), lowest first.
+/// (#2834), lowest first.
 ///
 /// The rank belongs to the operation, not to the process: a watcher drain is
 /// ordinary work even though an urgent watcher notice is not, and an urgent
@@ -505,7 +505,7 @@ pub fn lock_exclusive_ranked(
 /// [`lock_exclusive`], ranked by companion gates (private lock files, never
 /// held long) and taking every lock in `locks` in one acquisition: urgent
 /// work goes before watcher work, and watcher work before ordinary work
-/// (#2834 agentctl-delivery-lag).
+/// (#2834).
 ///
 /// A ranked waiter holds its own gate of every lock in its set shared while
 /// it waits, and drops them once it has every lock; registration is the
@@ -673,7 +673,7 @@ pub fn try_lock_exclusive_ordinary(
 /// watcher gate is held exclusive across the attempts, so a try-only caller
 /// defers to a registered urgent or watcher waiter on any lock in its set
 /// instead of racing it for locks that have just freed
-/// (#2834 agentctl-delivery-lag). There is no deference cap here: a try-only
+/// (#2834). There is no deference cap here: a try-only
 /// caller is retried by its own caller, and each retry is a fresh attempt.
 pub fn try_lock_exclusive_ordinary_all(locks: &[RankedLock<'_>], purpose: &str) -> Result<bool> {
     let Some(held) = hold_higher_gates(locks, LockRank::Ordinary, purpose)? else {

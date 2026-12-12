@@ -6526,7 +6526,7 @@ pub fn blocking_bindings(
 /// at admission: a binding naming the old name under another or an
 /// unknown generation routes to that generation or the coordinator,
 /// never to the renamed agent, so a move must not claim it and
-/// promise its thread follows. Only a legacy empty-token binding is
+/// promise its thread follows. Only an old empty-token binding is
 /// matched by its stored name, as admission routes it by name. The
 /// bind guard stays wider ([`binding_matches`]): opening a second
 /// thread beside a name-reused one is still a displacement risk.
@@ -19167,7 +19167,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// admitted or ended since an earlier read can never be ended by
     /// thread alone on a stale decision. Token first: a renamed agent
     /// whose old name was reused still answers to its generation; a
-    /// legacy empty-token binding is judged by its stored name, as
+    /// old empty-token binding is judged by its stored name, as
     /// admission routes it. Each notice source is saved with its
     /// ending.
     pub(crate) fn end_dead_bindings(&self, registry: &Path) -> Result<DeadBindingSweep> {
