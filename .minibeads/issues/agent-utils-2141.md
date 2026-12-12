@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-scoped-status-heartbeat-tick-flake: a status comparison test fails when the heartbeat age ticks between two calls'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -25,3 +25,8 @@ Compare the two statuses with time-derived fields (heartbeat_age_seconds and sim
 # Notes
 
 Found by a lane while triaging a gate; filed by the coordinator.
+
+[spacecraft-preview] Closed after verification. Rows compare exactly
+except read-time `heartbeat_age_seconds`. The named test passed 50
+consecutive pytest runs under ambient gate load (load about 28 to 35 at
+the end).
