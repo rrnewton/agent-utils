@@ -1,6 +1,6 @@
 ---
 title: 'gate-ledger-true-base: a gate record should name the tree it actually ran on, not github/main at finish'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 created_at: 2026-11-06T19:18:02.000000000+00:00
@@ -27,3 +27,5 @@ updated_at: 2026-11-06T20:28:08.000000000+00:00
 # Notes
 
 Requested 2026-11-06 by the lead coordinator.
+
+[spacecraft-preview] Closed. Start identity from #2311 plus merge_base_sha, base_ref_sha, tree_sha and head_at_finish; base_sha is the merge base, so existing readers get the true base. Diverged-branch and mid-run tests pass.

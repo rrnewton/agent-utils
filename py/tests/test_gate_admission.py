@@ -1632,7 +1632,7 @@ def test_a_head_moved_mid_run_records_the_run_invalid(tmp_path: Path) -> None:
     [row] = _ledger_rows(tmp_path)
     assert row["verdict"] == "invalid" and row["exit_code"] == 66
     assert row["head_sha"] == start == row["head_sha_at_start"]
-    assert row["head_sha_at_end"] == end
+    assert row["head_sha_at_end"] == end == row["head_at_finish"]
     assert "HEAD moved" in str(row["invalid_reason"])
 
 
@@ -4421,3 +4421,32 @@ def test_a_full_gate_refuses_a_slot_root_with_nested_worktrees(
     assert "AGENT_UTILS_ALLOW_SLOT_ROOT" not in os.environ
     shutil.rmtree(repo / "nested/lane")
     assert gate._slot_root_problem(repo) is None  # prunable only
+
+
+def test_a_gate_row_names_the_merge_base_and_ref_at_start(tmp_path: Path) -> None:
+    """#957: a branch behind its base ref records both, separately."""
+    root, env = _gated_repo(tmp_path)
+    base = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "checkout", "-q", "-b", "lane")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "lane")
+    _git(root, "checkout", "-q", "-b", "upstream", base)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "upstream moves")
+    ref = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "checkout", "-q", "lane")
+    move = (
+        "import subprocess; "
+        "new=subprocess.run(['git','commit-tree','upstream^{tree}','-p','upstream',"
+        "'-m','moves mid-run'],capture_output=True,text=True,check=True).stdout.strip(); "
+        "subprocess.run(['git','update-ref','refs/heads/upstream',new],check=True); "
+        "print('validate: OK')"
+    )
+    done = subprocess.run(
+        [PY, str(GATE), "--", PY, "-c", move, "--base", "upstream"],
+        cwd=root, env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stdout
+    [row] = _ledger_rows(tmp_path)
+    assert row["merge_base_sha"] == base == row["base_sha"]
+    assert row["base_ref_sha"] == ref and ref != base
+    assert _git(root, "rev-parse", "upstream").strip() != ref
+    assert row["tree_sha"] == _git(root, "rev-parse", "HEAD^{tree}").strip()
+    assert row["head_at_finish"] == row["head_sha"]

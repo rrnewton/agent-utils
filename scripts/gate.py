@@ -42,6 +42,12 @@ so the coordinator can waive at once only what is truly known. An
 unlisted, expired or unmatched failure is never labelled known-red;
 expired matches are named in the log for renewal or removal.
 
+Ledger identity (#957 gate-ledger-true-base): head_sha, tree_sha,
+base_ref_sha and merge_base_sha are resolved at run start; base_sha is
+the merge base when known. head_at_finish names a moved head. Additive
+fields; older readers keep working. tree_sha is the working-tree hash.
+A preflight-refused row ran nothing, so its identity fields are null.
+
 Step logs (#2078 gate-step-logs-kept): every admitted gate gets a log
 directory outside the worktree (~/.local/state/agent-utils/gate-logs/
 <run-id>, override $GATE_LOG_ROOT), passed to its command as
@@ -4906,6 +4912,15 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     identity_at_start = _tree_identity(Path.cwd())
     base_ref = command[command.index("--base") + 1] if "--base" in command[:-1] else None
     base_sha_at_start = _git_rev_parse(base_ref) if base_ref else None
+    merge_base_sha = None
+    if identity_at_start[0] and base_sha_at_start:
+        try:
+            done = subprocess.run(
+                ["git", "merge-base", identity_at_start[0], base_sha_at_start],
+                capture_output=True, text=True, timeout=10)
+            merge_base_sha = done.stdout.strip() if done.returncode == 0 else None
+        except Exception:
+            merge_base_sha = None
     custody = None
     try:
         for sig in _ABORT_SIGNALS:
@@ -5024,7 +5039,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        log_path=str(log_dir), evidence_path=evidence_path,
                        memory_peak_gib=mem_peak_gib, memory_peak_source=mem_peak_source,
                        identity_at_start=identity_at_start, identity_at_end=identity_at_end,
-                       base_sha_at_start=base_sha_at_start, invalid_reason=invalid_reason)
+                       base_sha_at_start=base_sha_at_start, merge_base_sha=merge_base_sha, invalid_reason=invalid_reason)
         # #2114: say at once when nothing red is news, so the
         # coordinator can waive without a solo rerun; name expired
         # entries that matched, so they get renewed or removed. #2536: a
@@ -5227,6 +5242,7 @@ def _record_ledger(
     identity_at_start: tuple[str | None, str | None] | None = None,
     identity_at_end: tuple[str | None, str | None] | None = None,
     base_sha_at_start: str | None = None,
+    merge_base_sha: str | None = None,
     invalid_reason: str | None = None,
     evidence_path: str | None = None,
 ) -> None:
@@ -5264,7 +5280,11 @@ def _record_ledger(
             "started_utc": _utc(started),
             "finished_utc": _utc(finished),
             "base": base,
-            "base_sha": _git_rev_parse(base) if base else None,
+            "base_sha": merge_base_sha or base_sha_at_start or (_git_rev_parse(base) if base else None),
+            "base_ref_sha": base_sha_at_start,
+            "merge_base_sha": merge_base_sha,
+            "tree_sha": start_tree,
+            "head_at_finish": end_head,
             # #2311: the head the run started on, when it was read.
             "head_sha": start_head or _git_rev_parse("HEAD"),
             "head_sha_at_start": start_head,
