@@ -42,9 +42,13 @@ from wrkslots.tests.test_lifecycle import (
 
 
 @pytest.fixture(autouse=True)
-def fixture_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+def fixture_machine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("WRKSLOTS_MACHINE", "testhost")
     monkeypatch.setenv("WRKSLOTS_LOCK_ORDER_CHECK", "1")
+    # The permits read the host's #2062 floor file; an operator's real
+    # one must not size (or, malformed, shrink) a test's permit set.
+    monkeypatch.setenv("MEMORY_FLOOR_CONFIG", str(tmp_path / "memory-floor.toml"))
+    monkeypatch.delenv("MEMORY_FLOOR_MEMINFO", raising=False)
 
 
 def _flock_held(path: Path) -> bool:
@@ -679,7 +683,9 @@ def test_warming_permit_count_follows_the_measurement_and_memtotal() -> None:
     # an 80 GiB host budgets 16 GiB, not the reserve's 20 GiB, which
     # after the cold writer leaves one permit, not two.
     assert cli._warming_permit_count_for(80 * gib, measured) == 1
-    # A host at or below the floor still gets one permit, never zero.
+    # A host at or below the floor still gets one permit, never zero:
+    # the decided bounded doubling (one warmed beside one cold), so
+    # warming is not disabled outright below the heavy floor.
     assert cli._warming_permit_count_for(64 * gib, measured) == 1
     assert cli._warming_permit_count_for(16 * gib, measured) == 1
     assert cli._warming_permit_count_for(0, measured) == 1
@@ -703,11 +709,11 @@ def test_warming_census_counts_event_files_and_falls_back_conservatively(
         directory.mkdir(parents=True)
         for index, size in enumerate(sizes, start=1):
             (directory / f"{index:020d}.json").write_bytes(b"x" * size)
-    # An in-flight atomic write and non-event control entries are not
-    # warmed history.
+    # An in-flight atomic write and the ACTIVE pair of a machine with
+    # events are not warmed history.
     (control / "EVENTS.a" / f"{3:020d}.json.tmp.1").write_bytes(b"x" * 99)
     (control / "ACTIVE.a.json").write_text("{}")
-    assert cli._warming_event_census(control) == (3, 37)
+    assert cli._warming_event_census(control) == (3, 37, 0)
 
     # Unknowns are one permit, never a guess: an unexpected event-log
     # entry, a census past its named bound, and no readable MemTotal.
@@ -866,3 +872,221 @@ def test_warming_permit_is_held_while_the_memo_lives(
     assert any(held_lock for held_lock, _permit in seen)
     assert all(held_permit for _lock, held_permit in seen)
     assert not _flock_held(permit)
+
+
+def test_warming_census_charges_snapshot_only_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy archive is not estimated near the intercept (#2835).
+
+    A machine with no events falls back to its unbounded ACTIVE and
+    ARCHIVED JSON, and a machine with events may parse its SNAPSHOT
+    fold; counting only EVENTS gave a multi-GiB archive the cap.
+    """
+
+    gib = 1 << 30
+    control = tmp_path / "control"
+    (control / "EVENTS.a").mkdir(parents=True)
+    (control / "EVENTS.a" / f"{1:020d}.json").write_bytes(b"x" * 10)
+    (control / "SNAPSHOT.a.json").write_bytes(b"x" * 11)
+    # The pair of a machine with events is not read by the validation.
+    (control / "ACTIVE.a.json").write_bytes(b"x" * 1000)
+    (control / "ARCHIVED.a.json").write_bytes(b"x" * 1000)
+    # A snapshot-only machine (sparse, so the test holds no GiB) and
+    # one whose log exists but is empty, which falls back the same way.
+    (control / "ACTIVE.legacy.json").write_bytes(b"x" * 5)
+    with (control / "ARCHIVED.legacy.json").open("wb") as archive:
+        archive.truncate(3 * gib)
+    (control / "EVENTS.empty").mkdir()
+    (control / "ACTIVE.empty.json").write_bytes(b"x" * 7)
+    (control / "ARCHIVED.empty.json").write_bytes(b"x" * 9)
+    assert cli._warming_event_census(control) == (1, 10, 3 * gib + 32)
+
+    monkeypatch.setattr(cli, "_host_mem_total_bytes", lambda: 256 * gib)
+    # About 6.25 GiB a warmed process: 9 permits on 256 GiB, not the
+    # 16 the few event bytes alone would have given.
+    assert cli._warming_permit_count(control) == 9
+    # Snapshot bytes add to the per-event charge, never hide under it.
+    assert cli._warmed_process_estimate_bytes(
+        103_842, 103_842 * 27_000, 3 * gib
+    ) > cli._warmed_process_estimate_bytes(103_842, 103_842 * 27_000) + 6 * gib
+
+    # A SNAPSHOT past the loader's own cap is never read, so not charged.
+    with (control / "SNAPSHOT.a.json").open("wb") as snapshot:
+        snapshot.truncate(cli._SNAPSHOT_MAX_BYTES + 1)
+    assert cli._warming_event_census(control) == (1, 10, 3 * gib + 21)
+    # A symlinked snapshot-only file is what the strict loader refuses:
+    # one permit, and the locked validation reports the real problem.
+    (control / "ARCHIVED.legacy.json").unlink()
+    (control / "ARCHIVED.legacy.json").symlink_to(control / "ACTIVE.legacy.json")
+    assert cli._warming_event_census(control) is None
+    assert cli._warming_permit_count(control) == 1
+
+
+def test_warming_permits_read_the_shared_memory_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The #2062 floor is the per-host file, not its defaults (#2835)."""
+
+    gib = 1 << 30
+    # The contract's meminfo override is honoured too.
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       268435456 kB\nMemAvailable: 1 kB\n")
+    monkeypatch.setenv("MEMORY_FLOOR_MEMINFO", str(meminfo))
+    assert cli._host_mem_total_bytes() == 256 * gib
+
+    control = tmp_path / "control"
+    control.mkdir()
+    monkeypatch.setattr(cli, "_host_mem_total_bytes", lambda: 256 * gib)
+    monkeypatch.setattr(
+        cli,
+        "_warming_event_census",
+        lambda _control: (103_842, 103_842 * 27_000, 0),
+    )
+    floor_file = tmp_path / "memory-floor.toml"
+    # Absent file: the contract defaults (64 GiB binds at 256 GiB).
+    assert cli._heavy_memory_floor_bytes(256 * gib) == 64 * gib
+    assert cli._warming_permit_count(control) == 10
+    # An operator-raised floor above the 75% reserve binds: 90% of
+    # 256 GiB leaves 25.6 GiB, three measured permits after the cold
+    # writer, where the hardcoded defaults still gave ten. An absent
+    # key keeps its default.
+    floor_file.write_text("heavy_percent_of_total = 90\n")
+    assert cli._heavy_memory_floor_bytes(256 * gib) == (256 * gib * 90 + 99) // 100
+    assert cli._warming_permit_count(control) == 3
+    floor_file.write_text("version = 1\nheavy_min_gib = 240\n")
+    assert cli._warming_permit_count(control) == 1
+    # A lowered floor does not loosen the host reserve.
+    floor_file.write_text("heavy_min_gib = 0\nheavy_percent_of_total = 0\n")
+    assert cli._warming_permit_count(control) == 10
+
+    # Present but malformed fails closed to one permit, never the
+    # defaults and never a refused command -- every key is judged,
+    # including the light floor this caller does not use.
+    for text in (
+        "heavy_min_gib = [\n",
+        "unknown_key = 1\n",
+        "version = 2\n",
+        "heavy_min_gib = -1\n",
+        "heavy_percent_of_total = nan\n",
+        "heavy_min_gib = true\n",
+        'heavy_min_gib = "64"\n',
+        "light_floor_gib = -1\n",
+        "poll_s = inf\n",
+    ):
+        floor_file.write_text(text)
+        assert cli._heavy_memory_floor_bytes(256 * gib) is None, text
+        assert cli._warming_permit_count(control) == 1, text
+    floor_file.unlink()
+    floor_file.mkdir()
+    assert cli._heavy_memory_floor_bytes(256 * gib) is None
+    assert cli._warming_permit_count(control) == 1
+
+
+def _wait_permit_free(path: Path) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and _flock_held(path):
+        time.sleep(0.005)
+    assert not _flock_held(path)
+
+
+def test_warming_helper_failure_and_interruption_cancel_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Helper startup is a cold proceeding, not a crash (#2835).
+
+    Thread pressure is what the herd itself makes, so a helper that
+    will not start answers ``(None, reason)``; and cancellation in a
+    ``finally`` means neither that failure nor an interruption leaves
+    a started helper to win and hold a permit afterwards.
+    """
+
+    real_event = threading.Event
+    for mode in ("startup", "interrupted"):
+        control = tmp_path / mode
+        control.mkdir()
+        monkeypatch.setattr(cli, "_warming_permit_count", lambda _control: 2)
+        held = [_hold_permit(control, 0), _hold_permit(control, 1)]
+        permits = control / cli._WRITER_WARMING_PERMIT_DIRECTORY
+        starts: list[int] = []
+
+        class _Thread(threading.Thread):
+            def start(self) -> None:
+                starts.append(1)
+                if mode == "startup" and len(starts) == 2:
+                    raise RuntimeError("can't start new thread")
+                super().start()
+
+        class _InterruptingEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                raise KeyboardInterrupt
+
+        events: list[int] = []
+
+        def event() -> threading.Event:
+            events.append(1)
+            # ``decided`` is made first; ``stopped`` stays a real event.
+            return _InterruptingEvent() if len(events) == 1 else real_event()
+
+        # cli.threading is this same module object.
+        with monkeypatch.context() as patched:
+            patched.setattr(threading, "Thread", _Thread)
+            if mode == "interrupted":
+                patched.setattr(threading, "Event", event)
+                with pytest.raises(KeyboardInterrupt):
+                    cli._acquire_warming_permit(control, 60.0)
+            else:
+                fd, failure = cli._acquire_warming_permit(control, 60.0)
+                assert fd is None
+                assert failure is not None and "helper thread" in failure
+        # The started helpers were cancelled under the decision lock:
+        # when the kernel grants them the released permits they unlock
+        # at once instead of holding them for this process's life.
+        for item in held:
+            _drop_permit(item)
+        _wait_permit_free(permits / "permit-00.lock")
+        _wait_permit_free(permits / "permit-01.lock")
+
+
+def test_warming_never_waits_inside_a_configuration_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guard sees config locks, not only registry ones (#2835).
+
+    The project-root and ``config.lock`` flocks never register in the
+    registry-lock table, so a follow-up conversion warming under a
+    configuration lock would have waited for a permit inside it.
+    """
+
+    root = tmp_path / "project"
+    control = root / "control"
+    control.mkdir(parents=True)
+    config = cli.Config(
+        root=root,
+        config_path=root / "config.json",
+        worktrees=root / "worktrees",
+        control=control,
+        machine="testhost",
+        default_remote="origin",
+        default_landed_ref="main",
+        heartbeat_ttl_seconds=60,
+        liveness_command=root / "liveness",
+    )
+    attempts: list[Path] = []
+
+    def acquire(
+        where: Path, _wait: float | None
+    ) -> tuple[int | None, str | None]:
+        attempts.append(where)
+        return None, "no permit in this test"
+
+    monkeypatch.setattr(cli, "_acquire_warming_permit", acquire)
+    with cli._locked_config(config.config_path, 0.0, control=control):
+        assert cli._holds_config_lock()
+        assert not cli._holds_registry_lock(control)
+        assert cli._prewarm_writer_registry(config, require_repository=False) is None
+        assert attempts == []
+    assert not cli._holds_config_lock()
+    # Outside the section the same call tries for a permit again.
+    assert cli._prewarm_writer_registry(config, require_repository=False) is None
+    assert attempts == [control]

@@ -137,38 +137,60 @@ identity or older reader inventories it, and only the flock on an
 open descriptor counts) before warming, and keeps it in the event
 memo until the memo is dropped -- releasing it at the end of warming
 would let the herd warm in turns and then queue warmed, bounding
-nothing. Nothing inside a registry lock waits for a permit, and a
-command carrying a coordinator config-lock claim tries one without
+nothing. Nothing inside a registry or configuration lock section
+waits for a permit (the two register apart, so the guard asks both),
+and a command carrying a coordinator config-lock claim tries one without
 waiting, so holders queueing for the mutation locks cannot deadlock.
 
 The wait is event-based, never polled: a free permit is taken
 non-blocking, otherwise one helper thread blocks in the kernel on
 each permit and the waiter wakes on the first release of any of
 them; a cancelled helper unlocks and closes its own descriptor when
-the kernel grants it. The bound is the command's own `--wait-lock`
-(so an explicit zero tries once), capped at a named 900 s. On
-expiry, or when the permits are unusable, warming is skipped with a
-printed `NOTE:` and the command proceeds cold exactly as before
+the kernel grants it; cancellation runs in a `finally` under the
+decision lock, so a helper the herd's thread pressure will not start
+degrades to cold instead of crashing the command, and an interruption
+leaves no helper to win and hold a permit afterwards. The bound is the
+command's own `--wait-lock` (so an explicit zero tries once), capped
+at a named 900 s. On expiry, or when the permits are unusable,
+warming is skipped with a printed `NOTE:` and the command proceeds cold exactly as before
 warming -- never refused for memory, at the accepted cost of that
 command's other-slot mount warnings.
 
-The count is derived from MemTotal (not MemAvailable, which moves
-with the herd, and every writer must see the same permit set). The
-budget is what MemTotal leaves after a named 75% host reserve and
-after the #2062 heavy floor (at least 64 GiB and 10% of MemTotal),
-whichever leaves less, less one warmed process for the writer that
-may parse cold under the locks; the count clamps to at least one
-and at a named cap of 16. One process is estimated from a cheap
-lock-free census (one listing and one lstat per event file, no
-content, bounded at 262,144 events and 16 GiB): the measurement's
-31,876 KiB intercept plus the larger of 54.6888 KiB per event and
-that charge scaled by file bytes at the measured 27,000-byte event,
-so 103,842 measured-size events estimate 5.446 GiB, a smaller
-registry warms more writers and a fatter one fewer. An unreadable
-MemTotal, a census the strict loader would refuse, or a census past
-its bounds warms one writer at a time rather than guessing. At the
-measured registry: 16 permits (the cap) on the measured
-1,010.415 GiB host, 10 on 256 GiB, 4 on 128 GiB, 1 at or below the
-floor. Caveats kept: permits are per control directory, so two
-registries budget separately, and the other lock-free validators
-(the prevalidated mutations) are not bounded by this change.
+The count is derived from MemTotal, not MemAvailable, which moves
+with the herd itself. It is not a fixed set: census growth, a
+transient census or floor failure, and the over-bound drop to one all
+change the index range while high permits are held, and append-only
+growth bounds the overshoot to roughly the previous count. The budget
+is what MemTotal leaves after a named 75% host reserve and after the
+#2062 heavy floor read from that contract's per-host file
+(`$MEMORY_FLOOR_CONFIG` or
+`~/.local/etc/host-limits/memory-floor.toml`, the meminfo override
+honoured too; defaults -- at least 64 GiB and 10% of MemTotal -- only
+for an absent file or key, a malformed file failing closed to one
+permit), whichever leaves less, less one warmed process for the
+writer that may parse cold under the locks; the count clamps to at
+least one and at a named cap of 16. That minimum is a decision, stated
+plainly: it deliberately admits one warmed writer beside the one cold
+writer even when the budget is zero or the census is over-bound, a
+bounded doubling on small hosts, because zero permits would disable
+warming outright on every host below the heavy floor, tiny registries
+included. One process is estimated from a cheap lock-free census (one
+listing and one lstat per file the validation may parse, no content,
+bounded at 262,144 events and 16 GiB): the measurement's 31,876 KiB
+intercept plus the larger of 54.6888 KiB per event and that charge
+scaled by event bytes at the measured 27,000-byte event, plus snapshot
+bytes added at the same byte rate -- the unbounded `ACTIVE`/`ARCHIVED`
+JSON of a machine with no events (a legacy multi-GiB archive is not
+estimated near the intercept) and a `SNAPSHOT` fold the loader would
+actually read. So 103,842 measured-size events estimate 5.446 GiB, a
+smaller registry warms more writers and a fatter one fewer. An
+unreadable MemTotal or floor, a census the strict loader would
+refuse, or a census past its bounds warms one writer at a time rather
+than guessing. At the measured registry: 16 permits (the cap) on the
+measured 1,010.415 GiB host, 10 on 256 GiB, 4 on 128 GiB, 1 at or
+below the floor. Caveats kept: permits are per control directory, so
+two registries budget separately, the other lock-free validators (the
+prevalidated mutations) are not bounded by this change, and at the
+default 30 s wait most of a 200-writer herd expires together and
+queues cold, so one cold writer can still take the long locked parse
+-- throughput, not safety.

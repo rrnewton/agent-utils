@@ -47,6 +47,10 @@ import traceback
 import unicodedata
 import urllib.parse
 import uuid
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # Python 3.10: the tomli package provides the same API
+    import tomli as tomllib
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
@@ -8237,8 +8241,9 @@ def _lock_path(subject: Path) -> Path:
 #: Mutation locks drop (1)+(2) after the config check (#2833) and
 #: therefore hold nothing but (3) while they queue at (4). Before all
 #: of them a warming writer may take one writer-warming permit (#2835):
-#: it is held while the command's event memo lives, and no path inside
-#: any lock above ever waits for one, so a permit holder queueing for
+#: it is held while the command's event memo lives, and the warming
+#: guard refuses to wait for one inside a registry or configuration
+#: lock section (the locks above), so a permit holder queueing for
 #: the mutation locks cannot deadlock the holder of those locks.
 LOCK_ORDER_CHECK_ENV = "WRKSLOTS_LOCK_ORDER_CHECK"
 
@@ -8308,6 +8313,28 @@ _HELD_LOCKS = threading.local()
 def _holds_lock(subject: Path) -> bool:
     held: dict[Path, int] = getattr(_HELD_LOCKS, "paths", {})
     return held.get(_lock_path(subject), 0) > 0
+
+
+#: Configuration-lock sections this thread is inside (#2835). Kept apart
+#: from ``_HELD_LOCKS``: the project root is not filed in the control
+#: directory, and recording ``config.lock`` there would make a config-only
+#: section look registry-locked to the event memo and snapshot writer.
+#: The warming guard is the one reader that needs both kinds.
+_HELD_CONFIG_LOCKS = threading.local()
+
+
+@contextlib.contextmanager
+def _config_lock_section() -> Iterator[None]:
+    depth: int = getattr(_HELD_CONFIG_LOCKS, "depth", 0)
+    _HELD_CONFIG_LOCKS.depth = depth + 1
+    try:
+        yield
+    finally:
+        _HELD_CONFIG_LOCKS.depth = depth
+
+
+def _holds_config_lock() -> bool:
+    return getattr(_HELD_CONFIG_LOCKS, "depth", 0) > 0
 
 
 # Writer intent for the registry lock (#1172, #2833). flock grants a shared lock whenever no
@@ -9086,7 +9113,8 @@ def _locked_config(
                 )
                 if not _flock_until(other_fd, operation, deadline):
                     raise busy(lock_path, "project-root")
-            yield
+            with _config_lock_section():
+                yield
         finally:
             if other_fd is not None:
                 try:
@@ -9126,7 +9154,8 @@ def _locked_config(
                 raise busy(file_path, "config.lock")
             _lock_order_acquire("config.lock")
             file_recorded = True
-        yield
+        with _config_lock_section():
+            yield
     finally:
         try:
             if file_fd is not None:
@@ -9164,8 +9193,9 @@ def _remaining_lock_wait(deadline: float) -> float:
 #   turnstile, then ACTIVE.global and ACTIVE.<machine>, with the
 #   configuration SHA re-checked under them before the body runs;
 # - writer-warming permits (#2835): at most one, taken before any
-#   lock above and held while the event memo lives; nothing inside
-#   a lock waits for a permit, and a command carrying a coordinator
+#   lock above and held while the event memo lives; the guard sees
+#   registry and configuration lock sections and waits for no permit
+#   inside either, and a command carrying a coordinator
 #   config-lock claim tries one without waiting.
 # A party that releases the config locks before queueing therefore
 # holds no lock a party on the old order can wait for, and takes the
@@ -17107,29 +17137,57 @@ def _prewarm_registry_read(read: Callable[[], object]) -> None:
 # host's MemTotal. A writer therefore holds one of a small set of flock
 # permits from before warming until its event memo is dropped.
 #
-# The count is derived, never configured: the warming budget is what
-# MemTotal leaves after a 75% host reserve (the agents, builds and
+# The count is derived, never configured here: the warming budget is
+# what MemTotal leaves after a 75% host reserve (the agents, builds and
 # caches the slots exist for) and after the shared heavy memory floor
-# (#2062: at least 64 GiB and at least 10% of MemTotal, named here
-# because the installed package cannot import scripts/memory_floor.py),
-# whichever leaves less. MemTotal, not MemAvailable: the permit set
-# must be the same set for every writer in a herd, and available memory
-# moves with the herd itself. The budget first pays for the one
-# writer that may be parsing cold under the mutation locks beside
-# the permit holders. At the measured registry that is 10 permits
-# on a 256 GiB host and 4 on a 128 GiB one; the cap keeps a
-# tebibyte host from warming a deeper queue than the mutation locks
-# can drain (and than parsing in parallel can usefully use). One
-# permit is the floor however small the host or large the registry,
-# and also the whole answer when the census or MemTotal cannot be
-# read: an unknown is conservative, never a guess. Permits are per
+# (#2062), whichever leaves less. The floor is read from that contract's
+# per-host file, not hardcoded to its defaults, so an operator-raised
+# floor binds and a malformed file answers one permit rather than
+# silently vanishing; only the defaults for an absent file are named
+# here, because the installed package cannot import
+# scripts/memory_floor.py. MemTotal, not MemAvailable: available memory
+# moves with the herd itself, so it would shrink the set under exactly
+# the load being bounded. That still does not make the count a fixed
+# set -- census growth, a transient census or floor failure, and the
+# over-bound drop to one all change the index range while high permits
+# are held. Append-only growth bounds the overshoot to roughly the
+# previous count (a shrunken range only queues on its low permits
+# until the high holders exit), which is the accepted looseness of a
+# derived count over a configured one. The budget first pays for the
+# one writer that may be parsing cold under the mutation locks beside
+# the permit holders. At the measured registry that is 10 permits on a
+# 256 GiB host and 4 on a 128 GiB one; the cap keeps a tebibyte host
+# from warming a deeper queue than the mutation locks can drain (and
+# than parsing in parallel can usefully use). One permit is the floor
+# however small the host or large the registry, and also the whole
+# answer when the census, MemTotal, or floor cannot be read: that
+# deliberately admits one warmed writer beside the one cold writer
+# even when the budget is zero -- a bounded doubling, decided in the
+# issue, because zero would disable warming outright on every host
+# below the heavy floor, tiny registries included. Permits are per
 # control directory, so two registries on one host budget separately;
 # the reserve and the cap are what keep that from being the herd again.
 _WRITER_WARMING_PERMIT_DIRECTORY = "warming-permits"
 _WRITER_WARMING_PERMIT_CAP = 16
 _WRITER_WARMING_HOST_RESERVE_PERCENT = 75
-_WRITER_WARMING_HEAVY_FLOOR_MIN_BYTES = 64 << 30
-_WRITER_WARMING_HEAVY_FLOOR_PERCENT = 10
+#: The #2062 contract's defaults and paths (scripts/memory_floor.py is
+#: the source; the file contract says reimplementing it needs only
+#: this). An absent file or key takes the default, a present but
+#: malformed file fails closed.
+_MEMORY_FLOOR_CONFIG_ENV = "MEMORY_FLOOR_CONFIG"
+_MEMORY_FLOOR_MEMINFO_ENV = "MEMORY_FLOOR_MEMINFO"
+_MEMORY_FLOOR_DEFAULT_CONFIG = Path("~/.local/etc/host-limits/memory-floor.toml")
+_MEMORY_FLOOR_HEAVY_MIN_GIB = 64.0
+_MEMORY_FLOOR_HEAVY_PERCENT = 10.0
+_MEMORY_FLOOR_LIGHT_GIB = 16.0
+_MEMORY_FLOOR_POLL_S = 5.0
+_MEMORY_FLOOR_ALLOWED_KEYS = {
+    "version",
+    "heavy_min_gib",
+    "heavy_percent_of_total",
+    "light_floor_gib",
+    "poll_s",
+}
 #: The permit wait a command's own --wait-lock is capped at: a herd
 #: that has not recycled a permit in fifteen minutes is not draining,
 #: and proceeding cold beats queueing behind it.
@@ -17145,29 +17203,64 @@ _WRITER_WARMING_CENSUS_BYTES_LIMIT = 16 << 30
 _MEMINFO_PATH = Path("/proc/meminfo")
 
 
-def _warming_event_census(control: Path) -> tuple[int, int] | None:
-    """(event files, event bytes) in every log, lock-free, or None (#2835).
+def _warming_event_census(control: Path) -> tuple[int, int, int] | None:
+    """(event files, event bytes, snapshot bytes) lock-free, or None (#2835).
 
-    One listing and one lstat per event file, no content read and no
-    lock -- the registry identity measured about 0.2 s for 78,892
-    files, against the seconds of parsing the permit then admits.
+    One listing and one lstat per file the warming validation may
+    parse, no content read and no lock -- the registry identity
+    measured about 0.2 s for 78,892 files, against the seconds of
+    parsing the permit then admits. Events are not the whole parse: a
+    machine with no events falls back to its unbounded ``ACTIVE`` and
+    ``ARCHIVED`` JSON, so a legacy or mixed registry's multi-GiB
+    archive is charged here rather than estimated near the intercept,
+    and a machine with events may also parse its ``SNAPSHOT`` fold
+    (only a regular file at or below the loader's own cap is read, so
+    only that is charged). The ``ACTIVE``/``ARCHIVED`` pair of a
+    machine with events is not read by the validation and not charged.
     Appends racing the census only move the count by the files in
     flight, which no permit boundary can notice. Anything the strict
-    loader would refuse (a symlinked log, an unexpected entry, a
-    non-regular event), anything unreadable, and a census past its
-    named bounds all answer None: the caller warms one writer at a
-    time and the locked validation still reports the real problem.
+    loader would refuse (a symlinked log, an unexpected entry or shard
+    name, a non-regular event or snapshot-only file), anything
+    unreadable, and a census past its named bounds all answer None:
+    the caller warms one writer at a time and the locked validation
+    still reports the real problem.
     """
 
+    logs: dict[str, os.DirEntry[str]] = {}
+    shards: dict[str, list[os.DirEntry[str]]] = {}
+    snapshots: dict[str, os.DirEntry[str]] = {}
     count = 0
-    total = 0
+    event_bytes = 0
+    snapshot_bytes = 0
     try:
         with os.scandir(control) as listing:
-            logs = [entry for entry in listing if entry.name.startswith("EVENTS.")]
-        for log in logs:
-            if log.is_symlink() or not log.is_dir(follow_symlinks=False):
+            entries = list(listing)
+        for entry in entries:
+            log = re.fullmatch(rf"EVENTS\.{_MACHINE_SHARD_RE}", entry.name)
+            if log is not None:
+                logs[log.group("machine")] = entry
+                continue
+            if entry.name.startswith("EVENTS."):
                 return None
-            with os.scandir(log.path) as listing:
+            shard = re.fullmatch(
+                rf"(?:ACTIVE|ARCHIVED)\.{_MACHINE_SHARD_RE}\.json", entry.name
+            )
+            if shard is not None:
+                shards.setdefault(shard.group("machine"), []).append(entry)
+                continue
+            if re.fullmatch(r"(?:ACTIVE|ARCHIVED)\..+\.json", entry.name):
+                return None
+            snapshot = re.fullmatch(
+                rf"SNAPSHOT\.{_MACHINE_SHARD_RE}\.json", entry.name
+            )
+            if snapshot is not None:
+                snapshots[snapshot.group("machine")] = entry
+        events_by_machine: dict[str, int] = {}
+        for machine, log_entry in logs.items():
+            if log_entry.is_symlink() or not log_entry.is_dir(follow_symlinks=False):
+                return None
+            machine_events = 0
+            with os.scandir(log_entry.path) as listing:
                 for entry in listing:
                     if re.fullmatch(r"[0-9]{20}\.json\.tmp\..+", entry.name):
                         continue
@@ -17176,42 +17269,71 @@ def _warming_event_census(control: Path) -> tuple[int, int] | None:
                     status = entry.stat(follow_symlinks=False)
                     if not stat.S_ISREG(status.st_mode):
                         return None
+                    machine_events += 1
                     count += 1
-                    total += status.st_size
+                    event_bytes += status.st_size
                     if (
                         count > _WRITER_WARMING_CENSUS_EVENTS_LIMIT
-                        or total > _WRITER_WARMING_CENSUS_BYTES_LIMIT
+                        or event_bytes > _WRITER_WARMING_CENSUS_BYTES_LIMIT
                     ):
                         return None
+            events_by_machine[machine] = machine_events
+        for machine, files in shards.items():
+            if events_by_machine.get(machine):
+                continue
+            for entry in files:
+                status = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(status.st_mode):
+                    return None
+                snapshot_bytes += status.st_size
+        for machine, entry in snapshots.items():
+            if not events_by_machine.get(machine):
+                continue
+            status = entry.stat(follow_symlinks=False)
+            if stat.S_ISREG(status.st_mode) and status.st_size <= _SNAPSHOT_MAX_BYTES:
+                snapshot_bytes += status.st_size
     except OSError:
         return None
-    return count, total
+    if event_bytes + snapshot_bytes > _WRITER_WARMING_CENSUS_BYTES_LIMIT:
+        return None
+    return count, event_bytes, snapshot_bytes
 
 
-def _warmed_process_estimate_bytes(events: int, event_bytes: int) -> int:
+def _warmed_process_estimate_bytes(
+    events: int, event_bytes: int, snapshot_bytes: int = 0
+) -> int:
     """One warmed process's peak RSS, from the #2835 measurement.
 
     The larger of the measured charge per event and the same charge
     scaled by file bytes: a registry of smaller events than the
     measurement's is not charged less per parsed record than was
     measured, and one of larger events is not charged as if its
-    records were the measured size. A smaller registry therefore
-    warms more writers, a fatter one fewer.
+    records were the measured size. Snapshot bytes are added at the
+    same measured byte rate, never folded into that maximum -- they
+    are the same indent-2 record-shaped JSON parsed beside the events,
+    so a maximum would let a large archive hide under the per-event
+    charge. A smaller registry therefore warms more writers, a fatter
+    one fewer.
     """
 
     per_event = _WRITER_WARMING_RSS_KIB_PER_EVENT * 1024
-    return _WRITER_WARMING_RSS_INTERCEPT_KIB * 1024 + max(
-        math.ceil(events * per_event),
-        math.ceil(event_bytes * per_event / _WRITER_WARMING_MEASURED_EVENT_BYTES),
+    return (
+        _WRITER_WARMING_RSS_INTERCEPT_KIB * 1024
+        + max(
+            math.ceil(events * per_event),
+            math.ceil(event_bytes * per_event / _WRITER_WARMING_MEASURED_EVENT_BYTES),
+        )
+        + math.ceil(snapshot_bytes * per_event / _WRITER_WARMING_MEASURED_EVENT_BYTES)
     )
 
 
 def _host_mem_total_bytes() -> int | None:
-    """MemTotal from /proc/meminfo, or None when it cannot be read."""
+    """MemTotal from the #2062 meminfo, or None when it cannot be read."""
 
+    path = Path(os.environ.get(_MEMORY_FLOOR_MEMINFO_ENV) or _MEMINFO_PATH)
     try:
-        lines = _MEMINFO_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError:
+        lines = path.expanduser().read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
         return None
     for line in lines:
         parts = line.split()
@@ -17224,20 +17346,84 @@ def _host_mem_total_bytes() -> int | None:
     return None
 
 
-def _warming_permit_count_for(mem_total: int, estimate: int) -> int:
-    """Permits a host of ``mem_total`` bytes allows at ``estimate`` each."""
+def _heavy_memory_floor_bytes(mem_total: int) -> int | None:
+    """The #2062 heavy floor for this host, or None when malformed.
+
+    The shared contract of scripts/memory_floor.py, read here because
+    the installed package cannot import it: the per-host file at
+    ``$MEMORY_FLOOR_CONFIG`` or ``~/.local/etc/host-limits/``
+    ``memory-floor.toml``, defaults for an absent file or key, and a
+    present file that is unreadable, not TOML, the wrong version,
+    carries an unknown key, or sets a non-finite, negative, or
+    non-numeric value fails closed -- every key is judged, not only
+    the heavy pair this caller uses, so a floor an operator tried to
+    set never silently vanishes. Failing closed here is one permit,
+    never a refused command.
+    """
+
+    path = Path(
+        os.environ.get(_MEMORY_FLOOR_CONFIG_ENV) or _MEMORY_FLOOR_DEFAULT_CONFIG
+    ).expanduser()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw: dict[str, object] = {}
+    except (OSError, UnicodeError):
+        return None
+    else:
+        try:
+            raw = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return None
+    if set(raw) - _MEMORY_FLOOR_ALLOWED_KEYS or raw.get("version", 1) != 1:
+        return None
+
+    def number(key: str, default: float) -> float | None:
+        value = raw.get(key, default)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            return None
+        return float(value)
+
+    heavy_min = number("heavy_min_gib", _MEMORY_FLOOR_HEAVY_MIN_GIB)
+    heavy_percent = number("heavy_percent_of_total", _MEMORY_FLOOR_HEAVY_PERCENT)
+    # Judged for the contract, unused by this caller.
+    light = number("light_floor_gib", _MEMORY_FLOOR_LIGHT_GIB)
+    poll = number("poll_s", _MEMORY_FLOOR_POLL_S)
+    if heavy_min is None or heavy_percent is None or light is None or poll is None:
+        return None
+    return math.ceil(max(heavy_min * (1 << 30), heavy_percent / 100.0 * mem_total))
+
+
+def _warming_permit_count_for(
+    mem_total: int, estimate: int, heavy_floor: int | None = None
+) -> int:
+    """Permits a host of ``mem_total`` bytes allows at ``estimate`` each.
+
+    ``heavy_floor`` is the #2062 floor already read for the host; the
+    contract's defaults stand in when a caller names none.
+    """
 
     if mem_total <= 0 or estimate <= 0:
         return 1
-    floor = max(
-        _WRITER_WARMING_HEAVY_FLOOR_MIN_BYTES,
-        mem_total * _WRITER_WARMING_HEAVY_FLOOR_PERCENT // 100,
+    floor = (
+        max(
+            int(_MEMORY_FLOOR_HEAVY_MIN_GIB) << 30,
+            mem_total * int(_MEMORY_FLOOR_HEAVY_PERCENT) // 100,
+        )
+        if heavy_floor is None
+        else heavy_floor
     )
     budget = min(
         mem_total - mem_total * _WRITER_WARMING_HOST_RESERVE_PERCENT // 100,
         max(0, mem_total - floor),
     )
     # One estimate of the budget is the cold writer under the locks.
+    # The one-permit minimum is the decided bounded doubling above.
     return max(1, min(_WRITER_WARMING_PERMIT_CAP, (budget - estimate) // estimate))
 
 
@@ -17248,8 +17434,11 @@ def _warming_permit_count(control: Path) -> int:
     census = _warming_event_census(control)
     if mem_total is None or census is None:
         return 1
+    floor = _heavy_memory_floor_bytes(mem_total)
+    if floor is None:
+        return 1
     return _warming_permit_count_for(
-        mem_total, _warmed_process_estimate_bytes(*census)
+        mem_total, _warmed_process_estimate_bytes(*census), floor
     )
 
 
@@ -17286,9 +17475,13 @@ def _acquire_warming_permit(
     ``_WRITER_WARMING_PERMIT_WAIT_CAP_SECONDS``: a caller that will
     queue fifteen minutes for the mutation locks may queue as long
     for a permit, and an explicit zero tries once. Every failure --
-    expiry, an unusable permit directory, an unopenable permit --
+    expiry, an unusable permit directory, an unopenable permit, a
+    helper thread the herd's own thread pressure will not start --
     answers ``(None, reason)``; the caller skips warming and proceeds
-    cold. A command is never refused for memory.
+    cold. Cancellation runs in a ``finally`` under the decision lock,
+    so an interruption can leave no helper to win and hold a permit
+    for the life of an embedded process (the interruption itself
+    still propagates). A command is never refused for memory.
     """
 
     count = _warming_permit_count(control)
@@ -17374,18 +17567,50 @@ def _acquire_warming_permit(
             winners.append(fd)
         decided.set()
 
-    for fd in fds:
-        threading.Thread(
-            target=wait_in_kernel,
-            args=(fd,),
-            name="wrkslots-warming-permit",
-            daemon=True,
-        ).start()
-    decided.wait(wait)
-    with decision_lock:
-        stopped.set()
-        won = winners[0] if winners else None
-        unusable = len(errors) == len(fds)
+    started: list[int] = []
+    startup_failure: RuntimeError | None = None
+    won: int | None = None
+    unusable = False
+    interrupted = False
+    try:
+        try:
+            for fd in fds:
+                threading.Thread(
+                    target=wait_in_kernel,
+                    args=(fd,),
+                    name="wrkslots-warming-permit",
+                    daemon=True,
+                ).start()
+                started.append(fd)
+        except RuntimeError as exc:
+            # Thread pressure is exactly what a herd makes; it degrades
+            # to cold like every other permit failure, never a crash.
+            startup_failure = exc
+        if startup_failure is None:
+            decided.wait(wait)
+    except BaseException:
+        interrupted = True
+        raise
+    finally:
+        with decision_lock:
+            stopped.set()
+            won = winners[0] if winners else None
+            unusable = len(errors) == len(fds)
+        # A started helper owns its descriptor (it unlocks and closes
+        # on grant or error); one never started is still this thread's.
+        for fd in fds:
+            if fd not in started:
+                os.close(fd)
+        if won is not None and (interrupted or startup_failure is not None):
+            # Won before the cancellation but never adopted: nobody
+            # else will release it.
+            try:
+                fcntl.flock(won, fcntl.LOCK_UN)
+            finally:
+                os.close(won)
+            won = None
+    if startup_failure is not None:
+        return None, f"a warming-permit helper thread cannot start: {startup_failure}"
     if won is not None:
         return adopted(won)
     if unusable:
@@ -17421,14 +17646,16 @@ def _prewarm_writer_registry(
     warming is skipped with a printed note and the command proceeds
     cold, exactly as it did before warming: never refused for memory,
     at the accepted cost of that command's fleet mount warnings too.
-    A thread already holding a registry lock does not warm at all
-    (nothing inside a lock may wait for a permit), and a command
-    carrying a coordinator config-lock claim tries a permit without
-    waiting, because the holders may be queueing for the very
-    configuration lock its coordinator holds.
+    A thread already inside a registry or configuration lock section
+    does not warm at all (nothing inside either may wait for a permit;
+    the configuration locks register apart from the registry ones, so
+    the guard asks both), and a command carrying a coordinator
+    config-lock claim tries a permit without waiting, because the
+    holders may be queueing for the very configuration lock its
+    coordinator holds.
     """
 
-    if _holds_registry_lock(config.control):
+    if _holds_registry_lock(config.control) or _holds_config_lock():
         return None
     memo = _ACTIVE_EVENT_MEMO[-1] if _ACTIVE_EVENT_MEMO else None
     key = str(config.control)
