@@ -923,3 +923,249 @@ fn an_unproven_recheck_is_typed_and_never_failed() {
         assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
     }
 }
+
+#[test]
+fn ensure_judges_every_pane_in_both_orders_and_still_replaces_stale_tails() {
+    // #2791: pane listing order decides nothing. A split the proof
+    // calls live is kept by the wrapper and start ensure path too,
+    // whichever pane is listed first; a stale tail split is still
+    // replaced, unless a pane runs the console itself.
+    for (kind, pair, keep) in [
+        ("console", ["idle", "console"], true),
+        ("console", ["idle", "foreign"], true),
+        ("console", ["foreign", "console"], true),
+        ("console", ["idle", "tail"], true),
+        ("tail", ["idle", "tail"], false),
+        ("tail", ["idle", "foreign"], false),
+        ("tail", ["idle", "console"], true),
+    ] {
+        for order in [pair, [pair[1], pair[0]]] {
+            let fixture = Fixture::new();
+            let manager = headless_agent(&fixture);
+            record_viewer(&manager, "w1:t5", kind);
+            pane_blank(&fixture);
+            for (pane, state) in ["w1:p5", "w1:p6"].iter().zip(order) {
+                push_pane(&fixture, pane, "w1:t5", "w1");
+                match state {
+                    "idle" => plant_shell(&fixture, pane),
+                    "console" => {
+                        plant_foreground(&fixture, pane, console_argv(&fixture, "lead"));
+                    }
+                    "foreign" => {
+                        plant_foreground(&fixture, pane, vec!["muse".to_owned()]);
+                    }
+                    _ => plant_foreground(
+                        &fixture,
+                        pane,
+                        vec![
+                            "agentctl".to_owned(),
+                            "tail".to_owned(),
+                            "lead".to_owned(),
+                            "--follow".to_owned(),
+                        ],
+                    ),
+                }
+            }
+            let proof = manager.headless_viewer_proof("lead").unwrap().1;
+            if keep {
+                assert_eq!(proof, HeadlessViewerProof::Live, "{kind} {order:?}");
+            } else {
+                assert!(
+                    matches!(proof, HeadlessViewerProof::Dead(_)),
+                    "{kind} {order:?}: {proof:?}"
+                );
+            }
+            let tab = manager.ensure_headless_viewer("lead", "w1").unwrap();
+            if keep {
+                assert_eq!(tab, "w1:t5", "{kind} {order:?}");
+                assert_eq!(creates(&fixture), 0, "{kind} {order:?}");
+                assert!(
+                    fixture.client.viewer_commands.lock().unwrap().is_empty(),
+                    "{kind} {order:?}"
+                );
+            } else {
+                assert_ne!(tab, "w1:t5", "{kind} {order:?}");
+                assert_eq!(creates(&fixture), 1, "{kind} {order:?}");
+                assert_eq!(
+                    fixture.client.viewer_commands.lock().unwrap().len(),
+                    1,
+                    "{kind} {order:?}"
+                );
+                assert_eq!(
+                    manager.load("lead").unwrap().viewer_kind().as_deref(),
+                    Some("console"),
+                    "{kind} {order:?}"
+                );
+            }
+            assert!(
+                fixture.client.closed_tabs.lock().unwrap().is_empty(),
+                "{kind} {order:?}: a split is never closed"
+            );
+            assert_eq!(
+                manager.load("lead").unwrap().viewer_tab().as_deref(),
+                Some(tab.as_str()),
+                "{kind} {order:?}"
+            );
+        }
+    }
+    // A just-created all-idle split is still starting in ensure too.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "console");
+    push_pane(&fixture, "w1:p5", "w1:t5", "w1");
+    push_pane(&fixture, "w1:p6", "w1:t5", "w1");
+    pane_blank(&fixture);
+    plant_shell(&fixture, "w1:p5");
+    plant_shell(&fixture, "w1:p6");
+    set_viewer_age(&manager, true);
+    assert_eq!(
+        manager.ensure_headless_viewer("lead", "w1").unwrap(),
+        "w1:t5"
+    );
+    assert_eq!(creates(&fixture), 0);
+}
+
+/// A sole foreign viewer pane; with `label` false its tab label cannot
+/// be read, so the ensure path would keep the recorded tab.
+fn sole_foreign_viewer(fixture: &Fixture, label: bool) -> ManagedAgents<'_, Fake> {
+    let manager = headless_agent(fixture);
+    record_viewer(&manager, "w1:t5", "console");
+    push_pane(fixture, "w1:p5", "w1:t5", "w1");
+    if !label {
+        fixture.client.labels.lock().unwrap().remove("w1:t5");
+    }
+    pane_busy(fixture);
+    plant_foreground(fixture, "w1:p5", vec!["muse".to_owned()]);
+    manager
+}
+
+#[test]
+fn an_unreadable_ensure_inspection_is_unproven_in_every_caller() {
+    // #2791: the ensure recheck itself can be unreadable. Failing its
+    // pane listing (the third in recreate, after the proof and the
+    // in-place recheck) is typed unproven in the census and recorded
+    // workspaces alike, so repair and restore row it unproven too.
+    for workspace in [None, Some("w1")] {
+        let fixture = Fixture::new();
+        let manager = sole_foreign_viewer(&fixture, false);
+        let calls = fixture.client.panes_calls.load(Ordering::Relaxed);
+        fixture
+            .client
+            .panes_fail_on_call
+            .store(calls + 3, Ordering::Relaxed);
+        let (tab, how) = manager
+            .recreate_headless_viewer_in_workspace("lead", true, workspace)
+            .unwrap();
+        assert_eq!(tab.as_deref(), Some("w1:t5"), "{workspace:?}");
+        assert!(matches!(how, ViewerRecreation::Unproven(_)), "{how:?}");
+        assert_eq!(creates(&fixture), 0, "{workspace:?}");
+        assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    }
+    for caller in ["repair", "restore"] {
+        let fixture = Fixture::new();
+        let manager = sole_foreign_viewer(&fixture, false);
+        // The caller's own proof lists panes once before recreate's three.
+        let calls = fixture.client.panes_calls.load(Ordering::Relaxed);
+        fixture
+            .client
+            .panes_fail_on_call
+            .store(calls + 4, Ordering::Relaxed);
+        let row = if caller == "repair" {
+            manager.repair("lead").unwrap()
+        } else {
+            manager.restore_headless_viewer("lead", false).unwrap()
+        };
+        assert_eq!(row["state"], "unproven", "{caller}: {row}");
+        assert_eq!(row["viewer_tab_id"], "w1:t5", "{caller}: {row}");
+        assert_eq!(creates(&fixture), 0, "{caller}");
+        assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    }
+    // The typed stage itself: a record or a pane listing that cannot
+    // be read before any action.
+    let fixture = Fixture::new();
+    let manager = sole_foreign_viewer(&fixture, true);
+    fixture.client.fail_panes.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        manager.ensure_headless_viewer_typed("lead", "w1", true),
+        Err(ViewerEnsureError::InspectionUnproven(_))
+    ));
+    let fixture = Fixture::new();
+    let manager = sole_foreign_viewer(&fixture, true);
+    fs::write(
+        fixture.root.join("registry/agents/lead/agent.json"),
+        "not json",
+    )
+    .unwrap();
+    assert!(matches!(
+        manager.ensure_headless_viewer_typed("lead", "w1", true),
+        Err(ViewerEnsureError::InspectionUnproven(_))
+    ));
+    assert_eq!(creates(&fixture), 0);
+}
+
+#[test]
+fn viewer_close_create_typing_and_save_errors_stay_failures() {
+    // #2791: only inspection is unproven. Each action the ensure path
+    // takes propagates its error, so watch and restore can row it
+    // failed and repair can report it as an error.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    report(&fixture, "w1:t5", "w1", 1);
+    fixture.client.fail_close_tab.store(true, Ordering::Relaxed);
+    let error = manager
+        .recreate_headless_viewer_in_workspace("lead", true, Some("w1"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("tab close failed"), "{error}");
+    assert_eq!(creates(&fixture), 0);
+
+    let fixture = Fixture::new();
+    let manager = sole_foreign_viewer(&fixture, true);
+    fixture
+        .client
+        .fail_create_tab
+        .store(true, Ordering::Relaxed);
+    let error = manager
+        .recreate_headless_viewer_in_workspace("lead", true, Some("w1"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("tab creation failed"), "{error}");
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+
+    let fixture = Fixture::new();
+    let manager = sole_foreign_viewer(&fixture, true);
+    fixture
+        .client
+        .fail_viewer_typing
+        .store(true, Ordering::Relaxed);
+    let error = manager
+        .recreate_headless_viewer_in_workspace("lead", true, Some("w1"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("viewer typing failed"), "{error}");
+    assert_eq!(creates(&fixture), 1);
+    assert_eq!(
+        *fixture.client.closed_tabs.lock().unwrap(),
+        ["tab".to_owned()],
+        "the unrecorded tab is closed again"
+    );
+
+    let fixture = Fixture::new();
+    let manager = sole_foreign_viewer(&fixture, true);
+    let directory = fixture.root.join("registry/agents/lead");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let outcome = manager.recreate_headless_viewer_in_workspace("lead", true, Some("w1"));
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(outcome.is_err(), "a save error is a failure: {outcome:?}");
+    assert_eq!(fixture.client.viewer_commands.lock().unwrap().len(), 1);
+    assert_eq!(
+        manager.load("lead").unwrap().viewer_tab().as_deref(),
+        Some("w1:t5"),
+        "nothing was recorded"
+    );
+    assert_eq!(
+        *fixture.client.closed_tabs.lock().unwrap(),
+        ["tab".to_owned()],
+        "the unrecorded tab is closed again"
+    );
+}

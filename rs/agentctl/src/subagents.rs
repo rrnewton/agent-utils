@@ -67,7 +67,7 @@ pub(crate) use control::{
     team_undeliverable_notices, tree_order,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
-pub(crate) use control::{HeadlessViewerProof, ViewerRecreation};
+pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreation};
 pub use headless::{
     headless_refusal, HeadlessApprovals, HeadlessStart, TakeoverOptions, TurnoverOptions,
 };
@@ -23139,6 +23139,8 @@ pub(crate) mod tests {
                     scoped_extra: Mutex::new(Vec::new()),
                     snapshotting: AtomicBool::new(false),
                     fail_create_tab: AtomicBool::new(false),
+                    fail_close_tab: AtomicBool::new(false),
+                    fail_viewer_typing: AtomicBool::new(false),
                 },
                 root,
                 registry_name: "registry",
@@ -23808,6 +23810,10 @@ pub(crate) mod tests {
         pub(crate) snapshotting: AtomicBool,
         /// Whether creating a tab fails (#2912 viewer healing).
         pub(crate) fail_create_tab: AtomicBool,
+        /// Whether closing a tab fails (#2791 viewer actions).
+        pub(crate) fail_close_tab: AtomicBool,
+        /// Whether typing a viewer console line fails (#2791).
+        pub(crate) fail_viewer_typing: AtomicBool,
     }
     /// How a read that [`Fake::hold_reads`] holds ends.
     #[derive(Clone)]
@@ -25363,6 +25369,9 @@ pub(crate) mod tests {
             // The headless viewer path types a plain `exec ... console NAME` line into a
             // fresh shell (#1973); record it instead of demanding a Muse editor.
             if text.starts_with("exec ") && text.contains(" console ") {
+                if self.fail_viewer_typing.load(Ordering::Relaxed) {
+                    return Err(AdapterError::unavailable("viewer typing failed"));
+                }
                 self.viewer_commands
                     .lock()
                     .unwrap()
@@ -25393,6 +25402,9 @@ pub(crate) mod tests {
             // the #1973 viewer tests opt in, to prove viewer replacement closes.
             if !self.allow_close_tab.load(Ordering::Relaxed) {
                 panic!("managed lifecycle must close exactly the owned pane")
+            }
+            if self.fail_close_tab.load(Ordering::Relaxed) {
+                return Err(AdapterError::unavailable("tab close failed"));
             }
             self.closed_tabs.lock().unwrap().push(tab.to_owned());
             self.panes.lock().unwrap().retain(|p| p.tab_id != tab);

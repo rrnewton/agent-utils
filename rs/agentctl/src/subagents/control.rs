@@ -1527,13 +1527,6 @@ fn argv_is_follow_tail_for(argv: &[String], agent_name: &str, registry: &Path) -
         && argv_registry_matches(argv, registry)
 }
 
-/// Whether one foreground `argv` is a live viewer of `agent_name` in
-/// `registry` (#2214): its console, or its follow tail.
-fn argv_is_viewer_for(argv: &[String], agent_name: &str, registry: &Path) -> bool {
-    argv_is_console_for(argv, agent_name, registry)
-        || argv_is_follow_tail_for(argv, agent_name, registry)
-}
-
 /// Whether one foreground `argv` provably runs `agentctl tail NAME` (any
 /// `--registry` etc. arguments may intervene): the executable names agentctl
 /// and a `tail` argument is followed by the agent's name (#1973).
@@ -1584,30 +1577,119 @@ pub(crate) enum ViewerRecreation {
     Unproven(String),
 }
 
-/// Which stage a console-tab ensure failed at (#1973): only a failure to
-/// create the tab in a workspace at all may fall back to another workspace.
-enum EnsureError {
-    /// Any failure; the caller reports it and may retry the same way.
+/// What one pane of a recorded viewer tab provably runs (#2791). The
+/// proof and the ensure path classify every pane this way, so listing
+/// order cannot make one call a split live and the other duplicate it.
+enum ViewerPaneState {
+    /// This agent's console for this registry.
+    Console,
+    /// This agent's follow tail for this registry.
+    Tail,
+    /// A proven non-idle pane with a readable non-viewer foreground.
+    Foreign,
+    /// A proven idle shell.
+    Idle,
+    /// A proven non-idle pane with no readable foreground process.
+    NonIdle,
+    /// A pane whose foreground or idle-shell proof could not be read.
+    Unproven(String),
+}
+
+/// Judge a recorded viewer tab from every pane in it (#2791), shared by
+/// [`ManagedAgents::headless_viewer_proof`] and the ensure path. The
+/// console itself is live whatever the record names; a recorded tail
+/// with any tail, foreign, or other non-idle pane is a stale tail,
+/// never live; otherwise a follow tail or a non-idle pane of a split
+/// is live, then an unreadable pane is unproven, all-idle is unproven only
+/// inside the creation grace, and a sole foreign pane is dead.
+fn viewer_proof_from_states(
+    agent_name: &str,
+    tab: &str,
+    states: &[ViewerPaneState],
+    stale_tail: bool,
+    young: bool,
+) -> HeadlessViewerProof {
+    let console = states
+        .iter()
+        .any(|state| matches!(state, ViewerPaneState::Console));
+    let tail = states
+        .iter()
+        .any(|state| matches!(state, ViewerPaneState::Tail));
+    let foreign = states
+        .iter()
+        .any(|state| matches!(state, ViewerPaneState::Foreign));
+    let non_idle = states
+        .iter()
+        .any(|state| matches!(state, ViewerPaneState::NonIdle));
+    let unproven = states.iter().find_map(|state| match state {
+        ViewerPaneState::Unproven(reason) => Some(reason.clone()),
+        _ => None,
+    });
+    if console {
+        HeadlessViewerProof::Live
+    } else if stale_tail && (tail || foreign || non_idle) {
+        HeadlessViewerProof::Dead(format!(
+            "viewer tab {tab} is a stale tail viewer (console is the paved view)"
+        ))
+    } else if tail || (states.len() > 1 && (foreign || non_idle)) {
+        HeadlessViewerProof::Live
+    } else if let Some(reason) = unproven {
+        HeadlessViewerProof::Unproven(reason)
+    } else if states
+        .iter()
+        .all(|state| matches!(state, ViewerPaneState::Idle))
+    {
+        if young {
+            HeadlessViewerProof::Unproven(format!(
+                "viewer tab {tab} was just created and is still starting"
+            ))
+        } else {
+            HeadlessViewerProof::Dead(format!("viewer tab {tab} holds an idle shell"))
+        }
+    } else if foreign {
+        HeadlessViewerProof::Dead(format!(
+            "viewer tab {tab} does not run agentctl console {agent_name} or \
+             agentctl tail {agent_name} --follow for this registry"
+        ))
+    } else {
+        HeadlessViewerProof::Unproven(format!(
+            "viewer tab {tab} has no readable foreground process"
+        ))
+    }
+}
+
+/// Which stage a console-tab ensure failed at (#1973, #2791): only a
+/// failure to create the tab in a workspace at all may fall back to
+/// another workspace, and only an inspection that proves nothing may
+/// be reported unproven. Closing, creating, typing and saving are
+/// actions, so their errors stay failures.
+pub(crate) enum ViewerEnsureError {
+    /// Any action failure; the caller reports it and may retry.
     Failed(AgentError),
     /// `create_tab_with_pane` itself failed in the attempted workspace.
     CreationFailed(AgentError),
+    /// A record or pane listing read before any action could not be
+    /// read, so the viewer state is unproven, never failed.
+    InspectionUnproven(AgentError),
 }
 
-impl EnsureError {
-    fn error(self) -> AgentError {
+impl ViewerEnsureError {
+    pub(crate) fn error(self) -> AgentError {
         match self {
-            Self::Failed(error) | Self::CreationFailed(error) => error,
+            Self::Failed(error) | Self::CreationFailed(error) | Self::InspectionUnproven(error) => {
+                error
+            }
         }
     }
 }
 
-impl From<AgentError> for EnsureError {
+impl From<AgentError> for ViewerEnsureError {
     fn from(error: AgentError) -> Self {
         Self::Failed(error)
     }
 }
 
-impl From<crate::error::AdapterError> for EnsureError {
+impl From<crate::error::AdapterError> for ViewerEnsureError {
     fn from(error: crate::error::AdapterError) -> Self {
         Self::Failed(error.into())
     }
@@ -3063,10 +3145,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// console, close a recorded viewer, or create and record a fresh
     /// one holds `locks/<name>.viewer.lock` from its final recheck
     /// through that typing. Watch, repair, restore, starts and the
-    /// wrapper therefore cannot pass the same idle check and both type.
-    /// It is not the lifecycle lock, which the record save inside takes
-    /// briefly; no caller holds the lifecycle lock first. A kept old
-    /// name locks the renamed agent, as the lifecycle lock does.
+    /// wrapper therefore cannot pass the same idle check and both type,
+    /// once every wrapper runs a build that takes it: an older build
+    /// does not. It is not the lifecycle lock: a caller that records a
+    /// viewer takes that lock explicitly, briefly, before loading and
+    /// saving (`save` itself takes no lock), and no caller holds the
+    /// lifecycle lock first. A kept old name locks the renamed agent,
+    /// as the lifecycle lock does.
     pub(crate) fn viewer_lock(&self, agent_name: &str) -> Result<agent_queue::fsio::HeldLock> {
         name(agent_name)?;
         let resolved;
@@ -3090,12 +3175,60 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(agent_queue::fsio::HeldLock::unregistered(file))
     }
 
+    /// Classify every pane of `agent_name`'s recorded viewer `tab`
+    /// (#2791), for the proof and the ensure path alike.
+    fn viewer_pane_states(
+        &self,
+        agent_name: &str,
+        tab: &str,
+        tab_panes: &[&crate::client::Pane],
+    ) -> Vec<ViewerPaneState> {
+        tab_panes
+            .iter()
+            .map(
+                |pane| match self.client.pane_foreground_argv(&pane.pane_id) {
+                    Ok(argv)
+                        if argv
+                            .iter()
+                            .any(|argv| argv_is_console_for(argv, agent_name, &self.registry)) =>
+                    {
+                        ViewerPaneState::Console
+                    }
+                    Ok(argv)
+                        if argv.iter().any(|argv| {
+                            argv_is_follow_tail_for(argv, agent_name, &self.registry)
+                        }) =>
+                    {
+                        ViewerPaneState::Tail
+                    }
+                    // Idle before foreign (#2791): Herdr reports an
+                    // idle shell itself in the foreground, argv and
+                    // all, so a nonempty non-viewer argv is foreign
+                    // only on a pane proven non-idle.
+                    Ok(argv) => match self.client.pane_is_idle_shell(&pane.pane_id) {
+                        Ok(true) => ViewerPaneState::Idle,
+                        Ok(false) if !argv.is_empty() => ViewerPaneState::Foreign,
+                        Ok(false) => ViewerPaneState::NonIdle,
+                        Err(error) => ViewerPaneState::Unproven(format!(
+                            "viewer tab {tab} cannot be proved: {error}"
+                        )),
+                    },
+                    Err(error) => ViewerPaneState::Unproven(format!(
+                        "viewer tab {tab} cannot be proved: {error}"
+                    )),
+                },
+            )
+            .collect()
+    }
+
     /// The ONE viewer path every headless start goes through (#1973, #1879, #1793):
     /// ensure `agent_name` has a Herdr tab running `agentctl console NAME` in
     /// `workspace`, recorded as its `viewer_tab_id` with kind `console`, and return
-    /// that tab. Idempotent: a live console (recorded kind is not `tail`, its tab
-    /// holds a live pane, and that pane is not a bare shell) is left untouched; a
-    /// missing, dead, blank-shell or tail viewer is replaced by a fresh console tab.
+    /// that tab. Idempotent: the recorded tab is judged from every pane in it by
+    /// the proof the watch uses (#2791), with its label as the ownership proof, so
+    /// a live or unproven viewer of this agent is never duplicated and a
+    /// missing, blank-shell or stale-tail viewer is replaced unless a pane
+    /// runs the console itself.
     /// The viewer is a pure client over the control socket; the agent's process is
     /// never touched, so losing Herdr loses only the view. A Herdr failure is an
     /// error the caller may retry, never a reason to fail the agent itself.
@@ -3113,9 +3246,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         workspace: &str,
         allow_close: bool,
     ) -> Result<String> {
+        self.ensure_headless_viewer_typed(agent_name, workspace, allow_close)
+            .map_err(ViewerEnsureError::error)
+    }
+
+    /// [`Self::ensure_headless_viewer_with_close`] with the stage kept
+    /// (#2791), for a caller that rows the outcome: an unreadable
+    /// pre-action inspection is unproven, while a close, create,
+    /// typing, or save error is a failure.
+    pub(crate) fn ensure_headless_viewer_typed(
+        &self,
+        agent_name: &str,
+        workspace: &str,
+        allow_close: bool,
+    ) -> std::result::Result<String, ViewerEnsureError> {
         let _viewer = self.viewer_lock(agent_name)?;
         self.ensure_headless_viewer_inner(agent_name, workspace, allow_close)
-            .map_err(EnsureError::error)
     }
 
     /// The ensure path itself; the caller holds the viewer lock.
@@ -3124,62 +3270,66 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         workspace: &str,
         allow_close: bool,
-    ) -> std::result::Result<String, EnsureError> {
+    ) -> std::result::Result<String, ViewerEnsureError> {
         // Inspect OUTSIDE the record lock (Herdr calls can be slow); that
         // lock is taken only to re-check and record, so a wrapper hook
         // is never starved. The viewer lock is held throughout (#2791).
-        let snapshot = self.load(agent_name)?;
+        // The record and pane listing are the pre-action inspection: an
+        // unreadable one proves nothing, so it is typed unproven.
+        let snapshot = self
+            .load(agent_name)
+            .map_err(ViewerEnsureError::InspectionUnproven)?;
         let recorded = snapshot.viewer_tab();
         if let Some(tab) = recorded.as_deref() {
-            let panes = self.client.panes()?;
+            let panes = self
+                .client
+                .panes()
+                .map_err(|error| ViewerEnsureError::InspectionUnproven(error.into()))?;
             let tab_panes: Vec<&crate::client::Pane> =
                 panes.iter().filter(|pane| pane.tab_id == tab).collect();
-            if let Some(pane) = tab_panes.first() {
+            if !tab_panes.is_empty() {
                 let stale_tail = snapshot.viewer_kind().as_deref() == Some("tail");
                 // Ownership proof: the tab carries this agent's name. A recycled
                 // tab id after a reboot (another agent's shell, the coordinator's
                 // tab) does not, and is never closed or claimed as the viewer.
-                let ours = self
-                    .client
-                    .tab_label(tab)
-                    .is_ok_and(|label| label == agent_name);
+                let label = self.client.tab_label(tab);
+                let ours = label.as_deref().is_ok_and(|label| label == agent_name);
+                let label_unreadable = label.is_err();
                 let young = snapshot.viewer_created_at().is_some_and(|at| {
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .is_ok_and(|now| now.as_secs_f64() - at < VIEWER_GRACE_SECONDS)
                 });
-                // An unreadable idle-shell proof leaves the viewer alone: never
-                // close a tab on unknown state. A just-created tab is never blank.
-                let idle_proof = self.client.pane_is_idle_shell(&pane.pane_id).ok();
-                if young && idle_proof == Some(true) {
-                    // Still starting (#2791), whatever kind the record
-                    // names: never close or replace it inside grace.
-                    return Ok(tab.to_owned());
-                }
-                let blank = !young && idle_proof == Some(true);
-                // A readable foreground that is provably not this agent's
-                // viewer (another agent's console, an unrelated program)
-                // is not live either (#2214): the tab is left open but a
-                // fresh console is created and recorded below. Idle is
-                // judged first (#2791): Herdr reports an idle shell
-                // itself, argv and all, so only a pane proven non-idle
-                // can be foreign. An empty or unreadable foreground
-                // proves nothing and keeps the label-based verdict.
-                let foreground_is_foreign = !stale_tail
-                    && idle_proof == Some(false)
-                    && matches!(
-                        self.client.pane_foreground_argv(&pane.pane_id),
-                        Ok(argv)
-                            if !argv.is_empty()
-                                && !argv.iter().any(|argv| {
-                                    argv_is_viewer_for(argv, agent_name, &self.registry)
-                                })
-                    );
-                if !stale_tail && !blank && ours && !foreground_is_foreign {
-                    return Ok(tab.to_owned());
-                }
-                if !stale_tail && !blank && !ours && self.client.tab_label(tab).is_err() {
-                    // Label unreadable: state unknown, leave the viewer alone.
+                // Every pane, by the watch's own proof (#2791): an
+                // idle or foreign pane listed first never hides a
+                // console or other non-idle pane beside it, and a
+                // stale tail split is dead unless a pane runs the
+                // console itself.
+                let states = self.viewer_pane_states(agent_name, tab, &tab_panes);
+                let all_idle = states
+                    .iter()
+                    .all(|state| matches!(state, ViewerPaneState::Idle));
+                let proof = viewer_proof_from_states(agent_name, tab, &states, stale_tail, young);
+                // A just-created all-idle tab is still starting,
+                // whatever kind the record names. A live or unproven
+                // tab is claimed only when its label is ours or
+                // unreadable; a readable other label is a recycled
+                // id, left open while a fresh console is recorded. A
+                // stale or all-idle dead tab is replaced even when
+                // its label cannot be read (closing it still needs
+                // ours below); the only other dead shape, a sole
+                // foreign pane, is left alone on an unreadable label.
+                let keep = (young && all_idle)
+                    || match proof {
+                        HeadlessViewerProof::Live | HeadlessViewerProof::Unproven(_) => {
+                            ours || label_unreadable
+                        }
+                        HeadlessViewerProof::Dead(_) => {
+                            !stale_tail && !all_idle && label_unreadable
+                        }
+                        HeadlessViewerProof::NoViewer => false,
+                    };
+                if keep {
                     return Ok(tab.to_owned());
                 }
                 // Replace: close ONLY a proven-ours, single-pane tab whose pane is
@@ -3189,29 +3339,31 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // tabs, so a recycled id holding a live program would otherwise
                 // be renamed into looking ours and then closed. A multi-pane tab
                 // (a split holding someone else's live pane) is never closed.
-                let idle = self
-                    .client
-                    .pane_is_idle_shell(&pane.pane_id)
-                    .unwrap_or(false);
-                let runs_tail = stale_tail
-                    && self
+                if let [pane] = tab_panes.as_slice() {
+                    let idle = self
                         .client
-                        .pane_foreground_argv(&pane.pane_id)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|argv| argv_is_tail_for(argv, agent_name));
-                // The last proofs (#2807 M1'): no other record names the
-                // tab or its pane, the pane is still in the tab, and Herdr's
-                // own report, read last, shows exactly one pane, no agent
-                // status, in this workspace. The pane listing above can miss a
-                // live pane; Herdr's pane count does not.
-                let closable = allow_close
-                    && ours
-                    && tab_panes.len() == 1
-                    && (idle || runs_tail)
-                    && self.viewer_close_proven(agent_name, tab, &pane.pane_id, workspace);
-                if closable {
-                    self.client.close_tab(tab)?;
+                        .pane_is_idle_shell(&pane.pane_id)
+                        .unwrap_or(false);
+                    let runs_tail = stale_tail
+                        && self
+                            .client
+                            .pane_foreground_argv(&pane.pane_id)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|argv| argv_is_tail_for(argv, agent_name));
+                    // The last proofs (#2807 M1'): no other record names the
+                    // tab or its pane, the pane is still in the tab, and Herdr's
+                    // own report, read last, shows exactly one pane, no agent
+                    // status, in this workspace. The pane listing above can miss a
+                    // live pane; Herdr's pane count does not.
+                    let closable = allow_close
+                        && ours
+                        && (idle || runs_tail)
+                        && self.viewer_close_proven(agent_name, tab, &pane.pane_id, workspace);
+                    if closable {
+                        // A close is an action: its error stays a failure.
+                        self.client.close_tab(tab)?;
+                    }
                 }
             }
         }
@@ -3219,11 +3371,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .client
             .create_tab_with_pane(workspace, agent_name, &snapshot.cwd, &[])
             .map_err(|error: crate::error::AdapterError| {
-                EnsureError::CreationFailed(error.into())
+                ViewerEnsureError::CreationFailed(error.into())
             })?;
         // Anything that fails after the tab exists closes it again (it is ours,
         // single-pane, labelled for this agent), so a failed ensure never leaks
-        // a tab the record does not name.
+        // a tab the record does not name. Typing and the record load and save
+        // after it are actions, never inspection: their errors stay failures.
         let finish = |manager: &Self| -> Result<String> {
             let command = manager.console_viewer_command(agent_name)?;
             manager.client.send_text(&pane, &command)?;
@@ -3253,7 +3406,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Ok(tab) => Ok(tab),
             Err(error) => {
                 let _ = self.client.close_tab(&tab);
-                Err(EnsureError::Failed(error))
+                Err(ViewerEnsureError::Failed(error))
             }
         }
     }
@@ -3319,40 +3472,45 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ) -> Result<String> {
         let _viewer = self.viewer_lock(agent_name)?;
         self.ensure_headless_console_tab_locked(agent_name, allow_close)
+            .map_err(ViewerEnsureError::error)
     }
 
     /// [`Self::ensure_headless_console_tab_with_close`]; the caller
-    /// holds the viewer lock.
+    /// holds the viewer lock. The record read that resolves the
+    /// workspace is pre-action inspection (#2791), as is the ensure
+    /// path's own, in the fallback workspace too; knowing no
+    /// workspace, and every action error, stays a failure.
     fn ensure_headless_console_tab_locked(
         &self,
         agent_name: &str,
         allow_close: bool,
-    ) -> Result<String> {
-        let record = self.load(agent_name)?;
+    ) -> std::result::Result<String, ViewerEnsureError> {
+        let record = self
+            .load(agent_name)
+            .map_err(ViewerEnsureError::InspectionUnproven)?;
         let workspace = record
             .viewer_tab()
             .and_then(|tab| tab.split(':').next().map(str::to_owned))
             .filter(|workspace| !workspace.is_empty())
             .or_else(|| self.viewer_workspace())
             .ok_or_else(|| {
-                fail(format!(
+                ViewerEnsureError::Failed(fail(format!(
                     "no Herdr workspace is known for the console tab of {agent_name:?}; \
                      start it from a Herdr pane or designate a coordinator first"
-                ))
+                )))
             })?;
         // A recorded workspace that no longer exists (reboot, workspace closed)
         // falls back to the currently resolved viewer workspace — but only when
         // creating the tab there failed at all; a later failure has already
         // closed the tab it created and is reported as-is (#1973).
         match self.ensure_headless_viewer_inner(agent_name, &workspace, allow_close) {
-            Ok(tab) => Ok(tab),
-            Err(EnsureError::CreationFailed(error)) => match self.viewer_workspace() {
-                Some(fallback) if fallback != workspace => self
-                    .ensure_headless_viewer_inner(agent_name, &fallback, allow_close)
-                    .map_err(EnsureError::error),
-                _ => Err(error),
+            Err(ViewerEnsureError::CreationFailed(error)) => match self.viewer_workspace() {
+                Some(fallback) if fallback != workspace => {
+                    self.ensure_headless_viewer_inner(agent_name, &fallback, allow_close)
+                }
+                _ => Err(ViewerEnsureError::CreationFailed(error)),
             },
-            Err(EnsureError::Failed(error)) => Err(error),
+            outcome => outcome,
         }
     }
 
@@ -3391,92 +3549,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .map(|now| now.as_secs_f64())
                 .unwrap_or_default(),
         );
-        enum PaneState {
-            Console,
-            Tail,
-            Foreign,
-            Idle,
-            NonIdle,
-            Unproven(String),
-        }
-        let states: Vec<PaneState> = tab_panes
-            .iter()
-            .map(
-                |pane| match self.client.pane_foreground_argv(&pane.pane_id) {
-                    Ok(argv)
-                        if argv
-                            .iter()
-                            .any(|argv| argv_is_console_for(argv, agent_name, &self.registry)) =>
-                    {
-                        PaneState::Console
-                    }
-                    Ok(argv)
-                        if argv.iter().any(|argv| {
-                            argv_is_follow_tail_for(argv, agent_name, &self.registry)
-                        }) =>
-                    {
-                        PaneState::Tail
-                    }
-                    // Idle before foreign (#2791): Herdr reports an
-                    // idle shell itself in the foreground, argv and
-                    // all, so a nonempty non-viewer argv is foreign
-                    // only on a pane proven non-idle.
-                    Ok(argv) => match self.client.pane_is_idle_shell(&pane.pane_id) {
-                        Ok(true) => PaneState::Idle,
-                        Ok(false) if !argv.is_empty() => PaneState::Foreign,
-                        Ok(false) => PaneState::NonIdle,
-                        Err(error) => PaneState::Unproven(format!(
-                            "viewer tab {tab} cannot be proved: {error}"
-                        )),
-                    },
-                    Err(error) => {
-                        PaneState::Unproven(format!("viewer tab {tab} cannot be proved: {error}"))
-                    }
-                },
-            )
-            .collect();
-        let console = states
-            .iter()
-            .any(|state| matches!(state, PaneState::Console));
-        let tail = states.iter().any(|state| matches!(state, PaneState::Tail));
-        let foreign = states
-            .iter()
-            .any(|state| matches!(state, PaneState::Foreign));
-        let non_idle = states
-            .iter()
-            .any(|state| matches!(state, PaneState::NonIdle));
-        let unproven = states.iter().find_map(|state| match state {
-            PaneState::Unproven(reason) => Some(reason.clone()),
-            _ => None,
-        });
-        let proof = if console {
-            HeadlessViewerProof::Live
-        } else if record.viewer_kind().as_deref() == Some("tail") && (tail || foreign || non_idle) {
-            HeadlessViewerProof::Dead(format!(
-                "viewer tab {tab} is a stale tail viewer (console is the paved view)"
-            ))
-        } else if tail || (tab_panes.len() > 1 && (foreign || non_idle)) {
-            HeadlessViewerProof::Live
-        } else if let Some(reason) = unproven {
-            HeadlessViewerProof::Unproven(reason)
-        } else if states.iter().all(|state| matches!(state, PaneState::Idle)) {
-            if young {
-                HeadlessViewerProof::Unproven(format!(
-                    "viewer tab {tab} was just created and is still starting"
-                ))
-            } else {
-                HeadlessViewerProof::Dead(format!("viewer tab {tab} holds an idle shell"))
-            }
-        } else if foreign {
-            HeadlessViewerProof::Dead(format!(
-                "viewer tab {tab} does not run agentctl console {agent_name} or \
-                 agentctl tail {agent_name} --follow for this registry"
-            ))
-        } else {
-            HeadlessViewerProof::Unproven(format!(
-                "viewer tab {tab} has no readable foreground process"
-            ))
-        };
+        let states = self.viewer_pane_states(agent_name, &tab, &tab_panes);
+        let proof = viewer_proof_from_states(
+            agent_name,
+            &tab,
+            &states,
+            record.viewer_kind().as_deref() == Some("tail"),
+            young,
+        );
         Ok((Some(tab), proof))
     }
 
@@ -3574,11 +3654,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         return Ok((Some(tab), ViewerRecreation::InRecordedTab));
                     }
                 }
-                let ensured = match workspace {
-                    Some(own) => self
-                        .ensure_headless_viewer_inner(agent_name, own, allow_close)
-                        .map_err(EnsureError::error)?,
-                    None => self.ensure_headless_console_tab_locked(agent_name, allow_close)?,
+                // The ensure path's own pre-action inspection is typed
+                // too (#2791): unreadable is unproven here, while a
+                // close, create, typing, or save error propagates as
+                // the failure it is.
+                let ensured = match match workspace {
+                    Some(own) => self.ensure_headless_viewer_inner(agent_name, own, allow_close),
+                    None => self.ensure_headless_console_tab_locked(agent_name, allow_close),
+                } {
+                    Ok(tab) => tab,
+                    Err(ViewerEnsureError::InspectionUnproven(error)) => {
+                        return Ok((Some(tab), ViewerRecreation::Unproven(error.to_string())));
+                    }
+                    Err(error) => return Err(error.error()),
                 };
                 // A kept tab is reproved here, still under the viewer
                 // lock (#2791): unproven or unreadable is typed

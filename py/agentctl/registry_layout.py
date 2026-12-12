@@ -11,6 +11,7 @@ however many agents have come and gone (layout 2)::
       agents/agent.json         the layout tripwire; never an agent
       locks/<name>.lock         the agent's lifecycle lock
       locks/<name>.rank.lock    its rank companion, for ranked waiters
+      locks/<name>.viewer.lock  its headless-viewer lock (#2791)
       archive/<name>-<token>/   retired agents
       .progress/, .waiting/, .renames/, .revives/, .inbox/                 other collections
 
@@ -23,7 +24,9 @@ The rules, shared by every agentctl edition:
 
 * An agent lives in exactly one layout; a name with a directory in both is refused.
 * Locks follow the directory: a layout-1 agent is locked where older builds lock it, so old and
-  new builds still exclude each other; a caller re-locates the agent after taking its lock.
+  new builds still exclude each other; a caller re-locates the agent after taking its lock. The
+  headless-viewer lock is newer than layout 1 and has no layout-1 form, so it is always in
+  ``locks/``, for a layout-1 agent too.
 * ``agents/agent.json`` holds a JSON string, which every layout-1 build refuses as an unreadable
   record of an agent named ``agents``, and ``.renames/upgrade-agentctl-registry-layout-2``, which
   such a build refuses as an unexpected rename-journal entry before it starts, adopts, or loads

@@ -353,7 +353,8 @@ REGISTRY/
   .identity.lock  .coordinator.lock  .restore.lock
   agents/NAME/           one directory per active agent: agent.json, queue/, logs
   agents/agent.json      the layout tripwire; not an agent
-  locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock, NAME.watcher.lock)
+  locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock,
+                          NAME.watcher.lock, NAME.viewer.lock for its headless viewer)
   archive/NAME-TOKEN/    retired agents
   bridges/NAME/          chat bridges (a state directory, or a link to one)
   .progress/  .waiting/  .renames/  .revives/  .inbox/
@@ -364,7 +365,8 @@ agent.
 
 Builds before layout 2 kept each agent at `REGISTRY/NAME/` and its locks at
 `REGISTRY/.NAME.lock` and `REGISTRY/.NAME.rank.lock`, with
-`REGISTRY/.NAME.watcher.lock` beside them since the lock ranks below. Both editions still read
+`REGISTRY/.NAME.watcher.lock` beside them since the lock ranks below; the newer viewer lock
+has no old form, so it is always in `locks/`. Both editions still read
 that layout until 2026-11-26 (#593 registry-agents-subdir; its removal is
 tracked as #597 registry-old-layout-removal), and always create new agents in
 layout 2. `agentctl migrate-layout` reports what it would move;
@@ -2212,12 +2214,13 @@ agentctl-headless-viewer-heal):
 
 Watch, repair, restore, starts, and the wrapper hold the agent's
 viewer lock from the final recheck through any typing, so two of them
-cannot type a console twice; a recheck that proves nothing is
-unproven, never failed. A `dead-viewer` row in `tabs check` names
-those remedies: one keeper pass with `agentctl watch --once` (first
-deleting a pin or enabling the `tab_hygiene` duty when either makes
-that pass report-only), and, for a recorded viewer, `agentctl repair
-NAME` at once.
+cannot type a console twice once every wrapper runs a build that
+takes it; a wrapper still running an older build does not. A recheck
+that proves nothing is unproven, never failed. A `dead-viewer` row in
+`tabs check` names those remedies: one keeper pass with
+`agentctl watch --once` (first deleting a pin or enabling the
+`tab_hygiene` duty when either makes that pass report-only), and, for
+a recorded viewer, `agentctl repair NAME` at once.
 
 Tab hygiene acts only inside the registry's own workspace (#2807): the
 `workspace` label of the project's `.agentctl/profiles.json`, resolved to

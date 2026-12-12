@@ -8036,6 +8036,57 @@ fn a_report_only_pass_without_an_own_workspace_still_rows_the_viewer() {
 }
 
 #[test]
+fn an_unreadable_planner_viewer_inspection_is_could_not_check() {
+    // #2791: the planner's ensure path for an agent naming no viewer
+    // rows an unreadable pre-action inspection unchecked, never as a
+    // failing hygiene finding, and names viewers unprocessed.
+    let fixture = two_lanes();
+    headless_lead(&fixture, "tab-v", "console");
+    fixture.manager().set_viewer_tab("lead", None).unwrap();
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let hook = |action: &crate::tabs::TabAction| {
+        if matches!(action, crate::tabs::TabAction::CreateViewer { .. }) {
+            fs::write(
+                fixture.root.join(".agentctl/agents/lead/agent.json"),
+                "not json",
+            )
+            .unwrap();
+        }
+    };
+    let health = crate::restore::watch_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+        &seams(100, &hook),
+    )
+    .unwrap();
+    assert!(
+        health["findings"].as_array().unwrap().iter().any(|row| {
+            row["check"] == "hygiene"
+                && row["subject"] == "lead"
+                && row["ok"] == Value::Null
+                && row["warning"] == "could-not-check"
+        }),
+        "{health}"
+    );
+    assert!(
+        !health["findings"].as_array().unwrap().iter().any(|row| {
+            row["check"] == "hygiene" && row["subject"] == "lead" && row["ok"] == false
+        }),
+        "{health}"
+    );
+    assert!(
+        reason_contains(&unprocessed_rows(&health, "viewers"), "viewer for lead:"),
+        "{health}"
+    );
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+}
+
+#[test]
 fn non_observing_passes_do_not_launder_grace_clocks() {
     // #2912 review: health's `checked_at` refreshes on a pin, a duty
     // off and check only, but the clocks' own stamp does not. Each

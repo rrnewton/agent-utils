@@ -13,6 +13,7 @@
 //!   locks/<name>.lock         the agent's lifecycle lock
 //!   locks/<name>.rank.lock    its urgent gate
 //!   locks/<name>.watcher.lock its watcher gate
+//!   locks/<name>.viewer.lock  its headless-viewer lock (#2791)
 //!   archive/<name>-<token>/   retired agents
 //!   aliases/<old>.json        rename aliases kept by `rename --keep-alias`
 //!   .progress/, .waiting/, .renames/, .revives/, .inbox/                 other collections
@@ -38,7 +39,8 @@
 //! its layout-2 files in the same one ranked acquisition (#2834); a layout-2 agent is locked
 //! through `locks/` alone. A caller that takes the set re-locates the agent afterwards: a
 //! migration that moved it meanwhile leaves the layout-2 lock already held, and only a set no
-//! lock of which still guards the agent is taken again.
+//! lock of which still guards the agent is taken again. The headless-viewer lock is newer than
+//! layout 1 and has no layout-1 form, so it is always in `locks/`, for a layout-1 agent too.
 //!
 //! **The tripwires.** Two files make builds that know only layout 1 refuse a layout-2 registry
 //! instead of misreading it; they never write into `agents/`.
@@ -68,7 +70,7 @@ use crate::fsio;
 
 /// The directory holding one subdirectory per active agent.
 pub const AGENTS: &str = "agents";
-/// The directory holding the agents' lifecycle and rank lock files.
+/// The directory holding the agents' lifecycle, rank, and viewer lock files.
 pub const LOCKS: &str = "locks";
 /// The tripwire file inside [`AGENTS`]; its name is what a layout-1 build reads as a record.
 pub const TRIPWIRE: &str = "agent.json";

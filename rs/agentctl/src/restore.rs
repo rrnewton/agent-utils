@@ -9265,20 +9265,31 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                             .tab_info(tab)
                             .is_ok_and(|info| info.workspace_id.as_deref() == Some(own))
                     });
-                if let Err(error) = manager.ensure_headless_viewer_with_close(
+                // An unreadable pre-action inspection proves nothing
+                // (#2791): could-not-check, never a failing finding.
+                // A close, create, typing, or save error still fails.
+                match manager.ensure_headless_viewer_typed(
                     &agent,
                     &workspace_id,
                     closes_allowed && recorded_inside,
                 ) {
-                    let reason = format!("viewer for {agent} failed: {error}");
-                    findings.push(finding(
-                        "hygiene",
-                        &agent,
-                        false,
-                        reason.clone(),
-                        Value::Null,
-                    ));
-                    unprocessed.push(unprocessed_workspace(Some(own), "viewers", reason));
+                    Ok(_) => {}
+                    Err(crate::subagents::ViewerEnsureError::InspectionUnproven(error)) => {
+                        let reason = format!("viewer for {agent}: {error}");
+                        findings.push(unchecked("hygiene", &agent, reason.clone(), Value::Null));
+                        unprocessed.push(unprocessed_workspace(Some(own), "viewers", reason));
+                    }
+                    Err(error) => {
+                        let reason = format!("viewer for {agent} failed: {}", error.error());
+                        findings.push(finding(
+                            "hygiene",
+                            &agent,
+                            false,
+                            reason.clone(),
+                            Value::Null,
+                        ));
+                        unprocessed.push(unprocessed_workspace(Some(own), "viewers", reason));
+                    }
                 }
             }
         }
