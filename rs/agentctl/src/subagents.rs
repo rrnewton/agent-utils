@@ -21537,6 +21537,7 @@ pub(crate) mod tests {
                     add_null_shell_identity_on_read: AtomicBool::new(false),
                     replace_record_directory_on_read: AtomicBool::new(false),
                     fail_read: AtomicBool::new(false),
+                    reads_before_read_failure: Mutex::new(None),
                     fail_shell_proof: AtomicBool::new(false),
                     shell_proof_mutation: AtomicU64::new(0),
                     idle_shell_proof_panes: Mutex::new(Vec::new()),
@@ -22092,6 +22093,9 @@ pub(crate) mod tests {
         replace_record_directory_on_read: AtomicBool,
         /// Whether every read fails.
         pub(crate) fail_read: AtomicBool,
+        /// Reads still served before every read fails, when set: a test
+        /// fails one named capture after the proofs before it.
+        pub(crate) reads_before_read_failure: Mutex<Option<usize>>,
         fail_shell_proof: AtomicBool,
         shell_proof_mutation: AtomicU64,
         /// Panes whose idle-shell identity was proved, in call order (#1737).
@@ -22690,6 +22694,12 @@ pub(crate) mod tests {
                 && COMPOSER_TEXT_PANES.with(|panes| panes.borrow().contains(pane))
             {
                 return Ok("❯ half-typed message\n".to_owned());
+            }
+            if let Some(remaining) = self.reads_before_read_failure.lock().unwrap().as_mut() {
+                if *remaining == 0 {
+                    return Err(AdapterError::unavailable("capture failed"));
+                }
+                *remaining -= 1;
             }
             if self.fail_read.load(Ordering::Relaxed) {
                 return Err(AdapterError::unavailable("capture failed"));

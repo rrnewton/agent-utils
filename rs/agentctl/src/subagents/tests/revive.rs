@@ -165,7 +165,10 @@ fn restart_when_idle_exits_a_model_failure_pane_herdr_still_calls_working() {
     // #2838 agentctl-model-failure-idle: the turn ended on the model
     // failure row, the editor is idle, a monitor watches in the panel, and
     // Herdr's raw report stays working. Restart's idle test is the
-    // verified status, so --when-idle fires at once instead of timing out.
+    // verified status, so --when-idle fires at once instead of timing
+    // out; the watching monitor is a live panel item, so the operator
+    // confirms it stale with --stop-background-tasks (P1c) and the
+    // report names it.
     let (fixture, mut old) = recoverable("muse", false);
     old.session_agent = Some("muse".to_owned());
     old.session_value = Some("sess-1".to_owned());
@@ -186,9 +189,22 @@ fn restart_when_idle_exits_a_model_failure_pane_herdr_still_calls_working() {
     ));
     let result = fixture
         .manager()
-        .restart("worker", true, Duration::from_secs(5), TIMEOUT)
+        .restart_stopping(
+            "worker",
+            true,
+            Duration::from_secs(5),
+            TIMEOUT,
+            true,
+            false,
+            false,
+        )
         .unwrap();
     assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["stopped_background_items"],
+        json!(["Watch build END (watching monitor)"]),
+        "{result}"
+    );
     assert!(
         fixture
             .client
@@ -230,6 +246,292 @@ fn restart_when_idle_exits_a_model_failure_pane_herdr_still_calls_working() {
             .iter()
             .any(|run| run.contains("/exit")),
         "a refused restart must not exit the harness"
+    );
+}
+
+#[test]
+fn restart_refuses_live_panel_items_and_the_flag_records_them() {
+    // #2838 agentctl-model-failure-idle (P1c): a running shell, a
+    // watching monitor, a live sub-agent under the idle parent, an
+    // unrecognised non-finished row (failed closed on), and a
+    // collapsed row are captured by name before /exit. Without the
+    // flag nothing is exited; with it the report and the re-arm notice
+    // name every item, and the journal already held them at `exiting`
+    // when /exit was typed.
+    let (fixture, old) = live_muse_worker();
+    let rule = "─".repeat(80);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "◆ Waiting on the gate.\n{rule}\n❯\n{rule}\nmain · ↓ to select\n├ ◈ Run the gate  running   19s\n├ ◆ Watch build END  watching   39h 14m 00s\n├ ◇ counter ·3  shared · count the files  12s\n├ ◆ Mystery item  paused  5s\n└ +2\n  model-a-preview · max · /home/user/work · YOLO\n"
+    ));
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(5), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    for named in [
+        "Run the gate (running shell)",
+        "Watch build END (watching monitor)",
+        "counter ·3  shared · count the files (live sub-agent)",
+        "Mystery item  paused (unrecognised panel item, state not shown)",
+        "+2 more panel item(s) the panel does not name",
+        "--stop-background-tasks",
+        "nothing was exited",
+    ] {
+        assert!(error.contains(named), "{named}: {error}");
+    }
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not exit the harness"
+    );
+    let journal = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", old.token));
+    let at_exit: Arc<Mutex<Option<Value>>> = Arc::default();
+    let seen = Arc::clone(&at_exit);
+    *fixture.client.on_run.lock().unwrap() = Some(Box::new(move |text| {
+        if text == "/exit" {
+            *seen.lock().unwrap() =
+                Some(serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap());
+        }
+    }));
+    let result = fixture
+        .manager()
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(5),
+            TIMEOUT,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+    let items = json!([
+        "Run the gate (running shell)",
+        "Watch build END (watching monitor)",
+        "counter ·3  shared · count the files (live sub-agent)",
+        "Mystery item  paused (unrecognised panel item, state not shown)",
+        "+2 more panel item(s) the panel does not name (state not shown)"
+    ]);
+    // Captured before /exit, not after it: the journal the /exit run
+    // itself saw was already at `exiting`, items and all.
+    let at_exit = at_exit.lock().unwrap().clone().unwrap();
+    assert_eq!(at_exit["phase"], "exiting", "{at_exit}");
+    assert_eq!(at_exit["stopped_background_items"], items, "{at_exit}");
+    assert_eq!(result["stopped_background_items"], items, "{result}");
+    // The re-arm notice, wherever its queue document settled, names
+    // the same items.
+    let mut texts = String::new();
+    let mut stack = vec![fixture.manager().queue("worker").unwrap()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                stack.push(entry.path());
+            } else if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                texts.push_str(&text);
+            }
+        }
+    }
+    assert!(texts.contains("re-arm what is still wanted"), "{texts}");
+    for item in items.as_array().unwrap() {
+        let item = item.as_str().unwrap();
+        assert!(texts.contains(item), "{item}: {texts}");
+    }
+}
+
+#[test]
+fn restart_refuses_when_the_pre_exit_capture_cannot_be_read() {
+    // #2838: the screen right before /exit decides both the queued
+    // UI input and the panel capture, so a failed read refuses naming
+    // the failure instead of reading as an empty, clean screen. The
+    // two idle proofs read first; the capture is the read that fails.
+    let (fixture, _old) = live_muse_worker();
+    *fixture.client.reads_before_read_failure.lock().unwrap() = Some(2);
+    let error = fixture
+        .manager()
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(5),
+            TIMEOUT,
+            true,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("pane screen could not be read before exit")
+            && error.contains("capture failed")
+            && error.contains("nothing was exited"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not exit the harness"
+    );
+}
+
+#[test]
+fn restart_resumes_an_exiting_journal_whose_harness_is_gone() {
+    // #2838: the interruption landed during or just after /exit, with
+    // the notes journalled at `exiting` and the harness gone. The
+    // rerun skips the exit and reports and re-arms from the journal,
+    // under no stale-confirmation flag of its own.
+    let (fixture, mut old) = recoverable("muse", false);
+    old.session_agent = Some("muse".to_owned());
+    old.session_value = Some("sess-1".to_owned());
+    fixture.manager().save(&old).unwrap();
+    let journal = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", old.token));
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::write(
+        &journal,
+        json!({
+            "schema": "agentctl-restart/v1", "name": "worker",
+            "old_token": old.token, "session": "sess-1",
+            "phase": "exiting", "started_at": 0.0,
+            "discarded_queued_input": ["stale recovery request"],
+            "stopped_background_items": ["counter ·3  shared · count the files (live sub-agent)"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // The relaunch fails readiness and leaves a revive journal: the
+    // promoted `exited` journal still lets a restart rerun finish it.
+    fixture
+        .client
+        .fail_ready_once
+        .store(true, Ordering::Relaxed);
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rerun `agentctl restart worker`"), "{error}");
+    let promoted = serde_json::from_slice::<Value>(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(promoted["phase"], "exited", "{promoted}");
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["stopped_background_items"],
+        json!(["counter ·3  shared · count the files (live sub-agent)"]),
+        "{result}"
+    );
+    assert_eq!(
+        result["discarded_queued_input"],
+        json!(["stale recovery request"]),
+        "{result}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "the harness was gone; nothing was exited again"
+    );
+    assert!(
+        !journal.exists(),
+        "a completed restart consumes its journal"
+    );
+}
+
+#[test]
+fn restart_recaptures_an_exiting_journal_whose_harness_still_lives() {
+    // #2838: `exiting` with the harness alive means the exit never
+    // took. The rerun exits afresh under its own flags: without the
+    // flag it refuses on the panel in front of it, not the journalled
+    // one, and with it the new capture replaces the old list whole.
+    let (fixture, old) = live_muse_worker();
+    let journal = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", old.token));
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::write(
+        &journal,
+        json!({
+            "schema": "agentctl-restart/v1", "name": "worker",
+            "old_token": old.token, "session": "sess-1",
+            "phase": "exiting", "started_at": 0.0,
+            "discarded_queued_input": ["an input the first exit never dropped"],
+            "stopped_background_items": ["Gone already (watching monitor)"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rule = "─".repeat(80);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "◆ Waiting on the gate.\n{rule}\n❯\n{rule}\nmain · ↓ to select\n└ ◆ Watch build END  watching   39h 14m 00s\n  model-a-preview · max · /home/user/work · YOLO\n"
+    ));
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(5), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Watch build END"), "{error}");
+    assert!(!error.contains("Gone already"), "{error}");
+    // The refusal left the journal as it was.
+    let kept: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(kept["phase"], "exiting", "{kept}");
+    let result = fixture
+        .manager()
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(5),
+            TIMEOUT,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result["restart_journal"], "exiting-recaptured-completed",
+        "{result}"
+    );
+    assert_eq!(
+        result["stopped_background_items"],
+        json!(["Watch build END (watching monitor)"]),
+        "{result}"
+    );
+    assert_eq!(result["discarded_queued_input"], json!([]), "{result}");
+    assert!(
+        !journal.exists(),
+        "a completed restart consumes its journal"
     );
 }
 
@@ -345,13 +647,20 @@ fn restart_resumes_from_an_exited_journal_without_exiting_again() {
         .root
         .join("registry/.restarts")
         .join(format!("{}.json", old.token));
-    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
     fs::write(
         &journal,
         json!({
             "schema": "agentctl-restart/v1", "name": "worker",
             "old_token": old.token, "session": "sess-1",
             "phase": "exited", "started_at": 0.0,
+            "stopped_background_items": ["Watch build END (watching monitor)"],
         })
         .to_string(),
     )
@@ -362,6 +671,13 @@ fn restart_resumes_from_an_exited_journal_without_exiting_again() {
         .unwrap();
     assert_eq!(result["action"], "restarted", "{result}");
     assert_eq!(result["restart_journal"], "resumed-after-exit");
+    // #2838: the panel is gone with the harness, so the journal's list
+    // is what the resumed restart reports.
+    assert_eq!(
+        result["stopped_background_items"],
+        json!(["Watch build END (watching monitor)"]),
+        "{result}"
+    );
     assert!(
         !journal.exists(),
         "a completed restart consumes its journal"
@@ -412,7 +728,10 @@ fn a_restart_waits_out_a_harness_that_outlives_its_exit_and_drops_stale_journals
 #[test]
 fn a_restart_whose_relaunch_fails_says_the_harness_exited_and_how_to_finish() {
     // #1023: the harness exits, then the relaunch fails; the error says so and names the
-    // command that finishes it, and the restart journal is left at "exited".
+    // command that finishes it, and the restart journal is left at "exited". #2838: that
+    // command is the restart itself, never a bare revive, so the rerun consumes the
+    // journal (and any revive journal its own relaunch left) and its report still names
+    // what the exit stopped.
     let (fixture, mut old) = recoverable("muse", false);
     old.session_agent = Some("muse".to_owned());
     old.session_value = Some("sess-1".to_owned());
@@ -426,9 +745,21 @@ fn a_restart_whose_relaunch_fails_says_the_harness_exited_and_how_to_finish() {
         .client
         .fail_ready_once
         .store(true, Ordering::Relaxed);
+    let rule = "─".repeat(80);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "◆ Waiting on the gate.\n{rule}\n❯\n{rule}\nmain · ↓ to select\n└ ◆ Watch build END  watching   39h 14m 00s\n  model-a-preview · max · /home/user/work · YOLO\n"
+    ));
     let error = fixture
         .manager()
-        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(30),
+            TIMEOUT,
+            true,
+            false,
+            false,
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -436,15 +767,66 @@ fn a_restart_whose_relaunch_fails_says_the_harness_exited_and_how_to_finish() {
         "{error}"
     );
     assert!(
-        error.contains("`agentctl revive worker` finishes the restart"),
+        error.contains("rerun `agentctl restart worker` with the same flags"),
         "{error}"
     );
+    assert!(error.contains("rather than a bare revive"), "{error}");
     let journal = fixture
         .root
         .join("registry/.restarts")
         .join(format!("{}.json", old.token));
     let phase = serde_json::from_slice::<Value>(&fs::read(&journal).unwrap()).unwrap();
     assert_eq!(phase["phase"], "exited");
+    assert_eq!(
+        phase["stopped_background_items"],
+        json!(["Watch build END (watching monitor)"]),
+        "{phase}"
+    );
+    let result = fixture
+        .manager()
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(30),
+            TIMEOUT,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["restart_journal"], "resumed-after-exit", "{result}");
+    assert_eq!(
+        result["stopped_background_items"],
+        json!(["Watch build END (watching monitor)"]),
+        "{result}"
+    );
+    assert!(
+        !journal.exists(),
+        "a completed restart consumes its journal"
+    );
+    // A harness already out is journalled before its relaunch too, so
+    // the same rerun owns a revive journal that relaunch leaves.
+    let (fixture, mut old) = recoverable("muse", false);
+    old.session_agent = Some("muse".to_owned());
+    old.session_value = Some("sess-1".to_owned());
+    fixture.manager().save(&old).unwrap();
+    fixture
+        .client
+        .fail_ready_once
+        .store(true, Ordering::Relaxed);
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rerun `agentctl restart worker`"), "{error}");
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["restart_journal"], "resumed-after-exit", "{result}");
 }
 
 #[test]

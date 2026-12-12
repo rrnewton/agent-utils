@@ -368,7 +368,10 @@ progress in `rs/agentctl/src/work_state.rs` and
   counts in the footer, and the scrolled-up pill are all read
   (`background_work`, `scrolled_below` in
   `rs/agentctl/src/harness/claude.rs`); a scrolled-up view is never
-  judged stalled, idle, or finished.
+  judged stalled, idle, or finished. Its screen counts background work
+  without naming it, so restart keeps its exit dialog as the gate
+  (#2838 agentctl-model-failure-idle): `--stop-background-tasks`
+  accepts the dialog, and no item names are invented.
 - **Codex**: supported — agentctl itself settles an `unknown` host state
   to idle for an empty composer with a recognised footer
   (`settle_herdr_state` in `rs/agentctl/src/harness/codex.rs`), because
@@ -389,8 +392,19 @@ progress in `rs/agentctl/src/work_state.rs` and
   exact pane, with the pane, generation token, and harness bound on
   every poll and an empty agentctl queue required, so a move or a reused
   pane refuses instead of being exited; the Rust gentle shutdown shares
-  that exit. The chat `!who` chart shows a staged draft as staged, never
-  idle.
+  that exit. The terminals panel is read as named items
+  (`background_items` in `rs/agentctl/src/harness/muse.rs`, mirrored by
+  `py/agentctl/background_panel.py`): the Rust watcher counts a
+  `watching` monitor or a live sub-agent as background work under the
+  stall rule and puts only `running` shells through the process-tree
+  check, so neither is ever a phantom shell, and restart in both
+  editions refuses before `/exit` naming each panel item — an
+  unrecognised non-finished row failed closed on, a collapsed `+N`
+  row as unnamed — unless `--stop-background-tasks` confirms them
+  stale, then records `stopped_background_items` in the report and
+  re-arm notice. The Rust journal holds the capture at `exiting`
+  before `/exit` is typed. The chat
+  `!who` chart shows a staged draft as staged, never idle.
 - **Unknown TUI**: partial — quiet screen only; no turn timer, no queue
   block, no transcript.
 - **Headless**: supported from the event log instead of a screen

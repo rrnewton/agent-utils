@@ -1966,11 +1966,111 @@ def _live_model_failure_pane(
 def test_restart_when_idle_exits_a_model_failure_pane_herdr_calls_working(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The verified status decides restart idle, so the pane exits.
+    # The verified status decides restart idle, so the pane exits. The
+    # watching monitor is a live panel item (#2838 P1c), so the operator
+    # confirms it stale and the report names it.
     manager, _fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
-    result = manager.restart("worker", when_idle=True, wait_timeout=5)
+    result = manager.restart(
+        "worker", when_idle=True, wait_timeout=5, stop_background_tasks=True)
     assert result["action"] == "restarted", result
+    assert result["stopped_background_items"] == [
+        "Watch build END (watching monitor)"], result
 
+
+def test_restart_refuses_live_panel_items_and_the_flag_records_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838 agentctl-model-failure-idle (P1c): a running shell, a
+    # watching monitor, and a collapsed row are captured by name before
+    # /exit. Without the flag nothing is exited; with it the report and
+    # the re-arm notice name every item. A finished row and a panel in
+    # scrollback are not items.
+    from agentctl.background_panel import background_items
+    rule = "─" * 80
+    screen = (
+        f"◆ Waiting on the gate.\n{rule}\n❯\n{rule}\nmain · ↓ to select\n"
+        "├ ◈ Run the gate  running   19s\n"
+        "├ ◆ Watch build END  watching   39h 14m 00s\n"
+        "├ ◆ Old shell  ran 18s, exit 0      20s\n"
+        "└ +2\n  model-a-preview · max · /home/user/work · YOLO\n"
+    )
+    items = [
+        "Run the gate (running shell)",
+        "Watch build END (watching monitor)",
+        "+2 more panel item(s) the panel does not name (state not shown)",
+    ]
+    assert [item.label() for item in background_items(screen)] == items
+    stale = screen + "◆ Later work\n◆ More\n❯\n  model-a · max · /work · YOLO\n"
+    assert background_items(stale) == []
+    manager, fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: screen)
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.restart("worker", wait_timeout=5)
+    for named in (*items, "--stop-background-tasks", "nothing was exited"):
+        assert named in str(refused.value), refused.value
+    assert "/exit" not in fake.submitted
+    assert "/exit" not in fake.staged.values()
+    result = manager.restart(
+        "worker", wait_timeout=5, stop_background_tasks=True)
+    assert result["stopped_background_items"] == items, result
+    texts = "".join(
+        path.read_text(errors="replace")
+        for path in Path(manager._queue("worker")).rglob("*") if path.is_file())
+    assert "re-arm what is still wanted" in texts, texts
+    for item in items:
+        assert item in texts, texts
+
+
+def test_restart_names_a_live_subagent_and_fails_closed_on_unknown_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838: the recorded stateless sub-agent row, under a parent
+    # since gone idle, is a live panel item, and a row in no recorded
+    # shape is failed closed on. The state is read from the right,
+    # before the duration, so a title with its own double-space state
+    # field keeps it and a finished row stays finished.
+    from agentctl.background_panel import background_items
+    rule = "─" * 80
+
+    def panel(rows: str) -> str:
+        return (
+            f"◆ Waiting.\n{rule}\n❯\n{rule}\nmain · ↓ to select\n{rows}"
+            "  model-a-preview · max · /home/user/work · YOLO\n"
+        )
+
+    for rows, labels in [
+        ("└ ◆ Keep  running  jobs honest  watching  5s\n",
+         ["Keep  running  jobs honest (watching monitor)"]),
+        ("└ ◆ Keep  watching  jobs honest  running  5s\n",
+         ["Keep  watching  jobs honest (running shell)"]),
+        ("└ ◆ Keep  running  jobs  ran 3s, exit 0  20s\n", []),
+        ("└ ◇ counter ·3  shared · count files  ran 3s, exit 0  5s\n", []),
+        ("└ ◆ Mystery item  paused  5s\n",
+         ["Mystery item  paused (unrecognised panel item, state not shown)"]),
+    ]:
+        assert [item.label() for item in background_items(panel(rows))] == labels
+    recorded = (
+        Path(__file__).resolve().parents[2]
+        / "rs/agentctl/testdata/muse-busy/muse-subagent-panel.txt"
+    ).read_text()
+    row = next(
+        line for line in recorded.splitlines()
+        if line.startswith("└ ◇ counter ·3"))
+    screen = panel(f"├{row[1:]}\n└ ◆ Mystery item  paused  5s\n")
+    items = [item.label() for item in background_items(screen)]
+    assert items[0].startswith("counter ·3  shared · Run the shell command"), items
+    assert items[0].endswith("(live sub-agent)"), items
+    assert items[1] == "Mystery item  paused (unrecognised panel item, state not shown)"
+    manager, fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: screen)
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.restart("worker", wait_timeout=5)
+    for named in (*items, "--stop-background-tasks", "nothing was exited"):
+        assert named in str(refused.value), refused.value
+    assert "/exit" not in fake.submitted
+    result = manager.restart(
+        "worker", wait_timeout=5, stop_background_tasks=True)
+    assert result["stopped_background_items"] == items, result
 
 def test_restart_refuses_a_live_pane_with_a_queued_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

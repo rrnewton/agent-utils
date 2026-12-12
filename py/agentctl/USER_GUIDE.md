@@ -1088,6 +1088,43 @@ dead record before the launch, so an interrupted fresh revive finishes on the
 same new conversation, and the revived record no longer carries it. The lineage
 records the step as `fresh` (`agentctl history NAME`).
 
+### Restart a live harness
+
+`agentctl restart NAME --when-idle` exits a live agent at an idle turn
+boundary with nothing queued and relaunches it resuming its recorded
+session, then queues a re-arm notice: background shells, monitors,
+internal subagents, and session-only crons do not survive.
+
+Before it exits a Muse pane, restart captures the terminals panel
+(#2838 agentctl-model-failure-idle). While the live panel lists a
+running shell, a watching monitor, a live sub-agent, an unrecognised
+non-finished row, or a collapsed `+N` row it refuses before `/exit`,
+naming each item (the collapsed row as unnamed, since the panel shows
+neither its names nor their states), with nothing exited; a screen it
+cannot read refuses too. Rerun with `--stop-background-tasks` only
+when the agent confirms the items are stale — the consent covers
+whatever the panel lists at the moment of exit, which `--when-idle`
+may reach long after the flag was given: the restart then proceeds,
+and the report's `stopped_background_items` and the re-arm notice name
+what was stopped. The Rust restart journals the capture at `exiting`
+before `/exit` is typed, so a rerun resumes it whether the harness is
+gone (from the journal) or still alive (from a fresh capture), and a
+failed relaunch is finished by rerunning the restart, never a bare
+revive. The Rust watcher counts a watching monitor or live sub-agent
+as background work too, held to the stall rule; only a counted shell
+takes the process-tree check, so neither inside the harness is ever
+called a phantom shell. The watcher is
+Rust-only; the Python edition mirrors the restart capture.
+
+Claude Code's screen counts its background shells and agents without
+naming them, so there is no panel list to capture there: its own
+exit dialog stays the gate, and `--stop-background-tasks` accepts that
+dialog's stop-tasks choice, with `stopped_background_items` empty
+rather than invented. Codex and agy draw no panel this read knows.
+`restart --team` passes no such confirmation, so a lane with panel
+items is reported failed by name, and the gentle shutdown is
+unchanged.
+
 ### Promote a launch that timed out but runs
 
 Herdr's startup wait expects an idle prompt. A Codex harness resuming a

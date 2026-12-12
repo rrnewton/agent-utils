@@ -1645,8 +1645,9 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     for an idle turn with nothing queued, exit the harness gracefully, then
     revive in the same pane with the recorded session. Refuses with no
     state changed when the session is unknown or contradicts the running
-    argv, when queued input is in flight, or when Claude's background-task
-    exit dialog appears.
+    argv, when queued input is in flight, when Muse's panel lists
+    background items, or when Claude's background-task exit dialog
+    appears.
     """
     _name(name)
     record = manager._load(name)
@@ -1739,6 +1740,7 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         return info.status in ("idle", "done"), detail
 
     discarded_queued_input: list[str] = []
+    stopped_background_items: list[str] = []
     if alive:
         deadline = time.monotonic() + wait_timeout
         # One probe per poll: its result decides the wait and names the
@@ -1761,6 +1763,11 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         queued_screen = manager.client.read(record.pane_id, source="visible", lines=200)
         discarded_queued_input = check_queued_ui_input(
             name, record.harness, queued_screen, discard_queued_input)
+        # Same screen, same moment: the panel items this exit stops
+        # (#2838 agentctl-model-failure-idle).
+        from agentctl.background_panel import check_background_panel
+        stopped_background_items = check_background_panel(
+            name, record.harness, queued_screen, stop_background_tasks)
         bound()
         manager.client.send_text(record.pane_id, "/exit")
         manager.client.send_keys(record.pane_id, "Enter")
@@ -1813,10 +1820,17 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
                 slot = "transferred"
             except Exception as error:
                 slot = {"owed": str(error)}
+    stopped = (
+        "these panel items were stopped at the restart, so re-arm what is "
+        "still wanted:\n"
+        + "\n".join(f"  - {item}" for item in stopped_background_items)
+        if stopped_background_items
+        else "re-arm what your restart note listed"
+    )
     notice = (
         f"You were restarted in place (same pane, session {session}). Background shells, "
-        "monitors, internal subagents, and session-only crons did NOT survive: re-arm what your restart note "
-        f"listed. Your slot ownership was {'transferred to the new process' if slot == 'transferred' else 'not transferred; check the restart report'}."
+        f"monitors, internal subagents, and session-only crons did NOT survive: {stopped}. "
+        f"Your slot ownership was {'transferred to the new process' if slot == 'transferred' else 'not transferred; check the restart report'}."
     )
     notified = False
     try:
@@ -1834,6 +1848,7 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         "previous_harness_pid": old_pid, "session": session,
         "token": result.get("token"), "renamed": renamed,
         "discarded_queued_input": discarded_queued_input,
+        "stopped_background_items": stopped_background_items,
         "slot_owner": slot, "notified": notified,
         "profile_refresh": (
             cast(dict[str, object], refresh_report).get("fields")

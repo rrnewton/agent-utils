@@ -235,7 +235,12 @@ profile edit never restarts a running lane by itself, and `agentctl
 status` shows `profile_drift` while one is pending. Before restarting, have the
 agent finish or stop its background shells, monitors, internal subagents,
 and session crons and note what to re-arm: none of them survive, and the
-restarted agent gets a re-arm notice. `agentctl restart --team
+restarted agent gets a re-arm notice. A Muse panel still listing a
+running shell, watching monitor, live sub-agent, or unrecognised
+non-finished row refuses the restart before `/exit`, naming each item;
+`--stop-background-tasks`, once the agent confirms them stale, stops
+whatever is listed at the moment of exit and names it in the report
+and re-arm notice (#2838). `agentctl restart --team
 --when-idle` restarts every agent you manage, workers first, never
 yourself; a coordinator that must restart itself needs an external helper
 (another agent or a systemd-run unit) to run its own restart.

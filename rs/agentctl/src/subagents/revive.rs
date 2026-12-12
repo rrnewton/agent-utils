@@ -2238,6 +2238,59 @@ pub(super) fn check_queued_ui_input(
     )))
 }
 
+/// What an exit recorded before it typed `/exit`: queued UI inputs an
+/// explicit discard dropped, and — for a restart, `Some` — the
+/// background panel items an explicit `--stop-background-tasks`
+/// stopped. The gentle shutdown passes `None`: it has no such flag
+/// and its contract is unchanged (#2838 agentctl-model-failure-idle).
+#[derive(Default)]
+struct ExitNotes {
+    discarded_queued_input: Vec<String>,
+    stopped_background_items: Option<Vec<String>>,
+}
+
+/// A restart stops the items of Muse's terminals panel — running
+/// shells, watching monitors, live sub-agents, and any unrecognised
+/// non-finished row — and no resume re-arms them
+/// (#2838 agentctl-model-failure-idle). Before any exit, capture the
+/// panel's named items and refuse naming each; only
+/// `--stop-background-tasks` proceeds, and the caller records what was
+/// stopped in the restart journal, report, and re-arm notice. A
+/// collapsed `+N` row is named as unnamed rather than dropped
+/// silently. Claude Code's screen counts shells and agents without
+/// naming them, so its own exit dialog stays the gate there; Codex and
+/// agy draw no panel this read knows.
+fn check_background_panel(
+    agent_name: &str,
+    harness: &str,
+    screen: &str,
+    stop: bool,
+    stopped: &mut Vec<String>,
+) -> Result<()> {
+    if harness != "muse" {
+        return Ok(());
+    }
+    let items: Vec<String> = crate::harness::muse::background_items(screen)
+        .iter()
+        .map(crate::harness::muse::BackgroundItem::label)
+        .collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    if stop {
+        stopped.extend(items);
+        return Ok(());
+    }
+    let named = items
+        .iter()
+        .map(|item| format!("  - {item}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(fail(format!(
+        "'{agent_name}' has background items in its Muse panel, and exiting stops them:\n{named}\nFinish or stop them, or rerun with --stop-background-tasks when the agent confirms they are stale (what was stopped is then recorded in the restart report and re-arm notice); nothing was exited"
+    )))
+}
+
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     pub(super) fn resolve_recovery_target<D: AgentApi + ?Sized>(
         &self,
@@ -4381,17 +4434,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         when_idle: bool,
         wait_timeout: Duration,
     ) -> Result<()> {
-        let mut discarded = Vec::new();
         self.exit_to_shell_stopping(
             record,
             when_idle,
             wait_timeout,
             false,
             false,
-            &mut discarded,
+            &mut ExitNotes::default(),
+            &|_| Ok(()),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exit_to_shell_stopping(
         &self,
         record: &AgentRecord,
@@ -4399,7 +4453,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         wait_timeout: Duration,
         stop_background_tasks: bool,
         discard_queued_input: bool,
-        discarded_queued_input: &mut Vec<String>,
+        notes: &mut ExitNotes,
+        // Persists the captured notes once they are known and before
+        // `/exit` is typed: a restart journals them at `exiting`, so an
+        // interruption during the exit loses no list (#2838). The
+        // gentle shutdown persists nothing.
+        before_exit: &dyn Fn(&ExitNotes) -> Result<()>,
     ) -> Result<()> {
         let agent_name = record.name.as_str();
         let harness = record.harness.as_str();
@@ -4500,19 +4559,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         // Right before the exit: the harness's own queued UI inputs are
-        // not in agentctl's queue and no resume replays them (#2045).
+        // not in agentctl's queue and no resume replays them (#2045),
+        // and a restart's panel capture reads the same screen (#2838).
+        // A read that fails refuses, naming the failure: an unread
+        // screen proves neither check empty, whatever the harness.
         let screen = self
             .client
             .read(pane, "visible", Some(200))
-            .unwrap_or_default();
+            .map_err(|error| {
+                fail(format!(
+                    "'{agent_name}' pane screen could not be read before exit ({error}), so its queued UI input and background panel cannot be checked; nothing was exited"
+                ))
+            })?;
         check_queued_ui_input(
             agent_name,
             harness,
             &screen,
             discard_queued_input,
-            discarded_queued_input,
+            &mut notes.discarded_queued_input,
         )?;
+        // Same screen, same moment: the panel items this exit stops,
+        // for a restart (the gentle shutdown captures none).
+        if let Some(stopped) = notes.stopped_background_items.as_mut() {
+            check_background_panel(agent_name, harness, &screen, stop_background_tasks, stopped)?;
+        }
         bound(self)?;
+        before_exit(notes)?;
         self.client.run(pane, "/exit")?;
         std::thread::sleep(Duration::from_millis(500));
         let screen = self
@@ -4575,8 +4647,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// for an idle turn with nothing queued, exit the harness gracefully,
     /// then revive in the same pane with the recorded session. Refuses with
     /// no state changed when the session is unknown or contradicts the
-    /// running argv, when queued input is in flight, or when Claude's
-    /// background-task exit dialog appears.
+    /// running argv, when queued input is in flight, when Muse's
+    /// panel lists background items, or when Claude's background-task
+    /// exit dialog appears.
     pub fn restart(
         &self,
         agent_name: &str,
@@ -4595,8 +4668,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         )
     }
 
-    /// [`Self::restart`], optionally accepting Claude's exit-dialog
-    /// stop-tasks choice for operator-confirmed stale tasks (lesson 18),
+    /// [`Self::restart`], optionally stopping the background items
+    /// Muse's panel lists and accepting Claude's exit-dialog
+    /// stop-tasks choice, for operator-confirmed stale tasks (lesson 18,
+    /// #2838 agentctl-model-failure-idle),
     /// and optionally relaunching from the profile's current definition
     /// instead of the recorded launch (#1023 agentctl-restart-profile-refresh).
     #[allow(clippy::too_many_arguments)]
@@ -4610,7 +4685,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         refresh_profile: bool,
         discard_queued_input: bool,
     ) -> Result<Value> {
-        let record = self.load(agent_name)?;
+        // A rerun whose own relaunch left a revive journal (#2838):
+        // every ordinary load refuses that journal, so the restart
+        // journal at `exited` for the revive's old generation is what
+        // proves this restart owns it. The old record comes from the
+        // revive's stopped artifact, and the revive below resumes its
+        // own journal; any other pending revive keeps the load's
+        // refusal.
+        let resuming_revive = journals(&self.registry)?
+            .into_iter()
+            .find(|journal| journal.name == agent_name)
+            .filter(|journal| {
+                fs::read(
+                    self.registry
+                        .join(".restarts")
+                        .join(format!("{}.json", journal.old_token)),
+                )
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|doc| doc["name"] == agent_name && doc["phase"] == "exited")
+            });
+        let record = match &resuming_revive {
+            Some(journal) => {
+                let (mut old, _) = stopped_artifact(&self.registry, journal)?;
+                old.lifecycle = "running".to_owned();
+                old
+            }
+            None => self.load(agent_name)?,
+        };
         if record.agentcloud.is_some() {
             return self.restart_cloud(agent_name);
         }
@@ -4649,14 +4751,41 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         };
+        // Restart journal (R1 gap 2): planned -> exiting -> exited ->
+        // removed on success, so an interrupted restart is visible and
+        // resumable. `exiting` is written with the captured notes
+        // before `/exit` is typed (#2838), so no interruption during
+        // the exit can lose what it stopped; an older build knows only
+        // `exited` and redoes a live `exiting` exit from its own
+        // capture. Read before the preflight, which a resumed restart
+        // whose own relaunch left a revive journal must pass.
+        let journal_path = self
+            .registry
+            .join(".restarts")
+            .join(format!("{}.json", record.token));
+        let prior_journal = fs::read(&journal_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|doc| {
+                doc["name"] == agent_name
+                    && matches!(doc["phase"].as_str(), Some("exiting" | "exited"))
+            });
+        let prior_phase = prior_journal
+            .as_ref()
+            .and_then(|doc| doc["phase"].as_str().map(str::to_owned));
         // Preflight BEFORE exit (R1 gap 1): every refusal revive could
         // raise must surface while the harness is still running, so a
         // refused restart changes nothing. The launch plan checks
         // lifecycle/mode/backend/adapter/harness, the recorded cwd, and
-        // profile/policy drift; a pending revive journal also refuses.
-        if journals(&self.registry)?
-            .iter()
-            .any(|journal| journal.name == agent_name)
+        // profile/policy drift; a pending revive journal also refuses,
+        // unless this restart's own journal is already at `exited`:
+        // that revive is its interrupted relaunch, and the rerun
+        // finishes it through the journal, report, and re-arm notice
+        // instead of bypassing them (#2838).
+        if prior_phase.as_deref() != Some("exited")
+            && journals(&self.registry)?
+                .iter()
+                .any(|journal| journal.name == agent_name)
         {
             return Err(fail(format!(
                 "agent '{agent_name}' has an interrupted revive; run `agentctl revive {agent_name}` to finish it before restarting"
@@ -4664,7 +4793,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         // With --refresh-profile, preflight the launch the refreshed record asks for: the same
         // profile read that rewrites the record once the harness is out.
-        let profile_changes = if refresh_profile {
+        // A resumed relaunch was already planned (and any profile
+        // refresh applied) before its revive journal was written, so
+        // neither is decided again here.
+        let profile_changes = if resuming_revive.is_some() {
+            None
+        } else if refresh_profile {
             let (refreshed, changed) = self.refreshed_from_profile(&record)?;
             self.revive_launch_plan(&refreshed, startup_timeout, Some(pane.clone()))?;
             Some(changed)
@@ -4684,14 +4818,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .client
                 .pane_info(&pane)
                 .is_ok_and(|info| info.agent.as_deref() == Some(&record.harness));
-        // Restart journal (R1 gap 2): planned -> exited -> removed on
-        // success, so an interrupted restart is visible and resumable.
-        // A journal already at "exited" means the harness is out; the
-        // rerun skips the exit and goes straight to revive.
-        let journal_path = self
-            .registry
-            .join(".restarts")
-            .join(format!("{}.json", record.token));
         // A journal naming this agent under an earlier generation's token is left from a
         // restart that a revive or a new start finished: it can never resume, so it goes.
         if let Ok(entries) = fs::read_dir(self.registry.join(".restarts")) {
@@ -4713,11 +4839,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
         }
-        let resumed_exited = fs::read(&journal_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|doc| doc["phase"] == "exited" && doc["name"] == agent_name);
-        let write_journal = |phase: &str, discarded: &[String]| -> Result<()> {
+        // `exited` means the harness is out. `exiting` with it gone
+        // means the interruption landed during or just after the exit:
+        // resume on the journalled notes either way. `exiting` with it
+        // still alive means the exit never took, so the rerun exits
+        // afresh and its own capture replaces the journalled one.
+        let resumed = prior_phase.as_deref() == Some("exited")
+            || (prior_phase.as_deref() == Some("exiting") && !alive);
+        let recaptured = prior_phase.as_deref() == Some("exiting") && alive;
+        let write_journal = |phase: &str, notes: &ExitNotes| -> Result<()> {
             agent::create_private_directory(
                 &self.registry.join(".restarts"),
                 "restart journal directory",
@@ -4731,7 +4861,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "old_token": record.token,
                 "session": session,
                 "phase": phase,
-                "discarded_queued_input": discarded,
+                "discarded_queued_input": notes.discarded_queued_input,
+                // Additive (#2838): an older build reads the journal's
+                // phase and name and ignores this key.
+                "stopped_background_items": notes.stopped_background_items.clone().unwrap_or_default(),
                 "started_at": SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs_f64())
@@ -4742,25 +4875,75 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .map_err(|error| *error.error)?;
             Ok(())
         };
-        let mut discarded_queued_input: Vec<String> = Vec::new();
-        if alive && !resumed_exited {
-            write_journal("planned", &discarded_queued_input)?;
+        // A resumed restart reports what the interrupted exit recorded:
+        // the panel is gone with the harness, so the journal is the
+        // only list of what it stopped.
+        let journalled = |key: &str| -> Vec<String> {
+            prior_journal
+                .as_ref()
+                .and_then(|doc| doc[key].as_array())
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut notes = ExitNotes {
+            discarded_queued_input: journalled("discarded_queued_input"),
+            stopped_background_items: Some(journalled("stopped_background_items")),
+        };
+        if alive && !resumed {
+            if recaptured {
+                // The panel in front of this exit is the one it stops,
+                // under this rerun's own flags; the journal on disk
+                // keeps the old list until the new capture replaces it
+                // at `exiting`.
+                notes = ExitNotes {
+                    discarded_queued_input: Vec::new(),
+                    stopped_background_items: Some(Vec::new()),
+                };
+            } else {
+                write_journal("planned", &notes)?;
+            }
             self.exit_to_shell_stopping(
                 &record,
                 when_idle,
                 wait_timeout,
                 stop_background_tasks,
                 discard_queued_input,
-                &mut discarded_queued_input,
+                &mut notes,
+                &|notes| write_journal("exiting", notes),
             )?;
-            write_journal("exited", &discarded_queued_input)?;
+            write_journal("exited", &notes)?;
         }
+        if !alive && !resumed {
+            // Already out, with nothing captured: journal it before the
+            // relaunch anyway, so a relaunch that leaves a revive
+            // journal is still this restart's to finish on a rerun.
+            write_journal("exited", &notes)?;
+        }
+        let stopped_background_items = notes.stopped_background_items.take().unwrap_or_default();
         // The pane shows its shell before a Muse runtime has ended, and revive refuses a pinned
         // process it still sees alive: wait for the harness to be provably gone (#1023).
-        if alive || resumed_exited {
+        // A resumed revive journal already carries that proof, and its
+        // candidate may be the process now in the pane.
+        if (alive || resumed) && resuming_revive.is_none() {
             if let Some(identity) = identity.as_ref() {
                 self.await_harness_gone(agent_name, identity)?;
             }
+        }
+        if resumed && prior_phase.as_deref() == Some("exiting") {
+            // The harness is proved gone (#2838): promote before
+            // relaunch, so a revive journal that relaunch leaves is
+            // still this restart's to finish on a rerun.
+            write_journal(
+                "exited",
+                &ExitNotes {
+                    discarded_queued_input: notes.discarded_queued_input.clone(),
+                    stopped_background_items: Some(stopped_background_items.clone()),
+                },
+            )?;
         }
         let old_pid = identity.as_ref().map(|id| id.pid);
         // The harness is out from here on: a relaunch that fails says so and how to finish,
@@ -4773,7 +4956,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         let result = relaunch().map_err(|error| {
             fail(format!(
-                "restart of '{agent_name}' exited its harness but could not relaunch it, so its pane holds a shell: {error}; once the cause is fixed, `agentctl revive {agent_name}` finishes the restart"
+                "restart of '{agent_name}' exited its harness but could not relaunch it, so its pane holds a shell: {error}; once the cause is fixed, rerun `agentctl restart {agent_name}` with the same flags, rather than a bare revive: it resumes from the restart journal, so the report and re-arm notice still name what the exit stopped"
             ))
         })?;
         // Queued prompts survive the restart window (#1413): revive carried them into the
@@ -4808,10 +4991,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Err(error) => json!({"error": error.to_string()}),
         };
         // The restart completed: the journal's work is done. A journal
-        // left at "exited" by an interrupted run is consumed above.
+        // left by an interrupted run is consumed above.
         let _ = fs::remove_file(&journal_path);
-        let restart_journal = if resumed_exited {
+        let restart_journal = if resumed && prior_phase.as_deref() == Some("exiting") {
+            "resumed-exiting"
+        } else if resumed {
             "resumed-after-exit"
+        } else if recaptured {
+            "exiting-recaptured-completed"
         } else if alive {
             "planned-exited-completed"
         } else {
@@ -4869,8 +5056,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         } else {
             Value::Null
         };
+        let stopped = if stopped_background_items.is_empty() {
+            "re-arm what your restart note listed".to_owned()
+        } else {
+            format!(
+                "these panel items were stopped at the restart, so re-arm what is still wanted:\n{}",
+                stopped_background_items
+                    .iter()
+                    .map(|item| format!("  - {item}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
         let notice = format!(
-            "You were restarted in place (same pane, session {session}). Background shells, monitors, internal subagents, and session-only crons did NOT survive: re-arm what your restart note listed. Your slot ownership was {}.",
+            "You were restarted in place (same pane, session {session}). Background shells, monitors, internal subagents, and session-only crons did NOT survive: {stopped}. Your slot ownership was {}.",
             if slot == json!("transferred") { "transferred to the new process" } else { "not transferred; check the restart report" }
         );
         let notified = self
@@ -4899,7 +5098,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "slot_owner": slot,
             "notified": notified,
             "restart_journal": restart_journal,
-            "discarded_queued_input": discarded_queued_input,
+            "discarded_queued_input": notes.discarded_queued_input,
+            "stopped_background_items": stopped_background_items,
             // A plain restart now refreshes through its revive (#1928), so
             // report that refresh's changed fields when no explicit
             // --refresh-profile ran.
@@ -4938,7 +5138,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ProcessLiveness::Dead => Ok(()),
             liveness => Err(fail(format!(
                 "'{agent_name}' left its pane, but its harness process {} is {} after being ended; \
-                 its pane holds a shell; once it is gone, `agentctl revive {agent_name}` finishes the restart",
+                 its pane holds a shell; once it is gone, rerun `agentctl restart {agent_name}` with the same flags, rather than a bare revive: it resumes from the restart journal",
                 identity.pid,
                 if liveness == ProcessLiveness::Alive { "still alive" } else { "of unprovable state" },
             ))),

@@ -2188,16 +2188,36 @@ fn classify(
             .work
             .as_ref()
             .is_some_and(|sample| sample.tools().next().is_none());
-        let background = narrow_claude.or_else(|| {
-            if sample_quiet {
-                crate::harness::muse::background_work(screen)
-            } else {
-                crate::harness::muse::background_work_wide(screen)
+        // Shells stay apart from the whole count (#2838
+        // agentctl-model-failure-idle): a watching Muse monitor or a
+        // live sub-agent runs inside the harness and leaves no shell in
+        // its tree, so it holds the lane to the stall rule below
+        // without ever being accused as a phantom shell. Only counted
+        // shells take the process-tree check, and an unrecognised panel
+        // row counts as nothing here.
+        let (background, counted_shells) = match narrow_claude {
+            Some(what) => {
+                let shells = what.contains("shell").then(|| what.clone());
+                (Some(what), shells)
             }
-        });
-        let work = background
-            .clone()
-            .or_else(|| running.then(|| "esc to interrupt".to_owned()));
+            None => {
+                let items = if sample_quiet {
+                    crate::harness::muse::background_items(screen)
+                } else {
+                    crate::harness::muse::background_items_wide(screen)
+                };
+                let shells: Vec<_> = items
+                    .iter()
+                    .filter(|item| item.kind == crate::harness::muse::BackgroundKind::Shell)
+                    .cloned()
+                    .collect();
+                (
+                    crate::harness::muse::background_summary(&items),
+                    crate::harness::muse::background_summary(&shells),
+                )
+            }
+        };
+        let work = background.or_else(|| running.then(|| "esc to interrupt".to_owned()));
         // A running turn means a verdict on screen is not this turn's last word yet, so only
         // the stall rule applies. Background shells or agents left running do not: a child
         // that said it is done is done.
@@ -2206,69 +2226,68 @@ fn classify(
                 return Some(Finding::new(EpisodeKind::ChildDone, verdict));
             }
         }
-        if let (Some(sample), Some(what), false) = (observation.work.as_ref(), &background, running)
+        if let (Some(sample), Some(what), false) =
+            (observation.work.as_ref(), &counted_shells, running)
         {
-            if what.contains("shell") {
-                // The agent waits on its background shells: gone is reported at the idle
-                // threshold, idle ones at the stall threshold, and running ones not at all.
-                let since = memory.screen_changed_at.max(memory.work_changed_at);
-                if sample.tools().next().is_none() {
-                    // Before calling the counted shell phantom, look past
-                    // the harness's process tree (#2225): a background
-                    // child re-parented out of it (double fork, setsid)
-                    // still sits in the harness's cgroup or session, and
-                    // is live work. Live scoped processes are named, so
-                    // an operator can check before acting.
-                    if !sample.scoped_live.is_empty() {
-                        let pids = sample
-                            .scoped_live
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return Some(Finding::timed(
-                            EpisodeKind::BackgroundWait,
-                            format!(
-                                "status {} waiting on background work the screen counts ({what}); no shell runs under its harness, but live process(es) in its scope outside its tree (PID {pids}) still run, so the counted work is not phantom",
-                                observation.status
-                            ),
-                            since,
-                            Some(options.stall.as_secs_f64()),
-                        ));
-                    }
-                    // Without the cgroup the scope cannot be proven
-                    // empty: the count is unverified, and no restart is
-                    // ever suggested from an unverified check (#2225).
-                    if sample.cgroup_unreadable {
-                        return Some(Finding::timed(
-                            EpisodeKind::BackgroundWait,
-                            format!(
-                                "status {} waiting on background work the screen counts ({what}), but its harness cgroup could not be read, so the count is unverified and no shell can be called phantom; no restart is suggested from an unverified check",
-                                observation.status
-                            ),
-                            since,
-                            Some(options.idle.as_secs_f64()),
-                        ));
-                    }
+            // The agent waits on its background shells: gone is reported at the idle
+            // threshold, idle ones at the stall threshold, and running ones not at all.
+            let since = memory.screen_changed_at.max(memory.work_changed_at);
+            if sample.tools().next().is_none() {
+                // Before calling the counted shell phantom, look past
+                // the harness's process tree (#2225): a background
+                // child re-parented out of it (double fork, setsid)
+                // still sits in the harness's cgroup or session, and
+                // is live work. Live scoped processes are named, so
+                // an operator can check before acting.
+                if !sample.scoped_live.is_empty() {
+                    let pids = sample
+                        .scoped_live
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     return Some(Finding::timed(
                         EpisodeKind::BackgroundWait,
                         format!(
-                            "status {} waiting on background work the screen counts ({what}), but no shell runs under its harness; if {} confirms the entry is stale, clear it with `agentctl restart {} --when-idle` (add --stop-background-tasks only after that confirmation); nothing is cleared automatically (#2045 agentctl-muse-phantom-background-send)",
-                            observation.status, observation.name, observation.name
+                            "status {} waiting on background work the screen counts ({what}); no shell runs under its harness, but live process(es) in its scope outside its tree (PID {pids}) still run, so the counted work is not phantom",
+                            observation.status
+                        ),
+                        since,
+                        Some(options.stall.as_secs_f64()),
+                    ));
+                }
+                // Without the cgroup the scope cannot be proven
+                // empty: the count is unverified, and no restart is
+                // ever suggested from an unverified check (#2225).
+                if sample.cgroup_unreadable {
+                    return Some(Finding::timed(
+                        EpisodeKind::BackgroundWait,
+                        format!(
+                            "status {} waiting on background work the screen counts ({what}), but its harness cgroup could not be read, so the count is unverified and no shell can be called phantom; no restart is suggested from an unverified check",
+                            observation.status
                         ),
                         since,
                         Some(options.idle.as_secs_f64()),
                     ));
                 }
-                return blocked_work(observation, options, memory, now).map(|finding| Finding {
-                    kind: EpisodeKind::BackgroundWait,
-                    detail: format!(
-                        "status {} waiting on background work ({what}) that is idle: {}",
-                        observation.status, finding.detail
+                return Some(Finding::timed(
+                    EpisodeKind::BackgroundWait,
+                    format!(
+                        "status {} waiting on background work the screen counts ({what}), but no shell runs under its harness; if {} confirms the entry is stale, clear it with `agentctl restart {} --when-idle` (add --stop-background-tasks only after that confirmation); nothing is cleared automatically (#2045 agentctl-muse-phantom-background-send)",
+                        observation.status, observation.name, observation.name
                     ),
-                    ..finding
-                });
+                    since,
+                    Some(options.idle.as_secs_f64()),
+                ));
             }
+            return blocked_work(observation, options, memory, now).map(|finding| Finding {
+                kind: EpisodeKind::BackgroundWait,
+                detail: format!(
+                    "status {} waiting on background work ({what}) that is idle: {}",
+                    observation.status, finding.detail
+                ),
+                ..finding
+            });
         }
         // A running turn or its own background work is not idle, whatever Herdr's
         // status says: the stall rule still reports it if the screen stops changing.
@@ -13430,6 +13449,80 @@ mod tests {
             "{changed}"
         );
         assert_eq!(changed["episodes"][0]["level"], "info", "{changed}");
+    }
+
+    #[test]
+    fn a_monitor_or_subagent_is_background_work_never_a_phantom_shell() {
+        // #2838 agentctl-model-failure-idle: a monitor and a live
+        // sub-agent (the recorded stateless row, under a parent since
+        // gone idle) run inside Muse, so no shell in the harness tree
+        // proves nothing stale. Each holds the lane to the stall rule,
+        // and even the stall notice accuses no phantom shell and
+        // suggests no restart. Beside a counted shell with no process,
+        // only the shell takes the phantom check.
+        let options = options();
+        let rule = "─".repeat(40);
+        let screen = |rows: &str| {
+            format!(
+                "◆ Waiting on the gate.\n{rule}\n❯\n{rule}\nmain · ↓ to select\n{rows}  model-a · xhigh · /work · YOLO\n"
+            )
+        };
+        let mut proc = FakeProc::default();
+        proc.spawn(100, 1, 'S', "muse");
+        let idle = |screen: &str| Observation {
+            work: sample(&proc, 100, None),
+            ..observation("lane-a", "idle", Some(screen))
+        };
+        let recorded = include_str!("../testdata/muse-busy/muse-subagent-panel.txt");
+        let subagent = recorded
+            .lines()
+            .find(|line| line.starts_with("└ ◇ counter ·3"))
+            .unwrap();
+        for (rows, phrase) in [
+            (
+                "└ ◆ Watch build END  watching   39h 14m 00s\n".to_owned(),
+                "1 background monitor",
+            ),
+            (format!("{subagent}\n"), "1 background sub-agent"),
+        ] {
+            let panel = screen(&rows);
+            let mut probe = ScriptedProbe(vec![
+                vec![idle(&panel)],
+                vec![idle(&panel)],
+                vec![idle(&panel)],
+            ]);
+            let mut notifier = RecordingNotifier::default();
+            let mut state = WatchState::default();
+            pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+            // Past the idle threshold a phantom shell would be due;
+            // this is only a stall not yet due.
+            let held = pass(&mut probe, &mut notifier, &mut state, 900.0, &options);
+            assert_eq!(held["episodes"][0]["kind"], "stalled", "{held}");
+            assert_eq!(held["episodes"][0]["due"], false, "{held}");
+            assert!(notifier.sent.is_empty(), "{:?}", notifier.sent);
+            let due = pass(&mut probe, &mut notifier, &mut state, 3_600.0, &options);
+            assert_eq!(due["episodes"][0]["kind"], "stalled", "{due}");
+            let notice = only_notice(&notifier).to_owned();
+            assert!(notice.contains(phrase), "{notice}");
+            assert!(!notice.contains("phantom"), "{notice}");
+            assert!(!notice.contains("agentctl restart"), "{notice}");
+        }
+
+        let mixed = screen(
+            "├ ◆ Watch build END  watching   39h 14m 00s\n└ ◈ Run the gate  running   19s\n",
+        );
+        let mut probe = ScriptedProbe(vec![vec![idle(&mixed)], vec![idle(&mixed)]]);
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+        let flagged = pass(&mut probe, &mut notifier, &mut state, 900.0, &options);
+        assert_eq!(
+            flagged["episodes"][0]["kind"], "background-wait",
+            "{flagged}"
+        );
+        let detail = flagged["episodes"][0]["detail"].to_string();
+        assert!(detail.contains("(1 background shell)"), "{detail}");
+        assert!(!detail.contains("monitor"), "{detail}");
     }
 
     #[test]

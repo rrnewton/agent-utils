@@ -43,3 +43,29 @@ Reader skew: no new persisted record fields. Queue documents gain only additive 
 # Notes
 
 P1/P2. The release note for the send change says plainly: a message starting with / is now delivered as text unless sent with --raw-slash by a proven sender. The two defects were separated by a read-only investigation on 2026-12-05: the background panel does not hold agentctl's idle verdicts, and Herdr's own reason for staying at `working` sits outside this repository, so the fix makes agentctl's verified screen proof authoritative instead of depending on that report. Fixtures derived from the incident are fully synthetic (structure and field names only).
+
+P1c delivered (commit 2; this issue stays open for P1d and P2). Muse's
+panel is read as named items, shells apart from monitors: the Rust watcher
+counts a `watching` monitor as background work under the stall rule and puts
+only `running` shells through the process-tree check, so a monitor inside the
+harness is never accused as a phantom shell (beside a counted shell with no
+process, only the shell is flagged). Restart in both editions captures the
+live panel on the screen it already reads right before `/exit` and refuses
+naming each item and `--stop-background-tasks`, with nothing exited; with the
+flag the report's `stopped_background_items` and the re-arm notice name them,
+and the Rust restart journal carries the same additive key (an older build
+reads phase and name and ignores it) so an interrupted-then-resumed restart
+still reports what its exit stopped. A collapsed `+N` panel row is never
+counted as proved live work, since its states are not shown, but restart names
+it as unnamed rather than dropping it silently. Claude Code's screen counts
+shells and agents without naming them, so its exit dialog stays the gate there
+and no names are invented; Codex and agy draw no known panel. The watcher is
+Rust-only, so Python mirrors the panel reader and restart capture only.
+`restart --team` passes no stale confirmation (such a lane fails by name) and
+the gentle shutdown, which has no flag, is unchanged. No new record fields.
+Cold review: the recorded stateless sub-agent row is live non-shell work and
+an unrecognised non-finished row fails restart closed (state read from the
+right, before the duration, finished rows excluded); a failed pre-`/exit`
+screen read refuses; the Rust journal holds the capture at `exiting` before
+`/exit` (rerun re-captures a live harness, resumes a gone one, and finishes
+its own interrupted revive), and the flag's consent is the items at exit.

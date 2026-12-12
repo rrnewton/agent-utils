@@ -264,7 +264,7 @@ enum Commands {
     Revive(Revive),
     /// Restart a live agent in its own pane with its recorded session
     #[command(
-        after_help = "Example: agentctl restart reviewer --when-idle\n\nExits the harness gracefully at an idle turn boundary, relaunches it in the same pane/tab resuming its recorded session, re-pins it, restores its Herdr name, transfers its wrkslots slot ownership, and queues a re-arm notice (background shells, monitors and session crons do not survive a restart). Refuses with nothing changed when the session is unknown or contradicts the running argv, when input is queued, or when the harness shows a background-task exit dialog."
+        after_help = "Example: agentctl restart reviewer --when-idle\n\nExits the harness gracefully at an idle turn boundary, relaunches it in the same pane/tab resuming its recorded session, re-pins it, restores its Herdr name, transfers its wrkslots slot ownership, and queues a re-arm notice (background shells, monitors and session crons do not survive a restart). Refuses with nothing changed when the session is unknown or contradicts the running argv, when input is queued, when Muse's panel lists background items (a running shell, a watching monitor, a live sub-agent, or an unrecognised non-finished row; each is named, and --stop-background-tasks, whose consent covers the items listed at the moment of exit, stops them recorded in the report and re-arm notice), or when Claude Code, whose screen counts background work without naming it, shows its background-task exit dialog."
     )]
     Restart(Restart),
     /// Exit every running agent at an idle turn boundary, recording sessions and panes for restore
@@ -1943,7 +1943,7 @@ struct Restart {
     /// Wait until the agent finishes its turn and is idle with nothing queued, instead of refusing
     #[arg(long)]
     when_idle: bool,
-    /// Accept Claude's exit-dialog stop-tasks choice (only when the agent confirms the listed tasks are stale)
+    /// Stop the background items Muse's panel lists at the moment of exit (running shells, watching monitors, live sub-agents, and unrecognised non-finished rows, named in the restart report and re-arm notice; the consent covers whatever is listed then, which --when-idle may reach long after the flag was given, not only the items seen when it was) and accept Claude's exit-dialog stop-tasks choice (only when the agent confirms the listed tasks are stale) (#2838)
     #[arg(long)]
     stop_background_tasks: bool,
     /// Discard the harness's queued UI inputs that the exit would drop without replay (only when the human or coordinator confirms each is stale; what was discarded is recorded in the restart journal and report) (#2045)

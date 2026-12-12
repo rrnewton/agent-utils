@@ -463,11 +463,195 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
     );
 }
 
-/// Background shells Muse lists as running in its terminals panel, drawn between the editor's
+/// One row of Muse's terminals panel an exit would stop (#2838
+/// agentctl-model-failure-idle): a `running` background shell, a
+/// `watching` monitor, a live sub-agent, an unrecognised non-finished
+/// row, or the collapsed `+N` row whose items the panel does not name.
+/// Shells stay distinct because only a shell should leave a process
+/// under the harness: a monitor or sub-agent runs inside it, so one
+/// with no shell in the tree is live work, never a phantom shell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackgroundKind {
+    /// A `running` background shell.
+    Shell,
+    /// A `watching` monitor, inside the harness.
+    Monitor,
+    /// A live sub-agent (`◇ counter ·3  shared · …  0s`), inside the
+    /// harness and carrying no state word.
+    Subagent,
+    /// A row in no recorded shape and not finished: never counted as
+    /// proved live work, but a restart fails closed on it rather than
+    /// dropping whatever it is silently.
+    Unknown,
+    /// A collapsed `+N` row: neither names nor states are shown, so it
+    /// is never counted as proved live work, but a restart must not
+    /// drop it silently either.
+    Unnamed,
+}
+
+/// A named (or, for a collapsed row, explicitly unnamed) panel item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BackgroundItem {
+    /// Whether the row is a shell, a monitor, or collapsed.
+    pub kind: BackgroundKind,
+    /// The row's title, or the collapsed row's own description.
+    pub name: String,
+}
+
+impl BackgroundItem {
+    /// The item as a refusal, restart report, or re-arm notice names it.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self.kind {
+            BackgroundKind::Shell => format!("{} (running shell)", self.name),
+            BackgroundKind::Monitor => format!("{} (watching monitor)", self.name),
+            BackgroundKind::Subagent => format!("{} (live sub-agent)", self.name),
+            BackgroundKind::Unknown => {
+                format!("{} (unrecognised panel item, state not shown)", self.name)
+            }
+            BackgroundKind::Unnamed => self.name.clone(),
+        }
+    }
+}
+
+/// A panel row's trailing elapsed time: `0s`, `1m 21s`, `39h 14m 00s`.
+fn panel_duration(field: &str) -> bool {
+    !field.is_empty()
+        && field.split_whitespace().all(|part| {
+            part.strip_suffix(['d', 'h', 'm', 's'])
+                .is_some_and(|count| {
+                    !count.is_empty()
+                        && count
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                        && count.bytes().any(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+/// Parse one panel row: `├ ◈ Sleep 20 between steps  running   19s`,
+/// `└ ◆ Watch a gate  watching  1h 00m 00s`, the recorded sub-agent row
+/// `└ ◇ counter ·3  shared · Run the shell command …  0s`
+/// (testdata/muse-busy/muse-subagent-panel.txt), or `└ +2`.
+///
+/// Fields are double-space separated and the row is read from the
+/// right: after the trailing duration, the last field alone is the
+/// state, so a title carrying its own double-space `running` field
+/// before a `watching` (or finished) state is a title, not a shell.
+/// The recorded finished shape (`ran 18s, exit 0`) is no item, and it
+/// wins over every other shape. Anything else is kept as
+/// [`BackgroundKind::Unknown`]: not proved live, so the watcher never
+/// counts it, but a restart refuses on it rather than exit past a row
+/// this read does not know.
+fn background_item(row: &str) -> Option<BackgroundItem> {
+    let row = row.trim_start();
+    let row = row.strip_prefix(['├', '└', '│'])?.trim_start();
+    if let Some(count) = row.strip_prefix('+') {
+        let count = count.trim();
+        if !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some(BackgroundItem {
+                kind: BackgroundKind::Unnamed,
+                name: format!(
+                    "+{count} more panel item(s) the panel does not name (state not shown)"
+                ),
+            });
+        }
+    }
+    let mut fields: Vec<&str> = row
+        .split("  ")
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .collect();
+    let elapsed = fields.last().is_some_and(|field| panel_duration(field));
+    if elapsed {
+        fields.pop();
+    }
+    let last = fields.last().copied()?;
+    if last.starts_with("ran ") && last.contains(", exit ") {
+        return None;
+    }
+    let named = |fields: &[&str]| {
+        let name = fields.join("  ");
+        let name = name
+            .trim_start_matches(['◆', '◇', '◈', '●', '○'])
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            "(unnamed panel item)".to_owned()
+        } else {
+            name
+        }
+    };
+    // A sub-agent carries no state word: its first field ends in the
+    // child index (`counter ·3`), the next names how it shares the
+    // checkout before its objective (`shared · …`), and it shows an
+    // elapsed time. Read before the state words, so an objective
+    // ending in one is still the sub-agent's.
+    let subagent = elapsed
+        && fields.len() >= 2
+        && named(&fields[..1])
+            .rsplit_once(" ·")
+            .is_some_and(|(name, index)| {
+                !name.trim().is_empty()
+                    && !index.is_empty()
+                    && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        && fields[1].split_once(" · ").is_some_and(|(sharing, _)| {
+            !sharing.is_empty() && !sharing.contains(char::is_whitespace)
+        });
+    if subagent {
+        return Some(BackgroundItem {
+            kind: BackgroundKind::Subagent,
+            name: named(&fields),
+        });
+    }
+    let kind = match last {
+        "running" => BackgroundKind::Shell,
+        "watching" => BackgroundKind::Monitor,
+        _ => {
+            return Some(BackgroundItem {
+                kind: BackgroundKind::Unknown,
+                name: named(&fields),
+            });
+        }
+    };
+    Some(BackgroundItem {
+        kind,
+        name: named(&fields[..fields.len() - 1]),
+    })
+}
+
+/// The proved-live items of `items` as one count phrase (`1 background
+/// shell`, `2 background monitors`, joined by `and`), or `None`
+/// when none is proved live. Collapsed and unrecognised rows never
+/// count: their state is not shown.
+#[must_use]
+pub fn background_summary(items: &[BackgroundItem]) -> Option<String> {
+    let count = |kind: BackgroundKind, noun: &str| {
+        let items = items.iter().filter(|item| item.kind == kind).count();
+        (items > 0).then(|| {
+            format!(
+                "{items} background {noun}{}",
+                if items == 1 { "" } else { "s" }
+            )
+        })
+    };
+    let parts: Vec<String> = [
+        count(BackgroundKind::Shell, "shell"),
+        count(BackgroundKind::Monitor, "monitor"),
+        count(BackgroundKind::Subagent, "sub-agent"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" and "))
+}
+
+/// Background items Muse lists in its terminals panel, drawn between the editor's
 /// bottom rule and the footer while any exist: `main · ↓ to select`, then one row per terminal,
-/// `├ ◈ Sleep 20 between steps  running   19s`, and `ran 18s, exit 0` once it finished. A Muse
-/// that ended its turn waiting on one, as a goal turn often does between steps, has not stopped
-/// without a verdict (#678 muse-bridge-latency). `None` when no terminal runs.
+/// `├ ◈ Sleep 20 between steps  running   19s`, a monitor's `watching`
+/// row, a sub-agent's stateless row, and `ran 18s, exit 0` once a
+/// shell finished.
 ///
 /// Only the live panel counts (#1942): the panel block must sit at the
 /// bottom of the screen, under its `main · ` header — at most a few
@@ -475,7 +659,7 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
 /// scrollback — an earlier turn's terminals, still saying running after
 /// they finished — is history, not state.
 #[must_use]
-pub fn background_work(screen: &str) -> Option<String> {
+pub fn background_items(screen: &str) -> Vec<BackgroundItem> {
     let lines: Vec<&str> = screen.lines().collect();
     let panel_row = |line: &str| {
         let line = line.trim_start();
@@ -496,31 +680,30 @@ pub fn background_work(screen: &str) -> Option<String> {
         }
         below += 1;
         if below > 3 {
-            return None;
+            return Vec::new();
         }
         cursor -= 1;
     }
-    let mut running = 0;
+    let mut rows = Vec::new();
     while cursor > 0 && panel_row(lines[cursor - 1]) {
-        if lines[cursor - 1]
-            .split("  ")
-            .map(str::trim)
-            .any(|field| field == "running")
-        {
-            running += 1;
-        }
+        rows.push(lines[cursor - 1]);
         cursor -= 1;
     }
-    if running == 0 || cursor == 0 {
-        return None;
+    if rows.is_empty() || cursor == 0 || !lines[cursor - 1].trim_start().starts_with("main · ") {
+        return Vec::new();
     }
-    if !lines[cursor - 1].trim_start().starts_with("main · ") {
-        return None;
-    }
-    Some(format!(
-        "{running} background shell{}",
-        if running == 1 { "" } else { "s" }
-    ))
+    rows.reverse();
+    rows.iter().filter_map(|row| background_item(row)).collect()
+}
+
+/// Live background work in the panel as a count phrase. A Muse that
+/// ended its turn waiting on a shell, a monitor, or a sub-agent, as a
+/// goal turn often does between steps, has not stopped without a
+/// verdict (#678 muse-bridge-latency, #2838
+/// agentctl-model-failure-idle). `None` when nothing is proved live.
+#[must_use]
+pub fn background_work(screen: &str) -> Option<String> {
+    background_summary(&background_items(screen))
 }
 
 /// The pre-#1942 read: any panel below the editor's bottom rule, however
@@ -528,13 +711,15 @@ pub fn background_work(screen: &str) -> Option<String> {
 /// (no process sample, or a live tool under the harness), where dropping
 /// a count the strict read misses would misread busy as idle.
 #[must_use]
-pub fn background_work_wide(screen: &str) -> Option<String> {
+pub fn background_items_wide(screen: &str) -> Vec<BackgroundItem> {
     let lines: Vec<&str> = screen.lines().collect();
-    let bottom = lines.iter().rposition(|line| {
+    let Some(bottom) = lines.iter().rposition(|line| {
         let line = line.trim();
         line.chars().count() >= 8 && line.chars().all(|c| matches!(c, '─' | '━' | '═'))
-    })?;
-    let running = lines[bottom + 1..]
+    }) else {
+        return Vec::new();
+    };
+    lines[bottom + 1..]
         .iter()
         .skip_while(|line| !line.trim_start().starts_with("main · "))
         .skip(1)
@@ -542,18 +727,14 @@ pub fn background_work_wide(screen: &str) -> Option<String> {
             let line = line.trim_start();
             line.starts_with('├') || line.starts_with('└')
         })
-        .filter(|line| {
-            line.split("  ")
-                .map(str::trim)
-                .any(|field| field == "running")
-        })
-        .count();
-    (running > 0).then(|| {
-        format!(
-            "{running} background shell{}",
-            if running == 1 { "" } else { "s" }
-        )
-    })
+        .filter_map(|line| background_item(line))
+        .collect()
+}
+
+/// [`background_items_wide`] as a count phrase.
+#[must_use]
+pub fn background_work_wide(screen: &str) -> Option<String> {
+    background_summary(&background_items_wide(screen))
 }
 
 /// Muse's journal, read forward from a point fixed before a prompt is submitted, for the proof
@@ -1049,6 +1230,111 @@ mod tests {
             Some("1 background shell")
         );
         assert_eq!(background_work(&reported), None);
+        // #2838 agentctl-model-failure-idle: a watching monitor is live
+        // background work, named apart from shells, and a collapsed row
+        // is kept as explicitly unnamed without being counted live.
+        let mixed = screen(
+            "main · ↓ to select\n├ ◈ Run the gate  running   19s\n├ ◆ Watch a gate  watching  1h 00m 00s\n├ ◆ Old shell  ran 18s, exit 0      20s\n└ +2\n",
+        );
+        assert_eq!(
+            background_items(&mixed)
+                .iter()
+                .map(BackgroundItem::label)
+                .collect::<Vec<_>>(),
+            [
+                "Run the gate (running shell)".to_owned(),
+                "Watch a gate (watching monitor)".to_owned(),
+                "+2 more panel item(s) the panel does not name (state not shown)".to_owned(),
+            ]
+        );
+        assert_eq!(
+            background_work(&mixed).as_deref(),
+            Some("1 background shell and 1 background monitor")
+        );
+        assert_eq!(
+            background_work_wide(&mixed).as_deref(),
+            Some("1 background shell and 1 background monitor")
+        );
+        let monitor_only =
+            screen("main · ↓ to select\n└ ◆ Watch build END  watching   39h 14m 00s\n");
+        assert_eq!(
+            background_work(&monitor_only).as_deref(),
+            Some("1 background monitor")
+        );
+        // A title containing the state word is not a state field.
+        assert_eq!(
+            background_work(&screen(
+                "main · ↓ to select\n└ ◆ watching brief  ran 3s, exit 0\n"
+            )),
+            None
+        );
+        // The recorded sub-agent row (muse-subagent-panel.txt), under
+        // a parent that has since gone idle: no state word, still live
+        // non-shell work in both reads.
+        let recorded = include_str!("../../testdata/muse-busy/muse-subagent-panel.txt");
+        let row = recorded
+            .lines()
+            .find(|line| line.starts_with("└ ◇ counter ·3"))
+            .unwrap();
+        let idle_parent = screen(&format!("main · ↓ to select\n{row}\n"));
+        let items = background_items(&idle_parent);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].kind, BackgroundKind::Subagent);
+        assert!(
+            items[0]
+                .label()
+                .starts_with("counter ·3  shared · Run the shell command")
+                && items[0].label().ends_with("(live sub-agent)"),
+            "{}",
+            items[0].label()
+        );
+        assert_eq!(
+            background_work(&idle_parent).as_deref(),
+            Some("1 background sub-agent")
+        );
+        assert_eq!(
+            background_work_wide(&idle_parent).as_deref(),
+            Some("1 background sub-agent")
+        );
+        // The state is read from the right, before the duration: a
+        // title with its own double-space state field keeps it, and a
+        // finished row is finished whatever its title says.
+        for (rows, labels) in [
+            (
+                "└ ◆ Keep  running  jobs honest  watching  5s\n",
+                vec!["Keep  running  jobs honest (watching monitor)"],
+            ),
+            (
+                "└ ◆ Keep  watching  jobs honest  running  5s\n",
+                vec!["Keep  watching  jobs honest (running shell)"],
+            ),
+            ("└ ◆ Keep  running  jobs  ran 3s, exit 0  20s\n", vec![]),
+            (
+                "└ ◇ counter ·3  shared · count files  ran 3s, exit 0  5s\n",
+                vec![],
+            ),
+            (
+                "└ ◆ Mystery item  paused  5s\n",
+                vec!["Mystery item  paused (unrecognised panel item, state not shown)"],
+            ),
+        ] {
+            let screen = screen(&format!("main · ↓ to select\n{rows}"));
+            assert_eq!(
+                background_items(&screen)
+                    .iter()
+                    .map(BackgroundItem::label)
+                    .collect::<Vec<_>>(),
+                labels,
+                "{rows}"
+            );
+        }
+        // An unrecognised row is not proved live, so it never counts.
+        assert_eq!(
+            background_work(&screen(
+                "main · ↓ to select\n└ ◆ Mystery item  paused  5s\n"
+            )),
+            None
+        );
         // A transcript row that says running is not the panel.
         assert_eq!(
             background_work(&format!(

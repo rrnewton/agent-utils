@@ -388,7 +388,12 @@ def parser() -> argparse.ArgumentParser:
         "gracefully at an idle turn boundary, relaunch resuming its session, re-pin it, restore "
         "its Herdr name, transfer its slot ownership, and queue a re-arm notice (background shells, monitors and "
         "session crons do not survive). Refuses with nothing changed when the session is unknown or contradicts "
-        "the running argv, when input is queued, or on a background-task exit dialog. "
+        "the running argv, when input is queued, when Muse's panel lists background items "
+        "(a running shell, a watching monitor, a live sub-agent, or an unrecognised "
+        "non-finished row; each is named, and --stop-background-tasks, whose consent covers "
+        "the items listed at the moment of exit, stops them recorded in the report and "
+        "re-arm notice), or when Claude Code, whose "
+        "screen counts background work without naming it, shows its background-task exit dialog. "
         "Edition note: same-pane reuse is implemented only by the Rust edition; this edition relaunches "
         "in a fresh tab and closes the old pane (see agent-utils-986).",
         "agentctl restart reviewer --when-idle", named=False)
@@ -396,7 +401,7 @@ def parser() -> argparse.ArgumentParser:
     restart.add_argument("--team", action="store_true",
         help="restart every agent managed by the caller (AGENTCTL_AGENT, else the designated coordinator), workers first, never the caller")
     restart.add_argument("--stop-background-tasks", action="store_true",
-        help="accept Claude's exit-dialog stop-tasks choice (only when the agent confirms the listed tasks are stale)")
+        help="stop the background items Muse's panel lists at the moment of exit (running shells, watching monitors, live sub-agents, and unrecognised non-finished rows, named in the restart report and re-arm notice; the consent covers whatever is listed then, which --when-idle may reach long after the flag was given, not only the items seen when it was) and accept Claude's exit-dialog stop-tasks choice (only when the agent confirms the listed tasks are stale) (#2838)")
     restart.add_argument("--discard-queued-input", action="store_true",
         help="discard the harness's queued UI inputs that the exit would drop without replay (only when the human or coordinator confirms each is stale; what was discarded is recorded in the restart report) (#2045)")
     restart.add_argument("--refresh-profile", action="store_true",
