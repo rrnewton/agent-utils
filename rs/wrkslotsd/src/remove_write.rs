@@ -8165,7 +8165,8 @@ pub(crate) fn slot_blockers(
     let config = load_config(root, machine_override)?;
     validate_name(&selected, "machine")?;
     validate_name(slot, "slot")?;
-    let active = active_document(root, &cfg, &selected)?;
+    // Unguarded: Python names the unknown slot before the root.
+    let active = crate::hold_write::active_document_unguarded(root, &cfg, &selected)?;
     let record = active
         .get("slots")
         .and_then(Value::as_array)

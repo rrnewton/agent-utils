@@ -14,7 +14,7 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use crate::active_state::{load_cfg, parse_state_ordered, Cfg};
+use crate::active_state::{load_cfg, parse_state_ordered_unguarded, Cfg};
 use crate::global_state::discover_machines;
 use crate::storage_state::{py_repr, slot_census_roots, slot_root, storage_sort_key};
 
@@ -252,13 +252,15 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
     let machines = discover_machines(&cfg.control)?;
     let mut findings: Vec<Value> = Vec::new();
     let mut records: Vec<(String, String, String, Value)> = Vec::new();
+    let mut actives: Vec<Value> = Vec::new();
     for machine in &machines {
-        let (active, order) = parse_state_ordered(root, Some(machine))?;
+        let (active, order) = parse_state_ordered_unguarded(root, Some(machine))?;
         let slots = active
             .get("slots")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        actives.push(active);
         let by_slot: HashMap<String, Value> = slots
             .into_iter()
             .filter_map(|slot| {
@@ -276,6 +278,8 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
             ));
         }
     }
+    // Every shard loaded first (#2698), then one root refusal.
+    crate::active_state::assert_validate_root_config_matches_documents(&cfg, &actives)?;
     records.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
     let mut listed_by_repository: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     let mut common_by_repository: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();

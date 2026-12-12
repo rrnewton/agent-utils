@@ -1620,6 +1620,9 @@ pub(crate) fn ensure_states_locked(
             selected,
             "state-imported event archive",
         )?;
+        // Import-only, so the import is the final state (#2698):
+        // refuse an incoherent root before writing either snapshot.
+        crate::active_state::assert_validate_root_config_matches_rows(cfg, &active)?;
         atomic_write_json(&active_path, &active)?;
         atomic_write_json(&archive_path, &archive)?;
         return Ok(json!({"machine": selected, "active": active, "archive": archive}));

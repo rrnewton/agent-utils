@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::active_state::{load_cfg, parse_state_ordered, Cfg};
+use crate::active_state::{load_cfg, Cfg};
 use crate::archive_state::parse_archive;
 use crate::config_validate::validate_name;
 use crate::ensure_states::{
@@ -46,29 +46,33 @@ pub(crate) fn validate_global_tolerating(
     cfg: &Cfg,
     tolerated: &std::collections::HashMap<String, i64>,
 ) -> Result<()> {
+    // Python `_validate_global_state_once` order (#2698): every
+    // active shard, cross-shard duplicates, every archive, archived
+    // duplicates, the root-change refusal, then overlap. No shard's
+    // root error preempts a later error or duplicate.
+    let machines = discover_machines(&cfg.control)?;
+    let mut actives: Vec<Value> = Vec::new();
+    let mut orders: Vec<Vec<crate::active_state::RecordOrder>> = Vec::new();
+    for machine in &machines {
+        let (active, order) =
+            crate::active_state::parse_state_ordered_unguarded(root, Some(machine))?;
+        actives.push(active);
+        orders.push(order);
+    }
     let mut slot_machine: Vec<(String, String)> = Vec::new();
     let mut agent_slot: Vec<(String, String)> = Vec::new();
-    let mut archived: Vec<(String, String, Option<i64>)> = Vec::new();
-    for machine in discover_machines(&cfg.control)? {
-        let (active, order) = parse_state_ordered(root, Some(&machine))?;
-        if let Some(slots) = active.get("slots").and_then(Value::as_array) {
-            for record in slots {
-                let name = record
-                    .get("slot")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if let Some((_, previous)) = slot_machine.iter().find(|(slot, _)| slot == name) {
-                    if *previous != machine {
-                        return Err(format!(
-                            "slot '{name}' is active in both {previous} and {machine}"
-                        ));
-                    }
-                } else {
-                    slot_machine.push((name.to_string(), machine.clone()));
+    for (machine, order) in machines.iter().zip(&orders) {
+        for record in order {
+            let name = &record.slot;
+            if let Some((_, previous)) = slot_machine.iter().find(|(slot, _)| slot == name) {
+                if previous != machine {
+                    return Err(format!(
+                        "slot '{name}' is active in both {previous} and {machine}"
+                    ));
                 }
+            } else {
+                slot_machine.push((name.clone(), machine.clone()));
             }
-        }
-        for record in &order {
             if record.slot_type == "agent" && !record.imported {
                 if let Some((_, previous)) =
                     agent_slot.iter().find(|(agent, _)| *agent == record.agent)
@@ -84,7 +88,13 @@ pub(crate) fn validate_global_tolerating(
                 }
             }
         }
-        let archive = parse_archive(root, Some(&machine))?;
+    }
+    let mut archives: Vec<Value> = Vec::new();
+    for machine in &machines {
+        archives.push(parse_archive(root, Some(machine))?);
+    }
+    let mut archived: Vec<(String, String, Option<i64>)> = Vec::new();
+    for (machine, archive) in machines.iter().zip(&archives) {
         if let Some(records) = archive.get("records").and_then(Value::as_array) {
             for record in records {
                 let name = record
@@ -92,7 +102,7 @@ pub(crate) fn validate_global_tolerating(
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if let Some((_, previous, _)) = archived.iter().find(|(slot, _, _)| slot == name) {
-                    if *previous != machine {
+                    if previous != machine {
                         return Err(format!(
                             "slot '{name}' is archived in both {previous} and {machine}"
                         ));
@@ -107,6 +117,7 @@ pub(crate) fn validate_global_tolerating(
             }
         }
     }
+    crate::active_state::assert_validate_root_config_matches_documents(cfg, &actives)?;
     for (name, archive_machine, generation) in &archived {
         if let Some((_, active_machine)) = slot_machine.iter().find(|(slot, _)| slot == name) {
             // Tolerated only as the batch's exact row: same machine
@@ -780,7 +791,23 @@ pub(crate) fn current_hold(
 /// The active document for the selected machine: the event fold
 /// when the log derives the machine (import plus
 /// `active-state-recorded` replacements), else the snapshot shard.
+/// The #2698 root-change refusal judges the spliced final rows --
+/// never the import, whose scratch row a later event may have
+/// removed, and never missing one a later event added.
 pub(crate) fn active_document(root: Option<&Path>, cfg: &Cfg, selected: &str) -> Result<Value> {
+    let document = active_document_unguarded(root, cfg, selected)?;
+    crate::active_state::assert_validate_root_config_matches_rows(cfg, &document)?;
+    Ok(document)
+}
+
+/// `active_document` without the root-change refusal, for a caller
+/// that loads every shard and archive first, or names its own
+/// refusal order (slot-blockers' unknown slot) (#2698).
+pub(crate) fn active_document_unguarded(
+    root: Option<&Path>,
+    cfg: &Cfg,
+    selected: &str,
+) -> Result<Value> {
     let directory = cfg.control.join(format!("EVENTS.{selected}"));
     if let EventLogStatus::Derived = event_log_status(&directory) {
         let events = load_event_chain(&directory, selected)?;
@@ -857,7 +884,7 @@ pub(crate) fn active_document(root: Option<&Path>, cfg: &Cfg, selected: &str) ->
             return Ok(document);
         }
     }
-    Ok(parse_state_ordered(root, Some(selected))?.0)
+    Ok(crate::active_state::parse_state_ordered_unguarded(root, Some(selected))?.0)
 }
 
 pub(crate) fn hold_slot(

@@ -5925,8 +5925,13 @@ def _eden_mount_root(config: Config) -> Path:
     if config.eden_in_image_mounts:
         return worktreesimage.image_mount_dir(config.control) / "eden-mounts"
     digest = hashlib.sha256(str(config.root).encode("utf-8")).hexdigest()[:12]
+    # _home_directory, not Path.home() (#2698): an empty or relative
+    # HOME must land where the config overlap guard and Rust put it.
     return (
-        Path.home() / "local" / "wrkslots-eden-mounts" / f"{config.machine}-{digest}"
+        _home_directory()
+        / "local"
+        / "wrkslots-eden-mounts"
+        / f"{config.machine}-{digest}"
     )
 
 
@@ -18098,6 +18103,9 @@ def _assert_validate_root_config_matches_rows(
 
     Active rows only: archives decode under their recorded root and
     never pin the configuration, so no caller loads them for this.
+    Identity is order-free -- sorted roots, each root's sorted-first
+    slot -- so shard, file and fold order cannot rename the refusal
+    in either edition.
     """
 
     referenced: dict[Path, str] = {}
@@ -18105,7 +18113,7 @@ def _assert_validate_root_config_matches_rows(
         for record in state.slots:
             root = _record_validate_root(config, record)
             if root is not None:
-                referenced.setdefault(root, record.slot)
+                referenced[root] = min(referenced.get(root, record.slot), record.slot)
     for root, slot in sorted(referenced.items()):
         if config.validate_root != root:
             current = (

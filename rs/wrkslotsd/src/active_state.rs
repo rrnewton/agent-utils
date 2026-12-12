@@ -1863,15 +1863,23 @@ fn refuse_validate_root_change(cfg: &Cfg, slot: &str, recorded: &Path) -> Result
 }
 
 /// The #2698 root-change refusal over every referenced root, in
-/// Python's identity order: roots sorted, the first slot naming
-/// each root, whatever order the rows arrived in.
+/// Python's order-free identity: roots sorted, each root's
+/// sorted-first slot, whatever shard, file or fold order the rows
+/// arrived in.
 fn refuse_validate_root_changes(
     cfg: &Cfg,
     referenced: impl IntoIterator<Item = (PathBuf, String)>,
 ) -> Result<()> {
     let mut first: std::collections::BTreeMap<PathBuf, String> = std::collections::BTreeMap::new();
     for (root, slot) in referenced {
-        first.entry(root).or_insert(slot);
+        first
+            .entry(root)
+            .and_modify(|kept| {
+                if slot < *kept {
+                    *kept = slot.clone();
+                }
+            })
+            .or_insert(slot);
     }
     for (root, slot) in &first {
         refuse_validate_root_change(cfg, slot, root)?;
@@ -1879,17 +1887,27 @@ fn refuse_validate_root_changes(
     Ok(())
 }
 
-/// Python `_assert_validate_root_config_matches_rows` for a raw active
-/// document: the derived splice in `active_document` never
-/// re-normalises spliced records, so slot-blockers asks explicitly
-/// rather than reporting blockers under an incoherent config (#2698).
+/// Python `_assert_validate_root_config_matches_rows` for one active
+/// document (#2698). Decoding never guards: imported history and a
+/// shard whose peers have not loaded yet must read, so the refusal
+/// belongs to the caller that holds the final row set.
 pub(crate) fn assert_validate_root_config_matches_rows(cfg: &Cfg, active: &Value) -> Result<()> {
+    assert_validate_root_config_matches_documents(cfg, std::slice::from_ref(active))
+}
+
+/// The same refusal over every machine's final document at once, so
+/// an early shard can neither preempt a later shard's error or
+/// duplicate (the caller loads and judges those first) nor rename
+/// the globally sorted-first root.
+pub(crate) fn assert_validate_root_config_matches_documents(
+    cfg: &Cfg,
+    actives: &[Value],
+) -> Result<()> {
     refuse_validate_root_changes(
         cfg,
-        active
-            .get("slots")
-            .and_then(Value::as_array)
-            .into_iter()
+        actives
+            .iter()
+            .filter_map(|active| active.get("slots").and_then(Value::as_array))
             .flatten()
             .filter(|record| record.get("slot_type").and_then(Value::as_str) == Some("validate"))
             .filter_map(|record| {
@@ -1972,23 +1990,10 @@ fn active_from_obj(
         assert_record_paths(cfg, record)?;
     }
     let revision = as_int(&raw["revision"], "active state.revision", 0)?;
-    // Refuse unset/change while an active row references another
-    // root (#2698), after this shard's own checks as Python's
-    // global-state guard runs after loading. Cross-shard identity
-    // still differs: this loader judges one shard at a time.
-    refuse_validate_root_changes(
-        cfg,
-        records
-            .iter()
-            .filter(|record| record.slot_type == "validate")
-            .filter_map(|record| {
-                record
-                    .normalized
-                    .get("validate_root")
-                    .and_then(Value::as_str)
-                    .map(|root| (PathBuf::from(root), record.slot.clone()))
-            }),
-    )?;
+    // No #2698 root-change refusal here, as in Python's
+    // `_active_from_obj`: this decodes imported history a later event
+    // may remove, and one shard before its peers and archives have
+    // loaded. Callers guard the final row set they hold.
     let order: Vec<RecordOrder> = records
         .iter()
         .map(|item| RecordOrder {
@@ -2165,11 +2170,32 @@ pub(crate) fn parse_state(root: Option<&Path>, machine_override: Option<&str>) -
 }
 
 /// Like `parse_state`, but also return each record's identity in the
-/// order the records appear in the shard.
+/// order the records appear in the shard. One shard is the whole row
+/// set here, so the #2698 root-change refusal applies to it.
 pub(crate) fn parse_state_ordered(
     root: Option<&Path>,
     machine_override: Option<&str>,
 ) -> Result<(Value, Vec<RecordOrder>)> {
+    let (cfg, active, order) = parse_state_ordered_inner(root, machine_override)?;
+    assert_validate_root_config_matches_rows(&cfg, &active)?;
+    Ok((active, order))
+}
+
+/// `parse_state_ordered` without the root-change refusal, for a
+/// caller loading every shard (and, on the global paths, every
+/// archive) before it guards the final set once (#2698).
+pub(crate) fn parse_state_ordered_unguarded(
+    root: Option<&Path>,
+    machine_override: Option<&str>,
+) -> Result<(Value, Vec<RecordOrder>)> {
+    let (_cfg, active, order) = parse_state_ordered_inner(root, machine_override)?;
+    Ok((active, order))
+}
+
+fn parse_state_ordered_inner(
+    root: Option<&Path>,
+    machine_override: Option<&str>,
+) -> Result<(Cfg, Value, Vec<RecordOrder>)> {
     let (cfg, selected) = load_cfg(root, machine_override)?;
     validate_name(&selected, "machine")?;
     let path = cfg.control.join(format!("ACTIVE.{selected}.json"));
@@ -2183,7 +2209,8 @@ pub(crate) fn parse_state_ordered(
     })?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|error| format!("active state is malformed JSON: {error}"))?;
-    active_from_obj(&cfg, &value, &selected, &path.to_string_lossy())
+    let (active, order) = active_from_obj(&cfg, &value, &selected, &path.to_string_lossy())?;
+    Ok((cfg, active, order))
 }
 
 /// A nested-layout fixture configuration for unit tests.
@@ -2351,16 +2378,18 @@ mod eden_mount_tests {
             active_from_obj(&matching, &state, "node-a", "active").is_ok(),
             "matching root loads"
         );
+        // Decoding itself never guards (history, unloaded peers);
+        // the final-row-set refusal does, unset and changed alike.
         let unset = cfg(root.clone(), None);
-        let err = active_from_obj(&unset, &state, "node-a", "active")
-            .err()
-            .expect("unset refuses");
+        let (decoded, _) =
+            active_from_obj(&unset, &state, "node-a", "active").expect("history decodes");
+        let err =
+            assert_validate_root_config_matches_rows(&unset, &decoded).expect_err("unset refuses");
         assert!(err.contains("references validation root"), "{err}");
         let mut changed = cfg(root, None);
         changed.validate_root = Some(PathBuf::from("/tmp/wrkslots-test/other"));
-        let err = active_from_obj(&changed, &state, "node-a", "active")
-            .err()
-            .expect("changed refuses");
+        let err = assert_validate_root_config_matches_rows(&changed, &decoded)
+            .expect_err("changed refuses");
         assert!(err.contains("references validation root"), "{err}");
     }
 
@@ -2546,13 +2575,18 @@ mod eden_mount_tests {
     #[test]
     fn root_change_names_the_sorted_first_root() {
         let config = cfg(PathBuf::from("/tmp/wrkslots-test/project"), None);
-        let active = json!({"slots": [
+        // Across documents too: the early shard's z root and the
+        // a root's later slot in file order rename nothing.
+        let early = json!({"slots": [
             {"slot": "z1", "slot_type": "validate", "validate_root": "/z-scratch"},
-            {"slot": "a1", "slot_type": "validate", "validate_root": "/a-scratch"},
             {"slot": "a2", "slot_type": "validate", "validate_root": "/a-scratch"},
+        ]});
+        let late = json!({"slots": [
+            {"slot": "a1", "slot_type": "validate", "validate_root": "/a-scratch"},
             {"slot": "legacy", "slot_type": "validate"},
         ]});
-        let error = assert_validate_root_config_matches_rows(&config, &active).expect_err("unset");
+        let error = assert_validate_root_config_matches_documents(&config, &[early, late])
+            .expect_err("unset");
         assert!(
             error.contains("slot 'a1' references validation root /a-scratch"),
             "{error}"

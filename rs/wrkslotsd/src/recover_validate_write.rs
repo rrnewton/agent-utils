@@ -410,8 +410,9 @@ fn history_proof(root: Option<&Path>, cfg: &Cfg) -> Option<HistoryProof> {
     let mut proof = Vec::new();
     for machine in &machines {
         let (index, count, tip) = proven_index_tip(&cfg.control, machine)?;
+        // Revisions only: no root refusal may void the proof (#2698).
         let (active, _order) =
-            crate::active_state::parse_state_ordered(root, Some(machine)).ok()?;
+            crate::active_state::parse_state_ordered_unguarded(root, Some(machine)).ok()?;
         let active_revision = active.get("revision").and_then(Value::as_i64)?;
         if index.get("active_revision").and_then(Value::as_i64) != Some(active_revision) {
             return None;

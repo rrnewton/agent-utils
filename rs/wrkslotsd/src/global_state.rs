@@ -583,8 +583,10 @@ pub(crate) fn parse_global(root: Option<&Path>) -> Result<Value> {
     for machine in &machines {
         if event_log_derived(&cfg.control.join(format!("EVENTS.{machine}")))? {
             // Derived machines validate through the chain fold, like
-            // the Python global reader.
-            let active = crate::hold_write::active_document(root, &cfg, machine)?;
+            // the Python global reader. Unguarded (#2698): the root
+            // refusal runs once below, after every shard, duplicate
+            // and archive, on the spliced final rows.
+            let active = crate::hold_write::active_document_unguarded(root, &cfg, machine)?;
             let order = active
                 .get("slots")
                 .and_then(Value::as_array)
@@ -614,7 +616,8 @@ pub(crate) fn parse_global(root: Option<&Path>) -> Result<Value> {
             orders.push(order);
             continue;
         }
-        let (active, order) = crate::active_state::parse_state_ordered(root, Some(machine))?;
+        let (active, order) =
+            crate::active_state::parse_state_ordered_unguarded(root, Some(machine))?;
         actives.push(active);
         orders.push(order);
     }
@@ -677,6 +680,9 @@ pub(crate) fn parse_global(root: Option<&Path>) -> Result<Value> {
             }
         }
     }
+    // Python `_validate_global_state_once`: the root refusal only
+    // now -- after archives and their duplicates, before overlap.
+    crate::active_state::assert_validate_root_config_matches_documents(&cfg, &actives)?;
     for archive in &archives {
         let archive_machine = str_field(archive, "machine").unwrap_or_default();
         if let Some(records) = archive.get("records").and_then(Value::as_array) {

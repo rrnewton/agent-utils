@@ -195,6 +195,7 @@ pub(crate) fn reclaim_orphan_state(
     }
     let mut active: BTreeSet<(String, String)> = BTreeSet::new();
     let mut archived: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut actives: Vec<Value> = Vec::new();
     for machine in discover_machines(&cfg.control)? {
         for (doc_name, key, target) in [
             (format!("ACTIVE.{machine}.json"), "slots", &mut active),
@@ -209,6 +210,9 @@ pub(crate) fn reclaim_orphan_state(
             let Some(records) = doc.get(key).and_then(Value::as_array) else {
                 continue;
             };
+            if key == "slots" {
+                actives.push(doc.clone());
+            }
             for record in records {
                 let slot = record
                     .get("slot")
@@ -224,6 +228,8 @@ pub(crate) fn reclaim_orphan_state(
             }
         }
     }
+    // Python guards every active shard at once (#2698).
+    crate::active_state::assert_validate_root_config_matches_documents(&cfg, &actives)?;
     let base = cfg.control.join("slot-state");
     let mut rows: Vec<(String, String, PathBuf)> = Vec::new();
     if base.is_dir() {

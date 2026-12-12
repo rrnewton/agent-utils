@@ -2639,3 +2639,187 @@ def test_journal_traversal_alternates_disk_floors_and_box(
         dataclasses.replace(floored, validate_root=None), False, "validate"
     )
     assert seen[-1] == wrkslots._managed_worktrees_root(config)
+
+
+def test_root_guard_judges_the_derived_final_row_like_rust(tmp_path: Path) -> None:
+    """History never bricks, and a spliced final row never escapes (#2698).
+
+    A row created after the import is only in the splice: ordinary
+    Rust ``active_document`` readers must refuse it once the key goes.
+    The same row at import and removed by a later event is history,
+    so both editions load the empty final state with the key unset.
+    """
+
+    project, scratch = _scratch_project(tmp_path)
+    made = create(
+        project, slot_type="validate", branch=None, checkout_name="checkout"
+    )
+    assert made.returncode == 0, made.stderr
+    control = control_directory(project)
+    assert (control / "EVENTS.testhost").is_dir()
+    _unset_validate_root(project)
+    for args in (("parse-states",), ("parse-global",)):
+        refused = _rust_ok(project, *args)
+        assert refused.returncode != 0, refused.stdout + refused.stderr
+        assert (
+            f"slot 'slot01' references validation root {scratch}"
+            in refused.stderr
+        ), refused.stderr
+
+    # Re-import with the row present, then record its removal through
+    # the Python writer: the import is history from here on.
+    _set_validate_root(project, scratch)
+    shutil.rmtree(control / "EVENTS.testhost")
+    config = wrkslots._load_config(str(project), "testhost")
+    wrkslots._ensure_event_log(config, "testhost")
+    state = wrkslots._load_active(config)
+    assert [record.slot for record in state.slots] == ["slot01"]
+    wrkslots._write_active_state(
+        config,
+        dataclasses.replace(state, revision=state.revision + 1, slots=()),
+        action="removed",
+        slot="slot01",
+    )
+    _unset_validate_root(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(config)
+    assert [record.slot for item in states for record in item.slots] == []
+    for args in (("parse-states",), ("parse-global",)):
+        loaded = _rust_ok(project, *args)
+        assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+
+
+def test_root_guard_cross_shard_archive_order_like_rust(tmp_path: Path) -> None:
+    """The root refusal runs where Python's global loader runs it (#2698).
+
+    Every active shard, the cross-shard duplicates, every archive and
+    the archived duplicates are judged first; only then the sorted
+    root (its sorted-first slot), before active/archived overlap.
+    Pinned on both Rust global paths: ``parse-global`` and the writer
+    validator a ``hold`` runs first.
+    """
+
+    project, _scratch = _scratch_project(tmp_path)
+    made = create(
+        project, slot_type="validate", branch=None, checkout_name="checkout"
+    )
+    assert made.returncode == 0, made.stderr
+    control = control_directory(project)
+    shutil.rmtree(control / "EVENTS.testhost")
+    base = json.loads((control / "ACTIVE.testhost.json").read_text())["slots"][0]
+    a_root, z_root = tmp_path / "a-scratch", tmp_path / "z-scratch"
+    a_root.mkdir()
+    z_root.mkdir()
+    _unset_validate_root(project)
+
+    def row(machine: str, slot: str, root: Path) -> dict[str, object]:
+        record = json.loads(json.dumps(base))
+        record.update(machine=machine, slot=slot, validate_root=str(root))
+        record["checkouts"][0]["path"] = str(root / slot / "checkout")
+        return dict(record)
+
+    def archived(machine: str, slot: str) -> dict[str, object]:
+        return {
+            "archive_id": f"{machine}:{slot}:1:2026-10-26T02:00:00Z",
+            "slot": slot, "agent": "agent-a", "task": "do work",
+            "purpose": "testing", "slot_type": "validate",
+            "machine": machine, "generation": 1,
+            "created_at": "2026-10-26T00:00:00Z",
+            "finished_at": "2026-10-26T02:00:00Z", "mode": "remove",
+            "actor": "coordinator", "physical_storage": "removed",
+            "validation": ["gate ok"], "limitations": [],
+            "continuation": "none needed", "validate_root": str(z_root),
+            "checkouts": [{
+                "name": "checkout", "path": str(z_root / slot / "checkout"),
+                "repository": "../upstream-repo", "branch": "suite/work",
+                "start_point": "a" * 40, "remote": "origin",
+                "remote_url_sha256": "b" * 64,
+                "landed_ref": "refs/remotes/origin/main", "head": "a" * 40,
+                "containing_remote_refs": ["refs/remotes/origin/main"],
+                "vcs": "git",
+            }],
+        }
+
+    def shard(
+        machine: str, slots: list[dict[str, object]],
+        records: list[dict[str, object]] | None = None,
+        *, active_schema: int = 2, archive_schema: int = 2,
+    ) -> None:
+        (control / f"ACTIVE.{machine}.json").write_text(json.dumps({
+            "schema": active_schema, "machine": machine,
+            "revision": 1, "slots": slots,
+        }))
+        (control / f"ARCHIVED.{machine}.json").write_text(json.dumps({
+            "schema": archive_schema, "machine": machine,
+            "revision": 1, "records": records or [],
+        }))
+
+    def both_refuse(fragment: str) -> None:
+        config = wrkslots._load_config(str(project), "testhost")
+        with pytest.raises((wrkslots.Refusal, wrkslots.StateError)) as caught:
+            wrkslots._validate_global_state(config)
+        assert fragment in str(caught.value), str(caught.value)
+        for args in (
+            ("parse-global",), ("hold", "zslot", "--reason", "probe"),
+        ):
+            refused = _rust_ok(project, *args)
+            assert refused.returncode != 0, refused.stdout + refused.stderr
+            assert fragment in refused.stderr, refused.stderr
+
+    # The early shard's z root never preempts the later a root, and
+    # the root names its sorted-first slot, not its first in file.
+    shard("aaa", [row("aaa", "zslot", z_root)])
+    shard("testhost", [row("testhost", "yslot", a_root),
+                       row("testhost", "bslot", a_root)])
+    both_refuse(f"slot 'bslot' references validation root {a_root}")
+    # A later shard's own error, a cross-shard duplicate, an archive
+    # error and an archived duplicate all outrank the root refusal.
+    shard("testhost", [], active_schema=99)
+    both_refuse("unsupported active state schema")
+    shard("testhost", [row("testhost", "zslot", a_root)])
+    both_refuse("slot 'zslot' is active in both aaa and testhost")
+    shard("testhost", [], archive_schema=99)
+    both_refuse("unsupported archive state schema")
+    shard("aaa", [row("aaa", "zslot", z_root)], [archived("aaa", "gone1")])
+    shard("testhost", [], [archived("testhost", "gone1")])
+    both_refuse("slot 'gone1' is archived in both aaa and testhost")
+    # But the guard still runs before active/archived overlap.
+    shard("aaa", [row("aaa", "zslot", z_root)], [archived("aaa", "zslot")])
+    shard("testhost", [])
+    both_refuse(f"slot 'zslot' references validation root {z_root}")
+
+
+def test_eden_mount_root_ignores_empty_or_relative_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live Eden and the overlap check share one home (#2698).
+
+    ``Path.home()`` answers ``/`` for an empty ``HOME`` and a relative
+    path for a relative one, while the config guard and Rust use the
+    password database: a validation root could pass the guard and
+    still sit on Python's live Eden root.
+    """
+
+    import pwd
+    import types
+
+    project, _scratch = _scratch_project(tmp_path)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(
+        pwd, "getpwuid",
+        lambda _uid: types.SimpleNamespace(pw_dir=str(fake_home)),
+    )
+    for raw in ("", "relative-home"):
+        monkeypatch.setenv("HOME", raw)
+        config = wrkslots._load_config(str(project), "testhost")
+        eden_root = wrkslots._eden_mount_root(config)
+        assert eden_root.parent == fake_home / "local" / "wrkslots-eden-mounts"
+        eden_root.mkdir(parents=True, exist_ok=True)
+        _set_validate_root(project, eden_root)
+        with pytest.raises(wrkslots.StateError, match="overlap the Eden"):
+            wrkslots._load_config(str(project), "testhost")
+        _set_validate_root(project, tmp_path / "scratch-root")
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
+    config = wrkslots._load_config(str(project), "testhost")
+    assert wrkslots._eden_mount_root(config).is_relative_to(tmp_path / "elsewhere")

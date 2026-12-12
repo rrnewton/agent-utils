@@ -39,7 +39,9 @@ use crate::handoff_state::{
     load_sidecar_artifact, read_regular_file_identity, sidecar_path, strict_json_object,
 };
 use crate::handoff_write::publication;
-use crate::hold_write::{active_document, current_hold, holds_from_events, validate_global};
+use crate::hold_write::{
+    active_document_unguarded, current_hold, holds_from_events, validate_global,
+};
 use crate::journal_state::{journal_forward_compatible, JOURNAL_EXTENSION_KEYS};
 use crate::remove_write::{
     assert_slot_unused_snapshot, capture_audit_snapshot, liveness_answer, ProcessSnapshot,
@@ -7477,8 +7479,9 @@ pub(crate) fn parse_audit(
     let mut all_records: Vec<Value> = Vec::new();
     let mut shard_revisions: Vec<(String, i64)> = Vec::new();
     let mut events_by_machine: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut documents: Vec<Value> = Vec::new();
     for machine in &machines {
-        let document = active_document(root, &cfg, machine)?;
+        let document = active_document_unguarded(root, &cfg, machine)?;
         shard_revisions.push((
             machine.clone(),
             document
@@ -7499,7 +7502,11 @@ pub(crate) fn parse_audit(
             Vec::new()
         };
         events_by_machine.insert(machine.clone(), events);
+        documents.push(document);
     }
+    // Derived finals too, once (#2698): validate_global judged the
+    // snapshots in Python's order; a spliced row names no shard early.
+    crate::active_state::assert_validate_root_config_matches_documents(&cfg, &documents)?;
     // Journal validation stays global (a control-plane gate, as in the
     // Python reader); only the row association below is machine-scoped.
     let journals = validated_journals(&cfg, &config, &events_by_machine, &all_records)?;
@@ -8195,15 +8202,18 @@ pub(crate) fn parse_audit(
     let current_machines = discover_machines(&cfg.control)?;
     let mut current_records_list: Vec<Value> = Vec::new();
     let mut current_all_records: Vec<Value> = Vec::new();
+    let mut current_documents: Vec<Value> = Vec::new();
     for machine in &current_machines {
-        let document = active_document(root, &cfg, machine)?;
+        let document = active_document_unguarded(root, &cfg, machine)?;
         if let Some(slots) = document.get("slots").and_then(Value::as_array) {
             current_all_records.extend(slots.iter().cloned());
             if read_machines.contains(machine) {
                 current_records_list.extend(slots.iter().cloned());
             }
         }
+        current_documents.push(document);
     }
+    crate::active_state::assert_validate_root_config_matches_documents(&cfg, &current_documents)?;
     let current_journals_map =
         validated_journals(&cfg, &config, &events_by_machine, &current_all_records)?;
     let (current_seal_targets, current_seal_errors) = seal_evidence(&cfg);

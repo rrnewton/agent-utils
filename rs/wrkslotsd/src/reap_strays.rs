@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::active_state::{
-    assert_validate_root_config_matches_rows, load_cfg, record_value_slot_directory,
+    assert_validate_root_config_matches_documents, load_cfg, record_value_slot_directory,
 };
 use crate::batch_text::sort_keys;
 use crate::finish_write::stored_path;
@@ -413,52 +413,72 @@ pub(crate) fn reap_stray_worktrees(
     // any live registration: both modes skip and name them. Active
     // rows with an unresolvable repository refuse (see the walk).
     let mut unresolvable_archives: Vec<Value> = Vec::new();
-    for machine in discover_machines(&cfg.control)? {
-        for (doc_name, key) in [
-            (format!("ACTIVE.{machine}.json"), "slots"),
-            (format!("ARCHIVED.{machine}.json"), "records"),
-        ] {
-            let doc_path = cfg.control.join(&doc_name);
-            let text = match std::fs::read_to_string(&doc_path) {
-                Ok(text) => text,
-                Err(error) if key == "records" && error.kind() == std::io::ErrorKind::NotFound => {
-                    continue;
-                }
-                Err(error) if key == "slots" && error.kind() == std::io::ErrorKind::NotFound => {
-                    // A missing ACTIVE shard never means the machine
-                    // owns nothing: refuse, as the Python edition
-                    // does ("missing active state").
-                    let hint = if cfg.control.join(format!("EVENTS.{machine}")).is_dir() {
-                        "; its event log is not folded by this edition, run reap-stray-worktrees through the Python edition"
-                    } else {
-                        ""
-                    };
-                    return Err(format!(
-                        "missing active state for machine {machine} ({}){hint}",
-                        doc_path.display()
-                    ));
-                }
-                Err(error) => return Err(format!("cannot read {}: {error}", doc_path.display())),
-            };
-            let doc = match serde_json::from_str::<Value>(&text) {
-                Ok(doc) => doc,
-                Err(error) if key == "records" => {
-                    let _ = error;
-                    continue;
-                }
-                Err(error) => return Err(format!("cannot parse {}: {error}", doc_path.display())),
-            };
-            let records = match doc.get(key).and_then(Value::as_array) {
-                Some(records) => records,
-                None if key == "records" => continue,
-                None => return Err(format!("{} has no {key} array", doc_path.display())),
-            };
-            if key == "slots" {
-                // Python reap refuses an unset/changed validate_root
-                // while a row references it (#2698), before judging
-                // any ownership under the incoherent config.
-                assert_validate_root_config_matches_rows(&cfg, &doc)?;
+    let machines = discover_machines(&cfg.control)?;
+    // One raw shard, or None for a tolerated archive absence/shape.
+    let read_doc = |machine: &str, doc_name: &str, key: &str| -> Result<Option<(PathBuf, Value)>> {
+        let doc_path = cfg.control.join(doc_name);
+        let text = match std::fs::read_to_string(&doc_path) {
+            Ok(text) => text,
+            Err(error) if key == "records" && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
             }
+            Err(error) if key == "slots" && error.kind() == std::io::ErrorKind::NotFound => {
+                // A missing ACTIVE shard never means the machine
+                // owns nothing: refuse, as the Python edition
+                // does ("missing active state").
+                let hint = if cfg.control.join(format!("EVENTS.{machine}")).is_dir() {
+                    "; its event log is not folded by this edition, run reap-stray-worktrees through the Python edition"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "missing active state for machine {machine} ({}){hint}",
+                    doc_path.display()
+                ));
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", doc_path.display())),
+        };
+        let doc = match serde_json::from_str::<Value>(&text) {
+            Ok(doc) => doc,
+            Err(_error) if key == "records" => return Ok(None),
+            Err(error) => return Err(format!("cannot parse {}: {error}", doc_path.display())),
+        };
+        if doc.get(key).and_then(Value::as_array).is_none() {
+            if key == "records" {
+                return Ok(None);
+            }
+            return Err(format!("{} has no {key} array", doc_path.display()));
+        }
+        Ok(Some((doc_path, doc)))
+    };
+    // Python reap loads every active shard, then refuses an
+    // unset/changed validate_root once (#2698), before ownership
+    // is judged under the incoherent config -- a stored scratch
+    // checkout would otherwise refuse by its path first.
+    let mut actives: Vec<(PathBuf, Value)> = Vec::new();
+    for machine in &machines {
+        if let Some(doc) = read_doc(machine, &format!("ACTIVE.{machine}.json"), "slots")? {
+            actives.push(doc);
+        }
+    }
+    assert_validate_root_config_matches_documents(
+        &cfg,
+        &actives
+            .iter()
+            .map(|(_path, doc)| doc.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    for (machine, active) in machines.iter().zip(actives) {
+        let mut docs = vec![(active.0, "slots", active.1)];
+        if let Some((path, doc)) =
+            read_doc(machine, &format!("ARCHIVED.{machine}.json"), "records")?
+        {
+            docs.push((path, "records", doc));
+        }
+        for (doc_path, key, doc) in docs {
+            let Some(records) = doc.get(key).and_then(Value::as_array) else {
+                continue;
+            };
             for record in records {
                 if key == "slots" {
                     let slot = record.get("slot").and_then(Value::as_str).ok_or_else(|| {

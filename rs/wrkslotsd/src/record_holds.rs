@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::active_state::{load_cfg, parse_state_ordered, RecordOrder};
+use crate::active_state::{load_cfg, parse_state_ordered_unguarded, RecordOrder};
 use crate::global_state::{discover_machines, event_log_status, load_event_chain, EventLogStatus};
 use crate::hold_state::parse_hold;
 use crate::hold_write::hold_from_events;
@@ -33,6 +33,7 @@ pub(crate) fn load_record_holds(root: Option<&Path>) -> Result<(Vec<String>, Vec
     let (cfg, _selected) = load_cfg(root, None)?;
     let machines = discover_machines(&cfg.control)?;
     let mut orders: Vec<Vec<RecordOrder>> = Vec::new();
+    let mut actives: Vec<Value> = Vec::new();
     for machine in &machines {
         // Derived machines order their records from the chain fold,
         // matching the states the Python loader is given. A corrupt
@@ -40,7 +41,7 @@ pub(crate) fn load_record_holds(root: Option<&Path>) -> Result<(Vec<String>, Vec
         // each record's error below, as the Python loader reports it.
         let events_dir = cfg.control.join(format!("EVENTS.{machine}"));
         if matches!(event_log_status(&events_dir), EventLogStatus::Derived) {
-            match crate::hold_write::active_document(root, &cfg, machine) {
+            match crate::hold_write::active_document_unguarded(root, &cfg, machine) {
                 Ok(document) => {
                     let order = document
                         .get("slots")
@@ -67,19 +68,25 @@ pub(crate) fn load_record_holds(root: Option<&Path>) -> Result<(Vec<String>, Vec
                             imported: true,
                         })
                         .collect();
+                    actives.push(document);
                     orders.push(order);
                     continue;
                 }
                 Err(_message) => {
-                    let (_active, order) = parse_state_ordered(root, Some(machine))?;
+                    let (active, order) = parse_state_ordered_unguarded(root, Some(machine))?;
+                    actives.push(active);
                     orders.push(order);
                     continue;
                 }
             }
         }
-        let (_active, order) = parse_state_ordered(root, Some(machine))?;
+        let (active, order) = parse_state_ordered_unguarded(root, Some(machine))?;
+        actives.push(active);
         orders.push(order);
     }
+    // Every shard loaded first (#2698), then one root refusal --
+    // status reads holds before its own rows, so its identity too.
+    crate::active_state::assert_validate_root_config_matches_documents(&cfg, &actives)?;
     let mut holds: Vec<HoldEntry> = Vec::new();
     for (machine, order) in machines.iter().zip(orders.iter()) {
         let events = cfg.control.join(format!("EVENTS.{machine}"));
