@@ -174,6 +174,28 @@ def run_tolerant(
 
 _MESSAGE_ID = re.compile(r"\b\d{20,}-\d+\b")
 
+
+def _record_sha256_shaped(value: object) -> bool:
+    """A raw-record digest exactly as the stop commands demand it."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _normalize_recovery_text(value: str) -> str:
+    """Canonicalize the run-specific digests a recovery command carries.
+
+    Token markers are minted per start and a raw ``agent.json`` digest
+    hashes that root's own record (its token, clock readings and process
+    identity), so neither can agree across edition roots (#3000).
+    Presence, shape and the rest of the command -- flags, name,
+    ``--keep-slot`` -- are the parity claim; that each digest really
+    pins its own record is pinned per edition. Only a well-formed
+    ``--expected-record-sha256`` value is canonicalized: a malformed
+    digest, and any other 64-hex value, is compared exactly.
+    """
+    value = re.sub(r"sha256:[0-9a-f]{12}", "sha256:<TOKEN>", value)
+    return re.sub(r"(--expected-record-sha256[= ])[0-9a-f]{64}(?![0-9a-f])",
+                  r"\1<RECORD_SHA256>", value)
+
 #: Seeded pane number per case root, recorded at case creation. The fake
 #: mutates state.pane_id on tab create and move, so output normalisation
 #: must key on the seeded base, not the current state value.
@@ -2816,12 +2838,18 @@ def _managed_lifecycle(harness: Harness, report: Report) -> None:
             return outcome
         value: object = json.loads(outcome.stdout)
         def clean(item: object) -> object:
+            if isinstance(item, str):
+                # An unknown status carries dead_native_recovery (#3000):
+                # its token marker and record digest are this root's own.
+                return _normalize_recovery_text(item)
             if isinstance(item, list):
                 return [clean(entry) for entry in item]
             if isinstance(item, dict):
                 return {
                     # A record's launch_spec.captured_at is its created_at: a clock reading.
                     str(key): ("<TOKEN>" if key == "token"
+                               else "<RECORD_SHA256>"
+                               if key == "expected_record_sha256" and _record_sha256_shaped(child)
                                else 0 if key in ("created_at", "captured_at")
                                else "<ARCHIVE>" if key == "archive"
                                # Each edition's fixture runs its own harness process: only

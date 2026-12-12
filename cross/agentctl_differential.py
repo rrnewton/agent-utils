@@ -28,7 +28,7 @@ from herdr_agent_differential import (
     _fixture_identity, _signal_cleaned_tempdir,
     _option_values, _printed_token, _queue_snapshot, _revive_interop, _state, _submitted,
     SENDER_HEADER,
-    _stop_recovery_arguments,
+    _normalize_recovery_text, _record_sha256_shaped, _stop_recovery_arguments,
     guarded_path, init_case_repository, with_case_git, without_ambient_executables,
     TIMEOUT_SECONDS, _tree_cpu_seconds, run_tolerant,
 )
@@ -101,8 +101,10 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
         # Token markers are minted per start, so a marker embedded in a
         # string (an MCP text payload, a notice) can never agree across
         # roots; presence and marker shape are the parity claim (#2874),
-        # and marker correctness itself is pinned per edition.
-        return re.sub(r"sha256:[0-9a-f]{12}", "sha256:<TOKEN>", value)
+        # and marker correctness itself is pinned per edition. The
+        # dead_native_recovery command (#3000) likewise embeds its own
+        # root's raw-record digest; see _normalize_recovery_text.
+        return _normalize_recovery_text(value)
     if isinstance(value, list):
         return [_normalize(item, conversations) for item in value]
     if isinstance(value, dict):
@@ -110,7 +112,14 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
         # owner decision 326: no Python parity cycle); it is excluded
         # from the compared form and pinned per edition in the identity
         # group instead.
-        return {str(key): ("<TOKEN>" if key == "token" else 0 if key in ("created_at", "captured_at", "until", "expires", "created")
+        return {str(key): ("<TOKEN>" if key == "token"
+                          # dead_native_recovery's digest hashes this root's own
+                          # record (#3000); its keys, note and command shape are
+                          # still compared. A plain record_sha256 stays exact:
+                          # the retirement cases assert it against their digest.
+                          else "<RECORD_SHA256>"
+                          if key == "expected_record_sha256" and _record_sha256_shaped(item)
+                          else 0 if key in ("created_at", "captured_at", "until", "expires", "created")
                           else "<ET>" if key == "until_et"
                           else "<PROCESS_IDENTITY>" if key == "custom_process_identity"
                           # Each edition's fixture runs its own harness process: only its
