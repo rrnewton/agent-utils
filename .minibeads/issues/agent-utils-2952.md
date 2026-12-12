@@ -1,6 +1,6 @@
 ---
 title: 'launcher-cargo-fallback-refusal: Rust launcher finds cargo after PATH stripping and runs it with an empty rustc (rc 3) instead of a named 127'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -44,3 +44,5 @@ semantics stay as they are.
   rustc when no build-affecting override is set; an override with a broken
   rustc refuses 127 before cargo.
 - Probe (75 cold), no-build (127), and ensure-only semantics are unchanged.
+
+Verified on main: code landed in 99695c75d; resolver source-pin tests 30 pass.
