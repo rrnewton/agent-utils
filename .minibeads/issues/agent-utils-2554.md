@@ -24,7 +24,7 @@ A fresh pane can fail readiness with "looked idle but not for 2 consecutive chec
 
 Unassigned.
 
-[spacecraft-preview] Closed: both editions let a started confirmation
-streak finish after the deadline. A not-ready reading then ends it, so at
-most one poll is added. The exact fresh-pane shape was red first; Python
-runner 41 passed and Rust runner 13 passed.
+[spacecraft-preview] Closed: both editions give a pane with no
+rendered output a bounded five-second startup window, and let a started
+confirmation streak finish. A rendered busy pane keeps the caller timeout;
+empty forever refuses. Python runner 43 passed and Rust runner 13 passed.

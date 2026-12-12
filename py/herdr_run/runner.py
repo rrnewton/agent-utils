@@ -257,6 +257,7 @@ def wait_ready(
     monotonic: Callable[[], float] = time.monotonic,
     poll_interval: float = 0.25,
     required_consecutive: int = 2,
+    startup_timeout: float = 5.0,
 ) -> Readiness:
     """Poll until the pane is ready, or raise :class:`PaneBusy`.
 
@@ -265,19 +266,29 @@ def wait_ready(
     yet moved the foreground process group, so a single sample can catch a busy pane looking idle.
     """
     _validate_timeout(timeout, "readiness timeout")
-    deadline = monotonic() + max(timeout, 0.0)
+    start = monotonic()
+    deadline = start + max(timeout, 0.0)
+    # #2554: a pane with no rendered output is still starting, even when
+    # its shell already owns the foreground. Give it a bounded startup
+    # window; a rendered pane keeps the caller's timeout exactly.
+    startup_deadline = start + max(timeout, startup_timeout, 0.0)
     consecutive = 0
     readings = 0
     last: Readiness | None = None
+    starting = False
     while True:
         last = assess(client, target.pane_id, config, prompt_tail=prompt_tail)
         readings += 1
-        if last.ready:
+        starting = last.prompt.reason == "pane has no rendered output yet"
+        if last.ready and not starting:
             consecutive += 1
             if consecutive >= required_consecutive:
                 return last
         else:
             consecutive = 0
+        if starting and monotonic() < startup_deadline:
+            sleep(poll_interval)
+            continue
         # The deadline governs how long we WAIT for a busy pane, but it must never cut the
         # confirmation short: with the default `ready_timeout_seconds: 0` a single reading would
         # otherwise be taken and then rejected for not being two, so an idle pane could never be
@@ -290,7 +301,7 @@ def wait_ready(
         sleep(poll_interval)
 
     assert last is not None  # the loop always takes at least one reading
-    if last.ready:
+    if last.ready and not starting:
         # Ran out of time while the pane looked ready but had not yet been ready long enough.
         raise PaneBusy(
             f"pane {target.pane_id} ({target.tab_label}) looked idle but not for "

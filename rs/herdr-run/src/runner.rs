@@ -208,6 +208,7 @@ pub fn wait_ready<A: HerdrApi + ?Sized>(
         timeout,
         Duration::from_millis(250),
         2,
+        Duration::from_secs(5),
     )
 }
 
@@ -219,20 +220,31 @@ fn wait_ready_with<A: HerdrApi + ?Sized>(
     timeout: f64,
     poll_interval: Duration,
     required_consecutive: usize,
+    startup_window: Duration,
 ) -> Result<Readiness> {
-    let deadline = Instant::now().checked_add(seconds_duration(timeout));
+    let start = Instant::now();
+    let deadline = start.checked_add(seconds_duration(timeout));
+    // #2554: no rendered output is still starting; a rendered pane keeps
+    // the caller's timeout exactly.
+    let startup_deadline = start.checked_add(seconds_duration(timeout).max(startup_window));
+    let mut starting = false;
     let mut consecutive = 0;
     let mut readings = 0;
     let last = loop {
         let reading = assess(client, &target.pane_id, config, prompt_tail, 4)?;
         readings += 1;
-        if reading.ready {
+        starting = reading.prompt.reason == "pane has no rendered output yet";
+        if reading.ready && !starting {
             consecutive += 1;
             if consecutive >= required_consecutive {
                 return Ok(reading);
             }
         } else {
             consecutive = 0;
+        }
+        if starting && startup_deadline.is_some_and(|value| Instant::now() < value) {
+            thread::sleep(poll_interval);
+            continue;
         }
         // Never cut a started confirmation streak (#2554); a not-ready
         // reading after the deadline ends it, adding at most one poll.
@@ -244,7 +256,7 @@ fn wait_ready_with<A: HerdrApi + ?Sized>(
         }
         thread::sleep(poll_interval);
     };
-    if last.ready {
+    if last.ready && !starting {
         return Err(HerdrRunError::busy(format!(
             "pane {} ({}) looked idle but not for {required_consecutive} consecutive checks within {}s: {}",
             target.pane_id,
@@ -740,7 +752,7 @@ mod tests {
             })
         }
         fn read(&self, _pane: &str, _source: &str, _lines: Option<usize>) -> Result<String> {
-            Ok(String::new())
+            Ok("$\n".to_owned())
         }
         fn run(&self, _pane: &str, command: &str) -> Result<()> {
             let status = Command::new("bash")
@@ -1058,7 +1070,7 @@ mod tests {
 
     /// #2554: busy on the first reading, then an idle shell with no
     /// rendered output yet.
-    struct FreshApi(std::sync::atomic::AtomicUsize);
+    struct FreshApi(std::sync::atomic::AtomicUsize, bool, bool);
 
     impl HerdrApi for FreshApi {
         fn ensure_server(&self) -> Result<bool> {
@@ -1089,16 +1101,22 @@ mod tests {
             FakeApi.pane_exists(pane)
         }
         fn process_info(&self, pane: &str) -> Result<ProcessInfo> {
-            let first = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let busy = self.1 || self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2;
             Ok(ProcessInfo {
                 pane_id: pane.to_owned(),
                 shell_pid: 7,
-                foreground_pgid: if first { 8 } else { 7 },
+                foreground_pgid: if busy { 8 } else { 7 },
                 foreground: vec![(7, "bash".to_owned(), "bash".to_owned())],
             })
         }
-        fn read(&self, pane: &str, source: &str, lines: Option<usize>) -> Result<String> {
-            FakeApi.read(pane, source, lines)
+        fn read(&self, _pane: &str, _source: &str, _lines: Option<usize>) -> Result<String> {
+            Ok(
+                if self.1 || self.0.load(std::sync::atomic::Ordering::SeqCst) > 2 {
+                    "$\n".to_owned()
+                } else {
+                    String::new()
+                },
+            )
         }
         fn run(&self, pane: &str, command: &str) -> Result<()> {
             FakeApi.run(pane, command)
@@ -1107,7 +1125,7 @@ mod tests {
 
     #[test]
     fn zero_timeout_does_not_cut_a_started_confirmation() {
-        let api = FreshApi(std::sync::atomic::AtomicUsize::new(0));
+        let api = FreshApi(std::sync::atomic::AtomicUsize::new(0), false, false);
         let ready = wait_ready_with(
             &api,
             &Config::default(),
@@ -1116,9 +1134,32 @@ mod tests {
             0.0,
             Duration::ZERO,
             2,
+            Duration::from_secs(5),
         )
         .expect("fresh pane confirms");
         assert!(ready.ready);
+        let rendered_busy = wait_ready_with(
+            &FreshApi(std::sync::atomic::AtomicUsize::new(0), true, false),
+            &Config::default(),
+            &target(),
+            Some("$ "),
+            0.0,
+            Duration::ZERO,
+            2,
+            Duration::from_secs(5),
+        );
+        assert!(rendered_busy.is_err(), "rendered busy keeps zero timeout");
+        let empty = wait_ready_with(
+            &FreshApi(std::sync::atomic::AtomicUsize::new(0), false, true),
+            &Config::default(),
+            &target(),
+            Some("$ "),
+            0.0,
+            Duration::ZERO,
+            2,
+            Duration::ZERO,
+        );
+        assert!(empty.is_err());
     }
 
     #[test]

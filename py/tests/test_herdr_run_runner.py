@@ -417,14 +417,45 @@ def test_zero_timeout_does_not_cut_a_started_confirmation(tmp_path: object) -> N
     target = resolve_target(_client(fake), config, "agent")
     fake.busy_panes.add(target.pane_id)
 
+    sleeps = {"n": 0}
+
     def fake_sleep(_seconds: float) -> None:
-        fake.busy_panes.discard(target.pane_id)
+        sleeps["n"] += 1
+        if sleeps["n"] >= 2:
+            fake.busy_panes.discard(target.pane_id)
+            fake.pane_text = "$\n"
 
     readiness = wait_ready(
         _client(fake), config, target, prompt_tail="$ ", timeout=0.0,
         sleep=fake_sleep, poll_interval=0.0,
     )
     assert readiness.ready is True
+    assert sleeps["n"] >= 2
+
+
+def test_rendered_busy_pane_keeps_the_zero_timeout_refusal(tmp_path: object) -> None:
+    fake = FakeHerdrClient(pane_text="$ sleep 99\n")
+    config = _config(str(tmp_path))
+    target = resolve_target(_client(fake), config, "agent")
+    fake.busy_panes.add(target.pane_id)
+    with pytest.raises(PaneBusy, match="not ready after 0s"):
+        wait_ready(_client(fake), config, target, prompt_tail="$ ", timeout=0.0, poll_interval=0.0)
+
+
+def test_a_pane_that_never_renders_is_bounded(tmp_path: object) -> None:
+    fake = FakeHerdrClient(pane_text="")
+    config = _config(str(tmp_path))
+    target = resolve_target(_client(fake), config, "agent")
+    clock = {"now": 0.0}
+
+    def fake_sleep(_seconds: float) -> None:
+        clock["now"] += 3.0
+
+    with pytest.raises(PaneBusy, match="no rendered output"):
+        wait_ready(
+            _client(fake), config, target, prompt_tail="$ ", timeout=0.0,
+            sleep=fake_sleep, monotonic=lambda: clock["now"], poll_interval=0.0,
+        )
 
 
 @pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -1.0, MAX_TIMEOUT_SECONDS + 1])
