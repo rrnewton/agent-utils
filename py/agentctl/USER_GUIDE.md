@@ -2177,7 +2177,27 @@ kernel proves is an idle shell with an empty composer, past
 `REGISTRY/tab-hygiene.json` (schema `agentctl-tab-hygiene/v1`; a watch
 daemon keeps the same clocks in its own health file). A claimed pane is
 never closed. `restore` runs one such pass at its end, on by default
-(turn it off with `tab_hygiene: false` under `duties`). To schedule it
+(turn it off with `tab_hygiene: false` under `duties`), but hygiene does
+not depend on restore finishing (#2912
+tab-hygiene-after-refused-restore): the watch daemon runs the pass every
+interval whether this boot's restore completed, refused every lane, or
+never ran, so a recreated layout is reordered and its verified orphan
+shells closed under the same proofs — registered panes, foreground jobs,
+unsent input and anything unverifiable stay, and grace clocks from
+another or an unnamed boot, or last actually observed long ago
+(`hygiene_clocks_checked_at` — a pin, a duty off, check only or a failed
+census refreshes the health file without vouching for a clock), restart
+rather than closing a recreated shell at once. Anything a pass cannot
+process is named in `unprocessed_workspaces`, in the watch health file,
+in `tabs --apply` output and in restore's final `tab_hygiene` row alike
+(a dry run, a duty off and an error included): each row names its part
+(`tab_order`, `closes`, `label_sync`, `viewers`, `promotion`, or the
+whole `tab_hygiene` pass), the workspace id (null only when no workspace
+could be named) and the reason, such as no guarded Herdr socket, an
+incomplete census (closes and viewers), a viewer a standalone pass
+suppresses, a pin, or close-time evidence that could not be read — that
+last is unchecked, never a healthy skip, while positively changed
+evidence stays one. To schedule it
 for a registry, opt in per team:
 
 ```

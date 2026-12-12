@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-06 (Dec 6-12)
 
 **agentctl**
+- Tab hygiene no longer depends on restore finishing: the watch daemon reorders a recreated workspace and closes only verified orphan shells after a refused restore, grace clocks from another boot restart, and health.json and `tabs --apply` name anything unprocessed in `unprocessed_workspaces` (#2912 tab-hygiene-after-refused-restore).
 - A message starting with / is now delivered as text unless sent with --raw-slash by a proven sender; the Python edition refuses --raw-slash, which only Rust types, idle-gated and proved by the harness's answer (#2838 agentctl-model-failure-idle).
 - `agentctl services turnover --global-only` moves only the global binary, with `--adopt-unknown-global` as separate consent for a binary reporting no commit (#2997 services-global-only-adopt).
 - `agentctl set-model NAME MODEL --live` changes an idle local Muse pane without restart and updates its record only after Muse's answer and footer prove the switch; unproved harnesses and AgentCloud refuse by name (#2988 agentctl-live-model-change).

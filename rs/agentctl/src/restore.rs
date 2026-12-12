@@ -3148,14 +3148,13 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
                     idle_shell: client
                         .pane_is_idle_shell(&pane_id)
                         .map_err(|error| error.to_string()),
-                    composer_text: match client
+                    composer_text: client
                         .read_screen_with_runtime(&pane_id, &crate::agent::SystemRuntime::default())
-                    {
-                        Ok(screen) => crate::tabs::composer_holds_text(&screen),
-                        Err(_) => true,
-                    },
+                        .map(|screen| crate::tabs::composer_holds_text(&screen))
+                        .map_err(|error| error.to_string()),
                 };
                 crate::tabs::recheck_close_idle_duplicate_pane(&planned, &own, &fresh, &scoped_sole)
+                    .map_err(|refusal| refusal.reason)
             }
             "dead-pane" => {
                 let pane_id = pane.clone().unwrap_or_default();
@@ -5622,13 +5621,13 @@ pub fn restore<A: ManagedApi + ?Sized>(
                             idle_shell: client
                                 .pane_is_idle_shell(&pane.pane_id)
                                 .map_err(|error| error.to_string()),
-                            composer_text: match client.read_screen_with_runtime(
-                                &pane.pane_id,
-                                &crate::agent::SystemRuntime::default(),
-                            ) {
-                                Ok(screen) => crate::tabs::composer_holds_text(&screen),
-                                Err(_) => true,
-                            },
+                            composer_text: client
+                                .read_screen_with_runtime(
+                                    &pane.pane_id,
+                                    &crate::agent::SystemRuntime::default(),
+                                )
+                                .map(|screen| crate::tabs::composer_holds_text(&screen))
+                                .map_err(|error| error.to_string()),
                         };
                         crate::tabs::recheck_close_idle_duplicate_pane(
                             &planned,
@@ -5636,6 +5635,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                             &fresh,
                             &scoped_sole,
                         )
+                        .map_err(|refusal| refusal.reason)
                     };
                     if let Err(reason) = recheck {
                         tidy.push(json!({
@@ -5689,16 +5689,21 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // timer pass continues; a failure is recorded, never a restore
     // failure.
     report["tab_hygiene"] = if options.dry_run {
-        json!({"action": "skipped", "reason": "dry run"})
+        json!({"action": "skipped", "reason": "dry run",
+               "unprocessed_workspaces": [unprocessed_workspace(None, "tab_hygiene", "dry run")]})
     } else if !config.duties.tab_hygiene {
-        json!({"action": "skipped", "reason": "tab_hygiene duty off"})
+        json!({"action": "skipped", "reason": "tab_hygiene duty off",
+               "unprocessed_workspaces": [unprocessed_workspace(
+                   None, "tab_hygiene", "tab_hygiene duty off")]})
     } else {
         // Guarded socket (#1971 nit): only the Herdr serving this
         // restore's binary may have its tabs moved.
         let socket = crate::tab_order::socket_for(&options.herdr_bin);
         match tabs_apply(client, registry, config, host, socket.as_deref()) {
             Ok(applied) => applied,
-            Err(error) => json!({"applied": false, "detail": error.to_string()}),
+            Err(error) => json!({"applied": false, "detail": error.to_string(),
+                "unprocessed_workspaces": [unprocessed_workspace(
+                    None, "tab_hygiene", error.to_string())]}),
         }
     };
     // #1130: a refused slot-owner transfer counts as a named refusal too,
@@ -7468,6 +7473,10 @@ struct Census {
     /// Panes whose `pane get` failed, by pane id (#2878: a viewer pane
     /// among them is unprobed, never proven dead or alive).
     unreadable_panes: Vec<String>,
+    /// The workspace the policy label resolved to, even when the
+    /// verified-claim proof then failed (#2912: an unprocessed
+    /// workspace is named by id, not only in prose).
+    candidate_workspace: Option<String>,
     /// Everything else the planner needs.
     evidence: crate::tabs::Evidence,
     /// The budget cut the probes short.
@@ -7515,6 +7524,7 @@ fn gather_census<A: ManagedApi + ?Sized>(
     }
     let panes = client.panes().map_err(|error| fail(error.to_string()))?;
     let mut own = resolve_own_label(client, registry);
+    let candidate_workspace = own.clone().ok();
     let mut workspaces: Vec<&str> = panes.iter().map(|p| p.workspace_id.as_str()).collect();
     workspaces.sort_unstable();
     workspaces.dedup();
@@ -7715,6 +7725,7 @@ fn gather_census<A: ManagedApi + ?Sized>(
         order_from_socket,
         labels_by_tab,
         unreadable_panes: unreadable.into_iter().map(|(pane, _)| pane).collect(),
+        candidate_workspace,
         evidence: crate::tabs::Evidence {
             own_workspace,
             own_reason,
@@ -7727,25 +7738,63 @@ fn gather_census<A: ManagedApi + ?Sized>(
     })
 }
 
+/// When a recorded state's grace clocks were last actually observed
+/// (#2912): `hygiene_clocks_checked_at`, stamped only by a pass that
+/// gathered the census. A file predating the field falls back to its
+/// `checked_at`; a present-but-null field means no observing pass has
+/// run since the clocks were dropped, so there is no stamp. The
+/// file's own `checked_at` advances on passes that observe nothing
+/// (a pin, a duty off, check only, a failed census), so it must never
+/// vouch for the clocks.
+pub(crate) fn hygiene_clocks_checked_at(state: &Value) -> Option<f64> {
+    match state.get("hygiene_clocks_checked_at") {
+        Some(stamp) => stamp.as_f64(),
+        None => state["checked_at"].as_f64(),
+    }
+}
+
+/// Whether grace clocks observed at `stamp` may still be trusted at
+/// `now` (#2912): observed within [`TAB_HYGIENE_CLOCK_MAX_AGE`], never
+/// in the future, and never without a stamp.
+pub(crate) fn hygiene_clocks_fresh(stamp: Option<f64>, now: f64) -> bool {
+    stamp.is_some_and(|at| now - at <= TAB_HYGIENE_CLOCK_MAX_AGE && at <= now)
+}
+
+/// Drop grace clocks whose last observation is no longer fresh, and
+/// their stamp with them (#2912). Run before an observing pass, so a
+/// clock carried in memory through a long pin or duty-off stretch —
+/// not only one reloaded from disk — restarts its grace instead of
+/// closing on the first pass back.
+fn drop_stale_hygiene_clocks(
+    bare_since: &mut BTreeMap<String, f64>,
+    tab_since: &mut BTreeMap<String, f64>,
+    stamp: &mut Option<f64>,
+    now: f64,
+) {
+    if !hygiene_clocks_fresh(*stamp, now) {
+        bare_since.clear();
+        tab_since.clear();
+        *stamp = None;
+    }
+}
+
 /// Whether a recorded hygiene state may be trusted (#2741): it
-/// belongs to this boot and was checked within
-/// [`TAB_HYGIENE_CLOCK_MAX_AGE`]. The one freshness rule, shared by
-/// the listing ([`recorded_grace_clocks`]) and apply ([`tabs_apply`])
-/// so the two cannot drift.
+/// belongs to a named boot, that boot is this one, and its clocks were
+/// observed within [`TAB_HYGIENE_CLOCK_MAX_AGE`]. An unnamed boot on
+/// either side proves nothing (#2912): two unknowns are not the same
+/// boot. The one freshness rule, shared by the listing
+/// ([`recorded_grace_clocks`]), apply ([`tabs_apply`]) and the watch
+/// so they cannot drift.
 fn hygiene_state_fresh(state: &Value, boot_id: Option<&str>, now: f64) -> bool {
-    state["boot_id"].as_str() == boot_id
-        && state["checked_at"]
-            .as_f64()
-            .is_some_and(|at| now - at <= TAB_HYGIENE_CLOCK_MAX_AGE && at <= now)
+    matches!((state["boot_id"].as_str(), boot_id), (Some(recorded), Some(boot)) if recorded == boot)
+        && hygiene_clocks_fresh(hygiene_clocks_checked_at(state), now)
 }
 
 /// The recorded standalone grace clocks a listing may trust (#2741):
 /// the same freshness rule `tabs_apply` applies — the state belongs to
 /// this boot and was checked within [`TAB_HYGIENE_CLOCK_MAX_AGE`].
-/// Anything else (another boot, stale, unreadable) proves nothing, so
-/// both clocks read as unknown. As in apply, a state with no recorded
-/// boot id read by a host that cannot read its own boot id matches
-/// (neither side names a boot), and only then.
+/// Anything else (another or an unnamed boot, stale, unreadable)
+/// proves nothing, so both clocks read as unknown.
 pub(crate) fn recorded_grace_clocks(
     registry: &Path,
     host: &dyn Host,
@@ -8086,6 +8135,67 @@ fn take_tab_hygiene_lock(registry: &Path) -> Result<Option<agent_queue::fsio::He
     Ok(Some(agent_queue::fsio::HeldLock::unregistered(lock)))
 }
 
+/// One workspace part a hygiene pass could not process (#2912
+/// tab-hygiene-after-refused-restore): `part` is `tab_hygiene` (the
+/// whole pass), `tab_order`, `closes`, `label_sync`, `viewers` or
+/// `promotion`, and
+/// `workspace_id` is null only when no workspace could be named at
+/// all (no policy, a pin, a duty off). A registry has one own
+/// workspace; other registries' workspaces are never this pass's
+/// to process.
+pub(crate) fn unprocessed_workspace(
+    workspace_id: Option<&str>,
+    part: &str,
+    reason: impl Into<String>,
+) -> Value {
+    json!({"workspace_id": workspace_id, "part": part, "reason": reason.into()})
+}
+
+/// What one hygiene pass found and what it left unprocessed (#2912).
+struct HygieneOutcome {
+    findings: Vec<Value>,
+    unprocessed_workspaces: Vec<Value>,
+    /// The pass gathered the census through live reads, so its grace
+    /// clocks were actually observed (#2912). A pin, an unreadable
+    /// registry, a failed census or a snapshotting client observes
+    /// nothing current and must not refresh their stamp.
+    observed: bool,
+}
+
+/// Record one close-time re-check refusal (#2912): positively changed
+/// evidence is a healthy skip, while evidence that could not be read
+/// is unchecked (never `ok`) and named in `unprocessed_workspaces`.
+fn push_recheck_refusal(
+    findings: &mut Vec<Value>,
+    unprocessed: &mut Vec<Value>,
+    own: &str,
+    part: &str,
+    subject: &str,
+    refusal: crate::tabs::RecheckRefusal,
+) {
+    if refusal.unverifiable {
+        findings.push(unchecked(
+            "hygiene",
+            subject,
+            refusal.reason.clone(),
+            Value::Null,
+        ));
+        unprocessed.push(unprocessed_workspace(
+            Some(own),
+            part,
+            format!("{subject}: {}", refusal.reason),
+        ));
+    } else {
+        findings.push(finding(
+            "hygiene",
+            subject,
+            true,
+            format!("skipped, evidence changed ({})", refusal.reason),
+            Value::Null,
+        ));
+    }
+}
+
 /// Run one hygiene pass with the standalone persisted grace clocks and
 /// save them back (#1971): what `agentctl tabs --apply` and the run at
 /// the end of `restore` both do, so a scheduled timer pass and a boot
@@ -8136,6 +8246,8 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
         return Ok(json!({
             "applied": false,
             "skipped": format!("pinned off: {reason}"),
+            "unprocessed_workspaces": [unprocessed_workspace(
+                None, "tab_hygiene", format!("pinned off: {reason}"))],
             "state": registry.join(TAB_HYGIENE_STATE_FILE),
         }));
     }
@@ -8143,6 +8255,8 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
         return Ok(json!({
             "applied": false,
             "skipped": "another tab-hygiene pass holds the lock",
+            "unprocessed_workspaces": [unprocessed_workspace(
+                None, "tab_hygiene", "another tab-hygiene pass holds the lock")],
             "state": registry.join(TAB_HYGIENE_STATE_FILE),
         }));
     };
@@ -8155,11 +8269,18 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
         .as_ref()
         .is_some_and(|state| hygiene_state_fresh(state, boot_id.as_deref(), host.now()));
     let clocks_reset = !clocks_fresh && (!bare_since.is_empty() || !tab_since.is_empty());
+    // The stamp only an observing pass may advance (#2912): a failed
+    // census below rewrites this state, and its `checked_at` must not
+    // launder clocks nobody observed.
+    let mut clocks_stamp = previous
+        .as_ref()
+        .filter(|_| clocks_fresh)
+        .and_then(hygiene_clocks_checked_at);
     if !clocks_fresh {
         bare_since.clear();
         tab_since.clear();
     }
-    let findings = hygiene_pass(
+    let outcome = hygiene_pass(
         client,
         registry,
         config,
@@ -8171,9 +8292,13 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
         true,
         seams,
     );
+    if outcome.observed {
+        clocks_stamp = Some(host.now());
+    }
     let state = json!({
         "schema": "agentctl-tab-hygiene/v1",
         "checked_at": host.now(),
+        "hygiene_clocks_checked_at": clocks_stamp,
         "boot_id": boot_id,
         "bare_shell_since": bare_since,
         "orphan_tab_since": tab_since,
@@ -8183,7 +8308,8 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
     Ok(json!({
         "applied": true,
         "clocks_reset": clocks_reset,
-        "findings": findings,
+        "findings": outcome.findings,
+        "unprocessed_workspaces": outcome.unprocessed_workspaces,
         "closed_bare_shells": state["closed_bare_shells"],
         "state": registry.join(TAB_HYGIENE_STATE_FILE),
     }))
@@ -8192,7 +8318,12 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
 /// One hygiene pass, inside the registry's own workspace only (#2807):
 /// canonical tab order, label sync, closing unclaimed bare shells idle
 /// past the grace period, closing proven orphan tabs, and healing
-/// headless viewers. Returns findings; every close is logged with pane,
+/// headless viewers. It owes nothing to restore completion (#2912
+/// tab-hygiene-after-refused-restore): the watch runs it every pass
+/// whether this boot's restore completed, refused every lane, or
+/// never ran, and every part it cannot process is named in
+/// `unprocessed_workspaces` with its reason instead of skipped
+/// silently. Returns findings; every close is logged with pane,
 /// tab, cwd, and why. Nothing closes while the census is incomplete or
 /// through a client that snapshots reads, and every action is re-checked
 /// from fresh reads right before it runs. Duplicates of our agents in
@@ -8218,41 +8349,66 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     socket: Option<&Path>,
     suppress_viewers: bool,
     seams: &HygieneSeams<'_>,
-) -> Vec<Value> {
+) -> HygieneOutcome {
     // Pinned off (#2878): the keeper keeps its other duties and this
     // pass only reports. Read per pass, so a pin written while the
     // watch runs takes effect on the next pass without a restart.
     if let Some(reason) = crate::tab_gardening::pin_reason(registry) {
-        return vec![finding(
-            "hygiene",
-            "tab-hygiene.pin",
-            true,
-            format!("pinned off ({reason}); hygiene pass is report-only"),
-            Value::Null,
-        )];
+        return HygieneOutcome {
+            findings: vec![finding(
+                "hygiene",
+                "tab-hygiene.pin",
+                true,
+                format!("pinned off ({reason}); hygiene pass is report-only"),
+                Value::Null,
+            )],
+            unprocessed_workspaces: vec![unprocessed_workspace(
+                None,
+                "tab_hygiene",
+                format!("pinned off: {reason}"),
+            )],
+            observed: false,
+        };
     }
     let mut findings = Vec::new();
+    let mut unprocessed: Vec<Value> = Vec::new();
     let manager = match crate::subagents::ManagedAgents::new(client, registry) {
         Ok(manager) => manager,
         Err(error) => {
-            return vec![finding(
-                "hygiene",
-                "registry",
-                false,
-                error.to_string(),
-                Value::Null,
-            )];
+            return HygieneOutcome {
+                findings: vec![finding(
+                    "hygiene",
+                    "registry",
+                    false,
+                    error.to_string(),
+                    Value::Null,
+                )],
+                unprocessed_workspaces: vec![unprocessed_workspace(
+                    None,
+                    "tab_hygiene",
+                    format!("registry unreadable: {error}"),
+                )],
+                observed: false,
+            };
         }
     };
     let census = match gather_census(client, &manager, registry, config, socket, seams) {
         Ok(census) => census,
         Err(error) => {
-            return vec![unchecked(
-                "hygiene",
-                "census",
-                error.to_string(),
-                Value::Null,
-            )];
+            return HygieneOutcome {
+                findings: vec![unchecked(
+                    "hygiene",
+                    "census",
+                    error.to_string(),
+                    Value::Null,
+                )],
+                unprocessed_workspaces: vec![unprocessed_workspace(
+                    None,
+                    "tab_hygiene",
+                    format!("census failed: {error}"),
+                )],
+                observed: false,
+            };
         }
     };
     let own = census.evidence.own_workspace.clone();
@@ -8263,6 +8419,11 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             reason == NO_WORKSPACE_POLICY,
             format!("{reason}; no hygiene actions"),
             Value::Null,
+        ));
+        unprocessed.push(unprocessed_workspace(
+            census.candidate_workspace.as_deref(),
+            "tab_hygiene",
+            reason.clone(),
         ));
     }
     if !census.evidence.incomplete.is_empty() {
@@ -8276,6 +8437,21 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             ),
             Value::Null,
         ));
+        if let Some(own) = own.as_deref() {
+            // The planner withholds viewer healing on an incomplete
+            // census too (#2807 S3), so both parts are named (#2912),
+            // not closes alone.
+            for part in ["closes", "viewers"] {
+                unprocessed.push(unprocessed_workspace(
+                    Some(own),
+                    part,
+                    format!(
+                        "census incomplete ({})",
+                        census.evidence.incomplete.join("; ")
+                    ),
+                ));
+            }
+        }
     }
     let snapshotting = client.snapshots_reads();
     if snapshotting {
@@ -8286,31 +8462,79 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             "refusing closes through a client that snapshots reads",
             Value::Null,
         ));
+        if let Some(own) = own.as_deref() {
+            unprocessed.push(unprocessed_workspace(
+                Some(own),
+                "closes",
+                "refusing closes through a client that snapshots reads",
+            ));
+        }
     }
     let closes_allowed = config.close_bare_shells && !snapshotting;
     let order_keys = census_order_keys(&census, &manager, config);
     let (claimed, viewer_tabs) = claimed_and_viewer_tabs(&census, &order_keys, own.as_deref());
     // Canonical tab order, in the own workspace only, through the guarded
     // Herdr socket when the caller's Herdr binary is the one serving it.
-    if let (Some(socket), Some(own)) = (socket, own.as_deref()) {
-        if let Ok(order) = crate::tab_order::list_tabs(socket, own) {
-            let labels = client.tab_labels(own).unwrap_or_default();
-            let entries = ranked_entries(&order, &claimed, &viewer_tabs, &labels, &order_keys);
-            let desired = crate::tab_order::canonical_tabs(&entries);
-            let mut current = order;
-            for (index, tab) in desired.iter().enumerate() {
-                if current.get(index) != Some(tab)
-                    && crate::tab_order::move_tab(socket, tab, index).is_ok()
-                {
-                    current.remove(
-                        current
-                            .iter()
-                            .position(|candidate| candidate == tab)
-                            .unwrap(),
-                    );
-                    current.insert(index, tab.clone());
+    // Every way it cannot run is reported (#2912): no socket, an
+    // unreadable order or tab listing, or a refused move never reads
+    // as a reconciled workspace.
+    if let Some(own) = own.as_deref() {
+        let mut order_unprocessed = |reason: String, failed: bool| {
+            findings.push(if failed {
+                finding("hygiene", "tab-order", false, reason.clone(), Value::Null)
+            } else {
+                unchecked("hygiene", "tab-order", reason.clone(), Value::Null)
+            });
+            unprocessed.push(unprocessed_workspace(Some(own), "tab_order", reason));
+        };
+        match socket {
+            None => order_unprocessed(
+                "no guarded Herdr socket for this Herdr binary; tab order not reconciled"
+                    .to_owned(),
+                false,
+            ),
+            Some(socket) => match crate::tab_order::list_tabs(socket, own) {
+                Err(error) => {
+                    order_unprocessed(format!("shown tab order unreadable: {error}"), false)
                 }
-            }
+                Ok(order) => match client.tab_labels(own) {
+                    Err(error) => {
+                        order_unprocessed(format!("tab listing unreadable: {error}"), false)
+                    }
+                    Ok(labels) => {
+                        let entries =
+                            ranked_entries(&order, &claimed, &viewer_tabs, &labels, &order_keys);
+                        let desired = crate::tab_order::canonical_tabs(&entries);
+                        let mut current = order;
+                        let mut refused: Vec<String> = Vec::new();
+                        for (index, tab) in desired.iter().enumerate() {
+                            if current.get(index) == Some(tab) {
+                                continue;
+                            }
+                            match crate::tab_order::move_tab(socket, tab, index) {
+                                Ok(()) => {
+                                    current.remove(
+                                        current
+                                            .iter()
+                                            .position(|candidate| candidate == tab)
+                                            .unwrap(),
+                                    );
+                                    current.insert(index, tab.clone());
+                                }
+                                Err(error) => {
+                                    refused.push(format!("move {tab} to {index}: {error}"));
+                                }
+                            }
+                        }
+                        if !refused.is_empty() {
+                            order_unprocessed(
+                                format!("tab moves refused ({})", refused.join("; ")),
+                                true,
+                            );
+                        }
+                    }
+                },
+            },
         }
     }
     let now = host.now();
@@ -8413,21 +8637,40 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
         config.bare_shell_grace_seconds as f64,
         &census.evidence,
     );
-    let skipped = |subject: &str, reason: String| {
-        finding(
-            "hygiene",
-            subject,
-            true,
-            format!("skipped, evidence changed ({reason})"),
-            Value::Null,
-        )
-    };
+    // A configured-off close switch is a choice, not a failure, but a
+    // planned close it holds is still unprocessed (#2912).
+    if !config.close_bare_shells
+        && actions.iter().any(|action| {
+            matches!(
+                action,
+                crate::tabs::TabAction::ClosePane { .. } | crate::tabs::TabAction::CloseTab { .. }
+            )
+        })
+    {
+        if let Some(own) = own.as_deref() {
+            unprocessed.push(unprocessed_workspace(
+                Some(own),
+                "closes",
+                "close_bare_shells off",
+            ));
+        }
+    }
     for action in actions {
         (seams.before_act)(&action);
         // A promotion is a record write with no Herdr action: it needs no
         // own workspace (as before #2807). Every Herdr action does.
         if let crate::tabs::TabAction::Promote { agent } = &action {
-            let _ = manager.promote_launch_failed(agent);
+            if let Err(error) = manager.promote_launch_failed(agent) {
+                let reason = format!("promote {agent} failed: {error}");
+                findings.push(finding(
+                    "hygiene",
+                    agent,
+                    false,
+                    reason.clone(),
+                    Value::Null,
+                ));
+                unprocessed.push(unprocessed_workspace(own.as_deref(), "promotion", reason));
+            }
             continue;
         }
         let Some(own) = own.as_deref() else {
@@ -8471,24 +8714,42 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                     idle_shell: client
                         .pane_is_idle_shell(&pane_id)
                         .map_err(|error| error.to_string()),
-                    composer_text: match client
+                    composer_text: client
                         .read_screen_with_runtime(&pane_id, &crate::agent::SystemRuntime::default())
-                    {
-                        Ok(screen) => crate::tabs::composer_holds_text(&screen),
-                        Err(_) => true,
-                    },
+                        .map(|screen| crate::tabs::composer_holds_text(&screen))
+                        .map_err(|error| error.to_string()),
                 };
-                if let Err(reason) = crate::tabs::recheck_close_pane(planned, own, &fresh) {
-                    findings.push(skipped(&pane_id, reason));
+                if let Err(refusal) = crate::tabs::recheck_close_pane(planned, own, &fresh) {
+                    push_recheck_refusal(
+                        &mut findings,
+                        &mut unprocessed,
+                        own,
+                        "closes",
+                        &pane_id,
+                        refusal,
+                    );
                     continue;
                 }
-                if client.close_pane(&pane_id).is_ok() {
-                    closed.push(json!({
-                        "pane_id": pane_id, "tab_id": tab_id,
-                        "cwd": info.as_ref().ok().map(|info| info.cwd.clone()),
-                        "why": why, "closed_at": now,
-                    }));
-                    bare_since.remove(&pane_id);
+                match client.close_pane(&pane_id) {
+                    Ok(()) => {
+                        closed.push(json!({
+                            "pane_id": pane_id, "tab_id": tab_id,
+                            "cwd": info.as_ref().ok().map(|info| info.cwd.clone()),
+                            "why": why, "closed_at": now,
+                        }));
+                        bare_since.remove(&pane_id);
+                    }
+                    Err(error) => {
+                        let reason = format!("close pane {pane_id} failed: {error}");
+                        findings.push(finding(
+                            "hygiene",
+                            &pane_id,
+                            false,
+                            reason.clone(),
+                            Value::Null,
+                        ));
+                        unprocessed.push(unprocessed_workspace(Some(own), "closes", reason));
+                    }
                 }
             }
             crate::tabs::TabAction::CloseTab { tab_id, why } => {
@@ -8511,13 +8772,33 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                     scoped_panes: scoped,
                     report: client.tab_info(&tab_id).map_err(|error| error.to_string()),
                 };
-                if let Err(reason) = crate::tabs::recheck_close_tab(&tab_id, own, &fresh) {
-                    findings.push(skipped(&tab_id, reason));
+                if let Err(refusal) = crate::tabs::recheck_close_tab(&tab_id, own, &fresh) {
+                    push_recheck_refusal(
+                        &mut findings,
+                        &mut unprocessed,
+                        own,
+                        "closes",
+                        &tab_id,
+                        refusal,
+                    );
                     continue;
                 }
-                if client.close_tab(&tab_id).is_ok() {
-                    closed.push(json!({"tab_id": tab_id, "why": why, "closed_at": now}));
-                    tab_since.remove(&tab_id);
+                match client.close_tab(&tab_id) {
+                    Ok(()) => {
+                        closed.push(json!({"tab_id": tab_id, "why": why, "closed_at": now}));
+                        tab_since.remove(&tab_id);
+                    }
+                    Err(error) => {
+                        let reason = format!("close tab {tab_id} failed: {error}");
+                        findings.push(finding(
+                            "hygiene",
+                            &tab_id,
+                            false,
+                            reason.clone(),
+                            Value::Null,
+                        ));
+                        unprocessed.push(unprocessed_workspace(Some(own), "closes", reason));
+                    }
                 }
             }
             crate::tabs::TabAction::RenameTab { tab_id, to } => {
@@ -8529,7 +8810,9 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                     .map(|fact| fact.pane_id.as_str())
                     .collect();
                 let refused = match reload_seats(client, &manager, registry, None) {
-                    Err(error) => Some(format!("registry reload failed: {error}")),
+                    Err(error) => Some(crate::tabs::RecheckRefusal::unverifiable(format!(
+                        "registry reload failed: {error}"
+                    ))),
                     Ok((seats, viewers)) => seats
                         .iter()
                         .filter(|seat| seat.agent != to)
@@ -8540,21 +8823,45 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                                     .as_deref()
                                     .is_some_and(|pane| tab_panes.contains(&pane))
                         })
-                        .map(|seat| format!("record {} names the tab", seat.agent))
+                        .map(|seat| {
+                            crate::tabs::RecheckRefusal::changed(format!(
+                                "record {} names the tab",
+                                seat.agent
+                            ))
+                        })
                         .or_else(|| {
                             viewers
                                 .iter()
                                 .find(|(name, tab)| *name != to && *tab == tab_id)
                                 .map(|(name, _)| {
-                                    format!("record {name} names the tab as its viewer")
+                                    crate::tabs::RecheckRefusal::changed(format!(
+                                        "record {name} names the tab as its viewer"
+                                    ))
                                 })
                         }),
                 };
-                if let Some(reason) = refused {
-                    findings.push(skipped(&tab_id, reason));
+                if let Some(refusal) = refused {
+                    push_recheck_refusal(
+                        &mut findings,
+                        &mut unprocessed,
+                        own,
+                        "label_sync",
+                        &tab_id,
+                        refusal,
+                    );
                     continue;
                 }
-                let _ = client.rename_tab(&tab_id, &to);
+                if let Err(error) = client.rename_tab(&tab_id, &to) {
+                    let reason = format!("rename tab {tab_id} to {to} failed: {error}");
+                    findings.push(finding(
+                        "hygiene",
+                        &tab_id,
+                        false,
+                        reason.clone(),
+                        Value::Null,
+                    ));
+                    unprocessed.push(unprocessed_workspace(Some(own), "label_sync", reason));
+                }
             }
             crate::tabs::TabAction::Promote { .. } => {}
             crate::tabs::TabAction::CreateViewer {
@@ -8567,6 +8874,13 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                 // may close only inside the own workspace, never through a
                 // snapshotting client.
                 if suppress_viewers {
+                    unprocessed.push(unprocessed_workspace(
+                        Some(own),
+                        "viewers",
+                        format!(
+                            "viewer for {agent} suppressed in a standalone pass (the watch heals it)"
+                        ),
+                    ));
                     continue;
                 }
                 let recorded_inside = agent_facts
@@ -8578,15 +8892,29 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                             .tab_info(tab)
                             .is_ok_and(|info| info.workspace_id.as_deref() == Some(own))
                     });
-                let _ = manager.ensure_headless_viewer_with_close(
+                if let Err(error) = manager.ensure_headless_viewer_with_close(
                     &agent,
                     &workspace_id,
                     closes_allowed && recorded_inside,
-                );
+                ) {
+                    let reason = format!("viewer for {agent} failed: {error}");
+                    findings.push(finding(
+                        "hygiene",
+                        &agent,
+                        false,
+                        reason.clone(),
+                        Value::Null,
+                    ));
+                    unprocessed.push(unprocessed_workspace(Some(own), "viewers", reason));
+                }
             }
         }
     }
-    findings
+    HygieneOutcome {
+        findings,
+        unprocessed_workspaces: unprocessed,
+        observed: !snapshotting,
+    }
 }
 
 /// Watch the team's boot health until terminated, writing `health.json`.
@@ -8607,18 +8935,28 @@ pub fn watch<A: ManagedApi + ?Sized>(
         .and_then(read_report)
         .and_then(|previous| serde_json::from_value(previous["alerted"].clone()).ok())
         .unwrap_or_default();
-    let mut bare_since: BTreeMap<String, f64> = path
-        .as_deref()
-        .and_then(read_report)
+    // Grace clocks obey the standalone pass's freshness rule (#2912):
+    // Herdr recreates shells under the same pane ids after a restart,
+    // so another boot's (or a long-stale) clock must never close a
+    // recreated shell on the first pass. The clocks carry their own
+    // observation stamp: health's `checked_at` and `boot_id` refresh
+    // on every pass, including a pin, a duty off, check only and a
+    // failed census, and none of those may launder a clock nobody
+    // observed.
+    let fresh_clocks = path.as_deref().and_then(read_report).filter(|previous| {
+        hygiene_state_fresh(previous, host.boot_id().ok().as_deref(), host.now())
+    });
+    let mut bare_since: BTreeMap<String, f64> = fresh_clocks
+        .as_ref()
         .and_then(|previous| serde_json::from_value(previous["bare_shell_since"].clone()).ok())
         .unwrap_or_default();
     // #1918: orphan-tab first-seen clock, persisted like bare_shell_since
     // so the grace survives a watch restart. Absent in older health files.
-    let mut tab_since: BTreeMap<String, f64> = path
-        .as_deref()
-        .and_then(read_report)
+    let mut tab_since: BTreeMap<String, f64> = fresh_clocks
+        .as_ref()
         .and_then(|previous| serde_json::from_value(previous["orphan_tab_since"].clone()).ok())
         .unwrap_or_default();
+    let mut clocks_stamp = fresh_clocks.as_ref().and_then(hygiene_clocks_checked_at);
     let mut timer_repaired_at: BTreeMap<String, f64> = path
         .as_deref()
         .and_then(read_report)
@@ -8661,9 +8999,29 @@ pub fn watch<A: ManagedApi + ?Sized>(
         // Workspace hygiene and canonical tab order:
         // close unclaimed bare shells idle past the grace period, and keep
         // managed workspaces' tabs in canonical order. Best-effort; a
-        // failure is a finding, never a watch failure.
-        if !pass_options.check_only && config.duties.tab_hygiene {
-            findings.extend(hygiene_pass(
+        // failure is a finding, never a watch failure. It runs whatever
+        // the restore check above found (#2912): a refused or missing
+        // restore is reported beside it, never a reason to leave the
+        // recreated layout unreconciled, and anything it cannot
+        // process is named in the health file.
+        let unprocessed_workspaces = if pass_options.check_only {
+            vec![unprocessed_workspace(None, "tab_hygiene", "check only")]
+        } else if !config.duties.tab_hygiene {
+            vec![unprocessed_workspace(
+                None,
+                "tab_hygiene",
+                "tab_hygiene duty off",
+            )]
+        } else {
+            // In memory too (#2912): clocks last observed before a long
+            // pin stretch restart here, however often health refreshed.
+            drop_stale_hygiene_clocks(
+                &mut bare_since,
+                &mut tab_since,
+                &mut clocks_stamp,
+                host.now(),
+            );
+            let outcome = hygiene_pass(
                 client,
                 registry,
                 config,
@@ -8674,8 +9032,13 @@ pub fn watch<A: ManagedApi + ?Sized>(
                 socket,
                 false,
                 &HygieneSeams::production(),
-            ));
-        }
+            );
+            if outcome.observed {
+                clocks_stamp = Some(host.now());
+            }
+            findings.extend(outcome.findings);
+            outcome.unprocessed_workspaces
+        };
         ensure_skipped(&mut findings, &config.duties);
         if config.duties.notify && !options.check_only {
             notify_new_duplicates(client, registry, config, host, &findings, &mut alerted);
@@ -8726,6 +9089,7 @@ pub fn watch<A: ManagedApi + ?Sized>(
         let health = json!({
             "schema": "agentctl-watch-health/v1",
             "checked_at": host.now(),
+            "hygiene_clocks_checked_at": clocks_stamp,
             "boot_id": host.boot_id().ok(),
             "duties": config.duties.as_json(),
             "ok": findings.iter().filter(|row| row.get("skipped").is_none()).all(|row| row["ok"] == true),
@@ -8738,6 +9102,7 @@ pub fn watch<A: ManagedApi + ?Sized>(
             "bare_shell_since": bare_since,
             "orphan_tab_since": tab_since,
             "closed_bare_shells": closed_bare_shells,
+            "unprocessed_workspaces": unprocessed_workspaces,
         });
         if let Some(path) = path.as_deref() {
             if let Err(error) = write_report(path, &health) {
@@ -9324,6 +9689,52 @@ mod tests {
         assert_eq!(applied["applied"], false);
         drop(lock);
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn grace_clocks_need_a_named_boot_and_a_recent_observation() {
+        // #2912: two unnamed boots are not the same boot, a refreshed
+        // `checked_at` never vouches for clocks stamped long before it,
+        // and in-memory clocks drop with their stamp once it ages out.
+        let now = 2_000_000_000.0;
+        let state = json!({"boot_id": "boot-a", "checked_at": now,
+                           "hygiene_clocks_checked_at": now - 10.0});
+        assert!(hygiene_state_fresh(&state, Some("boot-a"), now));
+        assert!(!hygiene_state_fresh(&state, Some("boot-b"), now));
+        assert!(!hygiene_state_fresh(&state, None, now));
+        let unnamed = json!({"boot_id": Value::Null, "checked_at": now,
+                             "hygiene_clocks_checked_at": now - 10.0});
+        assert!(!hygiene_state_fresh(&unnamed, None, now));
+        assert!(!hygiene_state_fresh(&unnamed, Some("boot-a"), now));
+        // Health refreshed just now, clocks last observed past the cap.
+        let laundered = json!({"boot_id": "boot-a", "checked_at": now,
+                               "hygiene_clocks_checked_at": now - TAB_HYGIENE_CLOCK_MAX_AGE - 1.0});
+        assert!(!hygiene_state_fresh(&laundered, Some("boot-a"), now));
+        // A file predating the stamp falls back to `checked_at`; a null
+        // stamp is no observation at all.
+        assert!(hygiene_state_fresh(
+            &json!({"boot_id": "boot-a", "checked_at": now - 10.0}),
+            Some("boot-a"),
+            now
+        ));
+        assert!(!hygiene_state_fresh(
+            &json!({"boot_id": "boot-a", "checked_at": now,
+                    "hygiene_clocks_checked_at": Value::Null}),
+            Some("boot-a"),
+            now
+        ));
+        let mut bare = BTreeMap::from([("p".to_owned(), now - 1000.0)]);
+        let mut tabs = BTreeMap::from([("t".to_owned(), now - 1000.0)]);
+        let mut stamp = Some(now - 10.0);
+        drop_stale_hygiene_clocks(&mut bare, &mut tabs, &mut stamp, now);
+        assert_eq!(bare.len(), 1, "a recent observation keeps its clocks");
+        drop_stale_hygiene_clocks(
+            &mut bare,
+            &mut tabs,
+            &mut stamp,
+            now + TAB_HYGIENE_CLOCK_MAX_AGE,
+        );
+        assert!(bare.is_empty() && tabs.is_empty() && stamp.is_none());
     }
 
     struct ListingHost {

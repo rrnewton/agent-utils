@@ -308,6 +308,9 @@ pub enum UnitProbe {
 pub struct HealthFacts {
     /// When the last pass finished (Unix seconds).
     pub checked_at: Option<f64>,
+    /// When the health clocks were last actually observed (#2912);
+    /// `checked_at` alone never vouches for them.
+    pub clocks_checked_at: Option<f64>,
     /// The boot the health file belongs to.
     pub boot_id: Option<String>,
     /// The `tab_hygiene` duty the running keeper loaded.
@@ -449,6 +452,7 @@ fn health_facts(path: Option<&Path>) -> Option<HealthFacts> {
     let clocks = |key: &str| serde_json::from_value(health[key].clone()).unwrap_or_default();
     Some(HealthFacts {
         checked_at: health["checked_at"].as_f64(),
+        clocks_checked_at: crate::restore::hygiene_clocks_checked_at(&health),
         boot_id: health["boot_id"].as_str().map(str::to_owned),
         duty_tab_hygiene: health["duties"]["tab_hygiene"].as_bool(),
         ok: health["ok"].as_bool(),
@@ -1487,10 +1491,10 @@ pub(crate) fn recheck_proposed_closes(dry: &DryRunFacts) -> std::result::Result<
                         pane.terminal_id.clone(),
                     )),
                     idle_shell: Ok(pane.idle_shell),
-                    composer_text: pane.composer_text,
+                    composer_text: Ok(pane.composer_text),
                 };
                 crate::tabs::recheck_close_pane(pane, own, &fresh)
-                    .map_err(|reason| format!("pane {pane_id}: {reason}"))?;
+                    .map_err(|refusal| format!("pane {pane_id}: {}", refusal.reason))?;
             }
             crate::tabs::TabAction::CloseTab { tab_id, why }
                 if why == crate::tabs::ORPHAN_TAB_WHY =>
@@ -1518,7 +1522,7 @@ pub(crate) fn recheck_proposed_closes(dry: &DryRunFacts) -> std::result::Result<
                         .unwrap_or_else(|| Err("no tab report".to_owned())),
                 };
                 crate::tabs::recheck_close_tab(tab_id, own, &fresh)
-                    .map_err(|reason| format!("tab {tab_id}: {reason}"))?;
+                    .map_err(|refusal| format!("tab {tab_id}: {}", refusal.reason))?;
             }
             _ => {}
         }
@@ -1528,8 +1532,10 @@ pub(crate) fn recheck_proposed_closes(dry: &DryRunFacts) -> std::result::Result<
 
 /// The grace clocks a check judges with: the standalone recorded
 /// clocks the listing trusts, merged with the keeper's health clocks
-/// when the health belongs to this boot (a clock from either runner
-/// proves the idle time; the earlier first-seen wins).
+/// when the health belongs to this boot and an observing pass stamped
+/// them recently (#2912: a pin or duty-off stretch refreshes health
+/// without observing a clock). A clock from either runner proves the
+/// idle time; the earlier first-seen wins.
 fn merged_clocks(
     registry: &Path,
     host: &dyn Host,
@@ -1541,7 +1547,7 @@ fn merged_clocks(
             (Some(boot), Some(health_boot)) => boot == health_boot,
             _ => false,
         };
-        if same_boot {
+        if same_boot && crate::restore::hygiene_clocks_fresh(health.clocks_checked_at, host.now()) {
             for (pane, since) in &health.bare_since {
                 bare.entry(pane.clone())
                     .and_modify(|known| *known = known.min(*since))

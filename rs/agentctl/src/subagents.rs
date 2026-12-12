@@ -22659,6 +22659,7 @@ pub(crate) mod tests {
                     extra_tabs: Mutex::new(Vec::new()),
                     scoped_extra: Mutex::new(Vec::new()),
                     snapshotting: AtomicBool::new(false),
+                    fail_create_tab: AtomicBool::new(false),
                 },
                 root,
                 registry_name: "registry",
@@ -23321,6 +23322,8 @@ pub(crate) mod tests {
         pub(crate) scoped_extra: Mutex<Vec<Pane>>,
         /// Whether the client reports that it snapshots reads (#2807).
         pub(crate) snapshotting: AtomicBool,
+        /// Whether creating a tab fails (#2912 viewer healing).
+        pub(crate) fail_create_tab: AtomicBool,
     }
     /// How a read that [`Fake::hold_reads`] holds ends.
     #[derive(Clone)]
@@ -24020,6 +24023,9 @@ pub(crate) mod tests {
             _: &str,
             environment: &[String],
         ) -> AdapterResult<(String, String)> {
+            if self.fail_create_tab.load(Ordering::Relaxed) {
+                return Err(AdapterError::unavailable("tab creation failed"));
+            }
             let allocation = {
                 let mut environments = self.environments.lock().unwrap();
                 environments.push(environment.to_vec());

@@ -210,13 +210,48 @@ impl Evidence {
     }
 }
 
+/// Why a close-time re-check refused (#2912): either the fresh evidence
+/// positively changed (the action is simply no longer wanted), or it
+/// could not be read at all (`unverifiable` — a failed reload or listing,
+/// an unreadable pane or report, a failed idle-shell proof), which a
+/// pass must name as unprocessed instead of reading as healthy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecheckRefusal {
+    /// The reason, in the words reports have always carried.
+    pub reason: String,
+    /// The evidence could not be read, rather than positively changing.
+    pub unverifiable: bool,
+}
+
+impl RecheckRefusal {
+    pub(crate) fn changed(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            unverifiable: false,
+        }
+    }
+
+    pub(crate) fn unverifiable(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            unverifiable: true,
+        }
+    }
+}
+
 /// The record seats and viewer claims that bear on closing tab `tab` as
 /// an orphan: `Ok` when at least one record names `tab` as its seat and
 /// every record naming it, or whose pane Herdr places in it, is
 /// positively gone.
-fn seats_allow_orphan(tab: &str, seats: &[SeatClaim], viewer_tabs: &[&str]) -> Result<(), String> {
+fn seats_allow_orphan(
+    tab: &str,
+    seats: &[SeatClaim],
+    viewer_tabs: &[&str],
+) -> Result<(), RecheckRefusal> {
     if viewer_tabs.contains(&tab) {
-        return Err("a record names this tab as its viewer".to_owned());
+        return Err(RecheckRefusal::changed(
+            "a record names this tab as its viewer",
+        ));
     }
     if let Some(seat) = seats.iter().find(|seat| {
         matches!(
@@ -224,7 +259,10 @@ fn seats_allow_orphan(tab: &str, seats: &[SeatClaim], viewer_tabs: &[&str]) -> R
             Some(PaneFate::Live { tab_id: None } | PaneFate::Unknown)
         )
     }) {
-        return Err(format!("record {}'s pane has no known tab", seat.agent));
+        return Err(RecheckRefusal::unverifiable(format!(
+            "record {}'s pane has no known tab",
+            seat.agent
+        )));
     }
     let mut named = false;
     for seat in seats {
@@ -238,13 +276,20 @@ fn seats_allow_orphan(tab: &str, seats: &[SeatClaim], viewer_tabs: &[&str]) -> R
         }
         named |= names_tab && seat.pane_id.is_some();
         if seat.fate != Some(PaneFate::Gone) {
-            return Err(format!("record {} may still hold this tab", seat.agent));
+            // A pane Herdr places live positively changed the evidence;
+            // no fate at all (no recorded pane to ask about) proves
+            // neither way. Unknown and live-without-a-tab returned above.
+            let reason = format!("record {} may still hold this tab", seat.agent);
+            return Err(match seat.fate {
+                Some(PaneFate::Live { .. }) => RecheckRefusal::changed(reason),
+                _ => RecheckRefusal::unverifiable(reason),
+            });
         }
     }
     if named {
         Ok(())
     } else {
-        Err("no record of ours names this tab".to_owned())
+        Err(RecheckRefusal::changed("no record of ours names this tab"))
     }
 }
 
@@ -254,7 +299,7 @@ fn seats_allow_orphan(tab: &str, seats: &[SeatClaim], viewer_tabs: &[&str]) -> R
 fn report_allows_orphan(
     report: Option<&Result<crate::client::TabInfo, String>>,
     own: &str,
-) -> Result<(), String> {
+) -> Result<(), RecheckRefusal> {
     match report {
         Some(Ok(info))
             if info.pane_count == Some(0)
@@ -263,12 +308,24 @@ fn report_allows_orphan(
         {
             Ok(())
         }
-        Some(Ok(info)) => Err(format!(
-            "Herdr reports pane count {:?}, agent status {:?}, workspace {:?}",
-            info.pane_count, info.agent_status, info.workspace_id
-        )),
-        Some(Err(error)) => Err(format!("tab report unreadable: {error}")),
-        None => Err("no tab report".to_owned()),
+        Some(Ok(info)) => {
+            let reason = format!(
+                "Herdr reports pane count {:?}, agent status {:?}, workspace {:?}",
+                info.pane_count, info.agent_status, info.workspace_id
+            );
+            // A missing field is unread evidence, not a changed tab.
+            Err(
+                if info.pane_count.is_none() || info.workspace_id.is_none() {
+                    RecheckRefusal::unverifiable(reason)
+                } else {
+                    RecheckRefusal::changed(reason)
+                },
+            )
+        }
+        Some(Err(error)) => Err(RecheckRefusal::unverifiable(format!(
+            "tab report unreadable: {error}"
+        ))),
+        None => Err(RecheckRefusal::unverifiable("no tab report")),
     }
 }
 
@@ -305,8 +362,8 @@ pub fn orphan_proof(
         .iter()
         .filter_map(|agent| agent.viewer_tab_id.as_deref())
         .collect();
-    seats_allow_orphan(tab, &evidence.seats, &viewer_tabs)?;
-    report_allows_orphan(evidence.tab_reports.get(tab), own)
+    seats_allow_orphan(tab, &evidence.seats, &viewer_tabs).map_err(|refusal| refusal.reason)?;
+    report_allows_orphan(evidence.tab_reports.get(tab), own).map_err(|refusal| refusal.reason)
 }
 
 /// Fresh reads for one orphan close a pass chose, taken just before it.
@@ -329,20 +386,31 @@ pub struct FreshTab {
 /// # Errors
 ///
 /// The reason the close must be skipped.
-pub fn recheck_close_tab(tab: &str, own: &str, fresh: &FreshTab) -> Result<(), String> {
-    let (seats, viewer_tabs) = fresh
-        .seats
-        .as_ref()
-        .map_err(|error| format!("registry reload failed: {error}"))?;
+pub fn recheck_close_tab(tab: &str, own: &str, fresh: &FreshTab) -> Result<(), RecheckRefusal> {
+    let (seats, viewer_tabs) = fresh.seats.as_ref().map_err(|error| {
+        RecheckRefusal::unverifiable(format!("registry reload failed: {error}"))
+    })?;
     match &fresh.listed {
         Ok(listed) if listed.contains(tab) => {}
-        Ok(_) => return Err("the tab left the workspace's tab listing".to_owned()),
-        Err(error) => return Err(format!("tab listing unreadable: {error}")),
+        Ok(_) => {
+            return Err(RecheckRefusal::changed(
+                "the tab left the workspace's tab listing",
+            ))
+        }
+        Err(error) => {
+            return Err(RecheckRefusal::unverifiable(format!(
+                "tab listing unreadable: {error}"
+            )))
+        }
     }
     match &fresh.scoped_panes {
         Ok(panes) if !panes.iter().any(|pane| pane.tab_id == tab) => {}
-        Ok(_) => return Err("a pane appeared in the tab".to_owned()),
-        Err(error) => return Err(format!("workspace pane listing unreadable: {error}")),
+        Ok(_) => return Err(RecheckRefusal::changed("a pane appeared in the tab")),
+        Err(error) => {
+            return Err(RecheckRefusal::unverifiable(format!(
+                "workspace pane listing unreadable: {error}"
+            )))
+        }
     }
     let viewer_tabs: Vec<&str> = viewer_tabs.iter().map(String::as_str).collect();
     seats_allow_orphan(tab, seats, &viewer_tabs)?;
@@ -359,8 +427,9 @@ pub struct FreshPane {
     pub located: Result<(String, Option<String>, Option<String>), String>,
     /// The kernel idle-shell proof, or why it failed.
     pub idle_shell: Result<bool, String>,
-    /// Whether the composer holds text; an unreadable screen counts as text.
-    pub composer_text: bool,
+    /// Whether the composer holds text, or why the screen was unreadable
+    /// (which still refuses the close, as unverifiable rather than text).
+    pub composer_text: Result<bool, String>,
 }
 
 /// The close-time re-check of an idle-duplicate close (#2882): the
@@ -378,13 +447,19 @@ pub fn recheck_close_idle_duplicate_pane(
     own: &str,
     fresh: &FreshPane,
     scoped_sole_pane: &Result<bool, String>,
-) -> Result<(), String> {
+) -> Result<(), RecheckRefusal> {
     match scoped_sole_pane {
         Ok(true) => {}
         Ok(false) => {
-            return Err("the pane is no longer its tab's only pane in the workspace".to_owned())
+            return Err(RecheckRefusal::changed(
+                "the pane is no longer its tab's only pane in the workspace",
+            ))
         }
-        Err(error) => return Err(format!("workspace pane listing unreadable: {error}")),
+        Err(error) => {
+            return Err(RecheckRefusal::unverifiable(format!(
+                "workspace pane listing unreadable: {error}"
+            )))
+        }
     }
     recheck_close_pane(planned, own, fresh)
 }
@@ -397,33 +472,75 @@ pub fn recheck_close_idle_duplicate_pane(
 /// # Errors
 ///
 /// The reason the close must be skipped.
-pub fn recheck_close_pane(planned: &PaneFacts, own: &str, fresh: &FreshPane) -> Result<(), String> {
+pub fn recheck_close_pane(
+    planned: &PaneFacts,
+    own: &str,
+    fresh: &FreshPane,
+) -> Result<(), RecheckRefusal> {
     match &fresh.claimed {
         Ok(false) => {}
-        Ok(true) => return Err("a record now names the pane".to_owned()),
-        Err(error) => return Err(format!("registry reload failed: {error}")),
+        Ok(true) => return Err(RecheckRefusal::changed("a record now names the pane")),
+        Err(error) => {
+            return Err(RecheckRefusal::unverifiable(format!(
+                "registry reload failed: {error}"
+            )))
+        }
     }
     match &fresh.located {
         Ok((workspace, tab, terminal)) => {
             if workspace != own {
-                return Err(format!("the pane moved to workspace {workspace}"));
+                return Err(RecheckRefusal::changed(format!(
+                    "the pane moved to workspace {workspace}"
+                )));
             }
-            if tab.as_deref() != Some(planned.tab_id.as_str()) {
-                return Err("the pane moved to another tab".to_owned());
+            match tab.as_deref() {
+                None => {
+                    return Err(RecheckRefusal::unverifiable(
+                        "the pane listing names no tab",
+                    ))
+                }
+                Some(tab) if tab != planned.tab_id => {
+                    return Err(RecheckRefusal::changed("the pane moved to another tab"))
+                }
+                Some(_) => {}
             }
-            if planned.terminal_id.is_some() && terminal != &planned.terminal_id {
-                return Err("the pane holds another terminal".to_owned());
+            if planned.terminal_id.is_some() {
+                match terminal {
+                    None => {
+                        return Err(RecheckRefusal::unverifiable(
+                            "the pane listing names no terminal",
+                        ))
+                    }
+                    Some(_) if terminal != &planned.terminal_id => {
+                        return Err(RecheckRefusal::changed("the pane holds another terminal"))
+                    }
+                    Some(_) => {}
+                }
             }
         }
-        Err(error) => return Err(format!("pane unreadable: {error}")),
+        Err(error) => {
+            return Err(RecheckRefusal::unverifiable(format!(
+                "pane unreadable: {error}"
+            )))
+        }
     }
     match &fresh.idle_shell {
         Ok(true) => {}
-        Ok(false) => return Err("a process started in the pane".to_owned()),
-        Err(error) => return Err(format!("idle-shell proof failed: {error}")),
+        Ok(false) => return Err(RecheckRefusal::changed("a process started in the pane")),
+        Err(error) => {
+            return Err(RecheckRefusal::unverifiable(format!(
+                "idle-shell proof failed: {error}"
+            )))
+        }
     }
-    if fresh.composer_text {
-        return Err("the composer holds text".to_owned());
+    match &fresh.composer_text {
+        Ok(false) => {}
+        Ok(true) => return Err(RecheckRefusal::changed("the composer holds text")),
+        Err(error) => {
+            return Err(RecheckRefusal::unverifiable(format!(
+                "composer screen unreadable: {error}"
+            )))
+        }
     }
     Ok(())
 }
@@ -630,7 +747,7 @@ pub fn classify_dead_named_tab(tab: &DeadNamedTabFacts, own: &str) -> DeadNamedC
             }
             match report_allows_orphan(tab.tab_report.as_ref(), own) {
                 Ok(()) => DeadNamedClass::DeadTab,
-                Err(reason) => DeadNamedClass::Unproven(reason),
+                Err(refusal) => DeadNamedClass::Unproven(refusal.reason),
             }
         }
         [pane] => {
@@ -825,7 +942,7 @@ pub fn recheck_close_dead_named_tab(
     }
     let viewer_tabs: Vec<&str> = viewer_tabs.iter().map(String::as_str).collect();
     seats_allow_dead_named(tab, seats, &viewer_tabs, restoring)?;
-    report_allows_orphan(Some(&fresh.report), own)
+    report_allows_orphan(Some(&fresh.report), own).map_err(|refusal| refusal.reason)
 }
 
 /// A duplicate of one of our agents outside the own workspace: reported,
@@ -2440,46 +2557,107 @@ mod tests {
     #[test]
     fn close_time_rechecks_refuse_any_changed_evidence() {
         // #2807 §5.E: a target whose evidence changed between plan and act
-        // is skipped; fresh reads that still hold let it close.
+        // is skipped; fresh reads that still hold let it close. #2912:
+        // evidence that could not be read at all (a failed reload or
+        // listing, an unreadable pane, screen or report, a failed
+        // idle-shell proof, a pane with no known fate) is `unverifiable`,
+        // never folded into the healthy changed-evidence skip.
         let planned = pane("w1:p4", "w1:t4", "w1", "scratch", true, false);
         let good = FreshPane {
             claimed: Ok(false),
             located: Ok(("w1".into(), Some("w1:t4".into()), None)),
             idle_shell: Ok(true),
-            composer_text: false,
+            composer_text: Ok(false),
         };
         assert_eq!(recheck_close_pane(&planned, "w1", &good), Ok(()));
-        for bad in [
-            FreshPane {
-                claimed: Ok(true),
-                ..good.clone()
-            },
-            FreshPane {
-                claimed: Err("x".into()),
-                ..good.clone()
-            },
-            FreshPane {
-                located: Ok(("w2".into(), Some("w2:t4".into()), None)),
-                ..good.clone()
-            },
-            FreshPane {
-                located: Ok(("w1".into(), Some("w1:t5".into()), None)),
-                ..good.clone()
-            },
-            FreshPane {
-                located: Err("gone".into()),
-                ..good.clone()
-            },
-            FreshPane {
-                idle_shell: Ok(false),
-                ..good.clone()
-            },
-            FreshPane {
-                composer_text: true,
-                ..good.clone()
-            },
+        for (bad, unverifiable) in [
+            (
+                FreshPane {
+                    claimed: Ok(true),
+                    ..good.clone()
+                },
+                false,
+            ),
+            (
+                FreshPane {
+                    claimed: Err("x".into()),
+                    ..good.clone()
+                },
+                true,
+            ),
+            (
+                FreshPane {
+                    located: Ok(("w2".into(), Some("w2:t4".into()), None)),
+                    ..good.clone()
+                },
+                false,
+            ),
+            (
+                FreshPane {
+                    located: Ok(("w1".into(), Some("w1:t5".into()), None)),
+                    ..good.clone()
+                },
+                false,
+            ),
+            (
+                FreshPane {
+                    located: Ok(("w1".into(), None, None)),
+                    ..good.clone()
+                },
+                true,
+            ),
+            (
+                FreshPane {
+                    located: Err("gone".into()),
+                    ..good.clone()
+                },
+                true,
+            ),
+            (
+                FreshPane {
+                    idle_shell: Ok(false),
+                    ..good.clone()
+                },
+                false,
+            ),
+            (
+                FreshPane {
+                    idle_shell: Err("no kernel proof".into()),
+                    ..good.clone()
+                },
+                true,
+            ),
+            (
+                FreshPane {
+                    composer_text: Ok(true),
+                    ..good.clone()
+                },
+                false,
+            ),
+            (
+                FreshPane {
+                    composer_text: Err("screen gone".into()),
+                    ..good.clone()
+                },
+                true,
+            ),
         ] {
-            assert!(recheck_close_pane(&planned, "w1", &bad).is_err(), "{bad:?}");
+            let refusal = recheck_close_pane(&planned, "w1", &bad).unwrap_err();
+            assert_eq!(refusal.unverifiable, unverifiable, "{bad:?}: {refusal:?}");
+        }
+        let mut with_terminal = planned.clone();
+        with_terminal.terminal_id = Some("term-1".into());
+        for (terminal, unverifiable) in [(None, true), (Some("term-2".into()), false)] {
+            let bad = FreshPane {
+                located: Ok(("w1".into(), Some("w1:t4".into()), terminal)),
+                ..good.clone()
+            };
+            assert_eq!(
+                recheck_close_pane(&with_terminal, "w1", &bad)
+                    .unwrap_err()
+                    .unverifiable,
+                unverifiable
+            );
         }
         let dead = SeatClaim {
             agent: "dead-lane".into(),
@@ -2500,37 +2678,95 @@ mod tests {
             }),
             ..dead.clone()
         };
-        for bad in [
-            FreshTab {
-                seats: Ok((vec![back], Vec::new())),
-                ..tab_ok.clone()
-            },
-            FreshTab {
-                seats: Err("reload".into()),
-                ..tab_ok.clone()
-            },
-            FreshTab {
-                scoped_panes: Ok(vec![crate::client::Pane {
-                    pane_id: "w1:p7".into(),
-                    tab_id: "w1:t9".into(),
-                    workspace_id: "w1".into(),
-                }]),
-                ..tab_ok.clone()
-            },
-            FreshTab {
-                listed: Ok(BTreeSet::new()),
-                ..tab_ok.clone()
-            },
-            FreshTab {
-                report: Ok(report("w1", 1, None)),
-                ..tab_ok.clone()
-            },
-            FreshTab {
-                report: Ok(report("w1", 0, Some("idle"))),
-                ..tab_ok.clone()
-            },
+        let unknown = SeatClaim {
+            fate: Some(PaneFate::Unknown),
+            ..dead
+        };
+        for (bad, unverifiable) in [
+            (
+                FreshTab {
+                    seats: Ok((vec![back], Vec::new())),
+                    ..tab_ok.clone()
+                },
+                false,
+            ),
+            (
+                FreshTab {
+                    seats: Ok((vec![unknown], Vec::new())),
+                    ..tab_ok.clone()
+                },
+                true,
+            ),
+            (
+                FreshTab {
+                    seats: Err("reload".into()),
+                    ..tab_ok.clone()
+                },
+                true,
+            ),
+            (
+                FreshTab {
+                    scoped_panes: Ok(vec![crate::client::Pane {
+                        pane_id: "w1:p7".into(),
+                        tab_id: "w1:t9".into(),
+                        workspace_id: "w1".into(),
+                    }]),
+                    ..tab_ok.clone()
+                },
+                false,
+            ),
+            (
+                FreshTab {
+                    scoped_panes: Err("listing".into()),
+                    ..tab_ok.clone()
+                },
+                true,
+            ),
+            (
+                FreshTab {
+                    listed: Ok(BTreeSet::new()),
+                    ..tab_ok.clone()
+                },
+                false,
+            ),
+            (
+                FreshTab {
+                    listed: Err("listing".into()),
+                    ..tab_ok.clone()
+                },
+                true,
+            ),
+            (
+                FreshTab {
+                    report: Ok(report("w1", 1, None)),
+                    ..tab_ok.clone()
+                },
+                false,
+            ),
+            (
+                FreshTab {
+                    report: Ok(report("w1", 0, Some("idle"))),
+                    ..tab_ok.clone()
+                },
+                false,
+            ),
+            (
+                FreshTab {
+                    report: Ok(crate::client::TabInfo::default()),
+                    ..tab_ok.clone()
+                },
+                true,
+            ),
+            (
+                FreshTab {
+                    report: Err("tab get".into()),
+                    ..tab_ok
+                },
+                true,
+            ),
         ] {
-            assert!(recheck_close_tab("w1:t9", "w1", &bad).is_err(), "{bad:?}");
+            let refusal = recheck_close_tab("w1:t9", "w1", &bad).unwrap_err();
+            assert_eq!(refusal.unverifiable, unverifiable, "{bad:?}: {refusal:?}");
         }
     }
 
@@ -2792,7 +3028,7 @@ mod tests {
             claimed: Ok(false),
             located: Ok(("w1".into(), Some("w1:t2".into()), None)),
             idle_shell: Ok(true),
-            composer_text: false,
+            composer_text: Ok(false),
         };
         assert!(recheck_close_idle_duplicate_pane(&planned, "w1", &idle, &Ok(true)).is_ok());
         assert!(recheck_close_idle_duplicate_pane(&planned, "w1", &idle, &Ok(false)).is_err());

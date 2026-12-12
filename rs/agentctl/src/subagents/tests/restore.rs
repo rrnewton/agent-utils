@@ -7042,6 +7042,714 @@ fn restore_viewer_recreate_closes_only_with_both_hygiene_switches() {
     }
 }
 
+/// The #2912 tab-hygiene-after-refused-restore world: an incomplete
+/// boot report whose coordinator and lanes were all refused before any
+/// `tab_hygiene` step, in a recreated own workspace holding the dead
+/// coordinator's seat, a live registered seat, a record whose claim
+/// cannot be verified, one aged unclaimed idle shell with an empty
+/// composer, an aged foreground job, aged unsent input, and an aged
+/// shell in another workspace. The watch health carries this boot's
+/// grace clocks from an earlier pass. Returns the stale record's pane
+/// and tab.
+fn refused_restore_watch_world() -> (Fixture, ScriptedHost, RestoreConfig, String, String) {
+    let fixture = policy_fixture();
+    fixture
+        .client
+        .allow_close_tab
+        .store(true, Ordering::Relaxed);
+    dead_named(&fixture, "coord");
+    let seat = dead_named(&fixture, "seat");
+    // The seat came back by hand after the refusal; hygiene must keep it.
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .remove(seat.pane_id.as_deref().unwrap());
+    let stale = dead_named(&fixture, "stale");
+    let (stale_pane, stale_tab) = (
+        stale.pane_id.clone().unwrap(),
+        stale.tab_id.clone().unwrap(),
+    );
+    // Neither workspace nor terminal corroborates the stale claim.
+    edit_record(
+        &fixture,
+        "stale",
+        &[
+            ("workspace_id", Some(json!("gone-workspace"))),
+            ("terminal_id", Some(json!("term-gone"))),
+        ],
+    );
+    fixture.client.dead_panes.lock().unwrap().extend([
+        "owned".to_owned(),
+        stale_pane.clone(),
+        "orphan".to_owned(),
+        "draft".to_owned(),
+        "foreign".to_owned(),
+    ]);
+    for (pane, tab, workspace, label) in [
+        ("orphan", "orphan-tab", "workspace", "a-orphan"),
+        ("job", "job-tab", "workspace", "b-job"),
+        ("draft", "draft-tab", "workspace", "c-draft"),
+        ("foreign", "foreign-tab", "other-workspace", "shell"),
+    ] {
+        fixture.client.panes.lock().unwrap().push(Pane {
+            pane_id: pane.to_owned(),
+            tab_id: tab.to_owned(),
+            workspace_id: workspace.to_owned(),
+        });
+        fixture
+            .client
+            .labels
+            .lock()
+            .unwrap()
+            .insert(tab.to_owned(), label.to_owned());
+    }
+    super::PROCESS_STARTED_PANES.with(|panes| panes.borrow_mut().insert("job".to_owned()));
+    super::COMPOSER_TEXT_PANES.with(|panes| panes.borrow_mut().insert("draft".to_owned()));
+    fixture.client.custom_alive.store(false, Ordering::Relaxed);
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(true, Ordering::Relaxed);
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    let host = ScriptedHost::new();
+    let mut config = coordinator_config(&fixture, "coord");
+    config.units.clear();
+    config.duties.notify = false;
+    let reports = fixture.root.join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join(format!("{BOOT}.json")),
+        json!({
+            "schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+            "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
+            "complete": false, "in_progress": false,
+            "coordinator": {"name": "coord", "action": "refused",
+                "reason": "recorded idle pane reports contradictory native session identity"},
+            "agents": [
+                {"name": "seat", "action": "refused", "reason": "identity refused"},
+                {"name": "stale", "action": "refused", "reason": "identity refused"},
+            ],
+            "refused": 2, "refused_lanes": ["seat", "stale"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let watch = fixture.root.join("watch");
+    fs::create_dir_all(&watch).unwrap();
+    let aged = host.now() - 1000.0;
+    fs::write(
+        watch.join("health.json"),
+        json!({
+            "schema": "agentctl-watch-health/v1", "checked_at": host.now() - 10.0,
+            "boot_id": BOOT,
+            "bare_shell_since": {"orphan": aged, "job": aged, "draft": aged,
+                "foreign": aged, (stale_pane.clone()): aged},
+            "orphan_tab_since": {},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (fixture, host, config, stale_pane, stale_tab)
+}
+
+fn refused_watch_pass(
+    fixture: &Fixture,
+    host: &ScriptedHost,
+    config: &RestoreConfig,
+    socket: Option<&Path>,
+) -> Value {
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        host,
+        config,
+        &WatchOptions {
+            interval: Duration::from_secs(60),
+            once: true,
+            check_only: false,
+            wrkslots: None,
+            state_dir: Some(fixture.root.join("watch")),
+            queue_stale: Duration::from_secs(600),
+        },
+        socket,
+    );
+    super::PROCESS_STARTED_PANES.with(|panes| panes.borrow_mut().clear());
+    super::COMPOSER_TEXT_PANES.with(|panes| panes.borrow_mut().clear());
+    health.unwrap()
+}
+
+/// A fake Herdr socket that applies `tab.move` to a shared shown order.
+fn moving_herdr_socket(
+    path: &Path,
+    order: Vec<String>,
+) -> (
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let shown = std::sync::Arc::new(Mutex::new(order));
+    let server_order = std::sync::Arc::clone(&shown);
+    let server = std::thread::spawn(move || loop {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        let result = match request["method"].as_str() {
+            Some("stop") => break,
+            Some("tab.list") => json!({"tabs": server_order.lock().unwrap().iter()
+                .map(|tab| json!({"tab_id": tab, "workspace_id": "workspace"}))
+                .collect::<Vec<_>>()}),
+            Some("tab.move") => {
+                let tab = request["params"]["tab_id"].as_str().unwrap().to_owned();
+                let index = request["params"]["insert_index"].as_u64().unwrap() as usize;
+                let mut shown = server_order.lock().unwrap();
+                shown.retain(|candidate| *candidate != tab);
+                shown.insert(index, tab);
+                json!({})
+            }
+            _ => json!({}),
+        };
+        let mut reply =
+            serde_json::to_vec(&json!({"id": request["id"], "result": result})).unwrap();
+        reply.push(b'\n');
+        (&stream).write_all(&reply).unwrap();
+    });
+    (shown, server)
+}
+
+#[test]
+fn watcher_reconciles_tabs_after_a_refused_restore() {
+    // #2912 tab-hygiene-after-refused-restore: restore completion is
+    // not a hygiene precondition. The standing watch reports the
+    // refused restore, still puts the recreated workspace in
+    // canonical order, and closes only the verified orphan shell:
+    // both registered seats, the unverifiable claim, the foreground
+    // job, the unsent input and the other workspace all stay.
+    let (fixture, host, config, stale_pane, stale_tab) = refused_restore_watch_world();
+    let socket = fixture.root.join("h.sock");
+    let (shown, server) = moving_herdr_socket(
+        &socket,
+        [
+            "draft-tab",
+            "tab-2",
+            "orphan-tab",
+            stale_tab.as_str(),
+            "job-tab",
+            "tab",
+        ]
+        .iter()
+        .map(|tab| (*tab).to_owned())
+        .collect(),
+    );
+    let health = refused_watch_pass(&fixture, &host, &config, Some(&socket));
+    stop_socket(&socket, server);
+    assert!(
+        health["findings"].as_array().unwrap().iter().any(|row| {
+            row["check"] == "restore"
+                && row["ok"] == false
+                && row["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("coordinator refused"))
+        }),
+        "{health}"
+    );
+    assert_eq!(
+        shown.lock().unwrap().clone(),
+        [
+            "tab",
+            "tab-2",
+            "orphan-tab",
+            "job-tab",
+            "draft-tab",
+            &stale_tab
+        ],
+        "{health}"
+    );
+    assert_eq!(
+        fixture.client.closed.lock().unwrap().clone(),
+        ["orphan".to_owned()],
+        "only the verified orphan closes (stale pane {stale_pane}): {health}"
+    );
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    assert_eq!(health["unprocessed_workspaces"], json!([]), "{health}");
+    assert!(
+        health["closed_bare_shells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["pane_id"] == "orphan"),
+        "{health}"
+    );
+}
+
+#[test]
+fn watcher_names_workspaces_it_could_not_process_after_a_refused_restore() {
+    // #2912: a part of the pass that cannot run is named with its
+    // workspace and reason, never a silent skip. No guarded socket
+    // leaves only the order unprocessed (the verified orphan still
+    // closes); a policy workspace the coordinator's seat disagrees
+    // with leaves the whole pass unprocessed and closes nothing; a
+    // duty switched off and a check-only pass name themselves too.
+    let (fixture, host, config, _, _) = refused_restore_watch_world();
+    let health = refused_watch_pass(&fixture, &host, &config, None);
+    assert_eq!(
+        fixture.client.closed.lock().unwrap().clone(),
+        ["orphan".to_owned()],
+        "{health}"
+    );
+    let unprocessed = health["unprocessed_workspaces"].as_array().unwrap();
+    assert_eq!(unprocessed.len(), 1, "{health}");
+    assert_eq!(unprocessed[0]["workspace_id"], "workspace");
+    assert_eq!(unprocessed[0]["part"], "tab_order");
+    assert!(
+        unprocessed[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no guarded Herdr socket")),
+        "{health}"
+    );
+
+    let (fixture, host, config, _, _) = refused_restore_watch_world();
+    set_policy(&fixture, Some("project-agents"));
+    let health = refused_watch_pass(&fixture, &host, &config, None);
+    assert!(fixture.client.closed.lock().unwrap().is_empty(), "{health}");
+    let unprocessed = health["unprocessed_workspaces"].as_array().unwrap();
+    assert_eq!(unprocessed.len(), 1, "{health}");
+    assert_eq!(unprocessed[0]["workspace_id"], "project-workspace");
+    assert_eq!(unprocessed[0]["part"], "tab_hygiene");
+    assert!(
+        unprocessed[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("disagree")),
+        "{health}"
+    );
+
+    for (duty_off, check_only, reason) in [
+        (true, false, "tab_hygiene duty off"),
+        (false, true, "check only"),
+    ] {
+        let (fixture, host, mut config, _, _) = refused_restore_watch_world();
+        config.duties.tab_hygiene = !duty_off;
+        let health = crate::restore::watch(
+            &fixture.client,
+            &fixture.root.join(".agentctl"),
+            &host,
+            &config,
+            &WatchOptions {
+                interval: Duration::from_secs(60),
+                once: true,
+                check_only,
+                wrkslots: None,
+                state_dir: Some(fixture.root.join("watch")),
+                queue_stale: Duration::from_secs(600),
+            },
+            None,
+        );
+        super::PROCESS_STARTED_PANES.with(|panes| panes.borrow_mut().clear());
+        super::COMPOSER_TEXT_PANES.with(|panes| panes.borrow_mut().clear());
+        let health = health.unwrap();
+        assert!(fixture.client.closed.lock().unwrap().is_empty(), "{health}");
+        assert_eq!(
+            health["unprocessed_workspaces"],
+            json!([{"workspace_id": Value::Null, "part": "tab_hygiene", "reason": reason}]),
+            "{health}"
+        );
+    }
+}
+
+#[test]
+fn watcher_grace_clocks_from_another_boot_close_nothing() {
+    // #2912: Herdr recreates shells under the same pane ids after a
+    // restart, so the watcher's persisted grace clocks obey the
+    // standalone pass's freshness rule. A previous boot's aged clock
+    // restarts at this pass instead of closing the shell at once.
+    let (fixture, host, config, _, _) = refused_restore_watch_world();
+    let path = fixture.root.join("watch/health.json");
+    let mut previous: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    previous["boot_id"] = json!("99999999-8888-7777-6666-555555555555");
+    fs::write(&path, previous.to_string()).unwrap();
+    let health = refused_watch_pass(&fixture, &host, &config, None);
+    assert!(fixture.client.closed.lock().unwrap().is_empty(), "{health}");
+    assert_eq!(health["bare_shell_since"]["orphan"], host.now(), "{health}");
+}
+
+/// One part's `unprocessed_workspaces` rows (#2912 review).
+fn unprocessed_rows<'a>(document: &'a Value, part: &str) -> Vec<&'a Value> {
+    document["unprocessed_workspaces"]
+        .as_array()
+        .map(|rows| rows.iter().filter(|row| row["part"] == part).collect())
+        .unwrap_or_default()
+}
+
+fn reason_contains(rows: &[&Value], needle: &str) -> bool {
+    rows.iter().any(|row| {
+        row["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(needle))
+    })
+}
+
+#[test]
+fn unverifiable_rechecks_are_unchecked_and_unprocessed() {
+    // #2912 review: a close-time re-check whose evidence could not be
+    // read (registry reload, tab report) is never an `ok: true` skip;
+    // it is unchecked and named unprocessed. Positively changed
+    // evidence stays the healthy skip it was.
+    let corrupt = |fixture: &Fixture, name: &str| {
+        fs::write(
+            fixture
+                .root
+                .join(".agentctl/agents")
+                .join(name)
+                .join("agent.json"),
+            "not json",
+        )
+        .unwrap();
+    };
+    let unchecked_subject = |document: &Value, subject: &str| {
+        document["findings"].as_array().unwrap().iter().any(|row| {
+            row["check"] == "hygiene" && row["subject"] == subject && row["ok"].is_null()
+        })
+    };
+
+    // Pane close, registry unreadable at the re-check.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    idle_shells(&fixture, &host);
+    let hook = |action: &crate::tabs::TabAction| {
+        if matches!(action, crate::tabs::TabAction::ClosePane { .. }) {
+            corrupt(&fixture, "seat");
+        }
+    };
+    let applied = apply_pass(&fixture, &host, None, &hook);
+    assert!(idle_closed(&fixture).is_empty(), "{applied}");
+    assert!(
+        reason_contains(
+            &unprocessed_rows(&applied, "closes"),
+            "registry reload failed"
+        ),
+        "{applied}"
+    );
+    assert!(unchecked_subject(&applied, "idle-a"), "{applied}");
+
+    // The control: a process starting is changed evidence, `ok` and
+    // processed.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    idle_shells(&fixture, &host);
+    let hook = |action: &crate::tabs::TabAction| {
+        if matches!(action, crate::tabs::TabAction::ClosePane { .. }) {
+            fixture.client.custom_alive.store(true, Ordering::Relaxed);
+        }
+    };
+    let applied = apply_pass(&fixture, &host, None, &hook);
+    assert!(idle_closed(&fixture).is_empty(), "{applied}");
+    assert!(unprocessed_rows(&applied, "closes").is_empty(), "{applied}");
+    assert!(
+        applied["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["subject"] == "idle-a" && row["ok"] == true }),
+        "{applied}"
+    );
+
+    // Orphan-tab close, Herdr's report unreadable at the re-check.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    provable_orphan(&fixture, &host);
+    let hook = |action: &crate::tabs::TabAction| {
+        if matches!(action, crate::tabs::TabAction::CloseTab { .. }) {
+            fixture.client.tab_infos.lock().unwrap().remove("tab-2");
+        }
+    };
+    let applied = apply_pass(&fixture, &host, None, &hook);
+    assert!(
+        fixture.client.closed_tabs.lock().unwrap().is_empty(),
+        "{applied}"
+    );
+    assert!(
+        reason_contains(
+            &unprocessed_rows(&applied, "closes"),
+            "tab report unreadable"
+        ),
+        "{applied}"
+    );
+    assert!(unchecked_subject(&applied, "tab-2"), "{applied}");
+
+    // Rename, registry unreadable at the re-check.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert("tab".to_owned(), "drifted".to_owned());
+    let hook = |action: &crate::tabs::TabAction| {
+        if matches!(action, crate::tabs::TabAction::RenameTab { .. }) {
+            corrupt(&fixture, "seat");
+        }
+    };
+    let applied = apply_pass(&fixture, &host, None, &hook);
+    assert_eq!(fixture.client.labels.lock().unwrap()["tab"], "drifted");
+    assert!(
+        reason_contains(
+            &unprocessed_rows(&applied, "label_sync"),
+            "registry reload failed"
+        ),
+        "{applied}"
+    );
+    assert!(unchecked_subject(&applied, "tab"), "{applied}");
+}
+
+#[test]
+fn viewer_and_promotion_parts_are_named_when_they_cannot_run() {
+    // #2912 review: a standalone pass suppressing a viewer, an
+    // incomplete census withholding viewers as well as closes, a watch
+    // viewer error and a promotion error are all named, never
+    // discarded.
+    let fixture = two_lanes();
+    headless_lead(&fixture, "gone-tab", "console");
+    let host = ScriptedHost::new();
+    let applied = apply_pass(&fixture, &host, None, &no_hook);
+    let viewers = unprocessed_rows(&applied, "viewers");
+    assert_eq!(viewers.len(), 1, "{applied}");
+    assert_eq!(viewers[0]["workspace_id"], "workspace");
+    assert!(
+        reason_contains(&viewers, "suppressed in a standalone pass"),
+        "{applied}"
+    );
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+
+    // Incomplete (truncated) census: closes and viewers alike.
+    let fixture = two_lanes();
+    headless_lead(&fixture, "gone-tab", "console");
+    let host = ScriptedHost::new();
+    idle_shells(&fixture, &host);
+    let config = policy_config(&fixture, true);
+    let applied = crate::restore::tabs_apply_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &config,
+        &host,
+        None,
+        &seams(1, &no_hook),
+    )
+    .unwrap();
+    for part in ["closes", "viewers"] {
+        assert!(
+            reason_contains(&unprocessed_rows(&applied, part), "census incomplete"),
+            "{part}: {applied}"
+        );
+    }
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+
+    // The watch heals viewers, so its creation error is a finding.
+    let fixture = two_lanes();
+    headless_lead(&fixture, "gone-tab", "console");
+    fixture
+        .client
+        .fail_create_tab
+        .store(true, Ordering::Relaxed);
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &WatchOptions {
+            interval: Duration::from_secs(60),
+            once: true,
+            check_only: false,
+            wrkslots: None,
+            state_dir: Some(fixture.root.join("watch")),
+            queue_stale: Duration::from_secs(600),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        reason_contains(
+            &unprocessed_rows(&health, "viewers"),
+            "viewer for lead failed"
+        ),
+        "{health}"
+    );
+    assert!(
+        health["findings"].as_array().unwrap().iter().any(|row| {
+            row["check"] == "hygiene" && row["subject"] == "lead" && row["ok"] == false
+        }),
+        "{health}"
+    );
+
+    // A proven-live `launch_failed` record whose promotion write fails.
+    let fixture = two_lanes();
+    let mut record = fixture.manager().load("coord").unwrap();
+    record.lifecycle = "launch_failed".to_owned();
+    fixture.manager().save(&record).unwrap();
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    let host = ScriptedHost::new();
+    let hook = |action: &crate::tabs::TabAction| {
+        if matches!(action, crate::tabs::TabAction::Promote { .. }) {
+            fs::write(
+                fixture.root.join(".agentctl/agents/coord/agent.json"),
+                "not json",
+            )
+            .unwrap();
+        }
+    };
+    let applied = apply_pass(&fixture, &host, None, &hook);
+    assert!(
+        reason_contains(
+            &unprocessed_rows(&applied, "promotion"),
+            "promote coord failed"
+        ),
+        "{applied}"
+    );
+    assert!(
+        applied["findings"].as_array().unwrap().iter().any(|row| {
+            row["check"] == "hygiene" && row["subject"] == "coord" && row["ok"] == false
+        }),
+        "{applied}"
+    );
+}
+
+#[test]
+fn non_observing_passes_do_not_launder_grace_clocks() {
+    // #2912 review: health's `checked_at` refreshes on a pin, a duty
+    // off and check only, but the clocks' own stamp does not. Each
+    // stretch below ends 595s after the refreshed health (inside the
+    // old 600s rule) and 605s after the last observation, so the aged
+    // shell restarts its grace instead of closing at once.
+    for case in ["pin", "duty-off", "check-only"] {
+        let (fixture, host, config, _, _) = refused_restore_watch_world();
+        let start = host.now();
+        let run = |config: &RestoreConfig, check_only: bool| {
+            let health = crate::restore::watch(
+                &fixture.client,
+                &fixture.root.join(".agentctl"),
+                &host,
+                config,
+                &WatchOptions {
+                    interval: Duration::from_secs(60),
+                    once: true,
+                    check_only,
+                    wrkslots: None,
+                    state_dir: Some(fixture.root.join("watch")),
+                    queue_stale: Duration::from_secs(600),
+                },
+                None,
+            );
+            health.unwrap()
+        };
+        let mut off = config.clone();
+        if case == "duty-off" {
+            off.duties.tab_hygiene = false;
+        }
+        if case == "pin" {
+            fs::write(fixture.root.join(".agentctl/tab-hygiene.pin"), "manual\n").unwrap();
+        }
+        let health = run(&off, case == "check-only");
+        assert_eq!(health["checked_at"], start, "{case}: {health}");
+        assert_eq!(
+            health["hygiene_clocks_checked_at"],
+            start - 10.0,
+            "{case}: {health}"
+        );
+        assert_eq!(
+            health["bare_shell_since"]["orphan"],
+            start - 1000.0,
+            "{case}: {health}"
+        );
+        assert!(
+            fixture.client.closed.lock().unwrap().is_empty(),
+            "{case}: {health}"
+        );
+        if case == "pin" {
+            fs::remove_file(fixture.root.join(".agentctl/tab-hygiene.pin")).unwrap();
+        }
+        host.now.set(start + 595.0);
+        let health = run(&config, false);
+        super::PROCESS_STARTED_PANES.with(|panes| panes.borrow_mut().clear());
+        super::COMPOSER_TEXT_PANES.with(|panes| panes.borrow_mut().clear());
+        assert!(
+            fixture.client.closed.lock().unwrap().is_empty(),
+            "{case}: no fresh grace, no close: {health}"
+        );
+        assert_eq!(
+            health["bare_shell_since"]["orphan"],
+            start + 595.0,
+            "{case}: {health}"
+        );
+        assert_eq!(
+            health["hygiene_clocks_checked_at"],
+            start + 595.0,
+            "{case}: {health}"
+        );
+    }
+
+    // A standalone failed census rewrites the state the same way.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    let start = host.now();
+    idle_shells(&fixture, &host);
+    fixture.client.fail_panes.store(true, Ordering::Relaxed);
+    let applied = apply_pass(&fixture, &host, None, &no_hook);
+    assert!(
+        reason_contains(&unprocessed_rows(&applied, "tab_hygiene"), "census failed"),
+        "{applied}"
+    );
+    let state: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.root.join(".agentctl/tab-hygiene.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["checked_at"], start, "{state}");
+    assert_eq!(state["hygiene_clocks_checked_at"], start - 10.0, "{state}");
+    fixture.client.fail_panes.store(false, Ordering::Relaxed);
+    host.now.set(start + 595.0);
+    let applied = apply_pass(&fixture, &host, None, &no_hook);
+    assert_eq!(applied["clocks_reset"], true, "{applied}");
+    assert!(idle_closed(&fixture).is_empty(), "{applied}");
+}
+
+#[test]
+fn restore_end_hygiene_names_dry_duty_off_and_errors() {
+    // #2912 review: restore's final pass carries
+    // `unprocessed_workspaces` on every path, not only a taken pass.
+    for (case, hygiene, dry_run, needle) in [
+        ("dry", true, true, "dry run"),
+        ("duty-off", false, false, "tab_hygiene duty off"),
+        ("error", true, false, "tab-hygiene lock"),
+    ] {
+        let fixture = policy_fixture();
+        dead_agent(&fixture);
+        if case == "error" {
+            fs::create_dir(fixture.root.join(".agentctl/.tab-hygiene.lock")).unwrap();
+        }
+        let host = ScriptedHost::new();
+        let config = policy_config(&fixture, hygiene);
+        let mut opts = options(None);
+        opts.dry_run = dry_run;
+        let report = restore(
+            &fixture.client,
+            &fixture.root.join(".agentctl"),
+            &host,
+            &config,
+            &opts,
+        )
+        .unwrap();
+        let rows = unprocessed_rows(&report["tab_hygiene"], "tab_hygiene");
+        assert_eq!(rows.len(), 1, "{case}: {report}");
+        assert!(rows[0]["workspace_id"].is_null(), "{case}: {report}");
+        assert!(reason_contains(&rows, needle), "{case}: {report}");
+    }
+}
+
 /// [`policy_config`] with the coordinator `coord` and the notify duty set.
 fn notify_config(fixture: &Fixture, notify: bool) -> RestoreConfig {
     let document = json!({
