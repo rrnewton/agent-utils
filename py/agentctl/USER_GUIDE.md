@@ -4311,13 +4311,22 @@ headless wrapper) agentctl renders a PreToolUse hook into the agent's one
 `--settings` file, merging the profile's own settings; a profile that is
 also `coordinator_lean` keeps the lean file with both hooks in it. The
 hook refuses process substitution (`<(...)`, `>(...)`), `/dev/` device
-paths (including discarding stderr to a device and an attached option
-such as `curl -so/dev/null`), a filler pipe whose last `head` count keeps
+paths (including discarding stderr to a device, an attached option
+such as `curl -so/dev/null`, and a local `file:///dev/null` URL, empty
+or `localhost` authority and one percent decoding included), a filler
+pipe whose last `head` count keeps
 zero lines (`| head -0`, and the `-n 0` and `--lines=0` forms; `-n0 -c5`
 keeps output and passes), and Read, Write or Edit under `/dev/`. Merging
-stderr with `2>&1` is never refused. The Bash scan is shell-aware: quoted
-and escaped text, comments, heredoc bodies, grep patterns and arithmetic
-(`for ((i=0;i<(n-1);i++))`, `a[i<(j)]=1`) pass, while command
+stderr with `2>&1` is never refused. The Bash scan is shell-aware, on
+narrower terms than "quoted text passes": a fully quoted device path as
+an ordinary argument or a quoted grep pattern (`grep '/dev/null' file`),
+comments, heredoc bodies and arithmetic
+(`for ((i=0;i<(n-1);i++))`, `a[i<(j)]=1`) pass, but a quoted redirection
+target (`>'/dev/null'`), an escaped device (`\/dev/null`), a quoted or
+escaped tool separator (`dd of\=/dev/null`) and an unquoted grep device
+argument (`grep x /dev/null`) refuse, as does a heredoc delimiter whose
+ANSI-C bytes the guard cannot decode exactly (invalid or split UTF-8, a
+`\u`/`\U` past ASCII), while command
 substitution, a double-quoted `$(...)` and a nested `bash` or `sh -c` are
 scanned, behind shell grammar and the common wrappers (`env` including
 `-S`, `time`, `timeout`, `xargs`, `find -exec`, `sudo`, `nohup`,

@@ -31,7 +31,17 @@
 //! (`case x in a) :;;` then `!(b|/dev/null)) cat;; esac` with extglob
 //! on only matches text, but the word scan refuses its unquoted
 //! alternative before any `case` context could excuse it).
-//! Nesting, bracket lookahead
+//! A local `file:` URL at a word or separator boundary (empty or
+//! `localhost` authority, one percent decoding) is a device path on
+//! the same terms; another host, a non-`file` scheme, a scheme
+//! attached to other text and an encoded form past one decoding are
+//! not read as one. A heredoc delimiter whose ANSI-C
+//! bytes the hook cannot know exactly (bytes that are no UTF-8 in one
+//! fragment, a character split across fragments included, or a
+//! `\u`/`\U` past ASCII short of the range Bash drops, whose
+//! decoding needs a locale and can be no scalar at all) fails
+//! closed, since guessing it could hide what follows the body; the
+//! same text anywhere else is ordinary data. Nesting, bracket lookahead
 //! and wrapper chains are bounded and fail closed past the bound.
 //! Refusals name a rule and a remedy only; they never echo the command or a path from it.
 
@@ -92,6 +102,7 @@ enum Rule {
     FillerHead,
     DeviceFile,
     TooDeep,
+    UndecodableDelimiter,
 }
 
 impl Rule {
@@ -124,6 +135,12 @@ impl Rule {
                 "a command nested too deeply for the guard to inspect is refused",
                 "Split it into plainer steps, with intermediate output in an absolute file \
                  in your lane's own folder",
+            ),
+            Self::UndecodableDelimiter => (
+                "a heredoc delimiter whose ANSI-C bytes the guard cannot decode exactly is \
+                 refused, since guessing it could hide what follows the body",
+                "Use a plain delimiter, or write its non-ASCII text literally or as one \
+                 valid UTF-8 ANSI-C fragment",
             ),
         };
         let report = match coordinator {
@@ -215,6 +232,71 @@ fn word_has_device(word: &Word) -> bool {
     // quoted word never reaches here as an ordinary argument.
     let plain = |index: usize| word.plain.get(index).copied().unwrap_or(false);
     let tool = |c: char| matches!(c, '=' | ',' | ':' | ';' | '{' | '(' | '[' | '+' | '@');
+    // A local `file:` URL (#2994, checked against curl): an empty or
+    // `localhost` authority (either case, `file:////` included) names
+    // a local path and percent escapes are decoded once (`%2f`,
+    // `%64ev`), while another host is rejected by the tool, not read
+    // here. `file:/dev/null` needs none of this -- the slash scan
+    // below already takes it. The scheme must sit at the word's start
+    // or a separator (`--url=file:///...`, never `xfile:///...` or
+    // `https://host/file:///...`), and the URL stops at every
+    // separator another candidate could follow, as a path suffix
+    // does, so the scan stays linear.
+    let file_url = (0..chars.len()).any(|index| {
+        let boundary =
+            index == 0 || tool(chars[index - 1]) || (chars[index - 1] == '|' && plain(index - 1));
+        if !boundary
+            || !chars[index..]
+                .iter()
+                .take(5)
+                .collect::<String>()
+                .eq_ignore_ascii_case("file:")
+            || chars.get(index + 5) != Some(&'/')
+            || chars.get(index + 6) != Some(&'/')
+        {
+            return false;
+        }
+        let end = (index + 7..chars.len())
+            .find(|at| {
+                chars[*at] == '\u{1}'
+                    || tool(chars[*at])
+                    || (plain(*at) && matches!(chars[*at], '}' | ']' | ')' | '|'))
+            })
+            .unwrap_or(chars.len());
+        let rest = &chars[index + 7..end];
+        let Some(slash) = rest.iter().position(|c| *c == '/') else {
+            return false;
+        };
+        let authority: String = rest[..slash].iter().collect();
+        if !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost")) {
+            return false;
+        }
+        let mut path = String::new();
+        let mut at = slash;
+        while at < rest.len() {
+            let decoded = (rest[at] == '%')
+                .then(|| {
+                    let high = rest.get(at + 1)?.to_digit(16)?;
+                    let low = rest.get(at + 2)?.to_digit(16)?;
+                    Some(char::from((high * 16 + low) as u8))
+                })
+                .flatten();
+            match decoded {
+                Some(character) => {
+                    path.push(character);
+                    at += 3;
+                }
+                None => {
+                    path.push(rest[at]);
+                    at += 1;
+                }
+            }
+        }
+        under_dev(&path)
+    });
+    if file_url {
+        return true;
+    }
     // Where a leading option cluster ends, computed once.
     let cluster = if chars.first() == Some(&'-') {
         1 + chars[1..]
@@ -287,6 +369,11 @@ struct Word {
     /// redirection prefix, or a wrapper's argument, where it is the
     /// external tool). Only the tokenizer knows, so it records it.
     time_keyword: bool,
+    /// An ANSI-C fragment whose bytes `text` does not hold exactly
+    /// (#2994). Only a heredoc delimiter cares: elsewhere the
+    /// inexact part can neither create nor remove an ASCII form
+    /// the guard judges (a separator, a device name, a count).
+    undecodable: bool,
 }
 
 impl Word {
@@ -422,34 +509,71 @@ fn scan_substitutions(text: &str, depth: usize) -> Option<Rule> {
 }
 
 /// One ANSI-C `$'...'` body, from just past the opening quote: its
-/// text and the index past the closing quote (#2994, checked against
-/// the real Bash). Reading `\t` as a bare `t` made `<<$'D\tE'` wait
-/// for a delimiter Bash never writes, hiding what ran after the real
-/// one. The escapes are Bash's: the control letters, `\xHH`, up to
-/// three octal digits, `\uHHHH`/`\UHHHHHHHH`, `\cX` (`\c?` is DEL,
-/// a `\c` at the closing quote stays literal, as does any escape
-/// Bash does not know, `\q` and `\x` with no digits included), and a
-/// NUL ends the text (`$'A\0B'` is `A`). Bytes, not characters, so
-/// `$'\xC3\xA9'` is the `é` a heredoc line can hold; bytes no UTF-8
-/// line can hold (`\xff`, an out-of-range `\U`) read as the
-/// replacement character, which can only end a body early. `budget`,
-/// when given, is the lookahead charge: a step past it stops where
-/// it stands, as the other quote skips do.
-fn ansi_c(chars: &[char], mut index: usize, mut budget: Option<&mut usize>) -> (String, usize) {
+/// text, the index past the closing quote, and whether the text is
+/// inexact (#2994, checked against the real Bash). Reading `\t` as a
+/// bare `t` made `<<$'D\tE'` wait for a delimiter Bash never writes,
+/// hiding what ran after the real one. Bash finds the closing quote
+/// by backslash pairs before it decodes anything, so `$'\c\\'`
+/// (control-backslash) closes where a decode-first scan ate the
+/// rest of the command, and this does the same. The escapes are
+/// Bash's: the control letters, `\xHH`, up to three octal digits,
+/// `\uHHHH`/`\UHHHHHHHH` (ASCII exact, `\U` at or past `0x80000000`
+/// dropped whole), `\cX` (`\c?` is DEL, `\c\X` takes the backslash
+/// as the control and `X` literally unless `X` is itself a
+/// backslash, a `\c` at the closing quote stays literal, as does
+/// any escape Bash does not know, `\q` and `\x` with no digits
+/// included), and a NUL ends the text (`$'A\0B'` is `A`). Bytes, not
+/// characters, so `$'\xC3\xA9'` is the `é` a heredoc line can hold.
+///
+/// What one `String` cannot hold exactly is flagged rather than
+/// modelled: bytes that are no UTF-8 in this fragment (`\xff`, a
+/// character split across fragments, byte-oriented `\cé`) and a
+/// `\u`/`\U` past ASCII short of the dropped range, which a C locale
+/// leaves literal, a UTF-8 one decodes, and Bash extends past the
+/// scalars (`\uD800`, `\U7FFFFFFF`). The text keeps a best effort
+/// (a scalar, else the replacement character) and only a heredoc
+/// delimiter, the one place the exact bytes decide what runs,
+/// refuses the flag. `budget`, when given, is the lookahead charge:
+/// a step past it stops where it stands, as the other quote skips do.
+fn ansi_c(
+    chars: &[char],
+    mut index: usize,
+    mut budget: Option<&mut usize>,
+) -> (String, usize, bool) {
+    // The span first, by backslash pairs; decoding is bounded by it.
+    let mut scan = index;
+    let (span_end, end) = loop {
+        let Some(c) = chars.get(scan) else {
+            break (chars.len(), chars.len());
+        };
+        if let Some(budget) = budget.as_deref_mut() {
+            if *budget == 0 {
+                return (String::new(), scan, false);
+            }
+            *budget -= 1;
+        }
+        match c {
+            '\'' => break (scan, scan + 1),
+            '\\' => scan += 2,
+            _ => scan += 1,
+        }
+    };
+    let chars = &chars[..span_end];
     let mut bytes: Vec<u8> = Vec::new();
     let mut truncated = false;
-    let mut push = |bytes: &mut Vec<u8>, new: &[u8]| {
+    let mut inexact = false;
+    fn push(bytes: &mut Vec<u8>, truncated: &mut bool, new: &[u8]) {
         for byte in new {
-            if truncated {
+            if *truncated {
                 return;
             }
             if *byte == 0 {
-                truncated = true;
+                *truncated = true;
                 return;
             }
             bytes.push(*byte);
         }
-    };
+    }
     // Up to `most` digits of `radix` at `index`, advancing it.
     let digits = |chars: &[char], index: &mut usize, most: usize, radix: u32| {
         let mut value = None;
@@ -463,18 +587,11 @@ fn ansi_c(chars: &[char], mut index: usize, mut budget: Option<&mut usize>) -> (
         value
     };
     while let Some(c) = chars.get(index).copied() {
-        if let Some(budget) = budget.as_deref_mut() {
-            if *budget == 0 {
-                break;
-            }
-            *budget -= 1;
-        }
         index += 1;
         match c {
-            '\'' => break,
             '\\' => {
                 let Some(next) = chars.get(index).copied() else {
-                    push(&mut bytes, b"\\");
+                    push(&mut bytes, &mut truncated, b"\\");
                     break;
                 };
                 index += 1;
@@ -491,60 +608,104 @@ fn ansi_c(chars: &[char], mut index: usize, mut budget: Option<&mut usize>) -> (
                     _ => None,
                 };
                 if let Some(byte) = simple {
-                    push(&mut bytes, &[byte]);
+                    push(&mut bytes, &mut truncated, &[byte]);
                 } else if next == 'x' {
                     match digits(chars, &mut index, 2, 16) {
-                        Some(value) => push(&mut bytes, &[value as u8]),
-                        None => push(&mut bytes, b"\\x"),
+                        Some(value) => push(&mut bytes, &mut truncated, &[value as u8]),
+                        None => push(&mut bytes, &mut truncated, b"\\x"),
                     }
                 } else if matches!(next, 'u' | 'U') {
                     let most = if next == 'u' { 4 } else { 8 };
                     match digits(chars, &mut index, most, 16) {
+                        // Dropped whole in either locale, so it can
+                        // join `/de` to `v/null` and must not read
+                        // as a replacement character standing there.
+                        Some(value) if value >= 0x8000_0000 => {}
                         Some(value) => {
+                            inexact |= value >= 0x80 && !truncated;
                             let character = char::from_u32(value).unwrap_or('\u{fffd}');
                             let mut buffer = [0; 4];
-                            push(&mut bytes, character.encode_utf8(&mut buffer).as_bytes());
+                            push(
+                                &mut bytes,
+                                &mut truncated,
+                                character.encode_utf8(&mut buffer).as_bytes(),
+                            );
                         }
-                        None => push(&mut bytes, format!("\\{next}").as_bytes()),
+                        None => push(&mut bytes, &mut truncated, format!("\\{next}").as_bytes()),
                     }
                 } else if next == 'c' {
-                    match chars.get(index).copied().filter(|c| *c != '\'') {
+                    match chars.get(index).copied() {
+                        Some('\\') => {
+                            index += 1;
+                            push(&mut bytes, &mut truncated, &[0x1c]);
+                            // A second backslash is the pair's own and
+                            // goes with it; anything else stays literal
+                            // (`\c\n` is control-backslash then `n`,
+                            // `\c\'X` keeps the quote and the `X`).
+                            if let Some(literal) = chars.get(index).copied() {
+                                index += 1;
+                                if literal != '\\' {
+                                    let mut buffer = [0; 4];
+                                    push(
+                                        &mut bytes,
+                                        &mut truncated,
+                                        literal.encode_utf8(&mut buffer).as_bytes(),
+                                    );
+                                }
+                            }
+                        }
                         Some(control) => {
                             index += 1;
-                            let byte = if control == '?' {
-                                127
+                            if control == '?' {
+                                push(&mut bytes, &mut truncated, &[127]);
                             } else {
-                                (control as u32 & 0x1f) as u8
-                            };
-                            push(&mut bytes, &[byte]);
+                                // Byte-oriented: `\cé` masks the first
+                                // UTF-8 byte and leaves the rest, which
+                                // the UTF-8 check below then flags.
+                                let mut buffer = [0; 4];
+                                let encoded = control.encode_utf8(&mut buffer).as_bytes();
+                                let mut masked = encoded.to_vec();
+                                masked[0] &= 0x1f;
+                                push(&mut bytes, &mut truncated, &masked);
+                            }
                         }
-                        None => push(&mut bytes, b"\\c"),
+                        None => push(&mut bytes, &mut truncated, b"\\c"),
                     }
                 } else if next.is_digit(8) {
                     index -= 1;
                     let value = digits(chars, &mut index, 3, 8).unwrap_or(0);
-                    push(&mut bytes, &[(value & 0xff) as u8]);
+                    push(&mut bytes, &mut truncated, &[(value & 0xff) as u8]);
                 } else {
-                    push(&mut bytes, b"\\");
+                    push(&mut bytes, &mut truncated, b"\\");
                     let mut buffer = [0; 4];
-                    push(&mut bytes, next.encode_utf8(&mut buffer).as_bytes());
+                    push(
+                        &mut bytes,
+                        &mut truncated,
+                        next.encode_utf8(&mut buffer).as_bytes(),
+                    );
                 }
             }
             _ => {
                 let mut buffer = [0; 4];
-                push(&mut bytes, c.encode_utf8(&mut buffer).as_bytes());
+                push(
+                    &mut bytes,
+                    &mut truncated,
+                    c.encode_utf8(&mut buffer).as_bytes(),
+                );
             }
         }
     }
-    (String::from_utf8_lossy(&bytes).into_owned(), index)
+    inexact |= std::str::from_utf8(&bytes).is_err();
+    (String::from_utf8_lossy(&bytes).into_owned(), end, inexact)
 }
 
 /// Bash quote removal over one unquoted span: quotes and escapes come
 /// off, their contents stay (`$(echo 'a\b')` keeps the backslash a
 /// single quote protected; an ANSI-C `$'D\tE'` is decoded, so a
 /// literal `<<$(echo $'D\tE')` ends at the line Bash ends it at).
-fn quote_removed(chars: &[char]) -> String {
+fn quote_removed(chars: &[char]) -> (String, bool) {
     let mut text = String::new();
+    let mut inexact = false;
     let mut index = 0;
     while index < chars.len() {
         match chars[index] {
@@ -556,7 +717,8 @@ fn quote_removed(chars: &[char]) -> String {
                 }
             },
             '$' if chars.get(index + 1) == Some(&'\'') => {
-                let (decoded, end) = ansi_c(chars, index + 2, None);
+                let (decoded, end, flag) = ansi_c(chars, index + 2, None);
+                inexact |= flag;
                 text.push_str(&decoded);
                 index = end;
             }
@@ -593,7 +755,7 @@ fn quote_removed(chars: &[char]) -> String {
             }
         }
     }
-    text
+    (text, inexact)
 }
 
 impl Scanner {
@@ -763,11 +925,12 @@ impl Scanner {
         };
         self.position = end;
         let span = &self.chars[start..end.min(self.chars.len())];
-        let text = if raw {
-            span.iter().collect()
+        let (text, inexact) = if raw {
+            (span.iter().collect(), false)
         } else {
             quote_removed(span)
         };
+        word.undecodable |= inexact;
         word.push_str(&text, !raw);
     }
 
@@ -808,8 +971,9 @@ impl Scanner {
     fn single_quoted(&mut self, word: &mut Word, ansi: bool) {
         word.quoted = true;
         if ansi {
-            let (text, end) = ansi_c(&self.chars, self.position + 1, None);
+            let (text, end, inexact) = ansi_c(&self.chars, self.position + 1, None);
             self.position = end;
+            word.undecodable |= inexact;
             word.push_str(&text, false);
             return;
         }
@@ -1163,7 +1327,16 @@ impl Scanner {
         // `[a #b]` leaves it an element, where `''[a #b]` is not one).
         let mut at_start = !(assignment_ok && self.assignment_subscript(&mut word));
         while let Some(c) = self.peek(0) {
-            if c.is_whitespace() || "|&;<>()".contains(c) {
+            // Only space, tab and newline bound a heredoc delimiter
+            // (#2994): a CRLF script's `<<D\r` delimiter holds the
+            // carriage return its closing line holds, and a vertical
+            // tab or form feed is delimiter text too.
+            let blank = if self.literal {
+                matches!(c, ' ' | '\t' | '\n')
+            } else {
+                c.is_whitespace()
+            };
+            if blank || "|&;<>()".contains(c) {
                 break;
             }
             if c == '\\' && self.peek(1) == Some('\n') {
@@ -1200,12 +1373,16 @@ impl Scanner {
                 }
                 let line = self.text(start, self.position);
                 self.position = (self.position + 1).min(self.chars.len());
-                let compared = if heredoc.strip_tabs {
-                    line.trim_start_matches('\t')
-                } else {
-                    &line
-                };
-                if compared.trim_end_matches('\r') == heredoc.delimiter {
+                // Exact, on Bash's terms (#2994, probed over the
+                // tab matrix): the raw line, or under `<<-` the
+                // tab-stripped line, equals the delimiter. Trimming
+                // a trailing `\r` or stripping before comparing
+                // destroyed a decoded delimiter -- neither
+                // `<<$'D\r'` nor `<<-$'\tD'` ever ended, hiding
+                // what followed the real closing line.
+                if line == heredoc.delimiter
+                    || (heredoc.strip_tabs && line.trim_start_matches('\t') == heredoc.delimiter)
+                {
                     break;
                 }
                 body.push_str(&line);
@@ -1630,6 +1807,10 @@ impl Scanner {
             self.literal = true;
             let delimiter = self.word(false, Bracket::None);
             self.literal = false;
+            if delimiter.undecodable {
+                self.rule = Some(Rule::UndecodableDelimiter);
+                return None;
+            }
             // An empty quoted delimiter (`<<''`, `<<$'\0'`) ends at
             // an empty line; only no word at all registers nothing.
             if !delimiter.text.is_empty() || delimiter.quoted {
@@ -4561,7 +4742,6 @@ mod tests {
             "cat <<$'D\\'E'\nB\nD'E\ncat /dev/null",
             "cat <<$'\\101\\102'\nB\nAB\ncat /dev/null",
             "cat <<$'\\xC3\\xA9'\nB\né\ncat /dev/null",
-            "cat <<$'\\u00e9'\nB\né\ncat /dev/null",
             "cat <<$'A\\qB'\nB\nA\\qB\ncat /dev/null",
             "cat <<$'A\\0B'\nB\nA\ncat /dev/null",
             "cat <<$'\\cA'\nB\n\u{1}\ncat /dev/null",
@@ -4609,6 +4789,107 @@ mod tests {
         ] {
             assert_eq!(bash(command), None, "{command}");
         }
+    }
+
+    #[test]
+    fn exact_heredoc_lines_ansi_c_spans_file_urls_and_honest_quoting() {
+        // #2994 round 9, checked against the real Bash (and curl for
+        // the URLs): a heredoc line equals the delimiter exactly, or
+        // tab-stripped under `<<-`; an ANSI-C span is found by
+        // backslash pairs; a local `file:` URL is a local path.
+        for command in [
+            "cat <<$'D\\r'\nB\nD\r\ncat /dev/null",
+            "cat <<$'D\\x0d'\nB\nD\r\ncat /dev/null",
+            "cat <<$'D\\cM'\nB\nD\r\ncat /dev/null",
+            "cat <<D\r\nbody\r\nD\r\ncat /dev/null\r\n",
+            "cat <<-$'\\tD'\nB\n\tD\ncat /dev/null",
+            "cat <<-D\nB\n\t\tD\ncat /dev/null",
+            "cat <<D\u{b}E\nB\nD\u{b}E\ncat /dev/null",
+            "echo $'\\c\\\\'; cat /dev/null",
+            "echo ${x:-$'\\c\\\\'}; cat /dev/null",
+            "cat <<$'\\c\\\\'\nB\n\u{1c}\ncat /dev/null",
+            "cat <<$'\\c\\n'\nB\n\u{1c}n\ncat /dev/null",
+            "cat <<$'\\c\\'X'\nB\n\u{1c}'X\ncat /dev/null",
+            "cat <<$'\\c\\\\X'\nB\n\u{1c}X\ncat /dev/null",
+            "cat <<$'D\\UFFFFFFFFE'\nB\nDE\ncat /dev/null",
+            "cat <<$'D\\0\\xff\\u00e9'\nB\nD\ncat /dev/null",
+            "x=$'/de\\UFFFFFFFFv/null'",
+            "x=$'/de\\U80000000v/null'",
+            "curl file:///dev/null",
+            "curl FILE:////dev/null",
+            "curl file://localhost/dev/null",
+            "curl file://LOCALHOST/dev/null",
+            "curl --url=file:///dev/null",
+            "curl file:///dev%2fnull",
+            "curl file:///%2fdev%2Fnull",
+            "curl file:///%64ev/null",
+            "curl file:///a/../dev/null",
+            "cmd --list=a,file:///dev/null",
+            "curl 'file://'/dev/null",
+            "curl file:/dev/null",
+            "sh -c 'curl file:///dev/null'",
+            // The guide's terms, exactly: quoting or escaping a
+            // target, a device or a tool separator is no excuse, and
+            // grep gets no special reading.
+            "cmd >'/dev/null'",
+            "cat \\/dev/null",
+            "dd of\\=/dev/null",
+            "grep /dev/null file",
+            "grep x /dev/null",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command:?}");
+        }
+        let long = format!("cmd {}", "=file://other/a".repeat(50_000));
+        assert_eq!(bash(&long), None);
+        assert_eq!(
+            bash(&format!("{long}=file:///dev/null")),
+            Some(Rule::DevicePath)
+        );
+
+        for command in [
+            // A line Bash does not end at is body, device and all.
+            "cat <<D\nD\r\ncat /dev/null\nD\necho ok",
+            "cat <<$'D\\r'\nD\ncat /dev/null\nD\r\necho ok",
+            "cat <<-$'\\tD'\nD\n\t\tD\ncat /dev/null\n\tD\necho ok",
+            "cat <<D\r\nbody\r\nD\r\necho ok\r\n",
+            "cat <<é\nB\né\necho ok",
+            "echo $'\\xff' $'\\u00e9' $'\\uD800' $'\\cé'",
+            "curl file://other/dev/null",
+            "curl file://dev/null",
+            "curl file://localhost:80/dev/null",
+            "curl https://host/file:///dev/null",
+            "curl xfile:///dev/null",
+            "echo 'file:///dev/null'",
+            "curl file:///etc/hosts",
+            "curl file:///dev",
+            "curl file:///dev%252fnull",
+            "grep '/dev/null' file",
+            "grep -n 'of=/dev/null' file",
+        ] {
+            assert_eq!(bash(command), None, "{command:?}");
+        }
+
+        // Only a delimiter refuses bytes the hook cannot know
+        // exactly, benign body or not: guessing could hide the rest.
+        for command in [
+            "cat <<$'\\xff'\nB\n",
+            "cat <<$'\\xC3'$'\\xA9'\nB\né\necho ok",
+            "cat <<$'\\u00e9'\nB\né\necho ok",
+            "cat <<$'\\uD800'\nB\n",
+            "cat <<$'\\U00110000'\nB\n",
+            "cat <<$'\\U7FFFFFFF'\nB\n",
+            "cat <<$'\\cé'\nB\n",
+            "cat <<$(echo $'\\xff')\nB\n",
+        ] {
+            assert_eq!(
+                bash(command),
+                Some(Rule::UndecodableDelimiter),
+                "{command:?}"
+            );
+        }
+        assert!(Rule::UndecodableDelimiter
+            .message(None)
+            .contains("Use a plain delimiter"));
     }
 
     #[test]

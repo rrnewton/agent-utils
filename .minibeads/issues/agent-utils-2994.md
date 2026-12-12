@@ -52,9 +52,12 @@ The hook refuses:
 - Bash process substitution, `<(...)` and `>(...)`;
 - Bash `/dev/` device paths, including `2>/dev/null`, `</dev/null`,
   quoted redirection targets, repeated separators and `..` forms, a
-  path after `=` such as `--output=/dev/null`, and an attached option
-  such as `curl -so/dev/null` (the suffix scan is linear, so a long
-  candidate-filled word cannot run out the hook timeout);
+  path after `=` such as `--output=/dev/null`, an attached option
+  such as `curl -so/dev/null`, and a local `file:` URL at a word or
+  separator boundary (empty or `localhost` authority, either case,
+  one percent decoding; another host or scheme is no local path),
+  the suffix scan linear either way, so a long candidate-filled word
+  cannot run out the hook timeout;
 - a filler pipe keeping zero lines. The asked form is `| head -0`;
   the implementation widens it, by name, to `-n 0`, `-n0`, `-n +0`,
   combined short forms, `--lines 0`, `--lines=0` and abbreviations,
@@ -90,8 +93,13 @@ The hook refuses:
   relative path against the hook input's cwd (no cwd blocks).
 
 Merging stderr with `2>&1` is the mandated form and is never
-refused. The Bash scan is shell-aware: quoted and escaped text,
-comments, grep patterns and heredoc bodies pass (an unquoted heredoc
+refused. The Bash scan is shell-aware, on narrower terms than
+"quoted text passes": a fully quoted device path as an ordinary
+argument or a quoted grep pattern (`grep '/dev/null' file`),
+comments and heredoc bodies pass, but a quoted redirection target,
+an escaped device (`\/dev/null`), a quoted or escaped tool separator
+(`dd of\=/dev/null`) and an unquoted grep device argument
+(`grep x /dev/null`) refuse (an unquoted heredoc
 body's substitutions are scanned, since those run; a here-string's
 word is literal) and arithmetic passes (`for ((i=0;i<(n-1);i++))`,
 `((a<(b)))`, a function or named-coprocess arithmetic body, an
@@ -121,7 +129,15 @@ removal into the same argv, so `dd of\=/dev/null` and
 `curl --output'='/dev/null` refuse while fully quoted discussion
 passes; a heredoc delimiter is literal after quote
 removal (`<<$(echo D)` ends at that line and runs no substitution, and
-an ANSI-C `<<$'D\tE'` ends at the decoded line); a
+an ANSI-C `<<$'D\tE'` ends at the decoded line -- a line equals the
+delimiter exactly, or tab-stripped under `<<-`, a CRLF script's
+carriage return staying in both, and an ANSI-C span closes by
+backslash pairs before decoding, so `$'\c\\'` eats nothing after it);
+a delimiter whose ANSI-C bytes one string cannot hold exactly
+(invalid or fragment-split UTF-8, byte-oriented `\cé`, a `\u`/`\U`
+past ASCII short of the range Bash drops whole, where locale and
+scalar range decide) refuses by name rather than being guessed, the
+same text elsewhere ordinary data; a
 line continuation inside an operator is removed (`<\<newline>(` is a
 process substitution, and one inside or around a `{fd}` prefix leaves
 its redirection); digits are a descriptor only with the
