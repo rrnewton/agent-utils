@@ -1160,3 +1160,131 @@ def test_rename_leaves_the_checkout_index_untouched_in_both_editions(tmp_path: P
     assert result.returncode == 0, result.stderr
     for index, data, mtime in snapshots.values():
         assert (index.read_bytes(), index.stat().st_mtime_ns) == (data, mtime)
+
+
+def test_rename_status_diagnostics_and_errno_match_python(tmp_path: Path) -> None:
+    """#2790 review: unreadable trees refuse per-tree (status diagnostics)
+    and collapsed (the walk, Python's errno spelling), in both editions."""
+
+    import stat as stat_module
+
+    for collapsed in (False, True):
+        pair_tmp = tmp_path / ("collapsed" if collapsed else "per-tree")
+        rust_root, oracle_root = _pair(pair_tmp, _dead_identity())
+        locked: dict[Path, Path] = {}
+        for root in (rust_root, oracle_root):
+            if collapsed:
+                _host_nested(root)
+            else:
+                base = root / "worktrees/slot-a/repo/.muse/worktrees"
+                (base / "skeleton/rs").mkdir(parents=True)
+                (base / "skeleton/rs/notes.txt").write_text("authored\n", encoding="utf-8")
+                _git(root.parent / "upstream-repo", "worktree", "add", "-q", "--detach",
+                     str(base / "lane-x"), "HEAD")
+            locked[root] = root / "worktrees/slot-a/repo/.muse/worktrees/skeleton/rs"
+            locked[root].chmod(0)
+        try:
+            with pytest.raises(wrkslots_cli.Refusal) as caught:
+                _python(oracle_root, os.getpid(), to_agent="agent-host")
+            result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+        finally:
+            for path in locked.values():
+                path.chmod(stat_module.S_IRWXU)
+        assert result.returncode == 1, result.stderr
+        if collapsed:
+            expected = "as a real directory: [Errno 13] Permission denied: 'rs'"
+        else:
+            expected = "Git status for the clean-tree check in"
+            assert "wrote diagnostics:" in str(caught.value) and "wrote diagnostics:" in result.stderr
+        assert expected in str(caught.value)
+        assert expected in result.stderr
+        assert "a slot changes agent only with a clean tree" in result.stderr
+
+
+@pytest.mark.parametrize("spelling", ["empty", "trailing-space"])
+def test_rename_inexact_admin_gitdir_matches_python(tmp_path: Path, spelling: str) -> None:
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    for root in (rust_root, oracle_root):
+        trees = _host_nested(root)
+        admin = Path(_git(trees["x"], "rev-parse", "--absolute-git-dir"))
+        (admin / "gitdir").write_bytes(
+            b"" if spelling == "empty" else os.fsencode(trees["x"] / ".git") + b" \n"
+        )
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(oracle_root, os.getpid(), to_agent="agent-host")
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 1, result.stderr
+    assert "whose gitdir names None instead" in str(caught.value)
+    assert "whose gitdir names None instead" in result.stderr
+
+
+def test_rename_non_utf8_nested_worktree_matches_python(tmp_path: Path) -> None:
+    """#2790 review: admin links are bytes; a refusal names the byte as
+    Python's stderr does (``\\udcff``), and the valid tree renames."""
+
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    admins: dict[Path, tuple[Path, bytes]] = {}
+    for root in (rust_root, oracle_root):
+        exclude = root.parent / "upstream-repo/.git/info/exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("/.muse/worktrees/\n", encoding="utf-8")
+        base = root / "worktrees/slot-a/repo/.muse/worktrees"
+        base.mkdir(parents=True)
+        tree = base / os.fsdecode(b"lane-\xff")
+        _git(root.parent / "upstream-repo", "worktree", "add", "-q", "--detach", str(tree), "HEAD")
+        admin = Path(os.fsdecode((tree / ".git").read_bytes()[len(b"gitdir: "):].strip()))
+        admins[root] = (admin, (admin / "gitdir").read_bytes())
+        (admin / "gitdir").write_bytes(b"")
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(oracle_root, os.getpid(), to_agent="agent-host")
+    assert os.fsdecode(b"lane-\xff") in str(caught.value)
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 1, result.stderr
+    assert "lane-\\udcff" in result.stderr
+    assert "whose gitdir names None instead" in result.stderr
+    for admin, exact in admins.values():
+        (admin / "gitdir").write_bytes(exact)
+    assert _python(oracle_root, os.getpid(), to_agent="agent-host") == 0
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["agent"] == "agent-host"
+
+
+def test_rename_replace_refs_do_not_hide_a_commit_in_both_editions(tmp_path: Path) -> None:
+    """#2790 review: a replace ref reparenting HEAD onto a remote commit
+    must not make an unpublished commit look patch-equivalent."""
+
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    for root in (rust_root, oracle_root):
+        upstream = root.parent / "upstream-repo"
+        worktree = root / "worktrees/slot-a/repo"
+        base = _git(worktree, "rev-parse", "HEAD")
+
+        def scratch(name: str, filename: str, text: str, message: str) -> str:
+            path = root.parent / name
+            _git(upstream, "worktree", "add", "-q", "--detach", str(path), base)
+            (path / filename).write_text(text, encoding="utf-8")
+            _git(path, "add", filename)
+            _git(path, "commit", "-qm", message)
+            return _git(path, "rev-parse", "HEAD")
+
+        _git(upstream, "update-ref", "refs/remotes/origin/main",
+             scratch("landed", "a.txt", "a\n", "land a"))
+        remote = scratch("remote", "evil.txt", "evil\n", "remote evil")
+        _git(upstream, "update-ref", "refs/remotes/origin/other", remote)
+        (worktree / "evil.txt").write_text("evil\n", encoding="utf-8")
+        _git(worktree, "add", "evil.txt")
+        _git(worktree, "commit", "-qm", "own evil")
+        (worktree / "a.txt").write_text("a\n", encoding="utf-8")
+        _git(worktree, "add", "a.txt")
+        _git(worktree, "commit", "-qm", "own a")
+        head = _git(worktree, "rev-parse", "HEAD")
+        replacement = _git(worktree, "commit-tree", head + "^{tree}", "-p", remote,
+                           "-m", "replacement")
+        _git(worktree, "replace", head, replacement)
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(oracle_root, os.getpid(), to_agent="agent-host")
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 1, result.stderr
+    assert "carries 1 commit(s) since its recorded head" in str(caught.value)
+    assert "carries 1 commit(s) since its recorded head" in result.stderr

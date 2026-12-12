@@ -451,3 +451,73 @@ def test_no_command_writes_an_admin_dir(tmp_path: Path) -> None:
     assert renamed.returncode == 0, renamed.stderr
     assert _admin_snapshot(repository) == before
     assert git(repository, "worktree", "list", "--porcelain").stdout == listing
+
+
+def test_rename_refuses_status_diagnostics_for_an_unreadable_directory(tmp_path: Path) -> None:
+    """Per-tree form (#2790 review): status exits 0 but omits the unreadable tree."""
+
+    root = _root(tmp_path)
+    _host_with_trees(root)
+    locked = _checkout(root) / ".muse" / "worktrees" / "skeleton" / "rs"
+    (locked / "notes.txt").write_text("authored\n", encoding="utf-8")
+    locked.chmod(0)
+    try:
+        detail = _refusal(root)
+    finally:
+        locked.chmod(stat.S_IRWXU)
+    assert "Git status for the clean-tree check in" in detail
+    assert "wrote diagnostics:" in detail
+    assert "Permission denied" in detail
+    assert "a slot changes agent only with a clean tree" in detail
+
+
+@pytest.mark.parametrize("spelling", ["empty", "trailing-space", "trailing-tab"])
+def test_rename_refuses_an_inexact_admin_gitdir(tmp_path: Path, spelling: str) -> None:
+    """Only the line ending is stripped; the final component is exactly .git."""
+
+    root = _root(tmp_path)
+    _exclude_nested_root(root)
+    trees = _host_with_trees(root)
+    admin = Path(_git(trees[0], "rev-parse", "--absolute-git-dir"))
+    exact = os.fsencode(trees[0] / ".git")
+    (admin / "gitdir").write_bytes(
+        b"" if spelling == "empty" else exact + (b" \n" if spelling == "trailing-space" else b"\t\n")
+    )
+    detail = _refusal(root)
+    assert "whose gitdir names None instead" in detail
+
+
+def test_every_guard_git_call_takes_no_optional_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2790: verify, branch, common, list, status and published-commits alike."""
+
+    root = _root(tmp_path)
+    landed = _landed_main(root, ("a.txt", "a\n"))
+    _git(_checkout(root), "cherry-pick", landed[0])
+    # The fixture dates are fixed, so reword: a distinct commit whose
+    # patch the landed ref holds, which is what makes cherry run.
+    _git(_checkout(root), "commit", "-q", "--amend", "-m", "same change, own commit")
+    _exclude_nested_root(root)
+    _host_with_trees(root)
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
+    real_run = wrkslots_cli._GitVcs._run
+    real_bytes = wrkslots_cli._GitVcs._run_bytes
+
+    def recording_run(repository: Path, args: object, **kwargs: object) -> object:
+        calls.append((tuple(cast(list[str], args)), dict(cast(dict[str, str], kwargs.get("env_overrides") or {}))))
+        return real_run(repository, cast(list[str], args), **kwargs)  # type: ignore[arg-type]
+
+    def recording_bytes(repository: Path, args: object, **kwargs: object) -> object:
+        calls.append((tuple(cast(list[str], args)), dict(cast(dict[str, str], kwargs.get("env_overrides") or {}))))
+        return real_bytes(repository, cast(list[str], args), **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli._GitVcs, "_run", staticmethod(recording_run))
+    monkeypatch.setattr(wrkslots_cli._GitVcs, "_run_bytes", staticmethod(recording_bytes))
+    config = wrkslots_cli._load_config(str(root), None)
+    record = wrkslots_cli._find_record(wrkslots_cli._load_active(config), "slot-a")
+    wrkslots_cli._assert_clean_tree_for_rebind(config, record)
+    assert calls
+    assert all(env.get("GIT_OPTIONAL_LOCKS") == "0" for _args, env in calls), calls
+    subjects = {args[0] for args, _env in calls if args}
+    assert {"status", "cherry", "worktree", "rev-parse", "symbolic-ref", "rev-list"} <= subjects

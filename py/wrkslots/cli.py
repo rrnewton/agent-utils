@@ -24200,6 +24200,7 @@ def _foreign_read_env(
             probe = subprocess.run(
                 ["git", "-C", str(repository), "rev-parse", "--git-common-dir"],
                 capture_output=True, text=True, check=False, timeout=30,
+                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
             )
         except OSError:
             probe = None
@@ -27162,6 +27163,9 @@ class _GitVcs:
                     completed = subprocess.run(
                         command,
                         text=True,
+                        # Git reports path bytes (#2790): a non-UTF8
+                        # worktree name round-trips, never crashes a read.
+                        errors="surrogateescape",
                         capture_output=True,
                         check=False,
                         env=env,
@@ -27175,6 +27179,7 @@ class _GitVcs:
                         env=env,
                         input_text=input_text,
                         timeout_refusal=expired,
+                        errors="surrogateescape",
                     )
             except OSError as exc:
                 raise Refusal(f"cannot execute Git: {exc}") from exc
@@ -60680,6 +60685,60 @@ _SCRUBBED_GIT_ENV = {
 }
 
 
+class _RebindGitVcs(_GitVcs):
+    """The rename guard's Git: every call takes no optional locks (#2790).
+
+    Not only the status that could refresh the index: verify, branch,
+    common-directory, worktree-list and published-commits calls all run
+    with ``GIT_OPTIONAL_LOCKS=0``, so no guard call depends on what a
+    given Git subcommand happens to write today.
+    """
+
+    def _run(  # type: ignore[override]
+        self,
+        repository: Path,
+        args: Sequence[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+        env_overrides: Mapping[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        timeout_refusal: str | None = None,
+        config: Sequence[tuple[str, str]] = (),
+    ) -> subprocess.CompletedProcess[str]:
+        return _GitVcs._run(
+            repository,
+            args,
+            check=check,
+            input_text=input_text,
+            env_overrides={**(env_overrides or {}), "GIT_OPTIONAL_LOCKS": "0"},
+            timeout_seconds=timeout_seconds,
+            timeout_refusal=timeout_refusal,
+            config=config,
+        )
+
+    def _run_bytes(  # type: ignore[override]
+        self,
+        repository: Path,
+        args: Sequence[str],
+        *,
+        input_bytes: bytes | None = None,
+        env_overrides: Mapping[str, str] | None = None,
+        timeout_seconds: float,
+        timeout_refusal: str,
+        config: Sequence[tuple[str, str]] = (),
+    ) -> subprocess.CompletedProcess[bytes]:
+        return _GitVcs._run_bytes(
+            repository,
+            args,
+            input_bytes=input_bytes,
+            env_overrides={**(env_overrides or {}), "GIT_OPTIONAL_LOCKS": "0"},
+            timeout_seconds=timeout_seconds,
+            timeout_refusal=timeout_refusal,
+            config=config,
+        )
+
+
 def _scrubbed_git(
     vcs: _GitVcs,
     path: Path,
@@ -60687,6 +60746,7 @@ def _scrubbed_git(
     *,
     input_bytes: bytes | None = None,
     allowed: tuple[int, ...] = (0,),
+    refuse_stderr: bool = False,
 ) -> bytes:
     """One git call whose ignore answers the caller cannot control (#1870).
 
@@ -60712,6 +60772,15 @@ def _scrubbed_git(
             if detail
             else f"Git refused the clean-tree check in {path}"
         )
+    if refuse_stderr and result.stderr:
+        # A status that could not open a directory still exits 0 and
+        # simply omits what is inside it (#2790): any diagnostic means
+        # the entry list is not proven complete.
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise Refusal(
+            f"Git status for the clean-tree check in {path} wrote "
+            f"diagnostics: {detail}; a slot changes agent only with a clean tree"
+        )
     return result.stdout
 
 
@@ -60736,6 +60805,46 @@ def _rebind_listed_worktrees(vcs: _GitVcs, repository: Path) -> set[bytes]:
         for field in result.stdout.split(b"\0")
         if field.startswith(b"worktree ")
     }
+
+
+def _rebind_gitdir_checkout(admin_fd: int, admin: Path) -> Path | None:
+    """The checkout an admin ``gitdir`` names exactly, or None (#2790).
+
+    Stricter than ``_registered_checkout`` (retirement tolerates the
+    spellings Git has written): only the line ending is stripped, and
+    the resolved path's final component must be exactly ``.git`` in
+    bytes, so an empty file or ``<dir>/.git `` (a prunable registration
+    Git still lists byte-equal) names no checkout here.
+    """
+
+    try:
+        fd = os.open(
+            "gitdir",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=admin_fd,
+        )
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        raw = os.read(fd, _GITDIR_FILE_LIMIT + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _GITDIR_FILE_LIMIT:
+        return None
+    line = raw
+    if line.endswith(b"\n"):
+        line = line[:-1]
+        if line.endswith(b"\r"):
+            line = line[:-1]
+    if not line:
+        return None
+    named = line if os.path.isabs(line) else os.path.join(os.fsencode(admin), line)
+    resolved = os.path.normpath(named)
+    if os.path.basename(resolved) != b".git":
+        return None
+    return Path(os.fsdecode(os.path.dirname(resolved)))
 
 
 def _rebind_registered_worktree(
@@ -60796,7 +60905,7 @@ def _rebind_registered_worktree(
             f"{shown} names {admin}, which cannot be opened ({exc}); {_REBIND_CLEAN_SUFFIX}"
         ) from exc
     try:
-        back = _registered_checkout(admin_fd, admin)
+        back = _rebind_gitdir_checkout(admin_fd, admin)
     finally:
         os.close(admin_fd)
     if back is None or os.path.normpath(back) != os.path.normpath(directory):
@@ -60979,7 +61088,8 @@ def _assert_clean_tree_for_rebind(
 
     A registered nested worktree is not the checkout's authored work
     either (#2790): it is a separate checkout with its own HEAD, branch
-    and attribution. An untracked or ignored directory entry is
+    and attribution. A blocking untracked or ignored directory entry
+    (a tracked-``.gitignore`` entry kept above is not walked) is
     therefore tolerated when it holds only registered nested worktrees
     and empty directories (``_rebind_nested_directory``). Every commit
     since the recorded head must also be published
@@ -60987,7 +61097,7 @@ def _assert_clean_tree_for_rebind(
     """
 
     ignored: list[tuple[str, bytes]] = []
-    vcs = _GitVcs()
+    vcs = _RebindGitVcs()
     for checkout in record.checkouts:
         path = _stored_path(config, checkout.path, "checkout path")
         if not path.exists():
@@ -61030,6 +61140,7 @@ def _assert_clean_tree_for_rebind(
                     )
                 ),
             ],
+            refuse_stderr=True,
         )
         if status:
             entries = [entry for entry in status.split(b"\0") if entry]

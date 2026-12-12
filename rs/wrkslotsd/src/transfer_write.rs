@@ -27,8 +27,8 @@ use crate::ensure_states::{
     utc_now,
 };
 use crate::finish_write::{
-    cache_globs_for, common_directory, stored_path, stored_repository_path,
-    verify_existing_worktree,
+    cache_globs_for, checkout_branch_no_optional_locks, common_directory_no_optional_locks,
+    stored_path, stored_repository_path, verify_existing_worktree_no_optional_locks,
 };
 use crate::global_state::load_event_chain;
 use crate::heartbeat_write::{assert_caller, release_in_effect};
@@ -123,35 +123,59 @@ fn cgroup_in_slot_box(cgroup_path: &str, slot_type: &str, slot: &str) -> bool {
         .any(|component| component == own || component.ends_with(&format!("-{own}")))
 }
 
-fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|error| format!("cannot execute Git: {error}"))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!(
-            "Git refused in {}: git {}{}",
-            repo.display(),
-            args.join(" "),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
+/// One path's bytes as the Python CLI prints them (#2790): valid UTF-8
+/// as itself, each other byte as its `\udcXX` surrogateescape, which is
+/// what Python's backslashreplace stderr emits. A `String` error cannot
+/// carry the raw bytes, so this is the byte-preserving rendering the
+/// codebase's error type allows.
+fn python_bytes_text(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                return out;
             }
-        ));
+            Err(error) => {
+                let valid = error.valid_up_to();
+                out.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or_default());
+                out.push_str(&format!("\\udc{:02x}", rest[valid]));
+                rest = &rest[valid + 1..];
+            }
+        }
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn git_text_scrubbed(
+fn python_path_text(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+    python_bytes_text(path.as_os_str().as_bytes())
+}
+
+/// Python's OSError rendering: "[Errno N] strerror: 'name'" (the name
+/// the failing call was given, when it had one).
+fn python_os_error(error: &std::io::Error, filename: Option<&[u8]>) -> String {
+    let message = error.to_string();
+    let message = message
+        .rsplit_once(" (os error ")
+        .map(|(head, _)| head)
+        .unwrap_or(&message);
+    match filename {
+        Some(name) => format!(
+            "[Errno {}] {}: '{}'",
+            error.raw_os_error().unwrap_or(1),
+            message,
+            python_bytes_text(name)
+        ),
+        None => format!("[Errno {}] {}", error.raw_os_error().unwrap_or(1), message),
+    }
+}
+
+fn git_scrubbed_output(
     repo: &Path,
     args: &[std::ffi::OsString],
     stdin_bytes: Option<&[u8]>,
-    allowed: &[i32],
-) -> Result<Vec<u8>> {
+) -> Result<std::process::Output> {
     // The ignore decision must not be caller-controlled (#1870):
     // strip every GIT_* knob and the user config locations, disable
     // the user excludes file, and turn off fsmonitor and the
@@ -159,6 +183,11 @@ fn git_text_scrubbed(
     // path count as ignored.
     let mut command = Command::new("git");
     command
+        // Python `_GitVcs._invocation`: replace refs never rewrite the
+        // commits the guard judges (#2790).
+        .arg("--no-replace-objects")
+        .arg("-c")
+        .arg("core.useReplaceRefs=false")
         .arg("-C")
         .arg(repo)
         .arg("-c")
@@ -181,6 +210,7 @@ fn git_text_scrubbed(
         // #2790: no optional locks, so a clean-tree status never
         // rewrites the checkout's index (Python `_SCRUBBED_GIT_ENV`).
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("LC_ALL", "C")
         .args(args)
         .stdout(std::process::Stdio::piped())
@@ -197,20 +227,72 @@ fn git_text_scrubbed(
             let _ = stdin.write_all(bytes);
         }
     }
-    let output = child
+    child
         .wait_with_output()
-        .map_err(|error| format!("cannot execute Git: {error}"))?;
-    let code = output.status.code().unwrap_or(-1);
-    if !allowed.contains(&code) {
+        .map_err(|error| format!("cannot execute Git: {error}"))
+}
+
+/// Python `_scrubbed_git`'s refusal for a failed call.
+fn clean_tree_git_error(repo: &Path, output: &std::process::Output) -> String {
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if detail.is_empty() {
+        format!(
+            "Git refused the clean-tree check in {}",
+            python_path_text(repo)
+        )
+    } else {
+        format!(
+            "Git refused the clean-tree check in {}: {detail}",
+            python_path_text(repo)
+        )
+    }
+}
+
+/// Python `_GitVcs._run`'s refusal for a failed checked call.
+fn git_refused_error(repo: &Path, args: &[&str], output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = if stderr.is_empty() {
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    } else {
+        stderr.trim().to_string()
+    };
+    format!(
+        "Git refused in {}: git {}{}",
+        python_path_text(repo),
+        args.join(" "),
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        }
+    )
+}
+
+fn git_text_scrubbed(
+    repo: &Path,
+    args: &[std::ffi::OsString],
+    stdin_bytes: Option<&[u8]>,
+    allowed: &[i32],
+) -> Result<Vec<u8>> {
+    let output = git_scrubbed_output(repo, args, stdin_bytes)?;
+    if !allowed.contains(&output.status.code().unwrap_or(-1)) {
+        return Err(clean_tree_git_error(repo, &output));
+    }
+    Ok(output.stdout)
+}
+
+/// The guard's status (#2790): a status that could not open a directory
+/// still exits 0 and omits what is inside it, so any diagnostic refuses.
+fn git_status_scrubbed(repo: &Path, args: &[std::ffi::OsString]) -> Result<Vec<u8>> {
+    let output = git_scrubbed_output(repo, args, None)?;
+    if output.status.code() != Some(0) {
+        return Err(clean_tree_git_error(repo, &output));
+    }
+    if !output.stderr.is_empty() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!(
-            "Git refused the clean-tree check in {}: git exited {code}{}",
-            repo.display(),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
+            "Git status for the clean-tree check in {} wrote diagnostics: {detail}; a slot changes agent only with a clean tree",
+            python_path_text(repo)
         ));
     }
     Ok(output.stdout)
@@ -388,7 +470,7 @@ fn tracked_ignored_paths(repo: &Path, candidates: &[Vec<u8>]) -> Result<Vec<Vec<
             continue;
         };
         let hidden = tag == b"S" || tag.iter().all(|byte| byte.is_ascii_lowercase());
-        let shown = String::from_utf8_lossy(source);
+        let shown = python_bytes_text(source);
         if hidden {
             return Err(format!(
                 "ignore rules in {shown} are hidden by an assume-unchanged or skip-worktree bit; a slot changes agent only with its ignore rules visible"
@@ -419,19 +501,25 @@ const GITDIR_FILE_LIMIT: usize = 64 * 1024;
 /// Every path `git worktree list --porcelain -z` names, byte for byte
 /// (#2790, Python `_rebind_listed_worktrees`).
 fn rebind_listed_worktrees(repository: &Path) -> Result<std::collections::HashSet<Vec<u8>>> {
-    let listing = git_text_scrubbed(
+    let output = git_scrubbed_output(
         repository,
         &os_args(&["worktree", "list", "--porcelain", "-z"]),
         None,
-        &[0],
-    )
-    .map_err(|error| {
-        format!(
-            "cannot list the worktrees of {}: {error}",
-            repository.display()
-        )
-    })?;
-    Ok(listing
+    )?;
+    if output.status.code() != Some(0) {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "cannot list the worktrees of {}{}",
+            python_path_text(repository),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ));
+    }
+    Ok(output
+        .stdout
         .split(|byte| *byte == 0)
         .filter_map(|field| field.strip_prefix(b"worktree ".as_slice()))
         .map(<[u8]>::to_vec)
@@ -450,6 +538,9 @@ fn read_small_file(dir: &std::fs::File, name: &str) -> std::io::Result<Option<Ve
         rustix::fs::Mode::empty(),
     )?;
     let mut file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
     let mut raw = Vec::new();
     (&mut file)
         .take((GITDIR_FILE_LIMIT + 1) as u64)
@@ -480,29 +571,31 @@ fn rebind_registered_worktree(
         Err(rustix::io::Errno::NOENT) => return Ok(false),
         Err(error) => {
             return Err(format!(
-                "{} cannot be checked ({error}); {REBIND_CLEAN_SUFFIX}",
-                shown.display()
+                "{} cannot be checked ({}); {REBIND_CLEAN_SUFFIX}",
+                python_path_text(&shown),
+                python_os_error(&std::io::Error::from(error), Some(b".git"))
             ))
         }
     };
     if FileType::from_raw_mode(marker.st_mode) != FileType::RegularFile {
         return Err(format!(
             "{} is not a linked worktree's .git file; {REBIND_CLEAN_SUFFIX}",
-            shown.display()
+            python_path_text(&shown)
         ));
     }
     let raw = read_small_file(dir, ".git")
         .map_err(|error| {
             format!(
-                "{} cannot be read ({error}); {REBIND_CLEAN_SUFFIX}",
-                shown.display()
+                "{} cannot be read ({}); {REBIND_CLEAN_SUFFIX}",
+                python_path_text(&shown),
+                python_os_error(&error, Some(b".git"))
             )
         })?
         .filter(|raw| raw.starts_with(b"gitdir: "))
         .ok_or_else(|| {
             format!(
                 "{} does not name an administrative directory; {REBIND_CLEAN_SUFFIX}",
-                shown.display()
+                python_path_text(&shown)
             )
         })?;
     let mut named_bytes = raw[b"gitdir: ".len()..].to_vec();
@@ -520,9 +613,9 @@ fn rebind_registered_worktree(
     if admin.parent() != Some(worktrees.as_path()) {
         return Err(format!(
             "{} names {}, which is not an administrative directory of {}; {REBIND_CLEAN_SUFFIX}",
-            shown.display(),
-            admin.display(),
-            common.display()
+            python_path_text(&shown),
+            python_path_text(&admin),
+            python_path_text(common)
         ));
     }
     let admin_dir = rustix::fs::open(
@@ -536,41 +629,58 @@ fn rebind_registered_worktree(
     .map(std::fs::File::from)
     .map_err(|error| {
         format!(
-            "{} names {}, which cannot be opened ({error}); {REBIND_CLEAN_SUFFIX}",
-            shown.display(),
-            admin.display()
+            "{} names {}, which cannot be opened ({}); {REBIND_CLEAN_SUFFIX}",
+            python_path_text(&shown),
+            python_path_text(&admin),
+            python_os_error(
+                &std::io::Error::from(error),
+                Some(admin.as_os_str().as_bytes())
+            )
         )
     })?;
-    // `_registered_checkout`: the parent of the path the admin dir's
-    // `gitdir` names (relative to the admin dir when relative).
+    // Python `_rebind_gitdir_checkout`: only the line ending is
+    // stripped, and the resolved path's final component must be
+    // exactly `.git` in bytes, so an empty file or `<dir>/.git ` names
+    // no checkout. Relative is relative to the admin directory.
     let back = read_small_file(&admin_dir, "gitdir")
         .ok()
         .flatten()
         .and_then(|bytes| {
-            let text = String::from_utf8_lossy(&bytes).trim().to_string();
-            let named = std::path::PathBuf::from(text);
+            let mut line = bytes.as_slice();
+            if line.ends_with(b"\n") {
+                line = &line[..line.len() - 1];
+                if line.ends_with(b"\r") {
+                    line = &line[..line.len() - 1];
+                }
+            }
+            if line.is_empty() {
+                return None;
+            }
+            let named = std::path::PathBuf::from(std::ffi::OsString::from_vec(line.to_vec()));
             let named = if named.is_absolute() {
                 named
             } else {
                 admin.join(named)
             };
-            crate::image_mounts::normalize_absolute(&named)
-                .parent()
-                .map(Path::to_path_buf)
+            let resolved = crate::image_mounts::normalize_absolute(&named);
+            if resolved.file_name().map(|name| name.as_bytes()) != Some(b".git".as_slice()) {
+                return None;
+            }
+            resolved.parent().map(Path::to_path_buf)
         });
     let directory_normal = crate::image_mounts::normalize_absolute(directory);
     if back.as_deref() != Some(directory_normal.as_path()) {
         return Err(format!(
             "{} names {}, whose gitdir names {} instead; {REBIND_CLEAN_SUFFIX}",
-            shown.display(),
-            admin.display(),
-            back.map_or_else(|| "None".to_string(), |path| path.display().to_string())
+            python_path_text(&shown),
+            python_path_text(&admin),
+            back.map_or_else(|| "None".to_string(), |path| python_path_text(&path))
         ));
     }
     if !listed.contains(directory.as_os_str().as_bytes()) {
         return Err(format!(
             "{} is not byte-equal to any path Git lists as a worktree; {REBIND_CLEAN_SUFFIX}",
-            directory.display()
+            python_path_text(directory)
         ));
     }
     Ok(true)
@@ -584,33 +694,36 @@ fn rebind_open_on_mount(
     base: (u64, i64),
     shown: &Path,
 ) -> Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::io::AsRawFd as _;
     let file = crate::audit_state::open_dir_component(parent, name).map_err(|error| {
         format!(
-            "cannot open {} as a real directory: {error}; {REBIND_CLEAN_SUFFIX}",
-            shown.display()
+            "cannot open {} as a real directory: {}; {REBIND_CLEAN_SUFFIX}",
+            python_path_text(shown),
+            python_os_error(&error, Some(name.as_bytes()))
         )
     })?;
     let dev = file
         .metadata()
         .map_err(|error| {
             format!(
-                "cannot inspect {}: {error}; {REBIND_CLEAN_SUFFIX}",
-                shown.display()
+                "cannot inspect {}: {}; {REBIND_CLEAN_SUFFIX}",
+                python_path_text(&shown),
+                python_os_error(&error, None)
             )
         })?
         .dev();
     let mount = crate::audit_state::fd_mount_id(file.as_raw_fd()).ok_or_else(|| {
         format!(
-            "cannot determine mount identity for {}; {REBIND_CLEAN_SUFFIX}",
-            shown.display()
+            "cannot determine mount identity for {}: mnt_id is absent; {REBIND_CLEAN_SUFFIX}",
+            python_path_text(&shown)
         )
     })?;
     if (dev, mount) != base {
         return Err(format!(
             "refusing to act through {}: it is on another mount; {REBIND_CLEAN_SUFFIX}",
-            shown.display()
+            python_path_text(&shown)
         ));
     }
     Ok(file)
@@ -636,16 +749,18 @@ fn rebind_nested_member(
     }
     let listing = rustix::fs::Dir::read_from(&dir).map_err(|error| {
         format!(
-            "{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}",
-            shown.display()
+            "{} cannot be listed ({}); {REBIND_CLEAN_SUFFIX}",
+            python_path_text(shown),
+            python_os_error(&std::io::Error::from(error), None)
         )
     })?;
     let mut children: Vec<(Vec<u8>, bool)> = Vec::new();
     for entry in listing {
         let entry = entry.map_err(|error| {
             format!(
-                "{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}",
-                shown.display()
+                "{} cannot be listed ({}); {REBIND_CLEAN_SUFFIX}",
+                python_path_text(shown),
+                python_os_error(&std::io::Error::from(error), None)
             )
         })?;
         let child = entry.file_name().to_bytes().to_vec();
@@ -657,8 +772,9 @@ fn rebind_nested_member(
             Ok(stat) => FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
             Err(error) => {
                 return Err(format!(
-                    "{} cannot be checked ({error}); {REBIND_CLEAN_SUFFIX}",
-                    shown.join(child_os).display()
+                    "{} cannot be checked ({}); {REBIND_CLEAN_SUFFIX}",
+                    python_path_text(&shown.join(child_os)),
+                    python_os_error(&std::io::Error::from(error), Some(&child))
                 ))
             }
         };
@@ -670,7 +786,7 @@ fn rebind_nested_member(
         if !is_dir {
             return Err(format!(
                 "{} is neither a registered nested worktree nor an empty directory; {REBIND_CLEAN_SUFFIX}",
-                shown.join(child_os).display()
+                python_path_text(&shown.join(child_os))
             ));
         }
         rebind_nested_member(
@@ -718,18 +834,28 @@ fn rebind_nested_directory(
     .map(std::fs::File::from)
     .map_err(|error| {
         format!(
-            "{} cannot be opened ({error}); {REBIND_CLEAN_SUFFIX}",
-            checkout_path.display()
+            "{} cannot be opened ({}); {REBIND_CLEAN_SUFFIX}",
+            python_path_text(checkout_path),
+            python_os_error(
+                &std::io::Error::from(error),
+                Some(checkout_path.as_os_str().as_bytes())
+            )
         )
     })?;
     let dev = root
         .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", checkout_path.display()))?
+        .map_err(|error| {
+            format!(
+                "cannot inspect {}: {}",
+                python_path_text(checkout_path),
+                python_os_error(&error, None)
+            )
+        })?
         .dev();
     let mount = crate::audit_state::fd_mount_id(root.as_raw_fd()).ok_or_else(|| {
         format!(
-            "cannot determine mount identity for {}",
-            checkout_path.display()
+            "cannot determine mount identity for {}: mnt_id is absent",
+            python_path_text(checkout_path)
         )
     })?;
     let base = (dev, mount);
@@ -765,13 +891,14 @@ fn assert_rebind_commits_published(
     recorded: &str,
     landed_ref: &str,
 ) -> Result<()> {
-    let head_text = git_text_scrubbed(
-        path,
-        &os_args(&["rev-parse", "--verify", "HEAD^{commit}"]),
-        None,
-        &[0],
-    )?;
-    let head = String::from_utf8_lossy(&head_text).trim().to_string();
+    let head_args = ["rev-parse", "--verify", "HEAD^{commit}"];
+    let head_output = git_scrubbed_output(path, &os_args(&head_args), None)?;
+    if head_output.status.code() != Some(0) {
+        return Err(git_refused_error(path, &head_args, &head_output));
+    }
+    let head = String::from_utf8_lossy(&head_output.stdout)
+        .trim()
+        .to_string();
     if head == recorded {
         return Ok(());
     }
@@ -813,8 +940,14 @@ fn assert_rebind_commits_published(
         &[0, 1, 128],
     )?;
     let cherry_text = if is_sha(String::from_utf8_lossy(&landed).trim()) {
-        let cherry = git_text_scrubbed(path, &os_args(&["cherry", landed_ref, &head]), None, &[0])?;
-        String::from_utf8_lossy(&cherry).into_owned()
+        // Python `patch_equivalents` runs cherry checked, so a failure
+        // is `_run`'s "Git refused in ..." refusal, not the clean-tree one.
+        let cherry_args = ["cherry", landed_ref, head.as_str()];
+        let cherry = git_scrubbed_output(path, &os_args(&cherry_args), None)?;
+        if cherry.status.code() != Some(0) {
+            return Err(git_refused_error(path, &cherry_args, &cherry));
+        }
+        String::from_utf8_lossy(&cherry.stdout).into_owned()
     } else {
         String::new()
     };
@@ -887,10 +1020,8 @@ fn assert_checkouts_clean_for_rebind(
             assert_eden_clean_for_rebind(cfg, record, &name, &path)?;
             continue;
         }
-        verify_existing_worktree(&repository, &path)?;
-        let branch = git_text(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
-            .trim()
-            .to_string();
+        verify_existing_worktree_no_optional_locks(&repository, &path)?;
+        let branch = checkout_branch_no_optional_locks(&path)?;
         let expected_branch = checkout
             .get("branch")
             .and_then(Value::as_str)
@@ -930,7 +1061,7 @@ fn assert_checkouts_clean_for_rebind(
                 ":(exclude,glob){pattern}/**"
             )));
         }
-        let status = git_text_scrubbed(&path, &status_args, None, &[0])?;
+        let status = git_status_scrubbed(&path, &status_args)?;
         if !status.is_empty() {
             let (mut blocking, candidates) = split_status_lines(&status);
             let kept = tracked_ignored_paths(&path, &candidates)?;
@@ -949,15 +1080,16 @@ fn assert_checkouts_clean_for_rebind(
                     (entry.starts_with(b"? ") || entry.starts_with(b"! ")) && entry.ends_with(b"/")
                 });
             if let Some(first) = others.first() {
-                let shown = String::from_utf8_lossy(first);
+                let shown = python_bytes_text(first);
                 return Err(format!(
                     "checkout {name} is dirty or has untracked/ignored files ({shown}); a slot changes agent only with a clean tree: finish or discard the changes first"
                 ));
             }
             if !directories.is_empty() {
                 let listed = rebind_listed_worktrees(&repository)?;
-                let common =
-                    crate::image_mounts::normalize_absolute(&common_directory(&repository)?);
+                let common = crate::image_mounts::normalize_absolute(
+                    &common_directory_no_optional_locks(&repository)?,
+                );
                 for entry in &directories {
                     rebind_nested_directory(&path, &entry[2..], &common, &listed)?;
                 }

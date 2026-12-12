@@ -451,7 +451,7 @@ fn git_run_paced_ssh(
     dev_null_dir: bool,
     ssh_command: Option<&str>,
 ) -> Result<GitOutput> {
-    git_run_paced_env(repo, args, dev_null_dir, ssh_command, None)
+    git_run_paced_env(repo, args, dev_null_dir, ssh_command, None, false)
 }
 
 fn git_run_paced_env(
@@ -460,10 +460,18 @@ fn git_run_paced_env(
     dev_null_dir: bool,
     ssh_command: Option<&str>,
     object_directory: Option<&Path>,
+    no_optional_locks: bool,
 ) -> Result<GitOutput> {
     let deadline = Instant::now() + Duration::from_secs(CREDENTIAL_PACING_WAIT_SECONDS);
     loop {
-        let output = git_run_env(repo, args, dev_null_dir, ssh_command, object_directory)?;
+        let output = git_run_env(
+            repo,
+            args,
+            dev_null_dir,
+            ssh_command,
+            object_directory,
+            no_optional_locks,
+        )?;
         if output.code == 0
             || !network_operation(args)
             || !credential_pacing_refused(&format!("{}\n{}", output.stderr, output.stdout))
@@ -483,7 +491,7 @@ fn git_run_paced_env(
 }
 
 fn git_run(repo: &Path, args: &[&str], dev_null_dir: bool) -> Result<GitOutput> {
-    git_run_env(repo, args, dev_null_dir, None, None)
+    git_run_env(repo, args, dev_null_dir, None, None, false)
 }
 
 fn git_run_env(
@@ -492,6 +500,7 @@ fn git_run_env(
     dev_null_dir: bool,
     ssh_command: Option<&str>,
     object_directory: Option<&Path>,
+    no_optional_locks: bool,
 ) -> Result<GitOutput> {
     let mut command = Command::new("git");
     if let Some(common) = filesystem_common(repo) {
@@ -520,6 +529,10 @@ fn git_run_env(
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
+    if no_optional_locks {
+        // #2790: the rename guard's calls never refresh an index.
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     // #1940: a declared per-remote SSH command, scoped to this command.
     if let Some(ssh) = ssh_command {
         command.env("GIT_SSH_COMMAND", ssh);
@@ -555,7 +568,15 @@ pub(crate) fn git_with_ssh(
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    git_checked(repo, args, git_run_paced(repo, args, false)?)
+    git_maybe(repo, args, false)
+}
+
+fn git_maybe(repo: &Path, args: &[&str], no_optional_locks: bool) -> Result<String> {
+    git_checked(
+        repo,
+        args,
+        git_run_paced_env(repo, args, false, None, None, no_optional_locks)?,
+    )
 }
 
 fn git_checked(repo: &Path, args: &[&str], output: GitOutput) -> Result<String> {
@@ -834,9 +855,19 @@ pub(crate) fn stored_repository_path(cfg: &Cfg, raw: &str) -> Result<(String, Pa
 }
 
 pub(crate) fn common_directory(repository: &Path) -> Result<PathBuf> {
-    let output = git(
+    common_directory_maybe(repository, false)
+}
+
+/// [`common_directory`] with `GIT_OPTIONAL_LOCKS=0` (the #2790 rename guard).
+pub(crate) fn common_directory_no_optional_locks(repository: &Path) -> Result<PathBuf> {
+    common_directory_maybe(repository, true)
+}
+
+fn common_directory_maybe(repository: &Path, no_optional_locks: bool) -> Result<PathBuf> {
+    let output = git_maybe(
         repository,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        no_optional_locks,
     )?;
     let common = PathBuf::from(output.trim());
     let common = if common.is_absolute() {
@@ -854,8 +885,29 @@ pub(crate) fn common_directory(repository: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn verify_existing_worktree(repository: &Path, checkout: &Path) -> Result<String> {
-    let source_common = common_directory(repository)?;
-    let root_output = git(checkout, &["rev-parse", "--show-toplevel"])?;
+    verify_existing_worktree_maybe(repository, checkout, false)
+}
+
+/// [`verify_existing_worktree`] with `GIT_OPTIONAL_LOCKS=0` on every
+/// call (the #2790 rename guard).
+pub(crate) fn verify_existing_worktree_no_optional_locks(
+    repository: &Path,
+    checkout: &Path,
+) -> Result<String> {
+    verify_existing_worktree_maybe(repository, checkout, true)
+}
+
+fn verify_existing_worktree_maybe(
+    repository: &Path,
+    checkout: &Path,
+    no_optional_locks: bool,
+) -> Result<String> {
+    let source_common = common_directory_maybe(repository, no_optional_locks)?;
+    let root_output = git_maybe(
+        checkout,
+        &["rev-parse", "--show-toplevel"],
+        no_optional_locks,
+    )?;
     let root = PathBuf::from(root_output.trim());
     if root.is_symlink() || !root.is_dir() {
         return Err(format!(
@@ -870,14 +922,18 @@ pub(crate) fn verify_existing_worktree(repository: &Path, checkout: &Path) -> Re
             root.display()
         ));
     }
-    if common_directory(checkout)? != source_common {
+    if common_directory_maybe(checkout, no_optional_locks)? != source_common {
         return Err(format!(
             "checkout {} does not belong to repository {}",
             checkout.display(),
             repository.display()
         ));
     }
-    let listing = git(repository, &["worktree", "list", "--porcelain"])?;
+    let listing = git_maybe(
+        repository,
+        &["worktree", "list", "--porcelain"],
+        no_optional_locks,
+    )?;
     let listed = listing.lines().any(|line| {
         line.strip_prefix("worktree ")
             .map(|path| Path::new(path.trim()) == checkout)
@@ -890,7 +946,11 @@ pub(crate) fn verify_existing_worktree(repository: &Path, checkout: &Path) -> Re
             repository.display()
         ));
     }
-    let head_output = git(checkout, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let head_output = git_maybe(
+        checkout,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        no_optional_locks,
+    )?;
     let head = head_output.trim().to_string();
     if !is_sha(&head) {
         return Err(format!(
@@ -902,10 +962,23 @@ pub(crate) fn verify_existing_worktree(repository: &Path, checkout: &Path) -> Re
 }
 
 fn checkout_branch(checkout: &Path) -> Result<String> {
-    let output = git_run(
+    checkout_branch_maybe(checkout, false)
+}
+
+/// The checkout's branch with `GIT_OPTIONAL_LOCKS=0` on every call
+/// (the #2790 rename guard; Python `_GitVcs.branch`).
+pub(crate) fn checkout_branch_no_optional_locks(checkout: &Path) -> Result<String> {
+    checkout_branch_maybe(checkout, true)
+}
+
+fn checkout_branch_maybe(checkout: &Path, no_optional_locks: bool) -> Result<String> {
+    let output = git_run_env(
         checkout,
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
         false,
+        None,
+        None,
+        no_optional_locks,
     )?;
     if output.code == 1 && output.stdout.is_empty() && output.stderr.is_empty() {
         return Err(format!(
@@ -921,10 +994,13 @@ fn checkout_branch(checkout: &Path) -> Result<String> {
         ));
     }
     let branch = output.stdout.trim().to_string();
-    let check = git_run(
+    let check = git_run_env(
         checkout,
         &["check-ref-format", "--allow-onelevel", &branch],
         false,
+        None,
+        None,
+        no_optional_locks,
     )?;
     if check.code != 0 || branch.is_empty() {
         return Err(format!("invalid branch {branch:?}"));
@@ -1887,7 +1963,7 @@ fn fetch_rewritten_scratch_inventory(
         git_checked(
             &repo,
             &args,
-            git_run_paced_env(&repo, &args, false, ssh_command, Some(&objects))?,
+            git_run_paced_env(&repo, &args, false, ssh_command, Some(&objects), false)?,
         )?;
         let fetched_shallow = repo.join("shallow");
         if fetched_shallow.exists() || fetched_shallow.is_symlink() {
