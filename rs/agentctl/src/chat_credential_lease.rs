@@ -3,6 +3,10 @@
 //! The state contains bot and process identities only. A trusted adapter
 //! owns credential access. No executable or provider is wired to this module.
 
+/// Local Linux socket mediator for synthetic transport adapters.
+#[cfg(target_os = "linux")]
+pub mod mediator;
+
 use agent_queue::fsio::{
     atomic_json, open_private_lock, read_private_json, sync_directory, validate_private_directory,
 };
