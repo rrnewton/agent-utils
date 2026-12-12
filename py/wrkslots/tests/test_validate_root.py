@@ -1881,3 +1881,95 @@ def test_legacy_row_without_scratch_namesake_is_git_inspected_like_rust(
         and str(checkout) in str(item["detail"])
         for item in findings
     ), findings
+
+
+def test_reap_stray_reads_fenced_siblings_from_the_records_root(
+    tmp_path: Path,
+) -> None:
+    """Reap (#2497 fenced siblings x #2698): each row's own root, both editions.
+
+    A legacy validate row and a scratch row each own the fenced
+    (and, for the legacy row, ownerless) sibling trees beside their
+    own directory; a same-named fenced tree in the other root is
+    not the row's and stays a reapable stray. A changed
+    ``validate_root`` then refuses the reap by name in both
+    editions, before any ownership is judged.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project, slot="leg01", slot_type="validate", branch=None)
+    assert made.returncode == 0, made.stderr
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    _set_validate_root(project, scratch)
+    made = create(
+        project, slot="val02", slot_type="validate", branch=None,
+        checkout_name="checkout",
+    )
+    assert made.returncode == 0, made.stderr
+    legacy = project / "worktrees" / "validate"
+    fenced_legacy = legacy / ".leg01.fenced.1.deadbeef" / "product"
+    ownerless = legacy / ".leg01.ownerless-validate.cafef00d" / "product"
+    fenced_scratch = scratch / ".val02.fenced.1.deadbeef" / "checkout"
+    impostor = scratch / ".leg01.fenced.1.impostor" / "product"
+    nested = legacy / "leg01" / "nested-stray"
+    for tree in (fenced_legacy, ownerless, fenced_scratch, impostor, nested):
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        added = subprocess.run(
+            ["git", "-C", str(repository), "worktree", "add", "-q",
+             "--detach", str(tree), "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+        assert added.returncode == 0, added.stderr
+
+    # Report mode in both editions: only the other-root namesake.
+    for result in (
+        command(project, "reap-stray-worktrees", "--format", "json"),
+        _rust_ok(project, "reap-stray-worktrees", "--format", "json"),
+    ):
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        assert [row["path"] for row in payload["stray"]] == [str(impostor)]
+        assert payload["retained"] == [], payload
+    # Python --apply reaps exactly the impostor; Rust --apply then
+    # finds nothing and keeps every record-owned tree.
+    applied = command(
+        project, "reap-stray-worktrees", "--format", "json", "--apply"
+    )
+    assert applied.returncode == 0, applied.stderr
+    assert [row["path"] for row in json.loads(applied.stdout)["stray"]] == [
+        str(impostor)
+    ]
+    assert not impostor.exists()
+    rust_applied = _rust_ok(
+        project, "reap-stray-worktrees", "--format", "json", "--apply"
+    )
+    assert rust_applied.returncode == 0, rust_applied.stderr
+    payload = json.loads(rust_applied.stdout)
+    assert payload["stray"] == [] and payload["retained"] == [], payload
+    assert fenced_legacy.is_dir() and ownerless.is_dir()
+    assert fenced_scratch.is_dir()
+
+    # The doctor census names the legacy slot for a nested tree in
+    # both editions, not the configured root's namesake directory.
+    for result in (
+        command(project, "doctor", "--stray-worktrees", "--format", "json"),
+        _rust_ok(project, "doctor-text", "--stray-worktrees", "--format", "json"),
+    ):
+        assert result.returncode == 0, result.stderr
+        rows = {
+            row["path"]: row
+            for row in json.loads(result.stdout)["stray_worktrees"]
+        }
+        assert rows[str(nested)]["kind"] == "nested-in-slot", rows
+        assert rows[str(nested)]["slot"] == "leg01"
+
+    other = tmp_path / "other-root"
+    other.mkdir()
+    _set_validate_root(project, other)
+    refused = command(project, "reap-stray-worktrees", "--format", "json")
+    assert refused.returncode != 0
+    assert "references validation root" in refused.stderr
+    rust_refused = _rust_ok(project, "reap-stray-worktrees", "--format", "json")
+    assert rust_refused.returncode != 0
+    assert "references validation root" in rust_refused.stderr

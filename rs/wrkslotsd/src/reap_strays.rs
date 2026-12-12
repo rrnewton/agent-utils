@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::active_state::{load_cfg, slot_directory};
+use crate::active_state::{
+    assert_validate_root_config_matches_rows, load_cfg, record_value_slot_directory,
+};
 use crate::batch_text::sort_keys;
 use crate::finish_write::stored_path;
 use crate::git_storage_state::git_run;
@@ -451,6 +453,12 @@ pub(crate) fn reap_stray_worktrees(
                 None if key == "records" => continue,
                 None => return Err(format!("{} has no {key} array", doc_path.display())),
             };
+            if key == "slots" {
+                // Python reap refuses an unset/changed validate_root
+                // while a row references it (#2698), before judging
+                // any ownership under the incoherent config.
+                assert_validate_root_config_matches_rows(&cfg, &doc)?;
+            }
             for record in records {
                 if key == "slots" {
                     let slot = record.get("slot").and_then(Value::as_str).ok_or_else(|| {
@@ -460,7 +468,13 @@ pub(crate) fn reap_stray_worktrees(
                         .get("slot_type")
                         .and_then(Value::as_str)
                         .unwrap_or("agent");
-                    let dir = slot_directory(&cfg, slot, slot_type)?;
+                    // The record's own directory (#2698): a validate
+                    // row resolves under its recorded root, or the
+                    // legacy root when it carries no field, so the
+                    // fenced and ownerless siblings below are read
+                    // from that root -- never the other validation
+                    // root, where a same-named tree is not this row's.
+                    let dir = record_value_slot_directory(&cfg, slot, slot_type, record)?;
                     // A checkout under a live removal's fenced path is
                     // mid-removal, never a stray.
                     let generation = record
@@ -930,7 +944,7 @@ pub(crate) fn doctor_stray_worktrees(
                         .get("slot_type")
                         .and_then(Value::as_str)
                         .unwrap_or("agent");
-                    if let Ok(dir) = slot_directory(&cfg, slot, slot_type) {
+                    if let Ok(dir) = record_value_slot_directory(&cfg, slot, slot_type, record) {
                         owned.insert(dir.clone());
                         slot_dirs.push((dir, slot.to_string()));
                     }
