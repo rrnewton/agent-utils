@@ -633,6 +633,106 @@ can escape the measurement. The `capabilities` contract therefore remains
 `uncontained.cpu_timeout=false`; stderr names the weaker fallback once per run instead of implying
 cgroup-equivalent enforcement.
 
+### Keep a step's signals inside the step: pid namespaces
+
+A test that kills processes by name, pattern, or a misread pid file can
+signal work that has nothing to do with it. `run --pid-namespaces` puts each
+step in its own user, pid, and mount namespace, so processes outside the
+step are not visible and cannot be addressed by `kill`, `pkill`, or any
+other pid-based signalling from inside it:
+
+```sh
+dagrun run --dag pipeline.yaml --pid-namespaces
+```
+
+The flag is off by default, belongs to `run` alone (`box` and `sweep` refuse
+it), and works boxed or unboxed; the `capabilities` manifest names it
+`pid_namespace` in both lanes. It guards against accidents, not adversaries.
+Only pid addressing is fenced: the step shares the filesystem (including
+`/tmp`), the network, IPC, Unix and abstract sockets, and cgroupfs as far as
+ordinary permissions allow, so code that wants to reach outside still can.
+Treat it as blast-radius control for trusted commands, never as a sandbox.
+
+Before any node starts, one probe runs the exact step wrapper and proves a
+namespace PID 1 with its own `/proc`, under a ten-second timeout. If
+unprivileged namespaces, `unshare`, or the fresh `/proc` are unavailable,
+the run fails closed with the reason named, starts no step, and exits 1; it
+never degrades quietly to host processes. A step that must reach the host
+process table opts out by name, with a non-empty reason:
+
+```yaml
+steps:
+  - group: test
+    job: user-service
+    cmd: ./exercise-user-service
+    pid_namespace_opt_out_reason: talks to the user service manager
+```
+
+An absent or `null` reason is no opt-out, and a blank one is refused. The
+opt-out is reported, never silent. A namespaced run prints one line on
+stderr at startup, counting the namespaced steps and naming every opt-out
+with its reason (or `opt-outs: none`):
+
+```text
+[scheduler] pid namespaces: 3 step(s) namespaced; opt-outs: test.user-service (talks to the user service manager)
+```
+
+The journal carries the same facts as data: the containment record always
+has `pid_namespaces` as `"true"` or `"false"`, and every `step_start` has
+`pid_namespace` as `namespace`, `host-opt-out`, or `host-default`, plus
+`pid_namespace_opt_out_reason` on an opt-out. Without the flag there is no
+startup line and every step is `host-default`.
+
+**PID 1 is dagrun's init, not your command.** Your command runs as its child,
+so it keeps ordinary signal behaviour instead of PID 1's special rules. The
+init reaps descendants whose parents exit first, so orphaned grandchildren
+do not accumulate as zombies. When the command itself exits, anything it
+left behind, daemonised or not, is sent `SIGTERM`, given one second, and
+then sent `SIGKILL`: no process inside the namespace outlives the step. The
+init handles `SIGINT`, `SIGTERM`, and `SIGHUP` by broadcasting the signal
+through the namespace, so `kill -TERM 1` from inside cancels the step
+itself rather than escaping it. `kill -9 1` from inside does nothing: the
+kernel delivers only handled signals to a namespace init from within its own
+namespace. A command that dies by a signal is reported as exit code 128 plus
+the signal number (143 for `SIGTERM`), which the exit code alone cannot tell
+apart from a command that literally exits with that number.
+
+**The user namespace maps one user.** Your effective uid and gid are mapped
+to themselves, and nothing else is: files you create are yours on the host,
+while every other owner and group reads as the overflow id 65534.
+`setgroups` is denied and supplementary groups are unmapped, so they display
+as the overflow group and cannot be changed. Changing ownership to another
+user fails, and setuid or setgid binaries lose their privilege, so `sudo`
+inside a step does not work. The mount namespace exists to give the step a
+fresh `/proc`; that is the only mount dagrun changes. Propagation is slave,
+so mounts a step makes stay inside it, later host mounts under shared mounts
+appear in the step, and private host mounts do not. Nested namespaces work,
+subject to host limits, although dagrun's own refusal of a run inside a
+step is unchanged.
+
+Some neighbours misbehave in practice even though their sockets are shared,
+because they identify a caller by host process, cgroup, session, or pane.
+`systemctl --user` and the user manager behind it, and Herdr and similar
+managers, can fail or misidentify a namespaced client, and a scope or
+service they start lives outside the step's namespace in any case; `sudo`
+and other setuid tools lose their privilege as above. Give steps that need
+any of those an opt-out with that reason, rather than turning the flag off
+for the whole run.
+
+**Pids mean different things on the two sides.** Inside, pids are small
+namespace pids, and other steps reuse the same numbers. A pid a step writes
+to shared state — a pid file, a lock, a database row, a log another tool
+acts on — is wrong outside the step and may name an unrelated host process
+or none at all; record the step tag or a run identifier instead. The pid
+dagrun reports in status, logs, and the journal is the wrapper's host pid:
+the step's process-group leader and the root of its host process tree, so
+the step stays identifiable from outside. Sending `SIGTERM` to that wrapper
+pid alone does not stop the step; use dagrun's cancellation, or signal the
+whole process group or cgroup, as its teardown does. From inside, members
+of the step's cgroup that live outside the namespace read as `0` in
+`cgroup.procs`, and a process-group or session id whose leader is outside
+may also read as `0`.
+
 ### A wall budget you did not write is derived, not guessed
 
 A step's `timeout` is a wall-clock ceiling, and wall time is load-dependent: the

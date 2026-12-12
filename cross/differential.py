@@ -70,6 +70,10 @@ asserts:
   builds when generated from the same raw rows. Presentation markup may evolve independently;
   the graph, samples, filters, fitted-input data, traces, and profiler-capture manifests may not
   diverge.
+* Opt-in ``--pid-namespaces`` agrees on its step schema and, where the host permits unprivileged
+  user+pid+mount namespaces, on live guest evidence (a step behind a namespace PID 1 with its own
+  ``/proc``, beside a reported opt-out). Where both engines refuse the capability before any step,
+  that refusal parity is a pass and the live check is listed as skipped.
 * The remaining ``run`` comparisons pass ``--no-profile`` (no store WRITE into the harness CWD) and
   ``--no-profile-feedback`` (no store READ / hint refinement), so the base scheduling behavior under
   test stays hermetic and hint-only; feedback parity is asserted separately (above).
@@ -78,9 +82,10 @@ It also keeps the bootstrap ``--version`` / ``--help`` / no-args exit-code check
 ``--userguide`` stdout is BYTE-IDENTICAL across builds (both embed the same single-source guide).
 
 A check that cannot run on the current host or lane (no cgroup-v2 boxing, a parent-owned delegated
-cgroup that must not spawn live scopes, a refused HARD cpuset pin, fewer than two usable CPUs, or a
-core budget below the eight CPUs the CPA memory-cap check needs) is recorded as SKIPPED, a result
-class of its own: it is never counted as a pass, and each skipped check is listed by name with a
+cgroup that must not spawn live scopes, a refused HARD cpuset pin, unavailable pid namespaces,
+fewer than two usable CPUs, or a core budget below the eight CPUs the CPA memory-cap check needs)
+is recorded as SKIPPED, a result class of its own: it is never counted as a pass, and each skipped
+check is listed by name with a
 total. Where both engines refuse a capability identically, that parity is counted as a pass and the
 check the capability would have enabled is still listed as skipped.
 
@@ -317,6 +322,10 @@ SKIP_KINDS: dict[str, str] = {
         "would create a live systemd scope from inside a parent-owned delegated cgroup"
     ),
     "hard-cpuset": "needs a HARD cpuset pin, which both engines refused on this host",
+    "pid-namespace": (
+        "needs unprivileged user+pid+mount namespaces through unshare, "
+        "which both engines refused as unavailable on this host"
+    ),
     "multi-cpu": (
         "needs at least two usable CPUs: two in the CPU affinity mask and a cgroup CPU quota of "
         "at least two cores"
@@ -1683,6 +1692,64 @@ def compare_delegated_children_schema(py: list[str], rs: list[str], rep: Report)
                 "delegated-children-schema:wrong-type-refusal",
                 f"py={po!r}\nrs={ro!r}",
             )
+
+
+def compare_pid_namespace_schema(py: list[str], rs: list[str], rep: Report) -> None:
+    """The pid-namespace opt-out is one typed, explicit-only, cross-edition step field."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "pid-namespace.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                '{"steps":['
+                '{"group":"g","job":"host","cmd":"true",'
+                '"pid_namespace_opt_out_reason":" needs the host process table "},'
+                '{"group":"g","job":"explicit-null","cmd":"true",'
+                '"pid_namespace_opt_out_reason":null},'
+                '{"group":"g","job":"ordinary","cmd":"true"}]}'
+            )
+        _static_parity(py, rs, path, "pid-namespace-schema", rep)
+        po, ro = run(py, ("json", "--dag", path)), run(rs, ("json", "--dag", path))
+        if (
+            po.returncode == ro.returncode == 0
+            and po.stdout == ro.stdout
+            and po.stdout.count('"pid_namespace_opt_out_reason"') == 1
+            # The reason is preserved untrimmed, and only the step that set it carries it:
+            # an explicit null and an absent field both serialize as nothing.
+            and '" needs the host process table "' in po.stdout
+        ):
+            rep.ok("pid-namespace-schema:explicit-only")
+        else:
+            rep.bad(
+                "pid-namespace-schema:explicit-only",
+                f"py={po!r}\nrs={ro!r}",
+            )
+
+        for label, value, phrase in (
+            (
+                "pid-namespace-schema:wrong-type-refusal",
+                "7",
+                "field 'pid_namespace_opt_out_reason' must be a string or null",
+            ),
+            (
+                "pid-namespace-schema:blank-refusal",
+                '"   "',
+                ".pid_namespace_opt_out_reason: must be non-empty",
+            ),
+        ):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '{"steps":[{"group":"g","job":"bad","cmd":"true",'
+                    f'"pid_namespace_opt_out_reason":{value}}}]}}'
+                )
+            po, ro = run(py, ("json", "--dag", path)), run(rs, ("json", "--dag", path))
+            if (
+                po.returncode == ro.returncode == 2
+                and po.stderr == ro.stderr
+                and phrase in po.stderr
+            ):
+                rep.ok(label)
+            else:
+                rep.bad(label, f"py={po!r}\nrs={ro!r}")
 
 
 # --------------------------------------------------------------------------- scalar parity
@@ -7050,8 +7117,8 @@ INVOCATIONS: tuple[Invocation, ...] = (
     Invocation("userguide", ("--userguide",)),
     # `capabilities` prints each engine's machine-readable enforcement manifest (which guards it
     # actually implements: cpu_affinity, cpu_bandwidth, cpu_timeout, memory_max, oom_detection,
-    # pids_guard, run_timeout, wall_timeout, and write_domains) — per LANE, since most of them are
-    # a cgroup read or write and simply do not happen on an uncontained run. The
+    # pid_namespace, pids_guard, run_timeout, wall_timeout, and write_domains) — per LANE, since
+    # most of them are a cgroup read or write and simply do not happen on an uncontained run. The
     # WHOLE POINT is that the two engines must enforce the SAME set, so the manifests are asserted
     # byte-identical. This is the recurrence guard for the historical gap where the Rust runner
     # silently did NOT enforce `cpu_timeout` while the Python runner did: with this check, that
@@ -7098,7 +7165,7 @@ def compare_cli_schema(py: list[str], rs: list[str], rep: Report) -> None:
             "--show-plan", "--no-profile-feedback", "--profile-memory-feedback",
             "--profile-sync",
             "--profile-sync-direction", "--keep-going", "--run-timeout",
-            "--admission",
+            "--admission", "--pid-namespaces",
             "--allow-cgroup-failure",
             "--unsafe-no-cgroups", "--allow-unwise-nest-dagruns", "--small-default-cap", "--quiet",
         ),
@@ -7121,7 +7188,10 @@ def compare_cli_schema(py: list[str], rs: list[str], rep: Report) -> None:
         "run": ("--jobs", "--only"),
         # `box` is a front door for ONE command, not a second `run`. A `--dag` here would mean
         # the two editions had grown different ideas of what the subcommand is for.
-        "box": ("--dag", "--selected", "--ignore-selected-deps", "--stress"),
+        "box": ("--dag", "--selected", "--ignore-selected-deps", "--stress", "--pid-namespaces"),
+        # `--pid-namespaces` belongs to `run` alone; a sweep that grew it would be a second,
+        # unreviewed place deciding what a measured step runs behind.
+        "sweep": ("--pid-namespaces",),
     }
     summary_action_contracts: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         "build": (
@@ -8403,6 +8473,178 @@ def compare_boxed_cpu_bandwidth(
             rep.ok("boxed-cpu-bandwidth")
 
 
+def compare_pid_namespaces(py: list[str], rs: list[str], rep: Report) -> None:
+    """Exercise ``run --pid-namespaces`` live, unboxed, through guest evidence.
+
+    Unboxed on purpose: the namespace wrapper is independent of cgroup boxing, so this check
+    runs wherever unprivileged namespaces work instead of inheriting the boxing skip. The
+    namespaced guest itself records its parent, its own pid, and what its ``/proc`` says, so a
+    run that quietly degraded to host processes cannot pass on exit code alone; an opt-out step
+    beside it proves the reported exception. Nothing here signals a recorded pid: the guest's
+    pids are namespace pids, and the same numbers on the host name unrelated processes.
+
+    A host that refuses unprivileged namespaces is not a divergence when both engines refuse
+    before any step starts: that parity is a pass under its own label, and the live check is a
+    ``pid-namespace`` skip. A one-sided refusal, or success without guest proof, is a failure.
+    """
+    label = "pid-namespaces:live"
+    reason = "needs the host process table"
+    with tempfile.TemporaryDirectory(prefix="dagrun-cross-pid-namespace-") as td:
+        dag_path = os.path.join(td, "pid-namespaces.json")
+        Path(dag_path).write_text(
+            json.dumps(
+                {
+                    "steps": [
+                        {
+                            "group": "g",
+                            "job": "namespaced",
+                            "cmd": (
+                                "read -r self _ < /proc/self/stat; "
+                                "if [ -d /proc/1 ]; then proc1=yes; else proc1=no; fi; "
+                                "printf 'ppid=%s pid=%s proc_self=%s proc1=%s\\n' "
+                                '"$PPID" "$$" "$self" "$proc1" '
+                                '> "$PID_NAMESPACE_EVIDENCE_DIR/namespaced.txt"'
+                            ),
+                            "timeout": 30,
+                            "cpu_timeout": 600,
+                        },
+                        {
+                            "group": "g",
+                            "job": "host",
+                            "cmd": (
+                                "printf 'ppid=%s pid=%s\\n' \"$PPID\" \"$$\" "
+                                '> "$PID_NAMESPACE_EVIDENCE_DIR/host.txt"'
+                            ),
+                            "pid_namespace_opt_out_reason": reason,
+                            "timeout": 30,
+                            "cpu_timeout": 600,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        evidence = {name: os.path.join(td, f"{name}-evidence") for name in ("py", "rs")}
+        logs = {name: os.path.join(td, f"{name}-logs") for name in ("py", "rs")}
+        for directory in evidence.values():
+            os.makedirs(directory)
+        args = (
+            "run", "--dag", dag_path, "-s", "1", "-j", "1", "--pid-namespaces",
+            NOPROF, NOFB, UNBOXED,
+        )
+        outcomes = {
+            name: run(
+                command,
+                args,
+                {
+                    "PID_NAMESPACE_EVIDENCE_DIR": evidence[name],
+                    "DAGRUN_LOG_DIR": logs[name],
+                },
+            )
+            for name, command in (("py", py), ("rs", rs))
+        }
+        unavailable = {
+            name: outcome.returncode != 0
+            and "pid namespaces are unavailable" in outcome.stderr
+            for name, outcome in outcomes.items()
+        }
+        evidence_files = [
+            os.path.join(directory, filename)
+            for directory in evidence.values()
+            for filename in ("namespaced.txt", "host.txt")
+            if os.path.exists(os.path.join(directory, filename))
+        ]
+        if all(unavailable.values()):
+            if evidence_files:
+                # The refusal promises no step was started; guest evidence breaks that promise.
+                rep.bad(
+                    label,
+                    f"both engines refused pid namespaces but steps left evidence "
+                    f"{evidence_files!r}\npy={outcomes['py']}\nrs={outcomes['rs']}",
+                )
+                return
+            # The identical refusal is a real parity check. The namespace itself never ran.
+            rep.ok("pid-namespaces:unavailable-refused")
+            rep.skip(
+                label,
+                "pid-namespace",
+                "both engines refused before any step: pid namespaces are unavailable",
+            )
+            return
+        if any(unavailable.values()) or any(
+            outcome.returncode != 0 for outcome in outcomes.values()
+        ):
+            rep.bad(label, f"py={outcomes['py']}\nrs={outcomes['rs']}")
+            return
+
+        console_line = (
+            "[scheduler] pid namespaces: 1 step(s) namespaced; "
+            f"opt-outs: g.host ({reason})"
+        )
+
+        def facts(path: str) -> dict[str, str]:
+            return dict(
+                item.split("=", 1)
+                for item in Path(path).read_text(encoding="utf-8").split()
+            )
+
+        problems: list[str] = []
+        for name, outcome in outcomes.items():
+            if outcome.stderr.count(console_line) != 1:
+                problems.append(f"{name}: console line {console_line!r} not printed once")
+            if _counts(outcome.stderr) != (2, 0, 0, 0, 0, 0):
+                problems.append(f"{name}: run counts {_counts(outcome.stderr)!r}")
+            try:
+                guest = facts(os.path.join(evidence[name], "namespaced.txt"))
+                host = facts(os.path.join(evidence[name], "host.txt"))
+                rows = [
+                    json.loads(line)
+                    for line in Path(logs[name], "journal.jsonl")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                ]
+            except (OSError, ValueError) as exc:
+                problems.append(f"{name}: could not read guest evidence or journal: {exc}")
+                continue
+            pid = guest.get("pid", "")
+            if not (
+                guest.get("ppid") == "1"
+                and pid.isdigit()
+                and int(pid) > 1
+                and guest.get("proc_self") == pid
+                and guest.get("proc1") == "yes"
+            ):
+                problems.append(f"{name}: guest did not prove a namespace: {guest!r}")
+            if not (host.get("pid", "").isdigit() and int(host["pid"]) > 1):
+                problems.append(f"{name}: opt-out step left no usable evidence: {host!r}")
+            containment = [row["pid_namespaces"] for row in rows if "pid_namespaces" in row]
+            if not containment or any(value != "true" for value in containment):
+                problems.append(f"{name}: journal pid_namespaces={containment!r}")
+            starts = {
+                str(row.get("step", "")): row for row in rows if row.get("event") == "step_start"
+            }
+            expected_starts = {
+                "g.namespaced": ("namespace", None),
+                "g.host": ("host-opt-out", reason),
+            }
+            for tag, (where, expected_reason) in expected_starts.items():
+                row = starts.get(tag, {})
+                if (
+                    row.get("pid_namespace") != where
+                    or row.get("pid_namespace_opt_out_reason") != expected_reason
+                    or not str(row.get("pid", "")).isdigit()
+                    or int(str(row["pid"])) <= 1
+                ):
+                    problems.append(f"{name}: journal step_start {tag}={row!r}")
+        if problems:
+            rep.bad(
+                label,
+                "; ".join(problems) + f"\npy={outcomes['py']}\nrs={outcomes['rs']}",
+            )
+        else:
+            rep.ok(label)
+
+
 def compare_pin_run(
     py: list[str], rs: list[str], rep: Report, *, only_live_scope: bool = False
 ) -> None:
@@ -8546,6 +8788,7 @@ def compare_dagrun(
     compare_yaml_isomorphism(py, rs, rep)
     compare_include_composition(py, rs, rep)
     compare_delegated_children_schema(py, rs, rep)
+    compare_pid_namespace_schema(py, rs, rep)
     compare_scalar_parity(py, rs, rep)
     compare_selected_behavior(py, rs, rep)
     compare_uncarried_config_keys(py, rs, rep)
@@ -8582,6 +8825,7 @@ def compare_dagrun(
     compare_boxed_cpu_bandwidth(py, rs, rep, validation_jobs=validation_jobs)
     compare_operator_build_width(py, rs, rep)
     compare_jobs_env_width(py, rs, rep)
+    compare_pid_namespaces(py, rs, rep)
     compare_pin_run(py, rs, rep)
     yaml_paths = yaml_fixture_paths()
     n_fixtures = len(fixtures) + len(examples) + len(yaml_paths)

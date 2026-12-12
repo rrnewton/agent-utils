@@ -11,6 +11,7 @@ It provides:
 - independent active-step (`--max-steps`) and total CPU (`--max-cpus`) limits;
 - memory- and named-resource-aware concurrent execution;
 - nested cgroup-v2 containment with explicit unboxed opt-outs;
+- opt-in per-step pid namespaces with reported per-step opt-outs;
 - profile feedback, parallel-speedup sweeps, and stress copies; and
 - durable, collision-free CPU reservation for benchmark runs.
 
@@ -43,6 +44,15 @@ dagrun run --dag pipeline.yaml
 Containment is required by default. On a machine where cgroup-v2 delegation is
 intentionally unavailable, add `--allow-cgroup-failure` to accept a visibly
 unboxed run.
+
+`run --pid-namespaces` additionally puts each step in its own user, pid, and
+mount namespace behind a dagrun PID 1, so a stray `kill` or `pkill` can only
+address that step's own processes. It is off by default and guards against
+accidents, not adversaries: filesystem, network, IPC, and sockets stay
+shared. A host that cannot provide the namespaces fails the run before any
+step starts, and a step that needs the host process table opts out with
+`pid_namespace_opt_out_reason`, reported on stderr and in the journal. The
+user guide covers the uid map, PID 1, and what pids mean on each side.
 
 A `run` launched from one of another run's steps is refused and names the outer
 run. Use `--allow-unwise-nest-dagruns` only for a reviewed temporary exception;

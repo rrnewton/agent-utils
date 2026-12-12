@@ -238,6 +238,14 @@ outside the reservation to escape to. An agreed `ERROR`, an `UNTESTABLE` whose
 reason differs or is not one of those two, and a verdict whose exit status does
 not match it are failures.
 
+The opt-in pid-namespace check runs unboxed, because the namespace wrapper
+is independent of cgroup boxing. The namespaced guest records its parent,
+its own pid, and what its `/proc` says, beside a reported opt-out step, so
+success without guest proof is a failure. When a host refuses unprivileged
+namespaces and both editions refuse before any step starts, the identical
+refusal counts as a pass and the live check is listed as skipped
+(`pid-namespace`); a one-sided refusal is a failure.
+
 ## Skipped checks and partial runs
 
 Some checks cannot run everywhere. A skipped check is its own result: it is
@@ -255,6 +263,7 @@ cross[dagrun]: SKIPPED/UNVERIFIED 4 check(s), not counted as passes:
 | `boxing` | no cgroup-v2 boxing: no working systemd `--user` scope, or an outer scheduler with no cgroup subtree to delegate |
 | `delegated-live-scope` | the harness runs inside a parent-owned delegated cgroup, where creating a live systemd scope could escape the outer step |
 | `hard-cpuset` | both engines refused a HARD cpuset pin on this host |
+| `pid-namespace` | both engines refused before any step: unprivileged user+pid+mount namespaces through `unshare` are unavailable on this host |
 | `multi-cpu` | fewer than two usable CPUs: one in the CPU affinity mask, or a cgroup CPU quota below two cores |
 | `eight-cpu` | a core budget below eight CPUs (the tighter of the CPU affinity mask and any cgroup CPU quota), so the CPA planner's memory cap cannot be shown to bind |
 | `c-compiler` | no C compiler (`cc`, `gcc`, or `clang`) to build the account-home shim the herdr-run end-to-end group preloads |
@@ -288,6 +297,15 @@ the local validate run, fails `INCOMPLETE` until the caller declares
 `AGENT_UTILS_CROSS_ALLOW_SKIP=eight-cpu`. The node's width stays resizable
 rather than fixed at eight, because dagrun refuses a fixed width above the
 run's `--max-cpus`, and four-core hosted runners must still run it.
+
+No lane in the table above allows `pid-namespace`. On a host that refuses
+unprivileged namespaces the
+`cross.dagrun.differential` node therefore lists the live check as skipped
+and fails `INCOMPLETE`, hosted CI included, until a caller declares
+`AGENT_UTILS_CROSS_ALLOW_SKIP=pid-namespace` or a lane is deliberately
+changed to allow it. That is the honest default: an allowance written before
+any lane was seen to need one would turn a missing capability into a green
+run nobody chose.
 
 A boxed check counts only when both engines print `cgroup boxing ACTIVE`, which
 they do exactly when they have set up per-step cgroups. When the outer scheduler

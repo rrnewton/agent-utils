@@ -33,6 +33,9 @@ Older changes are in the git history. If your team went down, start with the
 - Provisioning a slot image warns by name when `auto` falls back to fuse without passwordless sudo, and probes a fresh fuse image for `O_TRUNC`, refusing a truncate-ignoring fuse2fs before any checkout exists; existing slots keep mounting unprobed (#1599 image-fuse-otrunc).
 - `wrkslots ttl-report --format json` rows carry the slot `generation`, so `ttl-teardown --expected-generation` can be pinned without reading a status row (#2725 wrkslots-ttl-report-generation).
 
+**dagrun**
+- Partial: `run --pid-namespaces` (opt-in, off by default) puts each step in its own user+pid+mount namespace behind a dagrun PID 1 that reaps adoptees and cleans up leftovers, so a stray kill can only address the step's own processes; a host that cannot provide the namespaces refuses before any step starts, per-step `pid_namespace_opt_out_reason` opt-outs are reported on stderr and in the journal, the reported pid stays the wrapper's host pid, and the issue stays open for default-on test and validate runs (#2922 dagrun-step-pid-namespace).
+
 **vibe-talk**
 - Summaries can run on a Muse harness process (`backend = "muse_exec"`): one isolated, tool-free `muse exec` call per summary through the public launcher, which owns the gateway agent identity, with per-kind fallback chains and the loud health banner (#2964).
 

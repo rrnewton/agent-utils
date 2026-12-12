@@ -4,7 +4,7 @@ status: open
 priority: 1
 issue_type: task
 created_at: 2026-12-08T12:55:00+00:00
-updated_at: 2026-12-08T12:55:00+00:00
+updated_at: 2026-12-12T23:17:25+00:00
 ---
 
 # Description
@@ -29,3 +29,9 @@ Related, not duplicates: #1300 team-pid-namespaces (team liveness scans, P3), #2
 - A test covers pid-1 semantics, host pids in status and logs, and the reported per-step opt-out.
 - User-namespace side effects are documented, including the uid map and shared versus private `/tmp`.
 - The pid namespace is default on for test and validate runs, and a test covers that default.
+
+# Notes
+
+Slice 1 (2026-12-12) lands the opt-in mechanism and covers acceptance criteria 1-3: `run --pid-namespaces` only, off by default, each step in its own user+pid+mount namespace behind a dagrun PID 1 that reaps adoptees and cleans up leftovers, with a fail-closed preflight before any node starts (no quiet degrade to host processes); the reported pid is the wrapper's host pid, and a per-step `pid_namespace_opt_out_reason` is reported on stderr and in the journal; the user guide documents the single-id uid/gid map and overflow id, denied setgroups, shared `/tmp`/filesystem/network/IPC, PID 1 signals, 128+n, user-manager and setuid limits, and accident-not-security scope. Both editions, with a cross differential whose live check is a listed `pid-namespace` skip when both engines refuse an unavailable host; no lane allows that skip, so such a lane ends `INCOMPLETE` until a caller declares it.
+
+This issue stays open for slice 2, acceptance criterion 4: default on for test and validate runs, with a test covering that default. Slice 1 changes no validation DAG and no default.
