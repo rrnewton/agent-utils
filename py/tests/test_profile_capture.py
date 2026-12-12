@@ -408,7 +408,10 @@ time.sleep(READY_DELAY)
 if ANNOUNCE_READY:
     print('Running in flight recorder mode, press Ctrl-C to stop...', flush=True)
 if EARLY_EXIT is not None:
-    time.sleep(EARLY_EXIT)
+    while not pathlib.Path('wprof-release').exists():
+        time.sleep(0.005)
+    pathlib.Path('wprof-exiting.pid.tmp').write_text(str(os.getpid()))
+    os.replace('wprof-exiting.pid.tmp', 'wprof-exiting.pid')
     raise SystemExit(EXIT_CODE)
 while not stopped:
     time.sleep(0.002)
@@ -607,9 +610,23 @@ def test_wprof_early_exit_after_ready_fails_via_pinned_identity_without_killing_
 
     def run_trial(request: IsolatedTrialRequest) -> IsolatedTrialResult:
         nonlocal workload_finished
-        time.sleep(0.03)
+        # Launch only once the fake is gone (#2408), by condition.
+        (request.output_dir / "wprof-release").touch()
+        marker = request.output_dir / "wprof-exiting.pid"
+        deadline = time.monotonic() + 300
+        while not marker.exists():
+            assert time.monotonic() < deadline, "wprof condition backstop"
+            time.sleep(0.005)
+        pid = int(marker.read_text())
+        while Path(f"/proc/{pid}/stat").exists() and Path(
+                f"/proc/{pid}/stat").read_text().rpartition(") ")[2][:1] != "Z":
+            assert time.monotonic() < deadline, "wprof condition backstop"
+            time.sleep(0.005)
         request.notify_guest_launched(request.step, os.getpid(), time.monotonic())
-        time.sleep(0.12)
+        while any(t.name == "dagrun-wprof-stop" and t.is_alive()
+                  for t in threading.enumerate()):
+            assert time.monotonic() < deadline, "wprof condition backstop"
+            time.sleep(0.005)
         workload_finished = True
         return IsolatedTrialResult(returncode=0, wall_s=0.12)
 

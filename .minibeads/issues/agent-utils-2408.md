@@ -59,3 +59,5 @@ This is an owner-346 timing-sensitive test (reply 346, 2026-11-10): it passes on
 - Frequent-red candidates seen on the same row, for cl-tmpfix's audit annex:
   - agentctl `queue_retire::tests::dry_run_lists_without_moving_and_all_pending_takes_every_lane` (queue_retire.rs:221);
   - wrkviz `summarize_core::tests::claude_backend_receives_each_callers_own_schema` (ETXTBSY starting its fake backend).
+
+[spacecraft-preview] 2026-12-12: early-exit test launches only after fake pid is gone and returns only after stop controller thread observes it. Five runs pass load about 33. Other short-window cases and hot gate clauses remain, open.
