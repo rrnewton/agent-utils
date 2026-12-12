@@ -23,20 +23,38 @@ Run `farmd help <command>` for each command's exact options.
   256-bit token once and stores only its SHA-256 in `DIR/tokens/<id>.json`.
   Clients read tokens from a mode-600 `--token-file`, never argv; a wider
   mode refuses as `token-file-mode`. Identity and role come from the
-  credential, never a payload. Refusals name themselves: `missing-token`,
+  credential, never a payload. Deleting `DIR/tokens/<id>.json` revokes it (records
+  reload per transaction). Refusals name themselves: `missing-token`,
   `bad-token`, `wrong-role`, `not-your-job`.
+- `identity --state DIR` prints the server's Ed25519 public key, creating
+  the mode-600 private identity on first use. Every client pins it with
+  `--server-key HEX` (required): each connection opens with a fresh client
+  nonce the server signs, verified before any token or command is sent, so
+  a squatted port collects nothing. Challenge alone is not channel binding:
+  an attacker who can independently reach the genuine server could relay
+  it (in a dropped-tunnel topology the squatter cannot reach the loopback
+  server); the durable fix is SSH stdio or TLS.
 - `serve --state DIR` listens on `127.0.0.1:7411` by default and refuses any
   non-loopback address as `non-loopback-listen`. Options, with defaults:
   `--lease-ms 15000`, `--protected-after-ms 1800000` (30 minutes),
   `--log-cap-bytes 8388608` (8 MiB), `--artifact-cap-bytes 67108864`
   (64 MiB), repeatable `--class-credit class=ms` (ci 7200000, benchmark
-  3600000, batch 600000, backfill 0). Port 0 picks a free port; one JSON
+  3600000, batch 600000, backfill 0), `--connection-deadline-ms 30000`
+  (overall, per read and per write), `--worker-stale-ms 60000`, quotas
+  `--max-queued-jobs 1000`, `--max-active-per-submitter 500`,
+  `--max-state-bytes 68719476736` (blobs+logs), `--retain-terminal-jobs
+  1000` (older records/logs and orphan blobs are deleted, idempotency with
+  them), `--attempt-grace-ms 3600000` past a job's timeout. Zero or
+  huge configuration refuses as `bad-config`; a state root is created
+  mode 0700 and a wider existing one refuses as `state-permissions`. Port 0 picks a free port; one JSON
   line naming the address is printed. A corrupt live record refuses start
   by name, and one flock keeps a second server off the same state.
 - `worker --config FILE` takes strict JSON (unknown fields refuse):
   `state_dir`, `slots`, `cpus`, `memory_bytes`, `disk_bytes`, `labels`,
   `veto_file`, `allowed_submitters` (empty means any authenticated
-  submitter), `poll_ms` (500), `renew_ms` (5000), and `profiles` mapping a
+  submitter), `poll_ms` (500), `renew_ms`
+  (5000, clamped to a third of the granted lease), `setup_timeout_secs`
+  (600), and `profiles` mapping a
   name to `argv` and allowed `classes`. Placeholders are `{checkout}`,
   `{work}`, `{job_id}` only. The worker polls and advertises itself even
   when vetoed or full — so `queue --explain` can say so — but claims only
@@ -46,23 +64,31 @@ Run `farmd help <command>` for each command's exact options.
   `--memory-bytes 0`, `--disk-bytes 0`, `--timeout-secs 3600`,
   `--max-attempts 3`, plus `--label`, `--exclusive`, repeatable `--require`
   and `--output`, and `--bundle/--commit/--tree` for git input. Output
-  paths are relative to the attempt work directory, with no `..`. Full
+  paths are relative to the attempt work directory, with no `..` and
+  neither `job.json` nor `job.log`, which collect writes itself. Full
   commit and tree ids only — never a prefix, branch, or dirty tree.
 - `status`, `queue --explain`, `cancel`, `wait` (`--timeout-ms 600000`,
   exit 0 only on `succeeded`), `collect --out DIR` (writes `job.json`,
   `job.log`, and artifacts at their declared paths, hash-checked).
-- Client commands take `--server` (default `127.0.0.1:7411`) and
-  `--token-file`. A submitter sees and cancels only its own jobs; admin sees
+- Client commands take `--server` (default `127.0.0.1:7411`),
+  `--server-key`, and `--token-file`. A submitter sees and cancels only its own jobs; admin sees
   all; a worker acts only on its current fenced attempt.
 
 ## State and scheduling
 
 Under the state root, one collection per directory: `jobs/<id>.json`,
 `blobs/<sha256>`, `logs/<id>.log`, `workers/<id>.json`, `tokens/<id>.json`,
-plus one lock. Records publish by write-temp, fsync, rename. The server
-handles one connection at a time, so each verb is one locked transaction
-over records reloaded from disk; a slow loopback client can delay others
-until its 30 s read timeout. Restart recovery is reading the records back:
+plus one lock. Records publish by exclusive write-temp, fsync, rename,
+directory fsync, and are revalidated semantically (schema, ids, state and
+attempt shape, outputs, object ids, duplicates) at state load, worker
+claim, and client collect — not merely parsed. Connections are read
+concurrently under an overall deadline, authenticated and capped per verb
+from the header before any body or blob, then each verb is one locked
+transaction under a file lock `handle` itself takes (mint too), over
+records reloaded from disk; a slow client occupies only its own thread,
+and at most two bulk (>1 MiB blob) connections run at once so renewals
+never queue behind a transfer. Clients too refuse any non-loopback or DNS `--server`.
+Restart recovery is reading the records back:
 queued jobs stay queued, running jobs live or expire by their leases.
 
 Submission is idempotent on (submitter, key): a repeat returns the existing
@@ -72,14 +98,21 @@ as `no-worker-can-fit` with the numbers; with none registered it queues and
 says so. Eligibility is profile and class present, labels a superset,
 resources within advertised free capacity, exclusive only on an empty
 worker. A job older than the protection bound is protected: a worker that
-can fit it takes the oldest protected job before any unprotected one, while
-a worker that cannot fit it may take disjoint work. Otherwise jobs order by
+can fit it takes the oldest protected job before any unprotected one; a
+worker it statically fits but whose free capacity it does not is reserved
+and drains instead of taking small work forever, while a worker it cannot
+statically fit may take disjoint work. Worker records older than the
+staleness bound govern neither submit refusal nor explanations, and an
+advertisement must be internally consistent and is bounded by the server's
+own running attempts. Otherwise jobs order by
 submission time minus class credit, then sequence. No quotas or usage
 accounting until a second submitter is real.
 
 ## Leases, logs, artifacts, failure
 
-A claim is a renewable lease with a fencing generation; the server clock
+A claim is a renewable lease with a fencing generation, renewed through
+setup, run, and collection, with fencing and cancellation rechecked
+immediately before spawn; the server clock
 decides expiry. Expiry is not proof of death, so logs, uploads, and reports
 are accepted only from the current generation, and a stale one is refused
 as `stale-generation` and recorded on the job. An expired lease requeues
@@ -91,8 +124,11 @@ grace, SIGKILL) and fails naming the timeout, not retried. Cancelling a
 queued job ends it `cancelled`; a running worker learns on renewal, stops
 its group, and reports `aborted` with proof of what was signalled.
 
-Logs append by expected offset under the cap, with an explicit truncation
-marker; a wrong offset refuses. The server log is the current or last
+The child's log is drained into a local file capped at the server cap plus
+one byte (the rest discarded as it arrives) and appends in chunks by
+expected offset, with an explicit truncation marker; a wrong offset
+refuses. Artifacts are size-checked from metadata before any read. Git
+runs with no operator environment or config, under the setup bound. The server log is the current or last
 attempt's — a fresh claim resets log and artifacts, while attempt history
 keeps the reasons. Declared outputs that exist upload individually under
 the total cap; missing ones are named in the record. Undeclared files stay
@@ -100,13 +136,26 @@ on the worker.
 
 ## Wire, and what is not claimed
 
-One request per connection: a single-line strict JSON header
-(`farmd/wire/v1`, at most 64 KiB, verb, token, blob length and SHA-256)
-plus raw blob bytes; the response has the same framing. Verbs: `submit`,
+One request per connection: a small single-line strict JSON header
+(`farmd/wire/v1`, at most 64 KiB, verb, token, body/blob lengths and blob
+SHA-256), then the JSON body, then raw blob bytes; the response has the
+same framing, so no record rides inside a header. `queue` paginates
+(`offset`/`limit`, at most 100) and the CLI aggregates every page. Verbs: `submit`,
 `claim`, `renew`, `append-log`, `upload`, `get-blob`, `get-log`, `report`,
 `cancel`, `status`, `queue`. Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
-Malformed, oversize, or hash-mismatched input changes no state.
+Malformed, oversize, or hash-mismatched input is refused before its
+transaction (an expired-lease sweep may still run).
+
+Named gaps: static worker capacity/profiles are advertised, not bound at
+enrollment (running work is server-derived; a leaked worker token can
+still lie about static capacity); bulk blobs are held in RAM under their
+per-verb caps rather than streamed to disk; declared checkout/CPU/memory
+limits are not enforced; custody is the proven process group plus a
+parent-death signal on the leader — `setsid` descendants and a killed
+worker's tree need the cgroup work; credits have no per-submitter class
+ACL beyond the active-job quota; `queue` shows worker records to any
+submitter; wall-clock steps move leases.
 
 Not slice 1, and not smuggled in as flags: a second machine, SSH transport,
 TLS, containers, the local governor (the veto file stands in for local

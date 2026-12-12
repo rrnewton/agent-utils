@@ -17,6 +17,7 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   quickstart   first farm in a few minutes
   userguide    every rule, default, and refusal
   token mint   mint a submitter|worker|admin token (hash stored, shown once)
+  identity     print the server public key clients pin (--server-key)
   serve        queue server on a loopback listener
   worker       pull worker from a strict JSON config
   submit       submit a whole run (optional git bundle at an exact commit)
@@ -29,19 +30,21 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
 Client options on submit/status/queue/cancel/wait/collect/worker:
   --server ADDR       default 127.0.0.1:7411
   --token-file FILE   mode-600 token file (required; tokens never ride argv)
+  --server-key HEX    pinned server public key (required; farmd identity)
 ";
 
 fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\n  Prints a 256-bit token once; only its SHA-256 is stored under DIR/tokens/.\n  Save it mode 600:  (umask 077; farmd token mint ... > w1.token)\n",
-        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--class-credit ci=7200000]...\n  Loopback only: a non-loopback --listen refuses by name. Port 0 picks a free\n  port. Prints one JSON line {\"listening\":...,\"state\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
-        "worker" => "farmd worker --config FILE --server ADDR --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...]}}.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
+        "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token.\n",
+        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Loopback only: a non-loopback --listen refuses by name. Port 0 picks a free\n  port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
+        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...]}}.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
         "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
-        "status" => "farmd status --job ID --server ADDR --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
-        "queue" => "farmd queue [--explain] --server ADDR --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
-        "cancel" => "farmd cancel --job ID --server ADDR --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
-        "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
-        "collect" => "farmd collect --job ID --out DIR --server ADDR --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
+        "status" => "farmd status --job ID --server ADDR --server-key HEX --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
+        "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
+        "cancel" => "farmd cancel --job ID --server ADDR --server-key HEX --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
+        "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
+        "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
         _ => return None,
     })
 }
@@ -96,12 +99,13 @@ fn parse_opts(args: &[String], allowed: &[&str], bools: &[&str]) -> Result<Opts,
     Ok(o)
 }
 
-const CLIENT: [&str; 2] = ["server", "token-file"];
+const CLIENT: [&str; 3] = ["server", "token-file", "server-key"];
 
-fn client(o: &Opts) -> Result<(String, String), String> {
+fn client(o: &Opts) -> Result<(String, String, String), String> {
     Ok((
         o.get("server").unwrap_or("127.0.0.1:7411").into(),
         read_token_file(Path::new(o.req("token-file")?))?,
+        o.req("server-key")?.into(),
     ))
 }
 
@@ -111,8 +115,8 @@ fn call(
     body: serde_json::Value,
     blob: &[u8],
 ) -> Result<(serde_json::Value, Vec<u8>), String> {
-    let (addr, token) = client(o)?;
-    request(&addr, Some(&token), verb, body, blob)
+    let (addr, token, key) = client(o)?;
+    request(&addr, &key, Some(&token), verb, body, blob)
 }
 
 fn print(v: &serde_json::Value) {
@@ -156,6 +160,11 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", include_str!("embedded_userguide.md"));
             Ok(())
         }
+        "identity" => {
+            let o = parse_opts(rest, &["state"], &[])?;
+            println!("{}", server::identity(Path::new(o.req("state")?))?);
+            Ok(())
+        }
         "token" => {
             if rest.first().map(|s| s.as_str()) != Some("mint") {
                 return Err("usage: farmd token mint --state DIR --id ID --role ROLE".into());
@@ -177,6 +186,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     "protected-after-ms",
                     "log-cap-bytes",
                     "artifact-cap-bytes",
+                    "connection-deadline-ms",
+                    "worker-stale-ms",
+                    "max-queued-jobs",
+                    "max-active-per-submitter",
+                    "max-state-bytes",
+                    "retain-terminal-jobs",
+                    "attempt-grace-ms",
                     "class-credit",
                 ],
                 &[],
@@ -186,6 +202,15 @@ fn run(args: &[String]) -> Result<(), String> {
             cfg.protected_after_ms = o.num("protected-after-ms", cfg.protected_after_ms)?;
             cfg.log_cap = o.num("log-cap-bytes", cfg.log_cap)?;
             cfg.artifact_cap = o.num("artifact-cap-bytes", cfg.artifact_cap)?;
+            cfg.connection_deadline_ms =
+                o.num("connection-deadline-ms", cfg.connection_deadline_ms)?;
+            cfg.worker_stale_ms = o.num("worker-stale-ms", cfg.worker_stale_ms)?;
+            cfg.max_queued_jobs = o.num("max-queued-jobs", cfg.max_queued_jobs)?;
+            cfg.max_active_per_submitter =
+                o.num("max-active-per-submitter", cfg.max_active_per_submitter)?;
+            cfg.max_state_bytes = o.num("max-state-bytes", cfg.max_state_bytes)?;
+            cfg.retain_terminal_jobs = o.num("retain-terminal-jobs", cfg.retain_terminal_jobs)?;
+            cfg.attempt_grace_ms = o.num("attempt-grace-ms", cfg.attempt_grace_ms)?;
             for c in o.all("class-credit") {
                 let (k, v) = c
                     .split_once('=')
@@ -201,27 +226,43 @@ fn run(args: &[String]) -> Result<(), String> {
             server::serve(cfg, o.get("listen").unwrap_or("127.0.0.1:7411"))
         }
         "worker" => {
-            let o = parse_opts(rest, &["config", "server", "token-file"], &[])?;
-            let (addr, token) = client(&o)?;
+            let o = parse_opts(rest, &["config", CLIENT[0], CLIENT[1], CLIENT[2]], &[])?;
+            let (addr, token, key) = client(&o)?;
             worker::run(
                 addr,
+                key,
                 token,
                 worker::load_config(Path::new(o.req("config")?))?,
             )
         }
         "submit" => submit(rest),
         "status" | "cancel" => {
-            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], "job"], &[])?;
+            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job"], &[])?;
             print(&call(&o, cmd, json!({"job_id": o.req("job")?}), &[])?.0);
             Ok(())
         }
         "queue" => {
             let o = parse_opts(rest, &CLIENT, &["explain"])?;
-            print(&call(&o, "queue", json!({}), &[])?.0);
+            // The wire paginates; the CLI shows the whole queue.
+            let (mut jobs, mut workers, mut offset) = (vec![], vec![], 0u64);
+            loop {
+                let (page, _) = call(&o, "queue", json!({"offset": offset, "limit": 100}), &[])?;
+                jobs.extend(page["jobs"].as_array().cloned().unwrap_or_default());
+                workers.extend(page["workers"].as_array().cloned().unwrap_or_default());
+                match page["next_offset"].as_u64() {
+                    Some(n) if n > offset => offset = n,
+                    _ => break,
+                }
+            }
+            print(&json!({"jobs": jobs, "workers": workers}));
             Ok(())
         }
         "wait" => {
-            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], "job", "timeout-ms"], &[])?;
+            let o = parse_opts(
+                rest,
+                &[CLIENT[0], CLIENT[1], CLIENT[2], "job", "timeout-ms"],
+                &[],
+            )?;
             let deadline = Instant::now() + Duration::from_millis(o.num("timeout-ms", 600_000)?);
             loop {
                 let (body, _) = call(&o, "status", json!({"job_id": o.req("job")?}), &[])?;
@@ -251,6 +292,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
         &[
             CLIENT[0],
             CLIENT[1],
+            CLIENT[2],
             "idempotency-key",
             "label",
             "class",
@@ -310,10 +352,11 @@ fn submit(rest: &[String]) -> Result<(), String> {
 }
 
 fn collect(rest: &[String]) -> Result<(), String> {
-    let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], "job", "out"], &[])?;
+    let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job", "out"], &[])?;
     let (id, out) = (o.req("job")?.to_string(), PathBuf::from(o.req("out")?));
     let (body, _) = call(&o, "status", json!({"job_id": id}), &[])?;
     let job: Job = serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
+    validate_job(&job)?; // record paths are about to drive writes
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     std::fs::write(
         out.join("job.json"),

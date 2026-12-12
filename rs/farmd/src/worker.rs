@@ -8,8 +8,10 @@ use crate::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,9 @@ fn poll_default() -> u64 {
 }
 fn renew_default() -> u64 {
     5_000
+}
+fn setup_default() -> u64 {
+    600
 }
 
 /// One worker-configured profile.
@@ -59,6 +64,9 @@ pub struct WorkerConfig {
     /// Lease renewal interval, milliseconds (default 5000).
     #[serde(default = "renew_default")]
     pub renew_ms: u64,
+    /// Bound on input fetch and checkout, seconds (default 600).
+    #[serde(default = "setup_default")]
+    pub setup_timeout_secs: u64,
     /// Profiles by name.
     pub profiles: BTreeMap<String, Profile>,
 }
@@ -70,11 +78,36 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             .map_err(|e| format!("worker config {}: {e}", path.display()))?,
     )
     .map_err(|e| format!("worker config {}: {e}", path.display()))?;
-    if cfg.slots == 0 || cfg.profiles.is_empty() {
-        return Err("worker config: slots and profiles must be non-empty".into());
+    if !(1..=256).contains(&cfg.slots)
+        || cfg.profiles.is_empty()
+        || cfg.profiles.len() > 64
+        || cfg.cpus > 100_000
+        || cfg.memory_bytes > 1 << 55
+        || cfg.disk_bytes > 1 << 55
+        || !(10..=60_000).contains(&cfg.poll_ms)
+        || !(10..=60_000).contains(&cfg.renew_ms)
+        || !(1..=3_600).contains(&cfg.setup_timeout_secs)
+        || cfg.labels.len() > 64
+        || cfg.allowed_submitters.iter().any(|s| !safe_id(s))
+    {
+        return Err(format!(
+            "bad-config: worker slots {} poll_ms {} renew_ms {} setup_timeout_secs {} profiles {}",
+            cfg.slots,
+            cfg.poll_ms,
+            cfg.renew_ms,
+            cfg.setup_timeout_secs,
+            cfg.profiles.len()
+        ));
     }
+    // The advertisement this config will send must satisfy the server.
+    validate_ad(&advertise(&cfg, &[])).map_err(|e| format!("bad-config: {e}"))?;
     for (name, p) in &cfg.profiles {
-        if p.argv.is_empty() || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str())) {
+        if p.argv.is_empty()
+            || p.argv.len() > 64
+            || p.argv.iter().any(|a| a.len() > 4096)
+            || p.classes.is_empty()
+            || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str()))
+        {
             return Err(format!(
                 "worker config: profile {name} has empty argv or a bad class"
             ));
@@ -102,6 +135,7 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
 #[derive(Clone)]
 struct Ctx {
     addr: String,
+    server_key: String,
     token: String,
     cfg: WorkerConfig,
 }
@@ -113,34 +147,88 @@ impl Ctx {
         body: serde_json::Value,
         blob: &[u8],
     ) -> Result<(serde_json::Value, Vec<u8>), String> {
-        request(&self.addr, Some(&self.token), verb, body, blob)
+        request(
+            &self.addr,
+            &self.server_key,
+            Some(&self.token),
+            verb,
+            body,
+            blob,
+        )
     }
+}
+
+type Running = Vec<((String, u64), Resources)>;
+
+/// Server-granted bounds for one claimed attempt.
+#[derive(Clone, Copy)]
+struct Grant {
+    generation: u64,
+    lease_ms: u64,
+    log_cap: u64,
+    artifact_cap: u64,
 }
 
 /// Poll, claim, and run forever. A server that is down starts nothing new;
 /// the next poll rejoins.
-pub fn run(addr: String, token: String, cfg: WorkerConfig) -> Result<(), String> {
+pub fn run(
+    addr: String,
+    server_key: String,
+    token: String,
+    cfg: WorkerConfig,
+) -> Result<(), String> {
+    secure_state_root(&cfg.state_dir)?;
     std::fs::create_dir_all(cfg.state_dir.join("attempts")).map_err(|e| e.to_string())?;
-    let ctx = Ctx { addr, token, cfg };
-    let running: Arc<Mutex<Vec<(String, Resources)>>> = Arc::new(Mutex::new(vec![]));
+    let ctx = Ctx {
+        addr,
+        server_key,
+        token,
+        cfg,
+    };
+    let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     loop {
         let ad = advertise(&ctx.cfg, &running.lock().unwrap());
         match ctx.call("claim", json!({"ad": ad}), &[]) {
             Ok((body, _)) if !body["job"].is_null() => {
-                let job: Job =
-                    serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
-                let generation = body["generation"].as_u64().unwrap_or(0);
-                running
-                    .lock()
-                    .unwrap()
-                    .push((job.id.clone(), job.spec.resources.clone()));
-                let (c, r) = (ctx.clone(), running.clone());
-                std::thread::spawn(move || {
-                    let id = job.id.clone();
-                    execute(&c, &job, generation);
-                    r.lock().unwrap().retain(|(x, _)| x != &id);
-                });
-                continue; // fill other free slots before sleeping
+                let claimed = (|| -> Result<(Job, Grant), String> {
+                    let job: Job =
+                        serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
+                    // A server record drives paths and a spawn: revalidate it.
+                    validate_job(&job)?;
+                    let g = Grant {
+                        generation: body["generation"].as_u64().unwrap_or(0),
+                        lease_ms: body["lease_ms"].as_u64().unwrap_or(0),
+                        log_cap: body["log_cap_bytes"].as_u64().unwrap_or(0),
+                        artifact_cap: body["artifact_cap_bytes"].as_u64().unwrap_or(0),
+                    };
+                    if job.state != "running"
+                        || job.attempts.last().map(|a| a.generation) != Some(g.generation)
+                        || !(50..=3_600_000).contains(&g.lease_ms)
+                        || !(1..=64 << 20).contains(&g.log_cap)
+                        || !(1..=BLOB_CAP).contains(&g.artifact_cap)
+                    {
+                        return Err(format!("corrupt-record: claim grant for {}", job.id));
+                    }
+                    Ok((job, g))
+                })();
+                match claimed {
+                    Ok((job, grant)) => {
+                        running.lock().unwrap().push((
+                            (job.id.clone(), grant.generation),
+                            job.spec.resources.clone(),
+                        ));
+                        let (c, r) = (ctx.clone(), running.clone());
+                        std::thread::spawn(move || {
+                            let key = (job.id.clone(), grant.generation);
+                            execute(&c, &job, grant, &r);
+                            // By job and generation: a reclaimed attempt of
+                            // the same job keeps its own accounting.
+                            r.lock().unwrap().retain(|(x, _)| x != &key);
+                        });
+                        continue; // fill other free slots before sleeping
+                    }
+                    Err(e) => eprintln!("farmd worker: refusing claim: {e}"),
+                }
             }
             Ok(_) => {}
             Err(e) => eprintln!("farmd worker: claim: {e}"),
@@ -149,7 +237,7 @@ pub fn run(addr: String, token: String, cfg: WorkerConfig) -> Result<(), String>
     }
 }
 
-fn advertise(cfg: &WorkerConfig, running: &[(String, Resources)]) -> Advertisement {
+fn advertise(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) -> Advertisement {
     let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists());
     let used = |f: fn(&Resources) -> u64| running.iter().map(|(_, r)| f(r)).sum::<u64>();
     Advertisement {
@@ -178,18 +266,93 @@ fn advertise(cfg: &WorkerConfig, running: &[(String, Resources)]) -> Advertiseme
     }
 }
 
-fn git(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("git {args:?}: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+/// Git with no operator environment or config (a submitted `.gitattributes`
+/// cannot name a locally configured filter, inherited `GIT_*` cannot
+/// redirect it), bounded by the setup deadline.
+fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
+    if Instant::now() >= deadline {
+        return Err("setup-timeout: past setup bound".into());
+    }
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ])
+    .args(args)
+    .env_clear()
+    .env(
+        "PATH",
+        std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+    )
+    .env("HOME", "/nonexistent-farmd")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .process_group(0);
+    if let Some(t) = std::env::var_os("TMPDIR") {
+        cmd.env("TMPDIR", t);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("git {args:?}: {e}"))?;
+    let mut pipes = [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    let readers: Vec<_> = pipes
+        .iter_mut()
+        .map(|p| {
+            let mut p = p.take().unwrap();
+            std::thread::spawn(move || {
+                let mut b = Vec::new();
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = p.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if b.len() < 1 << 20 {
+                        b.extend_from_slice(&buf[..n.min((1 << 20) - b.len())]);
+                    }
+                }
+                b
+            })
+        })
+        .collect();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= deadline => {
+                let pid = child.id() as i32;
+                if pid > 1 {
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                }
+                let _ = child.wait();
+                return Err(format!("setup-timeout: git {args:?} past setup bound"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("git {args:?}: {e}")),
+        }
+    };
+    let mut out = readers.into_iter().map(|r| r.join().unwrap_or_default());
+    let (stdout, stderr) = (out.next().unwrap(), out.next().unwrap());
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     } else {
-        Err(format!(
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+        Err(truncate_str(
+            &format!("git {args:?}: {}", String::from_utf8_lossy(&stderr).trim()),
+            2048,
         ))
     }
 }
@@ -200,11 +363,15 @@ fn prepare(
     generation: u64,
     attempt: &Path,
     checkout: &Path,
+    deadline: Instant,
 ) -> Result<(), String> {
     if job.spec.input.kind == "none" {
         return std::fs::create_dir_all(checkout).map_err(|e| e.to_string());
     }
     let sha = job.spec.input.blob_sha256.clone().unwrap_or_default();
+    if Instant::now() >= deadline {
+        return Err("setup-timeout: before input fetch".into());
+    }
     let (_, bundle) = ctx.call(
         "get-blob",
         json!({"job_id": job.id, "sha256": sha, "generation": generation}),
@@ -222,19 +389,22 @@ fn prepare(
         bundle_path.to_string_lossy().into_owned(),
         checkout.to_string_lossy().into_owned(),
     );
-    git(&[
-        "-c",
-        "protocol.file.allow=always",
-        "clone",
-        "--no-checkout",
-        &b,
-        &c,
-    ])?;
+    git(
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--no-checkout",
+            &b,
+            &c,
+        ],
+        deadline,
+    )?;
     let commit = job.spec.input.commit.clone().unwrap_or_default();
-    git(&["-C", &c, "checkout", "--detach", &commit])?;
-    let head = git(&["-C", &c, "rev-parse", "HEAD"])?;
-    let tree = git(&["-C", &c, "rev-parse", "HEAD^{tree}"])?;
-    let dirty = git(&["-C", &c, "status", "--porcelain"])?;
+    git(&["-C", &c, "checkout", "--detach", &commit], deadline)?;
+    let head = git(&["-C", &c, "rev-parse", "HEAD"], deadline)?;
+    let tree = git(&["-C", &c, "rev-parse", "HEAD^{tree}"], deadline)?;
+    let dirty = git(&["-C", &c, "status", "--porcelain"], deadline)?;
     if head != commit || Some(&tree) != job.spec.input.tree.as_ref() || !dirty.is_empty() {
         return Err(format!(
             "checkout-verification: HEAD {head} want {commit}, tree {tree} want {:?}, dirty {dirty:?}",
@@ -246,69 +416,199 @@ fn prepare(
 
 struct LogSync {
     path: PathBuf,
-    local: usize,
+    local: u64,
     server: u64,
     truncated: bool,
 }
 
 impl LogSync {
+    /// Send the unsynced suffix in bounded chunks, never rereading the log.
     fn push(&mut self, ctx: &Ctx, job: &Job, generation: u64) -> Result<(), String> {
-        let bytes = std::fs::read(&self.path).unwrap_or_default();
-        if self.truncated || bytes.len() <= self.local {
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
             return Ok(());
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        while !self.truncated && self.local < len {
+            let n = (len - self.local).min(256 * 1024);
+            let mut chunk = vec![0u8; n as usize];
+            f.seek(SeekFrom::Start(self.local))
+                .and_then(|_| f.read_exact(&mut chunk))
+                .map_err(|e| e.to_string())?;
+            let (body, _) = ctx.call(
+                "append-log",
+                json!({"job_id": job.id, "generation": generation, "offset": self.server}),
+                &chunk,
+            )?;
+            self.local += n;
+            self.server = body["log_bytes"].as_u64().unwrap_or(self.server);
+            self.truncated = body["truncated"].as_bool().unwrap_or(false);
         }
-        let (body, _) = ctx.call(
-            "append-log",
-            json!({"job_id": job.id, "generation": generation, "offset": self.server}),
-            &bytes[self.local..],
-        )?;
-        self.local = bytes.len();
-        self.server = body["log_bytes"].as_u64().unwrap_or(self.server);
-        self.truncated = body["truncated"].as_bool().unwrap_or(false);
         Ok(())
+    }
+}
+
+/// Lease renewal for the whole attempt — setup, run, and collection — at
+/// an interval the granted lease can actually survive. The gate serialises
+/// renewals against the final report, so no renewal lands after it.
+struct Lease {
+    job_id: String,
+    generation: u64,
+    stop: AtomicBool,
+    cancelled: AtomicBool,
+    stale: AtomicBool,
+    phase: Mutex<String>,
+    gate: Mutex<()>,
+    interval: Duration,
+}
+
+impl Lease {
+    fn start(ctx: Ctx, job_id: String, grant: Grant) -> Arc<Lease> {
+        let interval =
+            Duration::from_millis(ctx.cfg.renew_ms.min((grant.lease_ms / 3).max(10)).max(10));
+        let lease = Arc::new(Lease {
+            job_id: job_id.clone(),
+            generation: grant.generation,
+            stop: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
+            phase: Mutex::new("setup".into()),
+            gate: Mutex::new(()),
+            interval,
+        });
+        let l = lease.clone();
+        std::thread::spawn(move || {
+            while !l.stop.load(Ordering::SeqCst) {
+                let until = Instant::now() + l.interval;
+                while Instant::now() < until && !l.stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !l.stop.load(Ordering::SeqCst) {
+                    if let Err(e) = l.renew(&ctx) {
+                        if !l.stale.load(Ordering::SeqCst) {
+                            eprintln!("farmd worker: renew {job_id}: {e}");
+                        }
+                    }
+                }
+            }
+        });
+        lease
+    }
+
+    /// One renewal, updating cancellation/fencing. Returns cancellation.
+    fn renew(&self, ctx: &Ctx) -> Result<bool, String> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.load(Ordering::SeqCst) {
+            return Ok(self.cancelled.load(Ordering::SeqCst));
+        }
+        match ctx.call(
+            "renew",
+            json!({"job_id": self.job_id, "generation": self.generation,
+                   "progress": self.phase.lock().unwrap().clone()}),
+            &[],
+        ) {
+            Ok((body, _)) => {
+                let c = body["cancel_requested"].as_bool() == Some(true);
+                self.cancelled.store(c, Ordering::SeqCst);
+                Ok(c)
+            }
+            Err(e) => {
+                if e.starts_with("stale-generation") {
+                    self.stale.store(true, Ordering::SeqCst);
+                }
+                Err(e)
+            }
+        }
     }
 }
 
 fn report(
     ctx: &Ctx,
-    job: &Job,
-    generation: u64,
+    lease: &Lease,
     outcome: &str,
     reason: &str,
     exit: Option<i64>,
     missing: Vec<String>,
 ) {
+    let _g = lease.gate.lock().unwrap_or_else(|e| e.into_inner());
+    lease.stop.store(true, Ordering::SeqCst);
     if let Err(e) = ctx.call(
         "report",
-        json!({"job_id": job.id, "generation": generation, "outcome": outcome, "reason": reason, "exit_code": exit, "missing_outputs": missing}),
+        json!({"job_id": lease.job_id, "generation": lease.generation, "outcome": outcome,
+               "reason": truncate_str(reason, 4000), "exit_code": exit, "missing_outputs": missing}),
         &[],
     ) {
-        eprintln!("farmd worker: report {}: {e}", job.id);
+        eprintln!("farmd worker: report {}: {e}", lease.job_id);
     }
 }
 
-/// Stop a job's own proven group: grace, then kill. Never any other group.
-fn stop_group(child: &mut Child) -> String {
-    let pid = child.id() as i32;
-    assert!(
-        pid > 1 && unsafe { libc::getpgid(pid) } == pid,
-        "child is not its own process group"
-    );
+/// The child's stdout/stderr pipe, drained into the local log up to the
+/// server cap plus one byte (so truncation is provable), the rest discarded
+/// as it arrives: the log fills neither disk nor a blocked pipe.
+fn capped_log(
+    path: &Path,
+    cap: u64,
+) -> Result<(std::fs::File, Arc<AtomicBool>, std::thread::JoinHandle<()>), String> {
+    use std::os::unix::io::FromRawFd;
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err("pipe for job log".into());
+    }
+    unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
+    let (mut read, write) = unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (s, path) = (stop.clone(), path.to_path_buf());
+    let drain = std::thread::spawn(move || {
+        let Ok(mut out) = std::fs::File::create(&path) else {
+            return;
+        };
+        let mut left = cap + 1;
+        let mut buf = [0u8; 8192];
+        loop {
+            match read.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let keep = (n as u64).min(left) as usize;
+                    let _ = out.write_all(&buf[..keep]);
+                    left -= keep as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if s.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = out.flush();
+    });
+    Ok((write, stop, drain))
+}
+
+/// Stop a job's group, proven its own at spawn: grace, then kill. Never
+/// any other group. `setsid` descendants are outside it by design.
+fn stop_group(child: &mut Child, pid: i32) -> String {
     unsafe { libc::kill(-pid, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            break;
-        }
+    while Instant::now() < deadline && unsafe { libc::kill(-pid, 0) } == 0 {
+        let _ = child.try_wait();
         std::thread::sleep(Duration::from_millis(10));
     }
     unsafe { libc::kill(-pid, libc::SIGKILL) };
     let _ = child.wait();
-    let gone = unsafe { libc::kill(-pid, 0) } == -1;
+    let gone = unsafe { libc::kill(-pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     format!("signalled own process group {pid} SIGTERM then SIGKILL; group gone: {gone}")
 }
 
-fn execute(ctx: &Ctx, job: &Job, generation: u64) {
+fn execute(ctx: &Ctx, job: &Job, grant: Grant, running: &Arc<Mutex<Running>>) {
+    let generation = grant.generation;
+    let lease = Lease::start(ctx.clone(), job.id.clone(), grant);
     let attempt = ctx
         .cfg
         .state_dir
@@ -316,17 +616,6 @@ fn execute(ctx: &Ctx, job: &Job, generation: u64) {
         .join(format!("{}-g{generation}", job.id));
     let (work, checkout) = (attempt.join("work"), attempt.join("checkout"));
     let _ = std::fs::remove_dir_all(&attempt);
-    if std::fs::create_dir_all(&work).is_err() {
-        return report(
-            ctx,
-            job,
-            generation,
-            "could_not_run",
-            "cannot create attempt directory",
-            None,
-            vec![],
-        );
-    }
     let log_path = attempt.join("job.log");
     let mut log = LogSync {
         path: log_path.clone(),
@@ -334,29 +623,113 @@ fn execute(ctx: &Ctx, job: &Job, generation: u64) {
         server: 0,
         truncated: false,
     };
-    let fail_setup = |ctx: &Ctx, log: &mut LogSync, e: String| {
-        let _ = std::fs::write(&log.path, format!("[farmd could-not-run] {e}\n"));
+    if std::fs::create_dir_all(&work).is_err() {
+        return report(
+            ctx,
+            &lease,
+            "could_not_run",
+            "cannot create attempt directory",
+            None,
+            vec![],
+        );
+    }
+    let fail_setup = |log: &mut LogSync, e: String| {
+        let _ = std::fs::write(
+            &log.path,
+            format!("[farmd could-not-run] {}\n", truncate_str(&e, 4000)),
+        );
         let _ = log.push(ctx, job, generation);
-        report(ctx, job, generation, "could_not_run", &e, None, vec![]);
+        report(ctx, &lease, "could_not_run", &e, None, vec![]);
     };
-    let Some(profile) = ctx
+    // Recheck everything local, not just profile: the farm's placement
+    // never overrides this box's submitters, labels, or capacity.
+    let others: Vec<Resources> = running
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k != &(job.id.clone(), generation))
+        .map(|(_, r)| r.clone())
+        .collect();
+    let r = &job.spec.resources;
+    let profile = ctx
         .cfg
         .profiles
         .get(&job.spec.profile)
-        .filter(|p| p.classes.contains(&job.spec.class))
-    else {
-        return fail_setup(
-            ctx,
-            &mut log,
-            format!(
-                "profile {} not configured for class {}",
-                job.spec.profile, job.spec.class
-            ),
-        );
+        .filter(|p| p.classes.contains(&job.spec.class));
+    let local_err = if profile.is_none() {
+        Some(format!(
+            "profile {} not configured for class {}",
+            job.spec.profile, job.spec.class
+        ))
+    } else if !(ctx.cfg.allowed_submitters.is_empty()
+        || ctx.cfg.allowed_submitters.contains(&job.submitter))
+    {
+        Some(format!("submitter {} not allowed here", job.submitter))
+    } else if !job
+        .spec
+        .requirements
+        .iter()
+        .all(|l| ctx.cfg.labels.contains(l))
+    {
+        Some(format!(
+            "labels {:?} not carried here",
+            job.spec.requirements
+        ))
+    } else if r
+        .cpus
+        .saturating_add(others.iter().fold(0u64, |n, o| n.saturating_add(o.cpus)))
+        > ctx.cfg.cpus
+        || r.memory_bytes.saturating_add(
+            others
+                .iter()
+                .fold(0u64, |n, o| n.saturating_add(o.memory_bytes)),
+        ) > ctx.cfg.memory_bytes
+        || r.disk_bytes.saturating_add(
+            others
+                .iter()
+                .fold(0u64, |n, o| n.saturating_add(o.disk_bytes)),
+        ) > ctx.cfg.disk_bytes
+    {
+        Some("resources over this worker's free capacity".into())
+    } else if (r.exclusive && !others.is_empty()) || others.iter().any(|o| o.exclusive) {
+        Some("exclusive attempt would not be alone".into())
+    } else {
+        None
     };
-    if let Err(e) = prepare(ctx, job, generation, &attempt, &checkout) {
-        return fail_setup(ctx, &mut log, e);
+    if let Some(e) = local_err {
+        return fail_setup(&mut log, e);
     }
+    let profile = profile.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(ctx.cfg.setup_timeout_secs);
+    if let Err(e) = prepare(ctx, job, generation, &attempt, &checkout, deadline) {
+        if lease.stale.load(Ordering::SeqCst) {
+            lease.stop.store(true, Ordering::SeqCst);
+            return;
+        }
+        return fail_setup(&mut log, e);
+    }
+    // Fencing and cancellation rechecked immediately before spawn, however
+    // long setup took: a stale or cancelled attempt runs nothing.
+    match lease.renew(ctx) {
+        Ok(false) => {}
+        Ok(true) => {
+            return report(
+                ctx,
+                &lease,
+                "aborted",
+                "cancelled before spawn",
+                None,
+                vec![],
+            );
+        }
+        Err(e) if lease.stale.load(Ordering::SeqCst) => {
+            eprintln!("farmd worker: {} {e}", job.id);
+            lease.stop.store(true, Ordering::SeqCst);
+            return;
+        }
+        Err(e) => return fail_setup(&mut log, format!("pre-spawn lease check: {e}")),
+    }
+    *lease.phase.lock().unwrap() = "running".into();
     let argv: Vec<String> = profile
         .argv
         .iter()
@@ -366,85 +739,139 @@ fn execute(ctx: &Ctx, job: &Job, generation: u64) {
                 .replace("{job_id}", &job.id)
         })
         .collect();
-    let log_file = match std::fs::File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => return fail_setup(ctx, &mut log, e.to_string()),
+    let (log_file, log_stop, drain) = match capped_log(&log_path, grant.log_cap) {
+        Ok(v) => v,
+        Err(e) => return fail_setup(&mut log, e),
     };
-    let mut child = match Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .current_dir(&work)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone().unwrap())
         .stderr(log_file)
-        .process_group(0)
-        .spawn()
-    {
+        .process_group(0);
+    unsafe {
+        // The leader at least dies with the worker; cgroup custody for the
+        // whole tree is a named gap, not claimed here.
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return fail_setup(
-                ctx,
-                &mut log,
-                format!("spawn profile {}: {e}", job.spec.profile),
-            )
+            log_stop.store(true, Ordering::SeqCst);
+            let _ = drain.join();
+            return fail_setup(&mut log, format!("spawn profile {}: {e}", job.spec.profile));
         }
     };
-    let (start, mut next_renew) = (
-        Instant::now(),
-        Instant::now() + Duration::from_millis(ctx.cfg.renew_ms),
-    );
+    let pid = child.id() as i32;
+    if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
+        let _ = child.kill();
+        let _ = child.wait();
+        log_stop.store(true, Ordering::SeqCst);
+        let _ = drain.join();
+        return fail_setup(&mut log, "child is not its own process group".into());
+    }
+    let (start, mut next_log) = (Instant::now(), Instant::now() + lease.interval);
     let (outcome, mut reason, exit) = loop {
         if let Ok(Some(status)) = child.try_wait() {
             let code = status.code().map(|c| c as i64);
-            break if status.success() {
-                ("succeeded", format!("exit {code:?}"), code)
+            // Background members do not outlive the attempt or its slot.
+            let leftover = if unsafe { libc::kill(-pid, 0) } == 0 {
+                format!("; stopped remaining group: {}", stop_group(&mut child, pid))
             } else {
-                ("failed", format!("exit {code:?} ({status})"), code)
+                String::new()
+            };
+            break if status.success() {
+                ("succeeded", format!("exit {code:?}{leftover}"), code)
+            } else {
+                (
+                    "failed",
+                    format!("exit {code:?} ({status}){leftover}"),
+                    code,
+                )
             };
         }
+        if lease.stale.load(Ordering::SeqCst) {
+            // Fenced out: another attempt owns the job. Stop ours, say nothing.
+            let _ = stop_group(&mut child, pid);
+            log_stop.store(true, Ordering::SeqCst);
+            let _ = drain.join();
+            lease.stop.store(true, Ordering::SeqCst);
+            return;
+        }
+        if lease.cancelled.load(Ordering::SeqCst) {
+            let proof = stop_group(&mut child, pid);
+            break ("aborted", format!("cancelled; {proof}"), None);
+        }
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
-            let proof = stop_group(&mut child);
+            let proof = stop_group(&mut child, pid);
             break (
                 "failed",
                 format!("timeout: {}s exceeded; {proof}", job.spec.timeout_secs),
                 None,
             );
         }
-        if Instant::now() >= next_renew {
-            next_renew = Instant::now() + Duration::from_millis(ctx.cfg.renew_ms);
+        if Instant::now() >= next_log {
+            next_log = Instant::now() + lease.interval;
             let _ = log.push(ctx, job, generation);
-            match ctx.call("renew", json!({"job_id": job.id, "generation": generation, "progress": format!("running {}ms", start.elapsed().as_millis())}), &[]) {
-                Ok((body, _)) if body["cancel_requested"].as_bool() == Some(true) => {
-                    let proof = stop_group(&mut child);
-                    break ("aborted", format!("cancelled; {proof}"), None);
-                }
-                Ok(_) => {}
-                Err(e) if e.starts_with("stale-generation") => {
-                    // Fenced out: another attempt owns the job. Stop ours, say nothing.
-                    eprintln!("farmd worker: {} {e}", job.id);
-                    let _ = stop_group(&mut child);
-                    return;
-                }
-                Err(e) => eprintln!("farmd worker: renew {}: {e}", job.id),
-            }
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    *lease.phase.lock().unwrap() = "collecting".into();
+    log_stop.store(true, Ordering::SeqCst);
+    let _ = drain.join();
+    if lease.stale.load(Ordering::SeqCst) {
+        lease.stop.store(true, Ordering::SeqCst);
+        return;
+    }
     let _ = log.push(ctx, job, generation);
     let mut missing = vec![];
+    let mut left = grant.artifact_cap;
+    let work_real = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
     for out in &job.spec.outputs {
-        match std::fs::read(work.join(out)) {
-            Ok(bytes) => {
-                if let Err(e) = ctx.call(
+        let path = work.join(out);
+        // No-follow and contained: a symlinked output (or parent) cannot
+        // exfiltrate a token file or read /dev/zero.
+        if !std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&work_real)) {
+            missing.push(out.clone());
+            continue;
+        }
+        // Metadata before reading: an artifact over what remains of the
+        // cap never enters RAM, and the read itself is capped too.
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() <= left => {
+                let mut bytes = Vec::new();
+                let read = std::fs::File::open(&path)
+                    .and_then(|f| f.take(left + 1).read_to_end(&mut bytes));
+                if read.is_err() || bytes.len() as u64 > left {
+                    missing.push(out.clone());
+                    reason = format!("{reason}; artifact-cap: {out} grew past {left} bytes left");
+                    continue;
+                }
+                match ctx.call(
                     "upload",
                     json!({"job_id": job.id, "generation": generation, "path": out}),
                     &bytes,
                 ) {
-                    missing.push(out.clone());
-                    reason = format!("{reason}; upload {out} refused: {e}");
+                    Ok(_) => left -= bytes.len() as u64,
+                    Err(e) => {
+                        missing.push(out.clone());
+                        reason = format!("{reason}; upload {out} refused: {e}");
+                    }
                 }
             }
-            Err(_) => missing.push(out.clone()),
+            Ok(m) if m.is_file() => {
+                missing.push(out.clone());
+                reason = format!(
+                    "{reason}; artifact-cap: {out} is {} bytes, {left} left",
+                    m.len()
+                );
+            }
+            _ => missing.push(out.clone()),
         }
     }
-    report(ctx, job, generation, outcome, &reason, exit, missing);
+    report(ctx, &lease, outcome, &reason, exit, missing);
 }

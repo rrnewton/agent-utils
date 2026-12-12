@@ -7,10 +7,9 @@
 //! refuses non-loopback addresses and there is no TLS. See
 //! `ai_docs/plans/2026-12-12-job-farm-prototype.md`.
 //!
-//! Deliberate simplifications, all inside the plan's seams: the server
-//! handles one connection at a time (that is the locked transaction, and a
-//! slow loopback client can delay others until its read timeout), every
-//! transaction reloads the records from disk, the log on the server is the
+//! Deliberate simplifications, all inside the plan's seams: connections are
+//! read concurrently under an overall deadline but transactions serialise
+//! on one lock, every transaction reloads the records from disk, the log on the server is the
 //! current/last attempt's (a fresh claim resets log and artifacts; attempt
 //! history keeps the reasons), and a `get-log` verb joins the plan's verb
 //! list because collecting a durable log needs it. The governor from the
@@ -29,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +40,12 @@ pub const JOB_SCHEMA: &str = "farmd/job/v1";
 pub const HEADER_CAP: u64 = 64 * 1024;
 /// Largest blob on the wire, bytes (bundles; logs/artifacts have own caps).
 pub const BLOB_CAP: u64 = 512 * 1024 * 1024;
+/// Largest request JSON body (carried after the header, never inside it).
+pub const REQUEST_BODY_CAP: u64 = 256 * 1024;
+/// Largest response JSON body (one bounded queue page fits easily).
+pub const RESPONSE_BODY_CAP: u64 = 32 * 1024 * 1024;
+/// Largest single log chunk a worker may send.
+pub const LOG_CHUNK_CAP: u64 = 1024 * 1024;
 /// Job classes.
 pub const CLASSES: [&str; 4] = ["ci", "benchmark", "batch", "backfill"];
 
@@ -76,26 +81,100 @@ pub fn full_oid(s: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-/// Whether `s` is a declared output path: relative, no `..`, no empty part.
+/// Whether `s` is a declared output path: relative, bounded, no `..`, no
+/// empty/control part, and not a name `collect` writes itself.
 pub fn safe_output(s: &str) -> bool {
     !s.is_empty()
+        && s.len() <= 512
+        && !matches!(s, "job.json" | "job.log")
         && !s.starts_with('/')
-        && s.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+        && !s.chars().any(|c| c.is_control() || c == '\\')
+        && s.split('/')
+            .all(|p| !p.is_empty() && p.len() <= 255 && p != "." && p != "..")
 }
 
-/// Publish `bytes` at `path` by write-temp, fsync, rename.
+/// Whether `s` is a lowercase SHA-256 hex digest.
+pub fn sha256_id(s: &str) -> bool {
+    s.len() == 64
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+/// Truncate to at most `max` bytes on a character boundary.
+pub fn truncate_str(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max.saturating_sub(3);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+/// Create a state root mode 0700, or refuse an existing wider one. Bundles,
+/// logs, and artifacts must not be readable by other local users.
+pub fn secure_state_root(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if path.exists() {
+        let m = std::fs::metadata(path).map_err(|e| format!("state {}: {e}", path.display()))?;
+        if !m.is_dir() {
+            return Err(format!("state-not-directory: {}", path.display()));
+        }
+        let mode = m.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "state-permissions: {} is {mode:03o}, must be 700 (chmod 700 it)",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("mkdir {}: {e}", path.display()))
+}
+
+/// Publish `bytes` at `path` by exclusive temp write (0600), fsync, rename,
+/// directory fsync.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or("no parent directory")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), now_ms()));
-    {
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let write = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
         f.write_all(bytes)
             .and_then(|()| f.sync_all())
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            .map_err(|e| format!("write {}: {e}", tmp.display()))
+    })();
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Declared job resources.
@@ -239,7 +318,7 @@ impl Job {
 }
 
 /// A profile as advertised by a worker (never its argv).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileAd {
     /// Profile name.
@@ -250,7 +329,7 @@ pub struct ProfileAd {
 
 /// What a worker advertises on every claim poll, vetoed and full included,
 /// so `queue --explain` reads the same records the claim pass reads.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Advertisement {
     /// Labels carried.
@@ -305,6 +384,227 @@ pub struct TokenRecord {
     pub sha256: String,
 }
 
+fn bad(what: &str) -> String {
+    format!("corrupt-record: {what}")
+}
+fn bounded(s: &str, max: usize) -> bool {
+    s.len() <= max && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+fn unique(v: &[String]) -> bool {
+    let mut s: Vec<&String> = v.iter().collect();
+    s.sort();
+    s.windows(2).all(|w| w[0] != w[1])
+}
+
+/// Semantic spec validation shared by submit, state load, worker, and client.
+/// `stored` requires a bundle hash; a fresh submit has not been assigned one.
+pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
+    let r = &spec.resources;
+    if !safe_id(&spec.idempotency_key)
+        || !safe_id(&spec.profile)
+        || spec.label.is_empty()
+        || !bounded(&spec.label, 256)
+        || !CLASSES.contains(&spec.class.as_str())
+        || !(1..=7 * 86_400).contains(&spec.timeout_secs)
+        || !(1..=20).contains(&spec.max_attempts)
+        || r.cpus == 0
+        || r.cpus > 100_000
+        || r.memory_bytes > 1 << 55
+        || r.disk_bytes > 1 << 55
+        || spec.requirements.len() > 32
+        || spec
+            .requirements
+            .iter()
+            .any(|l| l.is_empty() || !bounded(l, 128))
+        || !unique(&spec.requirements)
+        || spec.outputs.len() > 64
+        || spec.outputs.iter().any(|o| !safe_output(o))
+        || !unique(&spec.outputs)
+    {
+        return Err(bad(
+            "job spec ids/class/limits/resources/requirements/outputs",
+        ));
+    }
+    match spec.input.kind.as_str() {
+        "none"
+            if spec.input.commit.is_none()
+                && spec.input.tree.is_none()
+                && (!stored || spec.input.blob_sha256.is_none()) =>
+        {
+            Ok(())
+        }
+        "git-bundle"
+            if spec.input.commit.as_deref().is_some_and(full_oid)
+                && spec.input.tree.as_deref().is_some_and(full_oid)
+                && (!stored || spec.input.blob_sha256.as_deref().is_some_and(sha256_id)) =>
+        {
+            Ok(())
+        }
+        _ => Err(bad("job input kind/object ids/blob hash")),
+    }
+}
+
+/// Semantic job-record validation at every boundary a record can drive a
+/// path, spawn, or unwrap: state load, worker claim, client collect.
+pub fn validate_job(j: &Job) -> Result<(), String> {
+    validate_spec(&j.spec, true)?;
+    let states = [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "could_not_run",
+        "cancelled",
+        "aborted",
+    ];
+    let outcomes = [
+        "succeeded",
+        "failed",
+        "could_not_run",
+        "aborted",
+        "lease_expired",
+    ];
+    if j.schema != JOB_SCHEMA
+        || !safe_id(&j.id)
+        || j.sequence == 0
+        || !safe_id(&j.submitter)
+        || !sha256_id(&j.body_sha256)
+        || !states.contains(&j.state.as_str())
+        || j.attempts.len() as u64 > j.spec.max_attempts
+        || j.log_bytes > BLOB_CAP
+        || j.stale_rejections.len() > 100
+        || j.stale_rejections.iter().any(|s| !bounded(s, 1024))
+        || j.result_reason
+            .as_deref()
+            .is_some_and(|s| !bounded(s, 4096))
+        || j.progress.as_deref().is_some_and(|s| !bounded(s, 512))
+        || j.exit_code.is_some_and(|c| !(-256..=256).contains(&c))
+        || j.missing_outputs
+            .iter()
+            .any(|o| !j.spec.outputs.contains(o))
+        || !unique(&j.missing_outputs)
+        || j.artifacts.len() > j.spec.outputs.len()
+        || j.artifacts.iter().any(|a| {
+            !j.spec.outputs.contains(&a.path) || !sha256_id(&a.sha256) || a.bytes > BLOB_CAP
+        })
+        || !unique(
+            &j.artifacts
+                .iter()
+                .map(|a| a.path.clone())
+                .collect::<Vec<_>>(),
+        )
+    {
+        return Err(bad(&format!("job {:?} schema/id/state/fields", j.id)));
+    }
+    let mut prev = 0;
+    for (i, a) in j.attempts.iter().enumerate() {
+        let last = i + 1 == j.attempts.len();
+        if !safe_id(&a.worker)
+            || a.generation <= prev
+            || a.reason.as_deref().is_some_and(|s| !bounded(s, 4096))
+            || a.outcome.as_deref().is_some_and(|o| !outcomes.contains(&o))
+            // Only the live attempt of a running job may lack an outcome.
+            || (a.outcome.is_none() && !(last && j.state == "running"))
+        {
+            return Err(bad(&format!("job {} attempt {}", j.id, a.generation)));
+        }
+        prev = a.generation;
+    }
+    // A retried attempt can only have failed to run or lost its lease, and
+    // a terminal state must agree with its last attempt.
+    let retried = |a: &Attempt| {
+        matches!(
+            a.outcome.as_deref(),
+            Some("could_not_run" | "lease_expired")
+        )
+    };
+    let last = j.attempts.last();
+    let shape = j.attempts[..j.attempts.len().saturating_sub(1)]
+        .iter()
+        .all(retried)
+        && match j.state.as_str() {
+            "running" => last.is_some_and(|a| a.outcome.is_none()),
+            "queued" => !j.cancel_requested && last.is_none_or(retried),
+            "cancelled" => j.cancel_requested && last.is_none_or(retried),
+            "succeeded" | "failed" => last.is_some_and(|a| a.outcome.as_deref() == Some(&j.state)),
+            "aborted" => last
+                .is_some_and(|a| matches!(a.outcome.as_deref(), Some("aborted" | "lease_expired"))),
+            _ => last.is_some_and(retried), // could_not_run
+        };
+    if shape {
+        Ok(())
+    } else {
+        Err(bad(&format!(
+            "job {} state {} with {} attempt(s), cancel {}",
+            j.id,
+            j.state,
+            j.attempts.len(),
+            j.cancel_requested
+        )))
+    }
+}
+
+/// Internal consistency of a worker advertisement (a worker can still lie
+/// about what it has, but not contradict itself or claim while vetoed).
+pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
+    if !(1..=256).contains(&ad.slots)
+        || ad.running > ad.slots
+        || ad.cpus > 100_000
+        || ad.memory_bytes > 1 << 55
+        || ad.disk_bytes > 1 << 55
+        || ad.free_cpus > ad.cpus
+        || ad.free_memory_bytes > ad.memory_bytes
+        || ad.free_disk_bytes > ad.disk_bytes
+        || (ad.can_claim && (ad.vetoed || ad.running >= ad.slots))
+        || ad.labels.len() > 64
+        || ad.labels.iter().any(|l| l.is_empty() || !bounded(l, 128))
+        || !unique(&ad.labels)
+        || ad.allowed_submitters.len() > 256
+        || ad.allowed_submitters.iter().any(|s| !safe_id(s))
+        || ad.profiles.is_empty()
+        || ad.profiles.len() > 64
+        || !unique(
+            &ad.profiles
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>(),
+        )
+        || ad.profiles.iter().any(|p| {
+            !safe_id(&p.name)
+                || p.classes.is_empty()
+                || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str()))
+                || !unique(&p.classes)
+        })
+    {
+        return Err(format!(
+            "bad-advertisement: slots {} running {} vetoed {} can_claim {} free {}/{}/{:?} of {}/{}/{}",
+            ad.slots, ad.running, ad.vetoed, ad.can_claim, ad.free_cpus,
+            ad.free_memory_bytes, ad.free_disk_bytes, ad.cpus, ad.memory_bytes, ad.disk_bytes
+        ));
+    }
+    Ok(())
+}
+
+/// Semantic worker-record validation.
+pub fn validate_worker(w: &WorkerRecord) -> Result<(), String> {
+    if !safe_id(&w.id) {
+        return Err(bad("worker id"));
+    }
+    validate_ad(&w.ad).map_err(|e| bad(&e))
+}
+
+/// Semantic token-record validation.
+pub fn validate_token(t: &TokenRecord) -> Result<(), String> {
+    if safe_id(&t.id)
+        && matches!(t.role.as_str(), "submitter" | "worker" | "admin")
+        && sha256_id(&t.sha256)
+    {
+        Ok(())
+    } else {
+        Err(bad(&format!("token {:?}", t.id)))
+    }
+}
+
 /// Server configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -320,6 +620,20 @@ pub struct ServerConfig {
     pub artifact_cap: u64,
     /// Per-class time credit, milliseconds subtracted from submission time.
     pub credits_ms: BTreeMap<String, i64>,
+    /// Overall deadline to read one connection, and again to write it.
+    pub connection_deadline_ms: u64,
+    /// Age after which a worker record no longer governs policy.
+    pub worker_stale_ms: u64,
+    /// Queue depth quota.
+    pub max_queued_jobs: u64,
+    /// Queued+running quota per submitter.
+    pub max_active_per_submitter: u64,
+    /// Bulk state quota (blobs+logs), bytes.
+    pub max_state_bytes: u64,
+    /// Terminal jobs retained; older records, logs, and orphan blobs go.
+    pub retain_terminal_jobs: u64,
+    /// Grace past a job's timeout before the server ends the attempt.
+    pub attempt_grace_ms: u64,
 }
 
 impl ServerConfig {
@@ -341,13 +655,50 @@ impl ServerConfig {
             log_cap: 8 << 20,
             artifact_cap: 64 << 20,
             credits_ms,
+            connection_deadline_ms: 30_000,
+            worker_stale_ms: 60_000,
+            max_queued_jobs: 1_000,
+            max_active_per_submitter: 500,
+            max_state_bytes: 64 << 30,
+            retain_terminal_jobs: 1_000,
+            attempt_grace_ms: 3_600_000,
+        }
+    }
+
+    /// Refuse zero/huge configuration by name.
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = (50..=3_600_000).contains(&self.lease_ms)
+            && self.protected_after_ms <= 30 * 86_400_000
+            && (1..=64 << 20).contains(&self.log_cap)
+            && (1..=BLOB_CAP).contains(&self.artifact_cap)
+            && (100..=600_000).contains(&self.connection_deadline_ms)
+            && (100..=86_400_000).contains(&self.worker_stale_ms)
+            && (1..=100_000).contains(&self.max_queued_jobs)
+            && (1..=100_000).contains(&self.max_active_per_submitter)
+            && (1..=1 << 50).contains(&self.max_state_bytes)
+            && (1..=100_000).contains(&self.retain_terminal_jobs)
+            && (100..=7 * 86_400_000).contains(&self.attempt_grace_ms)
+            && self
+                .credits_ms
+                .iter()
+                .all(|(k, v)| CLASSES.contains(&k.as_str()) && v.unsigned_abs() <= 30 * 86_400_000);
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "bad-config: lease_ms {} protected_after_ms {} log_cap {} artifact_cap {} connection_deadline_ms {} worker_stale_ms {} credits {:?}",
+                self.lease_ms, self.protected_after_ms, self.log_cap, self.artifact_cap,
+                self.connection_deadline_ms, self.worker_stale_ms, self.credits_ms
+            ))
         }
     }
 }
 
-/// One wire request header; raw blob bytes follow the JSON line.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One wire request. On the wire a small JSON header line (schema, verb,
+/// token, body/blob lengths and blob hash) comes first, so the server can
+/// authenticate and apply per-verb caps before reading the JSON body or a
+/// single blob byte; the body then the raw blob follow.
+#[derive(Debug)]
 pub struct Request {
     /// [`WIRE`].
     pub schema: String,
@@ -357,27 +708,31 @@ pub struct Request {
     pub token: Option<String>,
     /// Verb body, strict per verb.
     pub body: serde_json::Value,
-    /// Blob length following the header.
+    /// Blob length following the body.
     pub blob_len: u64,
     /// Blob SHA-256, when a blob follows.
     pub blob_sha256: Option<String>,
 }
 
-/// One wire response header; raw blob bytes follow the JSON line.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Response {
-    /// [`WIRE`].
+pub(crate) struct RequestHeader {
     pub schema: String,
-    /// Success.
-    pub ok: bool,
-    /// Named refusal, when not ok.
-    pub error: Option<String>,
-    /// Result body.
-    pub body: serde_json::Value,
-    /// Blob length following the header.
+    pub verb: String,
+    pub token: Option<String>,
+    pub body_len: u64,
     pub blob_len: u64,
-    /// Blob SHA-256, when a blob follows.
+    pub blob_sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResponseHeader {
+    pub schema: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub body_len: u64,
+    pub blob_len: u64,
     pub blob_sha256: Option<String>,
 }
 
@@ -400,14 +755,33 @@ pub fn read_header_line(r: &mut impl BufRead) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "header is not UTF-8".to_string())
 }
 
-/// Read and hash-check a blob. A mismatch is a refusal before any state moves.
-pub fn read_blob(r: &mut impl Read, len: u64, sha: &Option<String>) -> Result<Vec<u8>, String> {
-    if len > BLOB_CAP {
-        return Err(format!("blob-too-large: {len} bytes over cap {BLOB_CAP}"));
+/// Read exactly `len` bytes in chunks, so a lying length allocates only
+/// what actually arrives.
+pub(crate) fn read_exact_chunked(r: &mut impl Read, len: u64) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut left = len;
+    while left > 0 {
+        let mut buf = vec![0u8; left.min(64 * 1024) as usize];
+        r.read_exact(&mut buf)
+            .map_err(|e| format!("read {len} bytes: {e}"))?;
+        left -= buf.len() as u64;
+        out.extend_from_slice(&buf);
     }
-    let mut blob = vec![0u8; len as usize];
-    r.read_exact(&mut blob)
-        .map_err(|e| format!("read blob of {len} bytes: {e}"))?;
+    Ok(out)
+}
+
+/// Read and hash-check a blob under `cap`. A mismatch is a refusal before
+/// any state moves.
+pub fn read_blob_cap(
+    r: &mut impl Read,
+    len: u64,
+    sha: &Option<String>,
+    cap: u64,
+) -> Result<Vec<u8>, String> {
+    if len > cap {
+        return Err(format!("blob-too-large: {len} bytes over cap {cap}"));
+    }
+    let blob = read_exact_chunked(r, len)?;
     match sha {
         Some(want) if &sha256_hex(&blob) == want => Ok(blob),
         Some(want) => Err(format!(
@@ -419,36 +793,129 @@ pub fn read_blob(r: &mut impl Read, len: u64, sha: &Option<String>) -> Result<Ve
     }
 }
 
-/// One request per connection. Returns the body and blob, or the named refusal.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// What the server signs: protocol context plus the client's fresh nonce.
+pub(crate) fn auth_message(nonce: &[u8; 32]) -> Vec<u8> {
+    let mut m = b"farmd/wire/v1 server-auth\n".to_vec();
+    m.extend_from_slice(nonce);
+    m
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Challenge {
+    pub schema: String,
+    pub challenge: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServerAuth {
+    pub schema: String,
+    pub signature: String,
+}
+
+/// One request per connection. The server first signs a fresh client nonce
+/// with its Ed25519 identity and the client verifies it against the pinned
+/// `server_key`: a squatted port receives no token and no command. This is
+/// not channel binding — an attacker who can independently reach the
+/// genuine server could relay the challenge; the durable fix is SSH stdio
+/// or TLS. Numeric loopback only: a bearer token never
+/// rides plaintext to a remote or DNS-resolved address. Returns the body
+/// and blob, or the named refusal.
 pub fn request(
     addr: &str,
+    server_key: &str,
     token: Option<&str>,
     verb: &str,
     body: serde_json::Value,
     blob: &[u8],
 ) -> Result<(serde_json::Value, Vec<u8>), String> {
-    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let addr: SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("bad-server: {addr} is not a numeric socket address: {e}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "non-loopback-server: {addr} refused; slice 1 is loopback only, no TLS"
+        ));
+    }
+    let pinned = ed25519_dalek::VerifyingKey::from_bytes(
+        &unhex::<32>(server_key).ok_or("bad-server-key: want 64 lowercase hex")?,
+    )
+    .map_err(|e| format!("bad-server-key: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
-    let req = Request {
+    stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
+    let mut nonce = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut nonce))
+        .map_err(|e| format!("urandom: {e}"))?;
+    let hello = serde_json::to_string(&Challenge {
+        schema: WIRE.into(),
+        challenge: hex(&nonce),
+    })
+    .unwrap();
+    stream
+        .write_all(format!("{hello}\n").as_bytes())
+        .map_err(|e| format!("write challenge: {e}"))?;
+    let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let auth: ServerAuth = serde_json::from_str(read_header_line(&mut r)?.trim())
+        .map_err(|e| format!("server-auth: malformed proof: {e}"))?;
+    let signature = unhex::<64>(&auth.signature)
+        .map(|b| ed25519_dalek::Signature::from_bytes(&b))
+        .filter(|_| auth.schema == WIRE)
+        .ok_or("server-auth: bad proof")?;
+    use ed25519_dalek::Verifier as _;
+    pinned
+        .verify(&auth_message(&nonce), &signature)
+        .map_err(|_| "server-auth: signature does not match the pinned server key".to_string())?;
+    let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let header = RequestHeader {
         schema: WIRE.into(),
         verb: verb.into(),
         token: token.map(str::to_string),
-        body,
+        body_len: body.len() as u64,
         blob_len: blob.len() as u64,
         blob_sha256: (!blob.is_empty()).then(|| sha256_hex(blob)),
     };
-    let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let line = serde_json::to_string(&header).map_err(|e| e.to_string())?;
     stream
         .write_all(line.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.write_all(&body))
         .and_then(|()| stream.write_all(blob))
         .map_err(|e| format!("write request: {e}"))?;
-    let mut r = BufReader::new(stream);
-    let resp: Response = serde_json::from_str(read_header_line(&mut r)?.trim())
+    let resp: ResponseHeader = serde_json::from_str(read_header_line(&mut r)?.trim())
         .map_err(|e| format!("malformed response: {e}"))?;
-    let bytes = read_blob(&mut r, resp.blob_len, &resp.blob_sha256)?;
+    if resp.schema != WIRE || resp.body_len > RESPONSE_BODY_CAP {
+        return Err(format!(
+            "malformed response: schema {:?} body_len {}",
+            resp.schema, resp.body_len
+        ));
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(&read_exact_chunked(&mut r, resp.body_len)?)
+            .map_err(|e| format!("malformed response body: {e}"))?;
+    let bytes = read_blob_cap(&mut r, resp.blob_len, &resp.blob_sha256, BLOB_CAP)?;
     if resp.ok {
-        Ok((resp.body, bytes))
+        Ok((body, bytes))
     } else {
         Err(resp
             .error

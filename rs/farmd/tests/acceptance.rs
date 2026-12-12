@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,6 +19,7 @@ struct Farm {
     server_args: Vec<String>,
     server: Option<Child>,
     addr: String,
+    key: String,
     tokens: BTreeMap<String, String>,
     workers: Vec<(String, Child)>,
 }
@@ -66,6 +67,7 @@ impl Farm {
             server_args: server_args.iter().map(|s| s.to_string()).collect(),
             server: None,
             addr: String::new(),
+            key: String::new(),
             tokens: BTreeMap::new(),
             workers: vec![],
         };
@@ -119,6 +121,7 @@ impl Farm {
             )
         });
         self.addr = v["listening"].as_str().unwrap().into();
+        self.key = v["server_key"].as_str().unwrap().into();
         self.server = Some(child);
     }
 
@@ -129,7 +132,14 @@ impl Farm {
         body: Value,
         blob: &[u8],
     ) -> Result<(Value, Vec<u8>), String> {
-        farmd::request(&self.addr, Some(&self.tokens[who]), verb, body, blob)
+        farmd::request(
+            &self.addr,
+            &self.key,
+            Some(&self.tokens[who]),
+            verb,
+            body,
+            blob,
+        )
     }
     fn status(&self, id: &str) -> Value {
         self.call("me", "status", json!({"job_id": id}), &[])
@@ -150,6 +160,15 @@ impl Farm {
 
     /// Start a worker; returns its veto file path.
     fn worker(&mut self, id: &str, slots: u64, profiles: Vec<(&str, Vec<String>)>) -> PathBuf {
+        self.worker_env(id, slots, profiles, &[])
+    }
+    fn worker_env(
+        &mut self,
+        id: &str,
+        slots: u64,
+        profiles: Vec<(&str, Vec<String>)>,
+        env: &[(&str, String)],
+    ) -> PathBuf {
         let veto = self.dir.join(format!("{id}.veto"));
         let profiles: BTreeMap<&str, Value> = profiles
             .into_iter()
@@ -167,9 +186,16 @@ impl Farm {
         std::fs::write(&f, cfg.to_string()).unwrap();
         let err = std::fs::File::create(self.dir.join(format!("{id}.err"))).unwrap();
         let child = Command::new(BIN)
+            .envs(env.iter().map(|(k, v)| (*k, v.clone())))
             .args(["worker", "--config"])
             .arg(&f)
-            .args(["--server", &self.addr, "--token-file"])
+            .args([
+                "--server",
+                &self.addr,
+                "--server-key",
+                &self.key,
+                "--token-file",
+            ])
             .arg(self.dir.join(format!("{id}.token")))
             .stderr(err)
             .spawn()
@@ -229,11 +255,13 @@ fn auth_refusals_and_loopback_only() {
     let s = f.script("q.sh", QUICK);
     f.worker("w1", 1, vec![("check", argv(&s, "w1"))]);
     f.wait_workers(1);
-    assert!(farmd::request(&f.addr, None, "queue", json!({}), &[])
-        .unwrap_err()
-        .starts_with("missing-token"));
     assert!(
-        farmd::request(&f.addr, Some("nope"), "queue", json!({}), &[])
+        farmd::request(&f.addr, &f.key, None, "queue", json!({}), &[])
+            .unwrap_err()
+            .starts_with("missing-token")
+    );
+    assert!(
+        farmd::request(&f.addr, &f.key, Some("nope"), "queue", json!({}), &[])
             .unwrap_err()
             .starts_with("bad-token")
     );
@@ -280,6 +308,8 @@ fn auth_refusals_and_loopback_only() {
         "queue",
         "--server",
         &f.addr,
+        "--server-key",
+        &f.key,
         "--token-file",
         wide.to_str().unwrap(),
     ]);
@@ -321,6 +351,8 @@ fn eight_jobs_spread_over_two_workers_and_collect() {
             out.to_str().unwrap(),
             "--server",
             &f.addr,
+            "--server-key",
+            &f.key,
             "--token-file",
             f.dir.join("me.token").to_str().unwrap(),
         ]);
@@ -780,4 +812,714 @@ fn protocol_limits_wrong_offset_truncation_undeclared_and_queued_cancel() {
             .len(),
         2
     );
+}
+
+fn bundle_repo(f: &Farm) -> (String, String, Vec<u8>) {
+    let repo = f.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.invalid"]);
+    git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("file.txt"), "exact\n").unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    let ids = (
+        git(&["rev-parse", "HEAD"]),
+        git(&["rev-parse", "HEAD^{tree}"]),
+    );
+    git(&[
+        "bundle",
+        "create",
+        f.dir.join("r.bundle").to_str().unwrap(),
+        "HEAD",
+    ]);
+    (ids.0, ids.1, std::fs::read(f.dir.join("r.bundle")).unwrap())
+}
+
+#[test]
+fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
+    let mut f = Farm::new("setup", &["--lease-ms", "600"]);
+    let (commit, tree, bundle) = bundle_repo(&f);
+    // A clone that takes 2 s against a 600 ms lease, an operator gitconfig
+    // whose smudge filter the bundle's .gitattributes names, and a bogus
+    // inherited GIT_DIR: none may expire, execute, or redirect setup.
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let shim = f.dir.join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    let g = shim.join("git");
+    std::fs::write(&g, format!("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = clone ] && sleep 2; done\nexec {real_git} \"$@\"\n")).unwrap();
+    std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = f.dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[filter \"evil\"]\n\tsmudge = sh -c 'touch {}; cat'\n",
+            f.dir.join("filter-ran").display()
+        ),
+    )
+    .unwrap();
+    let s = f.script(
+        "g.sh",
+        &format!(
+            "touch {}/ran-$3; cat \"$4/file.txt\" > \"$2/out.txt\"",
+            f.dir.display()
+        ),
+    );
+    f.worker_env(
+        "w1",
+        1,
+        vec![("check", argv(&s, "w1"))],
+        &[
+            (
+                "PATH",
+                format!("{}:{}", shim.display(), std::env::var("PATH").unwrap()),
+            ),
+            ("HOME", home.display().to_string()),
+            ("GIT_DIR", "/nonexistent-bogus".into()),
+        ],
+    );
+    f.wait_workers(1);
+    let job = |key: &str| {
+        let mut s = spec(key, "check");
+        s["input"] = json!({"kind": "git-bundle", "commit": commit, "tree": tree});
+        s
+    };
+    let id = f.submit(job("slow"), &bundle)["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    assert_eq!(
+        done["job"]["attempts"].as_array().unwrap().len(),
+        1,
+        "setup kept the lease"
+    );
+    assert!(
+        !f.dir.join("filter-ran").exists(),
+        "operator filter executed"
+    );
+    // Cancelled during setup: the profile must never spawn.
+    let id = f.submit(job("cancelled-setup"), &bundle)["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.wait_state(&id, &["running"]);
+    f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    let done = f.wait_state(&id, &["aborted", "succeeded", "failed"]);
+    assert_eq!(done["job"]["state"], "aborted", "{done}");
+    assert!(
+        !f.dir.join(format!("ran-{id}")).exists(),
+        "cancelled attempt spawned"
+    );
+}
+
+#[test]
+fn queue_of_120_paginates_and_cli_shows_all() {
+    let f = Farm::new("bigqueue", &[]);
+    for i in 0..120 {
+        let mut s = spec(&format!("j{i}"), "check");
+        s["label"] = json!("x".repeat(256));
+        f.submit(s, &[]);
+    }
+    let page = f.call("me", "queue", json!({}), &[]).unwrap().0;
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 50);
+    assert_eq!(page["jobs_total"], 120);
+    assert_eq!(page["next_offset"], 50);
+    let out = f.cli(&[
+        "queue",
+        "--server",
+        &f.addr,
+        "--server-key",
+        &f.key,
+        "--token-file",
+        f.dir.join("me.token").to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let all: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(all["jobs"].as_array().unwrap().len(), 120);
+}
+
+#[test]
+fn drip_client_blocks_nobody_and_caps_precede_the_blob() {
+    let f = Farm::new("drip", &["--connection-deadline-ms", "10000"]);
+    let mut drip = std::net::TcpStream::connect(&f.addr).unwrap();
+    drip.write_all(b"{").unwrap(); // unauthenticated, header never finished
+    let start = Instant::now();
+    f.call("me", "queue", json!({}), &[]).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "drip wedged the farm"
+    );
+    // Header-only probes: auth and per-verb caps refuse before any body/blob.
+    let raw = |h: Value| {
+        let mut s = std::net::TcpStream::connect(&f.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let c = json!({"schema": "farmd/wire/v1", "challenge": "0".repeat(64)});
+        s.write_all(format!("{c}\n").as_bytes()).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut proof = String::new();
+        r.read_line(&mut proof).unwrap();
+        assert!(proof.contains("signature"), "{proof}");
+        s.write_all(format!("{h}\n").as_bytes()).unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        line
+    };
+    let h = |token: &str, verb: &str, blob: u64| {
+        json!({"schema": "farmd/wire/v1", "verb": verb,
+        "token": token, "body_len": 2, "blob_len": blob, "blob_sha256": "0".repeat(64)})
+    };
+    assert!(raw(h("nope", "submit", 512 << 20)).contains("bad-token"));
+    assert!(raw(h(&f.tokens["w1"], "append-log", 2 << 20)).contains("blob-too-large"));
+    assert!(raw(h(&f.tokens["w1"], "queue", 1)).contains("wrong-role"));
+    drop(drip);
+    for addr in ["192.0.2.1:7411", "localhost:7411", "0.0.0.0:7411"] {
+        assert!(
+            farmd::request(addr, &f.key, Some("t"), "queue", json!({}), &[]).is_err(),
+            "{addr}"
+        );
+    }
+    assert!(
+        farmd::request("192.0.2.1:7411", &f.key, Some("t"), "queue", json!({}), &[])
+            .unwrap_err()
+            .starts_with("non-loopback-server")
+    );
+}
+
+#[test]
+fn log_and_artifact_caps_bound_the_worker() {
+    let mut f = Farm::new(
+        "caps",
+        &[
+            "--lease-ms",
+            "5000",
+            "--log-cap-bytes",
+            "1048576",
+            "--artifact-cap-bytes",
+            "1024",
+        ],
+    );
+    let s = f.script("big.sh",
+        "dd if=/dev/zero bs=1024 count=2048 2>/dev/null | tr '\\0' x; truncate -s 104857600 \"$2/out.txt\"");
+    f.worker("w1", 1, vec![("check", argv(&s, "w1"))]);
+    f.wait_workers(1);
+    let id = f.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    assert_eq!(done["job"]["log_truncated"], true);
+    assert_eq!(done["job"]["missing_outputs"], json!(["out.txt"]));
+    assert!(done["job"]["result_reason"]
+        .as_str()
+        .unwrap()
+        .contains("artifact-cap: out.txt is 104857600"));
+    let local = f.dir.join(format!("w1-state/attempts/{id}-g1/job.log"));
+    assert_eq!(
+        std::fs::metadata(&local).unwrap().len(),
+        1048577,
+        "local log capped"
+    );
+    let (_, log) = f
+        .call("me", "get-log", json!({"job_id": id, "offset": 0}), &[])
+        .unwrap();
+    assert!(String::from_utf8_lossy(&log[1048576..]).contains("log truncated at 1048576 bytes"));
+}
+
+#[test]
+fn semantic_corruption_modes_and_config_bounds() {
+    let mut f = Farm::new("semantic", &[]);
+    let s = f.script("q.sh", QUICK);
+    f.worker("w1", 1, vec![("check", argv(&s, "w1"))]);
+    f.wait_workers(1);
+    for d in ["state", "w1-state"] {
+        assert_eq!(
+            std::fs::metadata(f.dir.join(d))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "{d}"
+        );
+    }
+    let wide = f.dir.join("wide-state");
+    std::fs::create_dir_all(&wide).unwrap();
+    std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = f.cli(&[
+        "serve",
+        "--state",
+        wide.to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("state-permissions"),
+        "{out:?}"
+    );
+    let out = f.cli(&[
+        "serve",
+        "--state",
+        f.dir.join("z").to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--lease-ms",
+        "0",
+    ]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("bad-config"));
+    let badcfg = f.dir.join("bad.json");
+    std::fs::write(
+        &badcfg,
+        json!({"state_dir": f.dir.join("x"), "slots": 1, "cpus": 1,
+        "memory_bytes": 1, "disk_bytes": 1, "renew_ms": 0,
+        "profiles": {"check": {"argv": ["/bin/true"], "classes": ["ci"]}}})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(farmd::worker::load_config(&badcfg)
+        .unwrap_err()
+        .starts_with("bad-config"));
+    let mut reserved = spec("r", "check");
+    reserved["outputs"] = json!(["job.json"]);
+    assert!(f
+        .call("me", "submit", reserved, &[])
+        .unwrap_err()
+        .starts_with("bad-output-path"));
+    // Inconsistent advertisements refuse by name.
+    for (k, v) in [
+        ("vetoed", json!(true)),
+        ("running", json!(99)),
+        ("free_cpus", json!(99)),
+    ] {
+        let mut ad = raw_ad();
+        ad["ad"][k] = v;
+        assert!(
+            f.call("w2", "claim", ad, &[])
+                .unwrap_err()
+                .starts_with("bad-advertisement"),
+            "{k}"
+        );
+    }
+    let id = f.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.wait_state(&id, &["succeeded", "failed"]);
+    // The same validator guards worker/client boundaries.
+    let rec = f.status(&id)["job"].clone();
+    let mut job: farmd::Job = serde_json::from_value(rec.clone()).unwrap();
+    job.artifacts[0].path = "../escape".into();
+    assert!(farmd::validate_job(&job)
+        .unwrap_err()
+        .starts_with("corrupt-record"));
+    f.kill_worker("w1");
+    let mut server = f.server.take().unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let path = f.dir.join(format!("state/jobs/{id}.json"));
+    let mutations: Vec<(&str, Value)> = vec![
+        ("schema", json!("bogus")),
+        ("state", json!("running")), // terminal attempts, no live attempt
+    ];
+    for (k, v) in mutations {
+        let mut bad = rec.clone();
+        bad[k] = v;
+        if k == "state" {
+            bad["attempts"] = json!([]);
+        }
+        std::fs::write(&path, bad.to_string()).unwrap();
+        let out = f.cli(&[
+            "serve",
+            "--state",
+            f.dir.join("state").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ]);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("corrupt-record"),
+            "{k}: {out:?}"
+        );
+    }
+    let mut bad = rec.clone();
+    bad["spec"]["outputs"] = json!(["../x"]);
+    std::fs::write(&path, bad.to_string()).unwrap();
+    let out = f.cli(&[
+        "serve",
+        "--state",
+        f.dir.join("state").to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("corrupt-record"));
+    std::fs::write(&path, rec.to_string()).unwrap();
+    std::fs::write(f.dir.join("state/jobs/job-999999.json"), rec.to_string()).unwrap();
+    let out = f.cli(&[
+        "serve",
+        "--state",
+        f.dir.join("state").to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("corrupt-record"),
+        "duplicate/misfiled"
+    );
+}
+
+#[test]
+fn protected_reservation_server_running_and_stale_workers() {
+    let g = Farm::new(
+        "reserve",
+        &["--protected-after-ms", "300", "--lease-ms", "30000"],
+    );
+    g.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let sized = |key: &str, cpus: u64| {
+        let mut s = spec(key, "check");
+        s["resources"]["cpus"] = json!(cpus);
+        s
+    };
+    let small = g.submit(sized("small", 4), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = g.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    // The worker claims it runs nothing; the server knows better.
+    let denied = g.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+    assert!(
+        denied["job"].is_null() && denied["why"].as_str().unwrap().contains("server has 1"),
+        "{denied}"
+    );
+    let large = g.submit(sized("large", 6), &[]);
+    let submitted = large["job"]["submitted_ms"].as_u64().unwrap();
+    wait_until("large aged", || {
+        (farmd::now_ms() >= submitted + 300).then_some(())
+    });
+    g.submit(sized("fresh", 1), &[]);
+    let mut ad = raw_ad();
+    ad["ad"]["slots"] = json!(2);
+    ad["ad"]["running"] = json!(1);
+    ad["ad"]["free_cpus"] = json!(4);
+    let held = g.call("w1", "claim", ad, &[]).unwrap().0;
+    assert!(
+        held["job"].is_null() && held["why"].as_str().unwrap().contains("reserved: draining"),
+        "{held}"
+    );
+    g.call(
+        "w1",
+        "report",
+        json!({"job_id": small, "generation": gen,
+        "outcome": "succeeded", "reason": "done"}),
+        &[],
+    )
+    .unwrap();
+    let mut ad = raw_ad();
+    ad["ad"]["slots"] = json!(2);
+    let claimed = g.call("w1", "claim", ad, &[]).unwrap().0;
+    assert_eq!(
+        claimed["job"]["id"], large["job"]["id"],
+        "drained worker takes protected"
+    );
+
+    let h = Farm::new("stale", &["--worker-stale-ms", "300"]);
+    h.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let seen = h.call("me", "queue", json!({}), &[]).unwrap().0["workers"][0]["last_seen_ms"]
+        .as_u64()
+        .unwrap();
+    wait_until("worker stale", || {
+        (farmd::now_ms() > seen + 300).then_some(())
+    });
+    let mut big = spec("big", "check");
+    big["resources"]["cpus"] = json!(99);
+    let id = h.submit(big, &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        h.status(&id)["explain"],
+        "no worker registered",
+        "dead record governs nothing"
+    );
+}
+
+#[test]
+fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
+    let mut f = Farm::new("squat", &["--lease-ms", "600"]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let squat = listener.local_addr().unwrap().to_string();
+    let seen = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut got = String::new();
+        r.read_line(&mut got).unwrap();
+        let bogus = json!({"schema": "farmd/wire/v1", "signature": "0".repeat(128)});
+        s.write_all(format!("{bogus}\n").as_bytes()).unwrap();
+        let mut rest = String::new();
+        use std::io::Read as _;
+        let _ = r.read_to_string(&mut rest);
+        got + &rest
+    });
+    let e = farmd::request(
+        &squat,
+        &f.key,
+        Some("secret-token-xyz"),
+        "queue",
+        json!({}),
+        &[],
+    )
+    .unwrap_err();
+    assert!(e.starts_with("server-auth"), "{e}");
+    let got = seen.join().unwrap();
+    assert!(
+        !got.contains("secret-token-xyz") && !got.contains("queue"),
+        "squatter saw: {got}"
+    );
+    // A different pinned identity refuses even the genuine server.
+    let other = f.cli(&[
+        "identity",
+        "--state",
+        f.dir.join("other-state").to_str().unwrap(),
+    ]);
+    let other = String::from_utf8(other.stdout).unwrap().trim().to_string();
+    assert!(farmd::request(
+        &f.addr,
+        &other,
+        Some(&f.tokens["me"]),
+        "queue",
+        json!({}),
+        &[]
+    )
+    .unwrap_err()
+    .starts_with("server-auth"));
+    // An honest bulk upload dripping for seconds blocks no renewal.
+    let s = f.script("slow.sh", "sleep 3; printf ok > \"$2/out.txt\"");
+    f.worker("w1", 1, vec![("check", argv(&s, "w1"))]);
+    f.wait_workers(1);
+    let id = f.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.wait_state(&id, &["running"]);
+    let (addr, token) = (f.addr.clone(), f.tokens["me"].clone());
+    let bulk = std::thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        let c = json!({"schema": "farmd/wire/v1", "challenge": "0".repeat(64)});
+        s.write_all(format!("{c}\n").as_bytes()).unwrap();
+        let mut proof = String::new();
+        BufReader::new(s.try_clone().unwrap())
+            .read_line(&mut proof)
+            .unwrap();
+        let h = json!({"schema": "farmd/wire/v1", "verb": "submit", "token": token,
+            "body_len": 2, "blob_len": 2 << 20, "blob_sha256": "0".repeat(64)});
+        s.write_all(format!("{h}\n{{}}").as_bytes()).unwrap();
+        for _ in 0..15 {
+            let _ = s.write_all(&[b'x'; 1024]);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    let done = f.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    assert_eq!(done["job"]["attempts"].as_array().unwrap().len(), 1);
+    bulk.join().unwrap();
+}
+
+#[test]
+fn quotas_retention_gc_wall_time_and_tombstone() {
+    let q = Farm::new("quota", &["--max-queued-jobs", "2"]);
+    q.submit(spec("a", "check"), &[]);
+    q.submit(spec("b", "check"), &[]);
+    assert!(q
+        .call("me", "submit", spec("c", "check"), &[])
+        .unwrap_err()
+        .starts_with("quota:"));
+    let b = Farm::new("bulkquota", &["--max-state-bytes", "10"]);
+    let mut s = spec("j", "check");
+    s["input"] = json!({"kind": "git-bundle", "commit": "0".repeat(40), "tree": "0".repeat(40)});
+    assert!(b
+        .call("me", "submit", s, &[b'x'; 100])
+        .unwrap_err()
+        .starts_with("quota:"));
+    let r = Farm::new("retain", &["--retain-terminal-jobs", "3"]);
+    for i in 0..5 {
+        let id = r.submit(spec(&format!("j{i}"), "check"), &[])["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        r.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    }
+    assert_eq!(
+        r.call("me", "queue", json!({}), &[]).unwrap().0["jobs_total"],
+        3
+    );
+
+    let g = Farm::new("gc", &["--lease-ms", "30000", "--attempt-grace-ms", "200"]);
+    g.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = g.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = g.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    for (who, verb, body) in [
+        ("other", "get-log", json!({"job_id": id, "offset": 0})),
+        ("other", "cancel", json!({"job_id": id})),
+        (
+            "other",
+            "get-blob",
+            json!({"job_id": id, "sha256": "0".repeat(64)}),
+        ),
+    ] {
+        assert!(
+            g.call(who, verb, body, &[])
+                .unwrap_err()
+                .starts_with("not-your-job"),
+            "{verb}"
+        );
+    }
+    assert!(g
+        .call(
+            "w2",
+            "get-blob",
+            json!({"job_id": id, "sha256": "0".repeat(64), "generation": gen}),
+            &[]
+        )
+        .unwrap_err()
+        .starts_with("stale-generation"));
+    for bytes in [&b"one"[..], &b"twooo"[..]] {
+        g.call(
+            "w1",
+            "upload",
+            json!({"job_id": id, "generation": gen, "path": "out.txt"}),
+            bytes,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        std::fs::read_dir(g.dir.join("state/blobs"))
+            .unwrap()
+            .count(),
+        1,
+        "orphan blob GC'd"
+    );
+    g.call(
+        "w1",
+        "append-log",
+        json!({"job_id": id, "generation": gen, "offset": 0}),
+        b"abc",
+    )
+    .unwrap();
+    std::fs::write(g.dir.join(format!("state/logs/{id}.log")), b"abcXYZ").unwrap();
+    g.call(
+        "w1",
+        "append-log",
+        json!({"job_id": id, "generation": gen, "offset": 3}),
+        b"d",
+    )
+    .unwrap();
+    assert_eq!(
+        g.call("me", "get-log", json!({"job_id": id, "offset": 0}), &[])
+            .unwrap()
+            .1,
+        b"abcd"
+    );
+    g.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    let done = g
+        .call(
+            "w1",
+            "report",
+            json!({"job_id": id, "generation": gen,
+        "outcome": "succeeded", "reason": "finished anyway"}),
+            &[],
+        )
+        .unwrap()
+        .0;
+    assert_eq!(done["job"]["state"], "aborted", "tombstone wins: {done}");
+    let mut s = spec("wall", "check");
+    s["timeout_secs"] = json!(1);
+    s["max_attempts"] = json!(1);
+    let id = g.submit(s, &[])["job"]["id"].as_str().unwrap().to_string();
+    g.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let done = g.wait_state(&id, &["could_not_run"]);
+    assert!(
+        done["job"]["attempts"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("wall time"),
+        "{done}"
+    );
+}
+
+#[test]
+fn background_members_and_symlink_outputs_do_not_escape() {
+    let mut f = Farm::new("orphan", &["--lease-ms", "5000"]);
+    let orphan = f.script("o.sh", "sleep 30 & echo $! > \"$2/out.txt\"");
+    let link = f.script(
+        "l.sh",
+        &format!("ln -s {} \"$2/out.txt\"", f.dir.join("me.token").display()),
+    );
+    f.worker(
+        "w1",
+        2,
+        vec![("orphan", argv(&orphan, "w1")), ("link", argv(&link, "w1"))],
+    );
+    f.wait_workers(1);
+    let id = f.submit(spec("o", "orphan"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&id, &["succeeded", "failed"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    let (_, pid) = f
+        .call(
+            "me",
+            "get-blob",
+            json!({"job_id": id, "sha256": done["job"]["artifacts"][0]["sha256"]}),
+            &[],
+        )
+        .unwrap();
+    let pid = String::from_utf8(pid).unwrap().trim().to_string();
+    wait_until("background member gone", || {
+        (!Path::new(&format!("/proc/{pid}")).exists()).then_some(())
+    });
+    let id = f.submit(spec("l", "link"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&id, &["succeeded", "failed"]);
+    assert_eq!(done["job"]["missing_outputs"], json!(["out.txt"]), "{done}");
+    assert!(done["job"]["artifacts"].as_array().unwrap().is_empty());
 }

@@ -15,6 +15,7 @@ for spec in "me submitter" "w1 worker" "w2 worker"; do
   set -- $spec
   (umask 077; "$BIN" token mint --state "$D/state" --id "$1" --role "$2" >"$D/$1.token")
 done
+KEY=$("$BIN" identity --state "$D/state")
 cat >"$D/work.sh" <<'SH'
 #!/bin/sh
 echo "log-$1-$3"
@@ -34,22 +35,22 @@ for w in w1 w2; do
  "profiles":{"check":{"argv":["/bin/sh","$D/work.sh","$w","{work}","{job_id}"],
                       "classes":["ci","batch","backfill"]}}}
 JSON
-  "$BIN" worker --config "$D/$w.json" --server "$ADDR" --token-file "$D/$w.token" 2>"$D/$w.err" &
+  "$BIN" worker --config "$D/$w.json" --server "$ADDR" --server-key "$KEY" --token-file "$D/$w.token" 2>"$D/$w.err" &
   pids+=($!)
 done
 # Wait until both workers have registered (a condition, not a sleep).
-until [ "$("$BIN" queue --explain --server "$ADDR" --token-file "$D/me.token" | grep -c '"last_seen_ms"')" = 2 ]; do sleep 0.05; done
+until [ "$("$BIN" queue --explain --server "$ADDR" --server-key "$KEY" --token-file "$D/me.token" | grep -c '"last_seen_ms"')" = 2 ]; do sleep 0.05; done
 
 start=$(date +%s%3N)
 ids=()
 for i in 1 2 3 4 5 6 7 8; do
-  out=$("$BIN" submit --server "$ADDR" --token-file "$D/me.token" \
+  out=$("$BIN" submit --server "$ADDR" --server-key "$KEY" --token-file "$D/me.token" \
     --idempotency-key "demo-$i" --profile check --class ci --output out.txt)
   ids+=("$(printf '%s' "$out" | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' | head -1)")
 done
 for id in "${ids[@]}"; do
-  "$BIN" wait --job "$id" --server "$ADDR" --token-file "$D/me.token" >/dev/null
-  "$BIN" collect --job "$id" --out "$D/collected/$id" --server "$ADDR" --token-file "$D/me.token" >/dev/null
+  "$BIN" wait --job "$id" --server "$ADDR" --server-key "$KEY" --token-file "$D/me.token" >/dev/null
+  "$BIN" collect --job "$id" --out "$D/collected/$id" --server "$ADDR" --server-key "$KEY" --token-file "$D/me.token" >/dev/null
 done
 end=$(date +%s%3N)
 echo "8 jobs, 2 workers x 2 slots, wall $((end - start))ms (serial sleep alone 8000ms)"

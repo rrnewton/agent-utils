@@ -25,14 +25,15 @@ save each token mode 600), start the server, configure a worker, submit:
 S=~/farm-state
 (umask 077; farmd token mint --state $S --id me --role submitter > me.token)
 (umask 077; farmd token mint --state $S --id w1 --role worker > w1.token)
+KEY=$(farmd identity --state $S)   # public key every client pins
 farmd serve --state $S --listen 127.0.0.1:7411
-farmd worker --config w1.json --server 127.0.0.1:7411 --token-file w1.token
-farmd submit --server 127.0.0.1:7411 --token-file me.token \
+farmd worker --config w1.json --server 127.0.0.1:7411 --server-key "$KEY" --token-file w1.token
+farmd submit --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token \
   --idempotency-key run-1 --profile check --class ci --output out.txt
-farmd queue --explain --server 127.0.0.1:7411 --token-file me.token
-farmd wait --job job-000001 --server 127.0.0.1:7411 --token-file me.token
+farmd queue --explain --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token
+farmd wait --job job-000001 --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token
 farmd collect --job job-000001 --out collected \
-  --server 127.0.0.1:7411 --token-file me.token
+  --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token
 ```
 
 A worker config is strict JSON. The veto file is local admission in slice 1:
@@ -57,7 +58,10 @@ farmd submit ... --bundle run.bundle \
 
 ## What to know next
 
-- A non-loopback `--listen` refuses by name. Loopback is the security
+- Every connection starts with the server signing a fresh client nonce;
+  the client verifies the pinned `--server-key` before sending any token,
+  so a squatted port gets neither token nor command.
+- A non-loopback `--listen` or `--server` refuses by name. Loopback is the security
   boundary; the token proves identity plumbing, not network safety.
 - Killing a worker mid-job lets its lease expire and another worker retry;
   a report from the dead attempt's fencing generation is rejected and

@@ -1,5 +1,6 @@
-//! Queue server: one connection at a time, so each verb is one locked
-//! transaction over records reloaded from disk. Transport (the TCP loop in
+//! Queue server: connections are read concurrently (authenticated and
+//! capped from the header, under an overall deadline), then each verb is
+//! one locked transaction over records reloaded from disk. Transport (the TCP loop in
 //! [`serve`]) stays separate from [`handle`], so the same verbs can later be
 //! served over stdio behind an SSH forced command.
 
@@ -7,40 +8,167 @@ use crate::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufReader, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 fn dirs(state: &Path) -> Result<(), String> {
+    secure_state_root(state)?;
     for d in ["jobs", "blobs", "logs", "workers", "tokens"] {
         std::fs::create_dir_all(state.join(d)).map_err(|e| format!("mkdir {d}: {e}"))?;
     }
     Ok(())
 }
 
-fn load_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> Result<Vec<T>, String> {
+fn load_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> Result<Vec<(String, T)>, String> {
     let mut out = Vec::new();
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| format!("read {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read {}: {e}", dir.display()))?
+        .into_iter()
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     paths.sort();
     for p in paths {
         let text = std::fs::read_to_string(&p)
             .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
-        out.push(
-            serde_json::from_str(&text)
-                .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?,
-        );
+        let rec = serde_json::from_str(&text)
+            .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
+        out.push((
+            p.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            rec,
+        ));
+    }
+    Ok(out)
+}
+
+fn checked<T>(
+    rows: Vec<(String, T)>,
+    id: impl Fn(&T) -> &str,
+    validate: impl Fn(&T) -> Result<(), String>,
+) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    for (stem, rec) in rows {
+        validate(&rec)?;
+        if stem != id(&rec) || out.iter().any(|o: &T| id(o) == id(&rec)) {
+            return Err(format!(
+                "corrupt-record: duplicate or misfiled id {:?} in {stem}.json",
+                id(&rec)
+            ));
+        }
+        out.push(rec);
     }
     Ok(out)
 }
 
 fn jobs(state: &Path) -> Result<Vec<Job>, String> {
-    let mut v: Vec<Job> = load_dir(&state.join("jobs"))?;
+    let mut v = checked(
+        load_dir(&state.join("jobs"))?,
+        |j: &Job| &j.id,
+        validate_job,
+    )?;
     v.sort_by_key(|j| j.sequence);
+    if v.windows(2).any(|w| w[0].sequence == w[1].sequence)
+        || v.iter().any(|a| {
+            v.iter()
+                .filter(|b| {
+                    b.submitter == a.submitter && b.spec.idempotency_key == a.spec.idempotency_key
+                })
+                .count()
+                > 1
+        })
+    {
+        return Err("corrupt-record: duplicate job sequence or idempotency key".into());
+    }
     Ok(v)
+}
+
+fn worker_records(state: &Path) -> Result<Vec<WorkerRecord>, String> {
+    checked(
+        load_dir(&state.join("workers"))?,
+        |w: &WorkerRecord| &w.id,
+        validate_worker,
+    )
+}
+
+fn token_records(state: &Path) -> Result<Vec<TokenRecord>, String> {
+    let v = checked(
+        load_dir(&state.join("tokens"))?,
+        |t: &TokenRecord| &t.id,
+        validate_token,
+    )?;
+    if v.iter()
+        .any(|a| v.iter().filter(|b| b.sha256 == a.sha256).count() > 1)
+    {
+        return Err("corrupt-record: duplicate token hash".into());
+    }
+    Ok(v)
+}
+
+/// The transaction lock, held by `handle` itself (and mint/identity), so
+/// claim/sequence/fencing are safe under any transport, not just this TCP
+/// loop. A file lock: stdio-per-connection would take the same one.
+fn txn_lock(state: &Path) -> Result<std::fs::File, String> {
+    dirs(state)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(state.join("transaction.lock"))
+        .map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err("transaction lock".into());
+    }
+    Ok(f)
+}
+
+/// The server's Ed25519 identity, created mode 600 in the state on first
+/// use. Clients pin the public half and verify a fresh nonce signature
+/// before sending a token.
+fn signing_key(state: &Path) -> Result<ed25519_dalek::SigningKey, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let _lock = txn_lock(state)?;
+    let path = state.join("identity.key");
+    if !path.exists() {
+        let mut seed = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed))
+            .map_err(|e| format!("urandom: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("identity: {e}"))?;
+        f.write_all(format!("{}\n", hex(&seed)).as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("identity: {e}"))?;
+    }
+    let mode = std::fs::metadata(&path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "identity-permissions: {} is {mode:03o}, must be 600",
+            path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let seed = unhex::<32>(text.trim()).ok_or("corrupt-record: identity.key")?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+/// Public identity key (64 hex) clients pin with `--server-key`.
+pub fn identity(state: &Path) -> Result<String, String> {
+    Ok(hex(signing_key(state)?.verifying_key().as_bytes()))
 }
 
 fn save_job(state: &Path, j: &Job) -> Result<(), String> {
@@ -58,7 +186,7 @@ pub fn mint(state: &Path, id: &str, role: &str) -> Result<String, String> {
     if !matches!(role, "submitter" | "worker" | "admin") {
         return Err(format!("bad-role: {role} (submitter|worker|admin)"));
     }
-    dirs(state)?;
+    let _lock = txn_lock(state)?;
     let path = state.join("tokens").join(format!("{id}.json"));
     if path.exists() {
         return Err(format!("token-exists: {id}"));
@@ -97,7 +225,7 @@ fn authenticate(state: &Path, token: &Option<String>) -> Result<TokenRecord, Str
         .ok_or("missing-token: no token in header")?;
     let hash = sha256_hex(token.as_bytes());
     let mut found = None;
-    for rec in load_dir::<TokenRecord>(&state.join("tokens"))? {
+    for rec in token_records(state)? {
         if ct_eq(&rec.sha256, &hash) {
             found = Some(rec);
         }
@@ -124,15 +252,27 @@ fn parse<T: serde::de::DeserializeOwned>(body: Value, verb: &str) -> Result<T, S
 
 /// Lease expiry is not proof of death; fencing, not the sweep, keeps a stale
 /// attempt from overwriting the current one.
-fn sweep(state: &Path, all: &mut [Job], now: u64) -> Result<(), String> {
+fn sweep(cfg: &ServerConfig, all: &mut [Job], now: u64) -> Result<(), String> {
+    let state = &cfg.state;
     for j in all.iter_mut().filter(|j| j.state == "running") {
-        if j.attempts.last().is_some_and(|a| a.lease_expires_ms <= now) {
+        let wall = j.attempts.last().map(|a| {
+            a.started_ms
+                .saturating_add(j.spec.timeout_secs.saturating_mul(1000))
+                .saturating_add(cfg.attempt_grace_ms)
+        });
+        if j.attempts.last().is_some_and(|a| a.lease_expires_ms <= now)
+            || wall.is_some_and(|t| t <= now)
+        {
             let a = j.attempts.last_mut().unwrap();
             a.outcome = Some("lease_expired".into());
-            a.reason = Some(format!(
-                "lease expired at {} (now {now})",
-                a.lease_expires_ms
-            ));
+            a.reason = Some(if a.lease_expires_ms <= now {
+                format!("lease expired at {} (now {now})", a.lease_expires_ms)
+            } else {
+                format!(
+                    "attempt wall time past timeout+grace at {:?} (now {now})",
+                    wall
+                )
+            });
             j.state = if j.cancel_requested {
                 "aborted".into()
             } else if (j.attempts.len() as u64) < j.spec.max_attempts {
@@ -150,6 +290,80 @@ fn sweep(state: &Path, all: &mut [Job], now: u64) -> Result<(), String> {
             j.updated_ms = now;
             save_job(state, j)?;
         }
+    }
+    Ok(())
+}
+
+fn bulk_bytes(state: &Path) -> u64 {
+    ["blobs", "logs"]
+        .iter()
+        .flat_map(|d| {
+            std::fs::read_dir(state.join(d))
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .fold(0u64, u64::saturating_add)
+}
+
+fn gc_blobs(state: &Path, all: &[Job]) {
+    let keep: std::collections::BTreeSet<&str> = all
+        .iter()
+        .flat_map(|j| {
+            j.spec
+                .input
+                .blob_sha256
+                .as_deref()
+                .into_iter()
+                .chain(j.artifacts.iter().map(|a| a.sha256.as_str()))
+        })
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(state.join("blobs")) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if sha256_id(&name) && !keep.contains(name.as_str()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Retention inside the transaction: oldest terminal jobs past the bound
+/// lose record, log, and (via GC) unreferenced blobs. Idempotency for a
+/// pruned job goes with it.
+fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
+    let terminal = all.iter().filter(|j| j.terminal()).count() as u64;
+    if terminal <= cfg.retain_terminal_jobs {
+        return Ok(());
+    }
+    let mut excess = terminal - cfg.retain_terminal_jobs;
+    let mut kept = Vec::new();
+    for j in all.drain(..) {
+        if j.terminal() && excess > 0 {
+            excess -= 1;
+            let _ = std::fs::remove_file(cfg.state.join("jobs").join(format!("{}.json", j.id)));
+            let _ = std::fs::remove_file(cfg.state.join("logs").join(format!("{}.log", j.id)));
+        } else {
+            kept.push(j);
+        }
+    }
+    *all = kept;
+    gc_blobs(&cfg.state, all);
+    Ok(())
+}
+
+fn quota(cfg: &ServerConfig, state: &Path, adding: u64, sha: Option<&str>) -> Result<(), String> {
+    if sha.is_some_and(|h| state.join("blobs").join(h).exists()) {
+        return Ok(());
+    }
+    let bulk = bulk_bytes(state);
+    if bulk.saturating_add(adding) > cfg.max_state_bytes {
+        return Err(format!(
+            "quota: state bulk {bulk} + {adding} over {} bytes",
+            cfg.max_state_bytes
+        ));
     }
     Ok(())
 }
@@ -177,26 +391,34 @@ fn current_fit(ad: &Advertisement, j: &Job) -> bool {
         && (!r.exclusive || ad.running == 0)
 }
 
+fn fresh(cfg: &ServerConfig, w: &WorkerRecord, now: u64) -> bool {
+    now.saturating_sub(w.last_seen_ms) <= cfg.worker_stale_ms
+}
+
 fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
     now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
 }
 
 fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], now: u64) -> String {
     if j.state == "running" {
-        let a = j.attempts.last().unwrap();
-        return format!(
-            "running on {} generation {}, lease to {}",
-            a.worker, a.generation, a.lease_expires_ms
-        );
+        return match j.attempts.last() {
+            Some(a) => format!(
+                "running on {} generation {}, lease to {}",
+                a.worker, a.generation, a.lease_expires_ms
+            ),
+            None => "running with no attempt (corrupt)".into(),
+        };
     }
     if j.terminal() {
         return format!("{}: {}", j.state, j.result_reason.as_deref().unwrap_or(""));
     }
+    let workers: Vec<&WorkerRecord> = workers.iter().filter(|w| fresh(cfg, w, now)).collect();
     if workers.is_empty() {
         return "no worker registered".into();
     }
     let fitting: Vec<&WorkerRecord> = workers
         .iter()
+        .copied()
         .filter(|w| static_fit(&w.ad, &j.spec, &j.submitter))
         .collect();
     if fitting.is_empty() {
@@ -231,7 +453,15 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+struct QueueBody {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "queue_limit")]
+    limit: u64,
+}
+fn queue_limit() -> u64 {
+    50
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdBody {
@@ -375,20 +605,23 @@ fn validate_submit(spec: &mut SubmitBody, blob: &[u8]) -> Result<(), String> {
         }
         k => return Err(format!("bad-input: kind {k} (none|git-bundle)")),
     }
-    Ok(())
+    validate_spec(spec, true).map_err(|e| e.replacen("corrupt-record", "bad-spec", 1))
 }
 
-/// One locked transaction: authenticate, sweep expired leases, run the verb.
-pub fn handle(cfg: &ServerConfig, req: Request, blob: Vec<u8>) -> Result<(Value, Vec<u8>), String> {
-    if req.schema != WIRE {
-        return Err(format!("bad-schema: {:?}, want {WIRE}", req.schema));
-    }
-    dirs(&cfg.state)?;
-    let who = authenticate(&cfg.state, &req.token)?;
+/// One locked transaction for an already-authenticated caller: sweep
+/// expired leases, then run the verb.
+fn handle(
+    cfg: &ServerConfig,
+    who: TokenRecord,
+    req: Request,
+    blob: Vec<u8>,
+) -> Result<(Value, Vec<u8>), String> {
+    let _lock = txn_lock(&cfg.state)?;
     let now = now_ms();
     let mut all = jobs(&cfg.state)?;
-    sweep(&cfg.state, &mut all, now)?;
-    let workers: Vec<WorkerRecord> = load_dir(&cfg.state.join("workers"))?;
+    sweep(cfg, &mut all, now)?;
+    retain(cfg, &mut all)?;
+    let workers = worker_records(&cfg.state)?;
     let state = &cfg.state;
     match req.verb.as_str() {
         "submit" => {
@@ -408,10 +641,30 @@ pub fn handle(cfg: &ServerConfig, req: Request, blob: Vec<u8>) -> Result<(Value,
                     spec.idempotency_key, j.id
                 ));
             }
+            let queued = all.iter().filter(|j| j.state == "queued").count() as u64;
+            let active = all
+                .iter()
+                .filter(|j| j.submitter == who.id && !j.terminal())
+                .count() as u64;
+            if queued >= cfg.max_queued_jobs || active >= cfg.max_active_per_submitter {
+                return Err(format!(
+                    "quota: {queued}/{} queued, {active}/{} active for {}",
+                    cfg.max_queued_jobs, cfg.max_active_per_submitter, who.id
+                ));
+            }
+            quota(
+                cfg,
+                state,
+                blob.len() as u64,
+                spec.input.blob_sha256.as_deref(),
+            )?;
+            let workers: Vec<&WorkerRecord> =
+                workers.iter().filter(|w| fresh(cfg, w, now)).collect();
             if !workers.is_empty() && !workers.iter().any(|w| static_fit(&w.ad, &spec, &who.id)) {
                 let r = &spec.resources;
                 let caps: Vec<String> = workers
                     .iter()
+                    .take(10)
                     .map(|w| {
                         format!(
                             "{}:{}cpus/{}mem/{}disk",
@@ -457,27 +710,85 @@ pub fn handle(cfg: &ServerConfig, req: Request, blob: Vec<u8>) -> Result<(Value,
         }
         "claim" => {
             role(&who, "claim", &["worker"])?;
-            let ClaimBody { ad } = parse(req.body, "claim")?;
+            let ClaimBody { mut ad } = parse(req.body, "claim")?;
+            validate_ad(&ad)?;
+            // The server's own running attempts bound the advertisement:
+            // a restarted or lying worker cannot reclaim capacity it still
+            // holds, claim beside its exclusive job, or inflate free space.
+            let mine: Vec<&Job> = all
+                .iter()
+                .filter(|j| {
+                    j.state == "running" && j.attempts.last().is_some_and(|a| a.worker == who.id)
+                })
+                .collect();
+            let mut why = if ad.vetoed {
+                "vetoed".to_string()
+            } else {
+                "no free slot".into()
+            };
+            if mine.len() as u64 > ad.running {
+                why = format!(
+                    "server has {} running attempt(s) for this worker",
+                    mine.len()
+                );
+                ad.can_claim = false;
+            }
+            if mine.iter().any(|j| j.spec.resources.exclusive) {
+                why = "exclusive job running".into();
+                ad.can_claim = false;
+            }
+            ad.running = ad.running.max(mine.len() as u64).min(ad.slots);
+            let used = |f: fn(&Resources) -> u64| {
+                mine.iter()
+                    .fold(0u64, |n, j| n.saturating_add(f(&j.spec.resources)))
+            };
+            ad.free_cpus = ad.free_cpus.min(ad.cpus.saturating_sub(used(|r| r.cpus)));
+            ad.free_memory_bytes = ad
+                .free_memory_bytes
+                .min(ad.memory_bytes.saturating_sub(used(|r| r.memory_bytes)));
+            ad.free_disk_bytes = ad
+                .free_disk_bytes
+                .min(ad.disk_bytes.saturating_sub(used(|r| r.disk_bytes)));
+            if ad.running >= ad.slots {
+                ad.can_claim = false;
+            }
             let rec = WorkerRecord {
                 id: who.id.clone(),
                 last_seen_ms: now,
                 ad: ad.clone(),
             };
-            atomic_write(
-                &state.join("workers").join(format!("{}.json", who.id)),
-                serde_json::to_string_pretty(&rec).unwrap().as_bytes(),
-            )?;
+            let unchanged = workers.iter().any(|w| {
+                w.id == who.id
+                    && w.ad == rec.ad
+                    && now.saturating_sub(w.last_seen_ms) < cfg.worker_stale_ms / 2
+            });
+            if !unchanged {
+                atomic_write(
+                    &state.join("workers").join(format!("{}.json", who.id)),
+                    serde_json::to_string_pretty(&rec).unwrap().as_bytes(),
+                )?;
+            }
             if !ad.can_claim {
-                return Ok((
-                    json!({"job": null, "why": if ad.vetoed { "vetoed" } else { "no free slot" }}),
-                    vec![],
-                ));
+                return Ok((json!({"job": null, "why": why}), vec![]));
             }
             let mut eligible: Vec<usize> = (0..all.len())
                 .filter(|&i| all[i].state == "queued" && current_fit(&ad, &all[i]))
                 .collect();
-            // Aged protection is decided before class credits; a worker that
-            // cannot fit the protected job simply does not see it as eligible.
+            // Aged protection before class credits. A protected job that
+            // statically fits this worker but not its free capacity reserves
+            // it: the worker drains instead of taking small work forever.
+            // Workers it cannot statically fit still take disjoint work.
+            if let Some(j) = all.iter().find(|j| {
+                j.state == "queued"
+                    && protected(cfg, j, now)
+                    && static_fit(&ad, &j.spec, &j.submitter)
+                    && !current_fit(&ad, j)
+            }) {
+                return Ok((
+                    json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
+                    vec![],
+                ));
+            }
             let aged: Vec<usize> = eligible
                 .iter()
                 .copied()
@@ -505,7 +816,7 @@ pub fn handle(cfg: &ServerConfig, req: Request, blob: Vec<u8>) -> Result<(Value,
             j.attempts.push(Attempt {
                 worker: who.id.clone(),
                 generation,
-                lease_expires_ms: now + cfg.lease_ms,
+                lease_expires_ms: now.saturating_add(cfg.lease_ms),
                 started_ms: now,
                 outcome: None,
                 reason: None,
@@ -520,7 +831,7 @@ pub fn handle(cfg: &ServerConfig, req: Request, blob: Vec<u8>) -> Result<(Value,
             atomic_write(&state.join("logs").join(format!("{}.log", j.id)), b"")?;
             save_job(state, j)?;
             Ok((
-                json!({"job": j, "generation": generation, "lease_ms": cfg.lease_ms}),
+                json!({"job": j, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap}),
                 vec![],
             ))
         }
@@ -542,15 +853,18 @@ fn handle_rest(
         "renew" => {
             role(who, "renew", &["worker"])?;
             let b: RenewBody = parse(req.body, "renew")?;
+            if b.progress.as_deref().is_some_and(|p| p.len() > 512) {
+                return Err("bad-progress: over 512 bytes".into());
+            }
             let i = find(all, &b.job_id)?;
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "renew")?;
-            j.attempts.last_mut().unwrap().lease_expires_ms = now + cfg.lease_ms;
+            j.attempts.last_mut().unwrap().lease_expires_ms = now.saturating_add(cfg.lease_ms);
             j.progress = b.progress;
             j.updated_ms = now;
             save_job(state, j)?;
             Ok((
-                json!({"cancel_requested": j.cancel_requested, "lease_expires_ms": now + cfg.lease_ms}),
+                json!({"cancel_requested": j.cancel_requested, "lease_expires_ms": now.saturating_add(cfg.lease_ms)}),
                 vec![],
             ))
         }
@@ -568,17 +882,29 @@ fn handle_rest(
             }
             if !j.log_truncated {
                 let path = state.join("logs").join(format!("{}.log", j.id));
-                let mut bytes = std::fs::read(&path).unwrap_or_default();
-                let room = cfg.log_cap.saturating_sub(bytes.len() as u64) as usize;
-                bytes.extend_from_slice(&blob[..blob.len().min(room)]);
+                let room = cfg.log_cap.saturating_sub(j.log_bytes) as usize;
+                let mut add = blob[..blob.len().min(room)].to_vec();
                 if blob.len() > room {
-                    bytes.extend_from_slice(
+                    add.extend_from_slice(
                         format!("\n[farmd: log truncated at {} bytes]\n", cfg.log_cap).as_bytes(),
                     );
                     j.log_truncated = true;
                 }
-                j.log_bytes = bytes.len() as u64;
-                atomic_write(&path, &bytes)?;
+                // Append, reconciling the file to the record first: a crash
+                // between log and record cannot duplicate a chunk on retry.
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| e.to_string())?;
+                use std::io::{Seek, SeekFrom};
+                f.set_len(j.log_bytes)
+                    .and_then(|()| f.seek(SeekFrom::End(0)))
+                    .and_then(|_| f.write_all(&add))
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| e.to_string())?;
+                j.log_bytes += add.len() as u64;
                 j.updated_ms = now;
                 save_job(state, j)?;
             }
@@ -605,7 +931,7 @@ fn handle_rest(
                 .filter(|a| a.path != b.path)
                 .map(|a| a.bytes)
                 .sum();
-            if others + blob.len() as u64 > cfg.artifact_cap {
+            if others.saturating_add(blob.len() as u64) > cfg.artifact_cap {
                 return Err(format!(
                     "artifact-cap: {} + {} bytes over cap {}",
                     others,
@@ -614,6 +940,7 @@ fn handle_rest(
                 ));
             }
             let sha = sha256_hex(&blob);
+            quota(cfg, state, blob.len() as u64, Some(&sha))?;
             atomic_write(&state.join("blobs").join(&sha), &blob)?;
             j.artifacts.retain(|a| a.path != b.path);
             j.artifacts.push(Artifact {
@@ -623,7 +950,9 @@ fn handle_rest(
             });
             j.updated_ms = now;
             save_job(state, j)?;
-            Ok((json!({"job": j}), vec![]))
+            let out = json!({"job": j});
+            gc_blobs(state, all); // a replaced output leaves no orphan
+            Ok((out, vec![]))
         }
         "report" => {
             role(who, "report", &["worker"])?;
@@ -634,9 +963,31 @@ fn handle_rest(
             ) {
                 return Err(format!("bad-outcome: {}", b.outcome));
             }
+            if b.reason.len() > 4096 {
+                return Err("bad-reason: over 4096 bytes".into());
+            }
             let i = find(all, &b.job_id)?;
+            if b.missing_outputs
+                .iter()
+                .any(|o| !all[i].spec.outputs.contains(o))
+            {
+                return Err("bad-report: missing_outputs not declared".into());
+            }
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "report")?;
+            let (b_outcome, b_reason) = if j.cancel_requested && b.outcome != "aborted" {
+                (
+                    "aborted".to_string(),
+                    format!("cancelled; worker reported {}: {}", b.outcome, b.reason),
+                )
+            } else {
+                (b.outcome.clone(), b.reason.clone())
+            };
+            let b = ReportBody {
+                outcome: b_outcome,
+                reason: truncate_str(&b_reason, 4000),
+                ..b
+            };
             let a = j.attempts.last_mut().unwrap();
             a.outcome = Some(b.outcome.clone());
             a.reason = Some(b.reason.clone());
@@ -699,13 +1050,29 @@ fn handle_read(
         }
         "queue" => {
             role(who, "queue", &["submitter", "admin"])?;
-            let _: Empty = parse(req.body, "queue")?;
-            let rows: Vec<Value> = all
+            let b: QueueBody = parse(req.body, "queue")?;
+            if !(1..=100).contains(&b.limit) || b.offset > 1_000_000 {
+                return Err(format!("bad-queue-limit: {} (1..=100)", b.limit));
+            }
+            let visible: Vec<&Job> = all
                 .iter()
                 .filter(|j| who.role == "admin" || j.submitter == who.id)
+                .collect();
+            let (off, lim) = (b.offset as usize, b.limit as usize);
+            let rows: Vec<Value> = visible
+                .iter()
+                .skip(off)
+                .take(lim)
                 .map(|j| json!({"job": j, "explain": explain(cfg, j, all, workers, now)}))
                 .collect();
-            Ok((json!({"jobs": rows, "workers": workers}), vec![]))
+            let worker_page: Vec<&WorkerRecord> = workers.iter().skip(off).take(lim).collect();
+            let total = visible.len().max(workers.len());
+            let next = (off + lim < total).then_some((off + lim) as u64);
+            Ok((
+                json!({"jobs": rows, "workers": worker_page, "jobs_total": visible.len(),
+                       "workers_total": workers.len(), "offset": b.offset, "next_offset": next}),
+                vec![],
+            ))
         }
         "get-log" => {
             let b: GetLogBody = parse(req.body, "get-log")?;
@@ -727,7 +1094,7 @@ fn handle_read(
         }
         "get-blob" => {
             let b: GetBlobBody = parse(req.body, "get-blob")?;
-            if b.sha256.len() != 64 || !b.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            if !sha256_id(&b.sha256) {
                 return Err(format!("bad-sha256: {:?}", b.sha256));
             }
             let i = find(all, &b.job_id)?;
@@ -764,9 +1131,174 @@ fn handle_read(
     }
 }
 
+/// A socket with an overall deadline: every read/write gets only the time
+/// remaining, so dripping a byte per timeout cannot extend it.
+struct Conn {
+    stream: TcpStream,
+    deadline: Instant,
+}
+impl Conn {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "connection deadline"))
+    }
+}
+impl std::io::Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?)).ok();
+        self.stream.read(buf)
+    }
+}
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?)).ok();
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Allowed roles and blob cap per verb, decided from the header alone.
+fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str], u64)> {
+    Some(match verb {
+        "submit" => (&["submitter", "admin"], BLOB_CAP),
+        "append-log" => (&["worker"], LOG_CHUNK_CAP),
+        "upload" => (&["worker"], cfg.artifact_cap),
+        "claim" | "renew" | "report" => (&["worker"], 0),
+        "cancel" | "queue" => (&["submitter", "admin"], 0),
+        "status" | "get-log" | "get-blob" => (&["submitter", "worker", "admin"], 0),
+        _ => return None,
+    })
+}
+
+type Sem = Arc<(Mutex<usize>, Condvar)>;
+struct Permit(Option<Sem>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if let Some(sem) = &self.0 {
+            *sem.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            sem.1.notify_one();
+        }
+    }
+}
+fn acquire(sem: &Sem, max: usize) -> Permit {
+    let mut n = sem.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *n >= max {
+        n = sem.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    *n += 1;
+    Permit(Some(sem.clone()))
+}
+
+fn connection(cfg: &ServerConfig, key: &ed25519_dalek::SigningKey, bulk: &Sem, stream: TcpStream) {
+    let mut r = BufReader::new(Conn {
+        stream,
+        deadline: Instant::now() + Duration::from_millis(cfg.connection_deadline_ms),
+    });
+    let result = (|| -> Result<(Value, Vec<u8>), String> {
+        // Prove the pinned identity before the client sends anything else.
+        let c: Challenge = serde_json::from_str(read_header_line(&mut r)?.trim())
+            .map_err(|e| format!("malformed-challenge: {e}"))?;
+        let nonce = unhex::<32>(&c.challenge)
+            .filter(|_| c.schema == WIRE)
+            .ok_or("malformed-challenge: schema or nonce")?;
+        use ed25519_dalek::Signer as _;
+        let proof = serde_json::to_string(&ServerAuth {
+            schema: WIRE.into(),
+            signature: hex(&key.sign(&auth_message(&nonce)).to_bytes()),
+        })
+        .unwrap();
+        r.get_mut()
+            .write_all(format!("{proof}\n").as_bytes())
+            .map_err(|e| format!("write server proof: {e}"))?;
+        let h: RequestHeader = serde_json::from_str(read_header_line(&mut r)?.trim())
+            .map_err(|e| format!("malformed-header: {e}"))?;
+        if h.schema != WIRE {
+            return Err(format!("bad-schema: {:?}, want {WIRE}", h.schema));
+        }
+        if h.token.as_deref().is_some_and(|t| t.len() > 512) {
+            return Err("bad-token: token too long".into());
+        }
+        let (roles, blob_cap) =
+            verb_caps(cfg, &h.verb).ok_or_else(|| format!("unknown-verb: {}", h.verb))?;
+        // Authenticate, authorise, and cap before body or blob bytes.
+        let who = authenticate(&cfg.state, &h.token)?;
+        role(&who, &h.verb, roles)?;
+        if h.body_len > REQUEST_BODY_CAP {
+            return Err(format!(
+                "body-too-large: {} over cap {REQUEST_BODY_CAP}",
+                h.body_len
+            ));
+        }
+        if h.blob_len > blob_cap {
+            let name = if h.verb == "upload" {
+                "artifact-cap"
+            } else {
+                "blob-too-large"
+            };
+            return Err(format!(
+                "{name}: {} bytes over cap {blob_cap} for {}",
+                h.blob_len, h.verb
+            ));
+        }
+        // Bulk bytes are held in RAM (capped per verb), so at most two bulk
+        // connections at once; renewals and small verbs never queue behind.
+        let _bulk = (h.blob_len > 1 << 20).then(|| acquire(bulk, 2));
+        let body: Value = serde_json::from_slice(&read_exact_chunked(&mut r, h.body_len)?)
+            .map_err(|e| format!("malformed-body: {e}"))?;
+        let blob = read_blob_cap(&mut r, h.blob_len, &h.blob_sha256, blob_cap)?;
+        let req = Request {
+            schema: h.schema,
+            verb: h.verb,
+            token: h.token,
+            body,
+            blob_len: h.blob_len,
+            blob_sha256: h.blob_sha256,
+        };
+        handle(cfg, who, req, blob)
+    })();
+    let (ok, error, body, blob) = match result {
+        Ok((b, blob)) => (true, None, b, blob),
+        Err(e) => (false, Some(truncate_str(&e, 4096)), json!({}), vec![]),
+    };
+    let body = serde_json::to_vec(&body).unwrap_or_default();
+    let resp = ResponseHeader {
+        schema: WIRE.into(),
+        ok,
+        error,
+        body_len: body.len() as u64,
+        blob_len: blob.len() as u64,
+        blob_sha256: (!blob.is_empty()).then(|| sha256_hex(&blob)),
+    };
+    let mut conn = r.into_inner();
+    conn.deadline = Instant::now() + Duration::from_millis(cfg.connection_deadline_ms);
+    let _ = conn.write_all(serde_json::to_string(&resp).unwrap().as_bytes());
+    let _ = conn.write_all(b"\n");
+    let _ = conn.write_all(&body);
+    let _ = conn.write_all(&blob);
+    // Half-close and briefly drain an early refusal's unread bytes, so the
+    // response is not lost to a reset. This thread only; others proceed.
+    let _ = conn.stream.shutdown(std::net::Shutdown::Write);
+    conn.stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .ok();
+    let mut sink = [0u8; 8192];
+    let mut drained = 0;
+    while drained < 1 << 20 {
+        match std::io::Read::read(&mut conn.stream, &mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
 /// Refuse a corrupt live record by name, hold the one-server lock, then serve
 /// a loopback listener forever. Prints one JSON line naming the address.
 pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
+    cfg.validate()?;
     let addr: SocketAddr = listen
         .parse()
         .map_err(|e| format!("bad-listen: {listen}: {e}"))?;
@@ -777,8 +1309,9 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
     }
     dirs(&cfg.state)?;
     let _ = jobs(&cfg.state)?;
-    let _: Vec<WorkerRecord> = load_dir(&cfg.state.join("workers"))?;
-    let _: Vec<TokenRecord> = load_dir(&cfg.state.join("tokens"))?;
+    let _ = worker_records(&cfg.state)?;
+    let _ = token_records(&cfg.state)?;
+    let key = Arc::new(signing_key(&cfg.state)?);
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -794,34 +1327,31 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     println!(
         "{}",
-        json!({"listening": listener.local_addr().unwrap().to_string(), "state": cfg.state.display().to_string()})
+        json!({"listening": listener.local_addr().unwrap().to_string(), "state": cfg.state.display().to_string(), "server_key": hex(key.verifying_key().as_bytes())})
     );
     std::io::stdout().flush().ok();
+    // Bounded concurrency outside the transaction lock: a slow client
+    // occupies only its own thread, until its overall deadline.
+    let cfg = Arc::new(cfg);
+    let live = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let bulk: Sem = Arc::new((Mutex::new(0usize), Condvar::new()));
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-        let result = (|| -> Result<(Value, Vec<u8>), String> {
-            let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-            let req: Request = serde_json::from_str(read_header_line(&mut r)?.trim())
-                .map_err(|e| format!("malformed-header: {e}"))?;
-            let blob = read_blob(&mut r, req.blob_len, &req.blob_sha256)?;
-            handle(&cfg, req, blob)
-        })();
-        let (ok, error, body, blob) = match result {
-            Ok((b, blob)) => (true, None, b, blob),
-            Err(e) => (false, Some(e), json!({}), vec![]),
-        };
-        let resp = Response {
-            schema: WIRE.into(),
-            ok,
-            error,
-            body,
-            blob_len: blob.len() as u64,
-            blob_sha256: (!blob.is_empty()).then(|| sha256_hex(&blob)),
-        };
-        let _ = stream.write_all(serde_json::to_string(&resp).unwrap().as_bytes());
-        let _ = stream.write_all(b"\n");
-        let _ = stream.write_all(&blob);
+        let Ok(stream) = stream else { continue };
+        {
+            let (n, cv) = &*live;
+            let mut n = n.lock().unwrap_or_else(|e| e.into_inner());
+            while *n >= 32 {
+                n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
+            }
+            *n += 1;
+        }
+        let (cfg, key, live, bulk) = (cfg.clone(), key.clone(), live.clone(), bulk.clone());
+        std::thread::spawn(move || {
+            connection(&cfg, &key, &bulk, stream);
+            let (n, cv) = &*live;
+            *n.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            cv.notify_one();
+        });
     }
     Ok(())
 }
