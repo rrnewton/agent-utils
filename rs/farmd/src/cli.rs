@@ -247,13 +247,16 @@ fn run(args: &[String]) -> Result<(), String> {
             // the whole queue, skipping nothing a prune moved.
             let (mut jobs, mut workers) = (vec![], vec![]);
             let (mut after, mut after_worker) = (0u64, String::new());
-            let (mut jobs_done, mut workers_done) = (false, false);
-            while !jobs_done || !workers_done {
+            // Until one page exhausts both collections. A collection
+            // exhausted earlier keeps its cursor advanced past its last
+            // row (below), so later pages neither repeat it nor refuse a
+            // row that registered in the meantime.
+            loop {
                 let (page, _) = call(
                     &o,
                     "queue",
                     json!({"limit": 100,
-                           "after_sequence": if jobs_done { u64::MAX } else { after },
+                           "after_sequence": after,
                            "after_worker": after_worker}),
                     &[],
                 )?;
@@ -281,9 +284,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .iter()
                     .filter_map(|w| w["id"].as_str())
                     .collect();
-                if (jobs_done && !page_jobs.is_empty())
-                    || (workers_done && !page_workers.is_empty())
-                    || sequences.len() != page_jobs.len()
+                if sequences.len() != page_jobs.len()
                     || ids.len() != page_workers.len()
                     || sequences.iter().any(|n| *n <= after)
                     || sequences.windows(2).any(|w| w[1] <= w[0])
@@ -299,16 +300,21 @@ fn run(args: &[String]) -> Result<(), String> {
                 );
                 jobs.extend(page_jobs);
                 workers.extend(page_workers);
-                match page["next_after_sequence"].as_u64() {
-                    Some(n) if n > after && last_seq.is_none_or(|l| n >= l) && !jobs_done => {
-                        after = n
+                // No next cursor still advances past the last row seen:
+                // leaving it behind makes the server repeat an exhausted
+                // collection on every page the other one still needs.
+                let jobs_next = page["next_after_sequence"].as_u64();
+                match jobs_next {
+                    Some(n) if n > after && last_seq.is_none_or(|l| n >= l) => after = n,
+                    Some(_) => return Err("queue page made no progress: job cursor".into()),
+                    None => {
+                        if let Some(l) = last_seq {
+                            after = l;
+                        }
                     }
-                    Some(_) if !jobs_done => {
-                        return Err("queue page made no progress: job cursor".into())
-                    }
-                    _ => jobs_done = true,
                 }
-                match page["next_after_worker"].as_str() {
+                let workers_next = page["next_after_worker"].as_str();
+                match workers_next {
                     Some(w)
                         if w > after_worker.as_str()
                             && last_id.as_deref().is_none_or(|l| w >= l) =>
@@ -317,7 +323,14 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     Some(w) if w == after_worker && no_workers && had_jobs => {}
                     Some(_) => return Err("queue page made no progress: worker cursor".into()),
-                    None => workers_done = true,
+                    None => {
+                        if let Some(l) = last_id {
+                            after_worker = l;
+                        }
+                    }
+                }
+                if jobs_next.is_none() && workers_next.is_none() {
+                    break;
                 }
             }
             print(&json!({"jobs": jobs, "workers": workers}));

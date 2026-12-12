@@ -944,6 +944,10 @@ fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
 #[test]
 fn queue_of_120_paginates_and_cli_shows_all() {
     let f = Farm::new("bigqueue", &[]);
+    // A registered worker too: it fits the first page (its collection is
+    // exhausted while jobs remain), so the CLI must advance the worker
+    // cursor past it or the genuine server repeats it on page two.
+    f.call("w1", "claim", raw_ad(), &[]).unwrap();
     for i in 0..120 {
         let mut s = spec(&format!("j{i}"), "check");
         s["label"] = json!("x".repeat(256));
@@ -969,6 +973,9 @@ fn queue_of_120_paginates_and_cli_shows_all() {
     );
     let all: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(all["jobs"].as_array().unwrap().len(), 120);
+    let workers = all["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 1, "worker repeated or lost: {workers:?}");
+    assert_eq!(workers[0]["id"], "w1");
 }
 
 #[test]

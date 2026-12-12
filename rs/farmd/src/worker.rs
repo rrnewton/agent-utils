@@ -475,7 +475,7 @@ fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
         cmd.env("TMPDIR", t);
     }
     let mut child = cmd.spawn().map_err(|e| format!("git {args:?}: {e}"))?;
-    let mut pipes = [
+    let pipes = [
         child
             .stdout
             .take()
@@ -485,25 +485,39 @@ fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     ];
-    let readers: Vec<_> = pipes
-        .iter_mut()
-        .map(|p| {
-            let mut p = p.take().unwrap();
-            std::thread::spawn(move || {
-                let mut b = Vec::new();
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = p.read(&mut buf) {
-                    if n == 0 {
-                        break;
+    // Fallible: a spawn the OS refuses is a setup error the caller
+    // reports, never a panic unwinding the attempt.
+    let mut readers = Vec::new();
+    for p in pipes {
+        let spawned = p.and_then(|mut p| {
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let mut b = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = p.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        if b.len() < 1 << 20 {
+                            b.extend_from_slice(&buf[..n.min((1 << 20) - b.len())]);
+                        }
                     }
-                    if b.len() < 1 << 20 {
-                        b.extend_from_slice(&buf[..n.min((1 << 20) - b.len())]);
-                    }
+                    b
+                })
+                .ok()
+        });
+        match spawned {
+            Some(r) => readers.push(r),
+            None => {
+                let pid = child.id() as i32;
+                if pid > 1 {
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
                 }
-                b
-            })
-        })
-        .collect();
+                let _ = child.wait();
+                return Err(format!("git {args:?}: cannot spawn pipe reader"));
+            }
+        }
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -520,7 +534,10 @@ fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
         }
     };
     let mut out = readers.into_iter().map(|r| r.join().unwrap_or_default());
-    let (stdout, stderr) = (out.next().unwrap(), out.next().unwrap());
+    let (stdout, stderr) = (
+        out.next().unwrap_or_default(),
+        out.next().unwrap_or_default(),
+    );
     if status.success() {
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     } else {
@@ -650,38 +667,82 @@ struct Lease {
     lease_ms: u64,
 }
 
-impl Lease {
-    fn start(ctx: Ctx, job_id: String, grant: Grant) -> Arc<Lease> {
-        let interval =
-            Duration::from_millis(ctx.cfg.renew_ms.min((grant.lease_ms / 3).max(10)).max(10));
-        let lease = Arc::new(Lease {
-            job_id: job_id.clone(),
+/// The attempt's sole hold on its lease: dropping it — normally, by an
+/// early return, or while a panic unwinds `execute` — stops renewal, so
+/// the slot `catch_unwind` frees is never paired with a lease renewed
+/// forever by a thread nothing can reach. The renewal thread's own
+/// `Arc<Lease>` is why this cannot be `Drop for Lease`.
+struct LeaseGuard(Arc<Lease>);
+
+impl std::ops::Deref for LeaseGuard {
+    type Target = Lease;
+    fn deref(&self) -> &Lease {
+        &self.0
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.0.stop_renewal();
+    }
+}
+
+impl LeaseGuard {
+    fn new(job_id: String, grant: Grant, renew_ms: u64) -> LeaseGuard {
+        LeaseGuard(Arc::new(Lease {
+            job_id,
             generation: grant.generation,
             stop: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             stale: AtomicBool::new(false),
             phase: Mutex::new("setup".into()),
             gate: Mutex::new(()),
-            interval,
+            interval: Duration::from_millis(renew_ms.min((grant.lease_ms / 3).max(10)).max(10)),
             lease_ms: grant.lease_ms,
-        });
-        let l = lease.clone();
-        std::thread::spawn(move || {
-            while !l.stop.load(Ordering::SeqCst) {
-                let until = Instant::now() + l.interval;
-                while Instant::now() < until && !l.stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if !l.stop.load(Ordering::SeqCst) {
-                    if let Err(e) = l.renew(&ctx) {
-                        if !l.stale.load(Ordering::SeqCst) {
-                            eprintln!("farmd worker: renew {job_id}: {e}");
-                        }
-                    }
+        }))
+    }
+
+    fn start_renewal(&self, ctx: Ctx) -> Result<(), String> {
+        self.spawn_renewal(move |l| {
+            if let Err(e) = l.renew_locked(&ctx) {
+                if !l.stale.load(Ordering::SeqCst) {
+                    eprintln!("farmd worker: renew {}: {e}", l.job_id);
                 }
             }
-        });
-        lease
+        })
+    }
+
+    /// The renewal loop. The gate is held across the stop check and the
+    /// renewal itself, and `stop_renewal` takes the same gate, so no
+    /// renewal starts once the guard has dropped; one already in flight
+    /// is bounded by its lease-sized deadline.
+    fn spawn_renewal(&self, renew: impl Fn(&Lease) + Send + 'static) -> Result<(), String> {
+        let l = self.0.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                while !l.stop.load(Ordering::SeqCst) {
+                    let until = Instant::now() + l.interval;
+                    while Instant::now() < until && !l.stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let _g = l.gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if l.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    renew(&l);
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| format!("cannot spawn lease renewal thread: {e}"))
+    }
+}
+
+impl Lease {
+    /// Stop renewal under the gate: an in-flight renewal finishes first,
+    /// and none starts after.
+    fn stop_renewal(&self) {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::SeqCst);
     }
 
     /// A lease-sized overall deadline for renewals and reports.
@@ -695,6 +756,12 @@ impl Lease {
         if self.stop.load(Ordering::SeqCst) {
             return Ok(self.cancelled.load(Ordering::SeqCst));
         }
+        self.renew_locked(ctx)
+    }
+
+    /// `renew` with the gate already held and stop already checked (the
+    /// renewal loop's form).
+    fn renew_locked(&self, ctx: &Ctx) -> Result<bool, String> {
         match ctx.call_deadline(
             "renew",
             json!({"job_id": self.job_id, "generation": self.generation,
@@ -758,7 +825,7 @@ fn report(
             }
         }
     }
-    lease.stop.store(true, Ordering::SeqCst);
+    lease.stop_renewal();
 }
 
 /// The child's stdout/stderr pipe, drained into the local log up to the
@@ -782,42 +849,44 @@ fn capped_log(
     };
     let stop = Arc::new(AtomicBool::new(false));
     let (s, path) = (stop.clone(), path.to_path_buf());
-    let drain = std::thread::spawn(move || {
-        let Ok(mut out) = std::fs::File::create(&path) else {
-            return;
-        };
-        let mut left = cap + 1;
-        let mut buf = [0u8; 8192];
-        // Bounded shutdown: after stop, drain what is already buffered
-        // for a short grace only. A flooding setsid descendant (outside
-        // the proven group; cgroup custody is the named gap) can neither
-        // hang collection nor leak the slot, though it survives.
-        let mut stop_since: Option<Instant> = None;
-        loop {
-            if s.load(Ordering::SeqCst) {
-                let since = *stop_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > Duration::from_millis(500) {
-                    break;
-                }
-            }
-            match read.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let keep = (n as u64).min(left) as usize;
-                    let _ = out.write_all(&buf[..keep]);
-                    left -= keep as u64;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if s.load(Ordering::SeqCst) {
+    let drain = std::thread::Builder::new()
+        .spawn(move || {
+            let Ok(mut out) = std::fs::File::create(&path) else {
+                return;
+            };
+            let mut left = cap + 1;
+            let mut buf = [0u8; 8192];
+            // Bounded shutdown: after stop, drain what is already buffered
+            // for a short grace only. A flooding setsid descendant (outside
+            // the proven group; cgroup custody is the named gap) can neither
+            // hang collection nor leak the slot, though it survives.
+            let mut stop_since: Option<Instant> = None;
+            loop {
+                if s.load(Ordering::SeqCst) {
+                    let since = *stop_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_millis(500) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => break,
+                match read.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let keep = (n as u64).min(left) as usize;
+                        let _ = out.write_all(&buf[..keep]);
+                        left -= keep as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if s.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
             }
-        }
-        let _ = out.flush();
-    });
+            let _ = out.flush();
+        })
+        .map_err(|e| format!("cannot spawn log drain thread: {e}"))?;
     Ok((write, stop, drain))
 }
 
@@ -839,7 +908,10 @@ fn stop_group(child: &mut Child, pid: i32) -> String {
 
 fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     let generation = grant.generation;
-    let lease = Lease::start(ctx.clone(), job.id.clone(), grant);
+    let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
+    if let Err(e) = lease.start_renewal(ctx.clone()) {
+        return report(ctx, &lease, "could_not_run", &e, None, vec![]);
+    }
     let attempt = ctx
         .cfg
         .state_dir
@@ -877,7 +949,7 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     let deadline = Instant::now() + Duration::from_secs(ctx.cfg.setup_timeout_secs);
     if let Err(e) = prepare(ctx, job, generation, &attempt, &checkout, deadline) {
         if lease.stale.load(Ordering::SeqCst) {
-            lease.stop.store(true, Ordering::SeqCst);
+            lease.stop_renewal();
             return;
         }
         return fail_setup(&mut log, e);
@@ -898,7 +970,7 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
         }
         Err(e) if lease.stale.load(Ordering::SeqCst) => {
             eprintln!("farmd worker: {} {e}", job.id);
-            lease.stop.store(true, Ordering::SeqCst);
+            lease.stop_renewal();
             return;
         }
         Err(e) => return fail_setup(&mut log, format!("pre-spawn lease check: {e}")),
@@ -917,11 +989,21 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
         Ok(v) => v,
         Err(e) => return fail_setup(&mut log, e),
     };
+    // Fallible like the spawns above: an exhausted fd table is a
+    // reported setup error, not a panic.
+    let log_stdout = match log_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            log_stop.store(true, Ordering::SeqCst);
+            let _ = drain.join();
+            return fail_setup(&mut log, format!("clone job log pipe: {e}"));
+        }
+    };
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(&work)
         .stdin(Stdio::null())
-        .stdout(log_file.try_clone().unwrap())
+        .stdout(log_stdout)
         .stderr(log_file)
         .process_group(0);
     unsafe {
@@ -973,7 +1055,7 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
             let _ = stop_group(&mut child, pid);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
-            lease.stop.store(true, Ordering::SeqCst);
+            lease.stop_renewal();
             return;
         }
         if lease.cancelled.load(Ordering::SeqCst) {
@@ -999,7 +1081,7 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     log_stop.store(true, Ordering::SeqCst);
     let _ = drain.join();
     if lease.stale.load(Ordering::SeqCst) {
-        lease.stop.store(true, Ordering::SeqCst);
+        lease.stop_renewal();
         return;
     }
     if let Err(e) = log.push(ctx, job, generation, Duration::from_secs(60)) {
@@ -1055,4 +1137,52 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
         }
     }
     report(ctx, &lease, outcome, &reason, exit, missing);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn panicking_attempt_stops_lease_renewal() {
+        // The real renewal loop, counted instead of dialled: it must be
+        // running before the panic and must never run again after the
+        // guard drops in the unwind — the freed slot's lease expires
+        // server-side instead of being renewed forever.
+        let lease = LeaseGuard::new(
+            "job-panic".into(),
+            Grant {
+                generation: 1,
+                lease_ms: 90,
+                log_cap: 1,
+                artifact_cap: 1,
+            },
+            10,
+        );
+        let renewals = Arc::new(AtomicUsize::new(0));
+        let counted = renewals.clone();
+        lease
+            .spawn_renewal(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while renewals.load(Ordering::SeqCst) < 3 {
+            assert!(Instant::now() < deadline, "renewal loop never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _lease = lease;
+            panic!("attempt panics");
+        }));
+        assert!(unwound.is_err());
+        let at_unwind = renewals.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300)); // ~30 intervals
+        assert_eq!(
+            renewals.load(Ordering::SeqCst),
+            at_unwind,
+            "lease renewed after its attempt panicked"
+        );
+    }
 }
