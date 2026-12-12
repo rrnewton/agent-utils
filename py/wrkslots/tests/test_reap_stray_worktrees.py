@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -1012,3 +1013,71 @@ def test_reap_locked_present_stray_is_retained(tmp_path: Path) -> None:
         assert payload["retained"][0]["outcome"] == "retained-locked"
         assert "keep me" in payload["retained"][0]["reason"]
     assert stray.exists()
+
+
+@pytest.mark.parametrize("bit", ["assume-unchanged", "skip-worktree"])
+def test_reap_index_hidden_stray_is_refused_with_remedy(
+    tmp_path: Path, bit: str
+) -> None:
+    # #2641/#2497: status is empty and a plain worktree remove
+    # succeeds over an edit under either bit, so the ordinary-index
+    # guard is the only check; retained by name in both modes.
+    root = _fixture(tmp_path / "case")
+    stray = _stray(tmp_path / "case")
+    _git(stray, "update-index", f"--{bit}", "file.txt")
+    (stray / "file.txt").write_text("hidden work\n")
+    assert _git(stray, "status", "--porcelain") == ""
+    for apply, wanted_rc in ((False, 0), (True, 1)):
+        rc, out = _run(root, apply=apply, fmt="json")
+        assert rc == wanted_rc
+        payload = json.loads(out)
+        assert payload["stray"] == []
+        row = payload["retained"][0]
+        assert row["outcome"] == "retained-dirty"
+        for name in (f"{bit} index state: file.txt", "Remedy:", f"--no-{bit}"):
+            assert name in row["reason"]
+        assert (stray / "file.txt").read_text() == "hidden work\n"
+    upstream = tmp_path / "case" / "upstream-repo"
+    assert _git(upstream, "for-each-ref", "refs/rescue/wrkslots/") == ""
+    _git(stray, "update-index", f"--no-{bit}", "file.txt")
+    _git(stray, "restore", "file.txt")
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 0
+    assert json.loads(out)["stray"][0]["outcome"] == "reaped"
+    assert not stray.exists()
+
+
+def test_reap_apply_holds_mutation_locks_through_both_guard_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #2641/#2497: ownership must not be an unlocked snapshot. A
+    # rival mutation queues at the plan guard and again at the
+    # guard immediately before the removal, so no slot can be
+    # created or checkout adopted between snapshot and removal.
+    root = _fixture(tmp_path / "case")
+    stray = _stray(tmp_path / "case")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    probes: list[str] = []
+    original = wrkslots_cli._stray_retention
+
+    def probed(*args: object) -> tuple[str, str] | None:
+        def rival() -> None:
+            try:
+                with wrkslots_cli._mutation_locks(config, 0.0):
+                    probes.append("acquired")
+            except wrkslots_cli.Refusal as exc:
+                probes.append(str(exc))
+
+        thread = threading.Thread(target=rival)
+        thread.start()
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+        return original(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_stray_retention", probed)
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 0
+    assert json.loads(out)["stray"][0]["outcome"] == "reaped"
+    assert not stray.exists()
+    assert len(probes) == 2
+    assert all("lock is busy" in probe for probe in probes), probes

@@ -64893,13 +64893,17 @@ def _stray_retention(
     stray is classified and kept (see
     ``_classify_absent_stray_registration``); a present one must
     be a directory, still registered, unlocked, still at the
-    listed HEAD, and clean -- no staged, unstaged, unmerged or
-    untracked path, submodules included (ignored paths are
-    regenerable and go with the checkout). The HEAD rescue ref
-    covers none of that uncommitted work, so a dirty stray is
-    refused by name with its remedy, never force-removed; the
-    removal itself is a plain ``git worktree remove``, so Git
-    refuses again if work appears in the window.
+    listed HEAD, and clean -- an ordinary index (no
+    assume-unchanged or skip-worktree bit: ``git status`` and a
+    plain ``git worktree remove`` both pass over edits those
+    bits hide, so neither is a check for them) and no staged,
+    unstaged, unmerged or untracked path, submodules included
+    (ignored paths are regenerable and go with the checkout).
+    The HEAD rescue ref covers none of that uncommitted work,
+    so a dirty stray is refused by name with its remedy, never
+    force-removed; the removal itself is a plain ``git worktree
+    remove``, so Git refuses again if ordinary work appears in
+    the window.
     """
 
     kept = "retained-registration-kept"
@@ -64928,6 +64932,25 @@ def _stray_retention(
         return kept, (
             f"registration kept: {path} is no longer at the listed "
             f"HEAD {head} ({current.stdout.strip() or current.stderr.strip()})"
+        )
+    try:
+        vcs.assert_ordinary_index(path)
+    except (Refusal, OSError) as exc:
+        if "index state:" not in str(exc):
+            return kept, (
+                f"registration kept: the index of {path} could not be "
+                f"read ({exc})"
+            )
+        return "retained-dirty", (
+            f"{path} may hide uncommitted work ({exc}); git status "
+            "and a plain git worktree remove cannot see edits under "
+            "an assume-unchanged or skip-worktree bit, and the HEAD "
+            "rescue ref does not cover them, so reap never removes "
+            "it. Remedy: clear the bit (git update-index "
+            "--no-assume-unchanged or --no-skip-worktree on the "
+            "named path), commit, stash, or copy any work it hid "
+            "out (or delete it yourself), then rerun reap on the "
+            "clean checkout"
         )
     status = vcs._run(
         path,
@@ -64963,6 +64986,23 @@ def _stray_retention(
 
 
 def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
+    config = _load_config(args.project_root, args.machine)
+    if not args.apply:
+        return _reap_stray_worktrees(args, config)
+    # The whole apply under the mutation locks: journals and the
+    # owned set are read, and every removal made, in one locked
+    # section, so a slot created or a checkout adopted meanwhile
+    # -- clean, pushed, unlocked, no live process yet -- cannot be
+    # listed after an unlocked snapshot and reaped as a stray.
+    # The census is the price: a rare destructive command queues
+    # other mutations rather than judging ownership stale.
+    with _mutation_locks(
+        config, _resolved_wait_seconds(getattr(args, "wait_lock", None))
+    ):
+        return _reap_stray_worktrees(args, config)
+
+
+def _reap_stray_worktrees(args: argparse.Namespace, config: Config) -> int:
     """Report (or with --apply, reap) stray Git worktree registrations (#775).
 
     A registration is stray when it belongs to no slot checkout, no
@@ -64973,12 +65013,12 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
     dirty or untracked work is retained by name, and an unowned
     absent registration is reported by name, never retired --
     in the dry run as in ``--apply``. No repository-wide prune
-    runs. ``--apply`` refuses while a mutation journal is
-    outstanding. A per-row failure keeps that row and the report is
-    printed on every exit. Dry-run by default.
+    runs. ``--apply`` runs under the mutation locks (see
+    ``_cmd_reap_stray_worktrees``) and refuses while a mutation
+    journal is outstanding. A per-row failure keeps that row and
+    the report is printed on every exit. Dry-run by default.
     """
 
-    config = _load_config(args.project_root, args.machine)
     if args.apply:
         journals = _outstanding_journals(config, stream_events=True)
         if journals:
@@ -65177,8 +65217,9 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
                     return
             # The guards again, after the rescue ref: work that
             # appeared, a lock taken, a HEAD moved or a path gone
-            # since the plan keeps the row. The plain remove below
-            # (never --force) is Git's own second dirty check.
+            # since the plan keeps the row, index-hidden work
+            # included (the plain remove below, never --force,
+            # re-checks only ordinary work).
             retention = _stray_retention(config, vcs, repository, path, head)
             if retention is not None:
                 record(retention, rescue_ref)

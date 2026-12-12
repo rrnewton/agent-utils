@@ -1334,12 +1334,15 @@ Only a clean, present, unlocked stray at its listed HEAD is removed, after a HEA
 ref and the guards again, with a plain `git worktree remove` (never `--force`) read back
 afterwards: dirty or untracked work, which the rescue ref does not cover, is
 `retained-dirty` by name with its remedy (commit, stash, or copy it out, then rerun), in
-the dry run as in `--apply`. Ignored paths are regenerable and go with a clean checkout,
+the dry run as in `--apply` -- index-hidden work included, since `git status` and a plain
+remove both pass over edits under an assume-unchanged or skip-worktree bit (clear the bit
+first, as the row names). Ignored paths are regenerable and go with a clean checkout,
 and Git itself refuses a checkout containing submodules. The storage-proof classification
 runs in the Python edition, so the soak wrapper routes `--apply` there; the other edition
 keeps and names absent strays the same way without it. Reap judges absence in the caller's
-mount view, so run it where the slots' mounts are visible, and it refuses `--apply` while a
-mutation journal is outstanding.
+mount view, so run it where the slots' mounts are visible. `--apply` holds the mutation
+locks from its journal and ownership reads through every removal, in either edition, and
+refuses while a mutation journal is outstanding.
 
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 

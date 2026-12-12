@@ -143,14 +143,41 @@ fn worktree_lock_state(
     }
 }
 
+/// Python's `assert_ordinary_index`, as the removal routes run
+/// it: one `-v` listing, a lowercase tag is assume-unchanged and
+/// `S` is skip-worktree, assume-unchanged reported first (#1284).
+fn assert_ordinary_index(checkout: &Path) -> Result<()> {
+    let listed = git(checkout, &["ls-files", "-v"])?;
+    for line in listed.lines() {
+        if line
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase())
+        {
+            return Err(format!(
+                "checkout has assume-unchanged index state: {}",
+                line.get(2..).unwrap_or_default()
+            ));
+        }
+    }
+    for line in listed.lines() {
+        if let Some(rest) = line.strip_prefix("S ") {
+            return Err(format!("checkout has skip-worktree index state: {rest}"));
+        }
+    }
+    Ok(())
+}
+
 /// Why a stray may not be reaped, or None for a clean present
 /// checkout, as in Python's `_stray_retention`: an absent stray
 /// is kept and named (never retired: no slot record owns it, so a
 /// deleted checkout cannot be told from another project's
 /// checkout hidden behind storage this registry does not record);
 /// a present one must be a directory, still registered, unlocked,
-/// still at the listed HEAD, and clean -- no staged, unstaged,
-/// unmerged or untracked path, submodules included. The HEAD
+/// still at the listed HEAD, and clean -- an ordinary index (an
+/// assume-unchanged or skip-worktree bit hides edits from both
+/// `git status` and a plain `git worktree remove`) and no staged,
+/// unstaged, unmerged or untracked path, submodules included. The HEAD
 /// rescue ref covers none of that uncommitted work, so a dirty
 /// stray is refused by name with its remedy, never force-removed.
 fn stray_retention(repository: &Path, path: &Path, head: &str) -> Option<(String, String)> {
@@ -262,6 +289,30 @@ fn stray_retention(repository: &Path, path: &Path, head: &str) -> Option<(String
             ));
         }
     }
+    if let Err(error) = assert_ordinary_index(path) {
+        if !error.contains("index state:") {
+            return Some((
+                kept,
+                format!(
+                    "registration kept: the index of {} could not be read ({error})",
+                    path.display()
+                ),
+            ));
+        }
+        return Some((
+            "retained-dirty".to_string(),
+            format!(
+                "{} may hide uncommitted work ({error}); git status and a plain \
+                 git worktree remove cannot see edits under an assume-unchanged \
+                 or skip-worktree bit, and the HEAD rescue ref does not cover \
+                 them, so reap never removes it. Remedy: clear the bit (git \
+                 update-index --no-assume-unchanged or --no-skip-worktree on \
+                 the named path), commit, stash, or copy any work it hid out \
+                 (or delete it yourself), then rerun reap on the clean checkout",
+                path.display()
+            ),
+        ));
+    }
     let status = match git(
         path,
         &[
@@ -321,7 +372,22 @@ pub(crate) fn reap_stray_worktrees(
     apply: bool,
     format_json: bool,
 ) -> Result<(String, bool)> {
-    let (cfg, _selected) = load_cfg(root, machine_override)?;
+    let (cfg, selected) = load_cfg(root, machine_override)?;
+    // The whole apply under the mutation locks, as in Python:
+    // journals and the owned set are read, and every removal made,
+    // in one locked section, so a slot created or a checkout
+    // adopted meanwhile cannot be listed after an unlocked
+    // snapshot and reaped as a stray.
+    let _locks = if apply {
+        Some(crate::hold_write::acquire_mutation_locks(
+            root,
+            machine_override,
+            &cfg,
+            &selected,
+        )?)
+    } else {
+        None
+    };
     if apply {
         // Outstanding journals include event-log pending operations,
         // as the Python edition counts them; a listing failure
@@ -646,9 +712,9 @@ pub(crate) fn reap_stray_worktrees(
                     continue;
                 }
             }
-            // The guards again, after the rescue ref; the plain
-            // remove below (never --force) is Git's own second
-            // dirty check.
+            // The guards again, after the rescue ref, index-hidden
+            // work included; the plain remove below (never --force)
+            // re-checks only ordinary work.
             if let Some((outcome, reason)) = stray_retention(repository, &path, &head) {
                 if outcome == "reaped" {
                     // Already gone when rechecked: the dry run has

@@ -30,14 +30,17 @@ AU_ROOT = Path(__file__).resolve().parents[3]
 _HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 
 
-def _rust(root: Path, upstream: Path, *, apply: bool, fmt: str) -> subprocess.CompletedProcess[str]:
+def _rust(root: Path, upstream: Path, *, apply: bool, fmt: str, wait_lock: str | None = None) -> subprocess.CompletedProcess[str]:
     args = [
         str(rust_wrkslotsd()), "reap-stray-worktrees",
         "--repository", str(upstream), "--root", str(root), "--format", fmt,
     ]
     if apply:
         args.append("--apply")
-    return subprocess.run(args, cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=900, env=dict(os.environ))
+    env = dict(os.environ)
+    if wait_lock is not None:
+        env["WRKSLOTS_WAIT_LOCK"] = wait_lock
+    return subprocess.run(args, cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=900, env=env)
 
 
 def _norm(text: str, root: Path) -> str:
@@ -340,6 +343,57 @@ def test_reap_dirty_stray_rust_refused_then_clean_reaps(tmp_path: Path) -> None:
     assert _git(upstream, "for-each-ref", "refs/rescue/wrkslots/") == ""
     _git(stray, "reset", "-q", "--hard", "HEAD")
     (stray / "untracked.txt").unlink()
+    result = _rust(rust_root, upstream, apply=True, fmt="json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["stray"][0]["outcome"] == "reaped"
+    assert not stray.exists()
+
+
+@pytest.mark.parametrize("bit", ["assume-unchanged", "skip-worktree"])
+def test_reap_index_hidden_stray_rust_refused_with_remedy(
+    tmp_path: Path, bit: str
+) -> None:
+    # #2641/#2497: as in Python, status-empty hidden work is
+    # retained by name in both modes, never plain-removed.
+    rust_root = _fixture(tmp_path / "rust")
+    stray = _stray(tmp_path / "rust")
+    upstream = tmp_path / "rust" / "upstream-repo"
+    _git(stray, "update-index", f"--{bit}", "file.txt")
+    (stray / "file.txt").write_text("hidden work\n")
+    assert _git(stray, "status", "--porcelain") == ""
+    for apply, wanted_rc in ((False, 0), (True, 1)):
+        result = _rust(rust_root, upstream, apply=apply, fmt="json")
+        assert result.returncode == wanted_rc, result.stderr
+        payload = json.loads(result.stdout)
+        assert payload["stray"] == []
+        row = payload["retained"][0]
+        assert row["outcome"] == "retained-dirty"
+        for name in (f"{bit} index state: file.txt", "Remedy:", f"--no-{bit}"):
+            assert name in row["reason"]
+        assert (stray / "file.txt").read_text() == "hidden work\n"
+    assert _git(upstream, "for-each-ref", "refs/rescue/wrkslots/") == ""
+    _git(stray, "update-index", f"--no-{bit}", "file.txt")
+    _git(stray, "restore", "file.txt")
+    result = _rust(rust_root, upstream, apply=True, fmt="json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["stray"][0]["outcome"] == "reaped"
+    assert not stray.exists()
+
+
+def test_reap_stray_rust_apply_queues_for_mutation_locks(tmp_path: Path) -> None:
+    # #2641/#2497: direct Rust --apply takes the mutation locks
+    # before reading journals or ownership (soak routing to
+    # Python does not fix the exposed binary); busy locks refuse
+    # it with nothing reaped, and it reaps once they free.
+    rust_root = _fixture(tmp_path / "rust")
+    stray = _stray(tmp_path / "rust")
+    upstream = tmp_path / "rust" / "upstream-repo"
+    config = wrkslots_cli._load_config(str(rust_root), "node-a")
+    with wrkslots_cli._mutation_locks(config, 0.0):
+        result = _rust(rust_root, upstream, apply=True, fmt="json", wait_lock="0")
+    assert result.returncode != 0
+    assert "lock" in result.stderr.lower(), result.stderr
+    assert stray.exists()
     result = _rust(rust_root, upstream, apply=True, fmt="json")
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["stray"][0]["outcome"] == "reaped"
