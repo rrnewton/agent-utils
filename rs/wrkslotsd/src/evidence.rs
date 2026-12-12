@@ -91,7 +91,12 @@ impl ScopeIdentity {
                 "{label}.cgroup_path does not identify its scope unit"
             )));
         }
-        if !is_boot_id(&self.boot_id) || self.leader_pid == 0 || self.leader_start_ticks == 0 {
+        if !is_boot_id(&self.boot_id)
+            || self.leader_pid == 0
+            || self.leader_start_ticks == 0
+            || self.leader_pid > i64::MAX as u64
+            || self.leader_start_ticks > i64::MAX as u64
+        {
             return Err(ObserverError::invalid(format!(
                 "{label} has an invalid boot or process generation"
             )));
@@ -241,7 +246,11 @@ impl EvidenceBundle {
                     slot.slot
                 )));
             }
-            if slot.generation == 0 || !is_sha256(&slot.active_record_sha256) {
+            if slot.generation == 0
+                || slot.generation > i64::MAX as u64
+                || slot.reclaimable_bytes > i64::MAX as u64
+                || !is_sha256(&slot.active_record_sha256)
+            {
                 return Err(ObserverError::invalid(format!(
                     "shadow evidence for {} has an invalid generation or record digest",
                     slot.slot

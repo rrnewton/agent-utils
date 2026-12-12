@@ -979,3 +979,19 @@ def test_classify_without_slot_or_agent_requires_all_kinds(
     )
     assert result.returncode == 1, result.stderr
     assert "requires SLOT and --agent" in result.stderr
+
+
+def test_wide_fs_id_round_trips_in_python(tmp_path: Path) -> None:
+    root = _fixture(tmp_path / "root")
+    slot_dir = root / "worktrees" / "validate" / "target"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    info = slot_dir.stat()
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _slot, _gen, target = wrkslots_cli._private_cleanup_target_from_obj(
+        config,
+        {"slot": "target", "generation": 1, "path": "worktrees/validate/target",
+         "original_mode": 0o755, "identity": [info.st_dev, info.st_ino, 0o40755],
+         "fs_id": 17679763788836989252},
+        "target",
+    )
+    assert target.fs_id == 17679763788836989252

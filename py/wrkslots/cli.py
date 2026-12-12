@@ -3543,8 +3543,13 @@ def _as_str(value: object, label: str) -> str:
     return value
 
 
-def _as_int(value: object, label: str, *, minimum: int = 0) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+def _as_int(value: object, label: str, *, minimum: int = 0, maximum: int | None = None) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
         raise StateError(f"{label} must be an integer >= {minimum}")
     return value
 
@@ -5303,8 +5308,8 @@ def _private_cleanup_identity_from_obj(
     values = _as_list(value, label)
     if len(values) == 3:
         return (
-            _as_int(values[0], f"{label}[0]", minimum=1),
-            _as_int(values[1], f"{label}[1]", minimum=1),
+            _as_int(values[0], f"{label}[0]", minimum=1, maximum=2**64 - 1),
+            _as_int(values[1], f"{label}[1]", minimum=1, maximum=2**64 - 1),
             _as_int(values[2], f"{label}[2]", minimum=1),
         )
     if len(values) != 4:
@@ -5320,8 +5325,8 @@ def _private_cleanup_identity_from_obj(
     ):
         raise StateError(f"{label}[3] must be bounded lowercase hexadecimal bytes")
     return (
-        _as_int(values[0], f"{label}[0]", minimum=1),
-        _as_int(values[1], f"{label}[1]", minimum=1),
+        _as_int(values[0], f"{label}[0]", minimum=1, maximum=2**64 - 1),
+        _as_int(values[1], f"{label}[1]", minimum=1, maximum=2**64 - 1),
         _as_int(values[2], f"{label}[2]", minimum=0),
         file_handle,
     )
@@ -13710,11 +13715,11 @@ def _snapshot_identity(value: object) -> _EventFileIdentity | None:
     if len(parts) != 5:
         raise StateError("event snapshot identity is not a file identity")
     return (
-        _as_int(parts[0], "event snapshot identity"),
-        _as_int(parts[1], "event snapshot identity"),
-        _as_int(parts[2], "event snapshot identity"),
-        _as_int(parts[3], "event snapshot identity"),
-        _as_int(parts[4], "event snapshot identity"),
+        _as_int(parts[0], "event snapshot identity", maximum=2**64 - 1),
+        _as_int(parts[1], "event snapshot identity", maximum=2**64 - 1),
+        _as_int(parts[2], "event snapshot identity", maximum=2**64 - 1),
+        _as_int(parts[3], "event snapshot identity", maximum=2**64 - 1),
+        _as_int(parts[4], "event snapshot identity", maximum=2**64 - 1),
     )
 
 
@@ -79990,7 +79995,7 @@ def _private_cleanup_target_from_obj(
     identity_values = _as_list(raw["identity"], f"{label}.identity")
     identity = _private_cleanup_identity_from_obj(identity_values, f"{label}.identity")
     fs_id = (
-        _as_int(raw["fs_id"], f"{label}.fs_id", minimum=0)
+        _as_int(raw["fs_id"], f"{label}.fs_id", minimum=0, maximum=2**64 - 1)
         if raw.get("fs_id") is not None
         else None
     )
@@ -98873,9 +98878,9 @@ def _validation_authorization_from_obj(value: object) -> ValidationRecoveryAutho
     actor = _identity_from_obj(raw["actor"], "validation recovery actor")
     if actor is None or raw["no_authored_work"] is not True or raw["no_live_use"] is not True:
         raise StateError("validation recovery authorization is incomplete")
-    identity = tuple(_as_int(item, "validation path identity") for item in _as_list(raw["identity"], "validation path identity"))
+    identity = tuple(_as_int(item, "validation path identity", maximum=2**64 - 1) for item in _as_list(raw["identity"], "validation path identity"))
     parent = None if raw["parent_identity"] is None else tuple(
-        _as_int(item, "validation parent identity")
+        _as_int(item, "validation parent identity", maximum=2**64 - 1)
         for item in _as_list(raw["parent_identity"], "validation parent identity")
     )
     if len(identity) != 3 or (parent is not None and len(parent) != 3):

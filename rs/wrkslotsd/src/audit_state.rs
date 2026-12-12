@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::active_state::{
-    as_int, as_list, as_mapping, as_str, checkout_from_obj, exact_keys, load_cfg, parse_timestamp,
-    slot_directory, Cfg,
+    as_int, as_list, as_mapping, as_str, as_u64_int, checkout_from_obj, exact_keys, load_cfg,
+    parse_timestamp, slot_directory, Cfg,
 };
 use crate::canonical::canonical_sha256;
 use crate::config_validate::{
@@ -7080,6 +7080,12 @@ fn seal_actor(value: &Value, label: &str) -> Result<()> {
     )?;
     as_int(&raw["pid"], &format!("{label}.pid"), 1)?;
     as_int(&raw["start_ticks"], &format!("{label}.start_ticks"), 1)?;
+    if let Some(value) = raw.get("namespace_pid") {
+        as_int(value, &format!("{label}.namespace_pid"), 1)?;
+    }
+    if let Some(value) = raw.get("pidns_inode") {
+        as_str(value, &format!("{label}.pidns_inode"))?;
+    }
     let boot_id = as_str(&raw["boot_id"], &format!("{label}.boot_id"))?;
     let host_id = as_str(&raw["host_id"], &format!("{label}.host_id"))?;
     let cgroup_path = as_str(&raw["cgroup_path"], &format!("{label}.cgroup_path"))?;
@@ -7095,7 +7101,11 @@ fn cleanup_identity(value: &Value, label: &str) -> Result<()> {
     let values = as_list(value, label)?;
     if values.len() == 3 {
         for (index, item) in values.iter().enumerate() {
-            as_int(item, &format!("{label}[{index}]"), 1)?;
+            if index < 2 {
+                as_u64_int(item, &format!("{label}[{index}]"), 1)?;
+            } else {
+                as_int(item, &format!("{label}[{index}]"), 1)?;
+            }
         }
         return Ok(());
     }
@@ -7104,8 +7114,9 @@ fn cleanup_identity(value: &Value, label: &str) -> Result<()> {
             "{label} must contain dev, ino, file-handle type, and file-handle bytes"
         ));
     }
-    as_int(&values[0], &format!("{label}[0]"), 1)?;
-    as_int(&values[1], &format!("{label}[1]"), 1)?;
+    for (index, item) in values.iter().enumerate().take(2) {
+        as_u64_int(item, &format!("{label}[{index}]"), 1)?;
+    }
     as_int(&values[2], &format!("{label}[2]"), 0)?;
     let handle = as_str(&values[3], &format!("{label}[3]"))?;
     if handle.is_empty()

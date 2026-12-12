@@ -16,8 +16,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::active_state::load_cfg;
 use crate::active_state::{
-    as_int, as_list, as_mapping, as_str, checkout_from_obj, exact_keys, identity_from_obj,
-    is_digest, is_sha, parse_timestamp, record_from_obj, scope_from_obj, validate_ref, Cfg,
+    as_int, as_list, as_mapping, as_str, as_u64_int, checkout_from_obj, exact_keys,
+    identity_from_obj, is_digest, is_sha, parse_timestamp, record_from_obj, scope_from_obj,
+    validate_ref, Cfg,
 };
 use crate::canonical::canonical_json;
 use crate::config_validate::{
@@ -434,7 +435,11 @@ fn private_census(value: &Value, label: &str) -> Result<()> {
     let values = as_list(value, label)?;
     if values.len() == 3 {
         for (index, item) in values.iter().enumerate() {
-            as_int(item, &format!("{label}[{index}]"), 1)?;
+            if index < 2 {
+                as_u64_int(item, &format!("{label}[{index}]"), 1)?;
+            } else {
+                as_int(item, &format!("{label}[{index}]"), 1)?;
+            }
         }
         return Ok(());
     }
@@ -455,8 +460,8 @@ fn private_census(value: &Value, label: &str) -> Result<()> {
             "{label}[3] must be bounded lowercase hexadecimal bytes"
         ));
     }
-    as_int(&values[0], &format!("{label}[0]"), 1)?;
-    as_int(&values[1], &format!("{label}[1]"), 1)?;
+    as_u64_int(&values[0], &format!("{label}[0]"), 1)?;
+    as_u64_int(&values[1], &format!("{label}[1]"), 1)?;
     as_int(&values[2], &format!("{label}[2]"), 0)?;
     Ok(())
 }
@@ -659,14 +664,14 @@ pub(crate) fn validation_authorization(value: &Value) -> Result<(String, String)
     }
     let identity = as_list(&raw["identity"], "validation path identity")?;
     for item in identity {
-        as_int(item, "validation path identity", 0)?;
+        as_u64_int(item, "validation path identity", 0)?;
     }
     let parent_len = match &raw["parent_identity"] {
         Value::Null => None,
         value => {
             let items = as_list(value, "validation parent identity")?;
             for item in items {
-                as_int(item, "validation parent identity", 0)?;
+                as_u64_int(item, "validation parent identity", 0)?;
             }
             Some(items.len())
         }

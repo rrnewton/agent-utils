@@ -252,6 +252,14 @@ pub(crate) fn as_int(value: &Value, label: &str, minimum: i64) -> Result<i64> {
     }
 }
 
+/// A genuinely unsigned field (dev/ino/mount/fs id), unlike [`as_int`].
+pub(crate) fn as_u64_int(value: &Value, label: &str, minimum: u64) -> Result<u64> {
+    value
+        .as_u64()
+        .filter(|n| *n >= minimum)
+        .ok_or_else(|| format!("{label} must be an integer >= {minimum}"))
+}
+
 pub(crate) fn exact_keys(
     raw: &Map<String, Value>,
     required: &[&str],
@@ -733,7 +741,9 @@ pub(crate) fn scope_from_obj(value: &Value, label: &str) -> Result<ScopeRec> {
     let verification = as_str(&raw["verification"], &format!("{label}.verification"))?.to_owned();
     if !unit.ends_with(".scope")
         || unit.contains('/')
-        || unit.chars().any(|c| c.is_whitespace() || c.is_control())
+        || unit.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || crate::evidence::is_unicode_format_control(c)
+        })
     {
         return Err(format!("{label}.unit is not a task-scoped systemd unit"));
     }

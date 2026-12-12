@@ -398,8 +398,8 @@ fn prefix_revisions(events_dir: &Path, machine: &str, count: u64, tip: &str) -> 
                     }
                 }
                 revisions = Some((
-                    active.get("revision")?.as_u64()?,
-                    archive.get("revision")?.as_u64()?,
+                    revision(active.get("revision")?)?,
+                    revision(archive.get("revision")?)?,
                 ));
             }
             "active-state-recorded" | "archive-state-recorded" => {
@@ -412,7 +412,7 @@ fn prefix_revisions(events_dir: &Path, machine: &str, count: u64, tip: &str) -> 
                     if is_active { "active" } else { "archive" },
                 )
                 .ok()?;
-                let revision = payload.get("revision")?.as_u64()?;
+                let revision = revision(payload.get("revision")?)?;
                 revisions = Some(if is_active {
                     (revision, archive)
                 } else {
@@ -548,8 +548,8 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
     }
     let (prefix_active, prefix_archive) = prefix_revisions(events_dir, &machine, count, tip)?;
     let fold = object.get("fold")?.as_object()?;
-    let active_revision = fold.get("active_revision")?.as_u64()?;
-    let archive_revision = fold.get("archive_revision")?.as_u64()?;
+    let active_revision = revision(fold.get("active_revision")?)?;
+    let archive_revision = revision(fold.get("archive_revision")?)?;
     if (active_revision, archive_revision) != (prefix_active, prefix_archive) {
         return None;
     }
@@ -2464,6 +2464,10 @@ fn unsigned(value: &Value, label: &str) -> Result<u64, ObserverError> {
     value
         .as_u64()
         .ok_or_else(|| ObserverError::invalid(format!("{label} must be a non-negative integer")))
+}
+
+fn revision(value: &Value) -> Option<u64> {
+    value.as_u64()
 }
 
 /// The lifecycle authority's name grammar: 1-64 ASCII letters, digits, `.`,

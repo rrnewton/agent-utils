@@ -411,6 +411,12 @@ fn validate_identity(value: &Value, label: &str) -> Result<Option<Identity>, Obs
     let boot_id = nonempty_string(&identity["boot_id"], &format!("{label}.boot_id"))?;
     nonempty_string(&identity["host_id"], &format!("{label}.host_id"))?;
     let cgroup_path = string(&identity["cgroup_path"], &format!("{label}.cgroup_path"))?;
+    if let Some(value) = identity.get("namespace_pid") {
+        positive(value, &format!("{label}.namespace_pid"))?;
+    }
+    if let Some(value) = identity.get("pidns_inode") {
+        string(value, &format!("{label}.pidns_inode"))?;
+    }
     if !cgroup_path.starts_with('/') {
         return Err(invalid(format!("{label} has an invalid cgroup identity")));
     }
@@ -451,7 +457,7 @@ fn validate_handoff(value: &Value, label: &str) -> Result<(), ObserverError> {
             )?;
             string(&entry["checkout"], &format!("{entry_label}.checkout"))?;
             string(&entry["path"], &format!("{entry_label}.path"))?;
-            if entry["bytes"].as_u64().is_none() {
+            if entry["bytes"].as_i64().is_none_or(|n| n < 0) {
                 return Err(invalid(format!(
                     "{entry_label}.bytes must be an integer >= 0"
                 )));
@@ -494,7 +500,7 @@ fn validate_handoff(value: &Value, label: &str) -> Result<(), ObserverError> {
                 &format!("{entry_label}.archive_root"),
             )?;
             string(&entry["path"], &format!("{entry_label}.path"))?;
-            if entry["bytes"].as_u64().is_none() {
+            if entry["bytes"].as_i64().is_none_or(|n| n < 0) {
                 return Err(invalid(format!(
                     "{entry_label}.bytes must be an integer >= 0"
                 )));
@@ -1324,7 +1330,7 @@ fn positive(value: &Value, label: &str) -> Result<u64, ObserverError> {
     let value = value
         .as_u64()
         .ok_or_else(|| invalid(format!("{label} must be a positive integer")))?;
-    if value == 0 {
+    if value == 0 || value > i64::MAX as u64 {
         return Err(invalid(format!("{label} must be a positive integer")));
     }
     Ok(value)
@@ -1613,5 +1619,27 @@ mod tests {
         }));
         assert!(validate_active_record(&discarded, "node-a", "record").is_ok());
         assert!(crate::active_state::record_from_obj(&discarded, "record").is_ok());
+    }
+    #[test]
+    fn readers_refuse_wide_integers_and_format_controls() {
+        let mut wide = record(json!({}));
+        wide["generation"] = json!(i64::MAX as u64 + 1);
+        assert!(validate_active_record(&wide, "node-a", "record").is_err());
+        assert!(crate::active_state::record_from_obj(&wide, "record").is_err());
+        assert!(positive(&json!(i64::MAX), "n").is_ok());
+        let mut ns = record(json!({}));
+        ns["coordinator_lease"]["namespace_pid"] = json!(i64::MAX as u64 + 1);
+        assert!(validate_active_record(&ns, "node-a", "record").is_err());
+        assert!(crate::active_state::record_from_obj(&ns, "record").is_err());
+        let scope = json!({
+            "unit": "run\u{13430}.scope", "invocation_id": "a".repeat(32),
+            "cgroup_path": "/user.slice/run\u{13430}.scope",
+            "boot_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "leader_pid": 1, "leader_start_ticks": 1,
+            "verification": "systemd-runtime-invocation-symlink-v1"
+        });
+        assert!(crate::active_state::scope_from_obj(&scope, "scope").is_err());
+        let identity: ScopeIdentity = serde_json::from_value(scope).unwrap();
+        assert!(identity.validate("scope").is_err());
     }
 }
