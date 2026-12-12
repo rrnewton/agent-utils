@@ -2505,6 +2505,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             self.save(&record)?;
         }
         let (archive, destination) = self.archive_destination(&record)?;
+        // #2731: every recorded form, conflict and duplicate guards
+        // included, under the stop identity lock.
+        let native_session_warning = self.last_chance_native_session(&mut record, None);
         let mut snapshot_error = None;
         let mut pane_closed = false;
         if let Some(pane) = &owned {
@@ -2569,7 +2572,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             })
         };
         let halted = executable.is_some();
-        Ok(json!({
+        let mut stopped = json!({
             "name": agent_name,
             "archive": destination,
             "session_id": session,
@@ -2588,7 +2591,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 (Some(_), None) if attached_self => "attach-self registered the caller's own session, so stop left it untouched, including any node reservation".to_owned(),
                 (Some(_), None) => "--skip-cloud-halt left the agentcloud session untouched, including any node reservation".to_owned(),
             },
-        }))
+        });
+        if let Some(warning) = native_session_warning {
+            stopped["native_session_warning"] = json!(warning);
+        }
+        Ok(stopped)
     }
 }
 
@@ -2598,10 +2605,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// when no session was recorded.
     pub fn restart_cloud(&self, agent_name: &str) -> Result<Value> {
         let mut record = self.load(agent_name)?;
-        let Some(session) = record.session_value.clone() else {
-            return Err(fail(format!(
-                "no agentcloud session recorded for '{agent_name}'; refusing to restart without one"
-            )));
+        // The one census guards this relaunch too (#2731), on #1603's
+        // selection rule: disagreeing selectors refuse by field before
+        // anything is halted, and a goal pin or wrapper session alone
+        // is no cloud session to halt. The operational pair, top
+        // field, launch spec or resume may name it.
+        super::revive::refuse_recorded_session_disagreement(&record, "restart")?;
+        let Some(session) = record
+            .session_value
+            .clone()
+            .or_else(|| record.effective_native_session().map(|native| native.value))
+            .or_else(|| record.resume.clone())
+        else {
+            let selectors = record.recorded_session_selectors();
+            return Err(fail(if selectors.is_empty() {
+                format!(
+                    "no agentcloud session recorded for '{agent_name}'; refusing to restart without one"
+                )
+            } else {
+                format!(
+                    "agent '{agent_name}' names a conversation only in {} and no agentcloud \
+                     session this restart can resume; refusing to restart it",
+                    selectors
+                        .iter()
+                        .map(|(field, value)| format!("{field} {value:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }));
         };
         let endpoint = self.persist_endpoint(&mut record)?;
         let executable = resolve_tool(&self.cloud_tools.agentcloudctl, "--agentcloudctl-bin")?;

@@ -784,8 +784,12 @@ restore-native-sessions).
   itself before launch (`assigns_session_id`, `--session-id` in
   `rs/agentctl/src/harness/claude.rs`), so the record knows it before
   the harness starts.
-- **Codex**: supported — discovered from the rollout files the process
-  holds open (`held_sessions` in `rs/agentctl/src/harness/codex.rs`).
+- **Codex**: supported — reported by the pane or discovered from the
+  rollout files the process holds open (`held_sessions` in
+  `rs/agentctl/src/harness/codex.rs`). A start can miss a rollout Codex
+  writes only after a prompt; the watch then observes it from the
+  pinned pane or process, and `agentctl doctor
+  --repair-native-sessions` repairs live Muse and Codex lanes.
 - **Muse**: supported — discovered from the session directory the
   runtime holds open (the directory itself, its journal, or its lock;
   #916 muse-native-session-id, #1934; `held_sessions` in
@@ -799,9 +803,94 @@ restore-native-sessions).
   observation in the existing `native_session` field (no new record
   field, so older builds keep reading the record); several held
   sessions are never guessed between.
-- **Unknown TUI**: none — no id is assigned, discovered, or recorded.
-- **Headless**: supported — the wrapper owns the session id and resumes
-  it across restarts.
+- **agy**: partial, Rust held files only — the conversation database
+  or presence lock its process holds (`held_sessions` in
+  `rs/agentctl/src/harness/agy.rs`). It has no store back-fill.
+- **Unknown TUI**: none — no id is assigned, discovered, or recorded,
+  no stop warning is issued, and its back-fill row is never
+  exactly-one.
+- **Headless**: supported — the wrapper owns the session id under
+  `headless.session` and resumes it across restarts; stop and the
+  back-fill mirror it into `native_session`. A dead turn runner is
+  not this wrapper: it gets no stop capture and no inferred apply,
+  though a session already recorded stays as recorded.
+- **Cloud**: supported with known evidence — the recorded cloud
+  session is kept in `native_session` at stop. It has no store
+  back-fill.
+
+The short description is the existing `purpose`. It may stay null;
+no description is invented or backfilled.
+
+Known harnesses get a last-chance capture at an ordinary stop
+(#2731), before the pane closes where one remains: a still-empty
+`native_session` is filled only from the record, a headless mirror,
+what the pane reports, or held session files. Rust reads held files
+for Muse, Codex, and agy, never Claude. Python stop uses the
+record and the pane report only, and it drives no wrapper or cloud
+stop, so it may archive null where Rust captures a held session;
+back-fill is the later repair, except for agy. Exactly one
+candidate may write, a recorded session is never replaced, and a
+proved duplicate capture is cleared in every copy binding that
+provider-local session, never by id alone. An unreadable
+live record or pending journal refuses only the new fill or capture
+and keeps every form present before it. Several candidates, or
+none for a known interactive or headless record, archive null with
+`native_session_warning` in the stop result. A capture also fills
+`launch_spec.native_session` only when it is null. This is not an
+archive guarantee for the exclusions: unknown TUIs, dead turn
+runners, and the exact-byte `retire-dead-native`,
+`retire-dead-adoption`, `recover-legacy-adoption`, and
+`retire-stale-registration` paths get no stop capture or byte change.
+One field-named census governs all of it in both editions: the
+landed #1603 agentctl-orphaned-harness selectors (`native_session`,
+`session_value`, `resume`, `goal_session_id`, and
+`launch_spec.native_session`) plus a real wrapper's
+`headless.session`. Selection stays #1603's: `goal_session_id` is
+veto-only, so no revive, restart, or refresh selects a goal-only
+session; a caller or argv selector contradicting any selector
+refuses an anchor, which carries a sole recorded copy only when no
+other evidence names one, and disagreeing fields refuse by field
+and id. An interactive revive never selects `headless.session`
+either, because a wrapper record is refused by mode and adapter; a
+sole or dissenting wrapper session is named by that field in the
+refusal. Stop and the explicit
+back-fill are the archive actions that may fill the uniform field
+from a sole goal (asserted) or wrapper (observed) session. An
+explicit new-conversation rebind histories every former id, moves an
+existing resume and goal pin to the new conversation, and clears a
+wrapper session naming the old one.
+
+Archived records with no uniform or launch-spec session are
+listed read-only by
+`agentctl doctor --archived-native-sessions`, in both editions.
+Claude, Codex, and Muse are matched from their stores, and a
+session a record already names in any form (pair, goal, resume, or
+a wrapper's `headless.session`) needs no store; agy, cloud, and
+unknown records get no store match. Both editions read wrapper,
+cloud, and tmux rows here, pending tmux and nested-tmux revive
+journals included: Python through a scan-only reader for identity
+claims, never to drive them, so Python revive itself still refuses
+those rows. The explicit doctor scans each store in full, heads
+only, once per store per run (each distinct Claude project directory
+once), with no silent file cap. Directory and lifetime matching is
+inference, not proof: a manual session, a shared directory, a
+copied registry, clock skew, copied file times, or a changed
+`CODEX_HOME` can mislead it. It keeps 300 seconds of skew, store
+start evidence, generation-keyed bound sessions (pending revive
+claims included), and contested and ambiguous refusal. The report
+shows a truncated fingerprint, the full id only under
+`--show-full-session-ids`, and no record token. Dead exact-byte
+records may use this later explicit back-fill, but stale archives
+under `-stale-<sha256>`, turn-runner rows, and a pending revive's
+old generation are report-only and marked not appliable. One batch `--archived-native-sessions-apply`
+writes appliable exactly-one rows into the existing field under the
+identity lock, with claims read after the store scan and a
+generation and still-sessionless recheck. A sessionless ordinary
+stop holds the same lock, so neither claims the other's session.
+The flag proves intent, not owner identity; registry write access is
+the real control. Run apply only when every registry user has the
+disagreement-checking revive (#1603 or later), because an older
+revive can prefer a filled spec without its conflict checks.
 
 ### Takeover / handback
 

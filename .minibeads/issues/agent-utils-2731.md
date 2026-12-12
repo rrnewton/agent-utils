@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-native-session-every-harness: every retired lane''s archive keeps its native session id, for every harness'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-ownerasks
@@ -8,7 +8,7 @@ labels:
 - agentctl
 - harness
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T21:04:00-05:00
+updated_at: 2026-12-12T11:46:53-08:00
 ---
 
 # Description
@@ -34,3 +34,37 @@ The owner wants any past agent to be resumable, so every retired lane's archived
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed. An owner request.
 
 Staffed 2026-12-03 with mu-ownerasks.
+
+[spacecraft-preview] Closed 2026-12-12 by the stop-capture and
+archived back-fill commit for #2731
+agentctl-native-session-every-harness, reworked onto the landed
+#1603 agentctl-orphaned-harness census. One field-named census now
+counts a real wrapper's `headless.session` beside the top field,
+pair, resume, goal pin, and launch spec, in both editions.
+Selection stays #1603's: a goal pin is veto-only and an interactive
+revive never selects `headless.session`, though a sole or dissenting
+wrapper session is named by that field in the refusal. Stop and the
+explicit back-fill may fill the uniform field from a sole goal or
+wrapper session. `agentctl doctor --archived-native-sessions` is
+read-only by default, heads only, fingerprint only; one explicit
+apply batch writes appliable exactly-one rows under the identity
+lock after a generation recheck. The harness support matrix carries
+the full rules.
+
+This is not an archive guarantee, and the exclusions are the closure
+terms: unknown TUIs and dead turn runners get no stop capture or
+inferred apply; the exact-byte `retire-dead-native`,
+`retire-dead-adoption`, `recover-legacy-adoption`, and
+`retire-stale-registration` paths capture nothing and change no
+byte; stale-registration, turn-runner, and pending-revive old rows
+are report-only; agy, cloud, and unknown rows get no store match;
+several candidates, a conflicting census, a bound or contested
+session, and an unreadable claim are refused or archive null with a
+warning, never guessed. Python stop uses the record and pane report
+only and drives no wrapper or cloud stop, so it may archive null
+where Rust captures a held session. Directory and lifetime matching
+is inference, not proof. `purpose` may stay null; no description is
+invented. Run apply only when every registry user has the
+disagreement-checking revive (#1603 or later). No real registry was
+read or written for this work; fixtures only, and a real apply still
+needs the registry owner's word.

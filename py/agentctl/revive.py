@@ -65,7 +65,15 @@ def journals(manager: ManagedAgents) -> list[dict[str, object]]:
             raise AgentDeliveryError("unexpected entry in revive journal directory")
         with manager._pinned_parent_directory(directory, label="revive journal directory") as parent:
             pinned = _PinnedAgentDirectory("revive", directory, parent.descriptor, parent.device, parent.inode)
-            value = json.loads(manager._record_bytes(pinned, file_name=path.name))
+            content = manager._record_bytes(pinned, file_name=path.name)
+        try:
+            value: object = json.loads(content)
+        except (ValueError, RecursionError) as exc:
+            # Truncated, not UTF-8, or nested past decoding, as the
+            # Rust parse refuses it: an unreadable claim, so the
+            # duplicate guard refuses only the new fill (#2731).
+            raise AgentDeliveryError(
+                f"invalid revive journal: {display_token_shapes(str(path))}") from exc
         # A key a newer agentctl added is kept and ignored (#809 chat-bridge-json-forward-compat).
         if not isinstance(value, dict) or not _JOURNAL_KEYS <= set(value):
             raise AgentDeliveryError(f"invalid revive journal: {display_token_shapes(str(path))}")
@@ -160,7 +168,8 @@ def _identity_matches(device: int, inode: int, identity: tuple[int | None, int])
 
 
 def _read_record(manager: ManagedAgents, path: Path, name: str, *, identity: tuple[int | None, int] | None = None,
-                 digest: str | None = None) -> tuple[AgentRecord, bytes, tuple[int, int]]:
+                 digest: str | None = None, registry_scan: bool = False,
+                 ) -> tuple[AgentRecord, bytes, tuple[int, int]]:
     with manager._pinned_parent_directory(path, label="revive record directory") as parent:
         if identity is not None and not _identity_matches(parent.device, parent.inode, identity):
             raise AgentDeliveryError("revive record directory generation changed")
@@ -170,34 +179,53 @@ def _read_record(manager: ManagedAgents, path: Path, name: str, *, identity: tup
             raise AgentDeliveryError("revive record bytes changed")
         try:
             value: object = json.loads(content)
-        except (ValueError, UnicodeError) as exc:
+        except (ValueError, UnicodeError, RecursionError) as exc:
             raise AgentDeliveryError("invalid revive record") from exc
-        record = AgentRecord._from_value(value, path / "agent.json", name)
+        record = AgentRecord._from_value(
+            value, path / "agent.json", name, registry_scan=registry_scan)
         return record, content, (parent.device, parent.inode)
 
 
-def candidate_records(manager: ManagedAgents) -> list[AgentRecord]:
-    """Both generations retain identity claims until stale cleanup finishes."""
-    records: list[AgentRecord] = []
+def candidate_record_pairs(
+    manager: ManagedAgents, *, registry_scan: bool = False,
+) -> list[tuple[AgentRecord, AgentRecord]]:
+    """Each pending revive's (old, staged) generations, digest-checked.
+
+    Identity claims pass ``registry_scan`` (#2731), so a Rust tmux or
+    nested-tmux journal binds its sessions and pane instead of
+    breaking the scan. Revive itself never does: this edition drives
+    Herdr only, and its ordinary loader still refuses those rows.
+    """
+    records: list[tuple[AgentRecord, AgentRecord]] = []
     for journal in journals(manager):
         _operation, candidate, archive = _paths(manager, journal)
         name = cast(str, journal["name"])
         old_path = archive if os.path.lexists(archive) else manager._directory(name)
-        old, old_bytes, _held = _read_record(manager, old_path, name, identity=_identity(journal, "old"))
+        old, old_bytes, _held = _read_record(
+            manager, old_path, name, identity=_identity(journal, "old"),
+            registry_scan=registry_scan)
         if (old.token != journal["old_token"]
                 or _digest(old_bytes) not in (journal["old_record_sha256"], journal["stopped_record_sha256"])
                 or old_path == archive and _digest(old_bytes) != journal["stopped_record_sha256"]):
             raise AgentDeliveryError("old revive generation changed while reserving identities")
-        records.append(old)
         path = candidate if os.path.lexists(candidate) else manager._directory(cast(str, journal["name"]))
         record, _content, _candidate_identity = _read_record(
-            manager, path, cast(str, journal["name"]), identity=_identity(journal, "new"))
+            manager, path, cast(str, journal["name"]), identity=_identity(journal, "new"),
+            registry_scan=registry_scan)
         if record.token != journal["new_token"]:
             raise AgentDeliveryError("revive candidate token changed")
         if journal["ready_record_sha256"] is not None and _digest(_content) != journal["ready_record_sha256"]:
             raise AgentDeliveryError("ready revive record changed while reserving identities")
-        records.append(record)
+        records.append((old, record))
     return records
+
+
+def candidate_records(
+    manager: ManagedAgents, *, registry_scan: bool = False,
+) -> list[AgentRecord]:
+    """Both generations retain identity claims until stale cleanup finishes."""
+    return [record for pair in candidate_record_pairs(
+        manager, registry_scan=registry_scan) for record in pair]
 
 
 def _discover_muse_session(record: AgentRecord) -> str | None:
@@ -285,7 +313,8 @@ def _record_native_session(record: AgentRecord) -> dict[str, str] | None:
     the launch spec's, whose caller and argv sources are asserted in
     the top field's vocabulary. ``None`` when it names none a revive
     may resume: an incomplete or conflicting provider, flat fields
-    contradicting the chosen session, or a veto-only goal pin alone.
+    contradicting the chosen session, or a veto-only goal pin or a
+    wrapper's ``headless.session`` (#2731) alone.
     """
     if record._session_source != "asserted" and (
             (record.session_agent is None) != (record.session_value is None)
@@ -380,7 +409,8 @@ def _planned_native_session(
     Discovery happens only here for a new plan, so a neighbour session
     becoming newest afterwards cannot change the candidate. A
     disagreement needs two ids, so it cannot see a sole veto-only goal
-    pin: the choice must agree with every recorded selector too. A
+    pin or wrapper session (#2731): the choice must agree with every
+    recorded selector too, and a dissent names its field. A
     restart's planned session is that choice carried through its
     exit; a record rewritten to another conversation meanwhile
     refuses instead of silently replacing it. A journal already
@@ -411,7 +441,9 @@ def _recorded_revive_session(record: AgentRecord) -> str | None:
     agentctl-orphaned-harness): the launch spec first, then the top
     field, ``resume`` and an observed ``session_value``, with the
     provider check ``_conversation`` makes when no spec session
-    bypasses it. ``goal_session_id`` is veto-only and never selects.
+    bypasses it. ``goal_session_id`` is veto-only and never selects,
+    and neither does ``headless.session`` (#2731): this revive is
+    interactive, so a wrapper session only vetoes or dissents.
     A new plan refuses a disagreement first; a pending journal's proof
     keeps revive's own spec preference for the choice already made.
     """
@@ -1930,8 +1962,9 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     # Before any input (#1603 agentctl-orphaned-harness): revive alone
     # would refuse only after /exit. The recorded session is the one
     # revive resumes, the launch spec included, so a running argv
-    # naming another id refuses here; a sole veto-only goal pin has no
-    # such session, and exiting first would strand it or let discovery
+    # naming another id refuses here; a sole veto-only goal pin or
+    # wrapper session (#2731) has no such session, named below, and
+    # exiting first would strand it or let discovery
     # choose another conversation.
     _refuse_native_session_disagreement(record)
     recorded = _recorded_revive_session(record)

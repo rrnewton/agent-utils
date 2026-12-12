@@ -845,6 +845,7 @@ mod tests {
                 last_activity: Some(
                     std::time::UNIX_EPOCH + std::time::Duration::from_secs(100 + index),
                 ),
+                started_at: None,
                 first_prompt: Some(format!(
                     "\u{202e}\u{0007}{} SECRET-TAIL",
                     "word ".repeat(40)

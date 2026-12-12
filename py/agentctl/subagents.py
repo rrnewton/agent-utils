@@ -26,8 +26,9 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
@@ -428,7 +429,13 @@ def _recorded_session_selectors(record: AgentRecord) -> list[tuple[str, str]]:
     agentctl-orphaned-harness). The launch spec counts even for a
     writer replacing it: it may hold the sole recorded conversation,
     and replacing that conversation is the explicit new-conversation
-    rebind, never a side effect of capture or a hand-resume re-pin."""
+    rebind, never a side effect of capture or a hand-resume re-pin.
+    A real wrapper's ``headless.session`` (#2731
+    agentctl-native-session-every-harness) is the last selector, in
+    this one list only: stop, back-fill, ownership, duplicate guards
+    and disagreement all read it here, so no second census can count
+    a form another misses. It is the wrapper's operational session,
+    never one an interactive revive selects."""
     selectors: list[tuple[str, str | None]] = [
         ("native_session",
          None if record.native_session is None else record.native_session.get("value")),
@@ -436,6 +443,7 @@ def _recorded_session_selectors(record: AgentRecord) -> list[tuple[str, str]]:
         ("resume", record.resume),
         ("goal_session_id", record.goal_session_id),
         ("launch_spec.native_session", _spec_native_session(record)),
+        ("headless.session", _headless_session(record)),
     ]
     return [(field, value) for field, value in selectors if value is not None]
 
@@ -448,6 +456,18 @@ def _differing_session_selectors(
             if held != value]
 
 
+def _selector_provider(record: AgentRecord, field: str) -> str | None:
+    """The provider one census field binds under (#1603, #2731): the
+    plain fields under ``session_agent``, the top field under the
+    agent it names, and the launch spec and wrapper session under
+    the record's harness."""
+    if field in ("session_value", "resume", "goal_session_id"):
+        return record.session_agent or record.harness
+    if field == "native_session":
+        return None if record.native_session is None else record.native_session.get("agent")
+    return record.harness
+
+
 def _clear_session_selectors_naming(
     record: AgentRecord, session_agent: str, value: str,
 ) -> None:
@@ -456,8 +476,9 @@ def _clear_session_selectors_naming(
     Each form binds under its own provider, as
     ``ManagedAgents._record_binds_session`` reads it (#1603
     agentctl-orphaned-harness): the plain fields under ``session_agent``,
-    the top field under the agent it names, and the launch spec under
-    the record's harness. Clearing by id alone would erase another
+    the top field under the agent it names, and the launch spec and
+    a wrapper's ``headless.session`` under the record's harness
+    (#2731). Clearing by id alone would erase another
     provider's same string, and clearing every field would free
     unrelated conversations. ``session_agent`` stays while a plain
     selector left behind still needs it as its provider.
@@ -480,6 +501,8 @@ def _clear_session_selectors_naming(
     if (spec is not None and record.harness == session_agent
             and _spec_native_session(record) == value):
         spec["native_session"] = None
+    if record.harness == session_agent and _headless_session(record) == value:
+        _clear_headless_session(record)
 
 
 def _refuse_native_session_disagreement(record: AgentRecord) -> None:
@@ -497,17 +520,22 @@ def _refuse_native_session_disagreement(record: AgentRecord) -> None:
     one still refuses even as the sole dissenting selector. Writers that
     change the conversation align or clear it, and on disk a copy left
     stale by an older writer is the same shape as other fields rewritten
-    wrongly, so there is no majority heal. A live record heals by
-    repeating the explicit new-conversation rebind."""
+    wrongly, so there is no majority heal. A live interactive record
+    heals by repeating the explicit new-conversation rebind.
+    ``headless.session`` (#2731) is named the same way when it
+    dissents; an interactive revive never selects it, because a
+    wrapper record is refused by mode and adapter, and anchor does
+    not apply to it, so the remedy below qualifies the rebind."""
     recorded = _recorded_session_selectors(record)
     if len({value for _field, value in recorded}) > 1:
         raise AgentDeliveryError(
             f"agent {record.name!r} native session disagreement: "
             + ", ".join(f"{field} is {value!r}" for field, value in recorded)
-            + "; refusing to choose a conversation to resume: rebind it "
-            "explicitly while it runs (anchor --replace --session-id ID "
-            "--new-conversation), or correct the record so every field "
-            "names the intended conversation")
+            + "; refusing to choose a conversation to resume: for a live "
+            "interactive record, rebind it explicitly while it runs "
+            "(anchor --replace --session-id ID --new-conversation), or "
+            "correct the record so every field names the intended "
+            "conversation")
 
 
 def _record_checked_session(
@@ -531,6 +559,494 @@ def _record_checked_session(
     record.session_agent = record.harness if record.session_value is not None else None
 
 
+def _sync_launch_spec_native_session(record: AgentRecord) -> None:
+    """Fill the launch spec's native session from the record's own (#2731)."""
+    if record.native_session is None:
+        return
+    spec = record.launch_spec
+    if spec is None or spec.get("native_session") is not None:
+        return
+    filled = dict(spec)
+    filled["native_session"] = {
+        "agent": record.native_session["agent"],
+        "value": record.native_session["value"],
+        "source": record.native_session["source"],
+    }
+    try:
+        record.set_launch_spec(filled)
+    except AgentDeliveryError:
+        pass
+
+
+def _headless_session(record: AgentRecord) -> str | None:
+    """A real wrapper record's session (#2731): the harness-wrapper
+    adapter and its own schema, never a stray ``headless`` key."""
+    if record.adapter != "harness-wrapper":
+        return None
+    headless = record._unknown.get("headless")
+    if not isinstance(headless, dict) or headless.get("schema") != "agentctl-headless/v1":
+        return None
+    session = headless.get("session")
+    return session if isinstance(session, str) and session and "\0" not in session else None
+
+
+def _clear_headless_session(record: AgentRecord) -> None:
+    """Drop a wrapper's session, keeping its spec's shape (#2731)."""
+    headless = dict(cast(dict[str, object], record._unknown["headless"]))
+    headless["session"] = None
+    record._unknown["headless"] = headless
+
+
+def _spec_native(record: AgentRecord) -> dict[str, object] | None:
+    spec = record.launch_spec
+    native = None if spec is None else spec.get("native_session")
+    return native if isinstance(native, dict) else None
+
+
+def _session_bindings(record: AgentRecord) -> list[str]:
+    """The distinct usable sessions in the one census (#2731).
+
+    A projection of ``_recorded_session_selectors``, never a second
+    list of forms: empty or NUL values a selector may carry on a
+    scan-read row bind nothing, and a session only the goal or the
+    wrapper names still binds capture, stop and back-fill. Which
+    selector a relaunch may select stays #1603's rule, not this.
+    """
+    values: list[str] = []
+    for _field, value in _recorded_session_selectors(record):
+        if value and "\0" not in value and value not in values:
+            values.append(value)
+    return values
+
+
+def _one_recorded_session(record: AgentRecord) -> str | None:
+    """The one recorded session, refusing a conflicting census (#2731)."""
+    values = _session_bindings(record)
+    if len(values) > 1:
+        raise AgentDeliveryError("recorded native conversation identities conflict")
+    return values[0] if values else None
+
+
+def _recorded_session(record: AgentRecord) -> tuple[str, str] | None:
+    """The one session a record names in any form, with its source.
+
+    ``None`` when it names none or several. An observed form (the pane
+    pair, an observed native or spec session, the wrapper) makes it
+    observed; a goal or resume alone stays asserted.
+    """
+    values = _session_bindings(record)
+    if len(values) != 1:
+        return None
+    spec = _spec_native(record)
+    observed = (
+        (record.native_session is not None
+         and record.native_session.get("source") == "observed")
+        or (record.session_value is not None and record._session_source != "asserted")
+        or (spec is not None and spec.get("source") == "observed")
+        or _headless_session(record) is not None
+    )
+    return values[0], "observed" if observed else "asserted"
+
+
+def _set_observed_native_session(record: AgentRecord, value: str) -> bool:
+    """Record one observed native session in every form the record carries (#2731).
+
+    Refused when any recorded form (goal and wrapper included) names a
+    different session, so a capture can never create the conflict a
+    nested row then refuses to read.
+    """
+    if record.native_session is not None:
+        return record.native_session.get("value") == value and _session_bindings(record) == [value]
+    if not value or "\0" in value or _session_bindings(record) not in ([], [value]):
+        return False
+    if record.session_agent is not None and record.session_agent != record.harness:
+        return False
+    record.native_session = _native_session(record.harness, value, "observed")
+    record.session_agent = record.harness
+    record.session_value = value
+    record._session_source = "observed"
+    record._unknown.pop("native_session_unknown", None)
+    if record._nested_storage is not None:
+        record._nested_storage.pop("native_session_unknown", None)
+    _sync_launch_spec_native_session(record)
+    return True
+
+
+def _fill_recorded_native_session(record: AgentRecord) -> bool:
+    """Fill the uniform native field from the record's one recorded form.
+
+    An asserted session keeps its source and is never pinned as routing
+    on a flat row; a v3 row stores its native session through the pair,
+    so there the pair carries it as asserted.
+    """
+    if record.native_session is not None:
+        return _session_bindings(record) == [record.native_session["value"]]
+    recorded = _recorded_session(record)
+    if recorded is None:
+        return False
+    value, source = recorded
+    if source == "observed":
+        return _set_observed_native_session(record, value)
+    if record.session_agent is not None and record.session_agent != record.harness:
+        return False
+    record.native_session = _native_session(record.harness, value, "asserted")
+    if (record._nested_storage is not None
+            and record._nested_storage.get("schema") == "agentctl-session/v3"):
+        record.session_agent = record.harness
+        record.session_value = value
+        record.goal_session_id = value
+        record._session_source = "asserted"
+    record._unknown.pop("native_session_unknown", None)
+    _sync_launch_spec_native_session(record)
+    return True
+
+
+def _migrate_nested_to_flat(record: AgentRecord) -> None:
+    """Rewrite a nested row as flat schema 1, asserted stays asserted."""
+    if record._nested_storage is None:
+        return
+    if record._session_source == "asserted":
+        record.goal_session_id = record.session_value or record.goal_session_id
+        record.session_agent = record.session_value = None
+    record._nested_storage = None
+    record._session_source = None
+
+
+def _clear_session_copies(record: AgentRecord, session_agent: str, value: str) -> None:
+    """Clear a rejected capture in every form binding it (#2731).
+
+    The landed provider-aware clearing (#1603), wrapper session
+    included, never clearing by id alone: another provider's same
+    string and an unrelated selector stay. A nested launch intent
+    encodes the resume, so a row whose resume is the rejected
+    session migrates to flat schema 1 first, as a bind transfer
+    does, and a cleared pair keeps no session source.
+    """
+    if (record.resume == value
+            and (record.session_agent or record.harness) == session_agent):
+        _migrate_nested_to_flat(record)
+    paired = record.session_value == value
+    _clear_session_selectors_naming(record, session_agent, value)
+    if paired and record.session_value is None:
+        record._session_source = None
+
+
+def _restore_session_forms(record: AgentRecord, before: AgentRecord) -> None:
+    """Undo one refused fill or capture (#2731).
+
+    Every session form, the nested write-back state, and the model
+    that capture read return to ``before``, so an unreadable claim
+    cannot erase a session the record already named.
+    """
+    record.native_session = copy.deepcopy(before.native_session)
+    record.session_agent = before.session_agent
+    record.session_value = before.session_value
+    record.goal_session_id = before.goal_session_id
+    record.resume = before.resume
+    record.resolved_model = before.resolved_model
+    record._nested_storage = copy.deepcopy(before._nested_storage)
+    record._session_source = before._session_source
+    for key in (launch_spec.FIELD, "headless", "native_session_unknown"):
+        if key in before._unknown:
+            record._unknown[key] = copy.deepcopy(before._unknown[key])
+        else:
+            record._unknown.pop(key, None)
+
+
+
+def _generation(record: AgentRecord) -> tuple[str, str]:
+    """One record generation's identity: name and token (#2731)."""
+    return (record.name, record.token)
+
+
+def _recorded_native_value(record: AgentRecord) -> str | None:
+    """The record's native session value, when one is recorded (#2731)."""
+    return None if record.native_session is None else record.native_session["value"]
+
+
+def _session_fingerprint(session: str) -> str:
+    """A truncated session fingerprint for reports (#2731), never the resumable id."""
+    head = session[:8] if len(session) > 8 else session[:2]
+    return f"{head}…(len {len(session)})"
+
+
+def _mirror_headless_native_session(record: AgentRecord) -> bool:
+    """Mirror a wrapper-owned session into the native field (#2731)."""
+    if record.native_session is not None:
+        return True
+    session = _headless_session(record)
+    return session is not None and _set_observed_native_session(record, session)
+
+def _head_timestamp(head: str) -> float | None:
+    """The first timestamp a journal/transcript head names (#2731): an RFC 3339
+    string or a numeric epoch, nested ``record_json`` frames included."""
+    def search(value: object) -> float | None:
+        if isinstance(value, dict):
+            for key in ("timestamp", "ts"):
+                item = value.get(key)
+                if isinstance(item, str):
+                    try:
+                        parsed = datetime.fromisoformat(item.replace("Z", "+00:00"))
+                    except (ValueError, RecursionError):
+                        pass
+                    else:
+                        if parsed.tzinfo is not None:
+                            return parsed.timestamp()
+                elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                    seconds = float(item) / 1000.0 if item > 1e11 else float(item)
+                    if 1e9 <= seconds < 4e9:
+                        return seconds
+            for key, item in value.items():
+                if key == "record_json" and isinstance(item, str):
+                    try:
+                        found = search(json.loads(item))
+                    except (ValueError, RecursionError):
+                        found = None
+                    if found is not None:
+                        return found
+                found = search(item)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for item in value:
+                found = search(item)
+                if found is not None:
+                    return found
+        return None
+
+    for line in head.splitlines():
+        try:
+            found = search(json.loads(line))
+        except (ValueError, RecursionError):
+            continue
+        if found is not None:
+            return found
+    return None
+
+
+def _head_cwd(head: str) -> str | None:
+    """The first structured cwd a journal head names (#2731): a ``cwd`` or
+    ``workspace_root`` field, never a substring mention."""
+    def search(value: object) -> str | None:
+        if isinstance(value, dict):
+            for key in ("cwd", "workspace_root"):
+                item = value.get(key)
+                if isinstance(item, str) and item:
+                    return item
+            for key, item in value.items():
+                if key == "record_json" and isinstance(item, str):
+                    try:
+                        found = search(json.loads(item))
+                    except (ValueError, RecursionError):
+                        found = None
+                    if found is not None:
+                        return found
+                found = search(item)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for item in value:
+                found = search(item)
+                if found is not None:
+                    return found
+        return None
+
+    for line in head.splitlines():
+        try:
+            found = search(json.loads(line))
+        except (ValueError, RecursionError):
+            continue
+        if found is not None:
+            return found
+    return None
+
+
+def _store_head(path: Path) -> tuple[str, float] | None:
+    """One store file's bounded head and activity time (#2731).
+
+    Only a regular file is opened, and only its first 64 KiB are read,
+    so a full-store pass never reads a whole transcript or blocks on a
+    special file.
+    """
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with path.open("rb") as stream:
+            return stream.read(65536).decode("utf-8", "replace"), info.st_mtime
+    except OSError:
+        return None
+
+
+class _ArchivedStoreScan:
+    """One explicit back-fill run's store evidence (#2731).
+
+    The full Codex and Muse stores are scanned in one heads-only pass
+    each, and each distinct Claude project directory once. There is no
+    file cap: a cap can hide an old match, or hide a second candidate
+    and make a false exactly-one. Agy, cloud, and unknown records get
+    no store match.
+    """
+
+    def __init__(self, records: Sequence[AgentRecord]) -> None:
+        # Session id, store start time, and last activity, by cwd.
+        self._claude: dict[str, list[tuple[str, float | None, float]]] = {}
+        self._codex: dict[str, list[tuple[str, float | None, float]]] = {}
+        self._muse: dict[str, list[tuple[str, float | None, float]]] = {}
+        claude_cwds = {record.cwd for record in records if record.harness == "claude"}
+        codex_cwds = {
+            os.path.realpath(record.cwd) for record in records if record.harness == "codex"
+        }
+        muse_cwds = {
+            os.path.realpath(record.cwd) for record in records if record.harness == "muse"
+        }
+        home = Path.home()
+
+        def add(
+            buckets: dict[str, list[tuple[str, float | None, float]]],
+            key: str, session: str, started: float | None, activity: float,
+        ) -> None:
+            bucket = buckets.setdefault(key, [])
+            if all(seen != session for seen, _started, _activity in bucket):
+                bucket.append((session, started, activity))
+
+        if codex_cwds:
+            base = Path(os.environ.get("CODEX_HOME") or home / ".codex") / "sessions"
+            # The whole store at any depth, symlinks never followed, as
+            # the Rust walk: a dated layout is the store's habit, not a
+            # contract a second candidate may hide behind.
+            paths = []
+            for directory, _subdirs, names in os.walk(base):
+                for name in names:
+                    path = Path(directory) / name
+                    if (name.startswith("rollout-") and name.endswith(".jsonl")
+                            and not path.is_symlink()):
+                        paths.append(path)
+            for path in sorted(paths):
+                found = _store_head(path)
+                if found is None:
+                    continue
+                head, activity = found
+                lines = head.splitlines()
+                if not lines:
+                    continue
+                try:
+                    first = json.loads(lines[0])
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(first, dict):
+                    continue
+                # As the Rust reader: the id from the session meta's
+                # payload or the meta itself, the cwd from the payload
+                # or the first structured cwd in the head. Requiring
+                # both payload fields drops rollouts Rust can read and
+                # can make a false exactly-one here.
+                raw_payload = first.get("payload")
+                payload = raw_payload if isinstance(raw_payload, dict) else {}
+                session = payload.get("id", first.get("id"))
+                cwd = payload.get("cwd")
+                if not isinstance(cwd, str) or not cwd:
+                    cwd = _head_cwd(head)
+                if not isinstance(session, str) or not session or not isinstance(cwd, str):
+                    continue
+                key = os.path.realpath(cwd)
+                if key not in codex_cwds:
+                    continue
+                started = None
+                for stamp in (payload.get("timestamp"), first.get("timestamp")):
+                    if isinstance(stamp, str):
+                        try:
+                            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        except (ValueError, RecursionError):
+                            continue
+                        if parsed.tzinfo is not None:
+                            started = parsed.timestamp()
+                            break
+                add(self._codex, key, session, started, activity)
+        if claude_cwds:
+            # Both roots the Rust edition scans: $CLAUDE_CONFIG_DIR,
+            # then the home root. One root alone can miss a second
+            # candidate and make a false exactly-one.
+            roots: list[Path] = []
+            if os.environ.get("CLAUDE_CONFIG_DIR"):
+                roots.append(Path(os.environ["CLAUDE_CONFIG_DIR"]))
+            roots.append(home / ".claude")
+            for record_cwd in sorted(claude_cwds):
+                for config in roots:
+                    project = config / "projects" / _chat_project_name(record_cwd)
+                    try:
+                        paths = sorted(project.glob("*.jsonl"))
+                    except OSError:
+                        continue
+                    for path in paths:
+                        found = _store_head(path)
+                        if found is None:
+                            continue
+                        head, activity = found
+                        cwd = _head_cwd(head)
+                        if cwd is None or os.path.realpath(cwd) != os.path.realpath(record_cwd):
+                            continue
+                        add(self._claude, record_cwd, path.stem,
+                            _head_timestamp(head), activity)
+        if muse_cwds:
+            data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share")
+            try:
+                paths = sorted((data / "muse" / "sessions").glob("*/*/*/*/session.jsonl"))
+            except OSError:
+                paths = []
+            for path in paths:
+                found = _store_head(path)
+                if found is None:
+                    continue
+                head, activity = found
+                cwd = _head_cwd(head)
+                if cwd is None:
+                    continue
+                key = os.path.realpath(cwd)
+                if key in muse_cwds:
+                    add(self._muse, key, path.parent.name,
+                        _head_timestamp(head), activity)
+
+    def candidates(self, record: AgentRecord, ended_at: float) -> list[str]:
+        """Store sessions naming the record's cwd inside its lifetime.
+
+        A session must have started no earlier than the record's
+        creation and no later than its archive/stop time (300 s of
+        clock skew at each end), judged by the store's own start time
+        so an older still-active session is refused. A session the
+        record itself names in any form (pair, goal, resume, spec, or
+        wrapper) is its own whatever its start; any other session is
+        refused while the record names one, and conflicting forms
+        name no candidate at all.
+        """
+        bucket = (
+            self._claude.get(record.cwd, []) if record.harness == "claude"
+            else self._codex.get(os.path.realpath(record.cwd), [])
+            if record.harness == "codex"
+            else self._muse.get(os.path.realpath(record.cwd), [])
+            if record.harness == "muse"
+            else []
+        )
+        own = _session_bindings(record)
+        if len(own) > 1:
+            return []
+        earliest = record.created_at - 300.0
+        latest = ended_at + 300.0
+        found: list[str] = []
+        for session, started, activity in bucket:
+            if own:
+                if session == own[0]:
+                    found.append(session)
+                continue
+            moment = activity if started is None else started
+            if earliest <= moment <= latest:
+                found.append(session)
+        return found
+
+def _archived_store_candidates(record: AgentRecord, ended_at: float) -> list[str]:
+    """One record's archived store candidates, scanning for it alone (#2731)."""
+    return _ArchivedStoreScan([record]).candidates(record, ended_at)
+
 def _capture_native_session(record: AgentRecord, info: AgentPaneInfo) -> None:
     """Keep a supplied conversation and reject contradictory harness reports."""
     if (info.session_agent is None) != (info.session_value is None):
@@ -552,6 +1068,8 @@ def _capture_native_session(record: AgentRecord, info: AgentPaneInfo) -> None:
         raise AgentDeliveryError("started agent reported a different native conversation")
     if record.native_session is None:
         record.native_session = _native_session(provider, info.session_value, "observed")
+        record._session_source = "observed"
+    _sync_launch_spec_native_session(record)
     _capture_resolved_model(record)
 
 
@@ -1662,7 +2180,21 @@ class AgentRecord:
         return cls._from_value(value, path, name)
 
     @classmethod
-    def _from_value(cls, value: object, path: Path, name: str) -> AgentRecord:
+    def _load_for_scan(cls, path: Path, name: str) -> AgentRecord:
+        """Read one record for a registry-wide session scan (#2731).
+
+        This edition drives Herdr only, so the ordinary loader refuses
+        wrapper, cloud, and tmux records; a scan that skipped them
+        could hand their session to another lane and never show their
+        own row. A scan reader accepts exactly those real adapters
+        (nested tmux included) and nothing else the loader refuses.
+        Never use it to drive a runtime.
+        """
+        value = agent._read_queue_json(str(path), "agent record", require_private=True)
+        return cls._from_value(value, path, name, registry_scan=True)
+
+    @classmethod
+    def _from_value(cls, value: object, path: Path, name: str, *, registry_scan: bool = False) -> AgentRecord:
         """Validate an already identity-bound record value."""
         # Errors name the record path as it may be shown: revive reads
         # records from token-bearing paths (.revives/<token>/new, archive).
@@ -1686,7 +2218,7 @@ class AgentRecord:
                     else "asserted" if source.get("goal_session_id") is not None
                     else None
                 )
-            document = cls._normalize_nested_storage(source, path)
+            document = cls._normalize_nested_storage(source, path, registry_scan=registry_scan)
         else:
             document = source
         for key in ("name", "token", "harness", "cwd", "lifecycle"):
@@ -1747,11 +2279,14 @@ class AgentRecord:
             raise AgentDeliveryError(f"invalid args override in agent record: {shown}")
         known = {key for key, field_info in cls.__dataclass_fields__.items() if field_info.init}
         fields = {key: document[key] for key in known if key in document}
-        if document.get("adapter", "herdr") not in ("herdr", "herdr-pane", "herdr-foreign", "herdr-relay", "turn-runner"):
+        adapters: tuple[str, ...] = ("herdr", "herdr-pane", "herdr-foreign", "herdr-relay", "turn-runner")
+        if registry_scan:
+            adapters += ("tmux", "tmux-foreign", "harness-wrapper", "agentcloud")
+        if document.get("adapter", "herdr") not in adapters:
             raise AgentDeliveryError(f"unsupported runtime adapter in {shown}")
         if document.get("mode", "interactive") not in ("interactive", "headless"):
             raise AgentDeliveryError(f"invalid execution mode in {shown}")
-        if document.get("backend", "herdr") not in ("herdr", "tmux"):
+        if document.get("backend", "herdr") not in (("herdr", "tmux", "none") if registry_scan else ("herdr", "tmux")):
             raise AgentDeliveryError(f"invalid terminal backend in {shown}")
         if not isinstance(document.get("paused", False), bool):
             raise AgentDeliveryError(f"invalid pause state in {shown}")
@@ -1859,7 +2394,7 @@ class AgentRecord:
                 f"custom process identity requires a Muse herdr-pane or a herdr-relay in {shown}"
             )
         if (foreign_shell_identity is not None
-                and (document.get("adapter", "herdr") != "herdr-foreign"
+                and (document.get("adapter", "herdr") not in (("herdr-foreign", "tmux-foreign") if registry_scan else ("herdr-foreign",))
                      or not isinstance(document.get("pane_id"), str)
                      or not document["pane_id"])):
             raise AgentDeliveryError(
@@ -1879,7 +2414,7 @@ class AgentRecord:
 
     @classmethod
     def _normalize_nested_storage(
-        cls, document: dict[str, object], path: Path,
+        cls, document: dict[str, object], path: Path, *, registry_scan: bool = False,
     ) -> dict[str, object]:
         """Decode v2/v3 rows at the boundary while leaving launch data canonical.
 
@@ -1925,10 +2460,16 @@ class AgentRecord:
         ownership = launch.get("runtime_ownership")
         profile = launch.get("profile")
         permission_mode = launch.get("permission_mode")
+        # Nested tmux rows are real Rust records; only a registry scan
+        # reads them here, with the Rust backend-matches-adapter rule.
+        backend_matches = (
+            backend == "tmux" if adapter in ("tmux", "tmux-foreign") and registry_scan
+            else adapter in ("herdr", "herdr-pane", "herdr-foreign", "herdr-relay")
+            and backend == "herdr")
+        foreign = adapter in ("herdr-foreign", "tmux-foreign")
         if (not isinstance(harness, str) or _KIND.fullmatch(harness) is None
                 or not isinstance(cwd, str) or not Path(cwd).is_absolute()
-                or adapter not in ("herdr", "herdr-pane", "herdr-foreign", "herdr-relay")
-                or mode != "interactive" or backend != "herdr"
+                or not backend_matches or mode != "interactive"
                 or profile is not None
                     and (not isinstance(profile, str) or not profile or "\0" in profile)
                 or permission_mode is not None
@@ -1936,8 +2477,8 @@ class AgentRecord:
             raise AgentDeliveryError(
                 f"invalid nested interactive launch contract: {agent.display_path(str(path))}"
             )
-        if ((adapter == "herdr-foreign" and ownership != "foreign")
-                or (adapter != "herdr-foreign" and ownership != "owned")
+        if ((foreign and ownership != "foreign")
+                or (not foreign and ownership != "owned")
                 or (adapter == "herdr-pane" and harness != "muse")
                 or (adapter == "herdr-relay" and harness not in RELAY_HARNESSES)):
             raise AgentDeliveryError(
@@ -1978,11 +2519,10 @@ class AgentRecord:
             cast(dict[str, object], executable).get("path")
             if isinstance(executable, dict) else harness
         )
-        if ((adapter == "herdr-foreign" and argv)
-                or (adapter != "herdr-foreign"
-                    and (not argv or argv[0] != expected_program))):
+        if ((foreign and argv)
+                or (not foreign and (not argv or argv[0] != expected_program))):
             raise AgentDeliveryError(f"invalid agent record launch argv: {agent.display_path(str(path))}")
-        if adapter in ("herdr", "herdr-pane", "herdr-relay"):
+        if adapter in ("herdr", "herdr-pane", "herdr-relay", "tmux"):
             try:
                 structured = harness_arguments(
                     harness,
@@ -4913,7 +5453,7 @@ class ManagedAgents:
             refuse_differing(native[0])
         elif selectors:
             # No caller, report, top field or argv selector: a goal,
-            # resume or spec copy is still the recorded conversation,
+            # resume, spec or wrapper copy is still the recorded one,
             # and capture must not erase its sole copy. They agree, or
             # the disagreement check above refused.
             native = (selectors[0][1], _spec_native_source(record) or "asserted")
@@ -4945,7 +5485,7 @@ class ManagedAgents:
                     raw = json.loads((path / "agent.json").read_text(encoding="utf-8"))
                 except FileNotFoundError:
                     continue
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, RecursionError) as exc:
                     raise AgentDeliveryError(
                         f"cannot prove that pane ownership is unique: record {other_name!r} "
                         f"is unreadable ({exc}); run `agentctl doctor`"
@@ -4961,7 +5501,7 @@ class ManagedAgents:
                 if isinstance(pane, str):
                     found.append((other_name, pane, terminal if isinstance(terminal, str) else None))
             from agentctl.revive import candidate_records
-            for candidate in candidate_records(self):
+            for candidate in candidate_records(self, registry_scan=True):
                 if candidate.name != name and candidate.pane_id is not None:
                     found.append((candidate.name, candidate.pane_id, candidate.terminal_id))
             return found
@@ -5031,24 +5571,18 @@ class ManagedAgents:
     ) -> bool:
         """Whether `other` binds this exact provider-local session.
 
-        Each form binds under its own provider, as the Rust edition's
-        ``record_binds_session``: the plain fields under
+        Each census field binds under its own provider, as the Rust
+        edition's ``record_binds_session``: the plain fields under
         ``session_agent``, the top field under the agent it names, and
-        the launch spec's conversation (#1603
-        agentctl-orphaned-harness) under the record's harness, from
-        which a flat record with no top field may have
+        the launch spec (#1603 agentctl-orphaned-harness) and a
+        wrapper's ``headless.session`` (#2731) under the record's
+        harness, from which a flat record with no top field may have
         ``session_agent`` differ.
         """
-        top = other.native_session
-        return (
-            ((other.session_agent or other.harness) == session_agent
-             and session_value in (
-                 other.resume, other.session_value, other.goal_session_id))
-            or (top is not None and top.get("agent") == session_agent
-                and top.get("value") == session_value)
-            or (other.harness == session_agent
-                and _spec_native_session(other) == session_value)
-        )
+        return any(
+            held == session_value
+            and _selector_provider(other, field) == session_agent
+            for field, held in _recorded_session_selectors(other))
 
     def _live_identity_owner(
         self, session_agent: str, session_value: str, *, exclude: str | None = None,
@@ -5066,12 +5600,14 @@ class ManagedAgents:
             if other_name == exclude:
                 continue
             path = self._directory(other_name)
+            if not os.path.lexists(path / "agent.json"):
+                continue  # a queue-by-path leftover owns nothing
             agent._validate_private_directory(str(path), "agent directory")
-            other = AgentRecord.load(path / "agent.json", other_name)
+            other = AgentRecord._load_for_scan(path / "agent.json", other_name)
             if self._record_binds_session(other, session_agent, session_value):
                 return other
         from agentctl.revive import candidate_records
-        for other in candidate_records(self):
+        for other in candidate_records(self, registry_scan=True):
             if (other.name != exclude
                     and self._record_binds_session(other, session_agent, session_value)):
                 return other
@@ -5098,7 +5634,7 @@ class ManagedAgents:
                 # themselves contain dashes, so the record's own name
                 # comes from its document, never the directory name.
                 document = json.loads(path.read_bytes())
-                other = AgentRecord.load(path, document["name"])
+                other = AgentRecord._load_for_scan(path, document["name"])
             except Exception:
                 continue
             if (other.name != exclude
@@ -5956,15 +6492,14 @@ class ManagedAgents:
             agent._validate_private_directory(str(self.registry), "agent registry")
             for other_name in self._registered_names():
                 path = self._directory(other_name)
+                if not os.path.lexists(path / "agent.json"):
+                    continue
                 agent._validate_private_directory(str(path), "agent directory")
-                other = AgentRecord.load(path / "agent.json", other_name)
-                same_session = (info.session_value is not None
-                                and (other.session_agent or other.harness)
-                                    == info.session_agent
-                                and info.session_value in (
-                                    other.resume, other.session_value, other.goal_session_id,
-                                    None if other.native_session is None else other.native_session["value"],
-                                ))
+                other = AgentRecord._load_for_scan(path / "agent.json", other_name)
+                same_session = (info.session_agent is not None
+                                and info.session_value is not None
+                                and self._record_binds_session(
+                                    other, info.session_agent, info.session_value))
                 same_terminal = (info.terminal_id is not None
                                  and other.terminal_id == info.terminal_id)
                 if other.pane_id == info.pane_id or same_session or same_terminal:
@@ -7830,10 +8365,12 @@ class ManagedAgents:
             return
         if record.terminal_id is not None and info.terminal_id != record.terminal_id:
             return
-        recorded = (
-            (None if record.native_session is None else record.native_session["value"])
-            or record.session_value or record.resume
-        )
+        # The sole census session (#2731), goal included only because
+        # the foreground argv below must resume exactly it.
+        try:
+            recorded = _one_recorded_session(record)
+        except AgentDeliveryError:
+            return
         if recorded is None:
             return
         foreground = getattr(self.client, "foreground_session", None)
@@ -8000,11 +8537,11 @@ class ManagedAgents:
             with self._identity_transaction():
                 record = self._load(name)
                 info = self._checked(record)
-                for existing in (record.resume, record.goal_session_id, record.session_value, info.session_value,
-                                 None if record.native_session is None else record.native_session["value"],
-                                 _spec_native_session(record)):
-                    if existing is not None and existing != session_id:
-                        raise AgentDeliveryError("refusing to replace an already bound native session")
+                # Every census selector is already bound (#1603, #2731).
+                if (_differing_session_selectors(record, session_id)
+                        or info.session_value is not None
+                        and info.session_value != session_id):
+                    raise AgentDeliveryError("refusing to replace an already bound native session")
                 # A live or pending-claim owner refuses absolutely (#928).
                 # An archived owner (#2124) refuses too, unless the
                 # explicit bind proves the same seat below and transfers
@@ -9232,6 +9769,8 @@ class ManagedAgents:
                 f"refusing to retire dead managed agent {record.name!r}: "
                 "runtime identity changed before close"
             )
+        # #2731: capture from the proved pane report before it closes.
+        native_warning = self._last_chance_native_session(final, before.info)
         final.lifecycle = "stopped"
         stopped_bytes = agent._json_text(final.to_document()).encode("utf-8")
         if len(stopped_bytes) > _MAX_AGENT_RECORD_BYTES:
@@ -9319,13 +9858,16 @@ class ManagedAgents:
             )
         except HerdrRunError:
             tab_closed = None
-        return {
+        stopped: dict[str, object] = {
             "name": record.name,
             "archive": str(destination),
             "pane_closed": True,
             "tab_closed": tab_closed,
             "managed_dead": True,
         }
+        if native_warning is not None:
+            stopped["native_session_warning"] = native_warning
+        return stopped
 
     def goal(self, name: str, text: str | None = None, *, goal_command: Sequence[str] | None = None, **options: object) -> dict[str, object]:
         """Read native goal state when bound, or submit a goal to the visible conversation.
@@ -9740,13 +10282,27 @@ class ManagedAgents:
                 )
             recovery = self._dead_adoption_stop_recovery(record)
             try:
-                return self._remove_slot_after_retire(
-                    record, slot_judgement,
-                    self._stop_runtime(
+                # A sessionless stop claims a session (#2731), so it
+                # holds the identity lock from before any pane lock
+                # through archival, exactly as back-fill apply does:
+                # neither can claim a session the other just took.
+                capture_lock = (record.native_session is None
+                                and record.harness != "unknown"
+                                and record.adapter != "turn-runner")
+                with (self._identity_transaction() if capture_lock else nullcontext()):
+                    # Recheck under the identity lock, as Rust does.
+                    if capture_lock and self._load_expected(
+                            name, record.token).to_document() != record.to_document():
+                        raise AgentDeliveryError(
+                            f"agent {name!r} record changed before stop")
+                    stopped = self._stop_runtime(
                         record, expected_token=expected_token,
                         expected_token_explicit=expected_token_explicit,
                         discard_queued_input=discard_queued_input,
-                    ), keep_slot=keep_slot, stop_record_before=stop_record_before,
+                    )
+                return self._remove_slot_after_retire(
+                    record, slot_judgement, stopped,
+                    keep_slot=keep_slot, stop_record_before=stop_record_before,
                 )
             except HerdrRunError as exc:
                 if recovery is not None and exc.recovery_action is None:
@@ -9909,12 +10465,16 @@ class ManagedAgents:
                     f"refusing to unregister adopted agent {name!r}: "
                     "runtime identity changed before archival"
                 )
+            native_warning = self._last_chance_native_session(record, persisted_info)
             record.lifecycle = "stopped"
             self._save(record)
             self._move_to_archive(name, destination, archive)
-            return {"name": name, "archive": str(destination),
+            stopped_foreign: dict[str, object] = {"name": name, "archive": str(destination),
                     "pane_closed": False, "tab_closed": False,
                     "runtime_preserved": True}
+            if native_warning is not None:
+                stopped_foreign["native_session_warning"] = native_warning
+            return stopped_foreign
         panes = self.client.panes()
         if (record.adapter == "herdr" and record.lifecycle in ("running", "stopping")
                 and record.pane_id is not None):
@@ -9948,6 +10508,7 @@ class ManagedAgents:
         archive, destination = self._archive_destination(record)
         harness_ended: bool | None = None
         discarded_queued_input: list[str] = []
+        native_session_warning: str | None = None
         if owned:
             if (record.adapter in ("herdr-pane", "herdr-relay") or record.lifecycle == "running"
                     or self.client.pane_info(owned[0].pane_id).agent is not None):
@@ -9971,6 +10532,12 @@ class ManagedAgents:
             if (record.adapter in ("herdr-pane", "herdr-relay") or record.lifecycle == "running"
                     or self.client.pane_info(owned[0].pane_id).agent is not None):
                 self._checked_or_failed_pane_report(record, owned[0].pane_id)
+            # #2731: last-chance capture before the pane close ends the evidence.
+            try:
+                stop_info = self.client.pane_info(owned[0].pane_id)
+            except HerdrRunError:
+                stop_info = None
+            native_session_warning = self._last_chance_native_session(record, stop_info)
             record.lifecycle = "stopping"
             self._save(record)
             assert record.pane_id is not None
@@ -9985,6 +10552,8 @@ class ManagedAgents:
                 tab_closed = not any(pane.tab_id == record.tab_id for pane in self.client.panes())
             except HerdrRunError:
                 tab_closed = None
+        if not owned:
+            native_session_warning = self._last_chance_native_session(record, None)
         record.lifecycle = "stopped"
         self._save(record)
         self._move_to_archive(name, destination, archive)
@@ -9996,6 +10565,8 @@ class ManagedAgents:
             stopped["harness_exited"] = harness_ended
         if discarded_queued_input:
             stopped["discarded_queued_input"] = discarded_queued_input
+        if native_session_warning is not None:
+            stopped["native_session_warning"] = native_session_warning
         return stopped
 
     def _closed_foreign_target(self, record: AgentRecord) -> tuple[str, str] | None:
@@ -10031,11 +10602,15 @@ class ManagedAgents:
             "source": missing, "detail": detail, "stopped_at": time.time(),
             "pane_id": record.pane_id, "workspace_id": record.workspace_id,
         })
+        native_warning = self._last_chance_native_session(record, None)
         record.lifecycle = "stopped"
         self._save(record)
         self._move_to_archive(name, destination, archive)
-        return {"name": name, "archive": str(destination),
+        stopped: dict[str, object] = {"name": name, "archive": str(destination),
                 "pane_closed": False, "tab_closed": False, "source": missing}
+        if native_warning is not None:
+            stopped["native_session_warning"] = native_warning
+        return stopped
 
     # Rename journals reserve both names until the rename is complete.
 
@@ -10507,6 +11082,13 @@ class ManagedAgents:
                 # asserted pin here.
                 if record.goal_session_id is not None:
                     record.goal_session_id = session
+                # A wrapper session naming the old conversation is in
+                # the history above (#2731); left beside the new native
+                # it would make the rebound record disagree. It is
+                # cleared, not moved: no wrapper runs the new pane.
+                if _headless_session(record) not in (None, session):
+                    _clear_headless_session(record)
+                record._unknown.pop("native_session_unknown", None)
                 if record.lifecycle == "launch_failed":
                     record.lifecycle, record.error = "running", None
                 label: str | None = None
@@ -11371,6 +11953,334 @@ class ManagedAgents:
                     atomic_write(path, agent._json_text(value))  # type: ignore[arg-type]
             append_audit("completed", backup_name)
             return result(f"backups/{backup_name}" if backup_dir is not None else None)
+
+    def _session_claims(
+        self,
+    ) -> tuple[dict[str, builtins.list[tuple[str, str]]], set[tuple[str, str]]]:
+        """Sessions bound to some generation, and pending old generations (#2731).
+
+        Live (wrapper, cloud, and tmux included, through the scan
+        reader), archived, and held by a pending revive claim. A live
+        record or revive journal that cannot be read raises rather
+        than guessing it owns nothing; an archived row this build
+        cannot decode is skipped, as in the Rust edition.
+        """
+        bound: dict[str, list[tuple[str, str]]] = {}
+
+        def bind(other: AgentRecord) -> None:
+            for session in _session_bindings(other):
+                owners = bound.setdefault(session, [])
+                if _generation(other) not in owners:
+                    owners.append(_generation(other))
+
+        for live_name in self._registered_names():
+            path = self._directory(live_name) / "agent.json"
+            if not os.path.lexists(path):
+                continue  # a queue-by-path leftover owns nothing
+            bind(AgentRecord._load_for_scan(path, live_name))
+        archive = self.registry / "archive"
+        if archive.is_dir():
+            for path in sorted(entry / "agent.json" for entry in archive.iterdir()):
+                try:
+                    peek = json.loads(path.read_text(encoding="utf-8"))
+                    bind(AgentRecord._load_for_scan(path, str(peek["name"])))
+                except (AgentDeliveryError, OSError, ValueError, KeyError, TypeError, RecursionError):
+                    continue
+        from agentctl.revive import candidate_record_pairs
+        pending_old: set[tuple[str, str]] = set()
+        for old, staged in candidate_record_pairs(self, registry_scan=True):
+            bind(old)
+            bind(staged)
+            pending_old.add(_generation(old))
+        return bound, pending_old
+
+    def _guard_duplicate_capture(
+        self, record: AgentRecord, before: AgentRecord,
+    ) -> str | None:
+        """Un-bind a freshly captured session another record owns (#2731).
+
+        A proved duplicate clears every copy binding that
+        provider-local session, as the Rust guard does (a same-name
+        generation is the same seat), and leaves the
+        unknown note naming the owner. A claim that cannot be read
+        refuses only the new fill or capture: unreadable is never
+        unowned, and every form ``before`` named is restored.
+        """
+        if record.native_session is None:
+            return None
+        value = record.native_session["value"]
+        try:
+            owner = self._identity_owner(
+                record.native_session["agent"], value, exclude=record.name)
+            unprovable = False
+        except (AgentDeliveryError, OSError):
+            owner, unprovable = None, True
+        if owner is None and not unprovable:
+            return None
+        if unprovable:
+            if before.native_session == record.native_session:
+                return None
+            reason = (
+                "a live record or pending revive claim cannot be read, so "
+                "the session it holds cannot be proved unbound"
+            )
+            kept = bool(_session_bindings(before))
+            _restore_session_forms(record, before)
+            if kept:
+                return (f"native conversation of {record.name} was not filled: "
+                        f"{reason}; its recorded session was kept")
+        else:
+            assert owner is not None
+            _clear_session_copies(record, record.native_session["agent"], value)
+            reason = (
+                f"the {record.harness} session it holds ({value}) is already bound "
+                f"to record {owner.name!r}"
+            )
+        record._unknown["native_session_unknown"] = {"reason": reason, "candidates": [value]}
+        if record._nested_storage is not None:
+            record._nested_storage["native_session_unknown"] = {
+                "reason": reason, "candidates": [value],
+            }
+        return f"native conversation of {record.name} is unknown: {reason}"
+
+    @staticmethod
+    def _archived_lifetime_end(path: Path, record: AgentRecord) -> float:
+        """When an archived generation's lifetime ended (#2731): its recorded
+        stop/output time when one exists, else the archive directory's."""
+        explicit: float | None = None
+        for filename, key in (("stop.json", "stopped_at"), ("output.json", "captured_at")):
+            try:
+                value = json.loads((path.parent / filename).read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                continue
+            at = value.get(key) if isinstance(value, dict) else None
+            if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0:
+                explicit = float(at) if explicit is None else max(explicit, float(at))
+        if explicit is not None:
+            return explicit
+        try:
+            return path.parent.stat().st_mtime
+        except OSError:
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return record.created_at
+
+    @staticmethod
+    def _archived_backfill_exclusion(path: Path, record: AgentRecord) -> str | None:
+        """Why a row may be reported but never applied (#2731).
+
+        A stale registration archive a retry must still find byte for
+        byte, or a dead turn runner, which gets no inferred apply.
+        """
+        prefix = f"{record.name}-stale-"
+        directory = path.parent.name
+        if directory.startswith(prefix) and _SHA256.fullmatch(directory[len(prefix):]):
+            return "stale-registration"
+        return "turn-runner" if record.adapter == "turn-runner" else None
+
+    @staticmethod
+    def _backfill_sessionless(record: AgentRecord) -> bool:
+        if record.native_session is not None or _spec_native(record) is not None:
+            return False
+        # A v2 row has no uniform field: its one recorded session is
+        # already stored in its own form, so only a conflict is a row.
+        return not (record._nested_storage is not None
+                    and record._nested_storage.get("schema") == "agentctl-session/v2"
+                    and len(_session_bindings(record)) == 1)
+
+    def _last_chance_native_session(
+        self, record: AgentRecord, info: AgentPaneInfo | None,
+    ) -> str | None:
+        """Last-chance capture before archival (#2731), Python edition.
+
+        Uses the evidence this edition already has — every recorded
+        form and the pane report. Held-file discovery and wrapper or
+        cloud stops stay in the Rust edition; a record this leaves
+        sessionless is named by the warning and can be repaired by
+        the back-fill. Never guesses, never refuses the archival.
+        The caller holds the identity lock for a sessionless record.
+        """
+        if record.native_session is None and (
+                record.harness == "unknown" or record.adapter == "turn-runner"):
+            return None
+        values = _session_bindings(record)
+        if len(values) > 1:
+            return (f"native conversation of {record.name} is unknown: "
+                    "its recorded native conversation identities conflict")
+        pane = (info.session_value if info is not None
+                and info.session_agent == record.harness
+                and info.session_value and "\0" not in info.session_value else None)
+        if values and pane is not None and pane != values[0]:
+            return (f"native conversation of {record.name} is unknown: "
+                    "its pane reports a different native conversation "
+                    "than its record names")
+        had_native = record.native_session is not None
+        before = copy.deepcopy(record)
+        if record.native_session is None and values:
+            if not _fill_recorded_native_session(record):
+                return (f"native conversation of {record.name} is unknown: "
+                        "its recorded native conversation is unusable")
+        if record.native_session is None and info is not None:
+            try:
+                _capture_native_session(record, info)
+            except AgentDeliveryError:
+                pass
+            captured = _recorded_native_value(record)
+            if captured is not None and record.session_value is None:
+                record.session_agent = record.harness
+                record.session_value = captured
+        warning = None
+        if record.native_session is not None and not had_native:
+            warning = self._guard_duplicate_capture(record, before)
+        if record.native_session is not None:
+            if record.native_session.get("source") == "observed" \
+                    and record.session_value is None:
+                record.session_agent = record.harness
+                record.session_value = record.native_session["value"]
+                record._session_source = "observed"
+            _sync_launch_spec_native_session(record)
+            return None
+        if warning is not None:
+            return warning
+        if record.harness in ("claude", "codex", "muse", "agy", "agentcloud") \
+                or record.mode == "headless":
+            return (
+                f"native conversation of {record.name} is unknown: no session was "
+                "reported by its pane before archival"
+            )
+        return None
+
+    def archived_native_session_backfill(
+        self, *, apply: bool = False, show_full: bool = False,
+    ) -> dict[str, object]:
+        """Read-only back-fill report for archived sessionless records (#2731).
+
+        Matches store sessions by cwd inside each record's own lifetime;
+        directory and lifetime matching is inference, not proof.
+        Ambiguous, contested, and already-bound matches (pending revive
+        claims included) are refused. Writes only with ``apply``, only
+        appliable exactly-one rows, only into the existing field, under
+        the identity lock, after a generation and still-sessionless
+        recheck. Stale-registration, turn-runner, and pending-revive
+        old rows are report-only: writing a pending old generation
+        would break the digest its journal pins. Wrapper, cloud, and
+        tmux rows are read through the scan reader, and a session a
+        record already names in any form needs no store. Shows a
+        truncated fingerprint unless
+        ``show_full``. No record token is ever part of the report (#2743).
+        """
+        if apply:
+            with self._identity_transaction():
+                return self._archived_native_session_backfill(apply=apply, show_full=show_full)
+        return self._archived_native_session_backfill(apply=apply, show_full=show_full)
+
+    def _archived_native_session_backfill(
+        self, *, apply: bool, show_full: bool,
+    ) -> dict[str, object]:
+        archive = self.registry / "archive"
+        paths: list[Path] = []
+        if archive.is_dir():
+            paths = sorted(path / "agent.json" for path in archive.iterdir())
+        records: list[tuple[Path, AgentRecord]] = []
+        for path in paths:
+            try:
+                peek = json.loads(path.read_text(encoding="utf-8"))
+                records.append((path, AgentRecord._load_for_scan(path, str(peek["name"]))))
+            except (AgentDeliveryError, OSError, ValueError, KeyError, TypeError, RecursionError):
+                continue
+        store = _ArchivedStoreScan([
+            record for _path, record in records if self._backfill_sessionless(record)])
+        # Claims are read after the long store scan, under the apply
+        # identity lock (#2731): a stop that claimed a session during
+        # the scan is seen here, never overwritten from a stale census.
+        bound, pending_old = self._session_claims()
+
+        def unbound(record: AgentRecord, candidate: str) -> bool:
+            return all(owner == _generation(record) for owner in bound.get(candidate, []))
+
+        pending: list[tuple[Path, AgentRecord, float, list[str], str | None]] = []
+        for path, record in records:
+            if not self._backfill_sessionless(record):
+                continue
+            ended_at = self._archived_lifetime_end(path, record)
+            own = _session_bindings(record)
+            candidates = (
+                [] if record.harness == "unknown" or len(own) > 1
+                else own if own
+                else store.candidates(record, ended_at)
+            )
+            candidates = [item for item in candidates if unbound(record, item)]
+            exclusion = ("pending-revive" if _generation(record) in pending_old
+                         else self._archived_backfill_exclusion(path, record))
+            pending.append((path, record, ended_at, candidates, exclusion))
+        sessionless = len(pending)
+        claims: dict[str, list[tuple[str, str]]] = {}
+        for _path, record, _ended_at, candidates, _exclusion in pending:
+            for candidate in candidates:
+                owners = claims.setdefault(candidate, [])
+                if _generation(record) not in owners:
+                    owners.append(_generation(record))
+        contested = {session for session, owners in claims.items() if len(owners) > 1}
+        rows: list[dict[str, object]] = []
+        applied = 0
+        applied_sessions: set[str] = set()
+        for path, record, ended_at, candidates, exclusion in pending:
+            is_contested = any(item in contested for item in candidates)
+            status = (
+                "exactly-one" if len(candidates) == 1 and not is_contested
+                else "ambiguous" if candidates else "none"
+            )
+            row: dict[str, object] = {
+                "name": record.name, "harness": record.harness, "cwd": record.cwd,
+                "created_at": record.created_at, "ended_at": ended_at,
+                "purpose": record.purpose,
+                "candidate_count": len(candidates), "status": status,
+                "contested": is_contested, "appliable": exclusion is None,
+                "not_appliable_reason": exclusion, "applied": False,
+            }
+            if status == "exactly-one":
+                row["session_fingerprint"] = _session_fingerprint(candidates[0])
+                if show_full:
+                    row["session_id"] = candidates[0]
+            elif status == "ambiguous":
+                row["session_fingerprints"] = [_session_fingerprint(item) for item in candidates]
+                if show_full:
+                    row["session_ids"] = candidates
+            if (apply and status == "exactly-one" and exclusion is None
+                    and candidates[0] not in applied_sessions):
+                try:
+                    current = AgentRecord._load_for_scan(path, record.name)
+                except (AgentDeliveryError, OSError):
+                    # A row that no longer re-reads fails its recheck;
+                    # it does not abort the rest of the batch.
+                    rows.append(row)
+                    continue
+                current_own = _session_bindings(current)
+                if (
+                    _generation(current) == _generation(record)
+                    and _generation(current) not in pending_old
+                    and self._archived_backfill_exclusion(path, current) is None
+                    and self._backfill_sessionless(current)
+                    and (_fill_recorded_native_session(current)
+                         if current_own == [candidates[0]]
+                         else not current_own
+                         and _set_observed_native_session(current, candidates[0]))
+                ):
+                    agent._atomic_json(str(path), current.to_document())
+                    row["applied"] = True
+                    applied += 1
+                    applied_sessions.add(candidates[0])
+            rows.append(row)
+        return {
+            "archived_native_sessions": rows,
+            "archived_records": len(records),
+            "sessionless_archived_records": sessionless,
+            "applied": applied,
+            "writes": applied,
+            "full_session_ids_shown": show_full,
+        }
+
     def doctor(self, *, repair_labels: bool = False) -> dict[str, object]:
         """Compare every registry record with live Herdr state; read-only unless repairing labels."""
         rows: list[dict[str, object]] = []

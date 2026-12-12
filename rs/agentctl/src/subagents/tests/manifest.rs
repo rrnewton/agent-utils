@@ -379,4 +379,17 @@ fn manifest_candidate_index_enumerates_muse_for_a_session_less_record() {
     );
     // Enumeration is report-only: the record still names no session.
     assert!(manager.load("worker").unwrap().native_session.is_none());
+    // A sole goal pin is in the census but selectable in no relaunch
+    // (#2731 on #1603), so recorded-only still refuses discovery.
+    let mut record = manager.load("worker").unwrap();
+    record.goal_session_id = Some("11111111-1111-1111-1111-111111111111".to_owned());
+    manager.save(&record).unwrap();
+    let refused = manager
+        .revive_recorded_only("worker", Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("recorded-only revive refuses discovery"),
+        "{refused}"
+    );
 }

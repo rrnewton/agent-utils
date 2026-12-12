@@ -361,10 +361,16 @@ def parser() -> argparse.ArgumentParser:
         help="also rewrite the agent's archived records' processed queues and events")
     redact.add_argument("--dry-run", action="store_true", help="list the files and match counts without writing anything")
     doctor = command("doctor", "Compare every registry record with live Herdr state and report each mismatch. "
-        "Read-only unless --repair-labels. Exit 0 when clean, 1 with findings.",
+        "Read-only unless --repair-labels or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0.",
         "agentctl doctor")
     doctor.add_argument("--repair-labels", action="store_true",
         help="restore the tab label and Herdr agent name of owned agents whose every other anchor still matches")
+    doctor.add_argument("--archived-native-sessions", action="store_true",
+        help="report archived records that kept no native session, matched by cwd and lifetime from the full Claude, Codex, and Muse stores (heads only) or a session the record already names; inference, not proof; writes nothing and shows only a truncated session fingerprint")
+    doctor.add_argument("--archived-native-sessions-apply", action="store_true",
+        help="report as --archived-native-sessions and fill only appliable exactly-one matches into the existing native_session field (explicit registry write; stale-registration, turn-runner, and pending-revive rows stay report-only)")
+    doctor.add_argument("--show-full-session-ids", action="store_true",
+        help="report as --archived-native-sessions, showing full session ids instead of truncated fingerprints")
     list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers. Every row carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl list")
     list_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in each row's launch spec (default: flag names only, values elided)")
@@ -1067,6 +1073,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 literal = literal[:-1] if literal.endswith("\n") else literal
             result = sessions.redact(name, literal, include_archived=args.include_archived, dry_run=args.dry_run, no_backup=args.no_backup)
         elif args.command == "doctor":
+            if args.repair_labels and (args.archived_native_sessions or args.archived_native_sessions_apply or args.show_full_session_ids):
+                raise ValueError("--repair-labels cannot be combined with the archived native-session report")
+            if args.archived_native_sessions or args.archived_native_sessions_apply or args.show_full_session_ids:
+                report = sessions.archived_native_session_backfill(
+                    apply=args.archived_native_sessions_apply,
+                    show_full=args.show_full_session_ids,
+                )
+                print(json.dumps(_shown(report, args), indent=2, sort_keys=True))
+                return 0
             report = sessions.doctor(repair_labels=args.repair_labels)
             print(json.dumps(_shown(report, args), indent=2, sort_keys=True))
             return 0 if report["clean"] else 1

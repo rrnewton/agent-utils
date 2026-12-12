@@ -739,6 +739,11 @@ impl AgentRecord {
     /// capture, spec writing, disagreement and the authoritative
     /// writers that clear an old conversation all read it, so a form
     /// one of them counted and another did not cannot be written over.
+    /// A real wrapper's `headless.session` (#2731
+    /// agentctl-native-session-every-harness) is the last selector:
+    /// stop, back-fill, ownership, duplicate guards and disagreement
+    /// all read it here. It is the wrapper's operational session,
+    /// never one an interactive revive selects.
     pub(super) fn recorded_session_selectors(&self) -> Vec<(&'static str, &str)> {
         [
             (
@@ -751,10 +756,28 @@ impl AgentRecord {
             ("resume", self.resume.as_deref()),
             ("goal_session_id", self.goal_session_id.as_deref()),
             ("launch_spec.native_session", self.launch_spec_session()),
+            ("headless.session", self.recorded_headless_session()),
         ]
         .into_iter()
         .filter_map(|(field, value)| value.map(|value| (field, value)))
         .collect()
+    }
+
+    /// The provider one census field binds under (#1603, #2731): the
+    /// plain fields under `session_agent`, the top field under the
+    /// agent it names, and the launch spec and wrapper session under
+    /// the record's harness.
+    pub(super) fn selector_provider(&self, field: &str) -> Option<&str> {
+        match field {
+            "session_value" | "resume" | "goal_session_id" => {
+                Some(self.session_agent.as_deref().unwrap_or(&self.harness))
+            }
+            "native_session" => self
+                .native_session
+                .as_ref()
+                .map(|native| native.agent.as_str()),
+            _ => Some(&self.harness),
+        }
     }
 
     /// The recorded selectors naming a conversation other than `value`.
@@ -791,6 +814,9 @@ impl AgentRecord {
         if self.launch_spec_session() != session {
             self.clear_launch_spec_session();
         }
+        if self.recorded_headless_session() != session {
+            self.clear_headless_session();
+        }
     }
 
     /// Drop every selector binding one provider-local session, and no
@@ -799,7 +825,8 @@ impl AgentRecord {
     /// its to erase. Each form binds under its own provider, as
     /// ownership reads it (#1603 agentctl-orphaned-harness): the plain
     /// fields under `session_agent`, the top field under the agent it
-    /// names, and the launch spec under the record's harness. Clearing
+    /// names, and the launch spec and a wrapper's `headless.session`
+    /// (#2731) under the record's harness. Clearing
     /// by id alone would erase another provider's same string, and
     /// `session_agent` stays while a plain selector left behind still
     /// needs it as its provider.
@@ -838,13 +865,17 @@ impl AgentRecord {
         if self.harness == session_agent && self.launch_spec_session() == Some(value) {
             self.clear_launch_spec_session();
         }
+        if self.harness == session_agent && self.recorded_headless_session() == Some(value) {
+            self.clear_headless_session();
+        }
     }
 
     /// Every conversation the record names, by field, when they do not
     /// all agree (#1603 agentctl-orphaned-harness). The forms are the
     /// ones binding and ownership already count: the top-level native
     /// session, the flat observed and asserted fields, and the launch
-    /// spec's. Readers have preferred different fields, and a missing
+    /// spec's, and a wrapper's `headless.session` (#2731). Readers
+    /// have preferred different fields, and a missing
     /// top-level field hid the rest, so no caller may choose between
     /// them. A conversation selector in a recorded argument vector is
     /// not a form: that vector is what ran once, capture prefers the
@@ -856,7 +887,9 @@ impl AgentRecord {
     /// dissent still refuses. A new-conversation rebind moves it; a
     /// dissent an earlier build left is not healed here, because a
     /// genuine disagreement has the same shape, and repeating that
-    /// rebind is the live repair.
+    /// rebind is the live repair. `headless.session` is named the
+    /// same way when it dissents; an interactive revive never selects
+    /// it, because a wrapper record is refused by mode and adapter.
     pub(super) fn session_disagreement(&self) -> Option<Vec<(&'static str, &str)>> {
         let recorded = self.recorded_session_selectors();
         let distinct: BTreeSet<&str> = recorded.iter().map(|(_, value)| *value).collect();
@@ -895,6 +928,18 @@ impl AgentRecord {
                 nested.session_source = Some("asserted".to_owned());
             }
             _ => self.goal_session_id = Some(session_id.to_owned()),
+        }
+    }
+
+    /// The nested schema this row was decoded from, when it was nested (#2731).
+    pub(super) fn nested_schema(&self) -> Option<&str> {
+        self.nested.as_ref().map(|nested| nested.schema.as_str())
+    }
+
+    /// Note the source of the record's native session for a nested row's write-back (#2731).
+    pub(super) fn note_native_session_source(&mut self, source: &str) {
+        if let Some(nested) = self.nested.as_mut() {
+            nested.session_source = Some(source.to_owned());
         }
     }
 

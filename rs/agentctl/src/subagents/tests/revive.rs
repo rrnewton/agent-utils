@@ -1861,6 +1861,11 @@ fn revive_refuses_unsupported_aliases_and_unsafe_environment_replay() {
                 old.session_agent = None;
                 old.session_value = None;
                 old.resume = None;
+                // Start capture fills a null spec too (#2731), so a
+                // missing conversation names one in no form.
+                if let Some(spec) = old.launch_spec.as_mut() {
+                    spec["native_session"] = json!(null);
+                }
             }
             "move" => {
                 fixture

@@ -3188,9 +3188,183 @@ impl AgentRecord {
         }
         if self.native_session.is_none() {
             self.native_session = Some(NativeSession::new(agent, value, "observed"));
+            self.note_native_session_source("observed");
         }
+        self.sync_launch_spec_native_session();
         self.capture_resolved_model();
         Ok(())
+    }
+
+    /// Fill the launch spec's native session from the record's own, when the spec still
+    /// names none (#2731): the spec is frozen at start, before a discovered harness has
+    /// an id, so a later capture would otherwise leave archived specs reading sessionless.
+    fn sync_launch_spec_native_session(&mut self) {
+        let Some(native) = self.native_session.clone() else {
+            return;
+        };
+        let Some(spec) = self.launch_spec.as_mut() else {
+            return;
+        };
+        let Some(object) = spec.as_object_mut() else {
+            return;
+        };
+        if object
+            .get("native_session")
+            .is_some_and(|value| !value.is_null())
+        {
+            return;
+        }
+        object.insert(
+            "native_session".to_owned(),
+            json!({"agent": native.agent, "value": native.value, "source": native.source}),
+        );
+    }
+
+    /// The distinct usable sessions in the one census (#2731): a
+    /// projection of `recorded_session_selectors`, never a second
+    /// list of forms. Empty or NUL values bind nothing, and a session
+    /// only the goal or the wrapper names still binds capture, stop
+    /// and back-fill. Which selector a relaunch may select stays
+    /// #1603's rule, not this.
+    fn recorded_session_values(&self) -> Vec<String> {
+        let mut values: Vec<String> = Vec::new();
+        for (_field, value) in self.recorded_session_selectors() {
+            if valid_metadata_text(value) && !values.iter().any(|seen| seen == value) {
+                values.push(value.to_owned());
+            }
+        }
+        values
+    }
+
+    /// The one recorded session, refusing a conflicting census (#2731).
+    fn one_recorded_session(&self) -> Result<Option<String>> {
+        let mut values = self.recorded_session_values().into_iter();
+        let first = values.next();
+        if values.next().is_some() {
+            return Err(fail("recorded native conversation identities conflict"));
+        }
+        Ok(first)
+    }
+
+    /// Whether `value` conflicts with no recorded form (#2731).
+    fn recorded_session_allows(&self, value: &str) -> bool {
+        let values = self.recorded_session_values();
+        values.is_empty() || values == [value]
+    }
+
+    /// The one session this record names in any form, with its source
+    /// (#2731): `None` when it names none or several. A goal or resume
+    /// alone stays asserted.
+    fn recorded_session(&self) -> Option<NativeSession> {
+        let [value] = self.recorded_session_values().try_into().ok()?;
+        let observed =
+            self.native_session
+                .as_ref()
+                .is_some_and(|native| native.source == "observed")
+                || (self.session_value.is_some() && !self.session_asserted())
+                || self.launch_spec.as_ref().is_some_and(|spec| {
+                    spec["native_session"]["source"].as_str() == Some("observed")
+                })
+                || self.recorded_headless_session().is_some();
+        Some(NativeSession::new(
+            &self.harness,
+            &value,
+            if observed { "observed" } else { "asserted" },
+        ))
+    }
+
+    /// Record one observed native session in every form the record carries (#2731):
+    /// the top-level object, the flat observed pair a nested row writes back from, and
+    /// the launch spec. Refused when any recorded form names a different session.
+    fn set_observed_native_session(&mut self, value: &str) -> bool {
+        if let Some(native) = &self.native_session {
+            return native.value == value
+                && native.agent == self.harness
+                && self.recorded_session_values() == [value];
+        }
+        if !valid_metadata_text(value) || !self.recorded_session_allows(value) {
+            return false;
+        }
+        let native = NativeSession::new(&self.harness, value, "observed");
+        if !native.valid_for(self) {
+            return false;
+        }
+        self.native_session = Some(native);
+        self.session_agent = Some(self.harness.clone());
+        self.session_value = Some(value.to_owned());
+        self.note_native_session_source("observed");
+        self.extra.remove(revive::NATIVE_SESSION_UNKNOWN);
+        self.sync_launch_spec_native_session();
+        true
+    }
+
+    /// Fill the uniform native field from the record's one recorded form
+    /// (#2731). An asserted session keeps its source and is never pinned
+    /// as routing on a flat row; a v3 row stores it through the pair.
+    fn fill_recorded_native_session(&mut self) -> bool {
+        if let Some(native) = &self.native_session {
+            return self.recorded_session_values() == [native.value.as_str()];
+        }
+        let Some(native) = self.recorded_session() else {
+            return false;
+        };
+        if native.source == "observed" {
+            return self.set_observed_native_session(&native.value.clone());
+        }
+        if !native.valid_for(self) {
+            return false;
+        }
+        let value = native.value.clone();
+        self.native_session = Some(native);
+        if self.nested_schema() == Some("agentctl-session/v3") {
+            self.session_agent = Some(self.harness.clone());
+            self.session_value = Some(value.clone());
+            self.goal_session_id = Some(value);
+            self.note_native_session_source("asserted");
+        }
+        self.extra.remove(revive::NATIVE_SESSION_UNKNOWN);
+        self.sync_launch_spec_native_session();
+        true
+    }
+
+    /// Clear a rejected capture in every form binding it (#2731): the
+    /// landed provider-aware clearing (#1603), wrapper session
+    /// included, never clearing by id alone. A nested launch intent
+    /// encodes the resume, so a row whose resume is the rejected
+    /// session migrates to flat schema 1 first, as a bind transfer
+    /// does.
+    fn clear_session_copies(&mut self, session_agent: &str, value: &str) {
+        if self.resume.as_deref() == Some(value)
+            && self.session_agent.as_deref().unwrap_or(&self.harness) == session_agent
+        {
+            self.migrate_nested_to_flat();
+        }
+        self.clear_session_selectors_naming(session_agent, value);
+    }
+
+    /// Undo one refused fill or capture (#2731): every session form,
+    /// the nested write-back state, and the model that capture read
+    /// return to `before`, so an unreadable claim cannot erase a
+    /// session the record already named.
+    fn restore_session_forms(&mut self, before: &Self) {
+        self.native_session = before.native_session.clone();
+        self.session_agent = before.session_agent.clone();
+        self.session_value = before.session_value.clone();
+        self.goal_session_id = before.goal_session_id.clone();
+        self.resume = before.resume.clone();
+        self.launch_spec = before.launch_spec.clone();
+        self.nested = before.nested.clone();
+        self.resolved_model = before.resolved_model.clone();
+        for key in ["headless", revive::NATIVE_SESSION_UNKNOWN] {
+            match before.extra.get(key) {
+                Some(value) => {
+                    self.extra.insert(key.to_owned(), value.clone());
+                }
+                None => {
+                    self.extra.remove(key);
+                }
+            }
+        }
     }
 
     /// Read the model the harness recorded in its own transcript, once
@@ -3510,6 +3684,8 @@ pub(crate) struct SessionCandidate {
     pub id: String,
     pub cwd: String,
     pub last_activity: Option<SystemTime>,
+    /// When the store says this session started, when it says so (#2731 back-fill window).
+    pub started_at: Option<SystemTime>,
     pub first_prompt: Option<String>,
 }
 
@@ -9688,12 +9864,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         {
             return false;
         }
-        let recorded = record
-            .effective_native_session()
-            .map(|native| native.value)
-            .or_else(|| record.session_value.clone())
-            .or_else(|| record.resume.clone());
-        let Some(recorded) = recorded else {
+        // The sole census session (#2731), goal included only because
+        // the foreground argv below must resume exactly it: that argv,
+        // never the goal pin alone, is the evidence.
+        let Some(recorded) = record.one_recorded_session().ok().flatten() else {
             return false;
         };
         if self
@@ -11482,6 +11656,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 }
             }
         }
+        record.extra.remove(revive::NATIVE_SESSION_UNKNOWN);
         let previous_pid = if record.anchors_with_harness_identity() {
             record.harness_anchor().map(|identity| identity.pid)
         } else {
@@ -11519,6 +11694,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // gains no asserted binding from a rebind.
         if record.goal_session_id.is_some() {
             record.goal_session_id = Some(session.to_owned());
+        }
+        // A wrapper session naming the old conversation is in the
+        // history above (#2731); left beside the new native it would
+        // make the rebound record disagree. It is cleared, not moved:
+        // no wrapper runs the new pane.
+        if record
+            .recorded_headless_session()
+            .is_some_and(|held| held != session)
+        {
+            record.clear_headless_session();
         }
         if reported {
             record.session_agent = Some(record.harness.clone());
@@ -11764,10 +11949,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // pane reporting none must not erase a session-only record's one
         // selector and then let a held session take its place.
         if promoted.native_session.is_none() {
+            let before = promoted.clone();
             if let Some(warning) = revive::capture_held_session(&mut promoted) {
                 eprintln!("agentctl: warning: {warning}");
             }
-            if let Some(warning) = self.guard_duplicate_capture(&mut promoted) {
+            if let Some(warning) = self.guard_duplicate_capture(&mut promoted, &before) {
                 eprintln!("agentctl: warning: {warning}");
             }
         }
@@ -12975,8 +13161,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if record.native_session.is_some() || !matches!(record.harness.as_str(), "muse" | "codex") {
             return Ok(None);
         }
+        let before = record.clone();
         let _ = revive::capture_held_session(&mut record);
-        let _ = self.guard_duplicate_capture(&mut record);
+        let _ = self.guard_duplicate_capture(&mut record, &before);
         let value = record
             .native_session
             .as_ref()
@@ -13040,19 +13227,44 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// first capture must not let every later one record the same
     /// conversation. The record is left unknown, naming the other
     /// record, so an operator can bind its real session explicitly.
-    fn guard_duplicate_capture(&self, record: &mut AgentRecord) -> Option<String> {
+    /// `before` is the record before this fill or capture (#2731): an
+    /// unreadable claim refuses only that new native session and
+    /// restores every form that was already there, where a proved
+    /// duplicate still clears every copy binding that session.
+    fn guard_duplicate_capture(
+        &self,
+        record: &mut AgentRecord,
+        before: &AgentRecord,
+    ) -> Option<String> {
         let native = record.native_session.clone()?;
-        let owner = self
-            .identity_owner(&native.agent, &native.value, Some(&record.name))
-            .ok()??;
         // #2124: an archived or stopped owner binds just as much as a live
-        // one; leaving the duplicate recorded is how a revive of a lane
-        // with no session silently became another seat's session.
-        record.native_session = None;
-        let reason = format!(
-            "the {} session it holds ({}) is already bound to record {:?}",
-            native.agent, native.value, owner.name
-        );
+        // one. #2731: an unreadable live record or pending journal is
+        // never unowned either; the capture is refused, not guessed.
+        let reason = match self.identity_owner(&native.agent, &native.value, Some(&record.name)) {
+            Ok(Some(owner)) => format!(
+                "the {} session it holds ({}) is already bound to record {:?}",
+                native.agent, native.value, owner.name
+            ),
+            Ok(None) => return None,
+            Err(_) => {
+                if before.native_session == record.native_session {
+                    return None;
+                }
+                let reason = "a live record or pending revive claim cannot be read, so the session it holds cannot be proved unbound";
+                let kept = !before.recorded_session_values().is_empty();
+                record.restore_session_forms(before);
+                if kept {
+                    return Some(format!(
+                        "native conversation of {} was not filled: {reason}; its recorded session was kept",
+                        record.name
+                    ));
+                }
+                reason.to_owned()
+            }
+        };
+        if record.native_session.is_some() {
+            record.clear_session_copies(&native.agent, &native.value);
+        }
         record.extra.insert(
             revive::NATIVE_SESSION_UNKNOWN.to_owned(),
             json!({"reason": reason, "candidates": [native.value]}),
@@ -13063,19 +13275,424 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         ))
     }
 
-    /// Whether `other` binds the named native session, in any form the
-    /// record carries: the launch spec's conversation binds too (#1603
-    /// agentctl-orphaned-harness), under the record's harness.
+    /// Last-chance native-session capture on a path that is about to archive `record`
+    /// (#2731): fill the existing field from, in order, the record's one
+    /// recorded session in any form, what the pane reports, and the files the harness
+    /// holds open. Exactly one candidate or no write; several are kept as the unknown
+    /// note and never guessed between. Returns the warning to surface when the record
+    /// still archives sessionless on a harness that should have one.
+    fn last_chance_native_session(
+        &self,
+        record: &mut AgentRecord,
+        pane_info: Option<&AgentPaneInfo>,
+    ) -> Option<String> {
+        // An unknown TUI has no session agentctl can name, and a dead
+        // turn runner gets no stop capture (#2731): both archive as
+        // recorded, with no guess and no warning.
+        if record.native_session.is_none()
+            && (crate::unknown_harness::is_unknown(&record.harness)
+                || record.adapter == turn_runner::ADAPTER)
+        {
+            return None;
+        }
+        let values = record.recorded_session_values();
+        if values.len() > 1 {
+            return Some(format!(
+                "native conversation of {} is unknown: its recorded native conversation identities conflict",
+                record.name
+            ));
+        }
+        let pane = pane_info.and_then(|info| {
+            (info.session_agent.as_deref() == Some(record.harness.as_str()))
+                .then_some(info.session_value.as_deref())
+                .flatten()
+                .filter(|value| valid_metadata_text(value))
+        });
+        if let ([only], Some(pane)) = (values.as_slice(), pane) {
+            if only != pane {
+                return Some(format!(
+                    "native conversation of {} is unknown: its pane reports a different native conversation than its record names",
+                    record.name
+                ));
+            }
+        }
+        let had_native_session = record.native_session.is_some();
+        let before = record.clone();
+        if record.native_session.is_none()
+            && !values.is_empty()
+            && !record.fill_recorded_native_session()
+        {
+            return Some(format!(
+                "native conversation of {} is unknown: its recorded native conversation is unusable",
+                record.name
+            ));
+        }
+        if record.native_session.is_none() {
+            if let Some(info) = pane_info {
+                // A contradictory report at stop never refuses the archival it
+                // would have refused at start; the record just stays sessionless.
+                let _ = record.capture_native_session(info);
+            }
+        }
+        let mut warning = None;
+        if record.native_session.is_none() {
+            warning = revive::capture_held_session_immediate(record);
+        }
+        if record.native_session.is_some() && !had_native_session {
+            // Only a session captured in this call is duplicate-guarded; a session the
+            // record already carried was guarded when it was captured (#2124).
+            warning = self.guard_duplicate_capture(record, &before).or(warning);
+        }
+        if let Some(native) = record.native_session.clone() {
+            if native.source == "observed" && record.session_value.is_none() {
+                record.session_agent = Some(native.agent.clone());
+                record.session_value = Some(native.value.clone());
+                record.note_native_session_source("observed");
+            }
+        }
+        record.sync_launch_spec_native_session();
+        if record.native_session.is_some() {
+            return None;
+        }
+        if !record.recorded_session_values().is_empty() {
+            // An unreadable claim refused only the fill (#2731); the
+            // recorded form still binds the archive.
+            return warning;
+        }
+        let reason = record
+            .extra
+            .get(revive::NATIVE_SESSION_UNKNOWN)
+            .and_then(|note| note["reason"].as_str())
+            .map(str::to_owned);
+        match reason {
+            // No bind-session advice: this record is being archived,
+            // and that command loads a live record.
+            Some(reason) => Some(format!(
+                "native conversation of {} is unknown: {reason}",
+                record.name
+            )),
+            None if warning.is_some() => warning,
+            None if matches!(
+                record.harness.as_str(),
+                "claude" | "codex" | "muse" | "agy"
+            ) || record.is_headless() || record.is_cloud() =>
+            {
+                Some(format!(
+                    "native conversation of {} is unknown: no session was reported by its pane or held by its processes before archival",
+                    record.name
+                ))
+            }
+            None => None,
+        }
+    }
+
+    /// When an archived generation's lifetime ended (#2731 back-fill window):
+    /// its recorded stop/output time when one exists, else the archive
+    /// directory's own modification time, else the record file's.
+    fn archived_lifetime_end(path: &Path, record: &AgentRecord) -> f64 {
+        let dir = path.parent().unwrap_or(path);
+        let mut explicit: Option<f64> = None;
+        for (file, key) in [("stop.json", "stopped_at"), ("output.json", "captured_at")] {
+            if let Ok(bytes) = fs::read(dir.join(file)) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(at) = value[key].as_f64().filter(|at| at.is_finite() && *at > 0.0) {
+                        explicit = Some(explicit.map_or(at, |known: f64| known.max(at)));
+                    }
+                }
+            }
+        }
+        if let Some(at) = explicit {
+            return at;
+        }
+        let modified = |target: &Path| {
+            fs::metadata(target)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|age| age.as_secs_f64())
+        };
+        modified(dir)
+            .or_else(|| modified(path))
+            .unwrap_or(record.created_at)
+    }
+
+    /// Why a back-fill row may be reported but never applied (#2731):
+    /// a stale registration archive a retry must still find byte for
+    /// byte, or a dead turn runner, which gets no inferred apply.
+    fn archived_backfill_exclusion(path: &Path, record: &AgentRecord) -> Option<&'static str> {
+        let stale = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .and_then(|directory| directory.strip_prefix(&format!("{}-stale-", record.name)))
+            .is_some_and(revive::valid_digest);
+        if stale {
+            Some("stale-registration")
+        } else if record.adapter == turn_runner::ADAPTER {
+            Some("turn-runner")
+        } else {
+            None
+        }
+    }
+
+    /// A row the back-fill may list: no native or spec session, and not
+    /// a v2 row whose one session is already stored in its own form
+    /// (a v2 row has no uniform field; only a conflict is a row).
+    fn backfill_sessionless(record: &AgentRecord) -> bool {
+        record.effective_native_session().is_none()
+            && !(record.nested_schema() == Some("agentctl-session/v2")
+                && record.recorded_session_values().len() == 1)
+    }
+
+    /// Read-only back-fill report for archived records that kept no native session
+    /// (#2731): one row per sessionless archived record, matched from the harness
+    /// store by cwd inside the record's own lifetime window. The default report
+    /// writes nothing and shows only a truncated session fingerprint; a full id
+    /// appears only with `show_full`. A session bound to any other generation
+    /// (name and token) — live, archived, or held by a pending revive
+    /// claim — or claimed by two rows, is refused on every path,
+    /// headless mirrors included. Directory and lifetime matching is
+    /// inference, not proof. With `apply`, only appliable exactly-one
+    /// matches are filled, into the existing field, under the registry
+    /// identity lock, after a generation and still-sessionless recheck.
+    /// Stale-registration, turn-runner, and pending-revive old rows are
+    /// report-only: writing a pending old generation would break the
+    /// digest its journal pins. A session a record already names in
+    /// any form needs no store. No
+    /// record token is ever part of the report (#2743).
+    pub fn archived_native_session_backfill(&self, apply: bool, show_full: bool) -> Result<Value> {
+        let _identity_lock = if apply {
+            Some(self.identity_lock()?)
+        } else {
+            None
+        };
+        let archived = self.archived_records_with_paths();
+        let store = revive::ArchivedStoreScan::new(
+            archived
+                .iter()
+                .map(|(_, record)| record)
+                .filter(|record| Self::backfill_sessionless(record)),
+        );
+        // Claims are read after the long store scan, under the apply
+        // identity lock (#2731): a stop that claimed a session during
+        // the scan is seen here, never overwritten from a stale census.
+        // Sessions already bound to some generation, live or archived (#2124),
+        // keyed by generation (name and token): an earlier or later generation
+        // of a reused name is another record, never "self".
+        let mut bound: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        let bind = |bound: &mut std::collections::BTreeMap<String, Vec<(String, String)>>,
+                    other: &AgentRecord,
+                    archived_row: bool| {
+            for binding in Self::session_bindings(other, archived_row) {
+                if let Some(session) = binding["session"].as_str() {
+                    let generation = (other.name.clone(), other.token.clone());
+                    let owners = bound.entry(session.to_owned()).or_default();
+                    if !owners.contains(&generation) {
+                        owners.push(generation);
+                    }
+                }
+            }
+        };
+        // An unreadable live record refuses the run: it may own a
+        // candidate, and unreadable is never unowned.
+        for live_name in self.registered_names()? {
+            if let Some(other) = self.read_record_for_scan(&live_name)? {
+                bind(&mut bound, &other, false);
+            }
+        }
+        for (_, other) in &self.archived_records_with_paths() {
+            bind(&mut bound, other, true);
+        }
+        // A pending revive claim binds too (#2731): neither its old nor
+        // its staged generation may lose a session to this report, and
+        // the old row itself is report-only. An unreadable journal
+        // refuses the run rather than guessing.
+        let mut pending_old: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for (old, staged) in &revive::pending_claim_record_pairs(&self.registry)? {
+            bind(&mut bound, old, false);
+            bind(&mut bound, staged, false);
+            pending_old.insert((old.name.clone(), old.token.clone()));
+        }
+        // First pass: each sessionless row's candidates, bound-filtered by
+        // generation on every path (the headless mirror included).
+        struct BackfillRow {
+            path: PathBuf,
+            name: String,
+            token: String,
+            harness: String,
+            cwd: String,
+            created_at: f64,
+            ended_at: f64,
+            candidates: Vec<String>,
+            exclusion: Option<&'static str>,
+            purpose: Option<String>,
+        }
+        let mut pending: Vec<BackfillRow> = Vec::new();
+        for (path, record) in &archived {
+            if !Self::backfill_sessionless(record) {
+                continue;
+            }
+            let generation = (record.name.clone(), record.token.clone());
+            let unbound = |id: &String| {
+                bound
+                    .get(id)
+                    .is_none_or(|owners| owners.iter().all(|owner| *owner == generation))
+            };
+            let own = record.recorded_session_values();
+            let ended_at = Self::archived_lifetime_end(path, record);
+            let candidates: Vec<String> =
+                if crate::unknown_harness::is_unknown(&record.harness) || own.len() > 1 {
+                    // Never exactly-one, whatever a record or store names.
+                    Vec::new()
+                } else if !own.is_empty() {
+                    own.into_iter().filter(unbound).collect()
+                } else {
+                    store
+                        .candidates(record, ended_at)
+                        .into_iter()
+                        .map(|candidate| candidate.id)
+                        .filter(unbound)
+                        .collect()
+                };
+            let exclusion = if pending_old.contains(&generation) {
+                Some("pending-revive")
+            } else {
+                Self::archived_backfill_exclusion(path, record)
+            };
+            pending.push(BackfillRow {
+                path: path.clone(),
+                name: record.name.clone(),
+                token: record.token.clone(),
+                harness: record.harness.clone(),
+                cwd: record.cwd.clone(),
+                created_at: record.created_at,
+                ended_at,
+                candidates,
+                exclusion,
+                purpose: record.purpose(),
+            });
+        }
+        let sessionless = pending.len();
+        // A session claimed by two rows in one report is refused for both:
+        // counting alone never decides which generation owns it.
+        let mut claims: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for row in &pending {
+            for candidate in &row.candidates {
+                let generation = (row.name.clone(), row.token.clone());
+                let owners = claims.entry(candidate.clone()).or_default();
+                if !owners.contains(&generation) {
+                    owners.push(generation);
+                }
+            }
+        }
+        let contested: std::collections::BTreeSet<String> = claims
+            .iter()
+            .filter(|(_, owners)| owners.len() > 1)
+            .map(|(session, _)| session.clone())
+            .collect();
+        let mut rows = Vec::new();
+        let mut applied_count = 0usize;
+        let mut applied_sessions: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for pending_row in &pending {
+            let candidates = &pending_row.candidates;
+            let is_contested = candidates.iter().any(|id| contested.contains(id));
+            let status = if candidates.is_empty() {
+                "none"
+            } else if candidates.len() == 1 && !is_contested {
+                "exactly-one"
+            } else {
+                "ambiguous"
+            };
+            let mut row = json!({
+                "name": pending_row.name,
+                "harness": pending_row.harness,
+                "cwd": pending_row.cwd,
+                "created_at": pending_row.created_at,
+                "ended_at": pending_row.ended_at,
+                "purpose": pending_row.purpose,
+                "candidate_count": candidates.len(),
+                "status": status,
+                "contested": is_contested,
+                "appliable": pending_row.exclusion.is_none(),
+                "not_appliable_reason": pending_row.exclusion,
+                "applied": false,
+            });
+            if status == "exactly-one" {
+                row["session_fingerprint"] = json!(session_fingerprint(&candidates[0]));
+                if show_full {
+                    row["session_id"] = json!(candidates[0]);
+                }
+            } else if status == "ambiguous" {
+                row["session_fingerprints"] = json!(candidates
+                    .iter()
+                    .map(|id| session_fingerprint(id))
+                    .collect::<Vec<_>>());
+                if show_full {
+                    row["session_ids"] = json!(candidates);
+                }
+            }
+            if apply
+                && status == "exactly-one"
+                && pending_row.exclusion.is_none()
+                && !applied_sessions.contains(&candidates[0])
+            {
+                // A row that no longer re-reads fails its recheck; it
+                // does not abort the rest of the batch.
+                let current = fs::read(&pending_row.path).ok().and_then(|bytes| {
+                    match nested::decode_bytes(&bytes, &pending_row.path) {
+                        Some(current) => current.ok(),
+                        None => serde_json::from_slice::<AgentRecord>(&bytes).ok(),
+                    }
+                });
+                if let Some(mut current) = current.filter(|current| {
+                    current.name == pending_row.name
+                        && current.token == pending_row.token
+                        && !pending_old.contains(&(current.name.clone(), current.token.clone()))
+                        && Self::archived_backfill_exclusion(&pending_row.path, current).is_none()
+                        && Self::backfill_sessionless(current)
+                }) {
+                    let own = current.recorded_session_values();
+                    let filled = if own == [candidates[0].as_str()] {
+                        current.fill_recorded_native_session()
+                    } else {
+                        own.is_empty() && current.set_observed_native_session(&candidates[0])
+                    };
+                    if filled {
+                        agent::atomic_json(&pending_row.path, &current.document()?)?;
+                        row["applied"] = json!(true);
+                        applied_count += 1;
+                        applied_sessions.insert(candidates[0].clone());
+                    }
+                }
+            }
+            rows.push(row);
+        }
+        Ok(json!({
+            "archived_native_sessions": rows,
+            "archived_records": archived.len(),
+            "sessionless_archived_records": sessionless,
+            "applied": applied_count,
+            "writes": applied_count,
+            "full_session_ids_shown": show_full,
+        }))
+    }
+
+    /// Whether `other` binds the named native session, in any census
+    /// field under that field's provider: the launch spec's
+    /// conversation binds too (#1603 agentctl-orphaned-harness), and
+    /// a wrapper's `headless.session` (#2731), each under the
+    /// record's harness.
     fn record_binds_session(other: &AgentRecord, session_agent: &str, session_value: &str) -> bool {
-        (other.session_agent.as_deref().unwrap_or(&other.harness) == session_agent
-            && (other.session_value.as_deref() == Some(session_value)
-                || other.goal_session_id.as_deref() == Some(session_value)
-                || other.resume.as_deref() == Some(session_value)))
-            || other.native_session.as_ref().is_some_and(|native| {
-                native.agent == session_agent && native.value == session_value
+        other
+            .recorded_session_selectors()
+            .into_iter()
+            .any(|(field, held)| {
+                held == session_value && other.selector_provider(field) == Some(session_agent)
             })
-            || (other.harness == session_agent
-                && other.launch_spec_session() == Some(session_value))
     }
 
     /// A live or pending-claim record binding the session, if any: the
@@ -13215,10 +13832,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         names
     }
 
-    /// Every native session binding one record carries, in the record's
-    /// own forms (#2124): the `native_session` object first (its stored
-    /// source wins), then the flat observed/asserted forms, deduplicated
-    /// by session id. `recorded_at` is the generation's `created_at`:
+    /// Every native session binding one record carries (#2124), read
+    /// from the one census in its field order, so the
+    /// `native_session` object is first and its stored source wins,
+    /// deduplicated by provider and session id. `recorded_at` is the
+    /// generation's `created_at`:
     /// no new persisted field records a binding time.
     fn session_bindings(record: &AgentRecord, archived: bool) -> Vec<Value> {
         let mut bindings: Vec<Value> = Vec::new();
@@ -13240,31 +13858,24 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 }));
             }
         };
-        if let Some(native) = &record.native_session {
-            push(&native.agent, &native.value, &native.source);
-        }
-        if let Some(value) = &record.session_value {
-            let agent = record
-                .session_agent
-                .as_deref()
-                .unwrap_or(&record.harness)
-                .to_owned();
-            push(&agent, value, "observed");
-        }
-        if let Some(value) = &record.goal_session_id {
-            push(&record.harness.clone(), value, "asserted");
-        }
-        if let Some(value) = &record.resume {
-            push(&record.harness.clone(), value, "asserted");
-        }
-        if let Some(spec) = &record.launch_spec {
-            if let Some(value) = spec["native_session"]["value"].as_str() {
-                let source = spec["native_session"]["source"]
-                    .as_str()
-                    .unwrap_or("asserted")
-                    .to_owned();
-                push(&record.harness.clone(), value, &source);
-            }
+        for (field, value) in record.recorded_session_selectors() {
+            let Some(agent) = record.selector_provider(field) else {
+                continue;
+            };
+            let source = match field {
+                "native_session" => record
+                    .native_session
+                    .as_ref()
+                    .map_or("asserted", |native| native.source.as_str()),
+                "session_value" | "headless.session" => "observed",
+                "launch_spec.native_session" => record
+                    .launch_spec
+                    .as_ref()
+                    .and_then(|spec| spec["native_session"]["source"].as_str())
+                    .unwrap_or("asserted"),
+                _ => "asserted",
+            };
+            push(agent, value, source);
         }
         bindings
     }
@@ -14019,16 +14630,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             && record.native_session.is_none()
             && !record.extra.contains_key(revive::NATIVE_SESSION_UNKNOWN)
         {
-            if let Some(warning) = revive::capture_held_session(&mut record) {
-                eprintln!("agentctl: warning: {warning}");
-            }
-            if let Some(warning) = self.guard_duplicate_capture(&mut record) {
-                eprintln!("agentctl: warning: {warning}");
-            }
-            if record.native_session.is_some()
-                || record.extra.contains_key(revive::NATIVE_SESSION_UNKNOWN)
-            {
-                self.save(&record)?;
+            // The launch dropped the identity lock; a new claim takes
+            // it again through the save (#2731), or back-fill apply
+            // could claim the same session in between.
+            if let Ok(_identity_lock) = self.identity_lock() {
+                let before = record.clone();
+                if let Some(warning) = revive::capture_held_session(&mut record) {
+                    eprintln!("agentctl: warning: {warning}");
+                }
+                if let Some(warning) = self.guard_duplicate_capture(&mut record, &before) {
+                    eprintln!("agentctl: warning: {warning}");
+                }
+                if record.native_session.is_some()
+                    || record.extra.contains_key(revive::NATIVE_SESSION_UNKNOWN)
+                {
+                    self.save(&record)?;
+                }
             }
         }
         if let Some(brief) = options.brief {
@@ -14049,16 +14666,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             if record.native_session.is_none()
                 && !record.extra.contains_key(revive::NATIVE_SESSION_UNKNOWN)
             {
-                if let Some(warning) = revive::capture_held_session(&mut record) {
-                    eprintln!("agentctl: warning: {warning}");
-                }
-                if let Some(warning) = self.guard_duplicate_capture(&mut record) {
-                    eprintln!("agentctl: warning: {warning}");
-                }
-                if record.native_session.is_some()
-                    || record.extra.contains_key(revive::NATIVE_SESSION_UNKNOWN)
-                {
-                    self.save(&record)?;
+                if let Ok(_identity_lock) = self.identity_lock() {
+                    let before = record.clone();
+                    if let Some(warning) = revive::capture_held_session(&mut record) {
+                        eprintln!("agentctl: warning: {warning}");
+                    }
+                    if let Some(warning) = self.guard_duplicate_capture(&mut record, &before) {
+                        eprintln!("agentctl: warning: {warning}");
+                    }
+                    if record.native_session.is_some()
+                        || record.extra.contains_key(revive::NATIVE_SESSION_UNKNOWN)
+                    {
+                        self.save(&record)?;
+                    }
                 }
             }
         }
@@ -14449,16 +15069,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let Some(other) = self.read_record_for_scan(&existing_name)? else {
                 continue;
             };
-            let same_session = info.session_value.is_some()
-                && ((other.session_agent.as_deref().unwrap_or(&other.harness)
-                    == info.session_agent.as_deref().unwrap_or("")
-                    && (other.session_value == info.session_value
-                        || other.goal_session_id == info.session_value
-                        || other.resume == info.session_value))
-                    || other.native_session.as_ref().is_some_and(|native| {
-                        Some(&native.agent) == info.session_agent.as_ref()
-                            && Some(&native.value) == info.session_value.as_ref()
-                    }));
+            // The one census, provider-aware (#1603, #2731).
+            let same_session = match (&info.session_agent, &info.session_value) {
+                (Some(agent), Some(value)) => Self::record_binds_session(&other, agent, value),
+                _ => false,
+            };
             let same_terminal = info.terminal_id.is_some() && other.terminal_id == info.terminal_id;
             if other.pane_id.as_ref() == Some(&info.pane_id) || same_session || same_terminal {
                 return Err(fail(format!(
@@ -14621,8 +15236,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             record.set_edge(control::MANAGED_BY, self.caller_edge().as_ref());
         }
         // A harness that names its conversation only by the files it holds (#916).
+        let before = record.clone();
         let native_warning = revive::capture_held_session(&mut record);
-        let native_warning = self.guard_duplicate_capture(&mut record).or(native_warning);
+        let native_warning = self
+            .guard_duplicate_capture(&mut record, &before)
+            .or(native_warning);
         if let Some(warning) = &native_warning {
             eprintln!("agentctl: warning: {warning}");
         }
@@ -15019,9 +15637,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         self.anchor_fresh(record, terminal_id)?;
         // A harness that names its conversation only by the files it holds (#916).
+        let before = record.clone();
         let capture_warning = revive::capture_held_session(record);
         record.capture_resolved_model();
-        if let Some(warning) = self.guard_duplicate_capture(record).or(capture_warning) {
+        if let Some(warning) = self
+            .guard_duplicate_capture(record, &before)
+            .or(capture_warning)
+        {
             eprintln!("agentctl: warning: {warning}");
         }
         record.lifecycle = "running".to_owned();
@@ -15223,16 +15845,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "pane_id": record.pane_id, "workspace_id": record.workspace_id,
             }),
         )?;
+        // #2731: no pane remains, but the record's own forms may still name a session.
+        let native_session_warning = self.last_chance_native_session(&mut record, None);
         record.lifecycle = "stopped".to_owned();
         self.save(&record)?;
         self.move_to_archive(agent_name, &destination, &archive)?;
-        Ok(json!({
+        let mut stopped = json!({
             "name": agent_name,
             "archive": destination,
             "pane_closed": false,
             "tab_closed": false,
             "source": missing,
-        }))
+        });
+        if let Some(warning) = native_session_warning {
+            stopped["native_session_warning"] = json!(warning);
+        }
+        Ok(stopped)
     }
 
     fn inspect_foreign(
@@ -17981,9 +18609,10 @@ its drain would also type, so it was not queued",
             // top-level field bind-session wrote) still resumes (#948).
             .or_else(|| record.effective_native_session().map(|native| native.value));
         // A new session only when none is recorded (#1603
-        // agentctl-orphaned-harness): a sole goal pin is veto-only, so
-        // it is not resumed here, but starting a new conversation
-        // under it would leave the pin naming the old one.
+        // agentctl-orphaned-harness): a sole goal pin is veto-only
+        // and a wrapper session (#2731) is no pane session, so neither
+        // is resumed here, but starting a new conversation under one
+        // would leave it naming the old conversation.
         if session.is_none() && !record.recorded_session_selectors().is_empty() {
             return Err(fail(format!(
                 "agent {agent_name} names a conversation only in {} and no session this \
@@ -22735,6 +23364,9 @@ its drain would also type, so it was not queued",
             )));
         }
         let mut final_record = final_snapshot.record;
+        // #2731: capture from the proved pane report before it is closed below.
+        let native_session_warning =
+            self.last_chance_native_session(&mut final_record, Some(&before.info));
         final_record.lifecycle = "stopped".to_owned();
         let mut stopped_bytes = final_record.document_pretty_bytes()?;
         stopped_bytes.push(b'\n');
@@ -22836,13 +23468,17 @@ its drain would also type, so it was not queued",
                 .iter()
                 .all(|pane| Some(&pane.tab_id) != final_record.tab_id.as_ref())
         });
-        Ok(json!({
+        let mut stopped = json!({
             "name": record.name,
             "archive": destination,
             "pane_closed": true,
             "tab_closed": tab_closed,
             "managed_dead": true,
-        }))
+        });
+        if let Some(warning) = native_session_warning {
+            stopped["native_session_warning"] = json!(warning);
+        }
+        Ok(stopped)
     }
 
     /// Refuse retirement while the lane's wrkslots slot cannot be removed (#2945).
@@ -23257,13 +23893,24 @@ its drain would also type, so it was not queued",
                 "agent {agent_name:?} was replaced before this operation"
             )));
         }
-        let identity_lock = if options.retire_dead_adoption || options.retire_dead_native {
-            Some(self.identity_lock()?)
-        } else if !options.recover_legacy_adoption && Self::dead_adoption_anchor(&record).is_ok() {
-            self.identity_lock().ok()
-        } else {
-            None
-        };
+        let supplemental =
+            !options.recover_legacy_adoption && Self::dead_adoption_anchor(&record).is_ok();
+        // A sessionless ordinary stop claims a session (#2731), so it
+        // holds the identity lock from before any pane lock through
+        // archival, exactly as back-fill apply does: neither can claim
+        // a session the other just took. Exact-byte legacy recovery
+        // captures nothing and takes no new lock.
+        let capture_lock = record.native_session.is_none()
+            && !crate::unknown_harness::is_unknown(&record.harness)
+            && !options.recover_legacy_adoption;
+        let identity_lock =
+            if options.retire_dead_adoption || options.retire_dead_native || capture_lock {
+                Some(self.identity_lock()?)
+            } else if supplemental {
+                self.identity_lock().ok()
+            } else {
+                None
+            };
         let confirmed_record = self.load_with_stop_advice(agent_name, Some(&mut *recovery))?;
         if confirmed_record.token != record.token
             || confirmed_record.document()? != record.document()?
@@ -23323,7 +23970,7 @@ its drain would also type, so it was not queued",
             let pinned = self.pinned_agent_directory(agent_name)?;
             let queue = self.retirement_queue_locks(&pinned)?;
             Some((pinned, queue))
-        } else if identity_lock.is_some() {
+        } else if supplemental && identity_lock.is_some() {
             self.pinned_agent_directory(agent_name)
                 .and_then(|pinned| {
                     self.retirement_queue_locks(&pinned)
@@ -23447,16 +24094,22 @@ its drain would also type, so it was not queued",
                     "refusing to unregister adopted agent {agent_name:?}: runtime identity changed before archival"
                 )));
             }
+            // #2731: the verified pane report is the last capture chance before archival.
+            let native_session_warning =
+                self.last_chance_native_session(&mut record, Some(&persisted_info));
             record.lifecycle = "stopped".to_owned();
             self.save(&record)?;
             self.move_to_archive(agent_name, &destination, &archive)?;
-            let result = json!({
+            let mut result = json!({
                 "name": agent_name,
                 "archive": destination,
                 "pane_closed": false,
                 "tab_closed": false,
                 "runtime_preserved": true,
             });
+            if let Some(warning) = native_session_warning {
+                result["native_session_warning"] = json!(warning);
+            }
             return self.remove_slot_after_retire(agent_name, slot_judgement, result, kept_slot);
         }
         let panes = self.client.panes()?;
@@ -23515,6 +24168,7 @@ its drain would also type, so it was not queued",
         let (archive, destination) = self.archive_destination(&record)?;
         let mut harness_ended = None;
         let mut discarded_queued_input: Vec<String> = Vec::new();
+        let mut native_session_warning: Option<String> = None;
         if !owned.is_empty() {
             if owned.len() != 1
                 || Some(&owned[0].pane_id) != record.pane_id.as_ref()
@@ -23545,6 +24199,10 @@ its drain would also type, so it was not queued",
             )?;
             self.snapshot(&record, &text)?;
             self.checked_or_launch_failed(&record, pane_id)?;
+            // #2731: last-chance capture before the pane close ends the evidence.
+            let stop_info = self.client.pane_info(pane_id).ok();
+            native_session_warning =
+                self.last_chance_native_session(&mut record, stop_info.as_ref());
             record.lifecycle = "stopping".to_owned();
             self.save(&record)?;
             // Muse records whether its session ended cleanly, and closing the pane kills it
@@ -23566,6 +24224,9 @@ its drain would also type, so it was not queued",
             // pane, never the whole tab; a newly added sibling must remain untouched.
             self.client.close_pane(pane_id)?;
         }
+        if owned.is_empty() {
+            native_session_warning = self.last_chance_native_session(&mut record, None);
+        }
         record.lifecycle = "stopped".to_owned();
         self.save(&record)?;
         self.move_to_archive(agent_name, &destination, &archive)?;
@@ -23584,6 +24245,9 @@ its drain would also type, so it was not queued",
         }
         if !discarded_queued_input.is_empty() {
             stopped["discarded_queued_input"] = json!(discarded_queued_input);
+        }
+        if let Some(warning) = native_session_warning {
+            stopped["native_session_warning"] = json!(warning);
         }
         self.remove_slot_after_retire(&record.name, slot_judgement, stopped, kept_slot)
     }
@@ -23621,6 +24285,17 @@ fn record_reanchor(
         let excess = entries.len().saturating_sub(8);
         entries.drain(..excess);
     }
+}
+
+/// A truncated session fingerprint for reports (#2731): enough to recognise one
+/// session and tell two apart, never the resumable id itself.
+fn session_fingerprint(session: &str) -> String {
+    let length = session.chars().count();
+    let head: String = session
+        .chars()
+        .take(if length > 8 { 8 } else { 2 })
+        .collect();
+    format!("{head}…(len {length})")
 }
 
 fn unix_seconds() -> f64 {
@@ -32453,6 +33128,1325 @@ fi
             "stopped"
         );
         assert!(archive.join("output.json").is_file());
+    }
+
+    fn null_session_fields(document: &mut Value) {
+        document["native_session"] = json!(null);
+        document["session_agent"] = json!(null);
+        document["session_value"] = json!(null);
+        document["goal_session_id"] = json!(null);
+        document["resume"] = json!(null);
+        if let Some(spec) = document["launch_spec"].as_object_mut() {
+            spec.insert("native_session".to_owned(), json!(null));
+        }
+    }
+
+    /// Null the recorded native session in a live record (#2731 tests):
+    /// the start capture is undone on disk, as a start that missed it would leave it.
+    fn null_named_session(fixture: &Fixture, name: &str) -> PathBuf {
+        let path = fixture
+            .root
+            .join(format!("registry/agents/{name}/agent.json"));
+        let mut document = agent::read_private_json(&path).unwrap();
+        null_session_fields(&mut document);
+        agent::atomic_json(&path, &document).unwrap();
+        path
+    }
+
+    fn null_recorded_session(fixture: &Fixture) -> PathBuf {
+        null_named_session(fixture, "worker")
+    }
+
+    fn null_archived_session(archive_dir: &Path) -> PathBuf {
+        let path = archive_dir.join("agent.json");
+        let mut document = agent::read_private_json(&path).unwrap();
+        null_session_fields(&mut document);
+        agent::atomic_json(&path, &document).unwrap();
+        path
+    }
+
+    fn archived_document(stopped: &Value) -> Value {
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        agent::read_private_json(&archive.join("agent.json")).unwrap()
+    }
+
+    #[test]
+    fn stop_recovers_a_pane_reported_session_missing_since_start() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        null_recorded_session(&fixture);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        assert!(stopped["native_session_warning"].is_null(), "{stopped}");
+        let archived = archived_document(&stopped);
+        assert_eq!(archived["native_session"]["value"], "thread", "{archived}");
+        assert_eq!(archived["native_session"]["source"], "observed");
+        assert_eq!(archived["session_value"], "thread");
+        assert_eq!(
+            archived["launch_spec"]["native_session"]["value"], "thread",
+            "{archived}"
+        );
+    }
+
+    #[test]
+    fn stop_recovers_a_held_codex_session_missing_since_start() {
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        fixture.start(None);
+        let session = "11111111-1111-1111-1111-111111111111";
+        let dir = fixture.root.join("codex-home/sessions/2026/01/01");
+        fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl"));
+        fs::write(
+            &rollout,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"cwd\":\"{}\"}}}}\n",
+                fixture.root.display()
+            ),
+        )
+        .unwrap();
+        super::revive::pretend_held_files(Some(vec![rollout]));
+        let stopped = fixture.manager().stop("worker").unwrap();
+        super::revive::pretend_held_files(None);
+        assert!(stopped["native_session_warning"].is_null(), "{stopped}");
+        let archived = archived_document(&stopped);
+        assert_eq!(archived["native_session"]["value"], session, "{archived}");
+        assert_eq!(
+            archived["launch_spec"]["native_session"]["value"], session,
+            "{archived}"
+        );
+    }
+
+    #[test]
+    fn stop_with_two_held_sessions_archives_unknown_and_never_guesses() {
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        fixture.start(None);
+        let dir = fixture.root.join("codex-home/sessions/2026/01/01");
+        fs::create_dir_all(&dir).unwrap();
+        let mut held = Vec::new();
+        for session in [
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+        ] {
+            let rollout = dir.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl"));
+            fs::write(
+                &rollout,
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"cwd\":\"{}\"}}}}\n",
+                    fixture.root.display()
+                ),
+            )
+            .unwrap();
+            held.push(rollout);
+        }
+        super::revive::pretend_held_files(Some(held));
+        let stopped = fixture.manager().stop("worker").unwrap();
+        super::revive::pretend_held_files(None);
+        let warning = stopped["native_session_warning"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(warning.contains("unknown"), "{stopped}");
+        let archived = archived_document(&stopped);
+        assert!(archived["native_session"].is_null(), "{archived}");
+        assert!(
+            archived["native_session_unknown"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("does not guess")),
+            "{archived}"
+        );
+    }
+
+    #[test]
+    fn codex_start_through_stand_in_records_native_session() {
+        // Acceptance (#2731): a Codex start records native_session at start,
+        // in the record and its launch spec.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let document =
+            agent::read_private_json(&fixture.root.join("registry/agents/worker/agent.json"))
+                .unwrap();
+        assert_eq!(document["native_session"]["value"], "thread", "{document}");
+        assert_eq!(document["native_session"]["source"], "observed");
+        assert_eq!(document["session_value"], "thread");
+        assert_eq!(
+            document["launch_spec"]["native_session"]["value"], "thread",
+            "{document}"
+        );
+    }
+
+    #[test]
+    fn stop_capture_never_replaces_a_recorded_session() {
+        // Through the real stop path: a different held session at stop must
+        // not displace the recorded one in any form.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let session = "22222222-2222-2222-2222-222222222222";
+        let dir = fixture.root.join("codex-home/sessions/2026/01/01");
+        fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl"));
+        fs::write(
+            &rollout,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"cwd\":\"{}\"}}}}\n",
+                fixture.root.display()
+            ),
+        )
+        .unwrap();
+        super::revive::pretend_held_files(Some(vec![rollout]));
+        let stopped = fixture.manager().stop("worker").unwrap();
+        super::revive::pretend_held_files(None);
+        assert!(stopped["native_session_warning"].is_null(), "{stopped}");
+        let archived = archived_document(&stopped);
+        assert_eq!(archived["native_session"]["value"], "thread", "{archived}");
+        assert_eq!(archived["session_value"], "thread");
+        assert_eq!(
+            archived["launch_spec"]["native_session"]["value"], "thread",
+            "{archived}"
+        );
+        assert!(archived["native_session_unknown"].is_null(), "{archived}");
+    }
+
+    #[test]
+    fn stop_duplicate_capture_clears_every_copy() {
+        // Lane B's pane reports lane A's session at stop: the guard rejects
+        // it, and B's archive must claim it in no form (native, pair, spec).
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, Ordering::Relaxed);
+        fixture.start(None);
+        fixture.use_pane("secondpane");
+        // The fake's session override is global, so the second lane
+        // starts sessionless; only at its stop does its pane report
+        // the first lane's session.
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        fixture
+            .manager()
+            .start(
+                "second",
+                &fixture.root,
+                StartOptions {
+                    workspace_id: Some("workspace".to_owned()),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        null_named_session(&fixture, "second");
+        fixture.client.report_session.store(true, Ordering::Relaxed);
+        *fixture.client.session_override.lock().unwrap() =
+            Some((Some("codex".to_owned()), Some("thread".to_owned())));
+        let stopped = fixture.manager().stop("second").unwrap();
+        let warning = stopped["native_session_warning"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(warning.contains("already bound"), "{stopped}");
+        let archived = archived_document(&stopped);
+        assert!(archived["native_session"].is_null(), "{archived}");
+        assert!(archived["session_agent"].is_null(), "{archived}");
+        assert!(archived["session_value"].is_null(), "{archived}");
+        assert!(
+            archived["launch_spec"]["native_session"].is_null(),
+            "{archived}"
+        );
+        assert!(
+            archived["native_session_unknown"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("already bound")),
+            "{archived}"
+        );
+        let owner = fixture.manager().load("worker").unwrap();
+        assert_eq!(
+            owner
+                .native_session
+                .as_ref()
+                .map(|native| native.value.as_str()),
+            Some("thread")
+        );
+    }
+
+    #[test]
+    fn archived_backfill_reports_fingerprints_and_applies_only_exactly_one() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let archive_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let archived_path = archive_dir.join("agent.json");
+        let mut document = agent::read_private_json(&archived_path).unwrap();
+        document["native_session"] = json!(null);
+        document["session_agent"] = json!(null);
+        document["session_value"] = json!(null);
+        if let Some(spec) = document["launch_spec"].as_object_mut() {
+            spec.insert("native_session".to_owned(), json!(null));
+        }
+        agent::atomic_json(&archived_path, &document).unwrap();
+        let session = "11111111-1111-1111-1111-111111111111";
+        let sessions = fixture.root.join("codex-store/sessions/2026/01/01");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl")),
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"cwd\":\"{}\"}}}}\n",
+                fixture.root.display()
+            ),
+        )
+        .unwrap();
+        super::revive::pretend_codex_sessions_root(Some(fixture.root.join("codex-store/sessions")));
+        let manager = fixture.manager();
+        let before = fs::read(&archived_path).unwrap();
+        let report = manager
+            .archived_native_session_backfill(false, false)
+            .unwrap();
+        assert_eq!(
+            fs::read(&archived_path).unwrap(),
+            before,
+            "report must write nothing"
+        );
+        let row = &report["archived_native_sessions"][0];
+        assert_eq!(row["status"], "exactly-one", "{report}");
+        assert_eq!(row["name"], "worker");
+        assert!(
+            row["session_fingerprint"]
+                .as_str()
+                .unwrap()
+                .starts_with("11111111…"),
+            "{row}"
+        );
+        assert!(
+            row["session_id"].is_null(),
+            "full id only under its flag: {row}"
+        );
+        assert!(!report.to_string().contains(session), "{report}");
+        assert!(!report.to_string().contains("token"), "{report}");
+        let full = manager
+            .archived_native_session_backfill(false, true)
+            .unwrap();
+        assert_eq!(full["archived_native_sessions"][0]["session_id"], session);
+        let applied = manager
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        assert_eq!(applied["applied"], 1, "{applied}");
+        let filled = agent::read_private_json(&archived_path).unwrap();
+        assert_eq!(filled["native_session"]["value"], session, "{filled}");
+        assert_eq!(filled["native_session"]["source"], "observed");
+        assert_eq!(filled["launch_spec"]["native_session"]["value"], session);
+    }
+
+    #[test]
+    fn archived_backfill_refuses_ambiguous_matches_under_apply() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let archive_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let archived_path = archive_dir.join("agent.json");
+        let mut document = agent::read_private_json(&archived_path).unwrap();
+        document["native_session"] = json!(null);
+        document["session_agent"] = json!(null);
+        document["session_value"] = json!(null);
+        if let Some(spec) = document["launch_spec"].as_object_mut() {
+            spec.insert("native_session".to_owned(), json!(null));
+        }
+        agent::atomic_json(&archived_path, &document).unwrap();
+        let sessions = fixture.root.join("codex-store/sessions/2026/01/01");
+        fs::create_dir_all(&sessions).unwrap();
+        for session in [
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+        ] {
+            fs::write(
+                sessions.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl")),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"cwd\":\"{}\"}}}}\n",
+                    fixture.root.display()
+                ),
+            )
+            .unwrap();
+        }
+        super::revive::pretend_codex_sessions_root(Some(fixture.root.join("codex-store/sessions")));
+        let before = fs::read(&archived_path).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        let row = &report["archived_native_sessions"][0];
+        assert_eq!(row["status"], "ambiguous", "{report}");
+        assert_eq!(report["applied"], 0);
+        assert_eq!(
+            fs::read(&archived_path).unwrap(),
+            before,
+            "ambiguous apply writes nothing"
+        );
+    }
+
+    fn codex_store_rollout(fixture: &Fixture, session: &str, timestamp: Option<&str>) {
+        let sessions = fixture.root.join("codex-store/sessions/2026/01/01");
+        fs::create_dir_all(&sessions).unwrap();
+        let stamp = timestamp
+            .map(|stamp| format!(",\"timestamp\":\"{stamp}\""))
+            .unwrap_or_default();
+        fs::write(
+            sessions.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl")),
+            format!(
+                "{{\"type\":\"session_meta\"{stamp},\"payload\":{{\"id\":\"{session}\",\"cwd\":\"{}\"{stamp}}}}}\n",
+                fixture.root.display()
+            ),
+        )
+        .unwrap();
+        super::revive::pretend_codex_sessions_root(Some(fixture.root.join("codex-store/sessions")));
+    }
+
+    #[test]
+    fn archived_backfill_refuses_a_later_generations_session() {
+        // Review case (#2731): sessionless gen1 "worker" must not receive
+        // gen2 "worker"'s later session, though the name matches.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let gen1_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let gen1_path = null_archived_session(&gen1_dir);
+        fixture.start(None);
+        codex_store_rollout(&fixture, "thread", None);
+        let before = fs::read(&gen1_path).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        let row = &report["archived_native_sessions"][0];
+        assert_eq!(row["status"], "none", "{report}");
+        assert_eq!(row["candidate_count"], 0, "{report}");
+        assert_eq!(report["applied"], 0);
+        assert_eq!(fs::read(&gen1_path).unwrap(), before);
+    }
+
+    #[test]
+    fn archived_backfill_refuses_a_session_claimed_by_two_rows() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let first = fixture.manager().stop("worker").unwrap();
+        let first_dir = PathBuf::from(first["archive"].as_str().unwrap());
+        let first_path = null_archived_session(&first_dir);
+        fixture.start(None);
+        let second = fixture.manager().stop("worker").unwrap();
+        let second_dir = PathBuf::from(second["archive"].as_str().unwrap());
+        let second_path = null_archived_session(&second_dir);
+        codex_store_rollout(&fixture, "11111111-1111-1111-1111-111111111111", None);
+        let first_before = fs::read(&first_path).unwrap();
+        let second_before = fs::read(&second_path).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        assert_eq!(report["applied"], 0, "{report}");
+        for row in report["archived_native_sessions"].as_array().unwrap() {
+            assert_eq!(row["status"], "ambiguous", "{report}");
+            assert_eq!(row["contested"], true, "{report}");
+            assert_eq!(row["applied"], false, "{report}");
+        }
+        assert_eq!(fs::read(&first_path).unwrap(), first_before);
+        assert_eq!(fs::read(&second_path).unwrap(), second_before);
+    }
+
+    #[test]
+    fn archived_backfill_refuses_a_session_started_after_the_lifetime() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let archive_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let archived_path = null_archived_session(&archive_dir);
+        let archived = agent::read_private_json(&archived_path).unwrap();
+        let created = archived["created_at"].as_f64().unwrap();
+        // The lifetime ended five seconds after creation; the store session
+        // started far later, so it cannot be this generation's.
+        agent::atomic_json(
+            &archive_dir.join("output.json"),
+            &json!({"text": "", "captured_at": created + 5.0, "pane_id": "owned"}),
+        )
+        .unwrap();
+        let stamp = chrono::DateTime::from_timestamp((created as i64) + 100_000, 0)
+            .unwrap()
+            .to_rfc3339();
+        codex_store_rollout(
+            &fixture,
+            "11111111-1111-1111-1111-111111111111",
+            Some(&stamp),
+        );
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        let row = &report["archived_native_sessions"][0];
+        assert_eq!(row["status"], "none", "{report}");
+        assert_eq!(report["applied"], 0);
+    }
+
+    #[test]
+    fn archived_backfill_refuses_a_headless_session_bound_elsewhere() {
+        // The deterministic headless fill takes the same bound filter: a
+        // session a live generation binds is never mirrored into an archive.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let archive_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let archived_path = archive_dir.join("agent.json");
+        let mut document = agent::read_private_json(&archived_path).unwrap();
+        null_session_fields(&mut document);
+        document["adapter"] = json!("harness-wrapper");
+        document["headless"] = json!({
+            "schema": "agentctl-headless/v1",
+            "harness": "codex",
+            "session": "11111111-1111-1111-1111-111111111111",
+        });
+        agent::atomic_json(&archived_path, &document).unwrap();
+        fixture.start(None);
+        let live_path = fixture.root.join("registry/agents/worker/agent.json");
+        let mut live = agent::read_private_json(&live_path).unwrap();
+        live["native_session"] = json!({
+            "schema": "agentctl-native-session/v1",
+            "agent": "codex",
+            "value": "11111111-1111-1111-1111-111111111111",
+            "source": "observed",
+        });
+        live["session_agent"] = json!("codex");
+        live["session_value"] = json!("11111111-1111-1111-1111-111111111111");
+        agent::atomic_json(&live_path, &live).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        let row = &report["archived_native_sessions"][0];
+        assert_eq!(row["status"], "none", "{report}");
+        assert_eq!(row["candidate_count"], 0, "{report}");
+        assert_eq!(report["applied"], 0);
+    }
+
+    #[test]
+    fn asserted_spec_session_keeps_its_source_at_stop() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.native_session = None;
+        record.session_agent = None;
+        record.session_value = None;
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["native_session"] =
+                json!({"agent": "codex", "value": "asserted-session", "source": "asserted"});
+        }
+        let warning = manager.last_chance_native_session(&mut record, None);
+        assert!(warning.is_none(), "{warning:?}");
+        let native = record.native_session.unwrap();
+        assert_eq!(native.value, "asserted-session");
+        assert_eq!(native.source, "asserted");
+        assert!(record.session_value.is_none());
+    }
+
+    #[test]
+    fn headless_mirror_fills_the_uniform_native_field() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.native_session = None;
+        record.session_agent = None;
+        record.session_value = None;
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["native_session"] = json!(null);
+        }
+        record.extra.insert(
+            "headless".to_owned(),
+            json!({"schema": "agentctl-headless/v1", "harness": "claude", "session": "11111111-1111-1111-1111-111111111111"}),
+        );
+        // A headless record's adapter is the wrapper's, not the pane's.
+        record.adapter = "harness-wrapper".to_owned();
+        let warning = manager.last_chance_native_session(&mut record, None);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(
+            record
+                .native_session
+                .as_ref()
+                .map(|native| native.value.as_str()),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
+    }
+
+    #[test]
+    fn headless_session_is_in_the_one_census_by_field() {
+        // #2731 on #1603: the wrapper session is the landed census's
+        // last selector, so ownership, disagreement and provider-aware
+        // clearing name it; an interactive revive never selects it.
+        let x = "11111111-1111-1111-1111-111111111111";
+        let y = "22222222-2222-2222-2222-222222222222";
+        let z = "33333333-3333-3333-3333-333333333333";
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let mut record = fixture.manager().load("worker").unwrap();
+        record.native_session = None;
+        record.session_agent = None;
+        record.session_value = None;
+        record.resume = None;
+        record.goal_session_id = None;
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["native_session"] = Value::Null;
+        }
+        record.extra.insert(
+            "headless".to_owned(),
+            json!({"schema": "agentctl-headless/v1", "harness": "codex", "session": x}),
+        );
+        // A stray key on an interactive adapter counts for nothing.
+        assert!(record.recorded_session_selectors().is_empty());
+        record.adapter = "harness-wrapper".to_owned();
+        record.mode = "headless".to_owned();
+        record.backend = "none".to_owned();
+        assert_eq!(
+            record.recorded_session_selectors(),
+            [("headless.session", x)]
+        );
+        assert_eq!(record.recorded_session_values(), [x]);
+        assert!(super::ManagedAgents::<Fake>::record_binds_session(
+            &record, "codex", x
+        ));
+        assert!(!super::ManagedAgents::<Fake>::record_binds_session(
+            &record, "claude", x
+        ));
+        record.goal_session_id = Some(y.to_owned());
+        let refused = super::revive::refuse_recorded_session_disagreement(&record, "revive")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("headless.session {x:?}")),
+            "{refused}"
+        );
+        assert!(
+            refused.contains(&format!("goal_session_id {y:?}")),
+            "{refused}"
+        );
+        // Another provider's same string is not this clearing's to
+        // erase, and an unrelated selector stays.
+        record.native_session = Some(NativeSession::new("codex", z, "observed"));
+        record.clear_session_selectors_naming("claude", x);
+        assert!(record
+            .recorded_session_selectors()
+            .contains(&("headless.session", x)));
+        record.clear_session_selectors_naming("codex", x);
+        assert_eq!(
+            record.recorded_session_selectors(),
+            [("native_session", z), ("goal_session_id", y)]
+        );
+    }
+
+    #[test]
+    fn cloud_restart_refuses_a_goal_only_or_disagreeing_census() {
+        // #2731 on #1603: the census guard runs before any endpoint
+        // or halt, and no relaunch selects a goal pin alone.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.native_session = None;
+        record.session_agent = None;
+        record.session_value = None;
+        record.resume = None;
+        record.goal_session_id = Some("goal-session".to_owned());
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["native_session"] = Value::Null;
+        }
+        manager.save(&record).unwrap();
+        let refused = manager.restart_cloud("worker").unwrap_err().to_string();
+        assert!(refused.contains("goal_session_id"), "{refused}");
+        assert!(refused.contains("no agentcloud session"), "{refused}");
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["native_session"] =
+                json!({"agent": "codex", "value": "spec-session", "source": "observed"});
+        }
+        manager.save(&record).unwrap();
+        let refused = manager.restart_cloud("worker").unwrap_err().to_string();
+        assert!(refused.contains("recorded sessions disagree"), "{refused}");
+        assert!(refused.contains("launch_spec.native_session"), "{refused}");
+    }
+
+    fn backfill_row<'a>(report: &'a Value, name: &str) -> &'a Value {
+        report["archived_native_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} row in {report}"))
+    }
+
+    fn clone_archive(
+        fixture: &Fixture,
+        source: &Path,
+        name: &str,
+        token: &str,
+        mutate: impl FnOnce(&mut Value),
+    ) -> PathBuf {
+        let mut document = agent::read_private_json(&source.join("agent.json")).unwrap();
+        document["name"] = json!(name);
+        document["token"] = json!(token);
+        mutate(&mut document);
+        let directory = fixture
+            .root
+            .join(format!("registry/archive/{name}-{token}"));
+        fs::create_dir_all(&directory).unwrap();
+        agent::atomic_json(&directory.join("agent.json"), &document).unwrap();
+        directory
+    }
+
+    fn held_codex_rollout(fixture: &Fixture, session: &str) -> PathBuf {
+        let dir = fixture.root.join("codex-home/sessions/2026/01/01");
+        fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl"));
+        fs::write(
+            &rollout,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"cwd\":\"{}\"}}}}\n",
+                fixture.root.display()
+            ),
+        )
+        .unwrap();
+        rollout
+    }
+
+    #[test]
+    fn agy_stop_captures_a_held_session_and_warns_through_slot_retirement() {
+        let start_agy = |fixture: &Fixture| {
+            fixture
+                .client
+                .report_session
+                .store(false, Ordering::Relaxed);
+            fixture
+                .manager()
+                .start(
+                    "worker",
+                    &fixture.root,
+                    StartOptions {
+                        workspace_id: Some("workspace".to_owned()),
+                        harness: "agy".to_owned(),
+                        harness_args: vec!["--dangerously-skip-permissions".to_owned()],
+                        ..StartOptions::default()
+                    },
+                )
+                .unwrap();
+        };
+        let fixture = Fixture::new();
+        start_agy(&fixture);
+        let session = "11111111-1111-1111-1111-111111111111";
+        super::revive::pretend_held_files(Some(vec![fixture.root.join(format!(
+            ".gemini/antigravity-cli/conversations/{session}.db"
+        ))]));
+        let stopped = fixture.manager().stop("worker").unwrap();
+        super::revive::pretend_held_files(None);
+        assert!(stopped["native_session_warning"].is_null(), "{stopped}");
+        let archived = archived_document(&stopped);
+        assert_eq!(archived["native_session"]["value"], session, "{archived}");
+        assert_eq!(
+            archived["launch_spec"]["native_session"]["value"], session,
+            "{archived}"
+        );
+
+        // No held session: the warning is in the result before the
+        // slot is removed, so slot retirement cannot drop it.
+        let fixture = Fixture::new();
+        start_agy(&fixture);
+        let bin = fixture.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("wrkslots");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"slot\":\"slot-a\",\"generation\":1,\"removable\":true,\"blockers\":[]}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.slot = Some("slot-a".to_owned());
+        record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+        manager.save(&record).unwrap();
+        super::revive::pretend_held_files(Some(Vec::new()));
+        let stopped = manager.stop("worker").unwrap();
+        super::revive::pretend_held_files(None);
+        assert!(
+            stopped["native_session_warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("unknown")),
+            "{stopped}"
+        );
+        assert_eq!(stopped["slot_removal"]["removed"], true, "{stopped}");
+        assert!(archived_document(&stopped)["native_session"].is_null());
+    }
+
+    #[test]
+    fn archived_backfill_scans_past_the_manifest_cap() {
+        // More than 512 newer store files must hide neither an old
+        // match nor the second candidate that makes it ambiguous.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let archive_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let archived_path = null_archived_session(&archive_dir);
+        let created = agent::read_private_json(&archived_path).unwrap()["created_at"]
+            .as_f64()
+            .unwrap();
+        let stamp = chrono::DateTime::from_timestamp(created as i64, 0)
+            .unwrap()
+            .to_rfc3339();
+        let sessions = fixture.root.join("codex-store/sessions/2026/01/01");
+        for session in [
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+        ] {
+            codex_store_rollout(&fixture, session, Some(&stamp));
+            let path = sessions.join(format!("rollout-2026-01-01T00-00-00-{session}.jsonl"));
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs_f64(created - 10_000.0))
+                .unwrap();
+        }
+        for index in 0..520 {
+            let path = sessions.join(format!("rollout-2026-01-01T00-00-00-filler{index}.jsonl"));
+            fs::write(
+                &path,
+                format!(
+                    "{{\"type\":\"session_meta\",\"timestamp\":\"{stamp}\",\"payload\":{{\"id\":\"filler-{index}\",\"cwd\":\"/other\",\"timestamp\":\"{stamp}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs_f64(created + 10_000.0))
+                .unwrap();
+        }
+        let before = fs::read(&archived_path).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        let row = backfill_row(&report, "worker");
+        assert_eq!(row["candidate_count"], 2, "{report}");
+        assert_eq!(row["status"], "ambiguous", "{report}");
+        assert_eq!(report["applied"], 0);
+        assert_eq!(fs::read(&archived_path).unwrap(), before);
+    }
+
+    #[test]
+    fn archived_backfill_refuses_a_pending_revive_claim() {
+        // The staged revive generation binds the session, though no
+        // live or archived record does: store and headless-mirror
+        // rows both refuse it.
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, Ordering::Relaxed);
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let gen1_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let gen1_path = null_archived_session(&gen1_dir);
+        let session = "11111111-1111-1111-1111-111111111111";
+        let headless_dir = clone_archive(&fixture, &gen1_dir, "headless", "headless-token", |d| {
+            d["adapter"] = json!("harness-wrapper");
+            d["headless"] = json!({
+                "schema": "agentctl-headless/v1", "harness": "codex", "session": session
+            });
+        });
+        fixture.start(None);
+        let old = fixture.manager().load("worker").unwrap();
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert(old.pane_id.clone().unwrap());
+        fixture.client.started.store(false, Ordering::Relaxed);
+        super::revive::fail_once("launching");
+        assert!(fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), Duration::from_secs(1))
+            .is_err());
+        let candidate_path = fixture
+            .root
+            .join("registry/.revives")
+            .join(&old.token)
+            .join("new/agent.json");
+        let mut candidate = agent::read_private_json(&candidate_path).unwrap();
+        candidate["native_session"] = json!({
+            "schema": "agentctl-native-session/v1", "agent": "codex",
+            "value": session, "source": "observed"
+        });
+        candidate["session_agent"] = json!("codex");
+        candidate["session_value"] = json!(session);
+        candidate["resume"] = json!(null);
+        candidate["goal_session_id"] = json!(null);
+        if let Some(spec) = candidate["launch_spec"].as_object_mut() {
+            spec.insert(
+                "native_session".to_owned(),
+                json!({"agent": "codex", "value": session, "source": "observed"}),
+            );
+        }
+        agent::atomic_json(&candidate_path, &candidate).unwrap();
+        codex_store_rollout(&fixture, session, None);
+        let before = fs::read(&gen1_path).unwrap();
+        let headless_before = fs::read(headless_dir.join("agent.json")).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        for name in ["worker", "headless"] {
+            let row = backfill_row(&report, name);
+            assert_eq!(row["status"], "none", "{report}");
+            assert_eq!(row["candidate_count"], 0, "{report}");
+        }
+        assert_eq!(report["applied"], 0, "{report}");
+        assert_eq!(fs::read(&gen1_path).unwrap(), before);
+        assert_eq!(
+            fs::read(headless_dir.join("agent.json")).unwrap(),
+            headless_before
+        );
+    }
+
+    #[test]
+    fn exact_byte_retirements_capture_nothing_and_stale_is_report_only() {
+        let session = "11111111-1111-1111-1111-111111111111";
+        // Dead native: held evidence exists, but the pinned bytes win.
+        // The later explicit back-fill may still repair the archive.
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        null_recorded_session(&fixture);
+        fixture.client.started.store(false, Ordering::Relaxed);
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        fixture
+            .client
+            .agent_get_missing
+            .store(true, Ordering::Relaxed);
+        let rollout = held_codex_rollout(&fixture, session);
+        super::revive::pretend_held_files(Some(vec![rollout]));
+        let record = fixture.manager().load("worker").unwrap();
+        let raw = fs::read(fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+        let stopped = fixture
+            .manager()
+            .stop_with_options(
+                "worker",
+                StopOptions {
+                    expected_token: Some(record.token.clone()),
+                    expected_record_sha256: Some(format!("{:x}", Sha256::digest(&raw))),
+                    retire_dead_native: true,
+                    keep_slot: true,
+                    ..StopOptions::default()
+                },
+            )
+            .unwrap();
+        super::revive::pretend_held_files(None);
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        assert_eq!(fs::read(archive.join("agent.json")).unwrap(), raw);
+        assert!(stopped["native_session_warning"].is_null(), "{stopped}");
+        codex_store_rollout(&fixture, session, None);
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        assert_eq!(report["applied"], 1, "{report}");
+        assert_eq!(
+            agent::read_private_json(&archive.join("agent.json")).unwrap()["native_session"]
+                ["value"],
+            session
+        );
+
+        // Dead adoption: the same exact bytes, with held evidence present.
+        let fixture = Fixture::new();
+        fixture.adopt();
+        null_named_session(&fixture, "foreign");
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert("owned".to_owned());
+        super::revive::pretend_held_files(Some(vec![held_codex_rollout(&fixture, session)]));
+        let record = fixture.manager().load("foreign").unwrap();
+        let raw = fs::read(fixture.root.join("registry/agents/foreign/agent.json")).unwrap();
+        let stopped = fixture
+            .manager()
+            .stop_with_options(
+                "foreign",
+                StopOptions {
+                    expected_token: Some(record.token.clone()),
+                    expected_record_sha256: Some(format!("{:x}", Sha256::digest(&raw))),
+                    retire_dead_adoption: true,
+                    ..StopOptions::default()
+                },
+            )
+            .unwrap();
+        super::revive::pretend_held_files(None);
+        assert_eq!(
+            fs::read(PathBuf::from(stopped["archive"].as_str().unwrap()).join("agent.json"))
+                .unwrap(),
+            raw
+        );
+        assert!(stopped["native_session_warning"].is_null(), "{stopped}");
+
+        // Stale registration: exact bytes at retirement, and the
+        // back-fill row is report-only so a retry still finds them.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        null_recorded_session(&fixture);
+        let record = fixture.manager().load("worker").unwrap();
+        let raw = fs::read(fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+        let options = RetireStaleOptions {
+            expected_token: record.token.clone(),
+            expected_record_sha256: format!("{:x}", Sha256::digest(&raw)),
+            expected_revive_sha256: None,
+            replacement_pane: None,
+            replacement_session: None,
+            dry_run: false,
+        };
+        fixture.client.panes.lock().unwrap().clear();
+        super::revive::pretend_held_files(Some(vec![held_codex_rollout(&fixture, session)]));
+        let retired = fixture
+            .manager()
+            .retire_stale_registration("worker", &options)
+            .unwrap();
+        super::revive::pretend_held_files(None);
+        let archive = PathBuf::from(retired["archive"].as_str().unwrap());
+        assert_eq!(fs::read(archive.join("agent.json")).unwrap(), raw);
+        codex_store_rollout(&fixture, session, None);
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        let row = backfill_row(&report, "worker");
+        assert_eq!(row["status"], "exactly-one", "{report}");
+        assert_eq!(row["appliable"], false, "{report}");
+        assert_eq!(row["not_appliable_reason"], "stale-registration");
+        assert_eq!(report["applied"], 0, "{report}");
+        assert_eq!(fs::read(archive.join("agent.json")).unwrap(), raw);
+        assert_eq!(
+            fixture
+                .manager()
+                .retire_stale_registration("worker", &options)
+                .unwrap()["already_archived"],
+            true
+        );
+    }
+
+    #[test]
+    fn unknown_and_turn_runner_rows_get_no_inferred_apply() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let manager = fixture.manager();
+        let mut probe = manager.load("worker").unwrap();
+        probe.native_session = None;
+        probe.harness = "unknown".to_owned();
+        assert!(manager
+            .last_chance_native_session(&mut probe, None)
+            .is_none());
+        probe.harness = "codex".to_owned();
+        probe.adapter = "turn-runner".to_owned();
+        assert!(manager
+            .last_chance_native_session(&mut probe, None)
+            .is_none());
+        let stopped = manager.stop("worker").unwrap();
+        let archive_dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let archived_path = null_archived_session(&archive_dir);
+        let mut document = agent::read_private_json(&archived_path).unwrap();
+        document["adapter"] = json!("turn-runner");
+        agent::atomic_json(&archived_path, &document).unwrap();
+        let unknown_dir = clone_archive(&fixture, &archive_dir, "unknown", "unknown-token", |d| {
+            d["adapter"] = json!("herdr-foreign");
+            d["harness"] = json!("unknown");
+        });
+        let recorded_dir =
+            clone_archive(&fixture, &archive_dir, "recorded", "recorded-token", |d| {
+                d["native_session"] = json!({
+                    "schema": "agentctl-native-session/v1", "agent": "codex",
+                    "value": "already-recorded", "source": "observed"
+                });
+            });
+        codex_store_rollout(&fixture, "11111111-1111-1111-1111-111111111111", None);
+        let before = fs::read(&archived_path).unwrap();
+        let recorded_before = fs::read(recorded_dir.join("agent.json")).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        let turn = backfill_row(&report, "worker");
+        assert_eq!(turn["status"], "exactly-one", "{report}");
+        assert_eq!(turn["appliable"], false, "{report}");
+        assert_eq!(turn["not_appliable_reason"], "turn-runner");
+        let unknown = backfill_row(&report, "unknown");
+        assert_eq!(unknown["status"], "none", "{report}");
+        assert_eq!(unknown["candidate_count"], 0, "{report}");
+        assert_eq!(report["applied"], 0, "{report}");
+        assert_eq!(fs::read(&archived_path).unwrap(), before);
+        assert_eq!(
+            fs::read(recorded_dir.join("agent.json")).unwrap(),
+            recorded_before
+        );
+        assert!(
+            agent::read_private_json(&unknown_dir.join("agent.json")).unwrap()["native_session"]
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn goal_only_backfill_and_live_wrapper_claim() {
+        let x = "11111111-1111-1111-1111-111111111111";
+        let y = "22222222-2222-2222-2222-222222222222";
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let path = null_archived_session(&dir);
+        let mut document = agent::read_private_json(&path).unwrap();
+        document["goal_session_id"] = json!(x);
+        agent::atomic_json(&path, &document).unwrap();
+        codex_store_rollout(&fixture, y, None);
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        assert_eq!(report["applied"], 1, "{report}");
+        let filled = agent::read_private_json(&path).unwrap();
+        assert_eq!(filled["native_session"]["value"], x, "{filled}");
+        assert_eq!(filled["native_session"]["source"], "asserted");
+        assert!(filled["session_value"].is_null(), "{filled}");
+
+        // A live wrapper's headless.session binds, though no native
+        // field names it yet: an archived lane cannot take it.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let stopped = fixture.manager().stop("worker").unwrap();
+        let dir = PathBuf::from(stopped["archive"].as_str().unwrap());
+        null_archived_session(&dir);
+        let mut live = agent::read_private_json(&dir.join("agent.json")).unwrap();
+        live["name"] = json!("wrapper");
+        live["token"] = json!("wrapper-token");
+        live["adapter"] = json!("harness-wrapper");
+        live["mode"] = json!("headless");
+        live["backend"] = json!("none");
+        live["lifecycle"] = json!("running");
+        live["headless"] = json!({
+            "schema": "agentctl-headless/v1", "harness": "codex", "session": x
+        });
+        let wrapper = fixture.root.join("registry/agents/wrapper");
+        fs::create_dir_all(&wrapper).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        agent::atomic_json(&wrapper.join("agent.json"), &live).unwrap();
+        codex_store_rollout(&fixture, x, None);
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        assert_eq!(
+            backfill_row(&report, "worker")["status"],
+            "none",
+            "{report}"
+        );
+        assert_eq!(report["applied"], 0);
+    }
+
+    #[test]
+    fn stop_record_forms_conflicts_and_duplicate_clearing() {
+        let x = "11111111-1111-1111-1111-111111111111";
+        let y = "22222222-2222-2222-2222-222222222222";
+        let z = "33333333-3333-3333-3333-333333333333";
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let path = null_recorded_session(&fixture);
+        let mut document = agent::read_private_json(&path).unwrap();
+        document["resume"] = json!(x);
+        agent::atomic_json(&path, &document).unwrap();
+        // The pane reports "thread": a warning, never both sessions.
+        let stopped = fixture.manager().stop("worker").unwrap();
+        assert!(
+            stopped["native_session_warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("different native conversation")),
+            "{stopped}"
+        );
+        let archived = archived_document(&stopped);
+        assert!(archived["native_session"].is_null(), "{archived}");
+        assert_eq!(archived["resume"], x);
+
+        fixture.start(None);
+        null_recorded_session(&fixture);
+        let manager = fixture.manager();
+        let base = manager.load("worker").unwrap();
+        for (form, source) in [
+            ("pair", "observed"),
+            ("resume", "asserted"),
+            ("goal", "asserted"),
+        ] {
+            let mut record = base.clone();
+            match form {
+                "pair" => {
+                    record.session_agent = Some("codex".to_owned());
+                    record.session_value = Some(y.to_owned());
+                }
+                "resume" => record.resume = Some(y.to_owned()),
+                _ => record.goal_session_id = Some(y.to_owned()),
+            }
+            assert!(manager
+                .last_chance_native_session(&mut record, None)
+                .is_none());
+            let native = record.native_session.unwrap();
+            assert_eq!((native.value.as_str(), native.source.as_str()), (y, source));
+        }
+
+        // A spec-only archived owner binds, and every copy clears.
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        clone_archive(&fixture, &archive, "owner", "owner-token", |d| {
+            null_session_fields(d);
+            d["launch_spec"]["native_session"] =
+                json!({"agent": "codex", "value": z, "source": "observed"});
+        });
+        let mut record = base.clone();
+        record.session_agent = Some("codex".to_owned());
+        record.session_value = Some(z.to_owned());
+        record.resume = Some(z.to_owned());
+        record.goal_session_id = Some(z.to_owned());
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["native_session"] = json!({"agent": "codex", "value": z, "source": "observed"});
+        }
+        let warning = manager
+            .last_chance_native_session(&mut record, None)
+            .unwrap();
+        assert!(warning.contains("already bound"), "{warning}");
+        assert!(record.native_session.is_none() && record.session_value.is_none());
+        assert!(record.resume.is_none() && record.goal_session_id.is_none());
+        assert!(record.launch_spec.unwrap()["native_session"].is_null());
+
+        // An unreadable live record, then an unreadable journal, each
+        // refuse only the new fill or capture rather than owning
+        // nothing: forms present before it stay, so the archive still
+        // binds its own session.
+        let broken = fixture.root.join("registry/agents/broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+        agent::atomic_json(&broken.join("agent.json"), &json!({"name": "broken"})).unwrap();
+        let mut record = base.clone();
+        record.session_agent = Some("codex".to_owned());
+        record.session_value = Some(y.to_owned());
+        record.resume = Some(y.to_owned());
+        record.goal_session_id = Some(y.to_owned());
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["native_session"] = json!({"agent": "codex", "value": y, "source": "observed"});
+        }
+        let before = record.clone();
+        let warning = manager
+            .last_chance_native_session(&mut record, None)
+            .unwrap();
+        assert!(warning.contains("cannot be read"), "{warning}");
+        assert!(warning.contains("recorded session was kept"), "{warning}");
+        assert_eq!(record, before);
+        // A sessionless capture is refused whole, with the unknown note.
+        super::revive::pretend_held_files(Some(vec![held_codex_rollout(&fixture, y)]));
+        let mut record = base.clone();
+        let warning = manager
+            .last_chance_native_session(&mut record, None)
+            .unwrap();
+        super::revive::pretend_held_files(None);
+        assert!(warning.contains("cannot be read"), "{warning}");
+        assert!(record.native_session.is_none() && record.session_value.is_none());
+        assert!(record.launch_spec.unwrap()["native_session"].is_null());
+        assert!(record
+            .extra
+            .contains_key(super::revive::NATIVE_SESSION_UNKNOWN));
+        fs::remove_dir_all(&broken).unwrap();
+        let revives = fixture.root.join("registry/.revives");
+        fs::create_dir_all(&revives).unwrap();
+        fs::set_permissions(&revives, fs::Permissions::from_mode(0o700)).unwrap();
+        agent::atomic_json(&revives.join("bad.json"), &json!({})).unwrap();
+        let mut record = base;
+        record.adapter = "harness-wrapper".to_owned();
+        record.mode = "headless".to_owned();
+        record.backend = "none".to_owned();
+        record.extra.insert(
+            "headless".to_owned(),
+            json!({"schema": "agentctl-headless/v1", "harness": "codex", "session": y}),
+        );
+        let before = record.clone();
+        let warning = manager
+            .last_chance_native_session(&mut record, None)
+            .unwrap();
+        assert!(warning.contains("cannot be read"), "{warning}");
+        assert_eq!(record, before);
+    }
+
+    #[test]
+    fn pending_old_generation_is_report_only() {
+        let x = "11111111-1111-1111-1111-111111111111";
+        let y = "22222222-2222-2222-2222-222222222222";
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, Ordering::Relaxed);
+        fixture.start(None);
+        null_recorded_session(&fixture);
+        let old = fixture.manager().load("worker").unwrap();
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert(old.pane_id.clone().unwrap());
+        fixture.client.started.store(false, Ordering::Relaxed);
+        // Discovery names x for the staged generation; the old row
+        // itself stays sessionless under its journal digest.
+        codex_store_rollout(&fixture, x, None);
+        super::revive::fail_once("archived");
+        assert!(fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), Duration::from_secs(1))
+            .is_err());
+        codex_store_rollout(&fixture, y, None);
+        let archive = fixture
+            .root
+            .join(format!("registry/archive/worker-{}", old.token));
+        let before = fs::read(archive.join("agent.json")).unwrap();
+        let report = fixture
+            .manager()
+            .archived_native_session_backfill(true, false)
+            .unwrap();
+        super::revive::pretend_codex_sessions_root(None);
+        let row = backfill_row(&report, "worker");
+        assert_eq!(row["status"], "exactly-one", "{report}");
+        assert_eq!(row["appliable"], false, "{report}");
+        assert_eq!(row["not_appliable_reason"], "pending-revive");
+        assert_eq!(report["applied"], 0);
+        assert_eq!(fs::read(archive.join("agent.json")).unwrap(), before);
+        assert!(fixture
+            .manager()
+            .archived_native_session_backfill(false, false)
+            .is_ok());
     }
 
     #[test]

@@ -17,10 +17,25 @@ thread_local! {
     /// The Muse data root a test pretends the runtime writes under (#948).
     pub(super) static MUSE_STORE_ROOT: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
+    /// The Codex sessions directory a test pretends the runtime writes under (#2731).
+    pub(super) static CODEX_SESSIONS_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Where a record says why its native conversation is unknown (#916 muse-native-session-id).
 pub(super) const NATIVE_SESSION_UNKNOWN: &str = "native_session_unknown";
+
+/// Pretend the files an agent's processes hold open (#2731 stop-capture tests).
+#[cfg(test)]
+pub(super) fn pretend_held_files(files: Option<Vec<PathBuf>>) {
+    HELD_FILES.with(|cell| *cell.borrow_mut() = files);
+}
+
+/// Pretend the Codex sessions directory (#2731 back-fill tests).
+#[cfg(test)]
+pub(super) fn pretend_codex_sessions_root(root: Option<PathBuf>) {
+    CODEX_SESSIONS_ROOT.with(|cell| *cell.borrow_mut() = root);
+}
 
 /// The files the pinned process of `record`, and its descendants, hold open: none when the
 /// record pins no process or the process is no longer the one pinned.
@@ -396,15 +411,24 @@ fn muse_held_ids(record: &AgentRecord, held: &[PathBuf]) -> Vec<String> {
 }
 
 pub(super) fn capture_held_session(record: &mut AgentRecord) -> Option<String> {
+    // A runtime opens its session within a second or so of starting; a just-started one is
+    // given a few seconds to (tests pretend, so they never wait).
+    capture_held_session_tries(record, if cfg!(test) { 1 } else { 6 })
+}
+
+/// One immediate held-file look, with no waiting (#2731 stop-time capture): the harness
+/// has had its whole life to open its session, so a stop never sleeps for one.
+pub(super) fn capture_held_session_immediate(record: &mut AgentRecord) -> Option<String> {
+    capture_held_session_tries(record, 1)
+}
+
+fn capture_held_session_tries(record: &mut AgentRecord, tries: usize) -> Option<String> {
     if record.native_session.is_some()
         || !matches!(record.harness.as_str(), "muse" | "codex" | "agy")
     {
         return None;
     }
     let adapter = crate::harness::adapter(&record.harness)?;
-    // A runtime opens its session within a second or so of starting; a just-started one is
-    // given a few seconds to (tests pretend, so they never wait).
-    let tries = if cfg!(test) { 1 } else { 6 };
     let mut ids = Vec::new();
     for attempt in 0..tries {
         if attempt > 0 {
@@ -434,6 +458,12 @@ pub(super) fn capture_held_session(record: &mut AgentRecord) -> Option<String> {
     match ids.as_slice() {
         [] => None,
         [id] => {
+            // #2731: fill the top level and a still-null launch spec,
+            // but never the observed pair. That pair is the pane's
+            // routing anchor, and a held file does not prove the pane
+            // reports this session; pinning it here breaks a live
+            // start whose pane reports none. Stop capture fills the
+            // pair only as the record is archived.
             let native = NativeSession::new(&record.harness, id, "observed");
             // Every recorded selector binds (#1603
             // agentctl-orphaned-harness), and `valid_for` counts only
@@ -443,6 +473,7 @@ pub(super) fn capture_held_session(record: &mut AgentRecord) -> Option<String> {
             if native.valid_for(record) && record.differing_session_selectors(id).is_empty() {
                 record.native_session = Some(native);
                 record.extra.remove(NATIVE_SESSION_UNKNOWN);
+                record.sync_launch_spec_native_session();
             }
             None
         }
@@ -665,6 +696,7 @@ fn claude_candidate(
         id: transcript.session,
         cwd,
         last_activity: Some(transcript.modified),
+        started_at: head_timestamp(&head).or_else(|| file_birth(&transcript.path)),
         first_prompt: claude_first_prompt(&head),
     })
 }
@@ -673,13 +705,21 @@ fn claude_candidate(
 /// first, scanning at most [`MAX_MANIFEST_CANDIDATE_FILES_SCANNED`] transcripts:
 /// the report-only enumeration behind the manifest's candidates.
 fn claude_candidates_in(roots: &[PathBuf], record: &AgentRecord) -> Vec<SessionCandidate> {
+    claude_candidates_limited(roots, record, MAX_MANIFEST_CANDIDATE_FILES_SCANNED)
+}
+
+fn claude_candidates_limited(
+    roots: &[PathBuf],
+    record: &AgentRecord,
+    max_files: usize,
+) -> Vec<SessionCandidate> {
     if record.harness != "claude" {
         return Vec::new();
     }
     let record_key = cwd_key(&record.cwd);
     crate::harness::claude::project_transcripts(roots, Path::new(&record.cwd), &valid_metadata_text)
         .into_iter()
-        .take(MAX_MANIFEST_CANDIDATE_FILES_SCANNED)
+        .take(max_files)
         .filter_map(|transcript| claude_candidate(transcript, &record_key))
         .collect()
 }
@@ -718,6 +758,20 @@ pub(super) fn discover_claude_session(roots: &[PathBuf], record: &AgentRecord) -
     }
 }
 
+/// The Codex sessions directory: `$CODEX_HOME/sessions`, else `~/.codex/sessions`.
+/// Tests use only the root they pretend, never the host's own Codex home.
+fn codex_sessions_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return CODEX_SESSIONS_ROOT.with(|root| root.borrow().clone());
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| crate::harness::home().map(|h| h.join(".codex")))?;
+        Some(home.join("sessions"))
+    }
+}
+
 /// Discover a Codex session for `record` (#741): `rollout-*-<thread>.jsonl` under
 /// `$CODEX_HOME/sessions` (default `~/.codex/sessions`) whose head names the record's cwd.
 /// Several matches are `Many`, never the newest (#2124).
@@ -725,21 +779,229 @@ pub(super) fn discover_codex_session(record: &AgentRecord) -> SessionDiscovery {
     if record.harness != "codex" {
         return SessionDiscovery::None;
     }
-    // Tests never scan the host's own Codex home.
-    #[cfg(test)]
-    {
-        SessionDiscovery::None
+    let Some(sessions) = codex_sessions_dir() else {
+        return SessionDiscovery::None;
+    };
+    discover_codex_in(&sessions, record)
+}
+
+/// Seconds before a record's creation a store session may start and still be its own
+/// (#2731 back-fill): a session cannot precede the lane that owns it, beyond clock skew.
+const ARCHIVED_SESSION_EARLIEST_SECS: f64 = 300.0;
+
+/// An ISO-8601 store timestamp as unix seconds, when it parses.
+fn store_timestamp_seconds(text: &str) -> Option<f64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|parsed| parsed.timestamp() as f64 + f64::from(parsed.timestamp_subsec_micros()) / 1e6)
+}
+
+/// The first `timestamp` a journal/transcript head names, as a time (#2731):
+/// a top-level or nested RFC 3339 string, or a numeric epoch, in the head's
+/// first JSON records (nested `record_json` frames included).
+fn head_timestamp(head: &str) -> Option<std::time::SystemTime> {
+    fn search(value: &Value) -> Option<f64> {
+        match value {
+            Value::Object(map) => {
+                for key in ["timestamp", "ts"] {
+                    match map.get(key) {
+                        Some(Value::String(text)) => {
+                            if let Some(seconds) = store_timestamp_seconds(text) {
+                                return Some(seconds);
+                            }
+                        }
+                        Some(Value::Number(number)) => {
+                            if let Some(seconds) = number.as_f64() {
+                                // Epoch seconds, or milliseconds for a plausible range.
+                                let seconds = if seconds > 1e11 {
+                                    seconds / 1000.0
+                                } else {
+                                    seconds
+                                };
+                                if (1e9..4e9).contains(&seconds) {
+                                    return Some(seconds);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (key, item) in map {
+                    if key == "record_json" {
+                        if let Some(found) = item
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                            .and_then(|inner| search(&inner))
+                        {
+                            return Some(found);
+                        }
+                    }
+                    if let Some(found) = search(item) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Value::Array(items) => items.iter().find_map(search),
+            _ => None,
+        }
     }
-    #[cfg(not(test))]
-    {
-        let Some(home) = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| crate::harness::home().map(|h| h.join(".codex")))
-        else {
-            return SessionDiscovery::None;
+    head.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|value| search(&value))
+        .map(|seconds| std::time::UNIX_EPOCH + Duration::from_secs_f64(seconds.max(0.0)))
+}
+
+/// A file's birth time, when the filesystem reports one (#2731 start evidence).
+fn file_birth(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.created()).ok()
+}
+
+/// When one Codex rollout started: its session-meta timestamp, else its file activity.
+fn codex_started_at(head: &str, activity: std::time::SystemTime) -> std::time::SystemTime {
+    let started = head
+        .lines()
+        .next()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|first| {
+            ["/payload/timestamp", "/timestamp"]
+                .iter()
+                .find_map(|pointer| {
+                    first
+                        .pointer(pointer)
+                        .and_then(Value::as_str)
+                        .and_then(store_timestamp_seconds)
+                })
+        });
+    match started {
+        Some(seconds) => std::time::UNIX_EPOCH + Duration::from_secs_f64(seconds.max(0.0)),
+        None => activity,
+    }
+}
+
+/// One explicit back-fill run's store evidence (#2731): the full Codex
+/// and Muse stores in one heads-only pass each, and each distinct
+/// Claude project directory once. There is no file cap here, unlike
+/// the manifest scan: a cap can hide an old match, or hide a second
+/// candidate and make a false exactly-one.
+pub(super) struct ArchivedStoreScan {
+    claude: BTreeMap<String, Vec<SessionCandidate>>,
+    codex: BTreeMap<String, Vec<SessionCandidate>>,
+    muse: BTreeMap<String, Vec<SessionCandidate>>,
+}
+
+impl ArchivedStoreScan {
+    pub(super) fn new<'a>(records: impl IntoIterator<Item = &'a AgentRecord>) -> Self {
+        let mut claude_records: Vec<&AgentRecord> = Vec::new();
+        let mut codex_wanted = BTreeSet::new();
+        let mut muse_wanted = BTreeSet::new();
+        for record in records {
+            match record.harness.as_str() {
+                "claude" => {
+                    if !claude_records.iter().any(|seen| seen.cwd == record.cwd) {
+                        claude_records.push(record);
+                    }
+                }
+                "codex" => {
+                    codex_wanted.insert(cwd_key(&record.cwd));
+                }
+                "muse" => {
+                    muse_wanted.insert(cwd_key(&record.cwd));
+                }
+                _ => {}
+            }
+        }
+        let mut claude = BTreeMap::new();
+        if !claude_records.is_empty() {
+            let roots = claude_config_roots();
+            for record in claude_records {
+                let mut candidates: Vec<SessionCandidate> = Vec::new();
+                for candidate in claude_candidates_limited(&roots, record, usize::MAX) {
+                    if !candidates.iter().any(|seen| seen.id == candidate.id) {
+                        candidates.push(candidate);
+                    }
+                }
+                claude.insert(record.cwd.clone(), candidates);
+            }
+        }
+        let codex = if codex_wanted.is_empty() {
+            BTreeMap::new()
+        } else {
+            codex_sessions_dir()
+                .map(|sessions| codex_candidate_index(&sessions, &codex_wanted, usize::MAX))
+                .unwrap_or_default()
         };
-        discover_codex_in(&home.join("sessions"), record)
+        let muse = if muse_wanted.is_empty() {
+            BTreeMap::new()
+        } else {
+            muse_store_root()
+                .map(|root| muse_candidate_index(&root.join("sessions"), &muse_wanted, usize::MAX))
+                .unwrap_or_default()
+        };
+        Self {
+            claude,
+            codex,
+            muse,
+        }
     }
+
+    /// The store candidates for one archived sessionless record: sessions
+    /// naming its cwd that started inside its own lifetime — no earlier
+    /// than its creation and no later than its archive/stop time, each
+    /// within [`ARCHIVED_SESSION_EARLIEST_SECS`] of clock skew. Start
+    /// evidence is the store's own start time (never last activity
+    /// alone, so an older still-active session is refused), falling
+    /// back to last activity only when no start time exists and that
+    /// activity itself lies inside the window. A session the record
+    /// itself names in any form (pair, goal, resume, spec, or wrapper)
+    /// is its own whatever its start; conflicting forms name none.
+    /// Several are reported, never guessed.
+    pub(super) fn candidates(&self, record: &AgentRecord, ended_at: f64) -> Vec<SessionCandidate> {
+        let earliest = record.created_at - ARCHIVED_SESSION_EARLIEST_SECS;
+        let latest = ended_at + ARCHIVED_SESSION_EARLIEST_SECS;
+        let own = record.recorded_session_values();
+        let in_window = |candidate: &SessionCandidate| {
+            if !own.is_empty() {
+                // The record names its conversation; another session in
+                // the window is a neighbour's, never its back-fill.
+                return own == [candidate.id.as_str()];
+            }
+            let seconds = |when: Option<std::time::SystemTime>| {
+                when.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|age| age.as_secs_f64())
+            };
+            match seconds(candidate.started_at) {
+                Some(started) => (earliest..=latest).contains(&started),
+                None => seconds(candidate.last_activity)
+                    .is_some_and(|activity| (earliest..=latest).contains(&activity)),
+            }
+        };
+        let bucket = match record.harness.as_str() {
+            "claude" => self.claude.get(&record.cwd),
+            "codex" => self.codex.get(&cwd_key(&record.cwd)),
+            "muse" => self.muse.get(&cwd_key(&record.cwd)),
+            // Agy, cloud, and unknown records get no store match (#2731).
+            _ => None,
+        };
+        bucket
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .filter(|candidate| in_window(candidate))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// One record's archived store candidates, scanning for it alone.
+#[cfg(test)]
+pub(super) fn archived_session_candidates(
+    record: &AgentRecord,
+    ended_at: f64,
+) -> Vec<SessionCandidate> {
+    ArchivedStoreScan::new([record]).candidates(record, ended_at)
 }
 
 impl SessionCandidate {
@@ -881,6 +1143,7 @@ fn muse_candidate_from_journal(
         id,
         cwd,
         last_activity: Some(activity),
+        started_at: head_timestamp(&head).or_else(|| file_birth(journal)),
         first_prompt: first_prompt_line(&head),
     })
 }
@@ -1020,6 +1283,7 @@ fn codex_candidate_from_rollout(
         id: id.to_owned(),
         cwd,
         last_activity: Some(activity),
+        started_at: Some(codex_started_at(&head, activity)),
         first_prompt: codex_first_prompt(&head),
     })
 }
@@ -1079,13 +1343,11 @@ fn discover_codex_in(sessions: &Path, record: &AgentRecord) -> SessionDiscovery 
 fn muse_candidate_index(
     sessions: &Path,
     wanted: &std::collections::BTreeSet<String>,
+    max_files: usize,
 ) -> std::collections::BTreeMap<String, Vec<SessionCandidate>> {
     let mut by_key: std::collections::BTreeMap<String, Vec<SessionCandidate>> =
         std::collections::BTreeMap::new();
-    for (activity, id, journal) in muse_journal_paths(sessions)
-        .into_iter()
-        .take(MAX_MANIFEST_CANDIDATE_FILES_SCANNED)
-    {
+    for (activity, id, journal) in muse_journal_paths(sessions).into_iter().take(max_files) {
         let Some(candidate) = muse_candidate_from_journal(id, &journal, activity) else {
             continue;
         };
@@ -1106,13 +1368,11 @@ fn muse_candidate_index(
 fn codex_candidate_index(
     sessions: &Path,
     wanted: &std::collections::BTreeSet<String>,
+    max_files: usize,
 ) -> std::collections::BTreeMap<String, Vec<SessionCandidate>> {
     let mut by_key: std::collections::BTreeMap<String, Vec<SessionCandidate>> =
         std::collections::BTreeMap::new();
-    for (activity, path) in codex_rollout_paths(sessions)
-        .into_iter()
-        .take(MAX_MANIFEST_CANDIDATE_FILES_SCANNED)
-    {
+    for (activity, path) in codex_rollout_paths(sessions).into_iter().take(max_files) {
         let Some(candidate) = codex_candidate_from_rollout(&path, activity) else {
             continue;
         };
@@ -1789,8 +2049,10 @@ fn same_journal_directory(inode: u64, journal_inode: u64) -> bool {
     inode == journal_inode
 }
 
-/// Pending generations reserve their old and staged anchors even after a failed launch.
-pub(super) fn pending_claim_records(registry: &Path) -> Result<Vec<AgentRecord>> {
+/// Each pending revive's (old, staged) generations, digest-checked (#2731).
+pub(super) fn pending_claim_record_pairs(
+    registry: &Path,
+) -> Result<Vec<(AgentRecord, AgentRecord)>> {
     let mut result = Vec::new();
     for journal in journals(registry)? {
         stopped_artifact(registry, &journal)?;
@@ -1823,7 +2085,6 @@ pub(super) fn pending_claim_records(registry: &Path) -> Result<Vec<AgentRecord>>
                 "old revive generation changed while reserving identities",
             ));
         }
-        result.push(old);
         let candidate = operation_directory(registry, &journal).join("new");
         let candidate = match fs::symlink_metadata(&candidate) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1843,9 +2104,17 @@ pub(super) fn pending_claim_records(registry: &Path) -> Result<Vec<AgentRecord>>
         {
             return Err(fail("pending revive generation changed"));
         }
-        result.push(record);
+        result.push((old, record));
     }
     Ok(result)
+}
+
+/// Pending generations reserve their old and staged anchors even after a failed launch.
+pub(super) fn pending_claim_records(registry: &Path) -> Result<Vec<AgentRecord>> {
+    Ok(pending_claim_record_pairs(registry)?
+        .into_iter()
+        .flat_map(|(old, staged)| [old, staged])
+        .collect())
 }
 
 struct LaunchPlan {
@@ -1912,6 +2181,14 @@ fn conversation_from_record(record: &AgentRecord) -> Result<Option<NativeSession
         return Err(fail("record has contradictory native conversation IDs"));
     }
     Ok(native)
+}
+
+/// Whether a recorded-only revive has a session it may resume
+/// (#2731 on #1603): a selectable recorded conversation, resume and
+/// pair included, never a sole goal pin or wrapper session, so the
+/// gate cannot pass a record into the discovery it refuses.
+fn has_recorded_conversation(record: &AgentRecord) -> bool {
+    conversation_from_record(record).is_ok_and(|native| native.is_some())
 }
 
 fn conversation(record: &AgentRecord, pinned: Option<&str>) -> Result<NativeSession> {
@@ -2817,7 +3094,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // A new plan's chosen conversation must agree with every
         // recorded selector (#1603 agentctl-orphaned-harness). The
         // disagreement refusal above cannot see a sole veto-only goal
-        // pin, so discovery on disk or an auto-fresh Muse would
+        // pin or wrapper session (#2731, named by field below), so
+        // discovery on disk or an auto-fresh Muse would
         // otherwise choose another conversation and the candidate
         // would clear the pin. An explicit fresh mark naming this
         // exact session is the authorised exception; a journal
@@ -4998,8 +5276,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         };
-        // A sole goal pin is no recorded session above, but it still
-        // vetoes the running argv's (#1603 agentctl-orphaned-harness),
+        // A sole goal pin or wrapper session (#2731) is no recorded
+        // session above, but it still vetoes the running argv's
+        // (#1603 agentctl-orphaned-harness), named by field below,
         // before any exit. A resumed journal and an explicit fresh
         // mark already chose their conversation.
         if resuming_revive.is_none() && fresh_revive(&record).is_none() {
@@ -5464,11 +5743,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if record.lifecycle != "running" || record.agentcloud.is_some() {
                 continue;
             }
-            let session = record
-                .effective_native_session()
-                .map(|native| native.value)
-                .or_else(|| record.session_value.clone())
-                .or_else(|| record.resume.clone());
+            // Reporting only (#2731): the sole census session, or none
+            // when fields disagree; exit_to_shell selects nothing.
+            let session = record.one_recorded_session().ok().flatten();
             if record.pane_id.is_none() {
                 rows.push(json!({"name": name, "action": "failed", "reason": "no recorded pane", "session": session}));
                 continue;
@@ -5663,10 +5940,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if recorded_only {
             let has_recorded = match &pending {
                 Some(journal) => stopped_artifact(&self.registry, journal)
-                    .is_ok_and(|(old, _)| old.effective_native_session().is_some()),
+                    .is_ok_and(|(old, _)| has_recorded_conversation(&old)),
                 None => self
                     .read_record(agent_name)
-                    .is_ok_and(|record| record.effective_native_session().is_some()),
+                    .is_ok_and(|record| has_recorded_conversation(&record)),
             };
             if !has_recorded {
                 return Err(fail(
@@ -5803,7 +6080,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(fail("agent was replaced before revive"));
             }
             let (old, _) = stopped_artifact(&self.registry, &journal)?;
-            if recorded_only && old.effective_native_session().is_none() {
+            if recorded_only && !has_recorded_conversation(&old) {
                 return Err(fail(
                     "no recorded native session; recorded-only revive refuses discovery",
                 ));
@@ -5894,7 +6171,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if expected_token.is_some_and(|value| !token_matches(value, &record.token)) {
             return Err(fail("agent was replaced before revive"));
         }
-        if recorded_only && record.effective_native_session().is_none() {
+        if recorded_only && !has_recorded_conversation(&record) {
             return Err(fail(
                 "no recorded native session; recorded-only revive refuses discovery",
             ));
@@ -7383,7 +7660,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(root) = muse_store_root() {
                 let wanted: std::collections::BTreeSet<String> =
                     muse_groups.keys().cloned().collect();
-                let index = muse_candidate_index(&root.join("sessions"), &wanted);
+                let index = muse_candidate_index(
+                    &root.join("sessions"),
+                    &wanted,
+                    MAX_MANIFEST_CANDIDATE_FILES_SCANNED,
+                );
                 for (key, names) in &muse_groups {
                     if let Some(candidates) = index.get(key) {
                         for name in names {
@@ -7413,7 +7694,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             {
                 let wanted: std::collections::BTreeSet<String> =
                     codex_groups.keys().cloned().collect();
-                let index = codex_candidate_index(&home.join("sessions"), &wanted);
+                let index = codex_candidate_index(
+                    &home.join("sessions"),
+                    &wanted,
+                    MAX_MANIFEST_CANDIDATE_FILES_SCANNED,
+                );
                 for (key, names) in &codex_groups {
                     if let Some(candidates) = index.get(key) {
                         for name in names {
@@ -7767,7 +8052,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Ok(None);
         };
         // A discovered session contradicting a recorded selector -- a
-        // sole goal pin above all -- is not this record's conversation
+        // sole goal pin or wrapper session above all -- is not its own
         // to judge missing and replace fresh (#1603
         // agentctl-orphaned-harness); the revive plan refuses it.
         if !record.differing_session_selectors(&native.value).is_empty() {
@@ -8037,6 +8322,7 @@ mod discovery_tests {
         let index = codex_candidate_index(
             &root.join("sessions"),
             &std::collections::BTreeSet::from([cwd_key("/tmp/proj"), cwd_key("/other")]),
+            MAX_MANIFEST_CANDIDATE_FILES_SCANNED,
         );
         assert_eq!(index[&cwd_key("/tmp/proj")].len(), 2, "{index:?}");
         assert_eq!(index[&cwd_key("/other")].len(), 1, "{index:?}");
@@ -8406,6 +8692,63 @@ mod discovery_tests {
         assert_eq!(native.source, "observed");
         HELD_FILES.with(|cell| *cell.borrow_mut() = None);
         MUSE_STORE_ROOT.with(|cell| *cell.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archived_codex_candidates_respect_the_start_window() {
+        // #2731: a rollout that started long before the record was created is
+        // another lane's session in the same cwd, never this record's back-fill.
+        let root = std::env::temp_dir().join(format!("codex-window-{}", std::process::id()));
+        let dir = root.join("sessions/2026/11/06");
+        fs::create_dir_all(&dir).unwrap();
+        for (id, timestamp) in [
+            (
+                "11111111-1111-1111-1111-111111111111",
+                "2026-11-06T00:00:00Z",
+            ),
+            (
+                "22222222-2222-2222-2222-222222222222",
+                "2020-01-01T00:00:00Z",
+            ),
+        ] {
+            fs::write(
+                dir.join(format!("rollout-2026-11-06T00-00-00-{id}.jsonl")),
+                format!(
+                    "{{\"type\":\"session_meta\",\"timestamp\":\"{timestamp}\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/tmp/proj\",\"timestamp\":\"{timestamp}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        CODEX_SESSIONS_ROOT.with(|cell| *cell.borrow_mut() = Some(root.join("sessions")));
+        let mut record = rec("/tmp/proj");
+        record.harness = "codex".into();
+        record.created_at = chrono::DateTime::parse_from_rfc3339("2026-11-05T23:00:00Z")
+            .unwrap()
+            .timestamp() as f64;
+        let ended_at = chrono::DateTime::parse_from_rfc3339("2026-11-06T01:00:00Z")
+            .unwrap()
+            .timestamp() as f64;
+        let candidates = archived_session_candidates(&record, ended_at);
+        let ids: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["11111111-1111-1111-1111-111111111111"],
+            "{candidates:?}"
+        );
+        // The upper bound: a lifetime that ended before the rollout started
+        // refuses it too (a later generation's session is never this one's).
+        let ended_early = chrono::DateTime::parse_from_rfc3339("2026-11-05T23:30:00Z")
+            .unwrap()
+            .timestamp() as f64;
+        assert!(
+            archived_session_candidates(&record, ended_early).is_empty(),
+            "a session starting after the lifetime ended must be refused"
+        );
+        CODEX_SESSIONS_ROOT.with(|cell| *cell.borrow_mut() = None);
         let _ = fs::remove_dir_all(&root);
     }
 

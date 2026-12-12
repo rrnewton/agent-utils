@@ -227,8 +227,10 @@ enum Commands {
         after_help = "Examples:\n  agentctl progress lane-a --file status.md --matching 'crashes recorded' --hours 6\n  agentctl progress lane-a --command 'ls results/*.json | wc -l' --hours 4\n  agentctl progress lane-a\n  agentctl progress lane-a --clear\n\nThe declaration is REGISTRY/.progress/NAME.json (schema agentctl-progress/v1). A relative --file is read from the agent's\nworking directory; --command runs there with sh -c, for at most 30 s, once per watch-agents pass, and its standard output is\nthe metric (a failing command is no evidence of change). A dispatcher declares the metric right after `agentctl start`.\nPrints {name, progress} (null when none is declared) or, with --clear, {name, cleared} as JSON; --clear exits 1 when there\nwas nothing to clear. The Rust edition only."
     )]
     Progress(Progress),
-    /// Compare every registry record with live Herdr state and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source. Read-only unless --repair-labels or --repair-native-sessions. Exit 0 when clean, 1 with findings
-    #[command(after_help = "Example: agentctl doctor")]
+    /// Compare every registry record with live Herdr state and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source. Read-only unless --repair-labels, --repair-native-sessions, or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0
+    #[command(
+        after_help = "Examples:\n  agentctl doctor\n  agentctl doctor --archived-native-sessions"
+    )]
     Doctor(Doctor),
     /// Rewrite a literal string to [redacted] across one agent's processed queue and events (and, with --include-archived, its archived records' processed queues). Event logs are rewritten only when the agent is stopped. Never touches the live inbox or in-flight entries; refuses while the agent is mid-delivery. Backs up each touched file (0600) under REGISTRY/backups and appends audit lines that never contain the string. Uncovered: queue/failed and queue/cancelled, agent.json, misroutes/readback, chat bridge state, harness transcripts
     #[command(
@@ -2078,6 +2080,15 @@ struct Doctor {
     /// Record the native session of live Muse and Codex lanes that lack one, observed from the process each record pins (never guessed among several)
     #[arg(long)]
     repair_native_sessions: bool,
+    /// Report archived records that kept no native session, matched by cwd and lifetime from the full Claude, Codex, and Muse stores (heads only) or a session the record already names; inference, not proof; writes nothing and shows only a truncated session fingerprint
+    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions"])]
+    archived_native_sessions: bool,
+    /// Report as --archived-native-sessions and fill only appliable exactly-one matches into the existing native_session field (explicit registry write; stale-registration, turn-runner, and pending-revive rows stay report-only)
+    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions"])]
+    archived_native_sessions_apply: bool,
+    /// Report as --archived-native-sessions, showing full session ids instead of truncated fingerprints
+    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions"])]
+    show_full_session_ids: bool,
 }
 
 #[derive(Args)]
@@ -7731,6 +7742,17 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             )?
         }
         Commands::Doctor(value) => {
+            if value.archived_native_sessions
+                || value.archived_native_sessions_apply
+                || value.show_full_session_ids
+            {
+                let report = manager.archived_native_session_backfill(
+                    value.archived_native_sessions_apply,
+                    value.show_full_session_ids,
+                )?;
+                write_json(&report).map_err(Failure::Output)?;
+                return Ok(0);
+            }
             let report =
                 manager.doctor_repairing(value.repair_labels, value.repair_native_sessions)?;
             write_json(&report).map_err(Failure::Output)?;

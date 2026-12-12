@@ -398,8 +398,8 @@ impl AgentRecord {
         self.adapter == hl::ADAPTER
     }
 
-    /// The harness session of a headless record.
-    fn headless_session(&self) -> Result<String> {
+    /// A valid wrapper-spec session, borrowed: the census form.
+    fn valid_headless_session(&self) -> Option<&str> {
         self.extra
             .get("headless")
             .filter(|spec| spec["schema"] == SPEC_SCHEMA)
@@ -410,8 +410,32 @@ impl AgentRecord {
                     || claude::is_uuid(session),
                     |adapter| adapter.valid_session_id(session),
                 );
-                valid.then(|| session.to_owned())
+                valid.then_some(session)
             })
+    }
+
+    /// The session the one recorded-session census counts (#2731):
+    /// a real wrapper record's valid `headless.session`, never a
+    /// stray `headless` key on another adapter.
+    pub(super) fn recorded_headless_session(&self) -> Option<&str> {
+        self.is_headless()
+            .then(|| self.valid_headless_session())
+            .flatten()
+    }
+
+    /// Drop the wrapper's session, keeping its spec's shape (#2731).
+    pub(super) fn clear_headless_session(&mut self) {
+        if self.is_headless() {
+            if let Some(headless) = self.extra.get_mut("headless") {
+                headless["session"] = Value::Null;
+            }
+        }
+    }
+
+    /// The harness session of a headless record.
+    pub(super) fn headless_session(&self) -> Result<String> {
+        self.valid_headless_session()
+            .map(str::to_owned)
             .ok_or_else(|| {
                 fail(format!(
                     "headless agent {:?} has no valid session in its record",
@@ -2245,6 +2269,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let initial = self.managed_record_snapshot(&pinned, &record.token)?;
         let (_archive, destination) = self.archive_destination(&initial.record)?;
         let mut stopped = initial.record;
+        // #2731: mirror the wrapper session under the identity lock,
+        // with the same conflict and duplicate guards as any stop.
+        let _identity_lock = if stopped.native_session.is_none() {
+            Some(self.identity_lock()?)
+        } else {
+            None
+        };
+        if _identity_lock.is_some()
+            && self
+                .managed_record_snapshot(&pinned, &record.token)?
+                .content
+                != initial.content
+        {
+            return Err(fail(format!("agent {name:?} record changed before stop")));
+        }
+        let native_session_warning = self.last_chance_native_session(&mut stopped, None);
         stopped.lifecycle = "stopped".to_owned();
         let mut stopped_bytes = serde_json::to_vec_pretty(&stopped)
             .map_err(|error| fail(format!("cannot serialize agent record: {error}")))?;
@@ -2260,7 +2300,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         self.raise_archived_at(&destination);
         drop(lock);
         let unit = format!("agentctl-headless-{name}.service");
-        Ok(json!({
+        let mut result = json!({
             "name": name,
             "archive": destination,
             "wrapper_asked_to_stop": asked,
@@ -2269,7 +2309,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "pane_closed": false,
             "tab_closed": false,
             "note": format!("if a systemd unit ran the wrapper, disable it so it does not start a wrapper for a missing record: systemctl --user disable {unit}"),
-        }))
+        });
+        if let Some(warning) = native_session_warning {
+            result["native_session_warning"] = json!(warning);
+        }
+        Ok(result)
     }
 }
 
