@@ -543,7 +543,7 @@ enum CoordinatorCommand {
     /// Prepare a durable coordinator succession without changing control or chat routes
     #[command(
         subcommand,
-        after_help = "Examples:\n  agentctl coordinator handoff plan successor --profile coordinator --cwd .\n  agentctl coordinator handoff status\n  agentctl coordinator handoff prepare HANDOFF_ID"
+        after_help = "Examples:\n  agentctl coordinator handoff plan successor --profile coordinator --cwd .\n  agentctl coordinator handoff status\n  agentctl coordinator handoff prepare HANDOFF_ID\n  agentctl coordinator handoff abort HANDOFF_ID"
     )]
     Handoff(CoordinatorHandoffCommand),
 }
@@ -566,6 +566,11 @@ enum CoordinatorHandoffCommand {
     /// Verify and pin the successor launched with the planned start command
     Prepare {
         /// Handoff ID printed by plan
+        id: String,
+    },
+    /// Archive this preparation journal without changing any agent or route
+    Abort {
+        /// Exact handoff ID printed by plan or status
         id: String,
     },
 }
@@ -7441,9 +7446,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     CoordinatorHandoffCommand::Prepare { id } => {
                         manager.prepare_coordinator_handoff(&id)?
                     }
+                    CoordinatorHandoffCommand::Abort { id } => {
+                        manager.abort_coordinator_handoff(&id)?
+                    }
                 };
                 write_json(&report).map_err(Failure::Output)?;
-                return Ok(if report["verified"] == true { 0 } else { 75 });
+                return Ok(if report["verified"] == false { 75 } else { 0 });
             }
         },
         Commands::Set(value) => {
@@ -13113,6 +13121,7 @@ fn coordinator_handoff_cli_distinguishes_read_only_status_from_journal_writes() 
         (vec!["status"], false),
         (vec!["plan", "next", "--profile", "safe"], true),
         (vec!["prepare", "id"], true),
+        (vec!["abort", "id"], true),
     ] {
         let parsed = Cli::try_parse_from(
             ["agentctl", "coordinator", "handoff"]

@@ -2169,6 +2169,46 @@ fn coordinator_handoff_reopens_and_verifies_the_planned_successor_and_lanes() {
     let mut successor = manager.load("new").unwrap();
     successor.profile = Some("operator".to_owned());
     successor.set_purpose(plan["launch_purpose"].as_str());
+    successor.arguments = vec!["--yolo".to_owned()];
+    successor.user_args = Some(successor.arguments.clone());
+    let launch = crate::subagents::launch_spec::build(crate::subagents::launch_spec::SpecFields {
+        source: "start",
+        captured_at: successor.created_at,
+        harness: &successor.harness,
+        executable: None,
+        argv: &successor.arguments,
+        cwd: &successor.cwd,
+        profile: successor.profile.as_deref(),
+        environment_names: &[],
+        slot: None,
+        slot_project: None,
+        slot_isolation: None,
+        workspace_label: None,
+        native_session: None,
+    })
+    .unwrap();
+    let mut unsafe_launch = launch.clone();
+    unsafe_launch["argv"] = json!(["--yolo", "--channels=plugin:discord"]);
+    successor.launch_spec = Some(unsafe_launch);
+    manager.save(&successor).unwrap();
+    let error = manager.prepare_coordinator_handoff(id).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("recorded launch explicitly loads"),
+        "{error}"
+    );
+    successor.launch_spec = Some(launch);
+    successor.user_args = Some(vec!["--yolo".to_owned(), "--some-other-option".to_owned()]);
+    manager.save(&successor).unwrap();
+    let error = manager.prepare_coordinator_handoff(id).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("do not match the checked profile"),
+        "{error}"
+    );
+    successor.user_args = Some(successor.arguments.clone());
     manager.save(&successor).unwrap();
     fixture
         .client
@@ -2214,6 +2254,14 @@ fn coordinator_handoff_reopens_and_verifies_the_planned_successor_and_lanes() {
     assert_eq!(stale["verified"], false);
     assert_eq!(stale["blocker"], "prepared successor generation changed");
     assert!(restarted.prepare_coordinator_handoff(id).is_err());
+    let successor_before_abort = record(&fixture, "new");
+    assert_eq!(
+        restarted.abort_coordinator_handoff(id).unwrap()["phase"],
+        "aborted"
+    );
+    assert_eq!(record(&fixture, "new"), successor_before_abort);
+    assert_eq!(restarted.coordinator_show().unwrap()["name"], "old");
+    assert_eq!(record(&fixture, "nested")["managed_by"]["agent"], "manager");
 }
 
 #[test]
@@ -2254,5 +2302,35 @@ fn coordinator_handoff_rejects_stale_inventory_and_designation_without_mutation(
         changed["blocker"],
         "outgoing coordinator or designation generation changed"
     );
-    assert_eq!(fs::read(journal).unwrap(), contents);
+    assert_eq!(fs::read(&journal).unwrap(), contents);
+
+    let wrong = crate::chat_runtime::random_operation_uuid().unwrap();
+    assert!(manager.abort_coordinator_handoff(&wrong).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), contents);
+    assert!(manager.abort_coordinator_handoff("../active").is_err());
+
+    let id = plan["id"].as_str().unwrap();
+    let aborted = manager.abort_coordinator_handoff(id).unwrap();
+    assert_eq!(aborted["replayed"], false);
+    assert_eq!(
+        fs::read(aborted["archive"].as_str().unwrap()).unwrap(),
+        contents
+    );
+    assert!(!journal.exists());
+    assert!(manager.coordinator_handoff_status().is_err());
+    assert_eq!(
+        manager.abort_coordinator_handoff(id).unwrap()["replayed"],
+        true
+    );
+
+    let fresh = manager
+        .plan_coordinator_handoff("other", "operator", &fixture.root)
+        .unwrap();
+    assert_ne!(fresh["id"], plan["id"]);
+    assert_eq!(
+        manager.abort_coordinator_handoff(id).unwrap()["replayed"],
+        true
+    );
+    assert_eq!(manager.coordinator_handoff_status().unwrap(), fresh);
+    assert_eq!(manager.coordinator_show().unwrap()["name"], "worker");
 }

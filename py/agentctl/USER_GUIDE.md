@@ -135,8 +135,10 @@ designation, verified lane inventory and intended successor in the registry's pr
 journal. Start NEXT with that profile, `--no-edges` and the printed `launch_purpose` after
 verifying its chat-disabled configuration. Run `agentctl coordinator handoff prepare ID`
 to pin its own live conversation and process. `agentctl coordinator handoff status` rereads
-the evidence and reports stale generations without changing the journal. Keep the outgoing
-coordinator in charge until separate lane, brief and chat receipts can authorize cutover.
+the evidence and reports stale generations without changing the journal.
+`agentctl coordinator handoff abort ID` preserves the journal and lets you plan again
+while all agents and routes stay in place. Keep the outgoing coordinator in charge
+until separate lane, brief and chat receipts can authorize cutover.
 
 ### Rust subscription plugin discovery
 

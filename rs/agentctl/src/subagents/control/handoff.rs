@@ -5,6 +5,13 @@ use super::*;
 
 const SCHEMA: &str = "agentctl-coordinator-handoff/v1";
 
+fn forbidden_chat_argument(argument: &str) -> bool {
+    matches!(
+        argument.split('=').next(),
+        Some("--channels" | "--dangerously-load-development-channels" | "--plugin-dir")
+    )
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Generation {
@@ -118,16 +125,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     fn read_handoff(&self) -> Result<Option<Journal>> {
-        let directory = self.handoff_directory();
-        let path = directory.join("active.json");
-        match fs::symlink_metadata(&path) {
+        self.read_handoff_at(&self.handoff_directory().join("active.json"))
+    }
+
+    fn read_handoff_at(&self, path: &Path) -> Result<Option<Journal>> {
+        match fs::symlink_metadata(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(fail(format!("cannot inspect coordinator handoff: {error}"))),
             Ok(_) => {}
         }
         agent::validate_private_directory(&self.registry, "agent registry", false)?;
-        agent::validate_private_directory(&directory, "coordinator handoff directory", false)?;
-        let journal: Journal = serde_json::from_value(agent::read_private_json(&path)?)
+        agent::validate_private_directory(
+            &self.handoff_directory(),
+            "coordinator handoff directory",
+            false,
+        )?;
+        let journal: Journal = serde_json::from_value(agent::read_private_json(path)?)
             .map_err(|error| fail(format!("cannot read coordinator handoff: {error}")))?;
         if journal.schema != SCHEMA {
             return Err(fail("unsupported coordinator handoff journal schema"));
@@ -207,7 +220,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok((designation, self.handoff_generation(&outgoing)?, lanes))
     }
 
-    fn read_successor_profile(&self, name: &str, profile: &str, cwd: &Path) -> Result<Successor> {
+    fn read_successor_profile(
+        &self,
+        name: &str,
+        profile: &str,
+        cwd: &Path,
+    ) -> Result<(Successor, Vec<String>)> {
         super::name(name)?;
         let cwd = fs::canonicalize(cwd).map_err(|error| {
             fail(format!(
@@ -227,24 +245,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "handoff preparation requires a local interactive launch profile",
             ));
         }
-        if launch.argv.iter().any(|argument| {
-            matches!(
-                argument.split('=').next(),
-                Some("--channels" | "--dangerously-load-development-channels" | "--plugin-dir")
-            )
-        }) {
+        if launch
+            .argv
+            .iter()
+            .any(|argument| forbidden_chat_argument(argument))
+        {
             return Err(fail(
                 "handoff preparation refuses a profile that explicitly loads channels or plugins",
             ));
         }
-        Ok(Successor {
-            name: name.to_owned(),
-            profile: profile.to_owned(),
-            cwd,
-            harness: launch.harness.clone(),
-            model: launch.model.clone(),
-            reasoning_effort: launch.reasoning_effort.clone(),
-        })
+        Ok((
+            Successor {
+                name: name.to_owned(),
+                profile: profile.to_owned(),
+                cwd,
+                harness: launch.harness.clone(),
+                model: launch.model.clone(),
+                reasoning_effort: launch.reasoning_effort.clone(),
+            },
+            launch.argv.clone(),
+        ))
     }
 
     fn verify_handoff_inventory(&self, journal: &Journal) -> Result<()> {
@@ -261,7 +281,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail("lane inventory or a recorded lane generation changed"));
         }
         let spec = &journal.successor;
-        if &self.read_successor_profile(&spec.name, &spec.profile, &spec.cwd)? != spec {
+        if &self
+            .read_successor_profile(&spec.name, &spec.profile, &spec.cwd)?
+            .0
+            != spec
+        {
             return Err(fail("successor launch profile changed"));
         }
         Ok(())
@@ -286,6 +310,38 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail(
                 "successor record does not match the planned fresh profile launch; check --profile, --cwd, --no-edges and --purpose",
             ));
+        }
+        let (_, profile_argv) =
+            self.read_successor_profile(&spec.name, &spec.profile, &spec.cwd)?;
+        let recorded_launch = record
+            .launch_spec
+            .as_ref()
+            .filter(|launch| {
+                launch["source"] == "start"
+                    && launch["schema"] == launch_spec::SCHEMA
+                    && launch["profile"] == spec.profile
+            })
+            .ok_or_else(|| fail("successor needs a recorded managed start launch"))?;
+        let actual_argv = recorded_launch["argv"]
+            .as_array()
+            .ok_or_else(|| fail("successor managed start has no recorded launch arguments"))?;
+        if actual_argv
+            .iter()
+            .filter_map(Value::as_str)
+            .any(forbidden_chat_argument)
+            || record
+                .arguments
+                .iter()
+                .any(|argument| forbidden_chat_argument(argument))
+        {
+            return Err(fail(
+                "successor recorded launch explicitly loads channels or plugins",
+            ));
+        }
+        if record.user_args.as_ref() != Some(&profile_argv)
+            || recorded_launch["argv"] != json!(record.arguments)
+        {
+            return Err(fail("successor recorded launch arguments do not match the checked profile and managed start"));
         }
         let generation = self.handoff_generation(&record)?;
         if generation.session.is_none()
@@ -320,7 +376,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         cwd: &Path,
     ) -> Result<Value> {
         let _lock = self.handoff_lock()?;
-        let successor = self.read_successor_profile(successor, profile, cwd)?;
+        let (successor, _) = self.read_successor_profile(successor, profile, cwd)?;
         if let Some(journal) = self.read_handoff()? {
             if journal.successor != successor {
                 return Err(fail(
@@ -384,5 +440,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             self.save_handoff(&journal)?;
         }
         Ok(journal.report(Ok(())))
+    }
+    /// Archive an exact preparation journal without consulting or changing its agents.
+    pub fn abort_coordinator_handoff(&self, id: &str) -> Result<Value> {
+        if !crate::chat_runtime::valid_operation_uuid(id) {
+            return Err(fail("invalid coordinator handoff ID"));
+        }
+        let _lock = self.handoff_lock()?;
+        let directory = self.handoff_directory();
+        let archive = directory.join(format!("{id}.aborted.json"));
+        let active = self.read_handoff()?;
+        if let Some(archived) = self.read_handoff_at(&archive)? {
+            if archived.id != id || active.as_ref().is_some_and(|journal| journal.id == id) {
+                return Err(fail(
+                    "coordinator handoff archive conflicts with active state",
+                ));
+            }
+            agent::sync_directory(&directory)?;
+            return Ok(json!({"id": id, "phase": "aborted", "replayed": true, "archive": archive}));
+        }
+        if !active.as_ref().is_some_and(|journal| journal.id == id) {
+            return Err(fail(
+                "coordinator handoff ID does not match the active journal",
+            ));
+        }
+        fs::rename(directory.join("active.json"), &archive)
+            .map_err(|error| fail(format!("cannot archive coordinator handoff: {error}")))?;
+        agent::sync_directory(&directory)?;
+        Ok(json!({"id": id, "phase": "aborted", "replayed": false, "archive": archive}))
     }
 }

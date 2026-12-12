@@ -149,19 +149,23 @@ agentctl --registry R coordinator handoff plan NEXT --profile PROFILE --cwd PROJ
 agentctl --registry R start NEXT --profile PROFILE --cwd PROJECT --no-edges --purpose 'PURPOSE FROM PLAN'
 agentctl --registry R coordinator handoff prepare HANDOFF_ID
 agentctl --registry R coordinator handoff status
+agentctl --registry R coordinator handoff abort HANDOFF_ID
 ```
 
 Use the exact purpose and ID printed by `plan`. Check the profile and its effective local
 configuration before starting it. The successor must use an owned interactive Herdr launch
 with chat and Discord disabled, a fresh conversation and no management edges. This command
-does not supervise plugin startup or attest exclusive token ownership. Keep the new coordinator
+checks the recorded managed-start arguments against the checked profile and refuses explicit
+channel/plugin flags. This does not prove that ambient plugins are disabled or credentials
+are fenced. Keep the new coordinator
 idle and keep the outgoing coordinator in charge.
 
 The private journal pins the designation, original lane inventory, and prepared successor
 generation. An identical plan or prepare request can be repeated. Status rereads the evidence
 and reports changed generations instead of accepting whichever agent now has the same name.
-It exits 75 when an existing journal can no longer be verified. Keep a stale journal for
-recovery. This increment keeps one active journal per registry.
+It exits 75 when an existing journal can no longer be verified. Use `abort HANDOFF_ID`
+to archive a stale or unwanted preparation and allow a fresh plan. The abort is repeatable
+and leaves any successor, lane, designation and chat route alone.
 
 A prepared report proves the planned runtime and lane inventory at verification time. Routing
 and exit stay gated. A later command must compare the saved generations and manager edges under
