@@ -18,8 +18,11 @@
 //!
 //! The next item is written only after the previous one started. Items marked `deliver: now`
 //! (owner chat, `send --urgent`) are written mid-turn and start between tool calls;
-//! `turn-boundary` items (the default) wait until the running turn ends. Higher `priority`
-//! (`urgent`, `normal`, `low`) goes first, then queue order.
+//! `turn-boundary` items (the default) wait until the running turn ends. An exact
+//! watch-agents child-done notice counts in memory as normal and turn-boundary, whatever
+//! it stored (#2834). Busy urgent items rank owner, peer, then watcher, in queue order
+//! inside a rank; an idle batch keeps owner items first, then that urgent rank, normal,
+//! and low.
 //!
 //! On start, before draining, an `inflight/` item with `paste_started_at` is looked up in the
 //! harness transcript; one the model received moves to `processed/` (`recovered: transcript`),
@@ -238,6 +241,339 @@ fn is_owner_item(path: &Path, document: &Map<String, Value>) -> bool {
         || console
 }
 
+/// Whose work a queue item is for headless ordering (#2834 Slice C),
+/// derived in memory from existing queue fields only. The stored document
+/// never changes, so an older build reads the same file. `from` is no
+/// proof of a watcher: its process can carry an agent name, and an
+/// unregistered sender can read as `agentctl`. A watcher family therefore
+/// needs its producer's id shape and its text, and the file name and the
+/// stored `id` must agree. Owner shape wins first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ItemClass {
+    Owner,
+    Peer,
+    Watcher,
+    ChildDone,
+}
+
+fn lower_hex(text: &str, length: usize) -> bool {
+    text.len() == length
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// A number as a producer's `u64` or counter formatting writes it.
+fn canonical_digits(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'))
+}
+
+fn notice_agent(text: &str) -> bool {
+    !text.is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '/' | '\\'))
+}
+
+fn notice_prompt(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// `id` without one watch-agents requeue suffix (`-r1` to `-r3`, the
+/// attempts `queue_notice` can make after a failed copy), when it has one.
+fn requeue_base(id: &str) -> &str {
+    ["-r1", "-r2", "-r3"]
+        .iter()
+        .find_map(|suffix| id.strip_suffix(suffix))
+        .unwrap_or(id)
+}
+
+/// The id and its requeue base, for a family whose last field may itself
+/// end in a requeue-shaped suffix.
+fn requeue_candidates(id: &str) -> [&str; 2] {
+    [id, requeue_base(id)]
+}
+
+/// An exact watch-agents child-done notice (#2834): the hashed id, the
+/// supersede key naming the agent, its episode clock and any idle level,
+/// the watcher opening, and the same agent in the verdict line must all
+/// agree. The threshold, 4-hour, 12-hour, and red notices all count; a
+/// mismatch is no child-done, and stays a watcher item when its shape
+/// still matches one below.
+fn is_child_done(id: &str, document: &Map<String, Value>, text: &str) -> bool {
+    let Some(hash) = requeue_base(id).strip_prefix("agent-watch-done-") else {
+        return false;
+    };
+    if !lower_hex(hash, 16) || !text.starts_with("[agentctl watch-agents] ") {
+        return false;
+    }
+    let Some(key) = document
+        .get(queue::SUPERSEDE_KEY)
+        .and_then(Value::as_str)
+        .and_then(|key| key.strip_prefix("child-done:"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = key.split(':').collect();
+    let (agent, since) = match parts.as_slice() {
+        [agent, "child-done", since] => (*agent, *since),
+        [agent, "child-done", since, level] if matches!(*level, "idle1" | "idle2" | "idle3") => {
+            (*agent, *since)
+        }
+        _ => return false,
+    };
+    notice_agent(agent)
+        && canonical_digits(since)
+        && text
+            .lines()
+            .any(|line| line.starts_with(&format!("- {agent}: finished its turn with a verdict (")))
+}
+
+/// A status-file request page: its hashed id, the supersede key naming
+/// the agent and the heading hash, and the page opening for that agent.
+fn is_status_request(id: &str, document: &Map<String, Value>, text: &str) -> bool {
+    let Some(hash) = requeue_base(id).strip_prefix("status-request-") else {
+        return false;
+    };
+    let Some((agent, heading)) = document
+        .get(queue::SUPERSEDE_KEY)
+        .and_then(Value::as_str)
+        .and_then(|key| key.strip_prefix("status-request:"))
+        .and_then(|key| key.split_once(' '))
+    else {
+        return false;
+    };
+    lower_hex(hash, 16)
+        && notice_agent(agent)
+        && lower_hex(heading, 12)
+        && ["new", "still open", "agent went idle with it open"]
+            .iter()
+            .any(|reason| {
+                text.starts_with(&format!(
+                    "Status request waiting for you ({reason}): {agent} asks in "
+                ))
+            })
+}
+
+/// A watch-agents transient-recovery attempt notice: the supersede key is
+/// the id without its attempt, and the text names the same agent and
+/// attempt.
+fn is_recovery_notice(id: &str, document: &Map<String, Value>, text: &str) -> bool {
+    let Some(key) = document.get(queue::SUPERSEDE_KEY).and_then(Value::as_str) else {
+        return false;
+    };
+    let Some((agent, hash)) = key
+        .strip_prefix("recovery-")
+        .and_then(|key| key.rsplit_once('-'))
+    else {
+        return false;
+    };
+    let Some(attempts) = requeue_base(id)
+        .strip_prefix(key)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    notice_agent(agent)
+        && (1..=16).contains(&hash.len())
+        && lower_hex(hash, hash.len())
+        && (hash == "0" || !hash.starts_with('0'))
+        && matches!(attempts, "1" | "2" | "3")
+        && text.starts_with(&format!(
+            "[agentctl watch-agents] {agent}: recovery attempt {attempts}: "
+        ))
+}
+
+/// One recovery-ladder colon id and its exact notice text.
+fn is_ladder_notice(id: &str, text: &str) -> bool {
+    let Some(rest) = id.strip_prefix("ladder:") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    match parts.as_slice() {
+        [agent, "restart", "dry-run"] => {
+            notice_agent(agent)
+                && text.starts_with(&format!(
+                    "agentctl watch recovery ladder dry-run: agent {agent} pane "
+                ))
+        }
+        [agent, step, cycles]
+            if matches!(*step, "sweep" | "redraw" | "restart" | "operatorrequired") =>
+        {
+            notice_agent(agent)
+                && canonical_digits(cycles)
+                && text
+                    == format!(
+                        "agentctl watch recovery ladder: {agent}: step {step} (cycle {cycles})"
+                    )
+        }
+        _ => false,
+    }
+}
+
+/// One stale-draft colon id and its notice opening.
+fn is_draft_notice(id: &str, text: &str) -> bool {
+    if let Some((agent, prompt)) = id
+        .strip_prefix("draft-unreadable:")
+        .and_then(|rest| rest.split_once(':'))
+        .and_then(|(agent, rest)| rest.strip_prefix("unreadable:").map(|p| (agent, p)))
+    {
+        return notice_agent(agent)
+            && notice_prompt(prompt)
+            && text.starts_with(&format!(
+                "BLOCKED: {agent}'s pane shows no recognisable editor, and a prompt \
+                 agentctl typed sits stranded in its queue ({prompt});"
+            ));
+    }
+    if let Some((agent, fingerprint)) = id
+        .strip_prefix("draft-unattributed:")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        return notice_agent(agent)
+            && lower_hex(fingerprint, 16)
+            && text.starts_with(&format!(
+                "BLOCKED: {agent}'s composer holds unsubmitted text agentctl cannot \
+                 attribute ("
+            ));
+    }
+    if let Some((agent, prompt)) = id
+        .strip_prefix("draft-swept:")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        return notice_agent(agent)
+            && notice_prompt(prompt)
+            && text.starts_with(&format!(
+                "agentctl watch flushed an unsent draft agentctl had typed into \
+                 {agent}'s editor (idle sweep): "
+            ));
+    }
+    let Some((agent, prompt)) = id
+        .strip_prefix("draft-sweep-blocked:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return false;
+    };
+    notice_agent(agent)
+        && notice_prompt(prompt)
+        && text.starts_with(&format!(
+            "BLOCKED: agentctl watch could not flush an unsent draft it typed into \
+             {agent}'s editor after "
+        ))
+}
+
+/// One stuck-paste backstop colon id and its notice opening.
+fn is_backstop_notice(id: &str, text: &str) -> bool {
+    if let Some((agent, prompt)) = id
+        .strip_prefix("gen-backstop-held:")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        return notice_agent(agent)
+            && notice_prompt(prompt)
+            && text.starts_with(&format!(
+                "agentctl watch backstop held: a prompt agentctl delivered to {agent} \
+                 looks stuck in its pane, but an approval or permission prompt is \
+                 showing ("
+            ));
+    }
+    if let Some((agent, prompt)) = id
+        .strip_prefix("gen-backstop-blocked:")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        return notice_agent(agent)
+            && notice_prompt(prompt)
+            && text.starts_with(&format!(
+                "BLOCKED: a prompt agentctl delivered to {agent} (message {prompt}) \
+                 is still unsubmitted in pane "
+            ));
+    }
+    let Some((rest, presses)) = id
+        .strip_prefix("gen-backstop:")
+        .and_then(|rest| rest.rsplit_once(':'))
+    else {
+        return false;
+    };
+    let Some((agent, prompt)) = rest.split_once(':') else {
+        return false;
+    };
+    notice_agent(agent)
+        && notice_prompt(prompt)
+        && canonical_digits(presses)
+        && presses != "0"
+        && text.starts_with(&format!(
+            "agentctl watch backstop pressed Enter on a stuck prompt agentctl had \
+             delivered to {agent} (message {prompt}, press {presses} of "
+        ))
+}
+
+/// A restore watch alert. That watcher sends directly, with no requeue
+/// chain, so no `-r1` to `-r3` suffix is allowed here.
+fn is_restore_watch(id: &str, text: &str) -> bool {
+    if let Some((millis, index)) = id
+        .strip_prefix("watch-duplicate-")
+        .and_then(|rest| rest.split_once('-'))
+    {
+        return canonical_digits(millis)
+            && canonical_digits(index)
+            && text.starts_with("[agentctl watch] duplicate of ")
+            && text.contains(" outside the registry's workspace: ");
+    }
+    let Some(seconds) = id.strip_prefix("watch-") else {
+        return false;
+    };
+    canonical_digits(seconds)
+        && text
+            .strip_prefix("[agentctl watch] ")
+            .and_then(|rest| rest.split_once(" problem(s) it could not repair:\n"))
+            .is_some_and(|(count, _)| canonical_digits(count) && count != "0")
+}
+
+/// Classify one item from its existing fields (#2834). The watcher list
+/// is the producers that exist: every `agent-watch-` notice with the
+/// watch-agents opening, status-request pages, recovery attempts, the
+/// ladder, draft, and backstop colon families, and restore watch alerts.
+/// The current queue refuses a colon in a new message id, so a colon item
+/// can only be an older or copied file; it still ranks as its producer
+/// meant. Restore notices, chat reminders, revive and restart work,
+/// turnover, and unknown internal items stay peer items, so a future
+/// watcher family ranks as peer until it is added here.
+fn classify(path: &Path, document: &Map<String, Value>) -> ItemClass {
+    if is_owner_item(path, document) {
+        return ItemClass::Owner;
+    }
+    let Ok(id) = queue::message_id_from_path(path) else {
+        return ItemClass::Peer;
+    };
+    if document.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+        return ItemClass::Peer;
+    }
+    let text = document
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if is_child_done(&id, document, text) {
+        return ItemClass::ChildDone;
+    }
+    let watcher = (id
+        .strip_prefix("agent-watch-")
+        .is_some_and(|rest| !rest.is_empty())
+        && text.starts_with("[agentctl watch-agents] "))
+        || is_status_request(&id, document, text)
+        || is_recovery_notice(&id, document, text)
+        || requeue_candidates(&id).iter().any(|candidate| {
+            is_ladder_notice(candidate, text)
+                || is_draft_notice(candidate, text)
+                || is_backstop_notice(candidate, text)
+        })
+        || is_restore_watch(&id, text);
+    if watcher {
+        ItemClass::Watcher
+    } else {
+        ItemClass::Peer
+    }
+}
+
 /// Whether an item may join a combined turn-boundary prompt (#1479). A
 /// turnover handoff must reach the new session as its own first input, and a
 /// slash command opens a harness menu: both always go alone.
@@ -334,6 +670,125 @@ fn delivers_now(document: &Map<String, Value>) -> bool {
         Some(_) => false,
         None => priority_of(document) == Priority::Urgent,
     }
+}
+
+/// The priority ordering and fairness use (#2834): a child-done notice is
+/// normal in memory only. Events keep the stored fields.
+fn effective_priority(path: &Path, document: &Map<String, Value>) -> Priority {
+    if classify(path, document) == ItemClass::ChildDone {
+        Priority::Normal
+    } else {
+        priority_of(document)
+    }
+}
+
+/// Whether ordering may write the item mid-turn: a child-done notice is
+/// turn-boundary in memory only, apart from the fairness release an aged
+/// normal item can win.
+fn effective_delivers_now(path: &Path, document: &Map<String, Value>) -> bool {
+    classify(path, document) != ItemClass::ChildDone && delivers_now(document)
+}
+
+fn priority_rank(priority: Priority) -> u8 {
+    match priority {
+        Priority::Urgent => 0,
+        Priority::Normal => 1,
+        Priority::Low => 2,
+    }
+}
+
+/// An urgent item's rank: owner, peer, then watcher. A child-done notice
+/// is never effectively urgent, so it never reaches this rank.
+fn urgent_rank(class: ItemClass) -> u8 {
+    match class {
+        ItemClass::Owner => 0,
+        ItemClass::Peer => 1,
+        ItemClass::Watcher | ItemClass::ChildDone => 2,
+    }
+}
+
+/// Busy candidates in the order one scan tries them, from `pending` in
+/// queue order (#2834). An effective urgent `now` item is the head, by
+/// owner, peer, then watcher rank and queue order inside a rank. With no
+/// urgent head the current normal and low loop stays: owner items, then
+/// the rest, by priority. Turn-boundary items keep their places here and
+/// are skipped by the caller, so the barrier below can still see them.
+fn busy_order(pending: &[(PathBuf, Map<String, Value>)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..pending.len()).collect();
+    order.sort_by_key(|index| {
+        let (path, document) = &pending[*index];
+        let class = classify(path, document);
+        let priority = if class == ItemClass::ChildDone {
+            Priority::Normal
+        } else {
+            priority_of(document)
+        };
+        match priority {
+            Priority::Urgent => (0, urgent_rank(class)),
+            _ if class == ItemClass::Owner => (1, priority_rank(priority)),
+            _ => (2, priority_rank(priority)),
+        }
+    });
+    order
+}
+
+/// Whether the non-owner candidate at `index` would pass an older
+/// unexpired item it must wait for. `pending` is in queue order and
+/// `cleared` names items this scan already filed or consumed. An urgent
+/// item waits for an older urgent item of its own or a higher rank, so a
+/// peer STOP passes an older watcher notice but no urgent `now` item
+/// jumps a same-rank turn-boundary one; a normal or low item waits for an
+/// older item of its own effective priority, a child-done notice
+/// included. Dead items are not filed before scheduling yet, so an
+/// unexpired tombstoned turn-boundary item can still hold this barrier
+/// until a delivery meets it; that is Slice D's dead-item work.
+fn overtakes_older(
+    pending: &[(PathBuf, Map<String, Value>)],
+    index: usize,
+    cleared: &[usize],
+    now_millis: u64,
+) -> bool {
+    let (path, document) = &pending[index];
+    let class = classify(path, document);
+    if class == ItemClass::Owner {
+        return false;
+    }
+    let priority = effective_priority(path, document);
+    pending[..index]
+        .iter()
+        .enumerate()
+        .any(|(older_index, (older_path, older))| {
+            !cleared.contains(&older_index)
+                && effective_priority(older_path, older) == priority
+                && (priority != Priority::Urgent
+                    || urgent_rank(classify(older_path, older)) <= urgent_rank(class))
+                && !matches!(older.get("not_after").and_then(Value::as_u64),
+                             Some(deadline) if deadline <= now_millis)
+        })
+}
+
+/// Idle items in delivery order, from `pending` in queue order (#2834):
+/// owner items first by priority, then peer urgent, watcher urgent,
+/// normal (a child-done notice in its queue place), and low, in queue
+/// order inside each group.
+fn idle_order(pending: &[(PathBuf, Map<String, Value>)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..pending.len()).collect();
+    order.sort_by_key(|index| {
+        let (path, document) = &pending[*index];
+        let class = classify(path, document);
+        let priority = if class == ItemClass::ChildDone {
+            Priority::Normal
+        } else {
+            priority_of(document)
+        };
+        match (class, priority) {
+            (ItemClass::Owner, _) => (0, priority_rank(priority)),
+            (_, Priority::Urgent) => (1 + urgent_rank(class), 0),
+            (_, Priority::Normal) => (4, 0),
+            (_, Priority::Low) => (5, 0),
+        }
+    });
+    order
 }
 
 /// An input written to the harness that has not started yet.
@@ -965,8 +1420,9 @@ impl Wrapper {
         Ok(())
     }
 
-    /// The pending items in delivery order, each with its document. Unreadable items are
-    /// quarantined as `invalid_message`.
+    /// The pending items in queue order, each with its document. Ordering
+    /// derives busy and idle delivery order from that order (#2834).
+    /// Unreadable items are quarantined as `invalid_message`.
     fn pending(&mut self) -> Result<Vec<(PathBuf, Map<String, Value>)>> {
         let mut items = Vec::new();
         for path in pending_in_queue_order(&self.directories)? {
@@ -1045,9 +1501,10 @@ impl Wrapper {
         }
         // #2590: remember when each pending normal item was first seen, in
         // turn boundaries, so an aged one can win against urgent items.
+        // A child-done notice counts as normal here too (#2834).
         let present: std::collections::HashSet<String> = items
             .iter()
-            .filter(|(_, document)| priority_of(document) == Priority::Normal)
+            .filter(|(path, document)| effective_priority(path, document) == Priority::Normal)
             .filter_map(|(path, _)| queue::message_id_from_path(path).ok())
             .collect();
         self.normal_seen_at
@@ -1057,7 +1514,6 @@ impl Wrapper {
                 .entry(identifier)
                 .or_insert(self.boundary);
         }
-        items.sort_by_key(|(_, document)| priority_of(document));
         Ok(items)
     }
 
@@ -1095,21 +1551,26 @@ impl Wrapper {
             // waits, and three urgent starts inside one turn trip the same
             // rule: the oldest aged batchable normal item goes mid-turn.
             // Special items (slash commands, turnover handoffs) never go
-            // mid-turn, and an owner item that can itself go mid-turn
-            // (`deliver: now`) goes first. A turn-boundary owner item
-            // (a plain `human@` send) cannot go mid-turn, so it must not
-            // hold the aged normal back either.
+            // mid-turn, and an owner urgent item that can itself go
+            // mid-turn goes first. A turn-boundary owner item (a plain
+            // `human@` send) cannot go mid-turn, so it must not hold the
+            // aged normal back either; nor may an owner normal `now`
+            // item (#2834), which ranks behind the urgent head and would
+            // otherwise let a continuous urgent stream starve them both.
+            // It is a normal item itself, so this backstop bounds it.
             let fairness_due = self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3;
-            let owner_now_pending = pending
-                .iter()
-                .any(|(path, document)| is_owner_item(path, document) && delivers_now(document));
-            if fairness_due && !owner_now_pending {
+            let owner_urgent_now = pending.iter().any(|(path, document)| {
+                is_owner_item(path, document)
+                    && effective_priority(path, document) == Priority::Urgent
+                    && effective_delivers_now(path, document)
+            });
+            if fairness_due && !owner_urgent_now {
                 // Only the OLDEST normal item may go mid-turn: a newer one
                 // never jumps an older slash command or handoff, which
                 // itself waits for the boundary.
-                let oldest_normal = pending
-                    .iter()
-                    .find(|(_, document)| priority_of(document) == Priority::Normal);
+                let oldest_normal = pending.iter().find(|(path, document)| {
+                    effective_priority(path, document) == Priority::Normal
+                });
                 let aged = oldest_normal.filter(|(path, document)| {
                     is_batchable(path, document)
                         && queue::message_id_from_path(path).is_ok_and(|identifier| {
@@ -1133,34 +1594,23 @@ impl Wrapper {
             let head_special = fairness_due
                 && pending
                     .iter()
-                    .find(|(_, document)| priority_of(document) == Priority::Normal)
+                    .find(|(path, document)| effective_priority(path, document) == Priority::Normal)
                     .is_some_and(|(path, document)| !is_batchable(path, document));
-            // Mid-turn only `now` items go, one at a time; owner items
-            // first, and a `now` item never overtakes an older unexpired
-            // item of its own priority that is still waiting.
-            let mut order: Vec<usize> = (0..pending.len()).collect();
-            order.sort_by_key(|index| !is_owner_item(&pending[*index].0, &pending[*index].1));
+            // Mid-turn only effective `now` items go, one at a time in
+            // this slice (#2834 Slice C; an urgent head carries backlog
+            // in Slice D): urgent owner, peer, then watcher, and a
+            // non-owner item never overtakes an older unexpired item
+            // [`overtakes_older`] makes it wait for.
             let mut cleared: Vec<usize> = Vec::new();
-            for index in order {
+            for index in busy_order(&pending) {
                 let (path, document) = &pending[index];
-                if !delivers_now(document) {
+                if !effective_delivers_now(path, document) {
                     continue;
                 }
                 if head_special && !is_owner_item(path, document) {
                     continue;
                 }
-                let owner = is_owner_item(path, document);
-                let overtakes_older_peer = !owner
-                    && pending[..index]
-                        .iter()
-                        .enumerate()
-                        .any(|(older_index, (_, older))| {
-                            !cleared.contains(&older_index)
-                                && priority_of(older) == priority_of(document)
-                                && !matches!(older.get("not_after").and_then(Value::as_u64),
-                                             Some(deadline) if deadline <= queue::now_millis())
-                        });
-                if overtakes_older_peer {
+                if overtakes_older(&pending, index, &cleared, queue::now_millis()) {
                     continue;
                 }
                 let delivered = self.deliver(path, document.clone())?;
@@ -1173,20 +1623,25 @@ impl Wrapper {
         }
         // At an idle turn boundary, deliver ALL queued items in one prompt
         // (#1479): each item keeps its own sender header, owner items first
-        // and individually headed (#698). Only the harness input limit
+        // and individually headed (#698), then peer urgent, watcher
+        // urgent, normal, and low (#2834). Only the harness input limit
         // splits the queue, into as few prompts as fit, never truncating an
         // item; later groups wait for the next boundary.
-        let mut items = pending;
-        items.sort_by_key(|(path, document)| !is_owner_item(path, document));
+        let oldest_normal = pending
+            .iter()
+            .find(|(path, document)| effective_priority(path, document) == Priority::Normal)
+            .cloned();
+        let order = idle_order(&pending);
+        let mut slots: Vec<Option<_>> = pending.into_iter().map(Some).collect();
+        let mut items: Vec<_> = order
+            .into_iter()
+            .map(|index| slots[index].take().expect("each index once"))
+            .collect();
         // #2590: when fairness is due and the oldest normal item is
         // special, it goes alone at this boundary ahead of non-owner
         // urgents (owner items still first, above): otherwise every
         // boundary would spend itself on the batchable urgents ahead of
         // it and it (and everything behind it) would starve.
-        let oldest_normal = items
-            .iter()
-            .find(|(_, document)| priority_of(document) == Priority::Normal)
-            .cloned();
         if let Some((special_path, special_document)) = oldest_normal {
             let aged = queue::message_id_from_path(&special_path).is_ok_and(|identifier| {
                 self.normal_seen_at
@@ -1480,6 +1935,8 @@ impl Wrapper {
                     .insert("harness_queued_at".to_owned(), json!(unix_seconds()));
                 atomic_json(&current.inflight, &Value::Object(current.document.clone()))?;
                 let document = &current.document;
+                // #2834: queued events do not change; priority and deliver
+                // below are the stored fields, not the effective ordering.
                 let data = json!({
                     "queue_id": current.queue_id,
                     "harness_input_id": uuid,
@@ -1498,21 +1955,24 @@ impl Wrapper {
             InputState::Started if is_current => {
                 let mut current = self.current.take().expect("current input");
                 let mid_turn = self.busy;
-                if priority_of(&current.document) == Priority::Normal
-                    || current
-                        .batch
-                        .iter()
-                        .any(|member| priority_of(&member.document) == Priority::Normal)
+                // Fairness counts effective priority (#2834): a child-done
+                // notice is the turn's normal input, never a mid-turn
+                // urgent start, and its start can discharge the debt.
+                let primary = effective_priority(&current.lane, &current.document);
+                if primary == Priority::Normal
+                    || current.batch.iter().any(|member| {
+                        effective_priority(&member.lane, &member.document) == Priority::Normal
+                    })
                 {
                     self.turn_had_normal = true;
                 }
-                if mid_turn && priority_of(&current.document) == Priority::Urgent {
+                if mid_turn && primary == Priority::Urgent {
                     self.turn_mid_urgent_starts = self.turn_mid_urgent_starts.saturating_add(1);
                 }
                 // An aged normal that starts discharges the fairness debt:
                 // urgents and normals alternate instead of every queued
                 // normal counting as aged for the rest of the turn.
-                if priority_of(&current.document) == Priority::Normal
+                if primary == Priority::Normal
                     && (self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3)
                 {
                     self.urgent_only_boundaries = 0;

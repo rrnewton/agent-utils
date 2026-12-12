@@ -446,9 +446,10 @@ Code is the harness observed here. Muse goes through the same queue code.
 without it count as `now` when their priority is `urgent`.
 
 - `turn-boundary`, the default for `agentctl send`. The item waits until
-  the agent is idle. Idle items go to the harness as one combined input,
-  owner items first. A raw item whose text starts with `/` (owner raw or
-  console input; an attributed `send` starts with its header) or a turnover
+  the agent is idle. Idle items go to the harness as one combined input:
+  owner items first by priority, then peer urgent, watcher urgent, normal
+  in queue order, and low (#2834). A raw item whose text starts with `/`
+  (owner raw or console input; an attributed `send` starts with its header) or a turnover
   item always goes alone.
 - `now`, from `send --urgent` to a headless agent, or the chat bridge's
   `--deliver-while-working`. This applies to every bridged owner message
@@ -462,6 +463,22 @@ without it count as `now` when their priority is `urgent`.
 
 Either way, only one input is in flight at a time, and the queue settles
 an item when the harness reports that the model started it.
+
+**Urgent rank and child-done (#2834), the same wrapper code for Claude
+Code and Muse.** Rank comes from existing queue fields in memory; no
+stored file changes. Owner shape wins first. An exact watch-agents
+child-done notice (hashed id, supersede key, and verdict line agreeing,
+red included) counts as normal and turn-boundary, with its file and
+`input.queued` event keeping the stored fields. Other watcher notices
+are the enumerated producer id-and-text shapes (`agent-watch-`,
+status-request, recovery attempt, ladder, draft, and backstop colon
+families, and restore watch alerts); `from` proves nothing, and unknown
+internal work stays peer. Busy urgent `now` inputs go owner, peer, then
+watcher, in queue order inside a rank, each as its own write for now,
+behind an older unexpired urgent input of the same or a higher rank. The
+#2590 fairness backstop counts effective priority, so an aged child-done
+notice can be the released normal; low inputs have no fairness bound.
+Interactive, unknown-TUI, and cloud delivery gain no such rank here.
 
 **What an interrupt does.** The triggers are `agentctl interrupt NAME`,
 or `/interrupt` in `agentctl console`.

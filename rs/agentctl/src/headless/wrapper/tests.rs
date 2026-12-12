@@ -1307,6 +1307,935 @@ fn an_owner_agent_item_has_no_owner_standing() {
     assert!(!owner(json!({"from": "turnover-timer", "text": "note"})));
 }
 
+/// One stored queue item as the producers write it (#2834): `from` is an
+/// agent name by default, as a watcher process can carry one, so no case
+/// below can pass on the sender field.
+fn rank_item(id: &str, text: &str, extra: Value) -> (PathBuf, Map<String, Value>) {
+    let mut document = json!({"id": id, "text": text, "from": "watcher-lane",
+                              "priority": "urgent", "deliver": "now"});
+    if let (Some(document), Some(extra)) = (document.as_object_mut(), extra.as_object()) {
+        document.extend(extra.clone());
+    }
+    (
+        PathBuf::from(format!("/q/inbox.v2/{id}.json")),
+        document.as_object().unwrap().clone(),
+    )
+}
+
+fn child_done_text(agent: &str, warning: Option<&str>, verdict: &str) -> String {
+    let notice = format!(
+        "[agentctl watch-agents] {agent} finished its turn:\n\
+         - {agent}: finished its turn with a verdict ({verdict})\n\
+         Read its reply with `agentctl read {agent}`, then give it its next task or stop it."
+    );
+    match warning {
+        Some(warning) => format!("[agentctl watch-agents] {agent}: {warning}\n{notice}"),
+        None => notice,
+    }
+}
+
+const CHILD_ID: &str = "agent-watch-done-0123456789abcdef";
+
+fn child_done_extra(key: &str) -> Value {
+    json!({"supersede_key": key})
+}
+
+#[test]
+fn headless_classification_names_every_watcher_family_and_no_spoof() {
+    // #2834 Slice C: one table for every producer family that can land
+    // in a headless queue urgent, its requeue suffixes where the watcher
+    // can make them, the peer controls, and one-field spoofs.
+    let child = child_done_text("lane", None, "DONE: the thing is complete");
+    let child_key = "child-done:lane:child-done:1760000000";
+    let status = "Status request waiting for you (new): lane asks in /w/lane-status.md \
+                  line 3, 5m ago: land it\nAnswer it, then mark the heading answered.";
+    let mut cases: Vec<(&str, String, String, Value, ItemClass)> = Vec::new();
+    let mut case =
+        |label: &'static str, id: &str, text: &str, extra: Value, expected: ItemClass| {
+            cases.push((label, id.to_owned(), text.to_owned(), extra, expected));
+        };
+    // Child-done at every idle level, red included, and requeued.
+    case(
+        "child",
+        CHILD_ID,
+        &child,
+        child_done_extra(child_key),
+        ItemClass::ChildDone,
+    );
+    case(
+        "child 4-hour",
+        &format!("{CHILD_ID}-r1"),
+        &child_done_text(
+            "lane",
+            Some("IDLE WARNING: idle for 4h (4-hour escalation)"),
+            "DONE: x",
+        ),
+        child_done_extra(&format!("{child_key}:idle1")),
+        ItemClass::ChildDone,
+    );
+    case(
+        "child 12-hour",
+        &format!("{CHILD_ID}-r2"),
+        &child_done_text(
+            "lane",
+            Some("IDLE WARNING: idle for 12h (12-hour escalation)"),
+            "DONE: x",
+        ),
+        child_done_extra(&format!("{child_key}:idle2")),
+        ItemClass::ChildDone,
+    );
+    case(
+        "child red",
+        &format!("{CHILD_ID}-r3"),
+        &child_done_text(
+            "lane",
+            Some("RED ALERT: idle for 25h, over 24 hours; give it work, stop it, or mark it standing"),
+            "BLOCKED: needs a decision",
+        ),
+        child_done_extra(&format!("{child_key}:idle3")),
+        ItemClass::ChildDone,
+    );
+    // Every agent-watch- subfamily, with the watch-agents opening.
+    for (label, id, text) in [
+        ("batch", "agent-watch-0123456789abcdef", "[agentctl watch-agents] 2 agent(s) need attention:\n- lane: dead"),
+        ("batch requeued", "agent-watch-0123456789abcdef-r3", "[agentctl watch-agents] 1 agent(s) need attention:\n- lane: dead"),
+        ("coordinator blocked", "agent-watch-coordinator-blocked-lead-1760000000", "[agentctl watch-agents] lead is waiting at a question or permission prompt in its TUI"),
+        ("deny", "agent-watch-deny-lane-0123456789abcdef-1760000000", "[agentctl watch-agents] lane: your harness asked a person to approve a call"),
+        ("deny fyi", "agent-watch-deny-fyi-lane-0123456789abcdef-1760000000", "[agentctl watch-agents] FYI lane: refused a permission prompt"),
+        ("jam", "agent-watch-jam-lane-1760000000", "[agentctl watch-agents] deliveries to lane are waiting: a lock is held"),
+        ("masked", "agent-watch-masked-lane-42-1760000000", "[agentctl watch-agents] process 42 of agent lane is working inside a masked path"),
+        ("owner stuck", "agent-watch-owner-stuck-lane-1760000000", "[agentctl watch-agents] 19:05 ET: the owner's chat messages to lane are not being read"),
+        ("held", "agent-watch-held-lane-lead-1760000000", "[agentctl watch-agents] messages to lane are held: 2 waiting"),
+        ("quarantine", "agent-watch-quarantine-0123456789abcdef", "[agentctl watch-agents] a message to lane was quarantined as a PROBABLE misroute"),
+        ("sender states", "agent-watch-sender-states-0123456789abcdef", "[agentctl watch-agents] where your messages stand:"),
+        ("undelivered", "agent-watch-undelivered-0123456789abcdef-lead", "[agentctl watch-agents] your message to lane was filed failed"),
+        ("team declarations", "agent-watch-team-declarations-1760000000", "[agentctl watch-agents] agent-teams declaration health: 1 red flag(s)"),
+        ("team undeliverable", "agent-watch-team-undeliverable-0123456789abcdef-1760000000", "[agentctl watch-agents] agent-teams refused 1 inter-team message(s)"),
+        ("stranded", "agent-watch-stranded-notices-0123456789abcdef-1760000000", "[agentctl watch-agents] 1 stranded notice(s) in this registry's .stranded-notices/"),
+    ] {
+        case(label, id, text, json!({}), ItemClass::Watcher);
+    }
+    case(
+        "status",
+        "status-request-0123456789abcdef",
+        status,
+        json!({"supersede_key": "status-request:lane 0123456789ab"}),
+        ItemClass::Watcher,
+    );
+    case(
+        "status requeued",
+        "status-request-0123456789abcdef-r2",
+        &status.replace("(new)", "(agent went idle with it open)"),
+        json!({"supersede_key": "status-request:lane 0123456789ab"}),
+        ItemClass::Watcher,
+    );
+    case(
+        "recovery",
+        "recovery-my-lane-1a2b-2-r1",
+        "[agentctl watch-agents] my-lane: recovery attempt 2: relaunched",
+        json!({"supersede_key": "recovery-my-lane-1a2b"}),
+        ItemClass::Watcher,
+    );
+    case(
+        "ladder dry-run",
+        "ladder:lane:restart:dry-run",
+        "agentctl watch recovery ladder dry-run: agent lane pane p1: blocked for 90s",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "ladder step",
+        "ladder:lane:sweep:1-r3",
+        "agentctl watch recovery ladder: lane: step sweep (cycle 1)",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "ladder operator",
+        "ladder:lane:operatorrequired:2",
+        "agentctl watch recovery ladder: lane: step operatorrequired (cycle 2)",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "draft unreadable",
+        "draft-unreadable:lane:unreadable:prompt-1",
+        "BLOCKED: lane's pane shows no recognisable editor, and a prompt agentctl typed \
+          sits stranded in its queue (prompt-1); deliveries to lane have been blocked",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "draft unattributed",
+        "draft-unattributed:lane:0123456789abcdef-r1",
+        "BLOCKED: lane's composer holds unsubmitted text agentctl cannot attribute (\"half\")",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "draft swept",
+        "draft-swept:lane:prompt-1",
+        "agentctl watch flushed an unsent draft agentctl had typed into lane's editor \
+          (idle sweep): submitted",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "draft blocked",
+        "draft-sweep-blocked:lane:prompt-1",
+        "BLOCKED: agentctl watch could not flush an unsent draft it typed into lane's \
+          editor after 2 tries: no editor",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "backstop held",
+        "gen-backstop-held:lane:prompt-1",
+        "agentctl watch backstop held: a prompt agentctl delivered to lane looks stuck in \
+          its pane, but an approval or permission prompt is showing (allow?)",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "backstop blocked",
+        "gen-backstop-blocked:lane:prompt-1-r2",
+        "BLOCKED: a prompt agentctl delivered to lane (message prompt-1) is still \
+          unsubmitted in pane p1 after 3 Enter press(es)",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "backstop pressed",
+        "gen-backstop:lane:prompt-1:2",
+        "agentctl watch backstop pressed Enter on a stuck prompt agentctl had delivered \
+          to lane (message prompt-1, press 2 of 3): pressed",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "restore watch",
+        "watch-1760000000",
+        "[agentctl watch] 2 problem(s) it could not repair:\n- agent lane: dead",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "restore duplicate",
+        "watch-duplicate-1760000000000-0",
+        "[agentctl watch] duplicate of lane outside the registry's workspace: w1 t1 p1 \
+          (reported, not acted on)",
+        json!({}),
+        ItemClass::Watcher,
+    );
+    // Peer controls: internal work that is not a watcher notice, and a
+    // peer send whose sender reads as agentctl.
+    case(
+        "restore notice",
+        "restore-abcd1234",
+        "[agentctl restore] The host restarted: boot abcd1234.",
+        json!({"supersede_key": "restore-notice"}),
+        ItemClass::Peer,
+    );
+    case(
+        "restore catchup",
+        "restore-catchup-abcd1234-lane",
+        "[agentctl restore] lane: you were restored after the host restarted (boot abcd).",
+        json!({"supersede_key": "restore-catchup"}),
+        ItemClass::Peer,
+    );
+    case(
+        "chat reminder",
+        &format!("chat-reminder-{}", "a".repeat(64)),
+        "[chat-bridge] the owner is still waiting for a reply",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "turnover handoff",
+        "turnover-nonce1",
+        "[from agentctl-turnover via agentctl]\nthe handoff",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "restart notice",
+        "restart-g2-h1",
+        "[agentctl] Your harness exited and was restarted at 2026-12-12T00:00:00Z",
+        json!({"priority": "normal", "deliver": "turn-boundary"}),
+        ItemClass::Peer,
+    );
+    case(
+        "peer stop",
+        "peer-1",
+        "[from lead via agentctl]\nSTOP now",
+        json!({"from": "agentctl"}),
+        ItemClass::Peer,
+    );
+    case(
+        "unknown internal",
+        "internal-1",
+        "[agentctl] a notice from a newer tool",
+        json!({"from": "agentctl"}),
+        ItemClass::Peer,
+    );
+    // One spoofed field, or one field that disagrees, demotes nothing. A
+    // child-done mismatch with the watcher id and opening stays watcher.
+    case(
+        "child id alone",
+        CHILD_ID,
+        "[from lead via agentctl]\nSTOP",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "child key alone",
+        "peer-2",
+        "[from lead via agentctl]\nSTOP",
+        child_done_extra(child_key),
+        ItemClass::Peer,
+    );
+    case(
+        "child text alone",
+        "peer-3",
+        &child,
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "child without key",
+        CHILD_ID,
+        &child,
+        json!({}),
+        ItemClass::Watcher,
+    );
+    case(
+        "child agent mismatch",
+        CHILD_ID,
+        &child,
+        child_done_extra("child-done:other:child-done:1760000000"),
+        ItemClass::Watcher,
+    );
+    case(
+        "child verdict mismatch",
+        CHILD_ID,
+        &child.replace("- lane: finished", "- other: finished"),
+        child_done_extra(child_key),
+        ItemClass::Watcher,
+    );
+    case(
+        "child idle0",
+        CHILD_ID,
+        &child,
+        child_done_extra(&format!("{child_key}:idle0")),
+        ItemClass::Watcher,
+    );
+    case(
+        "child idle4",
+        CHILD_ID,
+        &child,
+        child_done_extra(&format!("{child_key}:idle4")),
+        ItemClass::Watcher,
+    );
+    case(
+        "child clock",
+        CHILD_ID,
+        &child,
+        child_done_extra("child-done:lane:child-done:01760000000"),
+        ItemClass::Watcher,
+    );
+    case(
+        "child short hash",
+        "agent-watch-done-0123456789abcde",
+        &child,
+        child_done_extra(child_key),
+        ItemClass::Watcher,
+    );
+    case(
+        "child upper hash",
+        "agent-watch-done-0123456789ABCDEF",
+        &child,
+        child_done_extra(child_key),
+        ItemClass::Watcher,
+    );
+    case(
+        "child r4",
+        &format!("{CHILD_ID}-r4"),
+        &child,
+        child_done_extra(child_key),
+        ItemClass::Watcher,
+    );
+    case(
+        "stored id differs",
+        CHILD_ID,
+        &child,
+        json!({"id": "peer-4", "supersede_key": child_key}),
+        ItemClass::Peer,
+    );
+    case(
+        "watcher id alone",
+        "agent-watch-0123456789abcdef",
+        "STOP",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "watcher opening alone",
+        "peer-5",
+        "[agentctl watch-agents] STOP",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "status without key",
+        "status-request-0123456789abcdef",
+        status,
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "status agent mismatch",
+        "status-request-0123456789abcdef",
+        status,
+        json!({"supersede_key": "status-request:other 0123456789ab"}),
+        ItemClass::Peer,
+    );
+    case(
+        "status r4",
+        "status-request-0123456789abcdef-r4",
+        status,
+        json!({"supersede_key": "status-request:lane 0123456789ab"}),
+        ItemClass::Peer,
+    );
+    case(
+        "recovery attempt mismatch",
+        "recovery-lane-1a2b-2",
+        "[agentctl watch-agents] lane: recovery attempt 3: relaunched",
+        json!({"supersede_key": "recovery-lane-1a2b"}),
+        ItemClass::Peer,
+    );
+    case(
+        "ladder text mismatch",
+        "ladder:lane:sweep:1",
+        "agentctl watch recovery ladder: other: step sweep (cycle 1)",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "ladder step unknown",
+        "ladder:lane:kill:1",
+        "agentctl watch recovery ladder: lane: step kill (cycle 1)",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "draft agent mismatch",
+        "draft-swept:lane:prompt-1",
+        "agentctl watch flushed an unsent draft agentctl had typed into other's editor \
+          (idle sweep): submitted",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "backstop press mismatch",
+        "gen-backstop:lane:prompt-1:2",
+        "agentctl watch backstop pressed Enter on a stuck prompt agentctl had delivered \
+          to lane (message prompt-1, press 3 of 3): pressed",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "restore watch requeued",
+        "watch-1760000000-r1",
+        "[agentctl watch] 1 problem(s) it could not repair:\n- agent lane: dead",
+        json!({}),
+        ItemClass::Peer,
+    );
+    case(
+        "restore watch text alone",
+        "peer-6",
+        "[agentctl watch] 1 problem(s) it could not repair:\n- agent lane: dead",
+        json!({}),
+        ItemClass::Peer,
+    );
+    // Owner shape wins over every watcher field.
+    case(
+        "owner child shape",
+        CHILD_ID,
+        &child,
+        json!({"from": "owner", "supersede_key": child_key}),
+        ItemClass::Owner,
+    );
+    case(
+        "owner console",
+        "console-1",
+        "stop that",
+        json!({"from": "console:alice", "origin": {"kind": "console"}}),
+        ItemClass::Owner,
+    );
+    for (label, id, text, extra, expected) in cases {
+        let (path, document) = rank_item(&id, &text, extra);
+        assert_eq!(classify(&path, &document), expected, "{label}: {id}");
+    }
+    // Effective fields: only the exact child-done notice moves, and only
+    // in memory.
+    let (path, document) = rank_item(CHILD_ID, &child, child_done_extra(child_key));
+    assert_eq!(effective_priority(&path, &document), Priority::Normal);
+    assert!(!effective_delivers_now(&path, &document));
+    assert_eq!(document["priority"], "urgent");
+    assert_eq!(document["deliver"], "now");
+    let (path, document) = rank_item(CHILD_ID, &child, json!({}));
+    assert_eq!(effective_priority(&path, &document), Priority::Urgent);
+    assert!(effective_delivers_now(&path, &document));
+}
+
+#[test]
+fn headless_rank_order_and_the_older_item_barrier() {
+    // #2834 Slice C, from queue order: busy urgents rank before the
+    // normal and low loop, idle owners keep the front, and the barrier
+    // is by effective priority and urgent rank.
+    let watcher = |id: &str, extra: Value| {
+        rank_item(
+            id,
+            "[agentctl watch-agents] 1 agent(s) need attention:",
+            extra,
+        )
+    };
+    let child = rank_item(
+        CHILD_ID,
+        &child_done_text("lane", None, "DONE: x"),
+        child_done_extra("child-done:lane:child-done:1760000000"),
+    );
+    let pending = vec![
+        watcher("agent-watch-1111111111111111", json!({})), // 0 watcher urgent
+        child.clone(),                                      // 1 child-done
+        rank_item("peer-1", "STOP", json!({})),             // 2 peer urgent
+        rank_item(
+            "own-normal",
+            "note",
+            json!({"from": "owner", "priority": "normal"}),
+        ), // 3
+        rank_item("normal-1", "note", json!({"priority": "normal"})), // 4
+        rank_item("own-urgent", "now", json!({"from": "owner"})), // 5
+        rank_item("low-1", "later", json!({"priority": "low"})), // 6
+        rank_item(
+            "own-low",
+            "later",
+            json!({"from": "owner", "priority": "low"}),
+        ), // 7
+        watcher("agent-watch-2222222222222222", json!({})), // 8 watcher urgent
+    ];
+    assert_eq!(busy_order(&pending), vec![5, 2, 0, 8, 3, 7, 1, 4, 6]);
+    assert_eq!(idle_order(&pending), vec![5, 3, 7, 2, 0, 8, 1, 4, 6]);
+
+    let barrier = |items: Vec<(PathBuf, Map<String, Value>)>, cleared: &[usize]| {
+        overtakes_older(&items, items.len() - 1, cleared, 2_000)
+    };
+    let boundary = json!({"deliver": "turn-boundary"});
+    // A peer STOP passes an older watcher, turn-boundary or not, and an
+    // older child-done notice never blocks it.
+    assert!(!barrier(
+        vec![
+            watcher("agent-watch-1111111111111111", boundary.clone()),
+            rank_item("peer-1", "STOP", json!({}))
+        ],
+        &[]
+    ));
+    assert!(!barrier(
+        vec![child.clone(), rank_item("peer-1", "STOP", json!({}))],
+        &[]
+    ));
+    // Same or higher urgent rank holds, owner included; an expired or
+    // already cleared older item does not.
+    assert!(barrier(
+        vec![
+            rank_item("peer-0", "first", boundary.clone()),
+            rank_item("peer-1", "STOP", json!({}))
+        ],
+        &[]
+    ));
+    assert!(barrier(
+        vec![
+            rank_item("peer-0", "first", boundary.clone()),
+            watcher("agent-watch-1111111111111111", json!({}))
+        ],
+        &[]
+    ));
+    assert!(barrier(
+        vec![
+            rank_item(
+                "own-0",
+                "first",
+                json!({"from": "owner", "deliver": "turn-boundary"})
+            ),
+            rank_item("peer-1", "STOP", json!({}))
+        ],
+        &[]
+    ));
+    assert!(!barrier(
+        vec![
+            rank_item(
+                "peer-0",
+                "first",
+                json!({"deliver": "turn-boundary", "not_after": 2000})
+            ),
+            rank_item("peer-1", "STOP", json!({}))
+        ],
+        &[]
+    ));
+    assert!(!barrier(
+        vec![
+            rank_item("peer-0", "first", boundary.clone()),
+            rank_item("peer-1", "STOP", json!({}))
+        ],
+        &[0]
+    ));
+    // A normal now item waits for the older child-done notice, a low one
+    // for an older low one, and the owner is exempt.
+    assert!(barrier(
+        vec![
+            child,
+            rank_item("normal-1", "now", json!({"priority": "normal"}))
+        ],
+        &[]
+    ));
+    assert!(barrier(
+        vec![
+            rank_item(
+                "low-0",
+                "first",
+                json!({"priority": "low", "deliver": "turn-boundary"})
+            ),
+            rank_item("low-1", "now", json!({"priority": "low"}))
+        ],
+        &[]
+    ));
+    assert!(!barrier(
+        vec![
+            rank_item("peer-0", "first", boundary),
+            rank_item("own-1", "now", json!({"from": "owner"}))
+        ],
+        &[]
+    ));
+}
+
+fn started_ids(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "input.started")
+        .filter_map(|event| event.data["queue_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn busy_urgents_go_owner_peer_watcher_in_queue_order_as_separate_writes() {
+    // #2834 Slice C: the short-lived separate-write rank test. Slice D
+    // makes the head carry this backlog in one combined input instead.
+    // The hold proves every item is pending at one scan.
+    let fixture = Fixture::new("rank-busy", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    assert_eq!(fixture.request("hold")["ok"], true);
+    let urgent = |at: u64| json!({"priority": "urgent", "deliver": "now", "queued_at": at});
+    fixture.enqueue(
+        "agent-watch-1111111111111111",
+        "[agentctl watch-agents] 1 agent(s) need attention: watcher one",
+        urgent(1),
+    );
+    fixture.enqueue(
+        "agent-watch-2222222222222222",
+        "[agentctl watch-agents] 1 agent(s) need attention: watcher two ENDTURN",
+        urgent(2),
+    );
+    fixture.enqueue("peer-1", "peer one", urgent(3));
+    fixture.enqueue("peer-2", "peer two", urgent(4));
+    fixture.enqueue(
+        "own-1",
+        "owner one",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now", "queued_at": 5}),
+    );
+    fixture.enqueue(
+        "own-2",
+        "owner two",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now", "queued_at": 6}),
+    );
+    assert_eq!(fixture.request("release")["ok"], true);
+    fixture.wait("watcher two started", || {
+        fixture.has_event("input.started", |data| {
+            data["queue_id"] == "agent-watch-2222222222222222"
+        })
+    });
+    assert_eq!(
+        started_ids(&fixture),
+        [
+            "start1",
+            "own-1",
+            "own-2",
+            "peer-1",
+            "peer-2",
+            "agent-watch-1111111111111111",
+            "agent-watch-2222222222222222"
+        ]
+    );
+    let events = fixture.events();
+    for event in events
+        .iter()
+        .filter(|e| e.kind == "input.started" && e.data["queue_id"] != "start1")
+    {
+        assert_eq!(event.data["mid_turn"], true, "{event:?}");
+        assert!(event.data.get("batched").is_none(), "{event:?}");
+    }
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "input.queued").count(),
+        7,
+        "one write per item in this slice"
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_older_child_done_notice_neither_blocks_a_stop_nor_goes_mid_turn_alone() {
+    // #2834 Slice C: the stored urgent `now` notice counts as normal and
+    // turn-boundary in memory only, so a later peer STOP goes first, the
+    // notice stays pending through a proved busy scan of its own, and
+    // its file and queued event keep the stored fields.
+    let fixture = Fixture::new("rank-child-stop", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    assert_eq!(fixture.request("hold")["ok"], true);
+    let text = child_done_text("lane", None, "DONE: CHILD-MARKER complete");
+    fixture.enqueue(
+        CHILD_ID,
+        &text,
+        json!({"from": "watcher-lane", "priority": "urgent", "deliver": "now",
+                           "queued_at": 1,
+                           "supersede_key": "child-done:lane:child-done:1760000000"}),
+    );
+    fixture.enqueue(
+        "peer-1",
+        "STOP now",
+        json!({"priority": "urgent", "deliver": "now", "queued_at": 2}),
+    );
+    let stored_path = fixture.queue().join(format!("inbox.v2/{CHILD_ID}.json"));
+    let stored = fs::read(&stored_path).unwrap();
+    assert_eq!(fixture.request("release")["ok"], true);
+    fixture.wait("STOP started mid-turn", || {
+        fixture.has_event("input.started", |data| {
+            data["queue_id"] == "peer-1" && data["mid_turn"] == true
+        })
+    });
+    // A status answer is read only after the started tick finished its
+    // rescan, so a busy scan with the notice alone has provably run.
+    assert_eq!(fixture.request("status")["busy"], true);
+    assert_eq!(fixture.state(CHILD_ID), Some(queue::MessageState::Pending));
+    assert_eq!(
+        fs::read(&stored_path).unwrap(),
+        stored,
+        "stored document unchanged"
+    );
+    assert!(!fixture.has_event("input.started", |data| data["queue_id"] == CHILD_ID));
+    fixture.enqueue(
+        "end1",
+        "ENDTURN owner line",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now", "queued_at": 3}),
+    );
+    fixture.wait("child started at the boundary", || {
+        fixture.has_event("input.started", |data| {
+            data["queue_id"] == CHILD_ID && data["mid_turn"] == false
+        })
+    });
+    assert!(
+        fixture.has_event("input.queued", |data| {
+            data["queue_id"] == CHILD_ID && data["priority"] == "urgent" && data["deliver"] == "now"
+        }),
+        "the queued event keeps the stored fields"
+    );
+    let processed =
+        queue::load_message(&fixture.queue().join(format!("processed/{CHILD_ID}.json"))).unwrap();
+    assert_eq!(processed["text"], text);
+    assert_eq!(processed["priority"], "urgent");
+    assert_eq!(processed["deliver"], "now");
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_child_done_notice_counts_as_the_fairness_normal_and_discharges_it() {
+    // #2834 with #2590: three mid-turn urgents release the aged
+    // child-done notice as the oldest normal, an owner normal `now`
+    // item behind it holding nothing back, and its start discharges
+    // the debt, so the fourth urgent goes before the next normal.
+    let fixture = Fixture::new("rank-child-fair", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    assert_eq!(fixture.request("hold")["ok"], true);
+    fixture.enqueue(
+        CHILD_ID,
+        &child_done_text("lane", None, "DONE: x"),
+        json!({"from": "watcher-lane", "priority": "urgent", "deliver": "now",
+                           "queued_at": 1,
+                           "supersede_key": "child-done:lane:child-done:1760000000"}),
+    );
+    fixture.enqueue(
+        "own-normal",
+        "owner normal now",
+        json!({"from": "owner", "priority": "normal", "deliver": "now", "queued_at": 2}),
+    );
+    fixture.enqueue("n1", "normal one", json!({"queued_at": 2}));
+    for (at, id, text) in [
+        (3, "u1", "urgent one"),
+        (4, "u2", "urgent two"),
+        (5, "u3", "urgent three"),
+        (6, "u4", "ENDTURN urgent four"),
+    ] {
+        fixture.enqueue(
+            id,
+            text,
+            json!({"priority": "urgent", "deliver": "now", "queued_at": at}),
+        );
+    }
+    assert_eq!(fixture.request("release")["ok"], true);
+    fixture.wait("normal started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n1")
+    });
+    assert_eq!(
+        started_ids(&fixture),
+        [
+            "start1",
+            "u1",
+            "u2",
+            "u3",
+            CHILD_ID,
+            "u4",
+            "own-normal",
+            "n1"
+        ]
+    );
+    assert!(fixture.has_event("input.started", |data| {
+        data["queue_id"] == CHILD_ID && data["mid_turn"] == true
+    }));
+    assert!(fixture.has_event("input.started", |data| {
+        data["queue_id"] == "n1" && data["mid_turn"] == false
+    }));
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_idle_batch_ranks_urgents_and_keeps_child_done_in_its_normal_place() {
+    // #2834 Slice C: owner items first by priority, peer urgent, watcher
+    // urgent, normal in queue order with the child-done notice among
+    // them, then low; one combined input, one batch id, verbatim text.
+    let fixture = Fixture::new("rank-idle", "normal");
+    let child = child_done_text("lane", None, "DONE: CHILD-MARKER complete");
+    let item = |at: u64, priority: &str| json!({"priority": priority, "deliver": "turn-boundary", "queued_at": at});
+    fixture.enqueue("low-1", "LOW-MARKER", item(1, "low"));
+    fixture.enqueue(
+        "agent-watch-1111111111111111",
+        "[agentctl watch-agents] WATCHER-ONE need attention",
+        item(2, "urgent"),
+    );
+    fixture.enqueue("n1", "NORMAL-ONE", item(3, "normal"));
+    fixture.enqueue(
+        CHILD_ID,
+        &child,
+        json!({"from": "watcher-lane", "priority": "urgent", "deliver": "now",
+                           "queued_at": 4,
+                           "supersede_key": "child-done:lane:child-done:1760000000"}),
+    );
+    fixture.enqueue("peer-1", "PEER-ONE", item(5, "urgent"));
+    fixture.enqueue("n2", "NORMAL-TWO", item(6, "normal"));
+    fixture.enqueue(
+        "agent-watch-2222222222222222",
+        "[agentctl watch-agents] WATCHER-TWO need attention",
+        item(7, "urgent"),
+    );
+    fixture.enqueue("peer-2", "PEER-TWO", item(8, "urgent"));
+    fixture.enqueue(
+        "own-low",
+        "OWNER-LOW",
+        json!({"from": "owner", "priority": "low", "queued_at": 9}),
+    );
+    fixture.enqueue(
+        "own-1",
+        "OWNER-URGENT",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now", "queued_at": 10}),
+    );
+    let handle = fixture.start();
+    fixture.wait("low started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "low-1")
+    });
+    let expected = [
+        "own-1",
+        "own-low",
+        "peer-1",
+        "peer-2",
+        "agent-watch-1111111111111111",
+        "agent-watch-2222222222222222",
+        "n1",
+        CHILD_ID,
+        "n2",
+        "low-1",
+    ];
+    assert_eq!(started_ids(&fixture), expected);
+    let batch_ids: Vec<_> = expected
+        .iter()
+        .map(|id| {
+            queue::load_message(&fixture.queue().join(format!("processed/{id}.json"))).unwrap()
+                ["batch_id"]
+                .clone()
+        })
+        .collect();
+    assert!(
+        batch_ids
+            .iter()
+            .all(|id| *id == batch_ids[0] && !id.is_null()),
+        "{batch_ids:?}"
+    );
+    fixture.wait("echo", || fixture.has_event("assistant.text", |_| true));
+    let echo = fixture
+        .events()
+        .iter()
+        .find(|event| event.kind == "assistant.text")
+        .and_then(|event| event.data["text"].as_str().map(str::to_owned))
+        .unwrap();
+    let markers = [
+        "OWNER-URGENT",
+        "OWNER-LOW",
+        "PEER-ONE",
+        "PEER-TWO",
+        "WATCHER-ONE",
+        "WATCHER-TWO",
+        "NORMAL-ONE",
+        "CHILD-MARKER",
+        "NORMAL-TWO",
+        "LOW-MARKER",
+    ];
+    let positions: Vec<_> = markers
+        .iter()
+        .map(|marker| echo.find(marker).unwrap())
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{echo}");
+    assert!(echo.contains(&child), "child-done text verbatim: {echo}");
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|e| e.kind == "input.queued")
+            .count(),
+        1,
+        "one queued event for the primary item"
+    );
+    fixture.stop(handle);
+}
+
 #[test]
 fn batch_groups_split_only_at_the_input_limit_and_never_truncate() {
     // #1479 guard: as few prompts as fit, no item ever cut.

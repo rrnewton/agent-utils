@@ -4275,10 +4275,11 @@ after a 120 s startup grace for a harness that just started), and an input queue
 but left unstarted for 30 s by an idle harness is not waited on forever: both go
 to `failed/` as `possibly_submitted`. An input cancelled before it started goes
 back to its lane.
-The next item is written only after the previous one started. Items with
-`priority: urgent` (`send --urgent`) or `deliver: now` are written mid-turn and
-start between tool calls; the default, `turn-boundary`, waits for the running
-turn to end. On start, an `inflight/` item that was written before a crash is
+The next item is written only after the previous one started. Effective
+`deliver: now` items are written mid-turn and start between tool calls; the
+default, `turn-boundary`, waits for the running turn to end. Urgent rank and
+the child-done demotion are under **Delivery, interrupts and cancelled
+inputs** below. On start, an `inflight/` item that was written before a crash is
 looked up in the harness transcript: one the model received moves to
 `processed/` with `recovered: transcript`; one the harness exited before
 queueing, with the transcript proving no turn began, goes back to its lane
@@ -4511,6 +4512,38 @@ and a chat bridge with `--deliver-while-working` queue a `deliver: now`
 input instead. That input is written into the running turn and starts at
 the next tool boundary, so a long tool call still holds it; it does not
 interrupt the turn.
+
+Urgent inputs rank by whose work they are (#2834 agentctl-delivery-lag).
+The wrapper derives the rank in memory from existing queue fields, so no
+stored file changes and an older build reads the same queue. Owner shape
+wins first. An exact watch-agents child-done notice — its hashed id,
+supersede key, and verdict line all agreeing, the 4-hour, 12-hour, and
+red notices included — counts as normal and turn-boundary whatever it
+stored, so a finish never blocks a peer STOP and is never written
+mid-turn as an urgent input; its file and its `input.queued` event keep the stored
+urgent `now` fields. Other watcher notices are the enumerated producer
+shapes, each needing its id shape and its text: `agent-watch-` notices,
+status-request pages, recovery attempts, the recovery-ladder, stale-draft,
+and stuck-paste colon families, and restore watch alerts, with `-r1` to
+`-r3` requeue suffixes only where that watcher can make them. The `from`
+field proves nothing, and restore notices, chat reminders, revive and
+restart work, turnover, and unknown internal items stay peer items, so a
+future watcher family ranks as peer until it is added.
+
+While a turn runs, an urgent `now` input goes before normal and low `now`
+inputs: owner urgent first, then peer urgent, then watcher urgent, in
+queue order inside a rank. Each still goes as its own write; an urgent
+input does not yet carry the backlog behind it. A non-owner urgent input
+waits for an older unexpired urgent input of its own or a higher rank, so
+it never jumps a same-rank turn-boundary input, and a normal or low input
+waits for an older one of its own effective priority. The fairness
+backstop stays: after an urgent-only boundary or three mid-turn urgent
+starts, the oldest aged batchable normal input, a child-done notice
+included, goes unless an owner urgent `now` input is pending, and an aged
+slash command or handoff holds non-owner inputs until its boundary. Low
+inputs have no fairness bound. At an idle boundary the combined input
+keeps owner items first by priority, then peer urgent, watcher urgent,
+normal in queue order, and low, with a special item alone as before.
 
 `agentctl interrupt` ends the running turn (`turn N interrupted`) and
 holds delivery for 30 s. Inputs still queued stay queued. An input that
