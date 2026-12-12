@@ -15,6 +15,8 @@ use agent_queue::identity::Ancestry;
 
 use super::*;
 
+mod handoff;
+
 /// The registry file holding the coordinator designation.
 pub(crate) const DESIGNATION_FILE: &str = "coordinator.json";
 /// Schema of [`DESIGNATION_FILE`].

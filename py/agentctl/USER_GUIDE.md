@@ -128,6 +128,16 @@ Differences from Herdr to know before relying on them:
   services listed above. Each refuses with that reason instead of
   guessing.
 
+### Preparing a coordinator succession
+
+`agentctl coordinator handoff plan NEXT --profile PROFILE --cwd PROJECT` records the current
+designation, verified lane inventory and intended successor in the registry's private handoff
+journal. Start NEXT with that profile, `--no-edges` and the printed `launch_purpose` after
+verifying its chat-disabled configuration. Run `agentctl coordinator handoff prepare ID`
+to pin its own live conversation and process. `agentctl coordinator handoff status` rereads
+the evidence and reports stale generations without changing the journal. Keep the outgoing
+coordinator in charge until separate lane, brief and chat receipts can authorize cutover.
+
 ### Rust subscription plugin discovery
 
 The Rust command inspects `~/.agentctl/plugins/` when `agentctl capabilities`,
