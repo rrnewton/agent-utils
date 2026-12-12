@@ -19,8 +19,11 @@
 //! `../dev/null` -- the scan knows no cwd), symlinks, dynamically built
 //! words, another wrapper (`ssh`, `su`/`runuser`/`doas`, `flock -c`,
 //! `watch`, `parallel`, a container or namespace tool, a wrapper option
-//! this scan does not know), and tools other than Bash/Read/Write/Edit
-//! are residuals. Refusals name a rule and a
+//! this scan does not know), a filler inside a command substitution on
+//! a pipe (`cmd | echo $(head -0)`), and tools other than
+//! Bash/Read/Write/Edit are residuals; in the other direction, a
+//! compound's own stdin redirection after its close is not tracked, so
+//! `cmd | (head -0) <file` still refuses. Refusals name a rule and a
 //! remedy only; they never echo the command or a path from it.
 
 use std::path::{Path, PathBuf};
@@ -235,6 +238,8 @@ enum Token {
     Word(Word),
     Pipe,
     Separator,
+    Open,
+    Close,
 }
 
 struct Heredoc {
@@ -248,20 +253,56 @@ struct Scanner {
     position: usize,
     depth: usize,
     rule: Option<Rule>,
+    /// Work left for lookahead (`matching`, arithmetic and quote skips).
+    /// A failed lookahead consumes nothing, so unterminated text repeated
+    /// through a command (`a[x; a[x; ...`, `((x; ((x; ...` -- invalid
+    /// Bash, but the hook still has to answer) would otherwise rescan the
+    /// tail per repetition and run out its timeout quadratically. The
+    /// budget is a multiple of the input: ordinary nesting rescans a
+    /// bracket only a few times, and once it is spent a bracket reads as
+    /// unterminated, which consumes the tail once rather than per token.
+    lookahead: usize,
+}
+
+impl Scanner {
+    fn new(text: &str, depth: usize) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        let lookahead = chars.len().saturating_mul(16).saturating_add(1024);
+        Self {
+            chars,
+            position: 0,
+            depth,
+            rule: None,
+            lookahead,
+        }
+    }
+
+    /// Charge one lookahead step; false once the budget is spent.
+    fn charge(&mut self) -> bool {
+        if self.lookahead == 0 {
+            return false;
+        }
+        self.lookahead -= 1;
+        true
+    }
 }
 
 fn scan(command: &str, depth: usize) -> Option<Rule> {
+    scan_piped(command, depth, false)
+}
+
+/// Scan a command whose stdin is a pipe when `piped`: a nested shell or
+/// an `env -S` string after a pipe inherits it, so its `head -0` is the
+/// same filler as a direct one (#2994).
+fn scan_piped(command: &str, depth: usize, piped: bool) -> Option<Rule> {
     if depth > MAX_DEPTH {
         return None;
     }
-    let mut scanner = Scanner {
-        chars: command.chars().collect(),
-        position: 0,
-        depth,
-        rule: None,
-    };
+    let mut scanner = Scanner::new(command, depth);
     let tokens = scanner.tokenize();
-    scanner.rule.or_else(|| segments_rule(&tokens, depth))
+    scanner
+        .rule
+        .or_else(|| segments_rule(&tokens, depth, piped))
 }
 
 /// Scan only the substitutions in `text`: an unquoted heredoc body, a
@@ -271,12 +312,7 @@ fn scan_substitutions(text: &str, depth: usize) -> Option<Rule> {
     if depth > MAX_DEPTH {
         return None;
     }
-    let mut scanner = Scanner {
-        chars: text.chars().collect(),
-        position: 0,
-        depth,
-        rule: None,
-    };
+    let mut scanner = Scanner::new(text, depth);
     while scanner.position < scanner.chars.len() && scanner.rule.is_none() {
         match scanner.chars[scanner.position] {
             '\\' => scanner.position += 2,
@@ -304,10 +340,10 @@ impl Scanner {
     /// Index just past the bracket matching the one at `start`, shell-aware
     /// for quotes, escapes, backticks and nested expansions. An
     /// unterminated bracket runs to the end.
-    fn matching(&self, start: usize, open: char, close: char) -> usize {
+    fn matching(&mut self, start: usize, open: char, close: char) -> usize {
         let mut depth = 0usize;
         let mut index = start;
-        while index < self.chars.len() {
+        while index < self.chars.len() && self.charge() {
             match self.chars[index] {
                 '\\' => index += 2,
                 '\'' => index = self.skip_single(index),
@@ -336,17 +372,17 @@ impl Scanner {
         self.chars.len()
     }
 
-    fn skip_single(&self, start: usize) -> usize {
+    fn skip_single(&mut self, start: usize) -> usize {
         let mut index = start + 1;
-        while index < self.chars.len() && self.chars[index] != '\'' {
+        while index < self.chars.len() && self.chars[index] != '\'' && self.charge() {
             index += 1;
         }
         (index + 1).min(self.chars.len())
     }
 
-    fn skip_backtick(&self, start: usize) -> usize {
+    fn skip_backtick(&mut self, start: usize) -> usize {
         let mut index = start + 1;
-        while index < self.chars.len() {
+        while index < self.chars.len() && self.charge() {
             match self.chars[index] {
                 '\\' => index += 2,
                 '`' => return index + 1,
@@ -356,9 +392,9 @@ impl Scanner {
         self.chars.len()
     }
 
-    fn skip_double(&self, start: usize) -> usize {
+    fn skip_double(&mut self, start: usize) -> usize {
         let mut index = start + 1;
-        while index < self.chars.len() {
+        while index < self.chars.len() && self.charge() {
             match self.chars[index] {
                 '\\' => index += 2,
                 '"' => return index + 1,
@@ -383,6 +419,16 @@ impl Scanner {
 
     /// Consume a `$(...)`, `$((...))`, `${...}` or `$[...]` at the `$`,
     /// scanning what would run.
+    ///
+    /// `$((` is ambiguous, and Bash resolves it by the closing parens,
+    /// not the opener (#2994, checked against the real Bash): the paren
+    /// that brings the depth back to one must be followed at once by the
+    /// closing paren. So `$((a<(b)))`, `$((1+(2)+(3)))` and even
+    /// `$((echo hi))` (an arithmetic syntax error; nothing runs) are
+    /// arithmetic, while `$((cat /dev/null); echo x)`,
+    /// `$((echo hi); (echo bye))`, `$((echo hi) )` and `$((1+(2)) )` are
+    /// command substitutions whose subshells really run, and are scanned
+    /// as commands.
     fn expansion(&mut self) {
         let start = self.position;
         let (open, close) = match self.peek(1) {
@@ -390,8 +436,12 @@ impl Scanner {
             Some('[') => ('[', ']'),
             _ => ('(', ')'),
         };
-        let arithmetic = open == '(' && self.peek(2) == Some('(');
-        let end = self.matching(start + 1, open, close);
+        let arithmetic = if open == '(' && self.peek(2) == Some('(') {
+            self.arithmetic_end(start + 1)
+        } else {
+            None
+        };
+        let end = arithmetic.unwrap_or_else(|| self.matching(start + 1, open, close));
         let inner_end = if end > start + 2 && self.chars.get(end - 1) == Some(&close) {
             end - 1
         } else {
@@ -399,7 +449,7 @@ impl Scanner {
         };
         let inner = self.text(start + 2, inner_end);
         self.position = end;
-        let rule = if open == '(' && !arithmetic {
+        let rule = if open == '(' && arithmetic.is_none() {
             scan(&inner, self.depth + 1)
         } else {
             scan_substitutions(&inner, self.depth + 1)
@@ -520,16 +570,16 @@ impl Scanner {
         true
     }
 
-    /// The end of a `((...))` arithmetic command at the cursor, when it
-    /// is one (#2994). Bash decides the same way: the paren that brings
+    /// The end of a `((...))` arithmetic form at `start`, when it is one
+    /// (#2994). Bash decides the same way: the paren that brings
     /// the depth back to one must be followed at once by the closing
     /// paren, so `((a<(b)))` and `for ((i=0;i<(n);i++))` are arithmetic
     /// while `((echo hi); (echo bye))` and `((a) )` are subshells whose
     /// commands the ordinary scan must still see.
-    fn arithmetic_end(&self) -> Option<usize> {
+    fn arithmetic_end(&mut self, start: usize) -> Option<usize> {
         let mut depth = 0usize;
-        let mut index = self.position;
-        while index < self.chars.len() {
+        let mut index = start;
+        while index < self.chars.len() && self.charge() {
             match self.chars[index] {
                 '\\' => index += 2,
                 '\'' => index = self.skip_single(index),
@@ -668,6 +718,38 @@ impl Scanner {
         }
     }
 
+    /// Consume a `{name}` descriptor prefix at the cursor when a
+    /// redirection operator follows it at once (#2994): in
+    /// `{fd}>err.log head -0` it is part of the redirection, not the
+    /// command name. A `{fd}` anywhere else is an ordinary word.
+    fn descriptor_prefix(&mut self) -> bool {
+        if self.peek(0) != Some('{') {
+            return false;
+        }
+        let mut index = self.position + 1;
+        if !self
+            .chars
+            .get(index)
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+        {
+            return false;
+        }
+        while self
+            .chars
+            .get(index)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+        {
+            index += 1;
+        }
+        if self.chars.get(index) != Some(&'}')
+            || !matches!(self.chars.get(index + 1), Some('<' | '>'))
+        {
+            return false;
+        }
+        self.position = index + 1;
+        true
+    }
+
     fn tokenize(&mut self) -> Vec<Token> {
         let mut tokens = Vec::new();
         let mut heredocs: Vec<Heredoc> = Vec::new();
@@ -676,7 +758,36 @@ impl Scanner {
         let mut redirect: Option<bool> = None;
         // Whether the next word starts a command (#2994): only there is
         // `((...))` arithmetic and `a[i<(j)]=1` an assignment subscript.
+        // Keywords count only there too -- `echo if a[i<(j)]=1` is an
+        // ordinary argument and Bash really runs its process
+        // substitution, as it does for `declare a[i<(j)]=1` (a declaration
+        // command's unquoted arguments are expanded before `declare`
+        // sees them, so that form is no arithmetic subscript either).
         let mut command_position = true;
+        // A `((...))` may follow without a command position: a `for`
+        // header, a function body (`function f ((a<(b)))`) or a named
+        // coprocess (`coproc foo ((a<(b)))`). A body also takes the other
+        // compound keywords, but never an assignment subscript
+        // (`coproc foo a[i<(j)]=1` runs `foo` with a process substitution).
+        let mut arithmetic_ok = false;
+        let mut body_ok = false;
+        // `for ((...)) do ...` needs no separator before the `do`.
+        let mut after_arithmetic = false;
+        #[derive(Clone, Copy)]
+        enum Pending {
+            FunctionName,
+            CoprocWord,
+        }
+        let mut pending: Option<Pending> = None;
+        macro_rules! at_command {
+            () => {{
+                command_position = true;
+                arithmetic_ok = false;
+                body_ok = false;
+                after_arithmetic = false;
+                pending = None;
+            }};
+        }
         while let Some(c) = self.peek(0) {
             if self.rule.is_some() {
                 break;
@@ -686,7 +797,7 @@ impl Scanner {
                 '\n' => {
                     self.position += 1;
                     redirect = None;
-                    command_position = true;
+                    at_command!();
                     tokens.push(Token::Separator);
                     self.heredoc_bodies(&mut heredocs);
                 }
@@ -697,7 +808,7 @@ impl Scanner {
                 }
                 '|' => {
                     redirect = None;
-                    command_position = true;
+                    at_command!();
                     if self.peek(1) == Some('|') {
                         self.position += 2;
                         tokens.push(Token::Separator);
@@ -712,41 +823,55 @@ impl Scanner {
                         redirect = Some(false);
                     } else {
                         redirect = None;
-                        command_position = true;
+                        at_command!();
                         self.position += if self.peek(1) == Some('&') { 2 } else { 1 };
                         tokens.push(Token::Separator);
                     }
                 }
                 ';' => {
                     redirect = None;
-                    command_position = true;
+                    at_command!();
                     while matches!(self.peek(0), Some(';' | '&')) {
                         self.position += 1;
                     }
                     tokens.push(Token::Separator);
                 }
-                '(' if command_position
-                    && redirect.is_none()
-                    && self.peek(1) == Some('(')
-                    && self.arithmetic_end().is_some() =>
-                {
-                    let end = self.arithmetic_end().expect("checked above");
-                    let inner = self.text(self.position + 2, end - 2);
-                    self.position = end;
-                    self.note(scan_substitutions(&inner, self.depth + 1));
-                    command_position = false;
-                    tokens.push(Token::Word(Word {
-                        text: "((...))".to_owned(),
-                        unquoted: true,
-                        quoted: false,
-                        redirect_target: false,
-                    }));
+                '(' => {
+                    let arithmetic = ((command_position || arithmetic_ok)
+                        && redirect.is_none()
+                        && self.peek(1) == Some('('))
+                    .then(|| self.arithmetic_end(self.position))
+                    .flatten();
+                    match arithmetic {
+                        Some(end) => {
+                            let inner = self.text(self.position + 2, end - 2);
+                            self.position = end;
+                            self.note(scan_substitutions(&inner, self.depth + 1));
+                            command_position = false;
+                            arithmetic_ok = false;
+                            body_ok = false;
+                            after_arithmetic = true;
+                            pending = None;
+                            tokens.push(Token::Word(Word {
+                                text: "((...))".to_owned(),
+                                unquoted: true,
+                                quoted: false,
+                                redirect_target: false,
+                            }));
+                        }
+                        None => {
+                            redirect = None;
+                            at_command!();
+                            self.position += 1;
+                            tokens.push(Token::Open);
+                        }
+                    }
                 }
-                '(' | ')' => {
+                ')' => {
                     redirect = None;
-                    command_position = true;
+                    at_command!();
                     self.position += 1;
-                    tokens.push(Token::Separator);
+                    tokens.push(Token::Close);
                 }
                 '<' | '>' => {
                     if self.peek(1) == Some('(') {
@@ -756,29 +881,54 @@ impl Scanner {
                     redirect = self.redirection(c, &mut heredocs);
                 }
                 _ => {
+                    if redirect.is_none() && self.descriptor_prefix() {
+                        continue;
+                    }
                     let mut word = self.word(command_position && redirect.is_none());
                     if word.text.is_empty() && !word.quoted {
                         continue; // a lone line continuation
                     }
                     if redirect.is_none() {
-                        command_position = matches!(
-                            word.text.as_str(),
-                            "if" | "elif"
-                                | "while"
-                                | "until"
-                                | "then"
-                                | "do"
-                                | "else"
-                                | "!"
-                                | "{"
-                                | "time"
-                                | "coproc"
-                                | "for"
-                        ) || (command_position
-                            && (is_assignment(&word.text)
-                                || matches!(word.text.as_str(), "-p" | "--")
-                                || (!word.text.is_empty()
-                                    && word.text.chars().all(|c| c.is_ascii_digit()))));
+                        let was_command = command_position;
+                        let was_body = body_ok;
+                        let was_arithmetic = after_arithmetic;
+                        let was_pending = pending.take();
+                        command_position = false;
+                        arithmetic_ok = false;
+                        body_ok = false;
+                        after_arithmetic = false;
+                        if matches!(was_pending, Some(Pending::FunctionName)) {
+                            arithmetic_ok = true;
+                            body_ok = true;
+                        } else if !word.quoted && (was_command || was_body) {
+                            match word.text.as_str() {
+                                "if" | "elif" | "while" | "until" | "then" | "do" | "else"
+                                | "!" | "{" | "time" => command_position = true,
+                                "for" => arithmetic_ok = true,
+                                "function" if was_command => pending = Some(Pending::FunctionName),
+                                "coproc" if was_command => {
+                                    command_position = true;
+                                    pending = Some(Pending::CoprocWord);
+                                }
+                                _ if matches!(was_pending, Some(Pending::CoprocWord))
+                                    && is_identifier(&word.text) =>
+                                {
+                                    arithmetic_ok = true;
+                                    body_ok = true;
+                                }
+                                _ if was_command
+                                    && (is_assignment(&word.text)
+                                        || matches!(word.text.as_str(), "-p" | "--")
+                                        || (!word.text.is_empty()
+                                            && word.text.chars().all(|c| c.is_ascii_digit()))) =>
+                                {
+                                    command_position = true
+                                }
+                                _ => {}
+                            }
+                        } else if !word.quoted && was_arithmetic && word.text == "do" {
+                            command_position = true;
+                        }
                     }
                     match redirect.take() {
                         Some(literal) => {
@@ -855,18 +1005,42 @@ fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
+fn is_identifier(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn is_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
     };
     let name = name.strip_suffix('+').unwrap_or(name);
-    let name = name.split('[').next().unwrap_or(name);
-    !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    is_identifier(name.split('[').next().unwrap_or(name))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Compound {
+    Paren,
+    Brace,
+    If,
+    Loop,
+    Case,
+}
+
+/// The compound an unquoted keyword opens, when it opens one.
+fn compound_kind(word: &Word) -> Option<Compound> {
+    if word.quoted {
+        return None;
+    }
+    Some(match word.text.as_str() {
+        "{" => Compound::Brace,
+        "if" => Compound::If,
+        "while" | "until" | "for" | "select" => Compound::Loop,
+        "case" => Compound::Case,
+        _ => return None,
+    })
 }
 
 /// The words of a segment from its command name on: leading assignments,
@@ -881,10 +1055,45 @@ fn command_words<'a, 'b>(words: &'a [&'b Word]) -> &'a [&'b Word] {
         if text == "coproc"
             && words
                 .get(index + 2)
-                .is_some_and(|next| matches!(next.text.as_str(), "{" | "((...))"))
+                .is_some_and(|next| compound_kind(next).is_some() || next.text == "((...))")
         {
             index += 2; // coproc NAME { ...; }
             continue;
+        }
+        if text == "function" && words.get(index + 1).is_some() {
+            index += 2; // function NAME { ...; }
+            continue;
+        }
+        // Only an arithmetic header is grammar to skip: in
+        // `for head in -0` the `head` is the variable, no filler.
+        if text == "for" {
+            if words
+                .get(index + 1)
+                .is_some_and(|next| next.text == "((...))")
+            {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        // The `time` keyword before a compound (`time { sh -c ...; }`);
+        // before a simple command it stays, for the wrapper scan.
+        if text == "time" {
+            let mut next = index + 1;
+            while words
+                .get(next)
+                .is_some_and(|word| matches!(word.text.as_str(), "-p" | "--"))
+            {
+                next += 1;
+            }
+            if words.get(next).is_some_and(|word| {
+                compound_kind(word).is_some()
+                    || matches!(word.text.as_str(), "((...))" | "!" | "function" | "coproc")
+            }) {
+                index = next;
+                continue;
+            }
+            break;
         }
         if is_assignment(text)
             || (!text.is_empty() && text.chars().all(|c| c.is_ascii_digit()))
@@ -893,7 +1102,6 @@ fn command_words<'a, 'b>(words: &'a [&'b Word]) -> &'a [&'b Word] {
                 "!" | "{"
                     | "}"
                     | "coproc"
-                    | "for"
                     | "((...))"
                     | "if"
                     | "elif"
@@ -1102,7 +1310,11 @@ fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
                 .iter()
                 .map(|word| shell_quote(&word.text))
                 .collect();
-            return scan(&format!("env {string} {}", rest.join(" ")), depth + 1);
+            return scan_piped(
+                &format!("env {string} {}", rest.join(" ")),
+                depth + 1,
+                after_pipe,
+            );
         }
         if text == "--" {
             index += 1;
@@ -1278,7 +1490,8 @@ fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
     let (command, arguments) = words.split_first()?;
     match basename(&command.text) {
         "head" if after_pipe && filler_head(arguments) => Some(Rule::FillerHead),
-        "bash" | "sh" => nested_shell_command(arguments).and_then(|inner| scan(inner, depth + 1)),
+        "bash" | "sh" => nested_shell_command(arguments)
+            .and_then(|inner| scan_piped(inner, depth + 1, after_pipe)),
         "env" => env_rule(arguments, after_pipe, depth),
         "find" => find_rule(arguments, depth),
         kind => {
@@ -1289,23 +1502,188 @@ fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
     }
 }
 
-fn segments_rule(tokens: &[Token], depth: usize) -> Option<Rule> {
+/// One segment's shell grammar (#2994): the compounds its leading
+/// keywords open (`if { ...`, `for ((...)) do { ...`), the compound a
+/// leading `fi`/`done`/`esac`/`}` closes, whether a function header
+/// makes the rest a body that does not run now, and whether the segment
+/// is grammar alone (so a `(` after it opens a subshell).
+struct Shape {
+    openers: Vec<Compound>,
+    closer: Option<Compound>,
+    barrier: bool,
+    prefix_only: bool,
+}
+
+fn segment_shape(words: &[&Word]) -> Shape {
+    let mut openers = Vec::new();
+    let mut barrier = false;
+    let mut index = 0;
+    while let Some(word) = words.get(index) {
+        if word.quoted {
+            break;
+        }
+        if openers.is_empty() {
+            let closer = match word.text.as_str() {
+                "fi" => Some(Compound::If),
+                "done" => Some(Compound::Loop),
+                "esac" => Some(Compound::Case),
+                "}" => Some(Compound::Brace),
+                _ => None,
+            };
+            if closer.is_some() {
+                return Shape {
+                    openers,
+                    closer,
+                    barrier,
+                    prefix_only: index + 1 >= words.len(),
+                };
+            }
+        }
+        match word.text.as_str() {
+            "!" | "then" | "do" | "else" | "elif" | "time" | "-p" | "--" => index += 1,
+            "coproc" => {
+                index += 1;
+                // A name before a compound, or alone before a `(`.
+                if words.get(index).is_some_and(|name| {
+                    is_identifier(&name.text)
+                        && (index + 1 >= words.len()
+                            || words.get(index + 1).is_some_and(|next| {
+                                compound_kind(next).is_some() || next.text == "((...))"
+                            }))
+                }) {
+                    index += 1;
+                }
+            }
+            "function" => {
+                barrier = true;
+                index += if words.get(index + 1).is_some() { 2 } else { 1 };
+            }
+            text => {
+                let Some(kind) = compound_kind(word) else {
+                    break;
+                };
+                openers.push(kind);
+                index += 1;
+                match text {
+                    // A header's remaining words are data, not grammar
+                    // (`for x in {`, `case x in`, `select x in {`); only
+                    // an arithmetic `for` can be followed by `do` here.
+                    "case" | "select" => break,
+                    "for" => {
+                        if words.get(index).is_some_and(|next| next.text == "((...))") {
+                            index += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Shape {
+        openers,
+        closer: None,
+        barrier,
+        prefix_only: index >= words.len(),
+    }
+}
+
+/// Every segment, with the pipe its stdin carries (#2994). A pipeline
+/// component that is a compound keeps the pipe for the whole compound
+/// -- `cmd | if true; then head -0; fi`, `cmd | (true; head -0)`, a
+/// loop, a `case` arm -- as a nested shell's script keeps it, because
+/// that is the stdin those commands inherit. A function body and an
+/// array or `[[ ... ]]` parenthesis do not run on that stdin, so they
+/// are barriers; a compound's own stdin redirection, after its close,
+/// is not tracked (a named residual in the other direction).
+fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
+    // (kind, stdin is a pipe, a function definition's `()`)
+    let mut frames: Vec<(Compound, bool, bool)> = Vec::new();
     let mut after_pipe = false;
+    let mut pending_function = false;
     let mut words: Vec<&Word> = Vec::new();
     for token in tokens.iter().chain(std::iter::once(&Token::Separator)) {
         match token {
-            Token::Word(word) if !word.redirect_target => words.push(word),
-            Token::Word(_) => {}
-            Token::Pipe | Token::Separator => {
-                if let Some(rule) = segment_rule(&words, after_pipe, depth) {
-                    return Some(rule);
-                }
-                // A newline after a pipe continues the pipeline.
-                if !(words.is_empty() && matches!(token, Token::Separator)) {
-                    after_pipe = matches!(token, Token::Pipe);
-                }
-                words.clear();
+            Token::Word(word) if !word.redirect_target => {
+                words.push(word);
+                continue;
             }
+            Token::Word(_) => continue,
+            _ => {}
+        }
+        let shape = segment_shape(&words);
+        let was_pending = pending_function;
+        let mut current = after_pipe || frames.last().map_or(piped, |frame| frame.1);
+        let barrier = shape.barrier || (was_pending && !shape.openers.is_empty());
+        if barrier {
+            current = false;
+        }
+        for kind in &shape.openers {
+            frames.push((*kind, current, false));
+        }
+        if let Some(closer) = shape.closer {
+            if frames.last().is_some_and(|frame| frame.0 == closer) {
+                frames.pop();
+            }
+            current = false;
+        }
+        if let Some(rule) = segment_rule(&words, current, depth) {
+            return Some(rule);
+        }
+        let empty = words.is_empty();
+        // `f (` or `function f (`: an empty pair is a definition, a pair
+        // holding commands after `function f` is its subshell body.
+        let function_parens = (shape.barrier && shape.prefix_only)
+            || (words.len() == 1
+                && !words[0].quoted
+                && !is_assignment(&words[0].text)
+                && !matches!(words[0].text.as_str(), "[[" | "((...))"));
+        words.clear();
+        // A header alone (`function f` before a newline) awaits its body;
+        // an empty segment (a newline after `f()`) keeps that expectation.
+        pending_function = if empty {
+            was_pending
+        } else {
+            shape.barrier && shape.openers.is_empty() && shape.prefix_only
+        };
+        match token {
+            Token::Pipe => {
+                after_pipe = true;
+                pending_function = false;
+            }
+            Token::Separator => {
+                // A newline after a pipe continues the pipeline.
+                if !empty {
+                    after_pipe = false;
+                }
+            }
+            Token::Open => {
+                let stdin = if barrier || was_pending {
+                    false
+                } else if empty || shape.prefix_only {
+                    current
+                } else {
+                    // An array, `[[ ( ... ) ]]` or a `case` pattern.
+                    false
+                };
+                frames.push((Compound::Paren, stdin, function_parens && !was_pending));
+                after_pipe = false;
+                pending_function = false;
+            }
+            Token::Close => {
+                if frames
+                    .last()
+                    .is_some_and(|frame| frame.0 == Compound::Paren)
+                {
+                    let frame = frames.pop().expect("checked above");
+                    if frame.2 && empty {
+                        pending_function = true;
+                    }
+                }
+                after_pipe = false;
+            }
+            Token::Word(_) => unreachable!("words continue above"),
         }
     }
     None
@@ -1676,5 +2054,194 @@ mod tests {
             "{command}"
         );
         assert!(command.ends_with(" || exit 2"), "{command}");
+    }
+    #[test]
+    fn dollar_paren_paren_is_resolved_by_the_closing_parens() {
+        // #2994 round 2, checked against the real Bash: the paren that
+        // brings the depth back to one decides. These run their subshells.
+        for command in [
+            "echo $((cat /dev/null); echo x)",
+            "echo $((cat /dev/null) )",
+            "echo $((echo hi); (cat /dev/null))",
+            "echo $((echo hi) | (cat /dev/null))",
+            "echo \"$((cat /dev/null); echo x)\"",
+            "x=$((cat /dev/null); echo x)",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+        for command in [
+            "echo $((diff <(a) b); echo x)",
+            "echo $((diff <(a) b))x; echo $((diff <(a) b); echo x)",
+            "echo $((a<(b)); (c))",
+        ] {
+            assert_eq!(bash(command), Some(Rule::ProcessSubstitution), "{command}");
+        }
+        assert_eq!(
+            bash("echo $((cmd | head -0); echo x)"),
+            Some(Rule::FillerHead)
+        );
+        for command in [
+            "echo $((a<(b)))",
+            "echo $((1+(2)+(3)))",
+            "echo $(((1)+(2)))",
+            "echo $(( (1+2) ))",
+            "echo $((a[1<(2)]))",
+            "echo $((a ? (b) : (c)))",
+            "echo $(( $(echo 1) + 2 ))",
+            // Arithmetic to Bash too (a syntax error; nothing runs), and
+            // `cat /dev/null` there is a division of three variables.
+            "echo $((echo hi))",
+            "cat=10; dev=2; null=5; echo $((cat /dev/null))",
+            "echo $((echo '))'); echo x)",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        // A substitution inside the arithmetic still runs.
+        assert_eq!(
+            bash("echo $(( $(cat /dev/null) + 1 ))"),
+            Some(Rule::DevicePath)
+        );
+    }
+
+    #[test]
+    fn function_and_coproc_arithmetic_bodies_pass_declaration_subscripts_do_not() {
+        // #2994 round 2, checked against the real Bash.
+        for command in [
+            "coproc foo ((a<(b)))",
+            "coproc ((a<(b)))",
+            "time -p coproc foo ((a<(b)))",
+            "cmd | coproc foo ((a<(b)))",
+            "function f ((a<(b)))",
+            "function f-x ((a<(b)))",
+            "function f() ((a<(b)))",
+            "function f () ((a<(b)))",
+            "f() ((a<(b)))",
+            "function f\n((a<(b)))",
+            "function f if ((a<(b))); then echo y; fi",
+            "function f for ((i=0;i<(n);i++)); do echo $i; done",
+            "coproc foo { ((a<(b))); }",
+            "for ((i=0;i<(n);i++)) do ((a<(b))); done",
+            "for ((i=0;i<1;i++)) do a[i<(j)]=1; done",
+            "case x in x) ((a<(b))) ;; esac",
+            "echo $[i<(j)] ${a[i<(j)]}",
+            "coproc foo while ((a<(b))); do break; done",
+            "if x; then ((a<(b))); elif ((c<(d))); then echo; fi",
+            "select x in y; do ((a<(b))); break; done",
+            "case x in x) echo;; y) ((a<(b)));; esac",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        // Not arithmetic in Bash: a declaration command's unquoted
+        // arguments are expanded first, so each of these really runs a
+        // process substitution (verified: the subscript becomes a
+        // /dev/fd path), as do a keyword used as an ordinary argument
+        // and a simple coprocess command's argument.
+        for command in [
+            "declare a[i<(j)]=1",
+            "declare -a a[i<(j)]=1",
+            "declare -- a[i<(j)]=1",
+            "f() { local a[i<(j)]=1; }",
+            "typeset a[i<(j)]=1",
+            "export a[i<(j)]=1",
+            "readonly a[i<(j)]=1",
+            "let a[i<(j)]=1",
+            "echo if a[i<(j)]=1",
+            "echo then a[i<(j)]=1",
+            "echo { a[i<(j)]=1",
+            "coproc foo a[i<(j)]=1",
+            "function f { diff <(a) b; }",
+            "coproc foo ((a=$(diff <(a) b)))",
+        ] {
+            assert_eq!(bash(command), Some(Rule::ProcessSubstitution), "{command}");
+        }
+        // A nested shell in a body is still scanned.
+        for command in [
+            "function f { sh -c 'cat /dev/null'; }",
+            "time { sh -c 'cat /dev/null'; }",
+            "coproc foo if sh -c 'cat /dev/null'; then echo; fi",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_pipe_reaches_nested_wrappers_and_the_whole_compound() {
+        // #2994 round 2: the direct filler behind env -S, a nested shell
+        // and a wrapper around either, and a compound pipeline component.
+        for command in [
+            "cmd | env -S 'head -0'",
+            "cmd | env -S 'head -n 0'",
+            "cmd | env --split-string='head -0'",
+            "cmd | sh -c 'head -0'",
+            "cmd | bash -lc 'exec head -0'",
+            "cmd | timeout 5 env -S 'head -0'",
+            "cmd | timeout 5 sh -c 'head -0'",
+            "cmd | sudo env -S 'sh -c \"head -0\"'",
+            "cmd | env -S 'timeout 5 head -0'",
+            "cmd | sh -c 'true; head -0'",
+            "cmd | sh -c 'if true; then head -0; fi'",
+            "cmd | {fd}>err.log head -0",
+            "cmd | {fd}>&1 head -0",
+            "cmd | {my_fd}>>err.log head -n0",
+            "cmd | if true; then head -0; fi",
+            "cmd | if true; then cat; else head -0; fi",
+            "cmd | (true; head -0)",
+            "cmd | (true && head -0)",
+            "cmd | { true; head -0; }",
+            "cmd | while true; do head -0; break; done",
+            "cmd | until false; do head -0; break; done",
+            "cmd | for x in y; do head -0; done",
+            "cmd | for ((i=0;i<1;i++)); do head -0; done",
+            "cmd | case x in x) head -0;; esac",
+            "cmd | case x in (x) head -0;; esac",
+            "cmd | if (true); then (true; head -0); fi",
+            "cmd | env -S 'sh -c' 'head -0'",
+            "cmd | sh -c 'env -S \"head -0\"'",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+        for command in [
+            // No pipe, a closed compound, or a body/array/test that does
+            // not run on the pipe.
+            "sh -c 'head -0 file'",
+            "env -S 'head -0'",
+            "cmd | xargs sh -c 'head -0'",
+            "cmd | xargs env -S 'head -0'",
+            "find . -exec sh -c 'head -0' \\;",
+            "cmd | (cat); head -0 file",
+            "cmd | if true; then cat; fi; head -0 file",
+            "cmd | { cat; }; head -0 file",
+            "cmd | for x in y; do cat; done; head -0 file",
+            "cmd | f() { true; head -0; }",
+            "cmd | (f() { true; head -0; }; cat)",
+            "cmd | function f { true; head -0; }",
+            "cmd | function f (true; head -0)",
+            "cmd | (a=(head -0); cat)",
+            "cmd | (declare -a a=(head -0); cat)",
+            "cmd | for head in -0; do echo $head; done",
+            "echo {fd} head -0",
+            "{fd}>err.log echo hi",
+            "cmd | cat && head -0 file",
+            "cmd | (f()\n{ true; head -0; }; cat)",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        assert_eq!(bash("{fd}>/dev/null echo hi"), Some(Rule::DevicePath));
+    }
+
+    #[test]
+    fn unterminated_text_cannot_make_the_scan_quadratic() {
+        // #2994 round 2: invalid Bash, repeated. Without the lookahead
+        // budget each repetition rescans the tail; these are one bounded
+        // pass each, well inside the hook timeout.
+        for unit in ["a[x; ", "((x; ", "echo ${x; ", "echo $[x; "] {
+            assert_eq!(bash(&unit.repeat(50_000)), None, "{unit}");
+        }
+        // Ordinary nesting far past the budget's per-token share still
+        // scans: many small substitutions, and a bad form at the end.
+        let many = format!("{}cat /dev/null", "echo $(echo x); ".repeat(5_000));
+        assert_eq!(bash(&many), Some(Rule::DevicePath));
+        let many = "a[i<(j)]=1; ".repeat(5_000);
+        assert_eq!(bash(&many), None);
     }
 }

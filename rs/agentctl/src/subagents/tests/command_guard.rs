@@ -315,6 +315,39 @@ fn operator_settings_survive_relaunch_restart_and_losing_the_policy() {
     );
     drop(launches);
     assert_eq!(hooks(&settings).len(), 1);
+    // A profile that breaks or goes away refuses the same-pane restart
+    // before anything is ended (#2994 round 2), never replaying the
+    // recorded rendered vector stale.
+    let launched = fixture.client.launches.lock().unwrap().clone();
+    write_profiles(
+        &fixture,
+        &json!({"guarded": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions"], "command_guard": "on",
+        }}),
+    );
+    let error = manager
+        .restart_with_resume("worker")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("must be true or false"), "{error}");
+    write_profiles(
+        &fixture,
+        &json!({"other": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions"],
+        }}),
+    );
+    let error = manager
+        .restart_with_resume("worker")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("\"guarded\" is no longer defined"),
+        "{error}"
+    );
+    assert_eq!(*fixture.client.launches.lock().unwrap(), launched);
+    assert_eq!(rendered(&settings)["env"]["KEEP"], "2");
     // Losing the guard drops the stale rendered hooks and restores the
     // operator's current --settings.
     write_profiles(&fixture, &profiles("3", false));
@@ -375,4 +408,66 @@ fn a_headless_profile_that_cannot_be_read_refuses_the_launch() {
         error.contains("guarded") || error.contains("profiles"),
         "{error}"
     );
+}
+
+#[test]
+fn a_set_override_carries_the_operator_settings_beside_the_hook() {
+    // #2994 round 2: the override replacing the profile argv is the
+    // settings source, not the recorded rendered vector, and `set`'s
+    // allow-list still owns what may differ -- a changed `--settings`,
+    // hand-edited or left behind by a moved profile, refuses instead of
+    // quietly winning or losing.
+    let fixture = Fixture::new();
+    let profiles = |keep: &str| {
+        json!({"guarded": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions", "--settings",
+                     format!("{{\"env\":{{\"KEEP\":\"{keep}\"}}}}")],
+            "command_guard": true,
+        }})
+    };
+    write_profiles(&fixture, &profiles("1"));
+    start(
+        &fixture,
+        "guarded",
+        &[
+            "--dangerously-skip-permissions",
+            "--settings",
+            "{\"env\":{\"KEEP\":\"1\"}}",
+        ],
+    );
+    let manager = fixture.manager();
+    let mut record = manager.load("worker").unwrap();
+    record.args_override = Some(vec![
+        "--dangerously-skip-permissions".to_owned(),
+        "--settings".to_owned(),
+        "{\"env\":{\"KEEP\":\"1\"}}".to_owned(),
+        "--strict-mcp-config".to_owned(),
+    ]);
+    let settings = crate::command_guard::settings_path(&manager.registry, "worker");
+    fs::write(&settings, "{}\n").unwrap();
+    let mut arguments = record.arguments.clone();
+    arguments.push("--strict-mcp-config".to_owned());
+    let again = manager
+        .render_relaunch_arguments(&record, arguments, true)
+        .unwrap();
+    assert_eq!(
+        settings_arguments(&again),
+        vec![&settings.display().to_string()]
+    );
+    assert!(
+        again.contains(&"--strict-mcp-config".to_owned()),
+        "{again:?}"
+    );
+    let rendered: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(rendered["env"]["KEEP"], "1");
+    assert_eq!(hooks(&settings).len(), 1);
+    // The profile's settings move on under the override: the differing
+    // --settings unit is outside the allow-list, so the launch refuses.
+    write_profiles(&fixture, &profiles("2"));
+    let error = manager
+        .render_relaunch_arguments(&record, record.arguments.clone(), true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not allowed with set"), "{error}");
 }

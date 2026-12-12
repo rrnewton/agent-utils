@@ -1287,8 +1287,8 @@ make it an accident guard, not a security boundary. A guard-only launch
 renders `REGISTRY/command-guard-settings/NAME.json`; with
 `coordinator_lean` both hooks share the lean file. A real launch reads
 the operator's `--settings` from the current profile, so restart, revive
-and the headless wrapper keep them beside the hooks (a headless profile
-that cannot be read refuses), and the revive candidate comparison checks
+and the headless wrapper keep them beside the hooks (a named profile
+that cannot be read or is no longer defined refuses every real launch), and the revive candidate comparison checks
 the settings unit separately from the rest (guard-only keeps its MCP
 arguments).
 

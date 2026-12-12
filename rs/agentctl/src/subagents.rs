@@ -14019,7 +14019,30 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         arguments: Vec<String>,
         include_settings: bool,
     ) -> Result<Vec<String>> {
-        let profile = self.profile_for_record(record);
+        // A real launch fails closed on a named profile that cannot be
+        // read or is no longer defined (#2994): `profile_for_record`
+        // answers None for a status composition, but launching on that
+        // None would replay the recorded vector stale -- a same-pane
+        // restart kept whatever hooks and operator settings the rendered
+        // file happened to hold, a headless launch dropped the policy
+        // outright. Revive already refuses both before it gets here.
+        let profile = match (include_settings, record.profile.as_deref()) {
+            (true, Some(name)) => {
+                let root = crate::profiles::configuration_root(
+                    Path::new(&record.cwd),
+                    &self.registry,
+                    false,
+                )?;
+                let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
+                Some(profiles.get(name).cloned().ok_or_else(|| {
+                    fail(format!(
+                        "recorded launch profile {name:?} is no longer defined; refusing to launch {:?} without the policy it may carry",
+                        record.name
+                    ))
+                })?)
+            }
+            _ => self.profile_for_record(record),
+        };
         if let Some(overridden) = &record.args_override {
             let base = profile
                 .as_ref()

@@ -4327,7 +4327,8 @@ the lane coordinator to report a false positive to; it never echoes the
 command. The operator's settings are read from the current profile at
 every real launch, so a same-pane restart, revive or headless relaunch
 keeps them beside the hook, and losing the key restores them without the
-rendered hooks; a headless profile that cannot be read refuses the launch.
+rendered hooks; a named profile that cannot be read or is no longer defined refuses every real launch
+rather than replaying the recorded vector stale.
 This is an accident guard, not a security boundary: variables and
 expansions, `eval`, scripts and other interpreters, a fully quoted or
 relative (`dev/null` after a `cd`, `./dev/null`) device path, another

@@ -39,7 +39,12 @@ the operator's, its candidate the rendered merge -- and accepts the
 unit only as a rendered file or exactly the generation's own
 (guard-only keeps its MCP arguments, since the guard renders no MCP
 configuration). Headless Claude is covered: the wrapper launch uses
-the same renderer, and a profile that cannot be read refuses it. A takeover's interactive session is the owner's
+the same renderer. Every real launch refuses a named profile that
+cannot be read or is no longer defined, rather than replaying the
+recorded vector stale (a same-pane restart included, before anything
+is ended); a `set` override is the operator-settings source when one
+replaces the profile argv, and a `--settings` left differing by a
+moved profile is outside the allow-list and refuses. A takeover's interactive session is the owner's
 own and is not guarded, as it is not lean.
 
 The hook refuses:
@@ -54,7 +59,13 @@ The hook refuses:
   the implementation widens it, by name, to `-n 0`, `-n0`, `-n +0`,
   combined short forms, `--lines 0`, `--lines=0` and abbreviations,
   after a pipe only, by GNU head's last-count-wins rule (`-n5 -n0`
-  refuses, `-n0 -n5` and `-n0 -c5` pass);
+  refuses, `-n0 -n5` and `-n0 -c5` pass). The pipe is the stdin the
+  component inherits: it reaches a nested `sh -c` or `env -S` behind
+  wrappers, a `{fd}>err.log` prefix, and the whole compound
+  (`cmd | if true; then head -0; fi`, a subshell, loop or `case` arm),
+  while a function body, array or `xargs` (which eats the pipe) is no
+  filler. Repeated unterminated text is bounded by a lookahead budget,
+  so invalid Bash cannot make the scan quadratic against the timeout;
 - Read, Write and Edit whose `file_path` is lexically under `/dev/`
   after normalising `.`, `..` and repeated separators, resolving a
   relative path against the hook input's cwd (no cwd blocks).
@@ -64,9 +75,14 @@ refused. The Bash scan is shell-aware: quoted and escaped text,
 comments, grep patterns and heredoc bodies pass (an unquoted heredoc
 body's substitutions are scanned, since those run; a here-string's
 word is literal) and arithmetic passes (`for ((i=0;i<(n-1);i++))`,
-`((a<(b)))`, an assignment subscript `a[i<(j)]=1`; their substitutions
-are scanned, and a subshell or an ordinary argument still refuses a
-process substitution), while command substitution, backticks, a
+`((a<(b)))`, a function or named-coprocess arithmetic body, an
+assignment subscript `a[i<(j)]=1`; their substitutions are scanned,
+and a subshell or an ordinary argument still refuses a process
+substitution -- a declaration command's unquoted subscript
+(`declare a[i<(j)]=1`) is one, since Bash expands it before `declare`
+runs), while command substitution (including `$((`, resolved by the
+closing parens as Bash resolves it, so `$((cat /dev/null); echo x)`
+is a subshell and `$((a<(b)))` arithmetic), backticks, a
 double-quoted `$(...)` and a nested `bash` or `sh -c` are scanned
 recursively, behind `if`/`elif`/`while`/`until`/`time -p` and the
 common wrappers (`env` including `-S`, `command`, `exec`, `timeout`,
@@ -80,11 +96,17 @@ Named residuals, because this is an accident guard: variables and
 parameter, brace or arithmetic expansion values, `eval`, scripts and
 other interpreters, aliases and functions defined elsewhere, a fully
 quoted device path passed as an ordinary argument (a quoted
-redirection target is refused), symlinks (file paths are normalised
-lexically, never resolved), dynamically built words, a heredoc
-inside a command substitution, nesting past the scan depth, tools
-other than Bash/Read/Write/Edit, and byte-count filler such as
-`| head -c 0`.
+redirection target is refused), a relative device path (`dev/null`
+after a `cd`, `./dev/null`, `../dev/null` — the scan knows no cwd),
+another wrapper (`ssh`, `su`/`runuser`/`doas`, `flock -c`, `watch`,
+`parallel`, a container or namespace tool, a wrapper option this scan
+does not know), a filler inside a command substitution on a pipe,
+symlinks (file paths are normalised lexically, never resolved),
+dynamically built words, a heredoc inside a command substitution,
+nesting past the scan depth, tools other than Bash/Read/Write/Edit,
+and byte-count filler such as `| head -c 0`. A compound's own stdin
+redirection after its close is not tracked, so `cmd | (head -0) <file`
+still refuses.
 
 The Python edition parses and reports the key and refuses to launch
 or relaunch it, like `coordinator_lean`, a legacy record with no
