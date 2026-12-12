@@ -1,6 +1,6 @@
 ---
 title: 'merge-queue-push-rule-violation-permanent: GH013 repository rule violations are permanent for that candidate'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 created_at: 2026-11-06T12:04:31.632795051+00:00
@@ -18,3 +18,6 @@ Classifier permanent for GH013/Repository rule violations: one attempt, eject or
 # Acceptance Criteria
 
 Fake GH013 remote: one attempt, ejected/held with quoted rule, other flights unaffected, run continues, no retry later runs. submit --exact merge to linear-history branch refused before validation naming rule. Transient still retried.
+
+[spacecraft-preview] Closed after verification. Fake GH013, linear-history
+submit, unreadable-rules, and transient retry suites passed 3 and 8 tests.
