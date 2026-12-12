@@ -17628,11 +17628,17 @@ its drain would also type, so it was not queued",
     }
 
     /// The queues of `agent_name`'s archived records, newest first, when the name is not
-    /// registered any more, as after `stop`; `None` while it is registered. An archived queue is
+    /// registered any more, as after `stop`; `None` while it is registered, including by a
+    /// kept old name whose live alias still reaches it (#1777). An archived queue is
     /// never drained again. The chat bridge reads them to tell whether a prompt queued for an
     /// agent that has since stopped was typed (#677 chat-bridge-repoint).
     pub(crate) fn archived_queues(&self, agent_name: &str) -> Result<Option<Vec<PathBuf>>> {
-        if self.directory(agent_name)?.exists() {
+        // Only a live alias counts as registered: one that no longer
+        // resolves (expired, replaced, or its agent stopped) leaves the
+        // name to its archives, as a name with no alias is left.
+        if matches!(self.resolve_alias(agent_name), Ok(Some(_)))
+            || self.directory(agent_name)?.exists()
+        {
             return Ok(None);
         }
         let archive = self.registry.join("archive");
@@ -17992,9 +17998,24 @@ its drain would also type, so it was not queued",
     /// accepted record alone never delivers a prompt the queue and the
     /// history between them did not settle.
     pub(crate) fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
-        self.queue(agent_name)
-            .is_ok_and(|queue| agent::verified_submission(&queue, message_id))
-            || self.cloud_input_accepted(agent_name, message_id)
+        // Both records belong to the agent, so a kept old name is resolved
+        // once here and both legs read the renamed agent's directory
+        // (#1777): the queue path resolved it, `cloud-inputs/` did not, so
+        // a bridge still naming the old name missed the only proof an
+        // agentterm or cloud prompt has. An alias that refuses (expired,
+        // replaced, or its agent gone) proves nothing, rather than reading
+        // whatever directory the old name names now.
+        let effective = match self.resolve_alias(agent_name) {
+            Ok(Some((resolved, alias))) => {
+                self.note_alias(agent_name, &alias);
+                resolved
+            }
+            Ok(None) => agent_name.to_owned(),
+            Err(_) => return false,
+        };
+        self.directory(&effective)
+            .is_ok_and(|directory| agent::verified_submission(&directory.join("queue"), message_id))
+            || self.cloud_input_accepted(&effective, message_id)
     }
 
     fn send_record(
@@ -26040,7 +26061,19 @@ fi
             (state, key, root)
         };
         let message_id = format!("chat-{key}");
+        // The agent is then renamed, keeping its old name (#1777), while
+        // the bridge above still names `foreign`: every record below lives
+        // only in the renamed agent's directory, so a proof read that
+        // missed the alias would find nothing (#2615
+        // chat-receipt-reaction-missing). A repoint reads it live too,
+        // never as a stopped agent's archives.
+        manager
+            .rename_keep_alias("foreign", "renamed", Some("14d"))
+            .unwrap();
+        assert!(!manager.directory("foreign").unwrap().exists());
+        assert!(manager.archived_queues("foreign").unwrap().is_none());
         let queue = manager.queue("foreign").unwrap();
+        assert_eq!(queue, manager.directory("renamed").unwrap().join("queue"));
         let directories = agent_queue::queue::prepare(&queue).unwrap();
         agent::atomic_json(
             &directories.failed.join(format!("{message_id}.json")),
@@ -26065,6 +26098,15 @@ fi
         // #2615 chat-receipt-reaction-missing: no queue record processed
         // this prompt, so the accepted cloud input is the whole proof, and
         // the bridge pass it settles saves the receipt from that proof.
+        // That input was recorded under the agent's current name, and the
+        // kept old name the bridge holds reads it all the same.
+        assert!(manager
+            .directory("renamed")
+            .unwrap()
+            .join("cloud-inputs")
+            .join(format!("{message_id}.json"))
+            .exists());
+        assert!(manager.verified_submission("renamed", &message_id));
         assert!(manager.verified_submission("foreign", &message_id));
         let result = crate::chat_service::with_service_delivery(&state, &manager, |delivery| {
             crate::chat_runtime::deliver_request_with(
@@ -26094,6 +26136,16 @@ fi
             manager.message_state("foreign", &message_id).unwrap(),
             Some(agent::QueueMessageState::Processed)
         );
+        // Once the kept name expires it proves nothing and is left to its
+        // archives again, while the agent's own name still proves it.
+        let alias_path = agent_queue::registry::alias_path(&manager.registry, "foreign");
+        let mut alias = agent::read_private_json(&alias_path).unwrap();
+        alias["created"] = json!(0.5);
+        alias["expires"] = json!(1.0);
+        agent::atomic_json(&alias_path, &alias).unwrap();
+        assert!(!manager.verified_submission("foreign", &message_id));
+        assert!(manager.verified_submission("renamed", &message_id));
+        assert!(manager.archived_queues("foreign").unwrap().is_some());
         fs::remove_dir_all(state_root).ok();
         cloud::PROC_ROOT.with(|root| *root.borrow_mut() = None);
     }

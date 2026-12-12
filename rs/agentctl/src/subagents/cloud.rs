@@ -1923,6 +1923,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// chat-receipt-reaction-missing). This is the whole proof for a prompt no queue record
     /// processed: an unknown TUI's agentterm view, whose failed queue prompt the session
     /// history showed ([`Self::viewed_message_state`]), and a cloud agent's journaled input.
+    /// `agent_name` is the agent's current name, as every other `cloud-inputs/`
+    /// reader and writer here takes from its record: the one caller holding a
+    /// possibly kept old name resolves it first ([`Self::verified_submission`]).
     pub(super) fn cloud_input_accepted(&self, agent_name: &str, message_id: &str) -> bool {
         if !super::message_id(message_id) {
             return false;
