@@ -66,7 +66,7 @@ nested mount point. Both are the existing nested-entry paths
   so both editions are compared on it, and the show-config
   differential covers the printed default.
 - With `~/.gemini` present and the store absent, the spec binds
-  neither, refuses nothing, and creates nothing in the real home.
+  neither writable, refuses nothing, and creates nothing in the real home.
 - The literate configuration comment (identical in both editions) and
   the user guide name the store, the read-only parent, and the
   sign-in-outside-first remedy.
@@ -83,3 +83,7 @@ outside any box, the standing `home_shared` warning. Unverified: no
 live agy was run inside a box; the evidence is the box spec, the
 differentials, and the store paths agentctl and agent-usage already
 depend on.
+
+Credential sharing is precedented (.claude/.codex/.muse whole), stated
+plainly: in `home: ro` the agy token becomes tamperable by the boxed
+agent, and in `home: hidden` it is newly exposed at all.

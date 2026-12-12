@@ -247,7 +247,7 @@ SETTING_DOCS: dict[str, str] = {
         "project that pins its toolchain in rust-toolchain.toml may also need .rustup here "
         "so rustup can install it. Missing paths are skipped and never created in the real "
         "$HOME, so where ~/.gemini exists without agy's .gemini/antigravity-cli store, sign "
-        "in to agy outside the box first (the parent stays read-only). Only these paths are "
+        "in to agy outside the box first (in home: ro the parent stays read-only). Only these paths are "
         "writable; the rest of ~/.config, ~/.local, and ~/.gemini stays read-only. Note: "
         "these directories hold "
         "settings and hook files that the harness later runs OUTSIDE any box, so a boxed "
