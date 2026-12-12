@@ -11,9 +11,11 @@ import contextlib
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -588,8 +590,9 @@ def test_cgroup_events_without_empty_proof_reports_remaining(
     """Unreadable or malformed cgroup.events never reads as empty (#1952).
 
     A directory in place of the file forces a non-ENOENT read error without
-    depending on permissions. The fake directories would survive rmdir in
-    any case, so the decisive evidence is the remaining report.
+    depending on permissions. Non-empty fake directories would survive rmdir
+    in any case, so their decisive evidence is the remaining report; the
+    bare live directory below is decisive on removal itself.
     """
     def make(name: str) -> Path:
         directory = tmp_path / name
@@ -642,6 +645,73 @@ def test_cgroup_events_without_empty_proof_reports_remaining(
         (directory / "cgroup.procs").write_text("")
         assert kill(directory) == (0, synthetic(directory))
 
+    # Exactly one populated key: neither order may pick a winner.
+    for name, events in (
+        ("duplicate-1-0", "populated 1\npopulated 0\n"),
+        ("duplicate-0-1", "populated 0\npopulated 1\n"),
+        ("duplicate-0-0", "populated 0\npopulated 0\n"),
+    ):
+        directory = make(name)
+        (directory / "cgroup.events").write_text(events)
+        (directory / "cgroup.procs").write_text("")
+        assert ownership._cgroup_populated_verdict(directory) is None
+        assert kill(directory) == (0, synthetic(directory))
+
+    invalid = make("invalid-utf8")
+    (invalid / "cgroup.events").write_bytes(b"populated 0\n\xff\n")
+    (invalid / "cgroup.procs").write_text("")
+    assert ownership._cgroup_populated_verdict(invalid) is None
+    assert kill(invalid) == (0, synthetic(invalid))
+
+    # Malformed member tokens name nobody and never abort cleanup. A
+    # superscript passes str.isdigit(), and a long digit run exceeds the
+    # integer conversion limit; the valid member is still named.
+    malformed_procs = make("malformed-procs")
+    (malformed_procs / "cgroup.events").write_text("frozen 0\n")
+    (malformed_procs / "cgroup.procs").write_text(
+        f"² {child.pid} 0 2147483648 {'9' * 5000} {'0' * 5000}\n")
+    (malformed_procs / "cgroup.kill").write_text("")
+    killed, remaining = kill(malformed_procs)
+    assert killed == 1 and len(remaining) == 1 and f"pid {child.pid}" in remaining[0]
+
+    # A bare directory is decisive on removal: rmdir would remove it.
+    bare = make("bare-live")
+    assert kill(bare) == (0, synthetic(bare))
+    assert bare.is_dir()
+
+    # A transient read error is waited out, not reported incomplete early.
+    transient = make("transient-events")
+    (transient / "cgroup.events").mkdir()
+    (transient / "cgroup.procs").write_text(f"{child.pid}\n")
+    (transient / "cgroup.kill").write_text("")
+
+    def recover() -> None:
+        (transient / "cgroup.events").rmdir()
+        (transient / "cgroup.events").write_text("populated 0\n")
+
+    timer = threading.Timer(0.1, recover)
+    timer.start()
+    try:
+        assert ownership._kill_cgroup(transient, time.monotonic() + 5) == (1, [])
+    finally:
+        timer.join()
+
+    # A directory removed between the cgroup.kill check and its write is
+    # the gone case, not an abort.
+    vanished = make("vanished-on-kill")
+    (vanished / "cgroup.events").write_text("populated 1\n")
+    (vanished / "cgroup.procs").write_text(f"{child.pid}\n")
+    (vanished / "cgroup.kill").write_text("")
+
+    def vanish(self: Path, *args: object, **kwargs: object) -> int:
+        shutil.rmtree(vanished)
+        raise FileNotFoundError(str(self))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "write_text", vanish)
+        assert kill(vanished) == (1, [])
+    assert not vanished.exists()
+
     empty = make("populated-zero")
     (empty / "cgroup.events").write_text("populated 0\n")
     (empty / "cgroup.procs").write_text(f"{child.pid}\n")
@@ -683,7 +753,7 @@ def test_finish_refuses_a_cgroup_not_proven_empty(tmp_path: Path) -> None:
         # A live directory without cgroup.events is not the gone case.
         (directory / "cgroup.events").rmdir()
         assert proc.finish() is False
-        assert handle.descriptor >= 0
+        assert handle.descriptor >= 0 and directory.is_dir()
         (directory / "cgroup.events").write_text("populated 0\n")
         assert proc.finish() is True
         with pytest.raises(ValueError, match="pidfd is closed"):
@@ -696,6 +766,29 @@ def test_finish_refuses_a_cgroup_not_proven_empty(tmp_path: Path) -> None:
         assert proc.finish() is True
     finally:
         handle.close()
+
+
+def test_tree_alive_refuses_duplicate_or_unreadable_populated(tmp_path: Path) -> None:
+    """tree_alive shares the cleanup parser: no duplicate winner, no raw
+    decode error (#1952)."""
+    directory = tmp_path / "cgroup"
+    directory.mkdir()
+    record = ownership.HarnessRecord(
+        runner=ownership.ProcessIdentity(os.getpid(), None),
+        leader=ownership.ProcessIdentity(os.getpid(), None, ownership.current_boot_id()),
+        process_group=os.getpid(),
+        generation=None,
+        containment=ownership.CONTAINMENT_CGROUP,
+        cgroup=directory,
+    )
+    for events in (b"populated 1\npopulated 0\n", b"populated 0\npopulated 1\n",
+                   b"populated 0\n\xff\n"):
+        (directory / "cgroup.events").write_bytes(events)
+        with pytest.raises(ownership.AgentOperationError) as caught:
+            ownership.tree_alive(record)
+        assert caught.value.code == "harness_identity_unknown"
+    (directory / "cgroup.events").write_text("populated 0\n")
+    assert ownership.tree_alive(record) is None
 
 
 def test_pin_a_thread_id_is_never_the_recorded_leader(descendants: _Descendants) -> None:

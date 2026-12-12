@@ -1279,23 +1279,30 @@ fn cgroup_events(path: &Path) -> std::io::Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// The one `populated` value, or `None` when it is not exactly one.
+///
+/// A duplicate key is malformed in either order: picking the first or the
+/// last would let `populated 1` beside `populated 0` prove empty.
 fn cgroup_populated(path: &Path) -> std::io::Result<Option<bool>> {
-    Ok(cgroup_events(path)?
+    let mut values = cgroup_events(path)?
         .into_iter()
-        .find(|(key, _)| key == "populated")
-        .and_then(|(_, value)| match value.as_str() {
-            "1" => Some(true),
-            "0" => Some(false),
-            _ => None,
-        }))
+        .filter_map(|(key, value)| (key == "populated").then_some(value));
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return Ok(None);
+    };
+    Ok(match value.as_str() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    })
 }
 
 /// `Some(true)` or `Some(false)` only on proof; `None` when emptiness is
 /// not proven.
 ///
 /// `populated 0` and a directory that is gone prove empty. A read error,
-/// a live directory without `cgroup.events`, and a missing or malformed
-/// `populated` prove neither state (#1952).
+/// a live directory without `cgroup.events`, and a missing, duplicated,
+/// or malformed `populated` prove neither state (#1952).
 fn cgroup_populated_verdict(path: &Path) -> Option<bool> {
     match cgroup_populated(path) {
         Ok(verdict) => verdict,
@@ -1308,6 +1315,7 @@ fn cgroup_populated_verdict(path: &Path) -> Option<bool> {
 ///
 /// Only the `cgroup.events` verdict decides emptiness, so an unreadable
 /// `cgroup.procs` neither aborts cleanup nor proves the cgroup empty.
+/// A token that is not a process number names nobody either.
 fn cgroup_members(path: &Path) -> Vec<i64> {
     let Ok(text) = std::fs::read_to_string(path.join("cgroup.procs")) else {
         return Vec::new();
@@ -1315,6 +1323,7 @@ fn cgroup_members(path: &Path) -> Vec<i64> {
     text.split_whitespace()
         .filter(|item| item.bytes().all(|byte| byte.is_ascii_digit()))
         .filter_map(|item| item.parse::<i64>().ok())
+        .filter(|pid| (1..=MAX_PROCESS_ID).contains(pid))
         .collect()
 }
 
@@ -1350,8 +1359,13 @@ fn kill_cgroup_at(
     if verdict == Some(true) || (verdict.is_none() && !members.is_empty()) {
         let kill_file = path.join("cgroup.kill");
         if kill_file.exists() {
-            std::fs::write(&kill_file, "1\n")
-                .map_err(|error| cgroup_error("write", &kill_file, &error))?;
+            if let Err(error) = std::fs::write(&kill_file, "1\n") {
+                // Removed under us, or emptied anyway: that proof is
+                // clean. Any other write failure still aborts.
+                if cgroup_populated_verdict(path) != Some(false) {
+                    return Err(cgroup_error("write", &kill_file, &error));
+                }
+            }
         } else {
             // Kernels before 5.14 lack cgroup.kill. Membership in this
             // generation's directory is the ownership proof; pin each member
@@ -1383,9 +1397,10 @@ fn kill_cgroup_at(
             }
         }
         while Instant::now() < deadline {
-            // Only proof that it is still populated is worth waiting on.
-            // Anything else falls through to the final verdict below.
-            if cgroup_populated_verdict(path) != Some(true) {
+            // Only proof of empty ends the wait. Unproven evidence may
+            // be transient, so it is waited out to the deadline instead
+            // of reporting incomplete early.
+            if cgroup_populated_verdict(path) == Some(false) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -4084,9 +4099,10 @@ mod tests {
     fn cgroup_events_without_empty_proof_reports_remaining() {
         // Unreadable or malformed cgroup.events never reads as empty (#1952).
         // A directory in place of the file forces a non-ENOENT read error
-        // without depending on permissions. The fake directories would
-        // survive rmdir in any case, so the decisive evidence is the
-        // remaining report.
+        // without depending on permissions. Non-empty fake directories
+        // would survive rmdir in any case, so their decisive evidence is
+        // the remaining report; the bare live directory below is decisive
+        // on removal itself.
         let root = fake_proc("cgroup-events-remaining");
         let me = std::process::id();
         let make = |name: &str| {
@@ -4156,6 +4172,70 @@ mod tests {
             assert_eq!(kill(&directory), (0, synthetic(&directory)));
         }
 
+        // Exactly one populated key: neither order may pick a winner.
+        for (name, events) in [
+            ("duplicate-1-0", "populated 1\npopulated 0\n"),
+            ("duplicate-0-1", "populated 0\npopulated 1\n"),
+            ("duplicate-0-0", "populated 0\npopulated 0\n"),
+        ] {
+            let directory = make(name);
+            std::fs::write(directory.join("cgroup.events"), events).unwrap();
+            std::fs::write(directory.join("cgroup.procs"), "").unwrap();
+            assert_eq!(cgroup_populated_verdict(&directory), None);
+            assert_eq!(kill(&directory), (0, synthetic(&directory)));
+        }
+
+        let invalid = make("invalid-utf8");
+        std::fs::write(invalid.join("cgroup.events"), b"populated 0\n\xff\n").unwrap();
+        std::fs::write(invalid.join("cgroup.procs"), "").unwrap();
+        assert_eq!(cgroup_populated_verdict(&invalid), None);
+        assert_eq!(kill(&invalid), (0, synthetic(&invalid)));
+
+        // Malformed member tokens name nobody and never abort cleanup;
+        // the valid member is still named.
+        let malformed_procs = make("malformed-procs");
+        std::fs::write(malformed_procs.join("cgroup.events"), "frozen 0\n").unwrap();
+        std::fs::write(
+            malformed_procs.join("cgroup.procs"),
+            format!(
+                "² {me} 0 2147483648 {} {}\n",
+                "9".repeat(5000),
+                "0".repeat(5000)
+            ),
+        )
+        .unwrap();
+        std::fs::write(malformed_procs.join("cgroup.kill"), "").unwrap();
+        assert_eq!(
+            kill(&malformed_procs),
+            (
+                1,
+                vec![format!("pid {me} in {}", malformed_procs.display())]
+            )
+        );
+
+        // A bare directory is decisive on removal: rmdir would remove it.
+        let bare = make("bare-live");
+        assert_eq!(kill(&bare), (0, synthetic(&bare)));
+        assert!(bare.is_dir());
+
+        // A transient read error is waited out, not reported incomplete
+        // early.
+        let transient = make("transient-events");
+        std::fs::create_dir_all(transient.join("cgroup.events")).unwrap();
+        std::fs::write(transient.join("cgroup.procs"), format!("{me}\n")).unwrap();
+        std::fs::write(transient.join("cgroup.kill"), "").unwrap();
+        let recovering = transient.clone();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_dir(recovering.join("cgroup.events")).unwrap();
+            std::fs::write(recovering.join("cgroup.events"), "populated 0\n").unwrap();
+        });
+        assert_eq!(
+            kill_cgroup_at(&root, &transient, Instant::now() + Duration::from_secs(5)).unwrap(),
+            (1, Vec::new())
+        );
+        timer.join().unwrap();
+
         let empty = make("populated-zero");
         std::fs::write(empty.join("cgroup.events"), "populated 0\n").unwrap();
         std::fs::write(empty.join("cgroup.procs"), format!("{me}\n")).unwrap();
@@ -4204,13 +4284,46 @@ mod tests {
         // A live directory without cgroup.events is not the gone case.
         std::fs::remove_dir(directory.join("cgroup.events")).unwrap();
         assert!(!proc.finish());
-        assert!(proc.leader_handle.is_some());
+        assert!(proc.leader_handle.is_some() && directory.is_dir());
         std::fs::write(directory.join("cgroup.events"), "populated 0\n").unwrap();
         assert!(proc.finish());
         assert!(proc.leader_handle.is_none());
 
         let mut proc = finished(&root, &root.join("missing"));
         assert!(proc.finish());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_alive_refuses_duplicate_or_unreadable_populated() {
+        // tree_alive shares the cleanup parser: no duplicate winner, no
+        // raw decode error (#1952).
+        let root = fake_proc("cgroup-tree-alive");
+        std::fs::write(root.join("sys/kernel/random/boot_id"), format!("{BOOT}\n")).unwrap();
+        let directory = root.join("cgroup");
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut record = harness_record(
+            ProcessIdentity::new(1, Some("1".to_owned()), Some(BOOT.to_owned())),
+            1,
+            GEN,
+        );
+        record.generation = None;
+        record.containment = Containment::Cgroup;
+        record.cgroup = Some(directory.clone());
+        for events in [
+            b"populated 1\npopulated 0\n".as_slice(),
+            b"populated 0\npopulated 1\n".as_slice(),
+            b"populated 0\n\xff\n".as_slice(),
+        ] {
+            std::fs::write(directory.join("cgroup.events"), events).unwrap();
+            assert_eq!(
+                tree_alive_at(&root, &record).unwrap_err().code,
+                "harness_identity_unknown"
+            );
+        }
+        std::fs::write(directory.join("cgroup.events"), "populated 0\n").unwrap();
+        assert_eq!(tree_alive_at(&root, &record).unwrap(), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

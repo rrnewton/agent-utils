@@ -695,32 +695,37 @@ def _cgroup_relative(path: Path) -> Optional[str]:
         return None
 
 
-def _cgroup_events(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for line in (path / "cgroup.events").read_text().splitlines():
+def _cgroup_populated(path: Path) -> Optional[bool]:
+    """The one ``populated`` value, or None when it is not exactly one.
+
+    A duplicate key is malformed in either order: picking the first or the
+    last would let ``populated 1`` beside ``populated 0`` prove empty.
+    """
+    values: list[str] = []
+    for line in (path / "cgroup.events").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition(" ")
-        values[key] = value.strip()
-    return values
+        if key == "populated":
+            values.append(value.strip())
+    if values == ["1"]:
+        return True
+    if values == ["0"]:
+        return False
+    return None
 
 
 def _cgroup_populated_verdict(path: Path) -> Optional[bool]:
     """True or False only on proof; None when emptiness is not proven.
 
     ``populated 0`` and a directory that is gone prove empty. A read error,
-    a live directory without ``cgroup.events``, and a missing or malformed
-    ``populated`` prove neither state (#1952).
+    a live directory without ``cgroup.events``, and a missing, duplicated,
+    or malformed ``populated`` prove neither state (#1952).
     """
     try:
-        populated = _cgroup_events(path).get("populated")
+        return _cgroup_populated(path)
     except FileNotFoundError:
         return None if path.is_dir() else False
     except (OSError, UnicodeDecodeError):
         return None
-    if populated == "1":
-        return True
-    if populated == "0":
-        return False
-    return None
 
 
 def _cgroup_members(path: Path) -> list[int]:
@@ -728,12 +733,22 @@ def _cgroup_members(path: Path) -> list[int]:
 
     Only the ``cgroup.events`` verdict decides emptiness, so an unreadable
     ``cgroup.procs`` neither aborts cleanup nor proves the cgroup empty.
+    A token that is not a process number names nobody either: ASCII digits
+    only (``²`` passes ``str.isdigit()``), bounded before conversion so a
+    long digit run cannot raise.
     """
     try:
-        text = (path / "cgroup.procs").read_text()
+        text = (path / "cgroup.procs").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return []
-    return [int(item) for item in text.split() if item.isdigit()]
+    members: list[int] = []
+    for item in text.split():
+        if not (item.isascii() and item.isdigit()):
+            continue
+        digits = item.lstrip("0")
+        if digits and len(digits) <= 10 and int(digits) <= _MAX_PROCESS_ID:
+            members.append(int(digits))
+    return members
 
 
 def _remove_cgroup(path: Path) -> None:
@@ -756,7 +771,13 @@ def _kill_cgroup(path: Path, deadline: float) -> tuple[int, list[str]]:
     if verdict is True or (verdict is None and members):
         kill_file = path / "cgroup.kill"
         if kill_file.exists():
-            kill_file.write_text("1\n")
+            try:
+                kill_file.write_text("1\n")
+            except OSError:
+                # Removed under us, or emptied anyway: that proof is clean.
+                # Any other write failure still aborts.
+                if _cgroup_populated_verdict(path) is not False:
+                    raise
         else:
             # Kernels before 5.14 lack cgroup.kill. Membership in this
             # generation's directory is the ownership proof; pin each member
@@ -782,9 +803,10 @@ def _kill_cgroup(path: Path, deadline: float) -> tuple[int, list[str]]:
                             and not process.exited()):
                         process.send(signal.SIGKILL)
         while time.monotonic() < deadline:
-            # Only proof that it is still populated is worth waiting on.
-            # Anything else falls through to the final verdict below.
-            if _cgroup_populated_verdict(path) is not True:
+            # Only proof of empty ends the wait. Unproven evidence may be
+            # transient, so it is waited out to the deadline instead of
+            # reporting incomplete early.
+            if _cgroup_populated_verdict(path) is False:
                 break
             time.sleep(0.02)
     remaining: list[str] = []
@@ -1066,13 +1088,13 @@ def tree_alive(record: HarnessRecord) -> Optional[str]:
         return None
     if record.cgroup is not None and record.cgroup.is_dir():
         try:
-            populated = _cgroup_events(record.cgroup).get("populated")
-        except OSError as exc:
+            populated = _cgroup_populated(record.cgroup)
+        except (OSError, UnicodeDecodeError) as exc:
             raise AgentOperationError(
                 "harness_identity_unknown", f"cannot read {record.cgroup}/cgroup.events: {exc}") from exc
-        if populated == "1":
+        if populated is True:
             return f"its harness cgroup {record.cgroup} still has processes"
-        if populated != "0":
+        if populated is not False:
             raise AgentOperationError("harness_identity_unknown", f"{record.cgroup}/cgroup.events is malformed")
     generation = record.generation
     if generation is None:
