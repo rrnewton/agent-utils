@@ -4213,6 +4213,7 @@ struct ReplyRecord {
 }
 
 impl ReplyRecord {
+    #[cfg(test)]
     fn new(request_key: &str, ordinal: u32, body: String) -> Result<Self> {
         Self::new_with_origin(request_key, ordinal, body, ReplyOrigin::Agent)
     }
@@ -4412,24 +4413,33 @@ fn permanently_refused(failure: &OutboundFailure) -> bool {
 
 /// Send `submission`, reconciling an operation ID an older wording may
 /// already have bound (#2817), and give the receipt with the body that
-/// went out. `legacy_bodies` are the exact wire bodies that older build
-/// could have sent under this same ID, likeliest first.
+/// went out. `legacy_bodies` are the wire bodies that older build could
+/// have sent under this same ID, likeliest first, with one body of every
+/// length a late line's aging could have given it.
 ///
 /// The Slack helper's ledger binds an ID before the post to its channel,
-/// thread, body byte length, chunk count and format, and keeps the entry
-/// whatever came of the attempt: a proved non-applied attempt clears
-/// only its intent, a landed one keeps its intent until the same body
-/// adopts the listed post, and a completed one returns its receipt. A
-/// different body length under the ID is therefore `operation_conflict`
-/// (not applied, not retryable) in every one of those states, and the
-/// exact old body is the one send that settles each of them without a
-/// second post. So a conflict on the current body retries the old
-/// bodies under the same ID, never a fresh one; no entry, no conflict,
-/// and the current body posts. The one case a conflict cannot name is
-/// an old body of the same byte length, which that ledger cannot tell
-/// from the current one: it goes first, deterministically, so the first
-/// attempt and every replay agree on it. A helper with no such ledger
-/// (Discord's nonce, derived from the ID alone) never conflicts here.
+/// thread, body byte length, chunk count and format, never to the body
+/// itself, and keeps the entry whatever came of the attempt. A different
+/// body length under the ID is therefore `operation_conflict` (not
+/// applied, not retryable) in every state, and a body of the bound length
+/// settles two of them: a completed entry returns its receipt unposted,
+/// and a proved non-applied one, whose intent was cleared, posts that
+/// body once. So a conflict on the current body retries the old bodies
+/// under the same ID, never a fresh one; no entry, no conflict, and the
+/// current body posts. The one case a conflict cannot name is an old
+/// body of the same byte length, which that ledger cannot tell from the
+/// current one: it goes first, deterministically, so the first attempt
+/// and every replay agree on it. A helper with no such ledger (Discord's
+/// nonce, derived from the ID alone) never conflicts here.
+///
+/// An intent the helper kept is the limit. It adopts a listed post only
+/// when the opening fingerprint (the first 48 alphanumerics) matches, so
+/// a length class whose late age differs from the attempted one may not
+/// adopt a landed post: inside the helper's uncertainty window the send
+/// stays unresolved, and past it the helper posts again, a duplicate.
+/// The ledger names a length and acts on the first body of that length,
+/// so no candidate list can promise the attempted age; the exact bodies
+/// known here go before their class, and that is all that can be done.
 fn send_with_legacy_reconciliation(
     transport: &mut dyn ReplyTransport,
     submission: ReplySubmission<'_>,
@@ -17007,8 +17017,15 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 let first = self
                     .read_reply(&request.key, reply.ordinal.checked_sub(index - 1)?)
                     .ok()?;
-                if first.origin.is_some() || part(&first.body) != Some((1, total)) {
+                if part(&first.body) != Some((1, total)) {
                     return None;
+                }
+                // A first part this build already moved to `sending`
+                // carries the backfilled origin for the whole reply.
+                match first.origin {
+                    Some(ReplyOrigin::Agent) => return None,
+                    Some(origin) => return Some(origin),
+                    None => {}
                 }
                 first.body
             }
@@ -17038,12 +17055,17 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     }
 
     /// The wire bodies a build before the bridge tag could have sent for
-    /// `reply`, likeliest first (#2817): the agent-labelled body, and
-    /// that body with the late line an attempt at the recorded failure
-    /// time, or now, would have carried. The attempt's own time is not
-    /// always recorded (a crash after the post records none), so a
-    /// conflict weighs each in turn; see
-    /// [`send_with_legacy_reconciliation`].
+    /// `reply`, likeliest first (#2817): the agent-labelled body, that
+    /// body with the late line an attempt at the recorded failure time,
+    /// or now, would have carried, and then one body of every length
+    /// the late line could have had between its first appearance and
+    /// now. The attempt's own time is not always recorded (a crash
+    /// after the post records none), and the line ages with the clock
+    /// (`59m ago` is a byte longer than `2h ago`), so the plain and
+    /// current-age bodies alone can both conflict with the length the
+    /// attempt bound. Each class carries the latest age of its length;
+    /// see [`send_with_legacy_reconciliation`] for what a body of the
+    /// bound length settles, and for the kept-intent limit.
     fn legacy_reply_wire_bodies(
         &self,
         reply: &ReplyRecord,
@@ -17076,6 +17098,21 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             bodies.push(wire_at(failed_at));
         }
         bodies.push(wire_at(now));
+        // A late block carries its line from the first attempt; any
+        // other reply only from the late bound, when one is set.
+        let late_from = if reply.late_block {
+            Some(0)
+        } else {
+            self.late_reply_after
+                .and_then(|after| u64::try_from(after.as_millis()).ok())
+        };
+        if let Some(late_from) = late_from {
+            for age in
+                late_age_length_classes(late_from, now.saturating_sub(reply.captured_at_millis))
+            {
+                bodies.push(wire_at(reply.captured_at_millis.saturating_add(age)));
+            }
+        }
         bodies
     }
 
@@ -17123,6 +17160,17 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         &reply.send_request_id,
                         &reply_body_hash(&reply.body),
                     )?;
+                    // #2817: a `pending` reply was never attempted, since
+                    // this phase is recorded before any transport call and
+                    // no failure puts it back, so no ledger entry can hold
+                    // its ID. A legacy bridge reply backfills its origin
+                    // in this same write and posts tagged, even when the
+                    // old wording is exactly as long. A `sending` one
+                    // keeps no origin: it may have been attempted, and
+                    // its old wordings still have to reconcile that ID.
+                    if reply.phase == ReplyPhase::Pending && reply.origin.is_none() {
+                        reply.origin = self.reply_bridge_origin(&request, &reply);
+                    }
                     reply.phase = ReplyPhase::Sending;
                     write_document(&self.reply_path(key, reply.ordinal), &reply)?;
                     break;
@@ -17208,7 +17256,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // recognised by its old text, and only it can meet a ledger
         // entry an older wording bound.
         let bridge_origin = self.reply_bridge_origin(&request_snapshot, &reply);
-        let legacy_bodies = if bridge_origin.is_some() && reply.origin.is_none() {
+        let mut legacy_bodies = if bridge_origin.is_some() && reply.origin.is_none() {
             self.legacy_reply_wire_bodies(&reply, &linked_body, now)
         } else {
             Vec::new()
@@ -17273,9 +17321,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             };
             let had_metadata = submission.metadata.is_some();
             // A conflict on a legacy bridge reply is the helper ledger
-            // naming the old wire body, so that body reconciles the same
-            // ID here, before any permanent-refusal fallback can post a
-            // second copy under a fresh one (#2817).
+            // naming the old body's length, so an old wording of that
+            // length reconciles the same ID here, before any
+            // permanent-refusal fallback can post under a fresh one
+            // (#2817).
             let sent =
                 send_with_legacy_reconciliation(transport, submission, &legacy_bodies, fallback);
             if let Err(failure) = &sent {
@@ -17307,12 +17356,24 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                          reply without metadata instead"
                     );
                     eprintln!("agentctl: chat reply metadata downgrade: {reason}");
-                    self.note_plain_downgrade(key, reply.ordinal, &failure, &plain_id, fallback)?;
+                    self.note_plain_downgrade(
+                        key,
+                        reply.ordinal,
+                        &failure,
+                        &plain_id,
+                        fallback,
+                        bridge_origin,
+                    )?;
+                    // The fresh ID has no ledger entry, so the old
+                    // wordings end with the refused one (#2817); the
+                    // origin backfilled with the ID says the same on a
+                    // later pass.
+                    legacy_bodies.clear();
                     metadata_dropped = true;
                     active_request_id = plain_id;
                 }
                 Err(failure) if !permanently_refused(&failure) => {
-                    self.note_reply_attempt(key, reply.ordinal, &failure, None, None)?;
+                    self.note_reply_attempt(key, reply.ordinal, &failure, None, None, None)?;
                     return Err(ChatRuntimeError::invalid(format!(
                         "outbound chat send failed: {failure}"
                     )));
@@ -17329,7 +17390,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         &failure,
                         Some(&reason),
                         Some(&fallback_id),
+                        bridge_origin,
                     )?;
+                    // As with a fresh plain ID, the old wordings end
+                    // with the refused threaded ID (#2817).
+                    legacy_bodies.clear();
                     fallback = true;
                     active_request_id = fallback_id;
                 }
@@ -17422,7 +17487,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// its failure code, and the plain operation id later passes reuse. When
     /// the downgrade happens during the top-level fallback, that id also
     /// becomes the fallback id, so a later pass resumes plain under it.
-    /// Never a permanent failure: the reply goes on to post plain.
+    /// Never a permanent failure: the reply goes on to post plain. A
+    /// legacy bridge reply backfills `backfill_origin` in this same
+    /// write (#2817): the fresh id has no ledger entry, so no later pass
+    /// may reconcile it with an old wording, and a crash can never leave
+    /// the origin recorded without the id it belongs to.
     fn note_plain_downgrade(
         &self,
         key: &str,
@@ -17430,6 +17499,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         failure: &OutboundFailure,
         plain_request_id: &str,
         in_fallback: bool,
+        backfill_origin: Option<ReplyOrigin>,
     ) -> Result<()> {
         let state_lock =
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
@@ -17443,6 +17513,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         if in_fallback {
             reply.send_fallback_request_id = Some(plain_request_id.to_owned());
         }
+        if reply.origin.is_none() {
+            reply.origin = backfill_origin;
+        }
         reply.validate(key, ordinal)?;
         write_document(&self.reply_path(key, ordinal), &reply)
     }
@@ -17451,6 +17524,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// when it happened, and, for a permanent threaded failure, why and the fallback operation
     /// ID the next attempt uses. The reply keeps its phase: a retryable failure is retried
     /// with the same operation ID, and a permanent one is retried only as the fallback.
+    /// `backfill_origin` is recorded only with a fresh fallback ID, in the
+    /// same write, as in [`Self::note_plain_downgrade`] (#2817).
     fn note_reply_attempt(
         &self,
         key: &str,
@@ -17458,6 +17533,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         failure: &OutboundFailure,
         permanent_reason: Option<&str>,
         fallback_request_id: Option<&str>,
+        backfill_origin: Option<ReplyOrigin>,
     ) -> Result<()> {
         let state_lock =
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
@@ -17472,6 +17548,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
         if let Some(fallback) = fallback_request_id {
             reply.send_fallback_request_id = Some(fallback.to_owned());
+            if reply.origin.is_none() {
+                reply.origin = backfill_origin;
+            }
         }
         reply.validate(key, ordinal)?;
         write_document(&self.reply_path(key, ordinal), &reply)
@@ -20455,11 +20534,16 @@ fn resolve_uncertain_delivery(
                 format_age(now, since)
             );
             // An earlier pass may have stored the report and crashed before recording it:
-            // then only the recording remains to be done, and no second report is stored.
+            // then only the recording remains to be done, and no second report is stored. A
+            // failed `/goal` was already told to the channel in the same way, and its
+            // replies are closed, so a second report would be refused on every pass and
+            // the request would loop uncertain with nothing recorded (#2817).
             let already_reported = (1..=record.reply_count).any(|ordinal| {
                 state.read_reply(key, ordinal).is_ok_and(|reply| {
-                    state.reply_bridge_origin(record, &reply)
-                        == Some(ReplyOrigin::BridgeUncertainReport)
+                    matches!(
+                        state.reply_bridge_origin(record, &reply),
+                        Some(ReplyOrigin::BridgeUncertainReport | ReplyOrigin::BridgeGoalFailure)
+                    )
                 })
             });
             if already_reported {
@@ -24965,6 +25049,36 @@ fn late_reply_prefix(late_block: bool, captured_at_millis: u64, now: u64) -> Opt
             format_age(now, captured_at_millis)
         )
     })
+}
+
+/// One age of every length [`format_age`] takes between `earliest` and
+/// `latest` milliseconds, latest first (#2817): the latest age of each
+/// length, so `59m ago` stands for its class at two hours and `99d ago`
+/// for its own at 150 days. Every age the formatter can spell starts at
+/// a second, minute, hour or day boundary, so those boundaries inside
+/// the range, and its two ends, spell every length in it.
+fn late_age_length_classes(earliest: u64, latest: u64) -> Vec<u64> {
+    if earliest > latest {
+        return Vec::new();
+    }
+    let mut ages = vec![earliest, latest];
+    for (step, count) in [(1_000, 60), (60_000, 60), (3_600_000, 24)] {
+        ages.extend((0..=count).map(|n| n * step));
+    }
+    ages.extend((1..=latest / 86_400_000).map(|days| days * 86_400_000));
+    let mut classes: BTreeMap<usize, u64> = BTreeMap::new();
+    for age in ages {
+        if !(earliest..=latest).contains(&age) {
+            continue;
+        }
+        classes
+            .entry(format_age(age, 0).len())
+            .and_modify(|kept| *kept = (*kept).max(age))
+            .or_insert(age);
+    }
+    let mut classes: Vec<u64> = classes.into_values().collect();
+    classes.sort_unstable_by(|a, b| b.cmp(a));
+    classes
 }
 
 /// The WHO tag every bridge-authored post carries first (#2817

@@ -16,6 +16,77 @@ fn admitted(state: &BridgeState, batch: &DeliveryBatch) -> String {
     state.admit_batch(batch).expect("admit").new_request_keys[0].clone()
 }
 
+fn uncertain_body() -> String {
+    format!(
+        "{UNCERTAIN_REPORT_PREFIX} coordinator: its delivery has been uncertain for a \
+         while. Please send the request again."
+    )
+}
+
+/// Store `body` as a reply with no origin field, as an older build did.
+fn legacy_reply(state: &BridgeState, key: &str, body: &str) {
+    let route = state.next_reply_route(key).unwrap().expect("route");
+    state.submit_reply(key, &route.identifier, body).unwrap();
+    for ordinal in 1..=state.read_request(key).unwrap().reply_count {
+        strip_reply_origin(state, key, ordinal);
+    }
+}
+
+fn rewrite_reply(
+    state: &BridgeState,
+    key: &str,
+    ordinal: u32,
+    change: impl FnOnce(&mut ReplyRecord),
+) {
+    let mut reply = state.read_reply(key, ordinal).unwrap();
+    change(&mut reply);
+    write_document(&state.reply_path(key, ordinal), &reply).unwrap();
+}
+
+/// A reply an older build attempted is `sending`: the send path records
+/// that phase before any transport call, and no failure puts it back.
+fn mark_sending(state: &BridgeState, key: &str) {
+    rewrite_reply(state, key, 1, |reply| reply.phase = ReplyPhase::Sending);
+}
+
+/// A label that makes the old agent-labelled uncertain report exactly as
+/// long as the tagged one, so no length conflict can tell them apart.
+const EQUAL_LABEL: &str = "codex coordinator for this host";
+
+fn equal_length_legacy(name: &str) -> (PathBuf, BridgeState, String, String) {
+    let root = temporary(name);
+    let mut configuration = config();
+    configuration.channel_ids = vec!["C0123ABCD".to_owned()];
+    configuration.agent_label = EQUAL_LABEL.to_owned();
+    let state = BridgeState::initialize(&root, configuration).expect("initialize");
+    let message = InboundMessage::new(
+        ChannelId::new("C0123ABCD").expect("channel"),
+        MessageId::new("1700000000.000100").expect("message"),
+        ThreadId::new("1700000000.000100").expect("thread"),
+        SenderId::new("users/owner").expect("sender"),
+        "please look",
+        "2026-09-21T12:00:00Z",
+        false,
+    )
+    .expect("message");
+    let batch = DeliveryBatch::new(
+        EventSequence::new(1).expect("sequence"),
+        ProviderCursor::new("cursor-1").expect("cursor"),
+        DeliveryId::new("delivery-1").expect("delivery"),
+        vec![CommittableEvent::message_created(message)],
+    )
+    .expect("delivery");
+    let key = admitted(&state, &batch);
+    let body = uncertain_body();
+    assert_eq!(
+        outbound_text(EQUAL_LABEL, &body).len(),
+        bridge_post_text(BridgeLevel::Warning, &body).len(),
+        "the fixture is the equal-length case"
+    );
+    legacy_reply(&state, &key, &body);
+    (root, state, key, body)
+}
+
 /// The bridge's uncertain-delivery report and its `/goal` answers are
 /// stored as replies, but they are not the agent's words: the durable
 /// origin says so, and the wire carries the bridge tag, no agent label
@@ -273,6 +344,7 @@ fn a_retire_notice_attempted_before_the_tag_never_falls_back() {
                       again if it still needs an answer.";
         state.submit_reply(&key, &route.identifier, stored).unwrap();
         strip_reply_origin(&state, &key, 1);
+        mark_sending(&state, &key);
         let reply = state.read_reply(&key, 1).unwrap();
         let request = state.read_request(&key).unwrap();
         let old_wire = format!("[codex coordinator] {stored}");
@@ -427,4 +499,288 @@ fn an_equal_length_legacy_body_goes_first() {
             .unwrap();
     assert_eq!(sent, "abcdef");
     assert_eq!(transport.posts.len(), 1);
+}
+
+/// A failed `/goal` was already told to the channel, and its replies are
+/// closed. Past the uncertain bound the bridge records that telling
+/// instead of trying to store a second report on every pass.
+#[test]
+fn a_failed_goal_is_not_reported_uncertain_again() {
+    let root = temporary("goal-failed-uncertain");
+    let state = BridgeState::initialize(&root, config()).expect("initialize");
+    let key = admitted(
+        &state,
+        &indexed_delivery_at(1, 1, "cursor-1", "/goal ship it"),
+    );
+    let target = FakeDelivery::default();
+    *target.queue_state.lock().expect("queue state") = Some(QueueMessageState::Failed);
+    *target.goal.lock().expect("goal") = (
+        None,
+        Some("prompt may have been submitted: the question was cancelled".to_owned()),
+    );
+    deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("deliver");
+    assert_eq!(state.read_request(&key).unwrap().reply_count, 1);
+    assert_eq!(stored_origin(&state, &key, 1), json!("bridge_goal_failure"));
+    backdate_uncertain(&state, &key);
+    for pass in 1..=2 {
+        let result =
+            deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("resolve");
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Uncertain(_)),
+            "pass {pass}: {result:?}"
+        );
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.phase, RequestPhase::DeliveryUncertain, "pass {pass}");
+        assert_eq!(record.reply_count, 1, "pass {pass}: no second report");
+        assert!(
+            record.uncertain_reported_at_millis.is_some(),
+            "pass {pass}: the telling is recorded"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The late line an old attempt carried ages with the clock, and its
+/// length changes with it: an attempt at 59 minutes bound the ledger to
+/// a body one byte longer than the 2-hour wording. A completed entry
+/// returns its receipt for the 59-minute length and a not-applied one
+/// posts it once, threaded, where the plain and current-age bodies
+/// alone would conflict and fall back to a second, top-level post.
+#[test]
+fn a_late_legacy_reply_reconciles_the_length_it_was_attempted_at() {
+    for (name, completed) in [
+        ("late-ledger-not-applied", false),
+        ("late-ledger-completed", true),
+    ] {
+        let root = temporary(name);
+        let state = BridgeState::initialize(&root, config())
+            .expect("initialize")
+            .with_late_reply_after(Some(Duration::from_secs(15 * 60)));
+        let key = admitted(&state, &delivery(1, "cursor-1", "receipt-1"));
+        let body = uncertain_body();
+        legacy_reply(&state, &key, &body);
+        // Written two and a half hours ago and attempted at 59 minutes,
+        // with no failure recorded, as a crash after the attempt leaves it.
+        rewrite_reply(&state, &key, 1, |reply| {
+            reply.phase = ReplyPhase::Sending;
+            reply.captured_at_millis = unix_millis().saturating_sub(150 * 60_000);
+        });
+        let reply = state.read_reply(&key, 1).unwrap();
+        let request = state.read_request(&key).unwrap();
+        let old_wire =
+            format!("[codex coordinator] [late reply: written 59m ago, sent only now]\n\n{body}");
+        let mut transport = SlackLedgerTransport::default();
+        if completed {
+            transport.seed_landed(
+                &reply.send_request_id,
+                &request.message.channel_id,
+                Some(&request.message.thread_id),
+                &old_wire,
+                true,
+            );
+        } else {
+            transport.seed_not_applied(
+                &reply.send_request_id,
+                &request.message.channel_id,
+                Some(&request.message.thread_id),
+                &old_wire,
+            );
+        }
+        assert!(
+            state.publish_one(&key, &mut transport).unwrap().is_some(),
+            "{name}"
+        );
+        assert_eq!(
+            transport.posts,
+            [(false, old_wire, reply.send_request_id.clone())],
+            "{name}: one threaded post, no fallback"
+        );
+        assert!(
+            transport.attempts.iter().all(|(top, ..)| !top),
+            "{name}: {:?}",
+            transport.attempts
+        );
+        assert_eq!(state.read_reply(&key, 1).unwrap().phase, ReplyPhase::Sent);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A `pending` legacy reply was never attempted, so no ledger entry can
+/// hold its ID: its origin is backfilled as it moves to `sending`, and
+/// the equal-length old wording never goes first. A reply in parts keeps
+/// that origin in its later parts.
+#[test]
+fn a_pending_legacy_reply_posts_tagged() {
+    let (root, state, key, body) = equal_length_legacy("pending-equal-length");
+    assert_eq!(
+        state.read_reply(&key, 1).unwrap().phase,
+        ReplyPhase::Pending
+    );
+    let mut transport = FakeReplyTransport::default();
+    assert!(state.publish_one(&key, &mut transport).unwrap().is_some());
+    assert_eq!(
+        transport.submissions[0].2,
+        bridge_post_text(BridgeLevel::Warning, &body)
+    );
+    assert_eq!(
+        stored_origin(&state, &key, 1),
+        json!("bridge_uncertain_report")
+    );
+    fs::remove_dir_all(root).unwrap();
+
+    let root = temporary("pending-legacy-parts");
+    let state = BridgeState::initialize(&root, config()).expect("initialize");
+    let key = admitted(&state, &delivery(1, "cursor-1", "receipt-1"));
+    let body = format!(
+        "{UNCERTAIN_REPORT_PREFIX} coordinator: {}",
+        "word ".repeat(7_000).trim_end()
+    );
+    legacy_reply(&state, &key, &body);
+    assert_eq!(state.read_request(&key).unwrap().reply_count, 2);
+    let mut transport = FakeReplyTransport::default();
+    for ordinal in 1..=2_u32 {
+        assert!(state.publish_one(&key, &mut transport).unwrap().is_some());
+        assert_agentctl_tagged(
+            &transport.submissions[usize::try_from(ordinal - 1).unwrap()].2,
+            "legacy part",
+            "WARNING",
+        );
+        assert_eq!(
+            stored_origin(&state, &key, ordinal),
+            json!("bridge_uncertain_report")
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Refuses the first operation ID the way a metadata refusal or a gone
+/// thread does, then ends the fresh ID's first send unknown, so a second
+/// pass has to resume under that ID alone.
+struct FreshIdTransport {
+    metadata_refusal: bool,
+    fresh_sends: u32,
+    attempts: Vec<(bool, String, String)>,
+}
+
+impl FreshIdTransport {
+    fn fresh(&mut self) -> std::result::Result<String, OutboundFailure> {
+        self.fresh_sends += 1;
+        if self.fresh_sends == 1 {
+            return Err(OutboundFailure {
+                code: "fixture_unknown".to_owned(),
+                detail: "uncertain provider response".to_owned(),
+                outcome: OutboundOutcome::Unknown,
+                retryable: true,
+            });
+        }
+        Ok("messages/fresh".to_owned())
+    }
+}
+
+impl ReplyTransport for FreshIdTransport {
+    fn send(
+        &mut self,
+        submission: ReplySubmission<'_>,
+    ) -> std::result::Result<String, OutboundFailure> {
+        self.attempts.push((
+            false,
+            submission.body.to_owned(),
+            submission.request_id.to_owned(),
+        ));
+        if self.metadata_refusal && submission.metadata.is_some() {
+            return Err(permanent_failure("request_invalid"));
+        }
+        if self.metadata_refusal {
+            return self.fresh();
+        }
+        Err(permanent_failure("thread_gone"))
+    }
+
+    fn send_top_level(
+        &mut self,
+        submission: ReplySubmission<'_>,
+    ) -> std::result::Result<String, OutboundFailure> {
+        self.attempts.push((
+            true,
+            submission.body.to_owned(),
+            submission.request_id.to_owned(),
+        ));
+        self.fresh()
+    }
+}
+
+/// A plain or fallback ID this build mints has no ledger entry, so the
+/// old wordings end with the refused ID: the fresh ID posts tagged in
+/// the same pass and on a later one, even at the old body's length.
+#[test]
+fn a_fresh_plain_or_fallback_id_posts_tagged() {
+    for (name, metadata_refusal, top_level) in [
+        ("fresh-plain-equal-length", true, false),
+        ("fresh-fallback-equal-length", false, true),
+    ] {
+        let (root, state, key, body) = equal_length_legacy(name);
+        mark_sending(&state, &key);
+        let tagged = bridge_post_text(BridgeLevel::Warning, &body);
+        let mut transport = FreshIdTransport {
+            metadata_refusal,
+            fresh_sends: 0,
+            attempts: Vec::new(),
+        };
+        assert!(
+            state.publish_one(&key, &mut transport).is_err(),
+            "{name}: the fresh send ends unknown"
+        );
+        assert!(
+            state.publish_one(&key, &mut transport).unwrap().is_some(),
+            "{name}"
+        );
+        assert_eq!(
+            transport.attempts.len(),
+            3,
+            "{name}: {:?}",
+            transport.attempts
+        );
+        // The refused ID tried the equal-length old wording first; every
+        // send under the fresh ID is the tagged body.
+        assert_eq!(
+            transport.attempts[0].1,
+            outbound_text(EQUAL_LABEL, &body),
+            "{name}"
+        );
+        for attempt in &transport.attempts[1..] {
+            assert_eq!(attempt.0, top_level, "{name}");
+            assert_eq!(attempt.1, tagged, "{name}");
+            assert_ne!(attempt.2, transport.attempts[0].2, "{name}");
+        }
+        assert_eq!(transport.attempts[1].2, transport.attempts[2].2, "{name}");
+        assert_eq!(
+            stored_origin(&state, &key, 1),
+            json!("bridge_uncertain_report"),
+            "{name}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Every length the late line can take in a range, and no length it
+/// cannot: a bound inside the range narrows it, and days keep growing.
+#[test]
+fn late_age_length_classes_cover_the_range() {
+    let classes = |earliest: u64, latest: u64| {
+        late_age_length_classes(earliest, latest)
+            .into_iter()
+            .map(|age| format_age(age, 0))
+            .collect::<Vec<_>>()
+    };
+    let minute = 60_000;
+    let day = 86_400_000;
+    assert_eq!(classes(15 * minute, 150 * minute), ["2h ago", "59m ago"]);
+    assert_eq!(classes(15 * minute, 20 * minute), ["20m ago"]);
+    assert_eq!(classes(15 * minute, 10 * minute), Vec::<String>::new());
+    assert_eq!(classes(0, 30_000), ["30s ago", "9s ago"]);
+    assert_eq!(
+        classes(15 * minute, 150 * day),
+        ["150d ago", "99d ago", "9d ago"]
+    );
+    assert_eq!(classes(0, 0), ["0s ago"]);
 }
