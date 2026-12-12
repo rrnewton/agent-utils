@@ -2225,8 +2225,9 @@ def _lock_target_bounded(
     """Lock one target like ``_lock_target``, giving up at `deadline`.
 
     With no deadline the wait is the kernel's blocking flock, as in
-    :func:`_acquire_flock_bounded`.  A retake after a yield must not
-    outlive a drain's deadline while holding queue delivery (#2640).
+    :func:`_acquire_flock_bounded`.  A drain's pre-typing pane waits
+    must not outlive its deadline, the first lock no more than a
+    retake after a yield while holding queue delivery (#2640).
     """
     if deadline is None:
         return _lock_target(name, purpose)
@@ -2334,12 +2335,21 @@ def _refresh_lock_files(directory: str) -> None:
 
 
 def _lock_resolved_target(
-    client: HerdrClient, target: Target
+    client: HerdrClient, target: Target, *, deadline: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> tuple[_TargetLock, str, AgentPaneInfo]:
-    """Lock the initially resolved pane and prove the target did not move while waiting."""
+    """Lock the initially resolved pane and prove the target did not move while waiting.
+
+    With `deadline` (a monotonic time) the pane wait gives up by then,
+    as a drain's first pane lock must (#2640); without one it is the
+    kernel's blocking flock, as the other callers have always had."""
 
     initial = resolve_target(client, target)
-    lock = _lock_target(initial.pane_id, "host-wide target lock")
+    lock = _lock_target_bounded(
+        initial.pane_id, "host-wide target lock", deadline=deadline,
+        sleep=sleep, monotonic=monotonic,
+    )
     keep_open = False
     try:
         confirmed = resolve_target(client, target)
@@ -2687,6 +2697,17 @@ def _set_aside_retired(root: str, source: str, document: dict[str, object], *,
         _fsync_dir(os.path.dirname(source))
     else:
         _transition(source, destination, max_artifact_bytes=max_artifact_bytes)
+    # The tombstone has done its work, as in Rust (#2640): the item it
+    # named can never be typed now, and leaving it would make every
+    # later Python send or drain refuse the queue, with no item left
+    # for a Rust drain to set aside and clear it.
+    tombstone = os.path.join(root, "cancel", os.path.basename(source))
+    try:
+        os.unlink(tombstone)
+    except FileNotFoundError:
+        pass
+    else:
+        _fsync_dir(os.path.dirname(tombstone))
 
 
 def _failure_document(
@@ -4101,11 +4122,11 @@ def drain(
 ) -> QueueResult:
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
-    With `deadline` (seconds from the call), the queue-lock, readiness
-    and pane-retake waits before typing end by then (#2036, #2640); the
-    first pane lock holds no queue lock and is not bounded by it.  A prompt
-    already being typed is typed to its end first, never cut mid-typing
-    (#2874), and its commit is not abandoned at the deadline.
+    With `deadline` (seconds from the call), the delivery-lock,
+    pane-lock and readiness waits before typing end by then (#2036,
+    #2640), the first pane lock included.  A prompt already being
+    typed is typed to its end first, never cut mid-typing (#2874),
+    and its commit is not abandoned at the deadline.
 
     With ``deliver_while_working``, a Claude Code pane that is working is also typed into and
     Claude Code queues the prompt; one it never accepts is taken back out and stays pending.
@@ -4299,8 +4320,7 @@ def _drain(
                 # The readiness budget the waits below have not spent yet.
                 # Lock waits are not readiness, so they never eat it; the
                 # deadline still caps readiness and bounds the delivery
-                # and pane-retake waits (#2640).  The first pane lock,
-                # taken with no delivery held, has no deadline.
+                # and pane waits, the first pane lock included (#2640).
                 ready_remaining = ready_timeout
                 info: AgentPaneInfo | None = None
                 readiness_error: AgentDeliveryError | HerdrUnavailable | None = None
@@ -4312,7 +4332,8 @@ def _drain(
                         # callers serialize on the same live pane. Re-resolve after acquisition
                         # and on every readiness poll so a moving session cannot escape the lock.
                         target_lock, locked_pane_id, initial_info = _lock_resolved_target(
-                            client, target
+                            client, target, deadline=deadline_end,
+                            sleep=sleep, monotonic=monotonic,
                         )
                     started = monotonic()
                     try:

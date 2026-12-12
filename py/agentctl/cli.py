@@ -113,7 +113,7 @@ def _message(parser: argparse.ArgumentParser) -> None:
 
 def _delivery(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--deadline", type=_ascii_float, default=600.0, metavar="SECONDS",
-        help="interactive only: hard wall-clock limit for the whole send or drain; every wait (locks, readiness, confirmation) ends by then and the prompt stays pending (default: 600 seconds)")
+        help="interactive only: wall-clock limit for the whole send or drain; the delivery and pane lock waits and readiness before typing end by then and an untyped prompt stays pending, but a prompt already being typed is finished and committed first (default: 600 seconds)")
     parser.add_argument("--ready-timeout", type=_ascii_float, default=900.0, metavar="SECONDS",
         help="interactive only: maximum readiness wait; 0 leaves busy work queued (default: 900 seconds)")
     parser.add_argument("--working-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",

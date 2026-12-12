@@ -347,6 +347,15 @@ def test_a_retirement_leaving_the_inbox_item_is_never_typed(
     assert (tmp_path / "cancelled/m1.json").exists()
     assert not (tmp_path / "inflight/m1.json").exists()
     assert not (tmp_path / "inflight/m1.json.claim").exists()
+    # The tombstone has done its work, as in Rust: leaving it would make
+    # every later Python send or drain refuse the queue, with no item
+    # left for a Rust drain to set aside and clear it.
+    assert not (tmp_path / "cancel/m1.json").exists()
+    enqueue(str(tmp_path), "later", message_id="m3")
+    follow_up = drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path),
+                      ready_timeout=5.0)
+    assert follow_up.delivered == ("m3",)
+    assert fake.runs == ["next", "later"]
 
 
 @pytest.mark.parametrize("mode", ["tombstone", "cancelled-copy"])
@@ -368,6 +377,41 @@ def test_a_blocked_retirement_is_set_aside_not_written_back(
     assert result.pending == ()
     assert not (tmp_path / "inbox/m1.json").exists()
     assert (tmp_path / "cancelled/m1.json").exists()
+    assert not (tmp_path / "cancel/m1.json").exists()
+
+
+def test_the_first_pane_lock_ends_at_the_deadline(tmp_path: Path) -> None:
+    """The pane is held before the drain starts, so its first pane lock
+    is the wait: that wait ends at the drain's deadline and leaves the
+    untyped prompt pending, instead of blocking in the kernel."""
+    enqueue(str(tmp_path), "hello", message_id="m1")
+    fake = _ContendedPane()
+    pane = agent_api._lock_target("w1:p1", "host-wide target lock")
+    outcome: list[object] = []
+
+    def run() -> None:
+        try:
+            outcome.append(drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path),
+                                 ready_timeout=5.0, deadline=1.0))
+        except BaseException as error:  # surfaced by the assertions below
+            outcome.append(error)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        worker.join(8)
+        assert not worker.is_alive(), "the first pane lock outlived the drain deadline"
+    finally:
+        pane.close()
+        worker.join(5)
+    result = outcome[0]
+    assert isinstance(result, QueueResult), repr(result)
+    assert result.pending == ("m1",)
+    assert result.blocked is not None
+    assert "deadline" in result.blocked
+    assert "host-wide target lock" in result.blocked
+    assert fake.runs == []
+    assert (tmp_path / "inbox/m1.json").exists()
 
 
 def test_the_pane_retake_ends_at_the_deadline(tmp_path: Path) -> None:

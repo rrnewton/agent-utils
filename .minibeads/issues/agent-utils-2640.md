@@ -93,3 +93,13 @@ pre-typing pane retake is bounded by the drain deadline, so it never
 holds delivery past that deadline; the first pane lock, taken with no
 delivery held, and the post-typing commit remain unbounded. A failed
 commit retake closes the claim instead of leaking its flock.
+
+[spacecraft-preview] Second review correction, 2026-12-12. Setting a
+retired item aside in Python left its tombstone, so every later Python
+send or drain refused the queue and no item remained for a Rust drain
+to clear it; the tombstone is now unlinked and `cancel/` synced after
+the move or removal, as in Rust. The first pane lock is bounded by the
+drain deadline too, through the same bounded target lock as the
+retake, which closes a partly taken lock on the deadline error; the
+typing and its post-typing commit remain outside it, and the CLI help
+says so.
