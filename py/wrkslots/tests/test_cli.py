@@ -931,6 +931,38 @@ def test_an_open_spec_reports_every_writable_bind(tmp_path: Path, monkeypatch: p
     assert unprotected["always_writable"] == ["/"]
 
 
+def test_agy_store_is_shared_without_sharing_the_gemini_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _target, _cgroup, _log = _in_scope_host(tmp_path, monkeypatch)
+    (tmp_path / "slot").mkdir(exist_ok=True)
+    view = _slot_view(tmp_path)
+    store = home / ".gemini" / "antigravity-cli"
+    # The parent exists without agy's store (another tool made it): the
+    # nested default is skipped, never created in the real $HOME, and the
+    # parent is not writable to compensate. Sign in outside the box first.
+    (home / ".gemini").mkdir()
+    (home / ".gemini" / "other.json").write_text("{}")
+    sandbox.prepare_state(view, sandbox.SandboxSettings(), home)
+    spec = sandbox.build_spec(view, sandbox.SandboxSettings(), home, tmp_path / "slot")
+    targets = _bind_targets(sandbox.writable_set(spec))
+    assert str(store) not in targets and str(home / ".gemini") not in targets
+    assert not store.exists()
+    # A signed-in store is bound writable in both home modes; the parent
+    # stays a read-only home bind (ro) or a bare placeholder (hidden).
+    store.mkdir()
+    for mode in ("ro", "hidden"):
+        settings = dataclasses.replace(sandbox.SandboxSettings(), home=mode)
+        sandbox.prepare_state(view, settings, home)
+        spec = sandbox.build_spec(view, settings, home, tmp_path / "slot")
+        targets = _bind_targets(sandbox.writable_set(spec))
+        assert str(store) in targets and str(home / ".gemini") not in targets
+        if mode == "ro":
+            assert ".gemini" in spec["home_binds"]  # type: ignore[operator]
+        else:
+            assert (sandbox.home_layer(view) / ".gemini" / "antigravity-cli").is_dir()
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [

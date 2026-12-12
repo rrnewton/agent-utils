@@ -1430,7 +1430,7 @@ fn sandbox_settings(raw: &Map<String, Value>) -> Result<Value> {
         "home_hidden": relative_list(&section, "home_hidden", &[".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker/config.json", ".netrc", ".git-credentials", ".pgpass", ".arcrc", ".config/gh/hosts.yml", ".config/gcloud"])?,
         "home_private": relative_list(&section, "home_private", &[".cache", ".buck"])?,
         "home_private_files": private_files,
-        "home_shared": relative_list(&section, "home_shared", &[".claude", ".codex", ".muse", ".config/muse", ".config/opencode", ".local/share/opencode", ".local/state/herdr", ".local/share/muse", ".cargo/registry", ".cargo/git"])?,
+        "home_shared": relative_list(&section, "home_shared", &[".claude", ".codex", ".muse", ".gemini/antigravity-cli", ".config/muse", ".config/opencode", ".local/share/opencode", ".local/state/herdr", ".local/share/muse", ".cargo/registry", ".cargo/git"])?,
         "isolation": isolation,
         "limits": limits,
         "outputs": relative_list(&section, "outputs", &["ai_docs", "experiments"])?,
@@ -2439,6 +2439,20 @@ pub(crate) fn remote_ssh_command_for(entries: &[Value], remote: &str) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validated_home_shared_default_matches_the_sandbox_default() {
+        // The validated-configuration copy and the box's own default must
+        // not drift (show-config reads only the latter).
+        let settings = sandbox_settings(&Map::new()).expect("defaults");
+        assert_eq!(
+            settings["home_shared"],
+            json!(crate::sandbox_state::SandboxSettings::default().home_shared)
+        );
+        let shared = settings["home_shared"].as_array().expect("list");
+        assert!(shared.iter().any(|v| v == ".gemini/antigravity-cli"));
+        assert!(!shared.iter().any(|v| v == ".gemini"));
+    }
 
     #[test]
     fn eden_mount_root_must_be_absolute_and_outside_the_project() {

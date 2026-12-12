@@ -79,6 +79,9 @@ DEFAULT_HOME_SHARED = (
     ".claude",
     ".codex",
     ".muse",
+    # agy only: login, settings, conversations, presence locks. The rest of ~/.gemini
+    # (other tools sharing the parent) stays read-only.
+    ".gemini/antigravity-cli",
     ".config/muse",
     ".config/opencode",
     ".local/share/opencode",
@@ -242,8 +245,11 @@ SETTING_DOCS: dict[str, str] = {
         "(.cargo/registry and .cargo/git, which cargo writes when it fetches a crate it has "
         "not cached; ~/.cargo/bin and ~/.cargo/config.toml stay read-only on purpose). A "
         "project that pins its toolchain in rust-toolchain.toml may also need .rustup here "
-        "so rustup can install it. Missing paths are skipped. Only these paths are writable; "
-        "the rest of ~/.config and ~/.local stays read-only. Note: these directories hold "
+        "so rustup can install it. Missing paths are skipped and never created in the real "
+        "$HOME, so where ~/.gemini exists without agy's .gemini/antigravity-cli store, sign "
+        "in to agy outside the box first (the parent stays read-only). Only these paths are "
+        "writable; the rest of ~/.config, ~/.local, and ~/.gemini stays read-only. Note: "
+        "these directories hold "
         "settings and hook files that the harness later runs OUTSIDE any box, so a boxed "
         "agent that edits them affects unboxed runs."
     ),

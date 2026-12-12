@@ -4224,16 +4224,22 @@ With `userns` or `root` isolation, COMMAND sees:
    - `home_private` (default `.cache`, `.buck`): per-slot, persistent, writable directories. A
      top-level entry is simply part of the layer; a nested one is bound from the layer over the
      real path.
-   - `home_shared` (default `.claude`, `.codex`, `.muse`, `.config/muse`, `.config/opencode`,
-     `.local/share/opencode`, `.local/state/herdr`, `.local/share/muse`, `.cargo/registry`,
-     `.cargo/git`): bound **read-write** from the real `$HOME`, so an agent keeps its login,
-     settings, and transcripts, and cargo can fill its package caches (`~/.cargo/bin` and
+   - `home_shared` (default `.claude`, `.codex`, `.muse`, `.gemini/antigravity-cli`,
+     `.config/muse`, `.config/opencode`, `.local/share/opencode`, `.local/state/herdr`,
+     `.local/share/muse`, `.cargo/registry`, `.cargo/git`): bound **read-write** from the
+     real `$HOME`, so an agent keeps its login, settings, and transcripts, and cargo can
+     fill its package caches (`~/.cargo/bin` and
      `~/.cargo/config.toml` stay read-only on purpose; a project that pins a toolchain version
      may also need the toolchain manager's home directory here so it can install that version;
-     the literate configuration names it). Missing paths
-     are skipped. Only the named paths are writable; the rest of `~/.config` and `~/.local` stays
-     read-only. **These directories hold harness settings and hook files that run later outside
-     any box**, so an agent that edits them affects its unboxed runs.
+     the literate configuration names it). agy gets only its
+     `.gemini/antigravity-cli` store (login, settings, conversations, presence locks), never
+     the whole `~/.gemini`. Missing paths are skipped and never created in the real `$HOME`, so
+     where `~/.gemini` exists without that store, sign in to agy outside the box first (the
+     parent stays read-only). Only the named paths are writable; the rest of `~/.config`,
+     `~/.local`, and `~/.gemini` stays read-only. **These directories hold harness
+     settings and hook files that run later outside any box**, so an agent that edits them affects its unboxed runs.
+     A project that already spells out `home_shared` keeps that list, so a newly
+     defaulted harness store is added there by hand.
    - `home: hidden` binds only the `home_expose` paths (default `bin`, `.local/bin`) read-only
      into the layer, plus the shared and private paths, and covers the aliases with empty tmpfs.
 3. **The wrkslots control directory stays read-only**, whatever `protect_system` says: the
@@ -4393,8 +4399,9 @@ missing key (and missing `limits` key) without changing present keys or anything
 sandbox:
   isolation: userns
   home: ro
-  home_shared: [.claude, .codex, .muse, .config/muse, .config/opencode, .local/share/opencode,
-                .local/state/herdr, .local/share/muse, .cargo/registry, .cargo/git]
+  home_shared: [.claude, .codex, .muse, .gemini/antigravity-cli, .config/muse,
+                .config/opencode, .local/share/opencode, .local/state/herdr,
+                .local/share/muse, .cargo/registry, .cargo/git]
   home_private: [.cache, .buck]
   home_private_files: [.claude.json]
   home_hidden: [.ssh, .gnupg, .aws, .azure, .kube, .docker/config.json, .netrc, .git-credentials,

@@ -138,6 +138,8 @@ def test_default_sandbox_section_spells_out_every_key() -> None:
     # Package caches are shared; the rest of ~/.cargo (bin, config.toml) stays read-only.
     assert ".cargo/registry" in shared and ".cargo/git" in shared
     assert ".cargo" not in shared and ".cargo/bin" not in shared
+    # agy gets its own store only; the rest of ~/.gemini stays read-only.
+    assert ".gemini/antigravity-cli" in shared and ".gemini" not in shared
     assert section["outputs"] == ["ai_docs", "experiments"]
     assert section["env"] == {} and section["tmp_size"] == "16G"
     json.dumps(section)
