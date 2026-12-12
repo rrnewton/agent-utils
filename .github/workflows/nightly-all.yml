@@ -24,11 +24,33 @@ permissions:
   issues: write
 
 jobs:
-  everything:
+  contract:
+    name: contract (${{ matrix.name }})
     runs-on: ubuntu-latest
-    # The whole contract, not a selection. If this is routinely hitting the limit, that is a signal
-    # about the contract rather than a number to raise.
+    # Eight explicit group jobs (#1594). Their union is the whole contract;
+    # shared dependencies may repeat. Vibe-talk page is a subset of vibe-talk.
+    # If a job routinely hits the limit, rebalance it rather than raising this.
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hygiene-docs-packages
+            groups: hygiene,docs,packages,python-packages,rust-packages
+          - name: python
+            groups: python,python-component-tests,pytest-shards
+          - name: namespace
+            groups: python-namespace-tests
+          - name: rust
+            groups: rust,rust-workspace-tests
+          - name: workspace
+            groups: workspace
+          - name: cross
+            groups: cross
+          - name: timeline
+            groups: timeline-browser
+          - name: vibe-talk
+            groups: vibe-talk
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -127,7 +149,7 @@ jobs:
         env:
           BOX_FLAGS: --allow-cgroup-failure
           AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu
-        run: python3 scripts/validate.py --all --keep-going
+        run: python3 scripts/validate.py --groups ${{ matrix.groups }} --keep-going
 
       # Same reasoning as the per-push workflow: the gate is a completely-broken detector, so the
       # value of the nightly run is the SERIES, and a series has to be kept to be a series.
@@ -135,7 +157,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: timeline-redraw-benchmark-nightly-${{ github.run_id }}
+          name: timeline-redraw-benchmark-nightly-${{ matrix.name }}-${{ github.run_id }}
           path: py/tests/js/browser/benchmark-report.txt
           if-no-files-found: ignore
           retention-days: 90
@@ -143,10 +165,10 @@ jobs:
   # A separate job, because a step in the timed-out job cannot be trusted to
   # run after the 90-minute cancellation (#1594 nightly-timeout-notifier).
   notify:
-    needs: everything
+    needs: contract
     if: >-
       always() && github.event_name == 'schedule' &&
-      (needs.everything.result == 'failure' || needs.everything.result == 'cancelled')
+      (needs.contract.result == 'failure' || needs.contract.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -158,7 +180,7 @@ jobs:
       # issue rather than a silent red tick on a page nobody opens in the morning.
       - name: say so, on main, where it will be seen
         env:
-          RESULT: ${{ needs.everything.result }}
+          RESULT: ${{ needs.contract.result }}
         uses: actions/github-script@v7
         with:
           script: |
@@ -168,10 +190,10 @@ jobs:
               repo: context.repo.repo,
               run_id: context.runId,
             });
-            const everything = jobs.jobs.find(job => job.name === 'everything');
-            const minutes = everything && everything.completed_at
-              ? (Date.parse(everything.completed_at) - Date.parse(everything.started_at)) / 60000
-              : 0;
+            const contract = jobs.jobs.filter(job => job.name.startsWith('contract ('));
+            const minutes = Math.max(0, ...contract.map(job => job.completed_at
+              ? (Date.parse(job.completed_at) - Date.parse(job.started_at)) / 60000
+              : 0));
             const outcome = process.env.RESULT === 'cancelled'
               ? (minutes >= 89
                   ? `timed out after ${minutes.toFixed(1)} minutes (90-minute job timeout)`

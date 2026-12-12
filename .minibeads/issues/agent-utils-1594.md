@@ -62,3 +62,13 @@ Measured sharding plan, before any timeout change:
 5. Keep the nightly issue open until a scheduled run is observed green.
 
 [spacecraft-preview] Notifier slice and measurement, 2026-12-11 ET.
+
+Matrix slice, 2026-12-11 ET: `validate.py --groups` selects explicit groups
+with dependencies and refuses unknown names. Explicit cross also owns its
+component-only differentials. A group run never records a local validate pass.
+Nightly now has eight fail-fast-off jobs: hygiene/docs/packages, Python,
+namespace, Rust, workspace, cross, timeline, and vibe-talk. A contract test
+proves their union is the whole DAG. Vibe-talk page is a subset of vibe-talk,
+so it is not duplicated as a ninth job. Shared dependencies and overlapping
+selection triggers may repeat. No dispatch has measured these jobs yet, the
+90-minute limit is unchanged, and nightly is not green.

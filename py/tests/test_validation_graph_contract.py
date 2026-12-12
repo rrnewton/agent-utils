@@ -22,7 +22,15 @@ from dagrun.scheduler import cap_config_max_cpus
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from validate import GROUP_LABELS, selected_timing_gates, selection_for  # noqa: E402
+from validate import (  # noqa: E402
+    ALL_GROUPS,
+    GROUP_LABELS,
+    explicit_group_steps,
+    parse_groups,
+    selected_graph,
+    selected_timing_gates,
+    selection_for,
+)
 from dagrun.cli import _select_steps_by_labels  # noqa: E402
 
 
@@ -1398,16 +1406,36 @@ def test_ci_runs_the_whole_graph_past_a_failure() -> None:
     validate_job = _job(_workflow("cross-dagrun.yml"), "validate")
     assert any("python3 scripts/validate.py --keep-going $VALIDATE_ARGS" in run
                for run in _runs(validate_job))
-    nightly = _job(_workflow("nightly-all.yml"), "everything")
-    assert "python3 scripts/validate.py --all --keep-going" in _runs(nightly)
+    nightly = _job(_workflow("nightly-all.yml"), "contract")
+    assert "python3 scripts/validate.py --groups ${{ matrix.groups }} --keep-going" in _runs(nightly)
+
+
+def test_the_nightly_matrix_covers_the_whole_contract() -> None:
+    contract = _job(_workflow("nightly-all.yml"), "contract")
+    assert contract["strategy"]["fail-fast"] is False  # type: ignore[index]
+    matrix = contract["strategy"]["matrix"]["include"]  # type: ignore[index]
+    assert len(matrix) == 8
+    steps, whole = selected_graph(ALL_GROUPS, frozenset(), all_contract=True)
+    union: set[str] = set()
+    owned: list[str] = []
+    for row in matrix:
+        groups = parse_groups(str(row["groups"]))
+        owned.extend(groups)
+        _steps, chosen = selected_graph(groups, frozenset(), all_contract=False)
+        union |= explicit_group_steps(steps, groups, chosen)
+    assert union == whole
+    # Vibe-talk page is a subset of vibe-talk; every other group is owned once.
+    assert Counter(owned) == Counter(ALL_GROUPS - {"vibe-talk-page"})
+    with pytest.raises(SystemExit, match="unknown"):
+        parse_groups("rust,not-a-group")
 
 
 
 def test_the_nightly_notifier_survives_a_job_timeout() -> None:
     workflow = _workflow("nightly-all.yml")
-    everything = _job(workflow, "everything")
+    contract = _job(workflow, "contract")
     notify = _job(workflow, "notify")
-    assert notify["needs"] == "everything"
+    assert notify["needs"] == "contract"
     assert notify["permissions"] == {
         "actions": "read",
         "contents": "read",
@@ -1416,9 +1444,9 @@ def test_the_nightly_notifier_survives_a_job_timeout() -> None:
     condition = " ".join(str(notify["if"]).split())
     assert condition == (
         "always() && github.event_name == 'schedule' && "
-        "(needs.everything.result == 'failure' || needs.everything.result == 'cancelled')"
+        "(needs.contract.result == 'failure' || needs.contract.result == 'cancelled')"
     )
-    assert not any("github-script" in str(step.get("uses", "")) for step in _steps(everything))
+    assert not any("github-script" in str(step.get("uses", "")) for step in _steps(contract))
     [step] = _steps(notify)
     script = str(step["with"]["script"])  # type: ignore[index]
     assert "labels: 'nightly'" in script

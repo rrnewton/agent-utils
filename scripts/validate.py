@@ -1447,6 +1447,39 @@ def pytest_temp_root() -> Iterator[Path]:
             print(f"validate: could not remove pytest root {root}: {error}", file=sys.stderr)
 
 
+def parse_groups(value: str) -> frozenset[str]:
+    """Parse explicit validation groups, refusing empty or unknown names."""
+    groups = [group.strip() for group in value.split(",")]
+    unknown = sorted({group for group in groups if group not in ALL_GROUPS})
+    if not groups or "" in groups or unknown:
+        raise SystemExit(
+            "validate: --groups needs comma-separated known groups "
+            f"({', '.join(GROUPS)}); unknown: {', '.join(unknown) or 'empty'}"
+        )
+    return frozenset(groups)
+
+
+def explicit_group_steps(
+    steps: dict[str, dict[str, object]], selected: frozenset[str], chosen: set[str]
+) -> set[str]:
+    """Add component-only cross steps to an explicit cross group.
+
+    Path selection deliberately selects those differentials by component.
+    An explicit nightly cross job owns the whole cross group, so it must not
+    lose them merely because they carry no validation-cross label.
+    """
+    chosen = set(chosen)
+    if CROSS in selected:
+        chosen |= {tag for tag in steps if tag.startswith("cross.")}
+    pending = list(chosen)
+    while pending:
+        deps = steps[pending.pop()].get("deps")
+        for dependency in deps if isinstance(deps, list) else []:
+            if isinstance(dependency, str) and dependency not in chosen:
+                chosen.add(dependency)
+                pending.append(dependency)
+    return chosen
+
 def report(
     selected: frozenset[str],
     because: dict[str, str],
@@ -2523,6 +2556,13 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         "or --all run; AGENT_UTILS_INCLUDE_DISABLED=1 is the same opt-in. Example: "
         "python3 scripts/validate.py --include-disabled --all",
     )
+    parser.add_argument(
+        "--groups",
+        metavar="GROUP[,GROUP...]",
+        help="run only these explicit validation groups, with dependencies; cross also owns "
+        "its component-only differentials. For sharded CI, not a local validate pass. "
+        "Example: python3 scripts/validate.py --groups rust,rust-workspace-tests",
+    )
     parser.add_argument("--list", action="store_true", help="print the plan and exit without running")
     parser.add_argument(
         "--keep-going",
@@ -2542,7 +2582,15 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     components: frozenset[str]
     component_because: dict[str, str]
     paths: list[str]
-    if args.all:
+    if args.groups and args.all:
+        parser.error("--groups and --all cannot be combined")
+    if args.groups:
+        selected = parse_groups(args.groups)
+        because, components, component_because, paths = (
+            {g: "--groups" for g in selected}, frozenset(), {}, []
+        )
+        print(f"validate: --groups {','.join(sorted(selected))}")
+    elif args.all:
         selected, because, components, component_because, paths = (
             ALL_GROUPS,
             {g: "--all" for g in ALL_GROUPS},
@@ -2560,6 +2608,8 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     graph_steps, graph_chosen = selected_graph(
         selected, components, all_contract=all_contract
     )
+    if args.groups:
+        graph_chosen = explicit_group_steps(graph_steps, selected, graph_chosen)
     # Steps labelled `disabled-optin` are disabled by default in every
     # mode (owner reply 346; see DISABLED_OPTIN_LABEL): drop them (and
     # their dependents) before the gate-exclusive partition, and name
@@ -2791,10 +2841,12 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         verdict = f"validate: PARTIAL - every selected node passed, but {'; '.join(reasons)}"
         announce_partial(verdict, coverage_state.lines, os.environ)
         print(f"\n{verdict}")
-        record_local_validate_pass()
+        if not args.groups:
+            record_local_validate_pass()
         return 0
     print("\nvalidate: OK")
-    record_local_validate_pass()
+    if not args.groups:
+        record_local_validate_pass()
     return 0
 
 
