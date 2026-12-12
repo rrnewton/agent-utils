@@ -2031,9 +2031,11 @@ impl HerdrClient {
         if !query {
             // Not a read the snapshot keeps: an effect. Whatever it does can change a
             // pane's screen or status, so no kept answer may be served after it; a
-            // delivery that types through the watcher's client (its queue drain) would
-            // otherwise poll the screen from before its own paste all pass long and
-            // report a drawn prompt as never drawn (#1323 muse-drawn-prompt-missed).
+            // delivery that typed through this client would otherwise poll the
+            // screen from before its own paste all pass long and report a drawn
+            // prompt as never drawn (#1323 muse-drawn-prompt-missed). The watcher's
+            // queue drain has its own client now and resets this one after it
+            // (#2834 agentctl-delivery-lag).
             snapshot.invalidate();
             return self.invoke_now(args, timeout, &bounded);
         }

@@ -24,9 +24,15 @@ case "$1 $2" in
     else echo "agent $3 not found" >&2; exit 1; fi ;;
   "workspace get")
     printf '{"result":{"workspace":{"workspace_id":"%s","label":"team"}}}\n' "$3" ;;
+  "tab get")
+    if [ -f "$dir/tabs/$3.json" ]; then cat "$dir/tabs/$3.json"
+    else echo "tab $3 not found" >&2; exit 1; fi ;;
+  "status server") echo "capabilities: events" ;;
   "pane read")
     if [ "$5" = recent-unwrapped ] || [ "$5" = recent ]; then sleep "$(cat "$dir/recent-delay")"; fi
     cat "$dir/screens/$3.txt" ;;
+  "pane send-text")
+    if [ -f "$dir/screens/$3.staged" ]; then cat "$dir/screens/$3.staged" > "$dir/screens/$3.txt"; fi ;;
   "pane send-keys")
     if [ -f "$dir/screens/$3.after" ]; then cat "$dir/screens/$3.after" > "$dir/screens/$3.txt"; fi ;;
   *) echo "fake herdr: unsupported $*" >&2; exit 2 ;;
@@ -40,6 +46,9 @@ struct Member {
     /// Herdr's agent status; `None` when its pane is gone.
     status: Option<&'static str>,
     screen: String,
+    /// The pane and record pin the same native session, as a drain needs
+    /// before it may type into the pane.
+    session: bool,
 }
 
 struct Team {
@@ -80,6 +89,7 @@ impl Team {
             tools.join("panes"),
             tools.join("agents"),
             tools.join("screens"),
+            tools.join("tabs"),
             project.clone(),
         ] {
             fs::create_dir_all(directory).unwrap();
@@ -114,6 +124,22 @@ impl Team {
             if let Some(member) = member.filter(|member| member.lifecycle == "running") {
                 entry["agent"] = json!("claude");
                 entry["agent_status"] = json!(member.status);
+                if member.session {
+                    entry["agent_session"] = json!({
+                        "agent": "claude",
+                        "value": format!("session-{}", member.name),
+                    });
+                }
+                let tab = format!("wB:t{index}");
+                let answer = json!({"id": "cli:tab:get", "result": {"tab": {
+                    "tab_id": tab, "label": member.name,
+                    "workspace_id": "wB", "pane_count": 1,
+                }}});
+                fs::write(
+                    tools.join("tabs").join(format!("{tab}.json")),
+                    answer.to_string(),
+                )
+                .unwrap();
                 let mut named = entry.clone();
                 named["name"] = json!(member.name);
                 let answer = json!({"id": "cli:agent:get", "result": {"agent": named, "type": "agent_info"}});
@@ -189,6 +215,10 @@ impl Team {
             ] {
                 record[absent] = Value::Null;
             }
+            if member.session {
+                record["session_agent"] = json!("claude");
+                record["session_value"] = json!(format!("session-{}", member.name));
+            }
             if member.lifecycle == "running" {
                 // A delivered brief: an agent never sent work is idle legitimately.
                 let processed = directory.join("queue").join("processed");
@@ -215,6 +245,11 @@ impl Team {
             .snapshotting(PASS_CALL_TIMEOUT)
     }
 
+    /// The production drain client: same Herdr, no snapshot and no pass deadline.
+    fn drain_client(&self) -> HerdrClient {
+        HerdrClient::with_executable("direct", &self.tools.join("herdr")).unwrap()
+    }
+
     fn calls(&self) -> Vec<String> {
         fs::read_to_string(self.tools.join("calls.log"))
             .unwrap()
@@ -228,14 +263,44 @@ impl Team {
     }
 
     fn set_screen(&self, index: usize, screen: &str) {
+        self.set_screen_file(index, "txt", screen);
+    }
+
+    fn set_screen_file(&self, index: usize, suffix: &str, screen: &str) {
         fs::write(
             self.tools
                 .join("screens")
-                .join(format!("{}.txt", pane_of(index))),
+                .join(format!("{}.{suffix}", pane_of(index))),
             screen,
         )
         .unwrap();
     }
+
+    /// What a Claude Code pane draws for `prompt`: idle, then the paste
+    /// staged in its composer, then submitted as a running turn. The
+    /// stand-in swaps the last two in on `send-text` and `send-keys`.
+    fn typing_screens(&self, index: usize, output: &str, prompt: &str) {
+        self.set_screen(index, &claude_idle(output));
+        self.set_screen_file(index, "staged", &claude_staged(output, prompt));
+        self.set_screen_file(index, "after", &claude_submitted(output, prompt));
+    }
+}
+
+const CLAUDE_RULE: &str = "────────────────────────────────────────";
+
+fn claude_idle(output: &str) -> String {
+    format!("• {output}\n{CLAUDE_RULE}\n❯\u{a0}\n{CLAUDE_RULE}\n  ⏵⏵ auto mode on\n")
+}
+
+fn claude_staged(output: &str, prompt: &str) -> String {
+    format!("• {output}\n{CLAUDE_RULE}\n❯ {prompt}\n{CLAUDE_RULE}\n  ⏵⏵ auto mode on\n")
+}
+
+fn claude_submitted(output: &str, prompt: &str) -> String {
+    format!(
+        "• {output}\n❯ {prompt}\n✻ Working… (running UserPromptSubmit hooks…)\n\
+         {CLAUDE_RULE}\n❯\u{a0}\n{CLAUDE_RULE}\n  ⏵⏵ auto mode on · esc to interrupt\n"
+    )
 }
 
 fn member(
@@ -249,7 +314,14 @@ fn member(
         lifecycle,
         status,
         screen: screen.to_owned(),
+        session: false,
     }
+}
+
+/// One member whose pane a drain may type into.
+fn drainable(mut member: Member) -> Member {
+    member.session = true;
+    member
 }
 
 const DONE_SCREEN: &str =
@@ -296,7 +368,8 @@ fn a_pass_over_sixty_records_and_a_hundred_panes_takes_seconds_and_asks_each_thi
     // time, as every read was before; about 4.5 s eight at a time.
     let team = Team::new("bench", &sixty(), 100, 1.5);
     let client = team.client();
-    let mut probe = ManagedProbe::new(&client, &team.registry, "coordinator")
+    let drain_client = team.drain_client();
+    let mut probe = ManagedProbe::new(&client, &drain_client, &team.registry, "coordinator")
         .with_teams_state(&team.registry.join("no-agent-teams"))
         .with_budget(Some(Duration::from_secs(60)), false);
     let mut state = WatchState::default();
@@ -393,7 +466,8 @@ fn an_idle_agents_screen_is_read_again_only_when_its_visible_rows_change() {
     ];
     let team = Team::new("reuse", &members, 4, 0.0);
     let client = team.client();
-    let mut probe = ManagedProbe::new(&client, &team.registry, "coordinator")
+    let drain_client = team.drain_client();
+    let mut probe = ManagedProbe::new(&client, &drain_client, &team.registry, "coordinator")
         .with_teams_state(&team.registry.join("no-agent-teams"));
     let recent_reads = |team: &Team| -> Vec<String> {
         team.calls()
@@ -455,7 +529,8 @@ fn agents_the_pass_has_no_time_for_are_reported_unchecked_and_keep_their_memory(
     // Every recent read hangs far past the pass's budget.
     let team = Team::new("budget", &members, 4, 30.0);
     let client = team.client();
-    let mut probe = ManagedProbe::new(&client, &team.registry, "coordinator")
+    let drain_client = team.drain_client();
+    let mut probe = ManagedProbe::new(&client, &drain_client, &team.registry, "coordinator")
         .with_teams_state(&team.registry.join("no-agent-teams"))
         .with_budget(Some(Duration::from_secs(2)), false);
     let mut state = WatchState::default();
@@ -536,11 +611,12 @@ fn a_snapshot_answers_each_read_once_and_never_keeps_input() {
 
 #[test]
 fn a_snapshot_read_after_typing_into_the_pane_asks_herdr_again() {
-    // #1323 muse-drawn-prompt-missed: watch-agents drains queues through the snapshotting
-    // client, so a delivery that types a paste (or presses Enter on a draft) and then polls
-    // the pane must not be answered from the pass snapshot: the snapshot holds the screen
-    // from before the input, which made a drawn prompt read as never drawn and a submitted
-    // draft read as still staged for the whole pass.
+    // #1323 muse-drawn-prompt-missed: an effect through the snapshotting
+    // client itself, such as a delivery typing a paste or pressing Enter on
+    // a draft, must not then be answered from the pass snapshot: the snapshot
+    // holds the screen from before the input, which made a drawn prompt read
+    // as never drawn and a submitted draft read as still staged all pass.
+    // The queue drain's own client is covered by #2834 below.
     let members = vec![
         member("coordinator", "running", Some("idle"), IDLE_SCREEN),
         member("one", "running", Some("idle"), "draft drawn"),
@@ -584,7 +660,8 @@ fn the_probe_reads_owner_requests_waiting_and_quarantines_from_the_queues() {
     let members = vec![member("coordinator", "running", Some("idle"), IDLE_SCREEN)];
     let team = Team::new("owner-waits", &members, 1, 0.0);
     let client = team.client();
-    let mut probe = ManagedProbe::new(&client, &team.registry, "coordinator")
+    let drain_client = team.drain_client();
+    let mut probe = ManagedProbe::new(&client, &drain_client, &team.registry, "coordinator")
         .with_teams_state(&team.registry.join("no-agent-teams"));
     let queue = agent_queue::registry::directory(&team.registry, "coordinator")
         .unwrap()
@@ -640,4 +717,130 @@ fn the_probe_reads_owner_requests_waiting_and_quarantines_from_the_queues() {
     assert_eq!(quarantined[0].excerpt, "release the lock");
     assert!(!quarantined[0].owner);
     assert!(quarantined[0].path.ends_with("failed/lost.json"));
+}
+
+#[test]
+fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_after() {
+    // #2834 agentctl-delivery-lag: observation may spend the whole pass
+    // budget, but its deadline cancels no queue drain. The deadline is a
+    // state already past, never time this test waits out.
+    let earlier = claude_idle("earlier output");
+    let two_idle = claude_idle("two output");
+    let members = vec![
+        member("coordinator", "running", Some("idle"), IDLE_SCREEN),
+        drainable(member("lane-one", "running", Some("idle"), &earlier)),
+        drainable(member("lane-two", "running", Some("idle"), &two_idle)),
+    ];
+    let team = Team::new("drain-budget", &members, 3, 0.0);
+    let observer = team.client();
+    let drain_client = team.drain_client();
+    let manager = ManagedAgents::new(&drain_client, &team.registry).unwrap();
+    let mut probe = ManagedProbe::new(&observer, &drain_client, &team.registry, "coordinator")
+        .with_teams_state(&team.registry.join("no-agent-teams"));
+    let stale = Duration::from_secs(600);
+    let queue = |name: &str, prompt: &str, id: &str| {
+        manager
+            .queue_identified(name, prompt, None, None, Some(id))
+            .unwrap();
+    };
+
+    // A check-only drain types nothing, so it keeps the observer's answers:
+    // the pane changes under it and the pass still reads what it kept. A
+    // real drain resets them, so the next read is the submitted screen,
+    // not the idle one from before the typing.
+    let freshness = "freshness prompt for lane one";
+    queue("lane-one", freshness, "drain-freshness");
+    observer.begin_pass(None);
+    assert_eq!(
+        observer.read(&pane_of(1), "visible", Some(200)).unwrap(),
+        earlier
+    );
+    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis());
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0]["queued"].as_u64(), rows[0]["typed"].as_u64()),
+        (Some(1), Some(0)),
+        "{rows:?}"
+    );
+    team.typing_screens(1, "later output", freshness);
+    assert_eq!(
+        observer.read(&pane_of(1), "visible", Some(200)).unwrap(),
+        earlier,
+        "a check-only drain reset the observer"
+    );
+    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis());
+    assert_eq!(rows.len(), 1, "{rows:?} calls {:?}", team.calls());
+    assert_eq!(rows[0]["typed"], rows[0]["queued"], "{rows:?}");
+    assert_eq!(rows[0]["remaining"], 0, "{rows:?}");
+    assert_eq!(
+        observer.read(&pane_of(1), "visible", Some(200)).unwrap(),
+        claude_submitted("later output", freshness),
+        "a read after the drain came from before it"
+    );
+
+    // The spent budget itself: two idle lanes queued, the observer
+    // deadline already past, and a check-only drain leaves that deadline
+    // in force. The real drain still types both lanes, and reads after it
+    // are fresh rather than cancelled.
+    let prompts = [
+        (1, "lane-one", "one output", "budget prompt for lane one"),
+        (2, "lane-two", "two output", "budget prompt for lane two"),
+    ];
+    for (index, name, output, prompt) in prompts {
+        team.typing_screens(index, output, prompt);
+        queue(name, prompt, &format!("drain-budget-{index}"));
+    }
+    observer.begin_pass(Some(
+        Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+    ));
+    team.clear_calls();
+    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis());
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row["typed"] == 0 && row["queued"] == 1),
+        "{rows:?}"
+    );
+    let refused = observer
+        .read(&pane_of(1), "visible", Some(200))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("cancelled"),
+        "a check-only drain cleared the spent deadline: {refused}"
+    );
+
+    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis());
+    assert_eq!(rows.len(), 2, "{rows:?} calls {:?}", team.calls());
+    for (_, name, _, _) in prompts {
+        let row = rows
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no drain row for {name}: {rows:?}"));
+        assert_eq!(
+            row["typed"],
+            row["queued"],
+            "{rows:?} calls {:?}",
+            team.calls()
+        );
+        assert_eq!(row["queued"], 1, "{rows:?}");
+        assert_eq!(row["remaining"], 0, "{rows:?}");
+        assert!(row["drain_error"].is_null(), "{rows:?}");
+    }
+    let calls = team.calls();
+    for (index, _, output, prompt) in prompts {
+        assert!(
+            calls.iter().any(|call| {
+                call.starts_with(&format!("pane send-text {} ", pane_of(index)))
+                    && call.contains(prompt)
+            }),
+            "the drain never typed {prompt:?}: {calls:?}"
+        );
+        assert_eq!(
+            observer
+                .read(&pane_of(index), "visible", Some(200))
+                .unwrap(),
+            claude_submitted(output, prompt),
+            "a read after the spent-budget drain was not fresh"
+        );
+    }
 }

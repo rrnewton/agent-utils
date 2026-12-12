@@ -4,7 +4,7 @@ status: open
 priority: 1
 issue_type: bug
 created_at: 2026-12-05T17:35:14.000000000+00:00
-updated_at: 2026-12-05T17:35:14.000000000+00:00
+updated_at: 2026-12-12T10:01:10.000000000+00:00
 ---
 
 # Description
@@ -38,3 +38,7 @@ Every merge or reorder is lossless: each message keeps its queue file, id, and f
 P1. The two defects were separated by a read-only investigation of queue files, watcher reports, and the headless event log on 2026-12-05: lock contention was not supported (no delivery-lock waiters in either registry), and undeliverable queue heads were already filed out of the way by existing handling. About five minutes of the coordinator waits were designed turn-boundary delivery behind one long turn; the remaining starvation and the idle-lane hour-long lag are the defects above.
 
 The pane-coordinator path gets the lock ranking only; the one-digest-per-turn delivery is headless-wrapper behavior. Parallel drain and wake-on-enqueue are deliberately not part of this issue: they are a follow-up once commit 1's effect on pass duration is measured.
+
+Commit 1 slice, 2026-12-12: the watch-agents drain now runs through the existing plain, non-snapshotting client, and a real drain resets the observer with no deadline so later reads in the pass are fresh under the per-call cap alone. A check-only drain resets nothing. The condition-based test spends the observer deadline as a past state, queues two idle lanes, and asserts typed equals queued for both, with fresh reads after; it also pins the check-only non-reset. This issue stays open for all of commit 2: no lifecycle-lock ranks and no headless delivery shape are in this slice.
+
+Commit 1 is not duration-safe. The drain is serial, has no global bound, and child-done and notice flushing happen after it in the pass. A Muse or Claude Code lane whose lifecycle lock stays held can spend the first drain's 30 s window plus the oldest-prompt retry's 75 s, and a retryably not-ready lane can spend 10 s plus 60 s of readiness budgets, so ten lock-held lanes alone are 17.5 minutes of drain windows. Those windows are not hard per-lane caps: a prompt already typing is not interrupted (a verified submission's in-lock bound alone is 196 s), probes and Herdr calls can overrun them, and a real drain also makes a fresh non-snapshotting pane check for every non-headless record whose queue resolves, a pinned session's pane scan included. Live pass duration still has to be measured before the parallel-drain or wake-on-enqueue follow-up is decided.

@@ -1819,7 +1819,7 @@ struct WatchAgents {
     /// A step runner's per-step profile CSV (columns step and elapsed_s) recording how long each gate step takes; a step running past the p95 of at least 5 recorded runs is reported as over-expected; repeatable (default: none, no step is judged against history)
     #[arg(long = "step-history", value_name = "CSV")]
     step_history: Vec<PathBuf>,
-    /// Seconds one pass may spend checking agents, from 10 to 3600 (default: 120). Agents still unchecked when it runs out are listed under "unchecked" in the report (and on standard error), the pass is not ok, and their episodes neither advance nor end; each Herdr call is also limited to 30 s
+    /// Seconds one pass may spend checking agents, from 10 to 3600 (default: 120). Agents still unchecked when it runs out are listed under "unchecked" in the report (and on standard error), the pass is not ok, and their episodes neither advance nor end; each Herdr call is also limited to 30 s. The budget bounds checking only: the serial queue drain after it has per-agent deadlines and no global bound, so a pass can run well past it
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(10..=3600), value_name = "SECONDS")]
     pass_budget_seconds: u64,
     /// Say on standard error what each pass checks: every agent's status and how long its check took, and the pass's totals
@@ -6396,8 +6396,10 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             );
             let client = HerdrClient::with_executable("direct", &args.herdr_bin)
                 .map_err(AgentError::from)?;
-            // The probe only looks, so it keeps Herdr's read-only answers for each pass; the
-            // notifier types into the coordinator and always asks Herdr afresh.
+            // The observer only looks, so it keeps Herdr's read-only answers for
+            // each pass under its budget. The queue drain and the notifier type,
+            // so both keep the plain client: a spent observation budget cancels
+            // no typing (#2834 agentctl-delivery-lag).
             let observer = client
                 .clone()
                 .snapshotting(crate::agent_watch::PASS_CALL_TIMEOUT);
@@ -6453,6 +6455,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             };
             let mut probe = crate::agent_watch::ManagedProbe::new(
                 &observer,
+                &client,
                 &args.registry,
                 &options.coordinator,
             )

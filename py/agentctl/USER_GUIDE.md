@@ -2464,7 +2464,7 @@ How a request is read:
 
 A pass checks only the records it judges: a record that is not running or
 starting, or is paused, is read from its file and costs no Herdr call. Up to
-eight agents are checked at once. Within a pass each Herdr question is asked
+eight agents are checked at once. While checking, each Herdr question is asked
 once (one `pane list` and one `agent list`, which answer every pane and agent
 they name, at most one `workspace get` per workspace, process information at
 most once per pane), so an agent whose pane is gone costs only the few calls
@@ -2482,10 +2482,15 @@ A pass starts no new check after `--pass-budget-seconds` (default 120), and a
 check still running then is set aside. Agents it had no time for are listed
 under `unchecked` in its JSON and on standard error, the pass is not `ok`, and
 their clocks neither advance nor end, so a slow pass can neither report a
-false death nor lose an episode. A pass can still run a little past its
-budget while the work it already started (a progress-metric command, the
-agentcloud listing) finishes. `--verbose` prints each agent's status and how
-long its check took, and the pass's totals, on standard error.
+false death nor lose an episode. The budget bounds checking only: work a
+check already started (a progress-metric command, the agentcloud listing)
+may finish past it, and the queue drain after the checks runs on its own
+client with no pass deadline, so a spent budget never cancels typing. That
+drain is serial with per-agent deadlines and no global bound, so a pass with
+many blocked lanes can run well past its budget; reads after a real drain ask
+Herdr afresh instead of using the checking snapshot. `--verbose` prints each
+agent's status and how long its check took, and the pass's totals, on standard
+error.
 
 #### What "working" means
 

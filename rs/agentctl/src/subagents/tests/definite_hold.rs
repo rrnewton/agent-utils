@@ -62,8 +62,13 @@ fn a_prompt_queued_while_a_rename_is_incomplete_is_held_untyped_then_carried() {
     assert_eq!(runs(&fixture).len(), typed_before, "nothing typed");
     // The watcher's probe reads the hold from the real queue and names the sender.
     let registry = fixture.root.join("registry");
-    let mut probe =
-        crate::agent_watch::ManagedProbe::new(&fixture.client, &registry, "coordinator");
+    // The fake keeps no snapshot or pass deadline, so it is both clients.
+    let mut probe = crate::agent_watch::ManagedProbe::new(
+        &fixture.client,
+        &fixture.client,
+        &registry,
+        "coordinator",
+    );
     let states = probe.sender_states().expect("queues read");
     let held = states
         .iter()

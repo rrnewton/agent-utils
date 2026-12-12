@@ -7784,7 +7784,11 @@ struct Checked {
 /// tables. A pass that reaches its budget reports the agents it had no time for as unchecked
 /// instead of reporting nothing.
 pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
+    /// The observer: in production a snapshotting client a pass budget cancels.
     client: &'a A,
+    /// The queue drain's client, outside the observer's snapshot and budget
+    /// (#2834 agentctl-delivery-lag).
+    drain_client: &'a A,
     registry: PathBuf,
     coordinator: String,
     budget: Option<Duration>,
@@ -7808,10 +7812,14 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
 
 impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
     /// Watch `registry` through `client`, exempting `coordinator` from episodes
-    /// (its screen is still read for the blocked-prompt check, #1158).
-    pub fn new(client: &'a A, registry: &Path, coordinator: &str) -> Self {
+    /// (its screen is still read for the blocked-prompt check, #1158), and drain
+    /// its queues through `drain_client`. The drain client must not share the
+    /// observer's pass deadline or snapshot: a budget observation spent must
+    /// cancel no typing (#2834 agentctl-delivery-lag).
+    pub fn new(client: &'a A, drain_client: &'a A, registry: &Path, coordinator: &str) -> Self {
         Self {
             client,
+            drain_client,
             registry: registry.to_owned(),
             coordinator: coordinator.to_owned(),
             budget: None,
@@ -8694,10 +8702,24 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     }
 
     fn drain_queues(&mut self, stale: Duration, check_only: bool, now_millis: u64) -> Vec<Value> {
-        let Ok(manager) = ManagedAgents::new(self.client, &self.registry) else {
+        // Never the observer (#2834 agentctl-delivery-lag): on a large
+        // registry observation spent the whole pass budget first, and the
+        // snapshotting client's deadline then cancelled every drain call,
+        // so queued prompts waited for another watcher's serial walk. The
+        // drain client carries no deadline; each agent keeps its own drain
+        // deadlines inside `drain_pending`.
+        let Ok(manager) = ManagedAgents::new(self.drain_client, &self.registry) else {
             return Vec::new();
         };
-        manager.drain_pending(stale, check_only, now_millis)
+        let rows = manager.drain_pending(stale, check_only, now_millis);
+        if !check_only {
+            // A real drain went around the observer, so its kept answers
+            // may predate the typing and its deadline may be spent: later
+            // reads in the pass ask Herdr afresh, each under the call cap
+            // alone. A check-only drain typed nothing, so it keeps both.
+            self.client.begin_pass(None);
+        }
+        rows
     }
 
     /// Only an agent with a waiter record can have waiters, so the record directories name
