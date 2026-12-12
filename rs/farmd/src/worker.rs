@@ -205,6 +205,8 @@ fn prune_attempts(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) {
     let mut done: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
         .filter(|e| !live.contains(&e.file_name().to_string_lossy().into_owned()))
+        // A custody record not proven removed is never pruned away.
+        .filter(|e| !e.path().join("container.json").exists())
         .map(|e| {
             (
                 e.metadata()
@@ -319,17 +321,21 @@ pub fn run(
     addr: String,
     server_key: String,
     token: String,
-    cfg: WorkerConfig,
+    mut cfg: WorkerConfig,
 ) -> Result<(), String> {
     secure_state_root(&cfg.state_dir)?;
     std::fs::create_dir_all(cfg.state_dir.join("attempts")).map_err(|e| e.to_string())?;
+    // A relative state_dir (the quickstart shape) resolves once, here:
+    // attempt paths are mount sources and a cidfile for a runtime
+    // spawned inside the work directory.
+    cfg.state_dir = std::fs::canonicalize(&cfg.state_dir).map_err(|e| format!("state_dir: {e}"))?;
     let ctx = Ctx {
         addr,
         server_key,
         token,
         cfg,
     };
-    executor::reap_recorded(&ctx.cfg.state_dir);
+    executor::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     loop {
@@ -381,14 +387,28 @@ pub fn run(
                                 let (c, r) = (ctx.clone(), running.clone());
                                 let key = (job.id.clone(), grant.generation);
                                 let (job2, key2) = (job.clone(), key.clone());
+                                // Set before a container can spawn,
+                                // cleared only on proven removal (or a
+                                // proven non-spawn): an unproven
+                                // container keeps its slot and resources
+                                // until a successor reaps it, panic
+                                // included.
+                                let unproven = Arc::new(AtomicBool::new(false));
+                                let held = unproven.clone();
                                 match std::thread::Builder::new().spawn(move || {
-                                    // A panicking attempt still frees its slot.
                                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                        || execute(&c, &job2, grant, &profile),
+                                        || execute(&c, &job2, grant, &profile, &held),
                                     ));
                                     let snapshot = {
                                         let mut r = r.lock().unwrap();
-                                        r.retain(|(x, _)| x != &key2);
+                                        if unproven.load(Ordering::SeqCst) {
+                                            eprintln!(
+                                                "farmd worker: custody unproven for {:?}; holding its slot until restart reaps it",
+                                                key2
+                                            );
+                                        } else {
+                                            r.retain(|(x, _)| x != &key2);
+                                        }
                                         r.clone()
                                     };
                                     prune_attempts(&c.cfg, &snapshot);
@@ -898,7 +918,7 @@ fn capped_log(
 
 /// Stop a job's group, proven its own at spawn: grace, then kill. Never
 /// any other group. `setsid` descendants are outside it by design.
-pub(crate) fn stop_group(child: &mut Child, pid: i32) -> String {
+pub(crate) fn stop_group(child: &mut Child, pid: i32) -> (bool, String) {
     unsafe { libc::kill(-pid, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_millis(500);
     while Instant::now() < deadline && unsafe { libc::kill(-pid, 0) } == 0 {
@@ -907,20 +927,33 @@ pub(crate) fn stop_group(child: &mut Child, pid: i32) -> String {
     }
     unsafe { libc::kill(-pid, libc::SIGKILL) };
     let _ = child.wait();
-    let gone = unsafe { libc::kill(-pid, 0) } == -1
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    format!("signalled own process group {pid} SIGTERM then SIGKILL; group gone: {gone}")
+    let esrch = || {
+        (unsafe { libc::kill(-pid, 0) } == -1)
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline && !esrch() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let gone = esrch();
+    (
+        gone,
+        format!("signalled own process group {pid} SIGTERM then SIGKILL; group gone: {gone}"),
+    )
 }
 
 /// Stop an attempt by its custody: recorded container, or proven group.
-fn stop_attempt(c: &Option<executor::Container>, child: &mut Child, pid: i32) -> String {
+fn stop_attempt(c: &Option<executor::Container>, child: &mut Child, pid: i32) -> executor::Custody {
     match c {
         Some(c) => c.stop(child, pid),
-        None => stop_group(child, pid),
+        None => {
+            let (proven, text) = stop_group(child, pid);
+            executor::Custody { proven, text }
+        }
     }
 }
 
-fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
+fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &AtomicBool) {
     let generation = grant.generation;
     let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
     if let Err(e) = lease.start_renewal(ctx.clone()) {
@@ -1006,6 +1039,9 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     };
     // Preflight and plan: a broken runtime, absent pinned image, or
     // unenforced limits are could-not-run by name, never a host fallback.
+    if profile.executor.kind != "host" {
+        unproven.store(true, Ordering::SeqCst);
+    }
     let plan = match executor::plan(
         &profile.executor,
         &profile.argv,
@@ -1016,13 +1052,20 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     ) {
         Ok(p) => p,
         Err(e) => {
+            // Plan records custody only on its success path.
+            unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
             return fail_setup(&mut log, e);
         }
     };
     if lease.cancelled.load(Ordering::SeqCst) || lease.stale.load(Ordering::SeqCst) {
-        // Cancelled or fenced during runtime preflight: spawn nothing.
+        // Cancelled or fenced during runtime preflight: spawn nothing,
+        // so the pre-spawn record is proven moot.
+        if let Some(c) = &plan.container {
+            c.discard_records();
+        }
+        unproven.store(false, Ordering::SeqCst);
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
         if lease.stale.load(Ordering::SeqCst) {
@@ -1056,6 +1099,11 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            // The runtime CLI never started, so no container exists.
+            if let Some(c) = &container {
+                c.discard_records();
+            }
+            unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
             return fail_setup(&mut log, format!("spawn profile {}: {e}", job.spec.profile));
@@ -1065,23 +1113,44 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
         let _ = child.kill();
         let _ = child.wait();
+        // A killed runtime CLI may already have made the container.
+        let custody = container.as_ref().map(|c| c.finish());
+        if let Some(c) = &custody {
+            unproven.store(!c.proven, Ordering::SeqCst);
+        }
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
-        return fail_setup(&mut log, "child is not its own process group".into());
+        return fail_setup(
+            &mut log,
+            format!(
+                "child is not its own process group{}",
+                custody.map(|c| format!("; {}", c.text)).unwrap_or_default()
+            ),
+        );
     }
     let (start, mut next_log) = (Instant::now(), Instant::now() + lease.interval);
     let (mut outcome, mut reason, exit) = loop {
         if let Ok(Some(status)) = child.try_wait() {
             let code = status.code().map(|c| c as i64);
-            // Background members do not outlive the attempt or its slot.
-            let leftover = match &container {
-                Some(c) => format!("; {}", c.finish()),
+            // Background members do not outlive the attempt or its
+            // slot, and success needs proven custody: a container the
+            // runtime cannot account for fails the attempt and keeps
+            // the slot (see the thread's `unproven`).
+            let custody = match &container {
+                Some(c) => Some(c.finish()),
                 None if unsafe { libc::kill(-pid, 0) } == 0 => {
-                    format!("; stopped remaining group: {}", stop_group(&mut child, pid))
+                    let (proven, text) = stop_group(&mut child, pid);
+                    Some(executor::Custody {
+                        proven,
+                        text: format!("stopped remaining group: {text}"),
+                    })
                 }
-                None => String::new(),
+                None => None,
             };
-            break if status.success() {
+            let proven = custody.as_ref().is_none_or(|c| c.proven);
+            unproven.store(!proven, Ordering::SeqCst);
+            let leftover = custody.map(|c| format!("; {}", c.text)).unwrap_or_default();
+            break if status.success() && proven {
                 ("succeeded", format!("exit {code:?}{leftover}"), code)
             } else {
                 (
@@ -1092,8 +1161,10 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
             };
         }
         if lease.stale.load(Ordering::SeqCst) {
-            // Fenced out: another attempt owns the job. Stop ours, say nothing.
-            let _ = stop_attempt(&container, &mut child, pid);
+            // Fenced out: another attempt owns the job. Stop ours, say
+            // nothing; an unproven stop still keeps the slot.
+            let proof = stop_attempt(&container, &mut child, pid);
+            unproven.store(!proof.proven, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
             lease.stop_renewal();
@@ -1101,13 +1172,18 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
         }
         if lease.cancelled.load(Ordering::SeqCst) {
             let proof = stop_attempt(&container, &mut child, pid);
-            break ("aborted", format!("cancelled; {proof}"), None);
+            unproven.store(!proof.proven, Ordering::SeqCst);
+            break ("aborted", format!("cancelled; {}", proof.text), None);
         }
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
             let proof = stop_attempt(&container, &mut child, pid);
+            unproven.store(!proof.proven, Ordering::SeqCst);
             break (
                 "failed",
-                format!("timeout: {}s exceeded; {proof}", job.spec.timeout_secs),
+                format!(
+                    "timeout: {}s exceeded; {}",
+                    job.spec.timeout_secs, proof.text
+                ),
                 None,
             );
         }

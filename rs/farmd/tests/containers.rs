@@ -127,23 +127,31 @@ impl Farm {
     }
     fn worker(&mut self, profiles: Value) {
         let f = self.config(profiles);
-        let err = std::fs::File::create(self.dir.join("w1.err")).unwrap();
-        self.workers.push(
-            Command::new(BIN)
-                .args(["worker", "--config"])
-                .arg(&f)
-                .args([
-                    "--server",
-                    &self.addr,
-                    "--server-key",
-                    &self.key,
-                    "--token-file",
-                ])
-                .arg(self.dir.join("w1.token"))
-                .stderr(err)
-                .spawn()
-                .unwrap(),
-        );
+        let c = self.spawn_worker(&f, None);
+        self.workers.push(c);
+    }
+    fn spawn_worker(&self, f: &Path, cwd: Option<&Path>) -> Child {
+        let err = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("w1.err"))
+            .unwrap();
+        let mut c = Command::new(BIN);
+        c.args(["worker", "--config"])
+            .arg(f)
+            .args([
+                "--server",
+                &self.addr,
+                "--server-key",
+                &self.key,
+                "--token-file",
+            ])
+            .arg(self.dir.join("w1.token"))
+            .stderr(err);
+        if let Some(d) = cwd {
+            c.current_dir(d);
+        }
+        c.spawn().unwrap()
     }
     fn submit(&self, key: &str, profile: &str, timeout: u64) -> String {
         self.call(
@@ -416,21 +424,39 @@ fn podman_job_custody_and_negatives() {
     println!("podman proof image {image} output {text:?}");
 }
 
-/// A fake Docker CLI recording every argv: the contract farmd speaks,
-/// not evidence about Docker. Rootless only when `rootless`.
+/// A fake runtime CLI recording every argv: the contract farmd speaks,
+/// not evidence about Docker or Podman. `mode` picks the lie it tells.
 fn fake_docker(dir: &Path, name: &str, rootless: bool, image: &str) -> (PathBuf, PathBuf) {
+    fake_cli(dir, name, if rootless { "ok" } else { "rootful" }, image)
+}
+fn fake_cli(dir: &Path, name: &str, mode: &str, image: &str) -> (PathBuf, PathBuf) {
     let log = dir.join(format!("{name}.log"));
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, sys
-a = sys.argv[1:]
+import json, subprocess, sys
+a, mode = sys.argv[1:], {mode:?}
 open({log:?}, "a").write(json.dumps(a) + "\n")
-if a[:1] == ["info"]:
+if mode == "daemon-down" and a[:1] in (["rm"], ["container"], ["stop"], ["kill"]):
+    print("Cannot connect to the Docker daemon", file=sys.stderr); sys.exit(1)
+if a[:1] == ["info"] and mode == "podman-no-pids":
+    print(json.dumps({{"version": {{"Version": "0-fake"}},
+        "host": {{"arch": "amd64", "cgroupVersion": "v2",
+                 "cgroupControllers": ["cpu", "memory"],
+                 "security": {{"rootless": True}}}},
+        "store": {{"graphRoot": "/fake", "graphDriverName": "overlay"}}}}))
+elif a[:1] == ["info"]:
+    if mode == "helper":  # exits, leaving a helper holding stdout
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"])
+    opts = {{"rootful": [], "seccomp": ["name=seccomp,profile=rootless-hardened"]}}.get(mode, ["name=rootless"])
     print(json.dumps({{"ServerVersion": "0-fake", "Architecture": "x86_64",
         "DockerRootDir": "/fake", "Driver": "overlay2",
-        "SecurityOptions": {opts}}}))
+        "CgroupVersion": "1" if mode == "v1" else "2",
+        "SecurityOptions": opts}}))
 elif a[:2] == ["image", "inspect"]:
-    print(json.dumps([{{"Id": "sha256:" + "b"*64, "Architecture": "amd64", "Os": "linux",
+    print(json.dumps([{{"Id": "sha256:" + "b"*64,
+        "Architecture": "" if mode == "empty-arch" else "amd64", "Os": "linux",
+        "Digest": "sha256:" + "a"*64,
+        "Config": {{"Volumes": {{"/data": {{}}}}}} if mode == "volumes" else {{}},
         "Size": 123, "RepoDigests": [{image:?}]}}]))
 elif a[:1] == ["run"]:
     cid = a[a.index("--cidfile") + 1]
@@ -439,20 +465,23 @@ elif a[:1] == ["run"]:
     open(work + "/out.txt", "w").write("fake docker\n")
     print("fake-log")
 elif a[:2] == ["container", "inspect"]:
-    sys.exit(1)
+    print('Error: No such container: ' + a[2], file=sys.stderr); sys.exit(1)
 "#,
         log = log.to_string_lossy(),
-        opts = if rootless {
-            r#"["name=rootless"]"#
-        } else {
-            "[]"
-        },
+        mode = mode,
         image = image
     );
     let p = dir.join(name);
     std::fs::write(&p, script).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     (p, log)
+}
+fn calls(log: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 #[test]
@@ -481,7 +510,8 @@ fn docker_fake_cli_contract_and_doctor() {
         .output()
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(out.status.success(), "{text}");
+    // A rootful profile in the report means jobs cannot all run.
+    assert!(!out.status.success(), "{text}");
     for want in [
         "executor docker",
         "rootless=true",
@@ -513,6 +543,8 @@ fn docker_fake_cli_contract_and_doctor() {
         "no-new-privileges",
         "--cpus=1",
         "--memory=67108864",
+        "--memory-swap=67108864",
+        "--user=0:0",
         "--pids-limit=64",
         ":/work:rw",
         ":/checkout:ro",
@@ -536,7 +568,7 @@ fn docker_fake_cli_contract_and_doctor() {
     assert!(
         calls
             .iter()
-            .any(|c| c[0] == "rm" && c.contains(&"c".repeat(64))),
+            .any(|c| c[0] == "rm" && c.contains(&"-v".to_string()) && c.contains(&"c".repeat(64))),
         "recorded ID never removed: {calls:?}"
     );
     let id = farm.submit("rootful", "rootful", 60);
@@ -606,4 +638,213 @@ fn container_config_refusals() {
             .kind,
         "host"
     );
+}
+
+fn amd64() -> bool {
+    if std::env::consts::ARCH != "x86_64" {
+        eprintln!("SKIP fake runtime: arch {}", std::env::consts::ARCH);
+        return false;
+    }
+    true
+}
+
+#[test]
+fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
+    if !amd64() {
+        return;
+    }
+    let mut farm = Farm::new("refusals");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let mut profiles = json!({});
+    let mut logs = vec![];
+    for (name, kind) in [
+        ("volumes", "docker"),
+        ("seccomp", "docker"),
+        ("v1", "docker"),
+        ("empty-arch", "docker"),
+        ("podman-no-pids", "podman"),
+    ] {
+        let (bin, log) = fake_cli(&farm.dir, name, name, &image);
+        logs.push(log);
+        profiles[name] = profile(
+            vec!["/guest".into()],
+            json!({"kind": kind, "image": image, "binary": bin.to_string_lossy()}),
+        );
+    }
+    farm.worker(profiles);
+    for (key, why) in [
+        ("volumes", "image-volumes"),
+        ("seccomp", "runtime-rootful"),
+        ("v1", "runtime-cgroup-unsupported"),
+        ("empty-arch", "image-arch-mismatch"),
+        ("podman-no-pids", "runtime-controllers-missing"),
+    ] {
+        let id = farm.submit(key, key, 60);
+        let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
+        assert_eq!(s["job"]["state"], "could_not_run", "{key}: {s}");
+        assert!(s.to_string().contains(why), "{key} want {why}: {s}");
+    }
+    for log in &logs {
+        assert!(
+            calls(log).iter().all(|c| c[0] != "run"),
+            "refused runtime ran a container: {log:?} {:?}",
+            calls(log)
+        );
+    }
+}
+
+#[test]
+fn daemon_down_custody_fails_holds_slot_and_blocks_restart() {
+    if !amd64() {
+        return;
+    }
+    let mut farm = Farm::new("custody");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, _) = fake_cli(&farm.dir, "docker", "daemon-down", &image);
+    let profiles = json!({
+        "boxed": profile(vec!["/guest".into()],
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy()})),
+        "plain": profile(vec!["/bin/sh".into(), "-c".into(), "echo ok > {work}/out.txt".into()], json!({"kind": "host"})),
+    });
+    let cfg = farm.config(profiles);
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    v["slots"] = json!(1);
+    std::fs::write(&cfg, v.to_string()).unwrap();
+    let c = farm.spawn_worker(&cfg, None);
+    farm.workers.push(c);
+
+    // The job itself exits 0, but rm and inspect cannot reach the
+    // daemon: not success, not "gone", records and slot retained.
+    let id = farm.submit("boxed", "boxed", 60);
+    let s = farm.wait_state(&id, &["failed", "succeeded", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "failed", "{s}");
+    let reason = s["job"]["result_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("container-custody-unproven")
+            && reason.contains("Cannot connect to the Docker daemon")
+            && reason.contains("gone: false"),
+        "{reason}"
+    );
+    let attempt = farm.dir.join(format!("w1-state/attempts/{id}-g1"));
+    assert!(attempt.join("container.json").exists(), "record deleted");
+    assert!(attempt.join("container.id").exists(), "cidfile deleted");
+    wait_until("slot still held", || {
+        let q = farm.call("queue", json!({}));
+        (q["workers"][0]["ad"]["running"] == 1).then_some(())
+    });
+    let next = farm.submit("plain", "plain", 60);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        farm.call("status", json!({"job_id": next}))["job"]["state"],
+        "queued",
+        "held slot claimed new work"
+    );
+
+    // A successor on the same state refuses to claim while the daemon
+    // still cannot account for the container, and keeps the records.
+    let mut w = farm.workers.pop().unwrap();
+    let _ = w.kill();
+    let _ = w.wait();
+    let mut w = farm.spawn_worker(&cfg, None);
+    let status = wait_until("restart refusal", || w.try_wait().unwrap());
+    assert!(!status.success(), "restart claimed over unproven custody");
+    assert!(attempt.join("container.json").exists());
+    assert!(std::fs::read_to_string(farm.dir.join("w1.err"))
+        .unwrap()
+        .contains("container-custody-unproven"),);
+
+    // Daemon back (inspect now answers no-such): the successor reaps
+    // the recorded ID, drops the records, and the held work runs.
+    fake_cli(&farm.dir, "docker", "ok", &image);
+    let c = farm.spawn_worker(&cfg, None);
+    farm.workers.push(c);
+    let s = farm.wait_state(&next, &["succeeded", "failed"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+    assert!(
+        !attempt.join("container.json").exists(),
+        "proven record kept"
+    );
+    assert!(!attempt.join("container.id").exists());
+}
+
+#[test]
+fn relative_state_dir_mounts_absolute_and_call_is_bounded() {
+    if !amd64() {
+        return;
+    }
+    let mut farm = Farm::new("relative");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_cli(&farm.dir, "docker", "ok", &image);
+    let cfg = farm.config(json!({
+        "boxed": profile(vec!["/guest".into()],
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy()})),
+    }));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    v["state_dir"] = json!("w1-state"); // the quickstart shape
+    std::fs::write(&cfg, v.to_string()).unwrap();
+    let c = farm.spawn_worker(&cfg, Some(&farm.dir.clone()));
+    farm.workers.push(c);
+    let id = farm.submit("boxed", "boxed", 60);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+    let run = calls(&log).into_iter().find(|c| c[0] == "run").unwrap();
+    for a in &run {
+        if a.contains(":/work:") || a.contains(":/checkout:") || a.ends_with("container.id") {
+            assert!(a.starts_with('/'), "relative runtime path {a:?} in {run:?}");
+        }
+    }
+    // Proven removal dropped the custody records.
+    let attempt = farm.dir.join(format!("w1-state/attempts/{id}-g1"));
+    assert!(!attempt.join("container.json").exists());
+
+    // A CLI that exits leaving a helper holding stdout does not
+    // stretch the call to the helper's lifetime.
+    let (bin, _) = fake_cli(&farm.dir, "helper", "helper", &image);
+    let ex = farmd::executor::Executor {
+        kind: "docker".into(),
+        image: Some(image),
+        binary: Some(bin.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let t = Instant::now();
+    let (lines, healthy) = ex.doctor("helper");
+    assert!(healthy, "{lines:?}");
+    assert!(
+        t.elapsed() < Duration::from_secs(4),
+        "doctor took {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn reap_retains_unparsable_idless_and_absent_runtime_records() {
+    let farm = Farm::new("reap");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    for (name, record, cid) in [
+        ("bad-g1", "not json".to_string(), Some("c".repeat(64))),
+        (
+            "idless-g1",
+            json!({"executor": {"kind": "docker", "image": image, "binary": "/nonexistent/docker"}})
+                .to_string(),
+            None,
+        ),
+        (
+            "absent-g1",
+            json!({"executor": {"kind": "docker", "image": image, "binary": "/nonexistent/docker"}})
+                .to_string(),
+            Some("c".repeat(64)),
+        ),
+    ] {
+        let state = farm.dir.join(name);
+        let dir = state.join("attempts").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("container.json"), record).unwrap();
+        if let Some(cid) = &cid {
+            std::fs::write(dir.join("container.id"), cid).unwrap();
+        }
+        let e = farmd::executor::reap_recorded(&state).unwrap_err();
+        assert!(e.contains("container-custody-unproven"), "{name}: {e}");
+        assert!(dir.join("container.json").exists(), "{name}: record deleted");
+        assert_eq!(dir.join("container.id").exists(), cid.is_some(), "{name}");
+    }
 }

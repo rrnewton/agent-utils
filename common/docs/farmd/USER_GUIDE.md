@@ -88,8 +88,9 @@ Run `farmd help <command>` for each command's exact options.
   endpoint can neither erase live accounting nor spin refusals.
 - `doctor [--config FILE]` is discovery only — no job, pull, or container:
   per profile executor (or host plus Podman/Docker on `PATH`) it prints
-  version, rootless, storage root and driver, architecture, pinned-image
-  presence, and missing capabilities by name.
+  version, rootless, storage root and driver, architecture, cgroup,
+  pinned-image presence, and missing capabilities by name; it exits
+  nonzero when any report cannot run jobs.
 - `submit` needs `--idempotency-key` and `--profile`; `--class` defaults to
   `ci` (also `benchmark`, `batch`, `backfill`), `--cpus 1`,
   `--memory-bytes 0`, `--disk-bytes 0`, `--timeout-secs 3600`,
@@ -118,17 +119,26 @@ in-container path and becomes the entrypoint; `{work}` is `/work`,
 `{checkout}` is `/checkout`. The supervisor stays outside: per attempt,
 one ephemeral container, `--pull=never`, no network, read-only root, all
 capabilities dropped, no new privileges, the job's declared CPUs and
-memory (at least 1 and 8 MiB), the profile pids limit, a bounded tmpfs
-`/tmp`, and exactly two mounts — work writable, verified checkout
-read-only. No runtime socket, token, state directory, or host home.
-Preflight refuses by name (`runtime-absent`, `runtime-rootful`,
-`image-absent`, `image-arch-mismatch`) as could-not-run, never a pull, a
-tag, or a host fallback: farmd never pulls or prunes, so registry
-credentials stay in the runtime's auth store and the store is the
-operator's. Cancel, timeout, and fencing stop only the container ID the
-runtime recorded for that attempt (grace, kill, remove, proof in the
-reason); a dead worker's recorded containers are removed by its successor
-on the same state directory before it claims. Disk is not an enforced
+memory (at least 1 and 8 MiB, no swap on top), the profile pids limit, a
+bounded tmpfs `/tmp`, and exactly two mounts — work writable, verified
+checkout read-only, at absolute paths whatever shape `state_dir` had. No
+runtime socket, token, state directory, or host home. The user is pinned
+so work stays worker-owned (Podman keep-id; rootless Docker container
+root, capabilities dropped). Preflight refuses by name
+(`runtime-absent`, `runtime-rootful`, `runtime-cgroup-unsupported`,
+`runtime-controllers-missing`, `image-absent`, `image-arch-mismatch`,
+`image-volumes` — an image `VOLUME` would be a third writable mount) as
+could-not-run, never a pull, a tag, or a host fallback: farmd never pulls
+or prunes, so registry credentials stay in the runtime's auth store and
+the store is the operator's. A locally built Docker image has no
+`RepoDigests`, so it must arrive by digest. Cancel, timeout, and fencing
+stop only the container ID the runtime recorded for that attempt (grace,
+kill, remove with anonymous volumes); only an inspect answered "no such
+container" proves removal. A down daemon, absent binary, or timeout is
+`container-custody-unproven`: the attempt fails rather than succeeds,
+its records and slot are retained, and a successor on the same state
+directory refuses to claim until it can prove every recorded container
+removed. Disk is not an enforced
 quota, advertisements do not yet carry runtime health, and one worker
 owns a state directory.
 

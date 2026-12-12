@@ -132,9 +132,12 @@ is broken fails its jobs could-not-run by name, and advertising
 runtime health at claim time is a named follow-up, not smuggled in.
 
 Preflight before every container spawn, bounded: binary present,
-rootless, image present by exact digest, image architecture matching
-the host. Any failure is could-not-run naming the check, never a pull,
-a fallback to host, or a tag.
+rootless (Docker's exact `name=rootless`, not a substring), cgroup v2
+carrying the cpu/memory/pids controllers where reported, image present
+by exact digest with no declared `VOLUME`s (a third writable mount),
+image architecture and OS matching. Any failure is could-not-run naming
+the check, never a pull, a fallback to host, or a tag. Doctor exits
+nonzero when any report cannot run jobs.
 
 ## Topology: who lives where
 
@@ -148,11 +151,17 @@ read-only at `/checkout`. No runtime socket, no token file, no state
 directory, no host home; the guest environment is the image's plus
 nothing farmd adds. `{work}` and `{checkout}` in the profile argv expand
 to the container paths, and the profile argv is the entrypoint, so an
-image entrypoint cannot reinterpret it. The container is removed after
-the attempt by its recorded ID; a worker that dies mid-attempt leaves
-the recorded runtime and ID in the attempt directory, and the next
-worker on that state directory removes exactly those recorded IDs
-before claiming — never a sweep. Disk is the honest gap: rootless
+image entrypoint cannot reinterpret it. Declared memory includes swap
+(`--memory-swap` equals it), the user is pinned worker-owned, and mount
+and cidfile paths are canonicalised absolute. The container is removed
+after the attempt by its recorded ID, with anonymous volumes; only an
+inspect answered "no such container" proves removal — a down daemon or
+absent binary is `container-custody-unproven`, fails the attempt, and
+retains its records and slot. A worker that dies mid-attempt leaves the
+atomically recorded runtime and ID in the attempt directory, and the
+next worker on that state directory removes exactly those recorded IDs
+before claiming, refusing to start over any it cannot prove removed —
+never a sweep. Disk is the honest gap: rootless
 overlay quotas are not portable, so declared disk is admission
 arithmetic and artifact caps, not an enforced workspace quota; a job
 that fills the disk is a worker-retention problem, named, not solved.
@@ -312,7 +321,7 @@ its output hashed, cancel and timeout each left no container in the
 isolated store, and the negatives refused by name; doctor reported
 Podman 5.8.5 rootless and inspected the same image under the
 deterministic runner, which also ran it manually and still refuses farm
-jobs. `cargo test -p farmd`: 2 unit, 30 acceptance, 3 container tests
+jobs. `cargo test -p farmd`: 2 unit, 30 acceptance, 7 container tests
 passed; clippy `-D warnings` clean. No registry, proxy, or broad gate.
 
 ## Decisions needing the owner

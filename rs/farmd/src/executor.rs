@@ -70,7 +70,9 @@ pub fn digest_pinned(image: &str) -> bool {
     };
     let last = name.rsplit('/').next().unwrap_or("");
     !name.is_empty()
-        && !name.contains(char::is_whitespace)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c))
         && !name.starts_with('-')
         && !last.is_empty()
         && !last.contains(':')
@@ -151,9 +153,15 @@ impl Executor {
         }
         c
     }
-    /// One bounded runtime CLI call: overall deadline, capped output,
-    /// its own process group so a hung CLI cannot outlive the call.
+    /// One bounded runtime CLI call: an overall deadline covering the
+    /// child and its pipes, capped output, its own process group so a
+    /// hung CLI cannot outlive the call. Pipes are nonblocking and read
+    /// here rather than in threads: a CLI that exits leaving a helper
+    /// holding stdout cannot stretch the call past the child's exit
+    /// (only bytes already in the pipe are taken), and thread exhaustion
+    /// cannot panic a stop into an unwind.
     fn call(&self, args: &[String]) -> Result<(bool, String), String> {
+        use std::os::unix::io::AsRawFd;
         let mut cmd = self.command(args);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -167,32 +175,66 @@ impl Executor {
             )
         })?;
         let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        fn drain(r: &mut dyn Read) -> String {
-            let mut b = Vec::new();
-            let _ = r.take(2_097_153).read_to_end(&mut b);
-            String::from_utf8_lossy(&b).into_owned()
+        for fd in [out.as_raw_fd(), err.as_raw_fd()] {
+            unsafe {
+                let f = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK);
+            }
         }
-        let t = std::thread::spawn(move || drain(&mut out));
-        let te = std::thread::spawn(move || drain(&mut err));
+        // Keep the cap, discard the rest so a verbose CLI never blocks
+        // on a full pipe. False once nothing is available now.
+        fn pump(r: &mut dyn Read, kept: &mut Vec<u8>) -> bool {
+            let mut buf = [0u8; 8192];
+            let mut any = false;
+            // Bounded per pump, so an endless writer still meets the
+            // caller's deadline check.
+            for _ in 0..64 {
+                match r.read(&mut buf) {
+                    Ok(0) => return any,
+                    Ok(n) => {
+                        any = true;
+                        let room = 2_097_153usize.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return any,
+                }
+            }
+            any
+        }
+        let (mut ob, mut eb) = (Vec::new(), Vec::new());
         let deadline = Instant::now() + Duration::from_secs(15);
+        let timeout = |child: &mut Child| {
+            let pid = child.id() as i32;
+            if pid > 1 {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            let _ = child.wait();
+            format!("runtime-timeout: {} {:?}", self.kind, args.first())
+        };
         let status = loop {
+            pump(&mut out, &mut ob);
+            pump(&mut err, &mut eb);
             match child.try_wait() {
                 Ok(Some(s)) => break s,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
-                _ => {
-                    let pid = child.id() as i32;
-                    if pid > 1 {
-                        unsafe { libc::kill(-pid, libc::SIGKILL) };
-                    }
-                    let _ = child.wait();
-                    return Err(format!("runtime-timeout: {} {:?}", self.kind, args.first()));
-                }
+                _ => return Err(timeout(&mut child)),
             }
         };
-        let stdout = t.join().unwrap_or_default();
-        let stderr = te.join().unwrap_or_default();
+        // Bytes the child left in the pipes, not a wait for EOF: a
+        // helper holding a pipe open (or writing forever) is bounded
+        // by the same deadline.
+        while pump(&mut out, &mut ob) | pump(&mut err, &mut eb) {
+            if Instant::now() >= deadline {
+                return Err(timeout(&mut child));
+            }
+        }
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&ob).into_owned(),
+            String::from_utf8_lossy(&eb).into_owned(),
+        );
         Ok((
             status.success(),
             if status.success() {
@@ -217,6 +259,38 @@ pub struct RuntimeInfo {
     pub driver: String,
     /// Host architecture, normalised (`amd64`, `arm64`).
     pub arch: String,
+    /// Cgroup version as reported (`v2` Podman, `2` Docker).
+    pub cgroup_version: String,
+    /// Delegated cgroup controllers, where reported (Podman; Docker
+    /// info does not list them).
+    pub cgroup_controllers: Vec<String>,
+}
+
+impl RuntimeInfo {
+    /// Why declared CPU/memory/pids limits would not be enforced, if
+    /// so: rootless cgroup v1 has no CPU limit, and a controller the
+    /// runtime does not carry cannot bound anything.
+    fn limits_error(&self, kind: &str) -> Option<String> {
+        if !matches!(self.cgroup_version.as_str(), "v2" | "2") {
+            return Some(format!(
+                "runtime-cgroup-unsupported: {kind} cgroup version {:?}, want v2 (rootless v1 does not enforce CPU limits)",
+                self.cgroup_version
+            ));
+        }
+        if kind == "podman" {
+            let missing: Vec<&str> = ["cpu", "memory", "pids"]
+                .into_iter()
+                .filter(|c| !self.cgroup_controllers.iter().any(|x| x == c))
+                .collect();
+            if !missing.is_empty() {
+                return Some(format!(
+                    "runtime-controllers-missing: podman cgroup controllers {:?} lack {missing:?}",
+                    self.cgroup_controllers
+                ));
+            }
+        }
+        None
+    }
 }
 
 fn norm_arch(a: &str) -> String {
@@ -258,17 +332,29 @@ impl Executor {
                 storage: s(&["store", "graphRoot"]),
                 driver: s(&["store", "graphDriverName"]),
                 arch: norm_arch(&s(&["host", "arch"])),
+                cgroup_version: s(&["host", "cgroupVersion"]),
+                cgroup_controllers: v["host"]["cgroupControllers"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             }
         } else {
             RuntimeInfo {
                 version: s(&["ServerVersion"]),
                 rootless: v["SecurityOptions"].as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|x| x.as_str().is_some_and(|x| x.contains("rootless")))
+                    // The exact entry, not a substring: a seccomp
+                    // profile named e.g. rootless-hardened is rootful.
+                    a.iter().any(|x| x.as_str() == Some("name=rootless"))
                 }),
                 storage: s(&["DockerRootDir"]),
                 driver: s(&["Driver"]),
                 arch: norm_arch(&s(&["Architecture"])),
+                cgroup_version: s(&["CgroupVersion"]),
+                cgroup_controllers: vec![],
             }
         })
     }
@@ -291,17 +377,37 @@ impl Executor {
                 .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(&image)));
         if !named {
             return Err(format!(
-                "image-digest-mismatch: store does not name {image}"
+                "image-digest-mismatch: store does not name {image}{}",
+                if self.kind == "docker" {
+                    " (a locally built Docker image has no RepoDigests; it must arrive by digest)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        // An image VOLUME is a third, writable, persistent mount the
+        // read-only root does not bound and attempt retention cannot
+        // see; refusing it here works for both runtimes.
+        if d["Config"]["Volumes"]
+            .as_object()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(format!(
+                "image-volumes: {image} declares volumes {:?}; an attempt gets exactly /work and /checkout",
+                d["Config"]["Volumes"]
+                    .as_object()
+                    .map(|v| v.keys().collect::<Vec<_>>())
+                    .unwrap_or_default()
             ));
         }
         let arch = norm_arch(d["Architecture"].as_str().unwrap_or(""));
-        if !arch.is_empty() && arch != info.arch {
+        if arch.is_empty() || arch != info.arch {
             return Err(format!(
-                "image-arch-mismatch: image {arch}, host {}",
+                "image-arch-mismatch: image {arch:?}, host {}",
                 info.arch
             ));
         }
-        if d["Os"].as_str().is_some_and(|o| o != "linux") {
+        if d["Os"].as_str() != Some("linux") {
             return Err(format!("image-os-mismatch: {:?}", d["Os"]));
         }
         Ok(format!(
@@ -323,12 +429,18 @@ impl Executor {
                 self.kind
             ));
         }
+        if let Some(e) = info.limits_error(&self.kind) {
+            return Err(e);
+        }
         self.image_present(&info)?;
         Ok(info)
     }
-    /// Doctor lines for one executor. Runs no job, pulls nothing, starts
-    /// no container; every missing capability is a named line.
-    pub fn doctor(&self, label: &str) -> Vec<String> {
+    /// Doctor lines for one executor, and whether jobs could run here
+    /// (the CLI exits nonzero when any report is unhealthy). Runs no
+    /// job, pulls nothing, starts no container; every missing
+    /// capability is a named line.
+    pub fn doctor(&self, label: &str) -> (Vec<String>, bool) {
+        let mut healthy = self.kind == "host";
         let mut lines = vec![format!("{label}: executor {}", self.kind)];
         match self.kind.as_str() {
             "host" => lines.push(
@@ -356,14 +468,16 @@ impl Executor {
                     Err(e) => lines.push(format!("  {e}")),
                     Ok(info) => {
                         lines.push(format!(
-                            "  {} {} binary {:?} rootless={} arch={} storage={} driver={}",
+                            "  {} {} binary {:?} rootless={} arch={} storage={} driver={} cgroup={} controllers={:?}",
                             self.kind,
                             info.version,
                             self.binary(),
                             info.rootless,
                             info.arch,
                             info.storage,
-                            info.driver
+                            info.driver,
+                            info.cgroup_version,
+                            info.cgroup_controllers
                         ));
                         if !info.rootless {
                             lines.push("  runtime-rootful: jobs refuse".into());
@@ -371,18 +485,40 @@ impl Executor {
                         if self.kind == "docker" {
                             lines.push("  docker is a fake-CLI contract in tests, unproven live in this tree".into());
                         }
-                        if self.image.is_some() {
-                            lines.push(format!(
-                                "  {}",
-                                self.image_present(&info).unwrap_or_else(|e| e)
-                            ));
+                        let image_ok = match &self.image {
+                            None => true,
+                            Some(_) => match self.image_present(&info) {
+                                Ok(t) => {
+                                    lines.push(format!("  {t}"));
+                                    true
+                                }
+                                Err(e) => {
+                                    lines.push(format!("  {e}"));
+                                    false
+                                }
+                            },
+                        };
+                        // Limits are claimed only where the cgroup
+                        // carries them; Docker info lists no
+                        // controllers, said rather than assumed.
+                        match info.limits_error(&self.kind) {
+                            Some(e) => lines.push(format!("  {e}: jobs refuse")),
+                            None => lines.push(format!(
+                                "  capabilities: no network, read-only root, cap-drop ALL, CPU/memory (no swap)/pids limits{}; no enforced disk quota, farmd never pulls or prunes",
+                                if self.kind == "docker" {
+                                    " (cgroup v2; controllers unreported by docker info)"
+                                } else {
+                                    ""
+                                }
+                            )),
                         }
-                        lines.push("  capabilities: no network, read-only root, cap-drop ALL, CPU/memory/pids limits; no enforced disk quota, farmd never pulls or prunes".into());
+                        healthy =
+                            info.rootless && image_ok && info.limits_error(&self.kind).is_none();
                     }
                 }
             }
         }
-        lines
+        (lines, healthy)
     }
 }
 
@@ -406,6 +542,34 @@ struct Recorded {
     executor: Executor,
 }
 
+/// What stopping or removing a container proved. Only an inspect the
+/// runtime answers with "no such container" is proof of removal: a
+/// timeout, an absent binary, or a down daemon proves nothing, and an
+/// unproven attempt keeps its records and its slot.
+pub struct Custody {
+    /// The runtime said the recorded container does not exist.
+    pub proven: bool,
+    /// Proof or refusal text for the job reason.
+    pub text: String,
+}
+fn unproven(text: String) -> Custody {
+    Custody {
+        proven: false,
+        text: format!("container-custody-unproven: {text}; gone: false; records retained"),
+    }
+}
+/// A failed runtime call as a note, never silently dropped.
+fn call_note(what: &str, r: Result<(bool, String), String>) -> Option<String> {
+    match r {
+        Ok((true, _)) => None,
+        Ok((false, out)) => Some(format!(
+            "{what} refused: {}",
+            truncate_str(&clean_text(out.trim()), 300)
+        )),
+        Err(e) => Some(format!("{what}: {e}")),
+    }
+}
+
 impl Container {
     fn id(&self) -> Option<String> {
         let id = std::fs::read_to_string(&self.cidfile).ok()?;
@@ -414,25 +578,78 @@ impl Container {
         // farmd may signal by.
         (id.len() >= 12 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
     }
-    fn gone(&self, id: &str) -> bool {
-        !matches!(
-            self.ex
-                .call(&["container".into(), "inspect".into(), id.into()]),
-            Ok((true, _))
-        )
+    /// Forget the custody records: only once removal is proven, or the
+    /// container provably never spawned.
+    pub fn discard_records(&self) {
+        let _ = std::fs::remove_file(&self.cidfile);
+        if let Some(dir) = self.cidfile.parent() {
+            let _ = std::fs::remove_file(dir.join("container.json"));
+        }
     }
-    /// Remove the recorded container after a natural exit; proof text.
-    pub fn finish(&self) -> String {
+    /// `Ok(true)` gone, `Ok(false)` present, `Err` the runtime could
+    /// not answer — which is not gone.
+    fn inspect_gone(&self, id: &str) -> Result<bool, String> {
+        match self
+            .ex
+            .call(&["container".into(), "inspect".into(), id.into()])
+        {
+            Ok((true, _)) => Ok(false),
+            Ok((false, out)) => {
+                let low = out.to_ascii_lowercase();
+                if [
+                    "no such container",
+                    "no such object",
+                    "no container with name or id",
+                ]
+                .iter()
+                .any(|m| low.contains(m))
+                {
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "container inspect refused: {}",
+                        truncate_str(&clean_text(out.trim()), 300)
+                    ))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Remove (with any anonymous volumes, as defence behind the
+    /// image-volume refusal), then let inspect decide custody.
+    fn remove_and_prove(&self, id: &str, mut action: String, notes: Vec<String>) -> Custody {
+        let mut notes = notes;
+        notes.extend(call_note(
+            "rm",
+            self.ex
+                .call(&["rm".into(), "-f".into(), "-v".into(), id.into()]),
+        ));
+        if !notes.is_empty() {
+            action = format!("{action} ({})", notes.join("; "));
+        }
+        match self.inspect_gone(id) {
+            Ok(true) => {
+                self.discard_records();
+                Custody {
+                    proven: true,
+                    text: format!("{action}; gone: true"),
+                }
+            }
+            Ok(false) => unproven(format!("{action}; the runtime still lists it")),
+            Err(e) => unproven(format!("{action}; {e}")),
+        }
+    }
+    /// Remove the recorded container after a natural exit.
+    pub fn finish(&self) -> Custody {
         let Some(id) = self.id() else {
-            return "no container ID was recorded".into();
+            return unproven("no container ID was recorded".into());
         };
-        let _ = self.ex.call(&["rm".into(), "-f".into(), id.clone()]);
-        format!("removed recorded container {id}; gone: {}", self.gone(&id))
+        self.remove_and_prove(&id, format!("removed recorded container {id}"), vec![])
     }
     /// Stop the recorded container: grace, then kill, then remove. If
     /// the runtime never recorded an ID, only the CLI's own proven group
-    /// is stopped and the reason says custody is unproven.
-    pub fn stop(&self, child: &mut Child, pid: i32) -> String {
+    /// is stopped and custody stays unproven.
+    pub fn stop(&self, child: &mut Child, pid: i32) -> Custody {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut id = self.id();
         while id.is_none() && Instant::now() < deadline {
@@ -443,20 +660,26 @@ impl Container {
             id = self.id();
         }
         let Some(id) = id else {
-            return format!(
-                "no container ID recorded, custody unproven; {}",
-                crate::worker::stop_group(child, pid)
-            );
+            return unproven(format!(
+                "no container ID recorded; {}",
+                crate::worker::stop_group(child, pid).1
+            ));
         };
-        let _ = self
-            .ex
-            .call(&["stop".into(), "-t".into(), "1".into(), id.clone()]);
+        let mut notes = vec![];
+        notes.extend(call_note(
+            "stop",
+            self.ex
+                .call(&["stop".into(), "-t".into(), "1".into(), id.clone()]),
+        ));
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline && !matches!(child.try_wait(), Ok(Some(_))) {
             std::thread::sleep(Duration::from_millis(20));
         }
         if !matches!(child.try_wait(), Ok(Some(_))) {
-            let _ = self.ex.call(&["kill".into(), id.clone()]);
+            notes.extend(call_note(
+                "kill",
+                self.ex.call(&["kill".into(), id.clone()]),
+            ));
             let deadline = Instant::now() + Duration::from_secs(4);
             while Instant::now() < deadline && !matches!(child.try_wait(), Ok(Some(_))) {
                 std::thread::sleep(Duration::from_millis(20));
@@ -464,41 +687,68 @@ impl Container {
         }
         if !matches!(child.try_wait(), Ok(Some(_))) {
             // The CLI itself is wedged; its group is farmd's own spawn.
-            let _ = crate::worker::stop_group(child, pid);
+            notes.push(crate::worker::stop_group(child, pid).1);
         }
-        let _ = self.ex.call(&["rm".into(), "-f".into(), id.clone()]);
-        format!(
-            "stopped recorded container {id} (stop -t 1, then kill if needed); gone: {}",
-            self.gone(&id)
+        self.remove_and_prove(
+            &id,
+            format!("stopped recorded container {id} (stop -t 1, then kill if needed)"),
+            notes,
         )
     }
 }
 
 /// Remove containers a dead worker recorded in its attempt directories,
 /// by recorded ID only. Called before a worker claims anything; one
-/// worker owns a state directory, as attempt directories already assumed.
-pub fn reap_recorded(state_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(state_dir.join("attempts")) else {
-        return;
+/// worker owns a state directory, as attempt directories already
+/// assumed. A record is deleted only when removal is proven: an
+/// unparsable, ID-less, or unanswered record refuses the start by
+/// name, because that container may still be running unaccounted.
+pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(state_dir.join("attempts")) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("container-custody-unproven: attempts: {e}")),
     };
-    for e in entries.flatten() {
+    let mut bad = vec![];
+    for e in entries {
+        let e = e.map_err(|e| format!("container-custody-unproven: attempts: {e}"))?;
         let dir = e.path();
-        let Ok(text) = std::fs::read_to_string(dir.join("container.json")) else {
+        let text = match std::fs::read_to_string(dir.join("container.json")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                bad.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let recorded = serde_json::from_str::<Recorded>(&text)
+            .ok()
+            .filter(|r| matches!(r.executor.kind.as_str(), "podman" | "docker"));
+        let Some(r) = recorded else {
+            bad.push(format!(
+                "{}: unparsable or non-container container.json, retained",
+                dir.display()
+            ));
             continue;
         };
-        if let Ok(r) = serde_json::from_str::<Recorded>(&text) {
-            if matches!(r.executor.kind.as_str(), "podman" | "docker") {
-                let c = Container {
-                    ex: r.executor,
-                    cidfile: dir.join("container.id"),
-                };
-                if c.id().is_some() {
-                    eprintln!("farmd worker: reaping {}: {}", dir.display(), c.finish());
-                }
-            }
+        let c = Container {
+            ex: r.executor,
+            cidfile: dir.join("container.id"),
+        };
+        let custody = c.finish();
+        eprintln!("farmd worker: reaping {}: {}", dir.display(), custody.text);
+        if !custody.proven {
+            bad.push(format!("{}: {}", dir.display(), custody.text));
         }
-        let _ = std::fs::remove_file(dir.join("container.json"));
-        let _ = std::fs::remove_file(dir.join("container.id"));
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "container-custody-unproven: refusing to claim while {} recorded container(s) are not proven removed: {}",
+            bad.len(),
+            bad.join("; ")
+        ))
     }
 }
 
@@ -539,6 +789,15 @@ pub fn plan(
         ));
     }
     ex.preflight()?;
+    // Absolute, resolved paths: the runtime is spawned in the work
+    // directory, and a mount source not starting with `/` is a named
+    // volume (a relative state_dir is the quickstart shape).
+    let canon = |p: &Path| {
+        std::fs::canonicalize(p)
+            .map_err(|e| format!("container-path-unmountable: {}: {e}", p.display()))
+    };
+    let (attempt, work, checkout) = (canon(attempt)?, canon(work)?, canon(checkout)?);
+    let (attempt, work, checkout) = (&attempt, &work, &checkout);
     if [work, checkout, attempt]
         .iter()
         .any(|p| p.to_string_lossy().contains([':', ',']))
@@ -549,12 +808,14 @@ pub fn plan(
     let _ = std::fs::remove_file(&cidfile);
     // Recorded before spawn, so a dead worker's successor can remove
     // exactly this attempt's container and nothing else.
-    std::fs::write(
-        attempt.join("container.json"),
+    // Crash-custody state, so atomic like every other record.
+    atomic_write(
+        &attempt.join("container.json"),
         serde_json::to_string(&Recorded {
             executor: ex.clone(),
         })
-        .unwrap(),
+        .unwrap()
+        .as_bytes(),
     )
     .map_err(|e| format!("record container runtime: {e}"))?;
     let argv = expand("/work", "/checkout");
@@ -573,6 +834,8 @@ pub fn plan(
     args.extend([
         format!("--cpus={}", r.cpus),
         format!("--memory={}", r.memory_bytes),
+        // Memory plus swap equals declared memory: no swap on top.
+        format!("--memory-swap={}", r.memory_bytes),
         format!("--pids-limit={}", ex.pids),
         format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={tmpfs}"),
         "--cidfile".into(),
@@ -588,6 +851,12 @@ pub fn plan(
         // The work directory stays owned by the worker's user.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         args.extend(["--userns=keep-id".into(), format!("--user={uid}:{gid}")]);
+    } else {
+        // Rootless Docker maps container root to the worker's user and
+        // every other id to a subuid: an image USER could not write
+        // the work directory, and its files could defeat pruning.
+        // Capabilities are all dropped and privileges cannot be gained.
+        args.push("--user=0:0".into());
     }
     args.extend([
         "--entrypoint".into(),
@@ -621,6 +890,8 @@ mod tests {
             format!("localhost/x@sha256:{}", "a".repeat(63)),
             format!("-v@sha256:{d}"),
             format!("localhost/x@md5:{d}"),
+            format!("localhost/x\u{7}@sha256:{d}"),
+            format!("local host/x@sha256:{d}"),
         ] {
             assert!(!digest_pinned(&bad), "{bad}");
         }

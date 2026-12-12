@@ -40,7 +40,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token.\n",
         "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Loopback only: a non-loopback --listen refuses by name. Port 0 picks a free\n  port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
         "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}}}. Containers: no network or socket, only\n  /work (rw) and /checkout (ro), declared CPU/memory, farmd never pulls.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
-        "doctor" => "farmd doctor [--config FILE]\n  Discovery only: runs no job, pulls nothing, starts no container. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, and every missing capability by name. Without one, host\n  plus podman/docker on PATH. Docker is unproven live in this tree; an\n  oci-runner's jobs refuse (limits unenforced).\n",
+        "doctor" => "farmd doctor [--config FILE]\n  Discovery only: runs no job, pulls nothing, starts no container. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, and every missing capability by name. Without one, host\n  plus podman/docker on PATH. Docker is unproven live in this tree; an\n  oci-runner's jobs refuse (limits unenforced). Exits nonzero when any\n  report cannot run jobs.\n",
         "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
         "status" => "farmd status --job ID --server ADDR --server-key HEX --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
         "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
@@ -258,12 +258,19 @@ fn run(args: &[String]) -> Result<(), String> {
                     })
                     .collect(),
             };
+            let mut healthy = true;
             for (label, ex) in reports {
-                for line in ex.doctor(&label) {
+                let (lines, ok) = ex.doctor(&label);
+                healthy &= ok;
+                for line in lines {
                     println!("{line}");
                 }
             }
-            Ok(())
+            if healthy {
+                Ok(())
+            } else {
+                Err("doctor: a runtime above cannot run jobs (named in its report)".into())
+            }
         }
         "submit" => submit(rest),
         "status" | "cancel" => {
