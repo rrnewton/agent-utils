@@ -60,6 +60,67 @@ fn rate_limit_guarded_answer_selects_current_model_once() {
 }
 
 #[test]
+fn teach_auto_mode_dialog_is_dismissed_by_label_not_number() {
+    // #3012: team verify passed neither an option nor text, so its
+    // dismissal always refused. The dialog (whose body names
+    // permissions, a menu to the generic form) is recognised strictly,
+    // and the pinned answer chooses `Not now` wherever it sits.
+    use agentctl::harness_tui::{TEACH_AUTO_MODE_DIALOG, TEACH_AUTO_MODE_DISMISSAL};
+    let screen = format!(
+        "● earlier output\n──────\n{TEACH_AUTO_MODE_DIALOG}\nAuto mode can learn which permissions this environment needs.\n❯ 1. Yes, teach auto mode\n  2. Don't ask again\n  3. Not now\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
+    );
+    let adapter = harness_tui(Some("claude")).unwrap();
+    let question = adapter.classify(&screen).question.unwrap();
+    assert_eq!(question.text, TEACH_AUTO_MODE_DIALOG);
+    assert_eq!(question.selected, Some(1));
+    let terminal = Terminal::new(&screen);
+    let result = agentctl::tui_prompts::answer_label(
+        &terminal,
+        "pane",
+        adapter,
+        TEACH_AUTO_MODE_DIALOG,
+        TEACH_AUTO_MODE_DISMISSAL,
+        &|_| Ok(()),
+        &Runtime::default(),
+    )
+    .unwrap();
+    assert_eq!(result["answered"], true);
+    assert_eq!(*terminal.keys.borrow(), ["Down", "Down", "Enter"]);
+    assert!(terminal.text.borrow().is_empty());
+    // Near misses stay unrecognised: a renamed or doubled dismissal, no
+    // cursor, and a quoted dialog above a live composer.
+    for broken in [
+        screen.replace("Not now", "Later"),
+        screen.replace("Don't ask again", "Not now"),
+        screen.replace("❯ 1.", "  1."),
+        format!("{screen}──────\n❯\n──────\n"),
+    ] {
+        assert_ne!(
+            adapter.classify(&broken).state,
+            State::BlockingQuestion,
+            "{broken}"
+        );
+    }
+    // A pane that changed to another question carrying the same label is
+    // refused with no key sent.
+    let changed = Terminal::new(
+        "──────\nWhich scope should I use?\n❯ 1. Focused\n  2. Not now\nEnter to select · ↑/↓ to navigate · Esc to cancel\n",
+    );
+    let error = agentctl::tui_prompts::answer_label(
+        &changed,
+        "pane",
+        adapter,
+        TEACH_AUTO_MODE_DIALOG,
+        TEACH_AUTO_MODE_DISMISSAL,
+        &|_| Ok(()),
+        &Runtime::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no longer shows"), "{error}");
+    assert!(changed.keys.borrow().is_empty());
+}
+
+#[test]
 fn shared_state_corpus() {
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/tui/states.json")).unwrap();
@@ -239,13 +300,22 @@ impl GuardedInput for Terminal {
         if key == "shift+left" {
             self.collapsed.set(false);
         } else if key == "Down" || key == "Up" {
-            let adapter = harness_tui(Some("codex")).unwrap();
-            let selected = adapter
+            let (question, cursor) = match harness_tui(Some("codex"))
+                .unwrap()
                 .classify(&self.screen.borrow())
                 .question
-                .unwrap()
-                .selected
-                .unwrap();
+            {
+                Some(question) => (question, "›"),
+                None => (
+                    harness_tui(Some("claude"))
+                        .unwrap()
+                        .classify(&self.screen.borrow())
+                        .question
+                        .unwrap(),
+                    "❯",
+                ),
+            };
+            let selected = question.selected.unwrap();
             let next = if key == "Down" {
                 selected + 1
             } else {
@@ -254,8 +324,8 @@ impl GuardedInput for Terminal {
             let screen = self
                 .screen
                 .borrow()
-                .replace("› ", "  ")
-                .replace(&format!("  {next}. "), &format!("› {next}. "));
+                .replace(&format!("{cursor} "), "  ")
+                .replace(&format!("  {next}. "), &format!("{cursor} {next}. "));
             *self.screen.borrow_mut() = screen;
         } else if key == "Tab" {
             let screen = self
@@ -265,7 +335,12 @@ impl GuardedInput for Terminal {
                 .replace("  tab or esc", "  › Add notes\n\n  tab or esc");
             *self.screen.borrow_mut() = screen;
         } else if key == "Enter" && !self.drop_submit {
-            if self.screen.borrow().contains("Do you want to proceed?") {
+            if self.screen.borrow().contains("Do you want to proceed?")
+                || self
+                    .screen
+                    .borrow()
+                    .contains(agentctl::harness_tui::TEACH_AUTO_MODE_DIALOG)
+            {
                 // A Claude permission prompt dismisses to its idle composer.
                 *self.screen.borrow_mut() =
                     "────────────────────────────────────────\n❯\n────────────────────────────────────────\n"

@@ -20235,6 +20235,29 @@ its drain would also type, so it was not queued",
         selection: Option<(Option<usize>, Option<&str>)>,
         confirm_dangerous: bool,
     ) -> Result<Value> {
+        self.prompts_inner(agent_name, selection, None, confirm_dangerous)
+    }
+
+    /// Answer the named question with its named option label (#3012),
+    /// through the same pinned-recipient guards as [`Self::prompts`]:
+    /// the question and label are matched on the answering flow's own
+    /// re-read, so a changed pane is refused with nothing typed.
+    pub(crate) fn answer_question_label(
+        &self,
+        agent_name: &str,
+        question: &str,
+        label: &str,
+    ) -> Result<Value> {
+        self.prompts_inner(agent_name, None, Some((question, label)), false)
+    }
+
+    fn prompts_inner(
+        &self,
+        agent_name: &str,
+        selection: Option<(Option<usize>, Option<&str>)>,
+        expected: Option<(&str, &str)>,
+        confirm_dangerous: bool,
+    ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let record = self.load(agent_name)?;
         self.checked_policy(&record, false)?;
@@ -20256,12 +20279,22 @@ its drain would also type, so it was not queued",
             .as_deref()
             .ok_or_else(|| fail("interactive pane required"))?;
         let runtime = agent::SystemRuntime::default();
-        if selection.is_some() {
+        if selection.is_some() || expected.is_some() {
             record.input_allowed()?;
         }
         let (_pane_lock, _info) = agent::lock_resolved_target(&workspace, &self.target(&record)?)?;
         let terminal = workspace.guarded(&runtime)?;
-        if let Some(selection) = selection {
+        if let Some((question, label)) = expected {
+            crate::tui_prompts::answer_label(
+                &terminal,
+                pane,
+                adapter,
+                question,
+                label,
+                &|pane| workspace.verify_recipient(pane, true),
+                &runtime,
+            )
+        } else if let Some(selection) = selection {
             crate::tui_prompts::answer(
                 &terminal,
                 pane,

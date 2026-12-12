@@ -5,6 +5,14 @@ mod claude;
 mod codex;
 pub(crate) mod muse;
 
+/// Claude Code's post-restore auto-mode dialog (#3012
+/// revive-auto-mode-dialog): revived panes sat behind it with owner
+/// messages queued behind them.
+pub const TEACH_AUTO_MODE_DIALOG: &str = "Teach auto mode about your environment?";
+/// The one option team verify may choose on that dialog: decline for
+/// now, never teach auto mode on the owner's behalf.
+pub const TEACH_AUTO_MODE_DISMISSAL: &str = "Not now";
+
 /// What input the visible screen currently accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

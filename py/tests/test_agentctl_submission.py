@@ -2019,6 +2019,35 @@ def test_claude_permission_proceed_is_an_answerable_question() -> None:
         adapter.answer_plan(hook.question, 1, None)
 
 
+def test_teach_auto_mode_dialog_is_a_strict_question() -> None:
+    # #3012: the post-restore dialog (its body names permissions, a menu
+    # to the generic form) is recognised only as the live bottom of the
+    # screen with exactly one ``Not now``.
+    from agentctl.harness_tui import TEACH_AUTO_MODE_DIALOG
+
+    adapter = harness_tui("claude")
+    assert adapter is not None
+    screen = (
+        f"● earlier output\n──────\n{TEACH_AUTO_MODE_DIALOG}\n"
+        "Auto mode can learn which permissions this environment needs.\n"
+        "❯ 1. Yes, teach auto mode\n  2. Don't ask again\n  3. Not now\n"
+        "Enter to select · ↑/↓ to navigate · Esc to cancel\n"
+    )
+    view = adapter.classify(screen)
+    assert view.state == State.QUESTION
+    assert view.question is not None
+    assert view.question.text == TEACH_AUTO_MODE_DIALOG
+    assert view.question.selected == 1
+    assert adapter.answer_plan(view.question, 3, None).keys == ("Down", "Down")
+    for broken in (
+        screen.replace("Not now", "Later"),
+        screen.replace("Don't ask again", "Not now"),
+        screen.replace("❯ 1.", "  1."),
+        screen + "──────\n❯\n──────\n",
+    ):
+        assert adapter.classify(broken).state != State.QUESTION
+
+
 def test_dangerous_permission_answer_requires_confirm_dangerous() -> None:
     # #2046: without --confirm-dangerous the answer refuses, names the
     # warning line, and types nothing; with it, the answer goes through

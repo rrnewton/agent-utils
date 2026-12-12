@@ -5,6 +5,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+#: Claude Code's post-restore auto-mode dialog (#3012
+#: revive-auto-mode-dialog), and the one option team verify may choose
+#: on it: decline for now, never teach auto mode on the owner's behalf.
+TEACH_AUTO_MODE_DIALOG = "Teach auto mode about your environment?"
+TEACH_AUTO_MODE_DISMISSAL = "Not now"
+
 
 class State(str, Enum):
     """What the visible terminal, rather than its scrollback, currently accepts."""

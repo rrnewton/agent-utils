@@ -3,7 +3,69 @@ from __future__ import annotations
 
 import re
 
-from . import AnswerPlan, Option, Question, State, View, navigation, plain
+from . import (
+    TEACH_AUTO_MODE_DIALOG,
+    TEACH_AUTO_MODE_DISMISSAL,
+    AnswerPlan,
+    Option,
+    Question,
+    State,
+    View,
+    navigation,
+    plain,
+)
+
+
+def _teach_auto_mode(rows: list[str]) -> Question | None:
+    """The post-restore auto-mode dialog (#3012), when it is the live
+    bottom of the screen: its exact heading last, numbered options
+    ``1..n`` with exactly one cursor and exactly one ``Not now``, no
+    composer cursor below the heading, and below the last option only
+    blank rows, rules or footer hints. The generic form cannot take it
+    (its body may name permissions, which reads as a menu), and
+    anything less certain -- a quoted dialog above a composer, a
+    renamed dismissal, another form underneath -- stays unrecognised
+    and is only reported."""
+    heading = max(
+        (i for i, row in enumerate(rows) if row.strip() == TEACH_AUTO_MODE_DIALOG),
+        default=None,
+    )
+    if heading is None:
+        return None
+    form = rows[heading + 1:]
+    if len(form) > 20:
+        return None
+    options: list[Option] = []
+    selected = None
+    last_option = None
+    for index, row in enumerate(form):
+        match = re.match(r"^\s*(❯\s*)?(\d+)\.\s+(.+)$", row)
+        if match:
+            if match[1]:
+                if selected is not None:
+                    return None
+                selected = int(match[2])
+            options.append(Option(int(match[2]), match[3].strip()))
+            last_option = index
+        elif "❯" in row:
+            return None
+    if last_option is None or len(options) < 2 or selected is None:
+        return None
+    if [option.number for option in options] != list(range(1, len(options) + 1)):
+        return None
+    if sum(option.text == TEACH_AUTO_MODE_DISMISSAL for option in options) != 1:
+        return None
+    for row in form[last_option + 1:]:
+        lower = row.lower()
+        if not (
+            not row.strip()
+            or (len(row.strip()) >= 3 and set(row.strip()) <= set("─━═"))
+            or "esc to" in lower
+            or "enter to" in lower
+            or "to navigate" in lower
+        ):
+            return None
+    return Question(TEACH_AUTO_MODE_DIALOG, tuple(options), selected, total=1)
 
 
 class ClaudeTui:
@@ -20,6 +82,9 @@ class ClaudeTui:
 
         clean = plain(screen)
         rows = clean.splitlines()
+        dialog = _teach_auto_mode(rows)
+        if dialog is not None:
+            return View(State.QUESTION, dialog)
         # A Claude hook confirmation (``Hook PreToolUse:Bash requires
         # confirmation … Do you want to proceed? 1. Yes 2. No``) is an
         # owner-only decision (#1784): recognize it as a blocking question

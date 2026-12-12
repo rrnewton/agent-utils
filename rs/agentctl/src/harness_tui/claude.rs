@@ -1,5 +1,77 @@
 //! Claude single-question selection forms, distinct from permission menus.
-use super::{navigation, option_row, plain, AnswerPlan, HarnessTui, Question, State, View};
+use super::{
+    navigation, option_row, plain, AnswerPlan, HarnessTui, Question, State, View,
+    TEACH_AUTO_MODE_DIALOG, TEACH_AUTO_MODE_DISMISSAL,
+};
+
+/// The post-restore auto-mode dialog (#3012), when it is the live bottom
+/// of the screen: its exact heading last, numbered options `1..n` with
+/// exactly one cursor and exactly one `Not now`, no composer cursor
+/// below the heading, and below the last option only blank rows, rules
+/// or footer hints. The generic form below cannot take it (its body may
+/// name permissions, which reads as a menu), and anything less certain
+/// -- a quoted dialog above a composer, a renamed dismissal, another
+/// form underneath -- stays unrecognised and is only reported.
+fn teach_auto_mode(rows: &[&str]) -> Option<Question> {
+    let heading = rows
+        .iter()
+        .rposition(|row| row.trim() == TEACH_AUTO_MODE_DIALOG)?;
+    let form = &rows[heading + 1..];
+    if form.len() > 20 {
+        return None;
+    }
+    let mut options = Vec::new();
+    let mut selected = None;
+    let mut last_option = None;
+    for (index, row) in form.iter().enumerate() {
+        match option_row(row, '❯') {
+            Some((option, is_selected)) => {
+                if is_selected {
+                    if selected.is_some() {
+                        return None;
+                    }
+                    selected = Some(option.number);
+                }
+                options.push(option);
+                last_option = Some(index);
+            }
+            None if row.contains('❯') => return None,
+            None => {}
+        }
+    }
+    let last_option = last_option?;
+    if options.len() < 2
+        || selected.is_none()
+        || options
+            .iter()
+            .enumerate()
+            .any(|(position, option)| option.number != position + 1)
+        || options
+            .iter()
+            .filter(|option| option.text == TEACH_AUTO_MODE_DISMISSAL)
+            .count()
+            != 1
+        || form[last_option + 1..].iter().any(|row| {
+            let lower = row.to_lowercase();
+            !(row.trim().is_empty()
+                || rule_row(row)
+                || lower.contains("esc to")
+                || lower.contains("enter to")
+                || lower.contains("to navigate"))
+        })
+    {
+        return None;
+    }
+    Some(Question {
+        text: TEACH_AUTO_MODE_DIALOG.to_owned(),
+        options,
+        selected,
+        total: 1,
+        collapsed: false,
+        notes: false,
+        draft: String::new(),
+    })
+}
 pub struct ClaudeTui;
 impl HarnessTui for ClaudeTui {
     fn working_followups(&self) -> bool {
@@ -10,6 +82,9 @@ impl HarnessTui for ClaudeTui {
     }
     fn classify(&self, screen: &str) -> View {
         let clean = plain(screen);
+        if let Some(question) = teach_auto_mode(&clean.lines().collect::<Vec<_>>()) {
+            return View::question(question);
+        }
         // A Claude hook confirmation (`Hook PreToolUse:Bash requires
         // confirmation … Do you want to proceed? 1. Yes 2. No`) is an
         // owner-only decision (#1784): recognize it as a blocking question

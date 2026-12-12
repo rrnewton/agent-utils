@@ -30,7 +30,7 @@ pub const DEFAULT_ACK_TIMEOUT_SECONDS: u64 = 1800;
 const WATCH_FRESH_SECONDS: f64 = 900.0;
 /// The first allowlisted benign dialog: revived panes sat behind it on
 /// 2026-11-12 with owner messages queued behind them.
-pub const TEACH_AUTO_MODE_DIALOG: &str = "Teach auto mode about your environment?";
+pub use crate::harness_tui::TEACH_AUTO_MODE_DIALOG;
 /// Screen rows read per pane for `pane-at-prompt`.
 const PANE_LINES: usize = 60;
 
@@ -1056,9 +1056,18 @@ pub(crate) fn verify_team_from_snapshot<A: ManagedApi + ?Sized>(
         if let PaneVerdict::Dismiss(evidence) = &verdict {
             if options.dismiss_allowlisted {
                 // The one write verify may do: answer the allowlisted
-                // dialog at its default, then prove it gone by re-reading.
+                // dialog with its explicit dismissal, then prove it gone
+                // by re-reading. The question and label are pinned on the
+                // screen the answering flow itself re-reads (#3012: the
+                // old call passed neither an option nor text, so it
+                // always refused and dismissed nothing); a changed or
+                // unrecognised form is left alone and reported.
                 let dismissed = manager
-                    .prompts(name, Some((None, None)), false)
+                    .answer_question_label(
+                        name,
+                        TEACH_AUTO_MODE_DIALOG,
+                        crate::harness_tui::TEACH_AUTO_MODE_DISMISSAL,
+                    )
                     .map_err(|error| error.to_string())
                     .and_then(|_| {
                         manager

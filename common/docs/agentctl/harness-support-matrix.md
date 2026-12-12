@@ -598,7 +598,12 @@ answers a recognised form, per harness in
 
 - **Claude Code**: supported — single-question selection forms, option
   answers only; free-text forms are refused
-  (`rs/agentctl/src/harness_tui/claude.rs`).
+  (`rs/agentctl/src/harness_tui/claude.rs`). The post-restore "Teach
+  auto mode about your environment?" dialog is recognised strictly
+  (#3012 revive-auto-mode-dialog, both editions), and team verify —
+  Rust only, as team verify itself is — dismisses it with its exact
+  `Not now` label pinned on a re-read; plain revive/restore without
+  verify does not yet clear it.
 - **Codex**: supported — question forms including free text through the
   "None of the above" option, plus the rate-limit model-switch form
   (`rs/agentctl/src/harness_tui/codex.rs`). The Replace-goal picker is

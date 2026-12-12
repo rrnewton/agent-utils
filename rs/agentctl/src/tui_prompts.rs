@@ -82,11 +82,21 @@ impl Answering<'_> {
         }
         Ok(view)
     }
-    fn run(&mut self, option: Option<usize>, text: Option<&str>) -> AgentResult<Value> {
-        if option.is_some() == text.is_some() {
+    fn run(
+        &mut self,
+        option: Option<usize>,
+        text: Option<&str>,
+        expected: Option<(&str, &str)>,
+    ) -> AgentResult<Value> {
+        if expected.is_none() && option.is_some() == text.is_some() {
             return Err(fail("choose exactly one of --option or --text"));
         }
-        let view = self.inspect()?;
+        // A pinned answer never expands a form it has not matched yet.
+        let view = if expected.is_some() {
+            self.observe()?
+        } else {
+            self.inspect()?
+        };
         if view.state != State::BlockingQuestion {
             return Err(fail(
                 "no supported blocking question is visible; nothing was typed",
@@ -95,6 +105,31 @@ impl Answering<'_> {
         let q = view
             .question
             .ok_or_else(|| fail("question did not open into a supported form"))?;
+        // A pinned answer (#3012) is decided on this re-read, never on a
+        // caller's earlier screen: the question must still be the named
+        // one and exactly one option must carry the named label, or
+        // nothing is typed. `same` below then holds this exact question
+        // under every key.
+        let (option, text) = match expected {
+            Some((question, label)) => {
+                if q.text != question {
+                    return Err(fail(format!(
+                        "pane no longer shows {question:?}; nothing was typed"
+                    )));
+                }
+                let mut matching = q.options.iter().filter(|found| found.text == label);
+                let chosen = matching.next().filter(|_| matching.next().is_none());
+                match chosen {
+                    Some(found) => (Some(found.number), None),
+                    None => {
+                        return Err(fail(format!(
+                            "{question:?} has no single {label:?} option; nothing was typed"
+                        )))
+                    }
+                }
+            }
+            None => (option, text),
+        };
         // A dangerous-operation permission prompt needs its own explicit
         // confirmation (#2046 agentctl-answer-dangerous-confirm): the
         // refusal names the matched warning line, and so does the
@@ -172,6 +207,55 @@ pub fn answer(
     verify: &dyn Fn(&str) -> crate::error::Result<()>,
     runtime: &dyn AgentRuntime,
 ) -> AgentResult<Value> {
+    answer_inner(
+        terminal,
+        pane,
+        adapter,
+        selection,
+        None,
+        confirm_dangerous,
+        verify,
+        runtime,
+    )
+}
+
+/// Answer the named question with its named option label (#3012), for a
+/// caller acting on its own: the question and label are matched on the
+/// screen this flow re-reads, so a pane that changed since the caller
+/// looked is refused with nothing typed, and no option number is ever
+/// carried across screens. Never confirms a dangerous prompt.
+pub fn answer_label(
+    terminal: &dyn GuardedInput,
+    pane: &str,
+    adapter: &dyn HarnessTui,
+    question: &str,
+    label: &str,
+    verify: &dyn Fn(&str) -> crate::error::Result<()>,
+    runtime: &dyn AgentRuntime,
+) -> AgentResult<Value> {
+    answer_inner(
+        terminal,
+        pane,
+        adapter,
+        (None, None),
+        Some((question, label)),
+        false,
+        verify,
+        runtime,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer_inner(
+    terminal: &dyn GuardedInput,
+    pane: &str,
+    adapter: &dyn HarnessTui,
+    selection: (Option<usize>, Option<&str>),
+    expected: Option<(&str, &str)>,
+    confirm_dangerous: bool,
+    verify: &dyn Fn(&str) -> crate::error::Result<()>,
+    runtime: &dyn AgentRuntime,
+) -> AgentResult<Value> {
     // Same per-pane admission point as prompt delivery: locked and paced.
     let _admission =
         crate::pane_admission::PaneAdmission::acquire(pane).map_err(|e| fail(e.to_string()))?;
@@ -184,18 +268,20 @@ pub fn answer(
         confirm_dangerous,
         attempted: false,
     };
-    answering.run(selection.0, selection.1).map_err(|error| {
-        if answering.attempted {
-            AgentError::PossiblySubmitted(UndeliveredMessage {
-                message: error.to_string(),
-                message_id: "tui-answer".to_owned(),
-                artifact: PathBuf::from("visible pane; inspect with agentctl prompts NAME"),
-                still_queued: false,
-            })
-        } else {
-            error
-        }
-    })
+    answering
+        .run(selection.0, selection.1, expected)
+        .map_err(|error| {
+            if answering.attempted {
+                AgentError::PossiblySubmitted(UndeliveredMessage {
+                    message: error.to_string(),
+                    message_id: "tui-answer".to_owned(),
+                    artifact: PathBuf::from("visible pane; inspect with agentctl prompts NAME"),
+                    still_queued: false,
+                })
+            } else {
+                error
+            }
+        })
 }
 
 /// Reveal a collapsed form for inspection, without selecting, pasting, or submitting.
