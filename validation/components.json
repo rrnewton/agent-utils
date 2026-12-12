@@ -201,6 +201,7 @@
         "py/tests/test_operator_build_width.py",
         "py/tests/test_outer_scope_containment.py",
         "py/tests/test_perflog.py",
+        "py/tests/test_pid_namespaces.py",
         "py/tests/test_proccpu.py",
         "py/tests/test_profile_capture.py",
         "py/tests/test_profile_timeseries.py",

@@ -403,6 +403,14 @@ class Step:
     # Every entry must hold in addition to ``deps``; listing a step in both
     # keeps the exit requirement for that edge.
     artifact_deps: list[ArtifactDep] = field(default_factory=list)
+    # Why this step stays on host processes under ``--pid-namespaces``.
+    # Presence is the opt-out and the non-empty reason is required with it,
+    # so an exception is graph-reviewed and reported (console and journal)
+    # rather than a bare boolean nobody can audit. ``None`` is namespaced
+    # when the run asks and host-default when it does not. Kept last so
+    # existing positional Step(...) calls retain their argument meaning;
+    # the document position is immediately after ``delegated_children``.
+    pid_namespace_opt_out_reason: str | None = None
 
     def explains_a_failure_in(self, failed: Container[str]) -> bool:
         """Whether this step is exempt from eager-exit given the set of tags that FAILED.

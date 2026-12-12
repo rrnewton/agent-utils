@@ -978,6 +978,7 @@ STEP_KEYS: frozenset[str] = frozenset(
         "networkonly",
         "engine_only",
         "delegated_children",
+        "pid_namespace_opt_out_reason",
         "timeout",
         "cpu_timeout",
         "priority",
@@ -1292,6 +1293,16 @@ def _dag_from_obj(raw: object) -> DagConfig:
         fail_fast_family = _opt_str_or_none(sm, "fail_fast_family")
         if fail_fast_family is not None and not fail_fast_family.strip():
             raise DagJsonError(f"{where}.fail_fast_family: must be non-empty")
+        # Untrimmed when set: the reason is reported verbatim, so only a
+        # wholly blank one is refused (an opt-out with no stated reason).
+        pid_namespace_opt_out_reason = _opt_str_or_none(
+            sm, "pid_namespace_opt_out_reason"
+        )
+        if (
+            pid_namespace_opt_out_reason is not None
+            and not pid_namespace_opt_out_reason.strip()
+        ):
+            raise DagJsonError(f"{where}.pid_namespace_opt_out_reason: must be non-empty")
         steps.append(
             Step(
                 group=_req_str(sm, "group", where),
@@ -1312,6 +1323,7 @@ def _dag_from_obj(raw: object) -> DagConfig:
                 networkonly=_opt_bool(sm, "networkonly", False),
                 engine_only=_opt_bool(sm, "engine_only", False),
                 delegated_children=_opt_bool(sm, "delegated_children", False),
+                pid_namespace_opt_out_reason=pid_namespace_opt_out_reason,
                 timeout=_opt_int(sm, "timeout", default_step_timeout),
                 cpu_timeout=_opt_int(sm, "cpu_timeout", 0),
                 priority=_opt_int(sm, "priority", 0),
@@ -1453,6 +1465,9 @@ def _step_to_json(step: Step) -> dict[str, object]:
         "networkonly": step.networkonly,
         "engine_only": step.engine_only,
         "delegated_children": step.delegated_children,
+        # Only when set (deleted below otherwise), immediately after
+        # delegated_children to match the Rust serializer's key order.
+        "pid_namespace_opt_out_reason": step.pid_namespace_opt_out_reason,
         # Both timeout fields are emitted only when SET. 0 is the "derive it" sentinel, and
         # writing it out would read as "no wall bound" — the opposite of what it means.
         "timeout": step.timeout,
@@ -1484,6 +1499,8 @@ def _step_to_json(step: Step) -> dict[str, object]:
         del obj["integration_test_binaries"]
     if not step.delegated_children:
         del obj["delegated_children"]
+    if step.pid_namespace_opt_out_reason is None:
+        del obj["pid_namespace_opt_out_reason"]
     if step.skip_reason is None:
         del obj["skip_reason"]
     # Emitted only when declared, like write_domains below: a graph that does not use the

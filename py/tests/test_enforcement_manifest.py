@@ -5,7 +5,7 @@ Two defects met here, and the fix is one mechanism.
 #79 derived-enforcement-manifest: the ``capabilities`` manifest used to be a hand-typed JSON
 literal with nothing tying it to the code that enforces the guards it advertises, so it could
 claim enforcement that was not happening. It is now generated from
-:data:`dagrun.capabilities.ENFORCEMENT_REGISTRY`, and five of its nine keys are
+:data:`dagrun.capabilities.ENFORCEMENT_REGISTRY`, and six of its ten keys are
 consulted by :func:`dagrun.capabilities.is_enforced` at the guard site itself.
 
 #75 cpu-timeout-unboxed-fallback: exact CPU-time enforcement remains a cgroup-only guarantee.
@@ -52,10 +52,12 @@ from dagrun.scheduler import run_dag_limited, uncontained_cpu_budget_warning
 #: would pin nothing, because it would agree with any registry at all.
 PUBLISHED_MANIFEST = (
     '{"contained":{"cpu_affinity":true,"cpu_bandwidth":true,"cpu_timeout":true,'
-    '"memory_max":true,"oom_detection":true,"pids_guard":false,"run_timeout":true,'
+    '"memory_max":true,"oom_detection":true,"pid_namespace":true,"pids_guard":false,'
+    '"run_timeout":true,'
     '"wall_timeout":true,"write_domains":true},'
     '"uncontained":{"cpu_affinity":false,"cpu_bandwidth":false,"cpu_timeout":false,'
-    '"memory_max":false,"oom_detection":false,"pids_guard":false,"run_timeout":true,'
+    '"memory_max":false,"oom_detection":false,"pid_namespace":true,"pids_guard":false,'
+    '"run_timeout":true,'
     '"wall_timeout":true,"write_domains":true}}'
 )
 
@@ -67,6 +69,7 @@ _CONTAINED = {
     "cpu_timeout": True,
     "memory_max": True,
     "oom_detection": True,
+    "pid_namespace": True,
     "pids_guard": False,
     "run_timeout": True,
     "wall_timeout": True,
@@ -80,6 +83,8 @@ _UNCONTAINED = {
     "cpu_timeout": False,
     "memory_max": False,
     "oom_detection": False,
+    # The unshare wrapper needs no cgroup; unavailable refuses the request.
+    "pid_namespace": True,
     "pids_guard": False,
     # Scheduler-side wall bounds and a pre-execution declaration check: no cgroup needed.
     "run_timeout": True,
@@ -156,10 +161,16 @@ def test_the_manifest_is_compact_json_with_no_incidental_whitespace() -> None:
 def test_every_registry_summary_says_something() -> None:
     # The summaries are the only prose left describing each guard; an empty one would make
     # the registry strictly less informative than the comment block it replaced.
-    assert len(ENFORCEMENT_REGISTRY) == 9
+    assert len(ENFORCEMENT_REGISTRY) == 10
     assert all(c.summary.strip() for c in ENFORCEMENT_REGISTRY)
     keys = [c.key for c in ENFORCEMENT_REGISTRY]
     assert keys == sorted(keys), "registry order should read as the manifest does"
+    pid_namespace = next(c for c in ENFORCEMENT_REGISTRY if c.key == "pid_namespace")
+    assert pid_namespace.summary == (
+        "opt-in --pid-namespaces: each step runs in its own user+pid+mount namespace "
+        "behind a dagrun PID 1 (reported per-step opt-outs excepted); refuse when "
+        "unavailable"
+    )
 
 
 def test_every_published_flag_is_what_a_guard_site_would_be_told() -> None:

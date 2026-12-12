@@ -335,7 +335,7 @@ def _quickstart(c: Palette) -> str:
   {c.dim(f'Use {k("--no-profile-feedback")} to ignore the store and plan from the DAG hints only.')}
 
 {h('DAG schema')}  {c.dim('(only group/job/cmd are required per step; everything else has defaults)')}
-  step:   group, job, desc, description, labels[], cmd, cmdtype, manifest{{lane,category,test?,mode?,backend?}}, result_manifests[], deps[], env{{}}, timeout, priority, jobs_flag, jobs_env, networkonly, engine_only, delegated_children, hint{{}}
+  step:   group, job, desc, description, labels[], cmd, cmdtype, manifest{{lane,category,test?,mode?,backend?}}, result_manifests[], deps[], env{{}}, timeout, priority, jobs_flag, jobs_env, networkonly, engine_only, delegated_children, pid_namespace_opt_out_reason, hint{{}}
   hint:   resources{{name:int}}, est_duration_s, rss_baseline_bytes, hard_mem_max_bytes,
           classification("cpu-bound"|"latency-bound"|"light"), preferred_inner_jobs
   top:    include[{{path,namespace,after[]?}}], description, resource_caps{{name:int}}, mem_cap_factor, mem_cap_floor_bytes,
@@ -345,6 +345,9 @@ def _quickstart(c: Palette) -> str:
   {c.dim('  descriptions). The yaml subcommand emits YAML; json emits canonical JSON.')}
   {c.dim('include: load-time namespaced file composition; optional after[] wires outer prerequisites.')}
   {c.dim('delegated_children: opt into child dagrun; preserves cgroups or names an unboxed fallback.')}
+  {c.dim('run --pid-namespaces: each step in its own user+pid+mount namespace behind a dagrun')}
+  {c.dim('  PID 1 (reported pid = wrapper host pid); pid_namespace_opt_out_reason excepts a')}
+  {c.dim('  step, with its reason. Unavailable namespaces refuse the run; default off.')}
   {c.dim('resource_caps bound concurrent demand - e.g. {"browser":1} serializes browser steps.')}
   {c.dim('cmdtype: unknown (default) | make | cargo-build | cargo-test | cargo-nextest |')}
   {c.dim('  generic-dash-j-command | generic-with-flag. Known types append width arguments,')}
@@ -744,6 +747,21 @@ def build_parser() -> argparse.ArgumentParser:
         "memory/CPU/pids caps). The word 'unsafe' is intentional friction: unlike "
         "--allow-cgroup-failure (a capability fallback), this is an explicit opt-out that is "
         "logged loudly and should be reviewed. Use only when you have a specific reason not to box.",
+    )
+    run_p.add_argument(
+        "--pid-namespaces",
+        action="store_true",
+        help="opt-in: run each step in its own user+pid+mount namespace behind a dagrun "
+        "PID 1 (the command is not PID 1; adopted orphans are reaped and leftovers die "
+        "with the step), so a step cannot address or kill host pids. A step declaring "
+        "pid_namespace_opt_out_reason stays on host processes; opt-outs are reported on "
+        "the console and in the journal. The exact unshare wrapper is preflighted once "
+        "before any step: if pid namespaces are unavailable the run refuses outright, "
+        "never degrading to host processes. The reported step pid is the wrapper "
+        "(unshare parent) host pid, the process-group leader; pids inside the step are "
+        "small namespace pids and a signal death reads as 128+signal. Accident "
+        "containment, not a security boundary: filesystem, network and IPC stay shared. "
+        "Default off; run only (not box or sweep).",
     )
     run_p.add_argument(
         "--allow-unwise-nest-dagruns",
@@ -4670,6 +4688,9 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
             # Absent a budget the scheduler admits exactly as it did
             # before packing.
             max_mem_bytes=effective_max_mem_bytes,
+            # getattr: box synthesizes a run namespace (default False) and
+            # other callers may omit the run-only flag entirely.
+            pid_namespaces=bool(getattr(ns, "pid_namespaces", False)),
         )
     finally:
         if custody:

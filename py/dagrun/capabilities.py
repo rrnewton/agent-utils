@@ -31,8 +31,8 @@ therefore fails loudly at the moment it runs, rather than reading as "not enforc
 silently switching the guard off -- which is the exact failure this module exists to
 prevent.
 
-WHICH KEYS ACTUALLY GATE SOMETHING. Five of the nine participate in guard code. Four
-have load-bearing flags on both lanes; ``cpu_timeout`` gates the exact cgroup guard while
+WHICH KEYS ACTUALLY GATE SOMETHING. Six of the ten participate in guard code;
+``cpu_timeout`` gates the exact cgroup guard while
 the non-contractual uncontained fallback remains active despite its deliberately false flag:
 
     ==============  ================================================================
@@ -42,6 +42,7 @@ the non-contractual uncontained fallback remains active despite its deliberately
     wall_timeout    the scheduler's per-step wait deadline
     oom_detection   the post-step ``memory.events`` read: any positive ``oom``, ``oom_kill`` or ``oom_group_kill``
     memory_max      the per-step inner ``memory.max`` write in the cgroup manager
+    pid_namespace   the ``--pid-namespaces`` preflight, which refuses the run when not enforced
     pids_guard      the per-step inner ``pids.max`` write in the cgroup manager
     ==============  ================================================================
 
@@ -107,8 +108,9 @@ class Capability:
 #: This is the ONLY place the answer is written down: the manifest is generated from it and
 #: the guard sites listed in the module docstring consult it. The boxed smoke tests in each
 #: build anchor the ``contained`` column to real behaviour wherever a cgroup-v2 + systemd
-#: --user scope exists; in the ``uncontained`` column only ``run_timeout``, ``wall_timeout``
-#: and ``write_domains`` are guaranteed. A best-effort procfs CPU floor may also act, but
+#: --user scope exists; in the ``uncontained`` column only ``pid_namespace`` (when
+#: requested), ``run_timeout``, ``wall_timeout`` and ``write_domains`` are guaranteed.
+#: A best-effort procfs CPU floor may also act, but
 #: remains outside the Boolean contract because it misses process-group escapees.
 ENFORCEMENT_REGISTRY: tuple[Capability, ...] = (
     Capability(
@@ -150,6 +152,19 @@ ENFORCEMENT_REGISTRY: tuple[Capability, ...] = (
         summary=(
             "failure attributed to OOM when any cgroup memory.events oom, oom_kill or "
             "oom_group_kill count is positive"
+        ),
+    ),
+    Capability(
+        key="pid_namespace",
+        # No cgroup needed: the same unshare wrapper runs boxed (inside the
+        # step cgroup) or unboxed, and an unavailable mechanism refuses
+        # the explicit request rather than degrading on either lane.
+        contained=True,
+        uncontained=True,
+        summary=(
+            "opt-in --pid-namespaces: each step runs in its own user+pid+mount namespace "
+            "behind a dagrun PID 1 (reported per-step opt-outs excepted); refuse when "
+            "unavailable"
         ),
     ),
     Capability(

@@ -76,6 +76,14 @@ from dagrun.model import (
     validate_jobs_env_config,
     validate_cmdtype_config,
 )
+from dagrun.pid_namespace import (
+    PidNamespaceUnavailable,
+    PidNamespaceWrapper,
+    pid_namespace_console_line,
+    pid_namespace_journal_fields,
+    preflight_pid_namespaces,
+    refusal_message as pid_namespace_refusal_message,
+)
 from dagrun.proccpu import (
     CPU_SOURCE_CGROUP,
     CPU_SOURCE_PROCFS,
@@ -846,6 +854,7 @@ class Runner:
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
         max_mem_bytes: int | None = None,
+        pid_namespaces: bool = False,
     ) -> None: ...
 
     @overload
@@ -865,6 +874,7 @@ class Runner:
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
         max_mem_bytes: int | None = None,
+        pid_namespaces: bool = False,
     ) -> None: ...
 
     @overload
@@ -884,6 +894,7 @@ class Runner:
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
         max_mem_bytes: int | None = None,
+        pid_namespaces: bool = False,
     ) -> None: ...
 
     def __init__(
@@ -902,6 +913,7 @@ class Runner:
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
         max_mem_bytes: int | None = None,
+        pid_namespaces: bool = False,
     ) -> None:
         self.loadavg_path = loadavg_path
         if profile_timeseries_interval_s is not None and not (
@@ -1031,6 +1043,19 @@ class Runner:
         # can run past it.
         self.run_timeout_s = run_timeout_s if (run_timeout_s or 0) > 0 else None
         self.run_timed_out = False
+        # Opt-in PID namespaces, proven ONCE here -- after the config checks
+        # above, before evidence opens or any step starts -- so a direct
+        # Runner caller gets the same fail-closed preflight as the CLI, and
+        # flag-off runs never probe at all. Raises PidNamespaceUnavailable;
+        # run_dag_limited turns that into the printed refusal + failed result.
+        self.pid_namespaces = pid_namespaces
+        self._pid_namespace_wrapper: PidNamespaceWrapper | None = (
+            preflight_pid_namespaces(
+                Lane.CONTAINED if self.cgroups.enabled else Lane.UNCONTAINED
+            )
+            if pid_namespaces
+            else None
+        )
         self.evidence = RunEvidence.open(default_log_dir())
         # Monotonic origin every profiled step measures its start/finish offset from, so two
         # rows of one run can be tested for OVERLAP. Set here so a step supervised without a
@@ -1543,6 +1568,11 @@ class Runner:
         threads: list[tuple[threading.Thread, Step]] = []
         wall_start = time.time()
         self.run_origin_monotonic = time.monotonic()
+        if self.pid_namespaces:
+            # One line, independent of evidence/verbosity: which steps are
+            # excepted from the requested confinement, and why. Flag-off
+            # console output is unchanged.
+            print(pid_namespace_console_line(self.cfg.steps), file=sys.stderr)
         if self.artifact_dir is not None:
             for step in self.cfg.steps:
                 if step.publishes:
@@ -1576,7 +1606,10 @@ class Runner:
             )
             self.evidence.record(
                 "containment",
-                [("state", "boxed" if self.cgroups.enabled else "unboxed")],
+                [
+                    ("state", "boxed" if self.cgroups.enabled else "unboxed"),
+                    ("pid_namespaces", "true" if self.pid_namespaces else "false"),
+                ],
             )
         deadline = (
             wall_start + self.run_timeout_s if self.run_timeout_s is not None else None
@@ -1962,6 +1995,15 @@ class Runner:
         if jobs_env:
             name, env_value = next(iter(jobs_env.items()))
             base_cmd = _checked_jobs_env_export(name, env_value) + base_cmd
+        if (
+            self._pid_namespace_wrapper is not None
+            and step.pid_namespace_opt_out_reason is None
+        ):
+            # Inside the cgroup prefix below, never outside it: prepare_*
+            # prepends the leader's host-pid self-move, then this execs
+            # unshare, so the namespace is created in the step cgroup and
+            # the reported pid stays the wrapper host pid.
+            base_cmd = self._pid_namespace_wrapper.wrap(base_cmd)
 
         # When per-step cgroups are enabled, prepare_command wraps the command so the bash
         # leader self-moves into the step's child cgroup BEFORE forking any grandchild (the
@@ -2089,7 +2131,10 @@ class Runner:
                 "step_start",
                 [
                     ("step", step.tag),
+                    # Namespaced, this is the wrapper (unshare parent) host
+                    # pid: group leader and tree root, not a namespace pid.
                     ("pid", str(proc.pid)),
+                    *pid_namespace_journal_fields(step, enabled=self.pid_namespaces),
                     ("priority", str(step.priority)),
                     ("timeout_s", str(wall_budget)),
                     ("cmd", run_cmd),
@@ -2937,6 +2982,7 @@ def run_dag_limited(
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
     max_mem_bytes: int | None = None,
+    pid_namespaces: bool = False,
 ) -> RunResult:
     """Type signature accepting the canonical per-step-width keyword."""
 
@@ -2959,6 +3005,7 @@ def run_dag_limited(
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
     max_mem_bytes: int | None = None,
+    pid_namespaces: bool = False,
 ) -> RunResult:
     """Type signature accepting matching canonical and compatibility keywords."""
 
@@ -2981,6 +3028,7 @@ def run_dag_limited(
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
     max_mem_bytes: int | None = None,
+    pid_namespaces: bool = False,
 ) -> RunResult:
     """Type signature accepting the compatibility per-step-width keyword."""
 
@@ -3002,6 +3050,7 @@ def run_dag_limited(
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
     max_mem_bytes: int | None = None,
+    pid_namespaces: bool = False,
 ) -> RunResult:
     """Run a DAG with independent active-step and per-step CPU-width limits.
 
@@ -3044,6 +3093,11 @@ def run_dag_limited(
         way.  This is a model of this run alone: no live host headroom, no other process, and
         no outer cgroup is established here.  The CLI refuses a budget no single step fits
         before scheduling; a direct caller who supplies one gets the terminal-starve refusal.
+    :param pid_namespaces: opt-in per-step user+pid+mount namespaces behind a dagrun PID 1
+        (steps declaring ``pid_namespace_opt_out_reason`` excepted and reported). The exact
+        wrapper is preflighted once before any step; unavailable refuses the whole run with a
+        failed result, never a degradation to host processes. The reported step pid is the
+        wrapper (unshare parent) host pid. Not exposed on the compatibility :func:`run_dag`.
     """
     # FIRST, before anything walks the graph. The loader already refuses these, so this is the
     # door a LIBRARY caller comes through with a hand-built DagConfig -- and a cycle reaching the
@@ -3134,19 +3188,24 @@ def run_dag_limited(
         if notice is not None:
             _warn(notice)
 
-    runner = Runner(
-        cfg,
-        max_steps=max_steps,
-        max_cpus=resolved_max_cpus,
-        cgroups=manager,
-        keep_going=keep_going,
-        verbosity=verbosity,
-        order=order,
-        run_timeout_s=run_timeout_s,
-        profile_timeseries_interval_s=profile_timeseries_interval_s,
-        runtime_skips=runtime_skips,
-        max_mem_bytes=max_mem_bytes,
-    )
+    try:
+        runner = Runner(
+            cfg,
+            max_steps=max_steps,
+            max_cpus=resolved_max_cpus,
+            cgroups=manager,
+            keep_going=keep_going,
+            verbosity=verbosity,
+            order=order,
+            run_timeout_s=run_timeout_s,
+            profile_timeseries_interval_s=profile_timeseries_interval_s,
+            runtime_skips=runtime_skips,
+            max_mem_bytes=max_mem_bytes,
+            pid_namespaces=pid_namespaces,
+        )
+    except PidNamespaceUnavailable as unavailable:
+        print(pid_namespace_refusal_message(unavailable.detail), file=sys.stderr)
+        return RunResult(ok=False, wall_s=0.0)
     window: RunWindow = sink.start_run_window()
     ok = runner.run()
 
