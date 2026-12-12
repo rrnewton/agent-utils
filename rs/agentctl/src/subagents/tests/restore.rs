@@ -8007,6 +8007,35 @@ fn a_young_viewer_keeps_its_grace_in_a_dry_run_and_an_incomplete_census_proves_n
 }
 
 #[test]
+fn a_report_only_pass_without_an_own_workspace_still_rows_the_viewer() {
+    // #2791: no own workspace resolves, so the viewer is
+    // could-not-check with that reason, never absent and never failed.
+    let (fixture, host, config) = dead_viewer_world();
+    fs::remove_file(fixture.root.join(".agentctl/profiles.json")).unwrap();
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, true),
+        None,
+    )
+    .unwrap();
+    let findings = viewer_findings(&health);
+    assert_eq!(findings.len(), 1, "{health}");
+    assert_eq!(findings[0]["ok"], Value::Null, "{health}");
+    assert_eq!(findings[0]["viewer"]["state"], "unproven", "{health}");
+    assert!(
+        findings[0]["viewer"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no own workspace resolved"),
+        "{health}"
+    );
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+}
+
+#[test]
 fn non_observing_passes_do_not_launder_grace_clocks() {
     // #2912 review: health's `checked_at` refreshes on a pin, a duty
     // off and check only, but the clocks' own stamp does not. Each

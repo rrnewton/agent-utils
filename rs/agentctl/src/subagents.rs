@@ -25194,11 +25194,23 @@ pub(crate) mod tests {
             }
         }
         fn pane_is_idle_shell(&self, pane: &str) -> AdapterResult<bool> {
-            Ok(
-                !PROCESS_STARTED_PANES.with(|panes| panes.borrow().contains(pane))
-                    && !self.custom_alive.load(Ordering::Relaxed)
-                    && self.custom_at_idle_shell.load(Ordering::Relaxed),
-            )
+            // A planted non-shell foreground (or a tail) is not idle
+            // (#2791): production Herdr reports an idle shell itself,
+            // argv and all, and no other process beside it.
+            let planted = self.foreground_argv.lock().unwrap().get(pane).cloned();
+            let shell_only = planted.is_none_or(|argvs| {
+                argvs.iter().all(|argv| {
+                    argv.first().is_some_and(|argv0| {
+                        let base = argv0.rsplit('/').next().unwrap_or(argv0);
+                        matches!(base.trim_start_matches('-'), "bash" | "zsh" | "sh" | "fish")
+                    })
+                })
+            });
+            Ok(shell_only
+                && !self.tail_panes.lock().unwrap().contains(pane)
+                && !PROCESS_STARTED_PANES.with(|panes| panes.borrow().contains(pane))
+                && !self.custom_alive.load(Ordering::Relaxed)
+                && self.custom_at_idle_shell.load(Ordering::Relaxed))
         }
         fn pane_foreground_argv(&self, pane: &str) -> AdapterResult<Vec<Vec<String>>> {
             if let Some(argv) = self.foreground_argv.lock().unwrap().get(pane) {

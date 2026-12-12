@@ -8484,9 +8484,7 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
     allow_close: bool,
     unprocessed: &mut Vec<Value>,
 ) -> Vec<Value> {
-    let Some(own) = census.evidence.own_workspace.as_deref() else {
-        return Vec::new();
-    };
+    let own = census.evidence.own_workspace.as_deref();
     let mut findings = Vec::new();
     for agent in census
         .agents
@@ -8503,6 +8501,20 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
                 "unproven",
                 reason,
             ))
+        };
+        // No own workspace is a viewer row too (#2791), report-only
+        // passes included: could-not-check, never silence and never
+        // a failing finding.
+        let Some(own) = own else {
+            findings.push(unproven(format!(
+                "no own workspace resolved ({})",
+                census
+                    .evidence
+                    .own_reason
+                    .as_deref()
+                    .unwrap_or("no reason recorded")
+            )));
+            continue;
         };
         if !census.evidence.incomplete.is_empty() {
             findings.push(unproven(format!(
@@ -8558,27 +8570,34 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
                 );
                 match recreated {
                     Ok((_, crate::subagents::ViewerRecreation::AlreadyLive)) => {}
-                    Ok((now, how))
-                        if !matches!(how, crate::subagents::ViewerRecreation::EnsuredExisting)
-                            || matches!(
-                                manager.headless_viewer_proof(&agent.name),
-                                Ok((_, crate::subagents::HeadlessViewerProof::Live))
-                            ) =>
-                    {
+                    // A proof under the viewer lock that could not
+                    // prove the state (#2791): could-not-check, never
+                    // failed and never alerted.
+                    Ok((now, crate::subagents::ViewerRecreation::Unproven(reason))) => {
                         findings.push(headless_viewer_finding(headless_viewer_row(
                             &agent.name,
-                            Some(&now),
-                            "recreated",
+                            now.as_deref().or(Some(tab)),
+                            "unproven",
                             reason,
                         )));
                     }
-                    Ok(_) => {
-                        let failed = format!("viewer for {} failed: {reason}", agent.name);
+                    Ok((now, crate::subagents::ViewerRecreation::StillDead(still))) => {
+                        let failed = format!("viewer for {} failed: {still}", agent.name);
                         unprocessed.push(unprocessed_workspace(Some(own), "viewers", failed));
+                        let mut row = headless_viewer_row(
+                            &agent.name,
+                            now.as_deref().or(Some(tab)),
+                            "failed",
+                            still,
+                        );
+                        row["dead_reason"] = json!(reason);
+                        findings.push(headless_viewer_finding(row));
+                    }
+                    Ok((now, _)) => {
                         findings.push(headless_viewer_finding(headless_viewer_row(
                             &agent.name,
-                            Some(tab),
-                            "failed",
+                            now.as_deref().or(Some(tab)),
+                            "recreated",
                             reason,
                         )));
                     }

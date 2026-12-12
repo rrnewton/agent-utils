@@ -2210,9 +2210,14 @@ agentctl-headless-viewer-heal):
   command is printed today (#2793
   agentctl-restore-cloud-agentterm-viewers).
 
-A `dead-viewer` row in `tabs check` names those remedies: one keeper
-pass with `agentctl watch --once`, and, for a recorded viewer,
-`agentctl repair NAME` at once.
+Watch, repair, restore, starts, and the wrapper hold the agent's
+viewer lock from the final recheck through any typing, so two of them
+cannot type a console twice; a recheck that proves nothing is
+unproven, never failed. A `dead-viewer` row in `tabs check` names
+those remedies: one keeper pass with `agentctl watch --once` (first
+deleting a pin or enabling the `tab_hygiene` duty when either makes
+that pass report-only), and, for a recorded viewer, `agentctl repair
+NAME` at once.
 
 Tab hygiene acts only inside the registry's own workspace (#2807): the
 `workspace` label of the project's `.agentctl/profiles.json`, resolved to

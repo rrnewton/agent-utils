@@ -1083,6 +1083,8 @@ struct CheckFacts {
     viewers: Vec<ViewerFact>,
     verdict: RunnerVerdict,
     pin: PinState,
+    /// The effective `tab_hygiene` duty, when readable (#2791).
+    duty_on: Option<bool>,
     runner: Value,
     checked_at: f64,
 }
@@ -1090,6 +1092,33 @@ struct CheckFacts {
 const APPLY_FIX: &str = "let the keeper garden it, or run one pass now: agentctl tabs --apply";
 const ENABLE_FIX: &str = "run agentctl tabs enable";
 const ENABLE_TIMER_FIX: &str = "run agentctl tabs enable --timer";
+
+/// The fix for one dead viewer (#2791). A keeper pass heals only
+/// when nothing makes it report-only, so a pin or a duty that is off
+/// is named first; repair recreates a named viewer despite either,
+/// and refuses an unnamed one.
+fn dead_viewer_fix(facts: &CheckFacts, viewer: &ViewerFact) -> String {
+    let mut blockers = Vec::new();
+    if facts.pin.display_reason().is_some() {
+        blockers.push(format!("delete REGISTRY/{PIN_FILE} deliberately"));
+    }
+    if facts.duty_on == Some(false) {
+        blockers.push("enable the tab_hygiene duty".to_owned());
+    }
+    let keeper = if blockers.is_empty() {
+        "recreate the viewer with one keeper pass: agentctl watch --once".to_owned()
+    } else {
+        format!(
+            "{}, then recreate the viewer with one keeper pass: agentctl watch --once",
+            blockers.join(" and ")
+        )
+    };
+    if viewer.tab.is_some() {
+        format!("{keeper}, or at once with agentctl repair {}", viewer.agent)
+    } else {
+        keeper
+    }
+}
 
 /// Judge check facts into rows and an exit code. Pure: the same facts
 /// always judge alike, which is what lets `team verify` delegate here
@@ -1283,15 +1312,7 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
                     viewer.agent,
                     viewer.tab.as_deref().unwrap_or("none")
                 ),
-                Some(if viewer.tab.is_some() {
-                    format!(
-                        "recreate the viewer with one keeper pass: agentctl watch --once, \
-                         or at once with agentctl repair {}",
-                        viewer.agent
-                    )
-                } else {
-                    "recreate the viewer with one keeper pass: agentctl watch --once".to_owned()
-                }),
+                Some(dead_viewer_fix(facts, viewer)),
             )),
             ViewerState::Unprobed(reason) => unproven.push(CheckRow::new(
                 "viewer-unprobed",
@@ -1756,6 +1777,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         viewers: Vec::new(),
         verdict: verdict.clone(),
         pin: facts.pin.clone(),
+        duty_on: facts.duty_known.then_some(facts.duty_on),
         runner: runner.clone(),
         checked_at: facts.now,
     };
@@ -1841,6 +1863,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         viewers,
         verdict,
         pin: facts.pin.clone(),
+        duty_on: facts.duty_known.then_some(facts.duty_on),
         runner,
         checked_at: facts.now,
     })
@@ -1874,6 +1897,7 @@ pub fn tabs_check_config_error(
         viewers: Vec::new(),
         verdict: verdict.clone(),
         pin: facts.pin.clone(),
+        duty_on: facts.duty_known.then_some(facts.duty_on),
         runner: runner_json(&facts, &verdict, registry),
         checked_at: facts.now,
     })
@@ -3364,6 +3388,7 @@ mod tests {
             viewers: Vec::new(),
             verdict,
             pin: PinState::Absent,
+            duty_on: Some(true),
             runner: json!({"via": "watch"}),
             checked_at: NOW,
         }
@@ -3546,6 +3571,64 @@ mod tests {
         let (_, _, unproven, exit) = evaluate_check(&unprobed);
         assert_eq!(exit, 2);
         assert_eq!(names(&unproven), ["viewer-unprobed"]);
+    }
+
+    #[test]
+    fn a_pinned_or_duty_off_unnamed_viewer_names_the_blocker_first() {
+        // #2791: a keeper pass under a pin or with the duty off is
+        // report-only, and repair refuses an unnamed viewer, so the
+        // fix names unpinning or enabling the duty before the pass.
+        for (pinned, duty_on, tab, needles) in [
+            (
+                true,
+                Some(true),
+                None,
+                vec!["tab-hygiene.pin", "watch --once"],
+            ),
+            (
+                false,
+                Some(false),
+                None,
+                vec!["enable the tab_hygiene duty", "watch --once"],
+            ),
+            (
+                true,
+                Some(false),
+                None,
+                vec!["tab-hygiene.pin", "enable the tab_hygiene duty"],
+            ),
+            (
+                true,
+                Some(false),
+                Some("w1:t5"),
+                vec!["tab-hygiene.pin", "agentctl repair head"],
+            ),
+        ] {
+            let mut facts = check_facts();
+            if pinned {
+                facts.pin = PinState::Present("manual".to_owned());
+            }
+            facts.duty_on = duty_on;
+            facts.viewers.push(ViewerFact {
+                agent: "head".to_owned(),
+                tab: tab.map(str::to_owned),
+                state: ViewerState::Dead("no recorded viewer tab".to_owned()),
+            });
+            let (violations, _, _, _) = evaluate_check(&facts);
+            let fix = violations
+                .iter()
+                .find(|row| row.name == "dead-viewer")
+                .unwrap()
+                .fix
+                .as_deref()
+                .unwrap();
+            for needle in needles {
+                assert!(fix.contains(needle), "{fix}");
+            }
+            if tab.is_none() {
+                assert!(!fix.contains("repair"), "{fix}");
+            }
+        }
     }
 
     #[test]
