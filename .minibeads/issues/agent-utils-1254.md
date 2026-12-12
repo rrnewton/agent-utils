@@ -30,3 +30,8 @@ A neighbouring merge-queue run was lost to KVM timeouts at host load 290 (2026-1
 ## Measurement (2026-11-10, this host)
 
 Fixed-work CPU hog (16 workers, fixed loop count) through the scope mechanism: plain peak 438% CPU in 7.9 s; under `CPUQuota=200%` peak 173% in 21.3 s — the scope caps the tree at the quota (under the 200% ceiling; the host was heavily loaded during both runs). A hog admitted through `gate.py` itself with `GATE_CPU_QUOTA_CPUS=2` ran to a passing ledger record in its scope. One real full gate ran under this code on 2026-11-10: its scope showed CPUQuotaPerSecUSec=48s (48 CPUs) for the whole run.
+
+[spacecraft-preview] Still open after review: quota, capped-environment,
+and scope tests pass, but closing still needs a real gate peak before and
+after, ledger evidence for the recorded quota, and the no-user-manager
+path shown.
