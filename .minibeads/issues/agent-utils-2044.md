@@ -27,5 +27,5 @@ Filed by the coordinator so the issue link resolves on main; the owning lane ref
 
 [spacecraft-preview] Closed: a top-level full gate and direct validate print checkout
 head and branch, and refuse a checkout hosting nested linked worktrees unless
-`--allow-slot-root` is given. Nested phases and non-full commands are
-untouched. Focused tests passed.
+`--allow-slot-root` is given. Nested gate phases, fake validate
+commands, --list, and --self-test are untouched; direct --groups is refused too. Focused tests passed.
