@@ -1,6 +1,6 @@
 ---
 title: 'gate-defer-shared-measurement-holds: gate defer also reads the shared measurement-holds directory'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 created_at: 2026-11-14T00:00:00+00:00
@@ -92,3 +92,5 @@ by the coordinating lane for this work; slug
 gate-defer-shared-measurement-holds. The malformed-hold and
 missing-marker rules above are the consumer lead's amendment of
 2026-11-14, recorded here as agreed.
+
+[spacecraft-preview] Closed. Shared and configured holds combine, owner exemption, expired-once, malformed hourly, missing marker, config and status are covered. Cold review found an invalid max_hold_seconds overflowed instead of failing closed (1e999 reproduced red): non-finite, huge and past-366-days caps are now malformed and deferring, and a far-future start clamps its expiry. Focused tests and strict mypy on the touched files pass; the full validation gate is coordinator-sequenced.

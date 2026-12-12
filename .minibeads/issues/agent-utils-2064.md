@@ -1,6 +1,6 @@
 ---
 title: 'gate-defer-config-reload: a queued gate must re-read the defer config on every poll'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -26,3 +26,5 @@ Re-read the defer settings on every defer poll (and on admission), so a host-fil
 # Notes
 
 Filed by the coordinator so the issue link resolves on main; the owning lane refines this file as it works.
+
+[spacecraft-preview] Closed. Every defer poll and admission reloads settings; malformed mid-wait keeps last good with a warning. Cold review found clearance still inside the still-applies branch: removing the last configured signal left stale defer_waiting and counted the deferral against --wait-timeout (exit 75, reproduced red). Clearance is hoisted outside that branch; the queued last-signal test stays deferred past its whole timeout, then clears and runs.

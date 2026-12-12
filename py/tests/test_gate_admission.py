@@ -2913,6 +2913,26 @@ def test_shared_holds_config_and_owner_exempt_gate(tmp_path: Path) -> None:
     assert "1800s remaining" in status.stdout, status.stdout
 
 
+def test_an_invalid_max_hold_is_malformed_never_an_overflow(tmp_path: Path) -> None:
+    """#1521: 1e999 (inf), a huge integer, NaN and a cap past any sane
+    measurement are invalid fields -- malformed and deferring, naming
+    the file -- never an OverflowError out of the expiry arithmetic."""
+    gate = _gate_module()
+    for name, raw in (("inf", "1e999"), ("huge", "1" + "0" * 400),
+                      ("nan", "NaN"), ("sane", str(400 * 24 * 3600))):
+        holds = tmp_path / name
+        path = _shared_hold(holds, "s")
+        path.write_text(path.read_text().replace("3600", raw))
+        blockers, findings = gate.evaluate_measurement_holds(
+            str(holds), _NOW, shared=True)
+        assert len(blockers) == 1 and findings[0].status == "malformed", (name, findings)
+        assert "max_hold_seconds" in blockers[0] and str(path) in blockers[0], blockers
+    far = tmp_path / "far"
+    _shared_hold(far, "s", started_at="9999-12-31T23:30:00Z")
+    blockers, findings = gate.evaluate_measurement_holds(str(far), _NOW, shared=True)
+    assert blockers == [] and findings[0].status == "inactive", findings
+
+
 def _meminfo_file(tmp_path: Path, total_gib: float, avail_gib: float) -> Path:
     # Atomic (tmp + replace): a gate polling this file at 0.05s must
     # never read a half-written meminfo (#2062 torn-read follow-up).
@@ -3088,6 +3108,69 @@ def test_a_queued_gate_sees_a_signal_removed_from_the_host_file(tmp_path: Path) 
     assert gate.returncode == 0, out
     assert marker.exists()  # started while the unit is still active
     assert "deferral cleared" in out
+
+
+def test_a_queued_gate_clears_when_the_last_signal_is_removed(tmp_path: Path) -> None:
+    """#2064: a gate already queued (ticket written) that began deferring
+    there, then sees the operator remove the last configured signal, must
+    clear its ticket's defer_waiting and fold the deferral out of
+    --wait-timeout.  Clearance inside the still-applies branch left the
+    stale field and gave up with 75 for time spent deferred."""
+    bindir, flag, _calls = _stub_systemctl(tmp_path)
+    config = tmp_path / "gate-defer.toml"
+    config.write_text('defer_unit_pattern = "protected-*"\n')
+    env = _defer_env(tmp_path, bindir, GATE_SLOTS="1",
+                     GATE_DEFER_SHARED_HOLDS_DIR="")
+    del env["GATE_DEFER_UNIT_PATTERN"]  # the host file is the only signal
+    release = tmp_path / "release"
+    holder = subprocess.Popen(
+        [PY, str(GATE), "--", PY, "-c",
+         "import pathlib, time\n"
+         f"r = pathlib.Path({str(release)!r})\n"
+         "while not r.exists(): time.sleep(0.02)\n"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    queued = None
+    try:
+        _wait_for_runs(tmp_path, 1)
+        marker = tmp_path / "ran"
+        queued = subprocess.Popen(
+            [PY, str(GATE), "--wait-timeout", "5", "--", PY, "-c",
+             f"open({str(marker)!r}, 'w').close()"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        queue = tmp_path / "admission" / "queue"
+
+        def ticket() -> dict[str, object]:
+            files = list(queue.glob("*.json")) if queue.exists() else []
+            return json.loads(files[0].read_text()) if files else {}
+
+        deadline = time.time() + 120
+        while not ticket():
+            assert queued.poll() is None and time.time() < deadline, "never queued"
+            time.sleep(0.01)
+        flag.touch()  # the signal begins while the ticket queues
+        while not ticket().get("defer_waiting"):
+            assert queued.poll() is None and time.time() < deadline, "never deferred"
+            time.sleep(0.01)
+        # Stay deferred past the whole wait timeout, by the ticket's own
+        # clock: only deferral time may explain surviving it.
+        queued_at = float(ticket()["queued_at"])  # type: ignore[arg-type]
+        while time.time() - queued_at < 7:
+            assert queued.poll() is None, "deferral must never fail a gate"
+            time.sleep(0.02)
+        config.write_text("")  # the last configured signal is removed
+        while ticket() and ticket().get("defer_waiting"):
+            assert queued.poll() is None, "gave up instead of clearing (75)"
+            assert time.time() < deadline, "defer_waiting stayed stale (backstop)"
+            time.sleep(0.01)
+        release.touch()
+        out, _ = queued.communicate(timeout=120)
+        assert queued.returncode == 0, out
+        assert marker.exists() and "deferral cleared" in out, out
+    finally:
+        release.touch()
+        for proc in (queued, holder):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
 
 
 def _ticket(root: Path, run_id: str, queued_at: float, **kw: object) -> None:

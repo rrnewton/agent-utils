@@ -219,6 +219,7 @@ holds {"schema_version": 1, "marker_file": <path, usually the JSON
 itself>, "max_hold_seconds": N, "owner": "<team>/<agent>", "reason":
 "...", "started_at": "<UTC ISO>"}; the hold is in force from `started_at`
 until `started_at + max_hold_seconds`, subject to the marker rules below.
+`max_hold_seconds` must be finite, positive and at most 366 days.
 Owner-aware exemption: a gate whose $GATE_MEASUREMENT_OWNER equals a
 hold's `owner` is not deferred by that hold (its own gate and `--rerun`
 load checks are not held by its own measurement), while other holds
@@ -2809,6 +2810,12 @@ HOLD_REPORT_REPEAT_S = 3600.0
 #: How often a deferred gate re-checks the protected units (#1406).
 DEFER_POLL_DEFAULT_S = 1.0
 
+#: The largest max_hold_seconds a declaration may claim (#1521): a
+#: measurement window, not an era.  Anything past it (or non-finite)
+#: is an invalid field -- malformed and deferring, never an overflow
+#: out of the expiry arithmetic.
+MAX_HOLD_SECONDS = 366 * 24 * 3600.0
+
 
 class DeferConfigError(RuntimeError):
     """The defer config exists but cannot be used as written."""
@@ -3366,6 +3373,16 @@ class HoldFinding:
     blocker: str | None = None
 
 
+def _hold_expiry(started: dt.datetime, cap: float) -> dt.datetime:
+    """started + cap, clamped at the last representable time (#1521):
+    a far-future start is inactive or missing-marker, never an
+    OverflowError."""
+    try:
+        return started + dt.timedelta(seconds=cap)
+    except OverflowError:
+        return dt.datetime.max.replace(tzinfo=started.tzinfo)
+
+
 def _evaluate_hold(
     declaration: Path, now: dt.datetime, *, shared: bool,
     owner_wanted: str, relative_base: Path,
@@ -3390,9 +3407,16 @@ def _evaluate_hold(
         if not isinstance(status_raw, str) or not status_raw:
             raise ValueError("marker_file must name a file")
         cap_raw = raw.get("max_hold_seconds")
-        if isinstance(cap_raw, bool) or not isinstance(cap_raw, (int, float)) or cap_raw <= 0:
+        if isinstance(cap_raw, bool) or not isinstance(cap_raw, (int, float)):
             raise ValueError("max_hold_seconds must be a positive number")
-        cap = float(cap_raw)
+        try:
+            cap = float(cap_raw)
+        except OverflowError:
+            cap = math.inf  # a huge integer: invalid below, like 1e999
+        if not math.isfinite(cap) or not 0 < cap <= MAX_HOLD_SECONDS:
+            raise ValueError(
+                "max_hold_seconds must be finite, positive and at most "
+                f"{int(MAX_HOLD_SECONDS)}")
         owner_raw = raw.get("owner", "")
         if not isinstance(owner_raw, str):
             raise ValueError("owner must be a string")
@@ -3420,7 +3444,7 @@ def _evaluate_hold(
     try:
         lines = status_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
-        expiry = started + dt.timedelta(seconds=cap) if started is not None else None
+        expiry = _hold_expiry(started, cap) if started is not None else None
         if expiry is not None and now >= expiry:
             return HoldFinding(name, str(declaration), "expired", owner, reason,
                                detail=f"marker file {status_path} missing and cap passed at "
@@ -3450,7 +3474,7 @@ def _evaluate_hold(
         return HoldFinding(name, str(declaration), "ended", owner, reason)
     if started is None:
         return HoldFinding(name, str(declaration), "inactive", owner, reason)
-    expiry = started + dt.timedelta(seconds=cap)
+    expiry = _hold_expiry(started, cap)
     if now >= expiry:
         return HoldFinding(name, str(declaration), "expired", owner, reason,
                            detail=f"cap passed at {expiry:%Y-%m-%dT%H:%M:%SZ}")
@@ -4798,13 +4822,18 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                             defer_ever.append(blocker)
                 time.sleep(defer_poll)
                 continue
-            if queue_defer_noted:
-                adm.set_defer_waiting(run_id, [])
-                print("gate: deferral cleared; resuming the admission queue", flush=True)
-                queue_defer_noted = ()
-                if queue_defer_began is not None:
-                    defer_wait_s += time.time() - queue_defer_began
-                    queue_defer_began = None
+        # #2064: clearance sits outside the branch above.  A reload can
+        # remove the last configured signal (or switch to observe), so
+        # the branch no longer runs -- the stale ticket field and the
+        # deferral's time must still clear, or --wait-timeout counts
+        # the deferral and gives up with 75.
+        if queue_defer_noted:
+            adm.set_defer_waiting(run_id, [])
+            print("gate: deferral cleared; resuming the admission queue", flush=True)
+            queue_defer_noted = ()
+            if queue_defer_began is not None:
+                defer_wait_s += time.time() - queue_defer_began
+                queue_defer_began = None
         # #2062: memory freed or taken while queueing re-decides the
         # start; floor time never counts against --wait-timeout.
         if not nested:
