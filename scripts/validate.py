@@ -2367,6 +2367,18 @@ def self_test() -> int:
         "a new schema with no exact rule still selects EVERYTHING",
         {"repository-infrastructure"},
     )
+    expect(
+        ["py/dagrun/gh_resolve.py"],
+        {PYTHON},
+        "an exact shared file keeps its containing consumer component",
+        {"dagrun", "experiment-runner", "repository-infrastructure"},
+    )
+    expect(
+        ["common/bin/local-ci-hub"],
+        set(ALL_GROUPS),
+        "an exact launcher keeps the shared launcher infrastructure",
+        {"local-ci-hub", "repository-infrastructure"},
+    )
     expect([], set(), "no changes selects nothing by path")
 
     # ALWAYS is the property the table above cannot state, because it folds it in silently.

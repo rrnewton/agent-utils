@@ -357,9 +357,10 @@ def components_for_paths(
             for name, component in manifest.components.items()
             if path in component.source_prefixes
         }
-        # An exact file boundary beats a directory that happens to
-        # contain it (#2808: generated schemas under validation/).
-        matches = exact or {
+        # Only a generated schema's exact owner beats the validation
+        # directory containing it (#2808). Elsewhere an exact file and
+        # its containing component are co-owners on purpose.
+        matches = (exact if path.startswith("validation/schemas/") else set()) or {
             name
             for name, component in manifest.components.items()
             if any(
