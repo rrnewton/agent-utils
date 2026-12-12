@@ -1,6 +1,9 @@
 # Deterministic resource provisioning
 
-Issue: #2998 deterministic-resource-provisioning. Status: design, no code.
+Issue: #2998 deterministic-resource-provisioning. Status: design plus the
+slice 0 sampler and probes
+(`ai_docs/reports/measurements/2026-12-12-resource-provisioning-slice0-probes.md`);
+no scheduler or enforcement code.
 The last section names what blocks which slice, and what nothing blocks.
 
 A lane request should be answered the way a cluster scheduler answers it: a
@@ -351,7 +354,7 @@ pools = { lane = "project-a-image", evidence = "project-a-image",
 
 [profiles.standard]
 memory_bytes = 17179869184
-harness_memory_bytes = 4294967296  # the rest is the work slice; children sum to the grant
+harness_memory_bytes = 4294967296  # work slice is the rest minus overhead margin
 disk = { lane = 68719476736, evidence = 2147483648 }  # caches included, see below
 cpu_weight = 100
 tasks_max = 8192
@@ -1345,14 +1348,21 @@ any remain — the arithmetic is enforced, the ceiling is not yet.
 run scope proves nothing about a lane-slice OOM, where badness can pick the
 harness. So the grant is split before anything runs: the lane slice carries the
 granted `MemoryMax`; inside it a harness scope capped at `harness_memory_bytes`
-and a work slice capped at the remainder, child caps summing to the grant minus
-a configured cgroup-overhead margin, so the lane ceiling is unreachable by
-construction and every OOM happens at a child whose owner is known. Run and
-gate scopes live in the work slice with `memory.oom.group=1`, swap zero, and
-lane-local sub-allocations recorded in the grant's runtime sub-record: a sole
-work scope takes the work slice, concurrent work scopes split it by recorded
+and a work slice capped at the remainder minus a configured cgroup-overhead
+margin, child caps summing to the grant minus that margin, so the lane ceiling
+is unreachable by construction and every OOM happens at a child whose owner is
+known. Run and gate scopes live in the work slice with `memory.oom.group=1`,
+swap zero, and lane-local sub-allocations recorded in the grant's runtime
+sub-record: a sole work scope takes the work cap minus a work-slice overhead
+margin, concurrent work scopes split that reduced sum by recorded
 sub-allocation or the later one refuses by name, and sub-allocations never sum
-past the work cap. An offender therefore dies whole, inside its own
+past it. The second margin is measured, not decorative: slice 0 found
+slice-level kernel charge outside the children, so a run cap equal to the work
+cap OOMs at the work slice, attribution included, and concurrent
+sub-allocations summing to the full work cap could do the same before either
+child cap (the slice 0 probe report; the observed overhead proves non-zero
+and does not size either margin). An offender therefore dies whole, inside
+its own
 sub-allocation, while the harness that must report the death still has its
 bytes. No `MemoryHigh` (reclaim throttling creates spurious pressure), no
 `MemoryMin` or `MemoryLow` (they protect from reclaim, they do not preallocate,
@@ -1361,9 +1371,10 @@ every property after applying it: slice limits today are runtime-applied with
 exit-code checking only, omitted keys are not cleared, and removing a limit can
 leave the runtime value in place (`py/wrkslots/sandbox.py:745`). An aggregate
 slice cap over lanes is a backstop only, never the mechanism, because an
-aggregate OOM can kill an innocent lane. The child-sum and overhead margin are
-probe items, not assumptions: a disposable-lane test must show the run scope,
-not the harness, dying.
+aggregate OOM can kill an innocent lane. A disposable-lane probe has shown
+the run scope, not the harness, dying, with the lane ceiling untouched; the
+margin sizes at real process counts, concurrent scopes, and manager restart
+remain probe items, not assumptions.
 
 **Unlaned work gets a slice, not a name.** One canonical unlaned slice carries
 `MemoryMax` equal to the reserve and swap zero. Every sanctioned launcher
@@ -1829,7 +1840,12 @@ in reverse.
   either direction. Current gate code refuses every start when
   that file holds anything but blackout tables (`scripts/gate.py:1021`), and it
   loads the file before honouring the blackout override or the nested-parent
-  check (`scripts/gate.py:4459`), so neither is a bypass. New gate code reads
+  check (`scripts/gate.py:4459`), so neither is a bypass. Its error names
+  neither the key nor a remedy — only that only blackout tables are allowed
+  (slice 0 probe, current and two old readers) — so operator guidance must
+  come from the procedure, not that message; and a gate from before the
+  blackout feature cannot see the fence at all, so a stage change inventories
+  checkout ages or excludes such gates explicitly. New gate code reads
   the fence from the default path always, whatever `--blackout-config` or
   `$GATE_BLACKOUT_CONFIG` says about windows. The slots file is not a fence:
   unknown keys there only cap at one (`scripts/gate.py:736`). The admission hold
@@ -1842,8 +1858,11 @@ in reverse.
   project's pool list can grow while another stays at `memory`, which the
   host-wide gate key cannot express and does not need to, the gate having no
   disk decision of its own. Old editions must refuse naming the key, whatever
-  its value; whether every deployed edition and both language editions
-  actually do is an experiment, not an assumption. `memory` is set on every
+  its value; slice 0 showed current and old readers in both editions doing
+  so at the shared loader, mutating subcommands still unexercised, and
+  listing the key in `ignorable_keys` turning refusal into a warning in
+  both editions — so the fence writer asserts it is not listed there.
+  `memory` is set on every
   project the host serves, since the memory pool is host-wide and an unfenced
   project would mint grantless lanes; only the pool list is per project, and
   a pool joins it together with that image's #2814
@@ -1867,7 +1886,7 @@ What each stage permits, exactly:
 
 | Work | Absent (shadow) | `memory` | `memory+disk[pools]` (per project) |
 |---|---|---|---|
-| Old gate or old wrkslots, fresh start | today's behaviour | refuses, naming the key | refuses |
+| Old gate or old wrkslots, fresh start | today's behaviour | refuses (wrkslots names the key; the gate error does not) | refuses |
 | New client, new lane | shadow hooks, today's caps | memory granted or queued, caps on; disk shadow | tokens for listed pools committed before grant, unlisted pools shadow |
 | New client, restart or run | shadow hooks | runtime granted or queued | as `memory`, plus run tokens for listed pools |
 | Scratch or standalone cache | today | today, pool shadow | only behind its own surface fence, above |
@@ -1891,9 +1910,12 @@ And the cases a fence is usually hand-waved past:
   inside its parent grant and buys no host bytes, and a nested claim with no
   parent run record is a fresh start, as today.
 - **Environment overrides:** `$GATE_BLACKOUT_CONFIG` or `--blackout-config`
-  pointed elsewhere still bypasses an old gate's fence, and `$GATE_ADMISSION_DIR`
+  pointed elsewhere still bypasses an old gate's fence, `HOME` pointed at an
+  empty directory bypasses blackout, defer, and floor at once (every gate
+  default is under `~/`), and `$GATE_ADMISSION_DIR`
   moves gate tickets without touching the ledger root. New code reads the fence
-  from the default path regardless; the old-client override is a deliberate
+  from the default path under the real home regardless; the old-client override
+  is a deliberate
   same-uid act, bounded by the lane or unlaned slice it runs in, detected by
   inventory as a scope the ledger does not own, and excluded from the guarantee
   by name.

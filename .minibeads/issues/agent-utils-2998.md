@@ -149,3 +149,14 @@ shared slot have no per-lane bound until they hold grants of their own).
 Research for the design covered the gate and dagrun admission domains, the
 wrkslots slot and slice mechanisms and lane start path, and disk and memory
 enforcement substrates; the plan cites the code each claim rests on.
+
+Slice 0 status, 2026-12-12: read-only sampler added and fence and memory
+probes recorded in
+`ai_docs/reports/measurements/2026-12-12-resource-provisioning-slice0-probes.md`
+— fresh old readers refuse (the gate error does not name the key; loaded
+waiters, pre-blackout gates, `HOME`/environment overrides, and an external
+cache daemon remain holes), core memory mechanisms verified with an overhead
+margin now required inside the work slice too, sampler trial shape only.
+Remaining: #2814 wrkslots-image-reservations M0 under an owner root word,
+60-second sampler collection, manager restart, fence drain exercise, owner
+sizes.
