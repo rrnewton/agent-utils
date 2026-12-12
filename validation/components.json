@@ -370,6 +370,7 @@
         "scripts/private_tmp.py",
         "scripts/pytest_shard_weights.json",
         "scripts/rebase-delta-guard",
+        "scripts/resource_sampler.py",
         "scripts/run_component_tests.py",
         "scripts/run_pytest_shard.py",
         "scripts/sweep_test_mounts.py",
@@ -406,6 +407,7 @@
         "py/tests/test_pid_namespace_init.py",
         "py/tests/test_private_tmp.py",
         "py/tests/test_rebase_delta_guard.py",
+        "py/tests/test_resource_sampler.py",
         "py/tests/test_rust_only.py",
         "py/tests/test_workstream_check.py"
       ]
