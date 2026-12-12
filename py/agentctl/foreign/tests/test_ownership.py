@@ -582,6 +582,122 @@ def test_a_skipped_cgroup_member_is_reported_remaining_and_never_signalled(
     assert _running(child.pid)
 
 
+def test_cgroup_events_without_empty_proof_reports_remaining(
+    tmp_path: Path, child: subprocess.Popen[bytes],
+) -> None:
+    """Unreadable or malformed cgroup.events never reads as empty (#1952).
+
+    A directory in place of the file forces a non-ENOENT read error without
+    depending on permissions. The fake directories would survive rmdir in
+    any case, so the decisive evidence is the remaining report.
+    """
+    def make(name: str) -> Path:
+        directory = tmp_path / name
+        directory.mkdir()
+        return directory
+
+    def kill(directory: Path) -> tuple[int, list[str]]:
+        return ownership._kill_cgroup(directory, time.monotonic() + 0.05)
+
+    def synthetic(directory: Path) -> list[str]:
+        return [f"cgroup {directory} (not proven empty)"]
+
+    named = make("unreadable-named")
+    (named / "cgroup.events").mkdir()
+    (named / "cgroup.procs").write_text(f"{child.pid}\n")
+    (named / "cgroup.kill").write_text("")
+    killed, remaining = kill(named)
+    assert killed == 1
+    assert (named / "cgroup.kill").read_text() == "1\n"
+    assert len(remaining) == 1 and f"pid {child.pid}" in remaining[0] and str(named) in remaining[0]
+    assert not ownership.CleanupReport(ownership.CONTAINMENT_CGROUP, remaining=remaining).complete
+    assert named.is_dir() and _running(child.pid)
+
+    for name in ("unreadable-empty", "unreadable-procs"):
+        directory = make(name)
+        (directory / "cgroup.events").mkdir()
+        if name == "unreadable-procs":
+            (directory / "cgroup.procs").mkdir()
+        else:
+            (directory / "cgroup.procs").write_text("")
+        assert kill(directory) == (0, synthetic(directory))
+        assert directory.is_dir()
+
+    missing_key = make("missing-populated")
+    (missing_key / "cgroup.events").write_text("frozen 0\n")
+    (missing_key / "cgroup.procs").write_text(f"{child.pid}\n")
+    (missing_key / "cgroup.kill").write_text("")
+    killed, remaining = kill(missing_key)
+    assert killed == 1 and (missing_key / "cgroup.kill").read_text() == "1\n"
+    assert len(remaining) == 1 and f"pid {child.pid}" in remaining[0]
+
+    for name, events in (
+        ("malformed", "populated 2\n"),
+        ("populated-empty-procs", "populated 1\n"),
+        ("live-without-events", None),
+    ):
+        directory = make(name)
+        if events is not None:
+            (directory / "cgroup.events").write_text(events)
+        (directory / "cgroup.procs").write_text("")
+        assert kill(directory) == (0, synthetic(directory))
+
+    empty = make("populated-zero")
+    (empty / "cgroup.events").write_text("populated 0\n")
+    (empty / "cgroup.procs").write_text(f"{child.pid}\n")
+    assert kill(empty) == (1, [])
+    assert kill(tmp_path / "missing") == (0, [])
+    not_directory = tmp_path / "not-a-directory"
+    not_directory.write_text("")
+    assert kill(not_directory) == (0, synthetic(not_directory))
+
+
+def test_finish_refuses_a_cgroup_not_proven_empty(tmp_path: Path) -> None:
+    """finish keeps the leader handle until cgroup.events proves empty (#1952)."""
+    def finished(directory: Path) -> tuple[ownership.OwnedHarnessProcess, ownership.PinnedProcess]:
+        proc = ownership.OwnedHarnessProcess([sys.executable, "-c", "pass"], text=True)
+        assert proc.wait(timeout=5) == 0
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        handle = ownership.PinnedProcess(proc.pid, read_fd, 1)
+        proc._bind(
+            ownership.HarnessRecord(
+                runner=ownership.ProcessIdentity(os.getpid(), None),
+                leader=ownership.ProcessIdentity(proc.pid, None),
+                process_group=proc.pid,
+                generation=None,
+                containment=ownership.CONTAINMENT_CGROUP,
+                cgroup=directory,
+            ),
+            handle,
+        )
+        return proc, handle
+
+    directory = tmp_path / "cgroup"
+    directory.mkdir()
+    (directory / "cgroup.events").mkdir()
+    proc, handle = finished(directory)
+    try:
+        assert proc.finish() is False
+        assert handle.descriptor >= 0 and directory.is_dir()
+        # A live directory without cgroup.events is not the gone case.
+        (directory / "cgroup.events").rmdir()
+        assert proc.finish() is False
+        assert handle.descriptor >= 0
+        (directory / "cgroup.events").write_text("populated 0\n")
+        assert proc.finish() is True
+        with pytest.raises(ValueError, match="pidfd is closed"):
+            _ = handle.descriptor
+    finally:
+        handle.close()
+
+    proc, handle = finished(tmp_path / "missing")
+    try:
+        assert proc.finish() is True
+    finally:
+        handle.close()
+
+
 def test_pin_a_thread_id_is_never_the_recorded_leader(descendants: _Descendants) -> None:
     """A live non-leader thread id is refused by pidfd_open (EINVAL on older
     kernels, ENOENT on Linux 7.1); pinning it proves nothing on either."""

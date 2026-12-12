@@ -703,10 +703,35 @@ def _cgroup_events(path: Path) -> dict[str, str]:
     return values
 
 
+def _cgroup_populated_verdict(path: Path) -> Optional[bool]:
+    """True or False only on proof; None when emptiness is not proven.
+
+    ``populated 0`` and a directory that is gone prove empty. A read error,
+    a live directory without ``cgroup.events``, and a missing or malformed
+    ``populated`` prove neither state (#1952).
+    """
+    try:
+        populated = _cgroup_events(path).get("populated")
+    except FileNotFoundError:
+        return None if path.is_dir() else False
+    except (OSError, UnicodeDecodeError):
+        return None
+    if populated == "1":
+        return True
+    if populated == "0":
+        return False
+    return None
+
+
 def _cgroup_members(path: Path) -> list[int]:
+    """Members that can be named; an unreadable list names nobody.
+
+    Only the ``cgroup.events`` verdict decides emptiness, so an unreadable
+    ``cgroup.procs`` neither aborts cleanup nor proves the cgroup empty.
+    """
     try:
         text = (path / "cgroup.procs").read_text()
-    except FileNotFoundError:
+    except (OSError, UnicodeDecodeError):
         return []
     return [int(item) for item in text.split() if item.isdigit()]
 
@@ -726,14 +751,9 @@ def _remove_cgroup(path: Path) -> None:
 
 def _kill_cgroup(path: Path, deadline: float) -> tuple[int, list[str]]:
     """Kill every process in one owned cgroup and wait for it to empty."""
-    if not path.is_dir():
-        return 0, []
-    members = [pid for pid in _cgroup_members(path)]
-    try:
-        populated = _cgroup_events(path).get("populated") == "1"
-    except OSError:
-        populated = bool(members)
-    if populated:
+    members = _cgroup_members(path)
+    verdict = _cgroup_populated_verdict(path)
+    if verdict is True or (verdict is None and members):
         kill_file = path / "cgroup.kill"
         if kill_file.exists():
             kill_file.write_text("1\n")
@@ -762,23 +782,20 @@ def _kill_cgroup(path: Path, deadline: float) -> tuple[int, list[str]]:
                             and not process.exited()):
                         process.send(signal.SIGKILL)
         while time.monotonic() < deadline:
-            try:
-                if _cgroup_events(path).get("populated") == "0":
-                    break
-            except FileNotFoundError:
+            # Only proof that it is still populated is worth waiting on.
+            # Anything else falls through to the final verdict below.
+            if _cgroup_populated_verdict(path) is not True:
                 break
             time.sleep(0.02)
     remaining: list[str] = []
-    try:
-        still = _cgroup_events(path).get("populated") == "1"
-    except OSError:
-        still = False
-    if still:
+    if _cgroup_populated_verdict(path) is False:
+        _remove_cgroup(path)
+    else:
         for pid in _cgroup_members(path):
             stat = _quiet_stat(pid)
             remaining.append(f"pid {pid}" + ("" if stat is None else f" (state {stat.state})") + f" in {path}")
-    else:
-        _remove_cgroup(path)
+        if not remaining:
+            remaining.append(f"cgroup {path} (not proven empty)")
     return len(members), remaining
 
 
@@ -1419,11 +1436,7 @@ class OwnedHarnessProcess(subprocess.Popen[str]):
         if self.returncode is None:
             return False
         if self.ownership.cgroup is not None:
-            try:
-                populated = _cgroup_events(self.ownership.cgroup).get("populated") == "1"
-            except OSError:
-                populated = False
-            if populated:
+            if _cgroup_populated_verdict(self.ownership.cgroup) is not False:
                 return False
             _remove_cgroup(self.ownership.cgroup)
         if self.leader_handle is not None:

@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-cgroup-events-read-error-fails-open: a cgroup.events read error must not read as an empty cgroup'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -29,3 +29,5 @@ updated_at: 2026-11-20T08:08:18-05:00
 # Notes
 
 Number reserved by coordb 2026-11-20 under the ask-first rule. Lane mu-agentctlfix. Related: #1938 agentctl-pidfd-open-einval (landed 776f69ff), #1953 agentctl-cleanup-unproven-unlisted.
+
+[spacecraft-preview] Closed. Both editions use one fail-closed verdict: only `populated 0` or a gone directory proves empty, so a read error, a live directory without `cgroup.events`, or a missing or malformed `populated` names the current members remaining, or the cgroup itself when nobody can be named. Removal and `finish` wait for that proof.
