@@ -7074,7 +7074,6 @@ def test_recover_refuses_rejected_cargo_home_before_lock_and_census(
         *,
         deadline: float | None = None,
         shared: bool = False,
-        release_config_after_check: bool = False,
     ) -> Iterator[None]:
         events.append("lock")
         with real_locks(
@@ -7082,7 +7081,6 @@ def test_recover_refuses_rejected_cargo_home_before_lock_and_census(
             wait_seconds,
             deadline=deadline,
             shared=shared,
-            release_config_after_check=release_config_after_check,
         ):
             yield
 
@@ -7097,6 +7095,23 @@ def test_recover_refuses_rejected_cargo_home_before_lock_and_census(
         events.append("verdict")
         return real_route(config, fenced, active, target_kind=target_kind, roots=roots)
 
+    # Combined pre-lock region (#2824/#2833/#2597): wrap the real
+    # Eden re-salvage pass. A journal set cannot both carry an Eden
+    # removal and satisfy the verdict's exactly-one-cargo-journal
+    # gate (actual Eden re-salvage is pinned by
+    # test_recovery_resalvages_moved_checkout_before_locks), so this
+    # pins the ordering here: Eden first, then verdict, then locks.
+    real_eden_salvage = wrkslots._recover_eden_salvage_before_locks
+
+    def tracking_eden_salvage(
+        config: wrkslots.Config, *, coordinator: wrkslots.ProcessIdentity
+    ) -> None:
+        events.append("eden")
+        real_eden_salvage(config, coordinator=coordinator)
+
+    monkeypatch.setattr(
+        wrkslots, "_recover_eden_salvage_before_locks", tracking_eden_salvage
+    )
     monkeypatch.setattr(wrkslots, "_mutation_locks", tracking_locks)
     monkeypatch.setattr(wrkslots, "_validation_exclusion_route", tracking_route)
     refused = _in_process_main(
@@ -7106,9 +7121,10 @@ def test_recover_refuses_rejected_cargo_home_before_lock_and_census(
     )
     assert refused.returncode == 3, refused.stderr
     assert "validation exclusion found no trusted" in refused.stderr
-    # The verdict is decided before the shared lock is ever taken (the
+    # Eden salvage and the verdict both precede the shared lock (the
     # one later lock entry is the post-refusal hold release, #2392).
-    assert events[0] == "verdict"
+    assert events[:2] == ["eden", "verdict"]
+    assert "lock" not in events[:2]
     assert target.is_dir()
 
 
@@ -7223,7 +7239,6 @@ def test_recover_resumed_fenced_journal_refuses_on_the_locked_path(
         *,
         deadline: float | None = None,
         shared: bool = False,
-        release_config_after_check: bool = False,
     ) -> Iterator[None]:
         events.append("lock")
         with real_locks(
@@ -7231,7 +7246,6 @@ def test_recover_resumed_fenced_journal_refuses_on_the_locked_path(
             wait_seconds,
             deadline=deadline,
             shared=shared,
-            release_config_after_check=release_config_after_check,
         ):
             yield
 

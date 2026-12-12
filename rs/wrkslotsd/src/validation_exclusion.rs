@@ -668,12 +668,8 @@ fn assert_same_user_home_bound(
         .fenced
         .file_name()
         .ok_or_else(|| "same-user validation home has no name".to_string())?;
-    let entry = rustix::fs::statat(
-        &removal.parent,
-        name.to_string_lossy().into_owned(),
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
+    let entry = rustix::fs::statat(&removal.parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
     if entry.st_dev != removal.identity.0 || entry.st_ino != removal.identity.1 {
         return Err(format!(
             "same-user validation home entry changed before cleanup: {}",
@@ -768,17 +764,25 @@ fn assert_same_user_unused(removal: &SameUserHome, target: &Path, fenced: &Path)
     assert_current_process_only_holds_home(removal, target, fenced)
 }
 
-/// Python `_clear_open_directory` in its same-user form: empty one
-/// directory through its held descriptor, rechecking the identity of
-/// every child around its recursion and refusing any mount crossing,
-/// so a swapped-in symlink is unlinked as a symlink and what it names
-/// survives.
-fn clear_private_home_dir(
+/// Python `_allocated_open_directory` / `_clear_open_directory` in
+/// their same-user form: walk one directory through its held
+/// descriptor, rechecking the identity of every child around its
+/// recursion and refusing any mount crossing, so a swapped-in
+/// symlink is unlinked as a symlink and what it names survives.
+/// With `delete` false nothing is changed; `remove_same_user_home`
+/// completes that read-only traversal before deletion begins, so a
+/// mount or unreadable directory inside the home refuses before
+/// any entry is deleted (#2671). Names stay `OsString` end to end:
+/// a non-UTF8 cache entry is judged and unlinked by its exact
+/// bytes, never a lossy conversion.
+fn traverse_private_home_dir(
     dir: &std::fs::File,
     device: u64,
     mount_id: u64,
     path: &Path,
+    delete: bool,
 ) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::io::AsRawFd as _;
 
     let metadata = rustix::fs::fstat(dir)
@@ -795,6 +799,25 @@ fn clear_private_home_dir(
             path.display()
         ));
     }
+    if delete
+        && metadata.st_uid == rustix::process::geteuid().as_raw()
+        && metadata.st_mode & 0o300 != 0o300
+    {
+        // Build scripts leave read-only directories (mode 0555)
+        // whose entries cannot be unlinked until the owner restores
+        // write permission, as Python does. The descriptor is the
+        // one identity-checked above, so this changes only the
+        // directory being emptied.
+        dir.set_permissions(std::fs::Permissions::from_mode(
+            (metadata.st_mode & 0o7777) | 0o300,
+        ))
+        .map_err(|error| {
+            format!(
+                "cannot make cache directory writable: {}: {error}",
+                path.display()
+            )
+        })?;
+    }
     let listing =
         std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|error| {
             format!(
@@ -802,24 +825,34 @@ fn clear_private_home_dir(
                 path.display()
             )
         })?;
-    let mut names: Vec<String> = listing
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for entry in listing {
+        names.push(
+            entry
+                .map_err(|error| {
+                    format!(
+                        "cannot enumerate validation home {}: {error}",
+                        path.display()
+                    )
+                })?
+                .file_name(),
+        );
+    }
     names.sort();
     for name in names {
-        let child_path = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name);
         let child_display = path.join(&name);
-        let child_metadata = std::fs::symlink_metadata(&child_path).map_err(|error| {
-            format!(
-                "cannot inspect validation home entry {}: {error}",
-                child_display.display()
-            )
-        })?;
-        if child_metadata.is_dir() && !Path::new(&child_path).is_symlink() {
+        let child_metadata =
+            rustix::fs::statat(dir, name.as_os_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| {
+                    format!(
+                        "cannot inspect validation home entry {}: {error}",
+                        child_display.display()
+                    )
+                })?;
+        if child_metadata.st_mode & 0o170000 == 0o040000 {
             let child = rustix::fs::openat(
                 dir,
-                &name,
+                name.as_os_str(),
                 rustix::fs::OFlags::DIRECTORY
                     | rustix::fs::OFlags::NOFOLLOW
                     | rustix::fs::OFlags::CLOEXEC,
@@ -838,7 +871,7 @@ fn clear_private_home_dir(
                     child_display.display()
                 )
             })?;
-            if (opened.st_dev, opened.st_ino) != (child_metadata.dev(), child_metadata.ino()) {
+            if (opened.st_dev, opened.st_ino) != (child_metadata.st_dev, child_metadata.st_ino) {
                 return Err(format!(
                     "cache directory changed during cleanup: {}",
                     child_display.display()
@@ -850,48 +883,60 @@ fn clear_private_home_dir(
                     child_display.display()
                 ));
             }
-            clear_private_home_dir(&child_file, device, mount_id, &child_display)?;
-            let current = std::fs::symlink_metadata(&child_path).map_err(|error| {
-                format!(
-                    "cannot inspect validation home entry {}: {error}",
-                    child_display.display()
-                )
-            })?;
-            if !current.is_dir()
-                || (current.dev(), current.ino()) != (child_metadata.dev(), child_metadata.ino())
+            traverse_private_home_dir(&child_file, device, mount_id, &child_display, delete)?;
+            if !delete {
+                continue;
+            }
+            let current =
+                rustix::fs::statat(dir, name.as_os_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|error| {
+                        format!(
+                            "cannot inspect validation home entry {}: {error}",
+                            child_display.display()
+                        )
+                    })?;
+            if current.st_mode & 0o170000 != 0o040000
+                || (current.st_dev, current.st_ino)
+                    != (child_metadata.st_dev, child_metadata.st_ino)
             {
                 return Err(format!(
                     "cache directory changed during cleanup: {}",
                     child_display.display()
                 ));
             }
-            rustix::fs::unlinkat(dir, &name, rustix::fs::AtFlags::REMOVEDIR).map_err(|error| {
-                format!(
-                    "cannot remove validation home directory {}: {error}",
-                    child_display.display()
-                )
-            })?;
-        } else {
-            rustix::fs::unlinkat(dir, &name, rustix::fs::AtFlags::empty()).map_err(|error| {
-                format!(
-                    "cannot remove validation home entry {}: {error}",
-                    child_display.display()
-                )
-            })?;
+            rustix::fs::unlinkat(dir, name.as_os_str(), rustix::fs::AtFlags::REMOVEDIR).map_err(
+                |error| {
+                    format!(
+                        "cannot remove validation home directory {}: {error}",
+                        child_display.display()
+                    )
+                },
+            )?;
+        } else if delete {
+            rustix::fs::unlinkat(dir, name.as_os_str(), rustix::fs::AtFlags::empty()).map_err(
+                |error| {
+                    format!(
+                        "cannot remove validation home entry {}: {error}",
+                        child_display.display()
+                    )
+                },
+            )?;
         }
     }
-    let remaining =
-        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|error| {
-            format!(
-                "cannot enumerate validation home {}: {error}",
+    if delete {
+        let remaining =
+            std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|error| {
+                format!(
+                    "cannot enumerate validation home {}: {error}",
+                    path.display()
+                )
+            })?;
+        if remaining.count() != 0 {
+            return Err(format!(
+                "cache directory changed while it was being cleaned: {}",
                 path.display()
-            )
-        })?;
-    if remaining.count() != 0 {
-        return Err(format!(
-            "cache directory changed while it was being cleaned: {}",
-            path.display()
-        ));
+            ));
+        }
     }
     Ok(())
 }
@@ -900,12 +945,18 @@ fn clear_private_home_dir(
 /// descriptor-relative, then remove its own entry last from the held
 /// parent descriptor after its (dev, inode) is proven unchanged.
 pub(crate) fn remove_same_user_home(removal: &SameUserHome) -> Result<()> {
-    clear_private_home_dir(
-        &removal.home,
-        removal.identity.0,
-        removal.identity.2,
-        &removal.fenced,
-    )?;
+    // Complete the read-only traversal before deletion begins,
+    // as Python `_clear_bound_cache_directory` does; the destructive
+    // traversal repeats every identity check.
+    for delete in [false, true] {
+        traverse_private_home_dir(
+            &removal.home,
+            removal.identity.0,
+            removal.identity.2,
+            &removal.fenced,
+            delete,
+        )?;
+    }
     let metadata = rustix::fs::fstat(&removal.home)
         .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
     if (metadata.st_dev, metadata.st_ino) != (removal.identity.0, removal.identity.1) {
@@ -918,29 +969,22 @@ pub(crate) fn remove_same_user_home(removal: &SameUserHome) -> Result<()> {
         .fenced
         .file_name()
         .ok_or_else(|| "same-user validation home has no name".to_string())?;
-    let entry = rustix::fs::statat(
-        &removal.parent,
-        name.to_string_lossy().into_owned(),
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
+    let entry = rustix::fs::statat(&removal.parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
     if (entry.st_dev, entry.st_ino) != (removal.identity.0, removal.identity.1) {
         return Err(format!(
             "same-user validation home entry changed during cleanup: {}",
             removal.fenced.display()
         ));
     }
-    rustix::fs::unlinkat(
-        &removal.parent,
-        name.to_string_lossy().into_owned(),
-        rustix::fs::AtFlags::REMOVEDIR,
-    )
-    .map_err(|error| {
-        format!(
-            "cannot remove same-user validation home {}: {error}",
-            removal.fenced.display()
-        )
-    })?;
+    rustix::fs::unlinkat(&removal.parent, name, rustix::fs::AtFlags::REMOVEDIR).map_err(
+        |error| {
+            format!(
+                "cannot remove same-user validation home {}: {error}",
+                removal.fenced.display()
+            )
+        },
+    )?;
     removal
         .parent
         .sync_all()
@@ -2486,6 +2530,68 @@ mod tests {
         );
         assert!(!home.exists());
         assert!(home.parent().expect("parent").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn open_test_home(base: &Path, home: &Path) -> SameUserHome {
+        let identity = crate::validation_recovery::open_directory_identity(home, "test home")
+            .expect("identity");
+        let parent_identity = crate::validation_recovery::open_directory_identity(
+            home.parent().expect("parent"),
+            "test parent",
+        )
+        .expect("parent identity");
+        open_same_user_home_at(home, identity, parent_identity, base).expect("open home")
+    }
+
+    #[test]
+    fn same_user_removal_refuses_an_unreadable_directory_before_deleting() {
+        // #2671: the read-only pre-traversal refuses a home it cannot
+        // walk (a mount crossing takes the same path) before the
+        // destructive pass deletes the entries sorting ahead of it.
+        if rustix::process::geteuid().as_raw() == 0 {
+            return; // root opens a mode-0000 directory regardless
+        }
+        let base = temp_base("blocked");
+        let home = same_user_home(&base);
+        std::fs::write(home.join("a-early"), "cached\n").expect("early entry");
+        let blocked = home.join("z-blocked");
+        std::fs::create_dir(&blocked).expect("blocked");
+        std::fs::write(blocked.join("entry"), "cached\n").expect("blocked entry");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).expect("block");
+        let removal = open_test_home(&base, &home);
+        assert!(remove_same_user_home(&removal).is_err());
+        assert!(home.join("a-early").is_file(), "partial deletion");
+        assert!(home.join("cache-entry").is_file(), "partial deletion");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755))
+            .expect("restore");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_user_removal_clears_read_only_and_non_utf8_entries() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let base = temp_base("exact");
+        let home = same_user_home(&base);
+        let read_only = home.join("read-only");
+        std::fs::create_dir(&read_only).expect("read-only");
+        std::fs::write(read_only.join("entry"), "cached\n").expect("read-only entry");
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o555))
+            .expect("read-only mode");
+        let odd_dir = home.join(std::ffi::OsStr::from_bytes(b"dir-\xff"));
+        std::fs::create_dir(&odd_dir).expect("non-UTF8 dir");
+        std::fs::write(
+            odd_dir.join(std::ffi::OsStr::from_bytes(b"file-\xfe")),
+            "x\n",
+        )
+        .expect("non-UTF8 entry");
+        // A lossy conversion of either name would name this instead;
+        // it must be judged as its own entry, not collided with.
+        std::fs::write(home.join("dir-\u{fffd}"), "decoy\n").expect("decoy");
+        let removal = open_test_home(&base, &home);
+        remove_same_user_home(&removal).expect("remove");
+        assert!(!home.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
