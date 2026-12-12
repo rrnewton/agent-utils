@@ -1,6 +1,6 @@
 ---
 title: 'agent-teams-health-parallel-flakes: health tests fail intermittently in a full parallel library run'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -41,3 +41,23 @@ Candidate shared resources the tests contend on, to be confirmed by whoever pick
 Observed 2026-11-29 and 2026-11-30 during unrelated team-messaging work: full-suite runs intermittently lost one health test while the focused health subset stayed green, and the portable gate stayed green on the same commits. Filed as its own issue so the flake is fixed rather than carried as a known red.
 
 Same signature seen 2026-12-01 in the sibling coordinator crate's library suite: one chat-runtime bridge test failed in a full parallel library run (3,173 passed, 1 failed) and passed in isolation repeatedly, including at reduced thread counts. Whether it shares this issue's root cause is unproven; it is recorded here because the pass-isolated / fail-in-full-run shape matches, and whoever confirms the shared resource should check both suites.
+
+[spacecraft-preview] Closed. Shared resources, proven in this order:
+
+- Process-wide `AGENT_TEAMS_AGENTCTL`: the fake-agentctl proof test set it
+  to a script answering `coordinator` for every registry, and parallel
+  health tests resolve fixtures through `coordinator_show`, so a fixture
+  designated `coord` read as missing `coordinator`. The binary is now
+  injected; no test sets that variable.
+- Fork-inherited descriptors: a just-written fake could exec as ETXTBSY
+  (`coordinator show` and the bounded cloud probe now retry only that
+  spawn error), and an assembly flock closed without unlocking could stay
+  held by a sibling thread's forked child, so the same sweep skipped its
+  own parking step (the lock guard now unlocks explicitly).
+
+Evidence on the final tree: 10 consecutive full library runs at the
+default thread count, 134 passed each; health subset 17 passed; the named
+fake, cloud-probe, and orphan-parking tests passed together; clippy clean.
+Sibling check: the coordinator crate does not read
+`AGENT_TEAMS_AGENTCTL`, so the first cause is not shared; its chat flake
+remains unproven and is not claimed fixed here.

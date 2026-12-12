@@ -125,7 +125,11 @@ fn augmented_path(
 
 /// A `Command` for agentctl with [`augmented_path`] applied.
 pub(crate) fn agentctl_command() -> std::process::Command {
-    let mut command = std::process::Command::new(agentctl_binary());
+    agentctl_command_for(&agentctl_binary())
+}
+
+fn agentctl_command_for(binary: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(path) = augmented_path(std::env::var_os("PATH").as_deref(), home.as_deref()) {
         command.env("PATH", path);
@@ -160,12 +164,34 @@ pub(crate) fn agentctl_supports_lanes() -> Option<bool> {
 /// rather than the raw file. `None` when the binary is unavailable, predates
 /// the command, or no coordinator is designated (show exits 1 then).
 pub fn coordinator_show(registry: &Path) -> Option<Value> {
-    let output = agentctl_command()
-        .arg("--registry")
-        .arg(registry)
-        .args(["coordinator", "show"])
-        .output()
-        .ok()?;
+    coordinator_show_with(registry, &agentctl_binary())
+}
+
+/// [`coordinator_show`] through one named binary, so a test can use a fake
+/// without pointing the whole test process at it through the environment
+/// (#2588: health tests in the same binary read that variable too).
+fn coordinator_show_with(registry: &Path, binary: &Path) -> Option<Value> {
+    // A just-written executable can still be open in a sibling thread's
+    // forked child for a moment (ETXTBSY, #2588's second race); that is
+    // not an unavailable binary, so try again briefly.
+    let mut attempt = 0;
+    let output = loop {
+        match agentctl_command_for(binary)
+            .arg("--registry")
+            .arg(registry)
+            .args(["coordinator", "show"])
+            .output()
+        {
+            Ok(output) => break output,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    };
     if !output.status.success() {
         return None;
     }
@@ -408,9 +434,21 @@ fn run_bounded(
 ) -> Result<(bool, String), String> {
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot run probe: {error}"))?;
+    // ETXTBSY is a just-written executable still open in a sibling
+    // thread's forked child (#2588); nothing ran, so try again briefly.
+    let mut attempt = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("cannot run probe: {error}")),
+        }
+    };
     let reader = child.stdout.take().map(|mut stdout| {
         std::thread::spawn(move || {
             let mut text = String::new();
@@ -710,11 +748,11 @@ mod tests {
         }
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("script mode");
-        // SAFETY: single-threaded section by construction of this test's own
-        // env use; other tests here never read AGENT_TEAMS_AGENTCTL.
-        unsafe { std::env::set_var("AGENT_TEAMS_AGENTCTL", &script) };
-        let show = coordinator_show(Path::new("/nonexistent-registry"));
-        unsafe { std::env::remove_var("AGENT_TEAMS_AGENTCTL") };
+        // #2588: never set AGENT_TEAMS_AGENTCTL here. It is process-wide,
+        // and health tests running in parallel resolve their fixtures
+        // through coordinator_show: this fake answers "coordinator" for
+        // every registry, so their designated agent read as missing.
+        let show = coordinator_show_with(Path::new("/nonexistent-registry"), &script);
         let show = show.expect("show JSON");
         assert_eq!(show["name"], "coordinator");
         assert_eq!(show["harness_pid"], u64::from(std::process::id()));
