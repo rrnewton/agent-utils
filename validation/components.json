@@ -244,6 +244,14 @@
         "py/tests/test_wall_timeout_derivation.py"
       ]
     },
+    "farmd": {
+      "source_prefixes": [
+        "common/docs/farmd/",
+        "rs/farmd/"
+      ],
+      "reverse_dependencies": [],
+      "test_files": []
+    },
     "gh-paced": {
       "source_prefixes": [
         "common/docs/gh-paced/",

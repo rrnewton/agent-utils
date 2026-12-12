@@ -247,6 +247,8 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("rs/change-classifier/", frozenset({RUST})),
     ("common/docs/change-classifier/", frozenset({DOCS, RUST})),
     ("rs/dirsize/", frozenset({RUST})),
+    ("rs/farmd/", frozenset({RUST})),
+    ("common/docs/farmd/", frozenset({DOCS, RUST})),
     ("common/docs/dirsize/", frozenset({DOCS, RUST})),
     ("common/docs/merge-queue/", frozenset({DOCS, RUST})),
     ("cross/", frozenset({CROSS})),
@@ -1982,6 +1984,18 @@ def self_test() -> int:
         {RUST},
         "the Rust-only dirsize tool selects the Rust gate and the crate tests, not everything",
         {"dirsize"},
+    )
+    expect(
+        ["rs/farmd/src/server.rs"],
+        {RUST},
+        "the Rust-only farmd tool selects the Rust gate and the crate tests, not everything",
+        {"farmd"},
+    )
+    expect(
+        ["common/docs/farmd/USER_GUIDE.md"],
+        {DOCS, RUST},
+        "farmd compiles its guides into the binary, so a guide edit re-tests the crate",
+        {"farmd"},
     )
     expect(
         ["rs/bin/dirsize"],
