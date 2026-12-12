@@ -131,9 +131,13 @@ root, capabilities dropped). Preflight refuses by name
 `runtime-remote-refused` — an inherited `DOCKER_HOST`/`CONTAINER_HOST`
 that is not a local `unix://` socket, or a named `DOCKER_CONTEXT` /
 `CONTAINER_CONNECTION`, since mounts and custody are local paths and a
-remote daemon's "no such container" would prove nothing; an ambient
-`CONTAINERS_CONF`/`CONTAINERS_CONF_OVERRIDE`, whose default volumes
-would be a third mount, never reaches Podman) as
+remote daemon's "no such container" would prove nothing; a persisted
+endpoint is pinned local in every command — Docker's `currentContext`
+in `$DOCKER_CONFIG`/`~/.docker` under a validated unix `DOCKER_HOST`
+or `DOCKER_CONTEXT=default`, Podman's settled `engine.remote`/
+`engine.env` under farmd's own `CONTAINERS_CONF_OVERRIDE` — and an
+ambient `CONTAINERS_CONF`, whose default volumes would be a third
+mount, never reaches Podman) as
 could-not-run, never a pull, a tag, or a host fallback: farmd never pulls
 or prunes, so registry credentials stay in the runtime's auth store and
 the store is the operator's. A locally built Docker image has no

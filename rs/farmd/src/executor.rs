@@ -14,7 +14,8 @@
 //! runner whose limits are not enforced is discovered and refused.
 
 use crate::*;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -81,6 +82,58 @@ pub fn digest_pinned(image: &str) -> bool {
         && digest[7..]
             .chars()
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// The non-empty local-unix value of a runtime host variable, if it
+/// has one: `unix://` (the runtime's own local socket) or
+/// `unix:///absolute/path`. Anything else is not a local endpoint.
+fn local_host(name: &str) -> Option<String> {
+    let s = std::env::var(name).ok()?;
+    (s == "unix://"
+        || s.strip_prefix("unix://")
+            .is_some_and(|p| p.starts_with('/')))
+    .then_some(s)
+}
+
+/// Podman's endpoint pin, as a sealed memfd: the
+/// `CONTAINERS_CONF_OVERRIDE` farmd hands every Podman call, loaded
+/// after every settled containers.conf. Checked against the real
+/// CLI: a default connection or `active_service` alone stays local,
+/// but `engine.remote=true` moves a bare call to that service
+/// (`--remote=false` does not undo it), and `engine.env` smuggling
+/// `CONTAINER_HOST`/`CONTAINER_CONNECTION` beats even a process
+/// `CONTAINER_HOST` — so remote off and engine env empty, while the
+/// rest of the operator's settled config still applies. A validated
+/// `CONTAINER_HOST` still selects its local unix service over this.
+/// A memfd, not a file: this seam has no state directory, and a temp
+/// file's lifetime (cleanup, reaping under a long-lived worker) has
+/// no owner here. Sealed so no call can rewrite the pin for the next.
+fn podman_pin() -> Result<i32, String> {
+    static PIN: std::sync::OnceLock<Result<std::fs::File, String>> = std::sync::OnceLock::new();
+    let bad = |e: std::io::Error| format!("runtime-endpoint-pin: containers.conf override: {e}");
+    match PIN.get_or_init(|| {
+        let fd = unsafe {
+            libc::memfd_create(
+                c"farmd-containers.conf".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(bad(std::io::Error::last_os_error()));
+        }
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        f.write_all(b"[engine]\nremote=false\nenv=[]\n")
+            .map_err(&bad)?;
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(bad(std::io::Error::last_os_error()));
+        }
+        Ok(f)
+    }) {
+        Ok(f) => Ok(f.as_raw_fd()),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 impl Executor {
@@ -158,21 +211,10 @@ impl Executor {
             "podman" => ("CONTAINER_HOST", "CONTAINER_CONNECTION"),
             _ => return None,
         };
-        if let Some(v) = std::env::var_os(host) {
-            let local = match v.to_str() {
-                Some("") => true,
-                Some(s) => {
-                    s == "unix://"
-                        || s.strip_prefix("unix://")
-                            .is_some_and(|p| p.starts_with('/'))
-                }
-                None => false,
-            };
-            if !local {
-                return Some(format!(
-                    "runtime-remote-refused: {host} does not name a local unix socket (unix:///path); farmd mounts and container custody are local"
-                ));
-            }
+        if std::env::var_os(host).is_some_and(|v| !v.is_empty()) && local_host(host).is_none() {
+            return Some(format!(
+                "runtime-remote-refused: {host} does not name a local unix socket (unix:///path); farmd mounts and container custody are local"
+            ));
         }
         if let Some(v) = std::env::var_os(selector) {
             // Docker's `default` context is the local socket by
@@ -187,23 +229,71 @@ impl Executor {
         }
         None
     }
-    fn command(&self, args: &[String]) -> Command {
+    /// One runtime CLI command with its endpoint pinned local.
+    /// `ambient_error` refuses a remote endpoint named in the
+    /// environment, but a persisted one has no variable to refuse:
+    /// Docker's `currentContext` in `$DOCKER_CONFIG`/`~/.docker`, or
+    /// Podman's settled `engine.remote`/`engine.env`. So the command
+    /// itself carries the endpoint — callers check `ambient_error`
+    /// first, and only a validated unix host is ever carried.
+    fn command(&self, args: &[String]) -> Result<Command, String> {
         let mut c = Command::new(self.binary());
         c.args(self.base_args()).args(args);
-        if self.kind == "podman" {
-            // An inherited containers.conf can add default volumes (a
-            // third mount farmd never declared) or a remote
-            // service behind the profile's back; the operator's settled
-            // config files still apply, the ambient override does not.
-            c.env_remove("CONTAINERS_CONF")
-                .env_remove("CONTAINERS_CONF_OVERRIDE");
-            if self.storage_root.is_some() {
-                // An inherited store config would contradict the
-                // isolated root this profile configured.
-                c.env_remove("CONTAINERS_STORAGE_CONF");
+        match self.kind.as_str() {
+            "docker" => match local_host("DOCKER_HOST") {
+                // DOCKER_HOST outranks every context, persisted or
+                // not; pinned alone so nothing else can be read as
+                // the endpoint.
+                Some(host) => {
+                    c.env("DOCKER_HOST", host).env_remove("DOCKER_CONTEXT");
+                }
+                // The built-in `default` context is the local socket
+                // by definition and outranks `currentContext`; the
+                // config directory stays, it is the auth store.
+                None => {
+                    c.env_remove("DOCKER_HOST").env("DOCKER_CONTEXT", "default");
+                }
+            },
+            "podman" => {
+                // An inherited containers.conf can add default volumes
+                // (a third mount farmd never declared) or a remote
+                // service behind the profile's back, and an inherited
+                // connections file names services farmd never chose;
+                // the operator's settled config files still apply,
+                // under farmd's own override pin (see `podman_pin`).
+                let fd = podman_pin()?;
+                c.env_remove("CONTAINERS_CONF")
+                    .env_remove("PODMAN_CONNECTIONS_CONF")
+                    .env_remove("CONTAINER_CONNECTION")
+                    .env("CONTAINERS_CONF_OVERRIDE", format!("/proc/self/fd/{fd}"));
+                unsafe {
+                    c.pre_exec(move || {
+                        let f = libc::fcntl(fd, libc::F_GETFD);
+                        if f < 0 || libc::fcntl(fd, libc::F_SETFD, f & !libc::FD_CLOEXEC) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                match local_host("CONTAINER_HOST") {
+                    Some(host) => {
+                        c.env("CONTAINER_HOST", host);
+                    }
+                    // Removed, not left empty: Podman reads the mere
+                    // presence of CONTAINER_HOST as remote.
+                    None => {
+                        c.env_remove("CONTAINER_HOST");
+                    }
+                }
+                if self.storage_root.is_some() {
+                    // An inherited store config would contradict the
+                    // isolated root this profile configured.
+                    c.env_remove("CONTAINERS_STORAGE_CONF");
+                }
             }
+            _ => {}
         }
-        c
+        Ok(c)
     }
     /// One bounded runtime CLI call: an overall deadline covering the
     /// child and its pipes, capped output, its own process group so a
@@ -213,13 +303,12 @@ impl Executor {
     /// (only bytes already in the pipe are taken), and thread exhaustion
     /// cannot panic a stop into an unwind.
     fn call(&self, args: &[String]) -> Result<(bool, String), String> {
-        use std::os::unix::io::AsRawFd;
         // Before any call, custody included: a remote daemon's
         // "no such container" proves nothing about the local one.
         if let Some(e) = self.ambient_error() {
             return Err(e);
         }
-        let mut cmd = self.command(args);
+        let mut cmd = self.command(args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -935,7 +1024,7 @@ pub fn plan(
     ]);
     args.extend(argv[1..].iter().cloned());
     Ok(Plan {
-        program: ex.command(&args),
+        program: ex.command(&args)?,
         container: Some(Container {
             ex: ex.clone(),
             cidfile,

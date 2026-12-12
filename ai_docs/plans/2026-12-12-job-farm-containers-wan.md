@@ -139,8 +139,14 @@ image architecture and OS matching, and a local runtime endpoint: an
 inherited non-unix `DOCKER_HOST`/`CONTAINER_HOST` or a named
 `DOCKER_CONTEXT`/`CONTAINER_CONNECTION` is `runtime-remote-refused`
 (custody included — a remote "no such container" proves nothing), a
-local unix socket is kept, and an ambient
-`CONTAINERS_CONF`/`CONTAINERS_CONF_OVERRIDE` never reaches Podman.
+local unix socket is kept, an ambient `CONTAINERS_CONF` never reaches
+Podman, and a persisted endpoint is pinned local in every command:
+Docker's `currentContext` (`$DOCKER_CONFIG`/`~/.docker`) under a
+validated unix `DOCKER_HOST` or `DOCKER_CONTEXT=default`; Podman's
+settled `engine.remote`/`engine.env` — a default connection alone
+stays local, those do not, and `--remote=false` does not undo them —
+under farmd's own `CONTAINERS_CONF_OVERRIDE` (`remote=false`,
+`env=[]`), the rest of the settled config still applying.
 Any failure is could-not-run naming
 the check, never a pull, a fallback to host, or a tag. Doctor exits
 nonzero when any report cannot run jobs.

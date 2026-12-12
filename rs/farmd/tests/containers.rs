@@ -435,9 +435,13 @@ fn fake_cli(dir: &Path, name: &str, mode: &str, image: &str) -> (PathBuf, PathBu
 import json, os, subprocess, sys
 a, mode = sys.argv[1:], {mode:?}
 open({log:?}, "a").write(json.dumps(a) + "\n")
-open({log:?} + ".env", "a").write(json.dumps({{k: os.environ.get(k) for k in (
-    "DOCKER_HOST", "DOCKER_CONTEXT", "CONTAINER_HOST", "CONTAINER_CONNECTION",
-    "CONTAINERS_CONF", "CONTAINERS_CONF_OVERRIDE", "CONTAINERS_STORAGE_CONF")}}) + "\n")
+e = {{k: os.environ.get(k) for k in (
+    "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "CONTAINER_HOST",
+    "CONTAINER_CONNECTION", "CONTAINERS_CONF", "CONTAINERS_CONF_OVERRIDE",
+    "CONTAINERS_STORAGE_CONF", "PODMAN_CONNECTIONS_CONF")}}
+o = os.environ.get("CONTAINERS_CONF_OVERRIDE")
+e["CONTAINERS_CONF_OVERRIDE_CONTENT"] = open(o).read() if o else None
+open({log:?} + ".env", "a").write(json.dumps(e) + "\n")
 if mode == "daemon-down" and a[:1] in (["rm"], ["container"], ["stop"], ["kill"]):
     print("Cannot connect to the Docker daemon", file=sys.stderr); sys.exit(1)
 if a[:1] == ["info"] and mode.startswith("podman"):
@@ -849,14 +853,16 @@ fn reap_retains_unparsable_idless_and_absent_runtime_records() {
     }
 }
 
-const RUNTIME_ENV: [&str; 7] = [
+const RUNTIME_ENV: [&str; 9] = [
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
     "CONTAINER_HOST",
     "CONTAINER_CONNECTION",
     "CONTAINERS_CONF",
     "CONTAINERS_CONF_OVERRIDE",
     "CONTAINERS_STORAGE_CONF",
+    "PODMAN_CONNECTIONS_CONF",
 ];
 fn clean_env(c: &mut Command) -> &mut Command {
     for k in RUNTIME_ENV {
@@ -918,18 +924,41 @@ fn remote_runtime_env_refuses_local_unix_and_conf_scrub() {
         );
         assert!(calls(&log).is_empty(), "{k}={v}: runtime was called");
     }
+    // Persisted, not ambient: `currentContext` in $DOCKER_CONFIG (or
+    // ~/.docker) names a remote context with no env var to refuse, so
+    // every call pins the endpoint itself. No host pins Docker's
+    // built-in local `default` context — the config directory itself
+    // stays, it is the operator's auth store — and a validated unix
+    // host is pinned alone, since DOCKER_HOST outranks any context.
+    let dcfg = farm.dir.join("docker-config");
+    std::fs::create_dir_all(&dcfg).unwrap();
+    std::fs::write(
+        dcfg.join("config.json"),
+        r#"{"currentContext":"remote-box"}"#,
+    )
+    .unwrap();
+    let dcfg = dcfg.to_string_lossy().into_owned();
+    let (ok, text) = doctor(&cfg, &[("DOCKER_CONFIG", &dcfg), ("DOCKER_HOST", "")]);
+    assert!(ok, "{text}");
+    let env = last_env(&log);
+    assert_eq!(
+        env["DOCKER_CONTEXT"], "default",
+        "persisted context not pinned: {env}"
+    );
+    assert!(env["DOCKER_HOST"].is_null(), "{env}");
+    assert_eq!(env["DOCKER_CONFIG"], dcfg);
     let (ok, text) = doctor(
         &cfg,
         &[
+            ("DOCKER_CONFIG", &dcfg),
             ("DOCKER_HOST", "unix:///run/user/1000/docker.sock"),
             ("DOCKER_CONTEXT", "default"),
         ],
     );
     assert!(ok, "{text}");
-    assert_eq!(
-        last_env(&log)["DOCKER_HOST"],
-        "unix:///run/user/1000/docker.sock"
-    );
+    let env = last_env(&log);
+    assert_eq!(env["DOCKER_HOST"], "unix:///run/user/1000/docker.sock");
+    assert!(env["DOCKER_CONTEXT"].is_null(), "{env}");
 
     // Custody rides the same refusal: a remote daemon that would
     // answer "no such container" (the fake inspect does) proves
@@ -990,12 +1019,61 @@ fn remote_runtime_env_refuses_local_unix_and_conf_scrub() {
         );
         assert!(calls(&log).is_empty(), "{k}={v}: runtime was called");
     }
+    // Podman's persisted equivalent, checked against the real CLI:
+    // a default connection / `active_service` alone stays local, but
+    // settled containers.conf `engine.remote=true` — or `engine.env`
+    // smuggling CONTAINER_HOST/CONTAINER_CONNECTION, which even beats
+    // a process CONTAINER_HOST — moves a bare call to that service,
+    // and `--remote=false` does not undo it. farmd's own
+    // CONTAINERS_CONF_OVERRIDE, loaded last, is the pin: remote off,
+    // engine env empty, the rest of the settled config still applies.
+    // An empty CONTAINER_HOST is removed, not kept: Podman reads its
+    // mere presence as remote.
+    let xdg = farm.dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("containers")).unwrap();
+    std::fs::write(
+        xdg.join("containers/containers.conf"),
+        "[engine]\nremote=true\nactive_service=\"far\"\n\
+         env=[\"CONTAINER_HOST=tcp://192.0.2.1:8080\", \"CONTAINER_CONNECTION=far\"]\n\
+         [engine.service_destinations.far]\nuri=\"tcp://192.0.2.1:8080\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        xdg.join("containers/podman-connections.json"),
+        r#"{"Connection":{"Default":"far","Connections":{"far":{"URI":"tcp://192.0.2.1:8080"}}}}"#,
+    )
+    .unwrap();
+    let xdg = xdg.to_string_lossy().into_owned();
+    let pin = "[engine]\nremote=false\nenv=[]\n";
     let (ok, text) = doctor(
         &cfg,
         &[
+            ("XDG_CONFIG_HOME", &xdg),
+            ("CONTAINER_HOST", ""),
+            ("CONTAINER_CONNECTION", ""),
+            ("CONTAINERS_CONF", "/ambient/containers.conf"),
+            ("CONTAINERS_CONF_OVERRIDE", "/ambient/override.conf"),
+            ("PODMAN_CONNECTIONS_CONF", "/ambient/connections.json"),
+        ],
+    );
+    assert!(ok, "{text}");
+    let env = last_env(&log);
+    assert_eq!(
+        env["CONTAINERS_CONF_OVERRIDE_CONTENT"], pin,
+        "persisted remote not pinned local: {env}"
+    );
+    assert!(env["CONTAINER_HOST"].is_null(), "{env}");
+    assert!(env["CONTAINER_CONNECTION"].is_null(), "{env}");
+    assert!(env["CONTAINERS_CONF"].is_null(), "{env}");
+    assert!(env["PODMAN_CONNECTIONS_CONF"].is_null(), "{env}");
+    let (ok, text) = doctor(
+        &cfg,
+        &[
+            ("XDG_CONFIG_HOME", &xdg),
             ("CONTAINER_HOST", "unix:///run/user/1000/podman/podman.sock"),
             ("CONTAINERS_CONF", "/ambient/containers.conf"),
             ("CONTAINERS_CONF_OVERRIDE", "/ambient/override.conf"),
+            ("PODMAN_CONNECTIONS_CONF", "/ambient/connections.json"),
             ("CONTAINERS_STORAGE_CONF", "/operator/storage.conf"),
         ],
     );
@@ -1009,7 +1087,10 @@ fn remote_runtime_env_refuses_local_unix_and_conf_scrub() {
         env["CONTAINERS_CONF"].is_null(),
         "ambient conf reached CLI: {env}"
     );
-    assert!(env["CONTAINERS_CONF_OVERRIDE"].is_null(), "{env}");
+    // The pin rides the unix-service call too: engine.env would
+    // otherwise outrank the validated host.
+    assert_eq!(env["CONTAINERS_CONF_OVERRIDE_CONTENT"], pin, "{env}");
+    assert!(env["PODMAN_CONNECTIONS_CONF"].is_null(), "{env}");
     // No storage_root configured, so the operator's store still applies.
     assert_eq!(env["CONTAINERS_STORAGE_CONF"], "/operator/storage.conf");
 }
