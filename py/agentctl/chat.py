@@ -4569,7 +4569,7 @@ def _request_is_enqueued(state: Path, key: str, record: dict[str, object]) -> bo
 
 def _wake_reply_owner(state: Path, key: str) -> None:
     """Best-effort notification after the reply artifact is already durable."""
-    wake_path = state / ".wake.sock"
+    wake_path = state.absolute() / ".wake.sock"  # as bound (#2755)
     try:
         metadata = wake_path.lstat()
         if stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid():

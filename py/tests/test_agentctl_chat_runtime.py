@@ -6,7 +6,9 @@ import fcntl
 import hashlib
 import os
 import queue
+import shutil
 import socket
+import tempfile
 import threading
 import time
 import weakref
@@ -2031,6 +2033,42 @@ def test_disabled_streaming_stages_inbound_prompt_but_no_ack_send_or_output_watc
         assert "no Chat reply will be published" in disabled.harness.prompts[0]
     finally:
         disabled.finish()
+
+
+def test_the_wake_socket_binds_only_in_a_state_directory_of_at_most_96_bytes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#2755: 107 socket bytes bind and wake; 108 logs the path and
+    limit and runs without a socket, never dying on bind."""
+    root = Path(tempfile.mkdtemp(prefix="wake-"))
+    try:
+        def directory(length: int) -> Path:
+            name = length - len(os.fsencode(root)) - 1
+            assert name > 0, "a temporary directory shorter than 95 bytes"
+            path = root / ("d" * name)
+            path.mkdir()
+            assert len(os.fsencode(path)) == length
+            return path
+
+        fits, too_long = directory(96), directory(97)
+        events: queue.Queue[_Notice] = queue.Queue()
+        stop = threading.Event()
+        absent = runtime_module._LocalWakePump(too_long, events, stop)
+        absent.thread.start(); absent.close()
+        assert absent.socket is None and not (too_long / ".wake.sock").exists()
+        logged = capsys.readouterr().err
+        assert str(too_long / ".wake.sock") in logged and "107 bytes" in logged
+        chat_module._wake_reply_owner(too_long, _key())  # best effort, no raise
+        pump = runtime_module._LocalWakePump(fits, events, stop)
+        try:
+            assert pump.socket is not None
+            pump.thread.start()
+            chat_module._wake_reply_owner(fits, _key())
+            assert events.get(timeout=30) == _Notice("local_reply", _key())
+        finally:
+            pump.close()
+    finally:
+        shutil.rmtree(root)
 
 
 def test_reply_wake_is_nonblocking_when_unread_datagram_queue_is_full(rig: Rig) -> None:

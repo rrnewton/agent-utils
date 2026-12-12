@@ -1,6 +1,6 @@
 ---
 title: 'chat-wake-socket-long-state-path: the Python chat runner dies with AF_UNIX path too long when its state directory path is long, where the Rust runner runs on without the wake socket'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 assignee: cl-flaketriage
@@ -41,3 +41,5 @@ The bug is latent. Default state directories are far shorter, and gate shards us
 # Notes
 
 Filed 2026-12-03 by cl-flaketriage for coordb; the number is from coordb. Found during #2746's evidence runs. Low priority, and not staffed beyond this issue file. Related: #2746, #2383.
+
+[spacecraft-preview] Closed. The pump binds the absolute path only at 107 bytes or less; longer logs path and limit and runs without a socket, sender uses the same absolute path best-effort. Boundary, immediate wake and missed-wake recovery tests pass.

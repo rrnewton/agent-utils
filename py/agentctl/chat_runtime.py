@@ -275,8 +275,22 @@ class _InputPump:
 class _LocalWakePump:
     """Wake the durable owner after another process commits a reply artifact."""
 
-    def __init__(self, state: Path, events: queue.Queue[_Notice], stop: threading.Event) -> None:
-        self.path = state / ".wake.sock"
+    def __init__(self, state: Path, events: queue.Queue[_Notice], stop: threading.Event,
+                 prog: str = "agentctl") -> None:
+        # Absolute, as the Rust edition (#2755): a socket address holds
+        # 107 bytes, and a longer state path runs without this pump --
+        # stored replies go out at the next reconciliation -- instead
+        # of dying on bind.
+        self.path = state.absolute() / ".wake.sock"
+        self.events, self.stop = events, stop
+        self.socket: socket.socket | None = None
+        self.identity: tuple[int, int] | None = None
+        self.thread = threading.Thread(target=self._run, name="chat-local-wake", daemon=True)
+        if len(os.fsencode(self.path)) > 107:
+            print(f"{prog}: no local wake socket: {self.path} is longer than "
+                  "the 107 bytes a socket address holds; stored replies go "
+                  "out at the next reconciliation", file=sys.stderr, flush=True)
+            return
         try:
             metadata = self.path.lstat()
         except FileNotFoundError:
@@ -290,10 +304,10 @@ class _LocalWakePump:
         os.chmod(self.path, 0o600)
         metadata = self.path.lstat()
         self.identity = (metadata.st_dev, metadata.st_ino)
-        self.events, self.stop = events, stop
-        self.thread = threading.Thread(target=self._run, name="chat-local-wake", daemon=True)
 
     def _run(self) -> None:
+        if self.socket is None:
+            return
         while not self.stop.is_set():
             try:
                 frame = self.socket.recv(256)
@@ -309,6 +323,8 @@ class _LocalWakePump:
                 _post(self.events, _Notice("local_reply", text[6:]), self.stop)
 
     def close(self) -> None:
+        if self.socket is None:
+            return
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as wake:
                 wake.setblocking(False)
@@ -443,7 +459,7 @@ class _Runtime:
         self.recovery_interval = 300.0
         self.next_recovery = time.monotonic() + self.recovery_interval
         self.delivery_pending = False
-        self.local = _LocalWakePump(bridge.state, self.events, stop)
+        self.local = _LocalWakePump(bridge.state, self.events, stop, prog)
 
     def _start(self, lane: str, key: str, operation: Callable[[], object]) -> None:
         self.jobs.add((lane, key))
