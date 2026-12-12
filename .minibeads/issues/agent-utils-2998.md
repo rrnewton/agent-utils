@@ -44,70 +44,92 @@ guarantee.
 The full design is
 `ai_docs/plans/2026-12-12-deterministic-resource-provisioning.md`. In short:
 
-- **One ledger, in the gate admission root.** Grants live beside the gate
-  queue and runs, under the same `admission.lock`, one JSON file per grant
-  in their own `grants/` directory. No second ledger, and no SQLite: every
-  transition is one record, all writers already serialize on the flock, and
-  a database adds schema skew across checkouts without buying a transaction
-  the design needs. A single host-installed ledger command is the only
-  writer of `grants/`; per-checkout clients speak a versioned request
-  protocol to it.
-- **Declared profiles, atomic vector fit.** A new lane requests disk (per
-  pool, caches included) and memory together, in-lock, against pool budgets
-  minus floors minus existing grants, plus a separately named physical
-  headroom condition. The answer is GRANT, QUEUE, or REFUSE, always with
-  requested, granted, free, and blocking numbers. A request that can never
-  fit refuses; it never admits with a warning.
-- **Two lifetimes in one grant.** The disk component is persistent and is
-  never auto-deleted; the runtime (memory and CPU shares) component is
-  boot-scoped, released when the lane scope is proven gone, and re-admitted
-  on restart or after reboot. Grants therefore do not simply expire with a
-  lane unit.
-- **Enforcement is borrowed, not reinvented.** Disk enforcement is
-  #2814 wrkslots-image-reservations: a budget-sized, fully allocated,
-  `nodiscard` image with quotas at creation. Before its probes pass, disk
-  arithmetic is shadow-only and claims nothing physical. Memory is a
-  per-lane systemd `MemoryMax` with swap at zero and the sum of admitted
-  maxima at most the RAM budget, so the ceiling sum is the guarantee. CPU
-  is fair shares by weight, not an admission dimension. Evidence draws on
-  its own small quota, excluded from the lane by rule but never unbounded.
-- **Fairness is bounded and stated.** Priority tiers are time credits, so
-  age always eventually wins; backfill is allowed only until a blocked
-  request ages into protection; per-owner quotas cap any one owner; a
-  quota-blocked request never blocks others.
-- **Shadow first.** Version zero evaluates every real create, start, and
-  gate decision beside the current admission for at least a week, changes
-  nothing, and must meet written exit criteria before any enforcement.
+- **A separate scheduler with borrowed authorities.** The ledger has its own
+  pinned state root and lock — sharing the gate's `admission.lock` would buy
+  contention and no needed atomicity, since the unlaned partition keeps gate
+  count out of lane decisions, and a shared root would be stranded by gate
+  admission-dir migration. The gate keeps count and exclusivity; #2814
+  wrkslots-image-reservations keeps each image, with its own admission lock,
+  sidecars, unnamed and deleting qgroups, and metadata reserve. One JSON file
+  per request and per grant, terminal records archived out of the live scan,
+  no SQLite, and a single host-installed ledger command as the only writer.
+- **Disk grants commit through #2814 wrkslots-image-reservations tokens.** One
+  pool per image, projects mapped to pools by role, encumbrances imported as
+  snapshots, and a committing state that counts its bytes while tokens are
+  acquired outside the ledger lock. An answered grant already owns its
+  sidecars; a token refusal returns the request to queued with the authoritative
+  snapshot. Release completes only on qgroup-gone-or-zero proof, and extent
+  attestation runs uncached under the image lock at commit.
+- **Requests queue, grants hold.** New lane, runtime restart, disk delta
+  (evidence beyond allowance included), run, scratch, and shared-cache requests
+  share one queue and contend only where enforced pools overlap; legacy import
+  writes grants at face value and never queues. Declared profiles, atomic vector
+  fit, and a memory headroom condition that subtracts reserved-but-unallocated
+  bytes, the unused unlaned reserve, and a configured floor.
+- **No side effect without a claim.** Compare-and-swap, fencing generation, and
+  a fsynced write-ahead intent precede every subvolume, scope, and deletion, one
+  incarnation id shared with the #2814 wrkslots-image-reservations sidecar and
+  launch record. Launching runtime is adopted or disproven, never expired back
+  into the sum; runtime granted with a lane is held through lengthy provisioning.
+- **Fairness decided before priority.** Protection is computed first, by sequence
+  number, as a pairwise pool-disjoint set, and restrains every other request
+  whatever its tier credit — budget surplus, headroom surplus, and owner quota.
+  Quota-blocked, paused-pool, over-budget, and blocked-by-permanent requests are
+  never protected; queued requests carry a renewable lease so abandonment
+  expires. Liveness assumptions, headroom and never-reclaimable bytes included,
+  are stated rather than promised away.
+- **Enforcement is borrowed, and unlaned work has a slice.** Per-lane systemd
+  caps split into harness and work children summing below the grant, so an OOM
+  kills the offending run scope rather than the harness; grantless sanctioned
+  work, unslotted and headless launches included, runs under a canonical unlaned
+  slice capped at the reserve. CPU is fair shares. Evidence is a bounded
+  component plus an unsold reserve. Version fences encode stage — shadow,
+  `memory`, then `memory+disk` per project — with old clients refusing the whole
+  surface at first enforcement, and running, queued, deferred, rerun, nested, and
+  env-overridden cases specified.
+- **Shadow tracks reality.** Each decision records the counterfactual, then
+  force-records actual occupancy even over budget. Hooks are bounded and fail
+  open in shadow only; exit criteria require contention, lifecycle, independent
+  inventory, meaningful samples, and a defined delay bar, with sampler limits
+  stated. Reconciliation and runtime lifecycle land before enforcement, and caps
+  touch no real lane before shadow exit.
 
-No code accompanies the design. The blockers are named in the plan: profile
-and pool sizes need measured peaks that do not exist yet, the disk substrate
-probes in #2814 wrkslots-image-reservations have not run, the version fence
-needs old-client experiments on each surface, and the start-path hooks span
-wrkslots, agentctl, and the gate, whose ownership split needs the probe
-results. A pure scheduler written before those answers would be speculative
-enforcement with invented inputs.
+No code accompanies this revision because the amendments get a cold delta review
+next. That review, not a missing measurement, gates the ledger core: unknown
+sizes do not block a config-driven scheduler, unrun disk probes do not block
+opaque pool eligibility, and unproven fences block integration rather than
+arithmetic. Slice 0 measurement and probes should proceed now; shadow hooks and
+enforcement stay withheld until their named inputs exist.
 
 # Acceptance Criteria
 
 - A request for a declared profile returns GRANT, QUEUE, or REFUSE with
   per-pool numbers and no agent turn; two concurrent requests that cannot
   both fit produce exactly one grant, proven under concurrent processes.
-- The sum of granted disk per pool never exceeds the pool budget, and the
-  sum of admitted memory maxima never exceeds the RAM budget, including
-  after a crash at any transition and after a reboot.
+- No new enforced grant makes a pool exceed sellable at commit — disk judged
+  in the #2814 wrkslots-image-reservations token sum including encumbrances,
+  memory including the unlaned reserve — including after a crash at any
+  transition and after a reboot; a legacy, shrunk, or drifted over-budget pool
+  grants nothing new until it drains.
 - A request larger than any pool or quota refuses by name; an unusable
   grant record, unknown profile, malformed pool config, or protocol mismatch
   fails closed by name; nothing admits with a warning.
-- Fairness tests show an aged blocked request cannot be starved by later
-  small or higher-tier requests, backfill uses only unprotected surplus, and
-  a quota-blocked owner does not block other owners.
+- Fairness tests show a fresh urgent request cannot spend a protected
+  request's budget, headroom, or quota surplus, quota-plus-budget and
+  paused-pool requests are never protected, a stuck pool blocks no disjoint
+  pool, an unrenewed queue lease expires, and a quota-blocked owner does not
+  block other owners.
+- Recovery tests show no scope or subvolume exists without a prior claimed
+  intent, a crash after scope creation adopts or holds rather than re-sells,
+  and disk counts until qgroup-gone-or-zero release proof.
 - An expired, orphaned, or unverifiable disk grant is reported and stops
   new admissions against itself; no test or code path auto-deletes its
   storage. Reclaim follows the written custody-safe order and stops at a
   named target.
-- With the version fence set, an old gate checkout and an old wrkslots
-  refuse rather than bypass, proven with old-reader fixtures; with it
-  absent, behaviour is exactly today's.
+- At each encoded stage, an old gate checkout and an old wrkslots refuse
+  fresh, rerun, and nested starts rather than bypass, proven with old-reader
+  fixtures; queued and deferred tickets are drained before the key is set;
+  with it absent, behaviour is exactly today's.
 - Shadow mode runs at least a week, meets the plan's exit criteria with
   denominators recorded, and its report names every disagreement with the
   current admission before enforcement is enabled for any pool.
