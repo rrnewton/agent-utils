@@ -3804,6 +3804,23 @@ size one new slot's slot image and state image instead of the configured ceiling
 recorded in that slot's `IMAGE.json`, the configuration is not changed, and both options are
 refused for a slot that will be stored as plain worktrees.
 
+**Budget uncompressed bytes for a per-slot image on a btrfs host.** Each slot and state image
+is created in this order: a zero-byte owner-only (0600) file, `chattr +C` (no copy-on-write,
+NOCOW) while it is still empty, truncation to the ceiling, then `mkfs.ext4`. The order is
+load-bearing on btrfs, because setting `+C` after the truncation can silently leave the flag
+unset. Per-slot creation ignores a failed `chattr`, so a host that rejects the attribute still
+gets an image, without NOCOW. Where the flag is set, the host does not copy-on-write-fragment
+the backing file into a new extent for guest writes. The price is that btrfs NOCOW also turns
+off host compression and host data checksumming for that file, and the ext4 file system inside
+has no compression of its own. The source measurement recorded for #1600
+imagehelper-root-ops-docs is one build-output tree that took 419 MB inside an image versus
+119 MB compressed, about 3.5 times as much host space. That ratio belongs to that tree, not to
+every slot — incompressible output gains little from compression either way — but it is the
+right order of magnitude to budget with for compressible build output. No setting trades
+NOCOW back for host compression on a per-slot image. The worktrees image below is the
+compressed alternative: its backing file is NOCOW too, but the btrfs file system inside it
+mounts with `compress=zstd:3`.
+
 Host-wide space is still finite. Watch it with `wrkslots image status`, which reports each image's
 host-allocated bytes, bytes used inside it, and inode count.
 
@@ -3814,7 +3831,7 @@ Nothing is written to host configuration; mounts are created and removed by wrks
 
 | Backend | Mechanism | Needs | Trade-off |
 |---|---|---|---|
-| `kernel` | `sudo -n mount -o loop,discard` | passwordless sudo | native speed |
+| `kernel` | the `imagehelper.py` root helper through `sudo -n` (loop device, ext4, `discard`; every operation is listed under "The root image helper" below) | passwordless sudo for the helper | native speed |
 | `fuse` | `fuse2fs` as the invoking user, in a transient user service | `/dev/fuse`, `fuse2fs` | no privilege; metadata-heavy work is about ten times slower |
 | `auto` (default) | `kernel` when `sudo -n true` works, else `fuse` | either | |
 
@@ -3961,17 +3978,123 @@ salvage or repair runs against its mount point: the row reports `image-not-mount
 `doctor` (a finding about that row only; commands naming other slots proceed with a warning), and
 commands naming the slot refuse with the reason.
 
-The root helper (`imagehelper.py`, run through `sudo -n`) names the image for every operation on
-an existing mount (`umount|trim|grow|rmdir-lost-found IMAGE MOUNT-POINT`) and checks with
-`LOOP_GET_STATUS64` that the mounted loop device is backed by exactly that user-owned file, by
-device and inode. A sudoers rule that pins the helper's exact arguments must be updated for that.
 The end-to-end check with a real private-namespace copy, `wrkslots/tests/e2e_foreign_namespace.sh`,
 needs passwordless sudo and unprivileged user namespaces.
 
-**A loop mount whose backing image was deleted.** If an image file is deleted while still
-loop-mounted (a teardown that removed the slot tree under a live mount, for example), the normal
-unmount cannot act: it verifies the image by device and inode, which no longer exist, and the
-loop device is stranded. Detach exactly that device with:
+### The root image helper: every operation, for a sudoers audit
+
+Kernel mode does not run `sudo mount`. For a per-slot image it runs one checking helper as root:
+
+```text
+<sudo> -n -- <real path of the running interpreter> -I <imagehelper.py> OPERATION ARGS...
+```
+
+`<imagehelper.py>` is that file in the resolved directory of the wrkslots package that is
+running; there is no setting that points wrkslots at a second copy. Read the warning on
+user-writable copies before writing any sudoers rule for it. In a coordinator box the same
+sudo command is reached through the user's systemd manager, so the mount lands in the host
+namespace. Image creation (`chattr`, truncation, `mkfs.ext4`), the truncation that starts a
+grow, and every FUSE mount run without privilege. This list is the per-slot kernel backend
+only. The worktrees image, root sandbox isolation and cgroup limits run their own direct
+`sudo -n` commands, so a grant for this helper does not enable them.
+
+The helper accepts exactly these six operations, with exactly these arguments. An unknown
+operation or the wrong number of arguments prints its usage and exits 2, and an option an
+operation does not list is refused:
+
+```text
+mount IMAGE MOUNT-POINT [--fresh]
+umount IMAGE MOUNT-POINT [--discard-stale-copies]
+rmdir-lost-found IMAGE MOUNT-POINT
+trim IMAGE MOUNT-POINT
+grow IMAGE MOUNT-POINT
+detach-orphan DEVICE IMAGE MOUNT-POINT
+```
+
+Every operation requires an effective uid of 0 and a non-zero `SUDO_UID`, as recorded by
+sudo, and takes that as the invoking user. It runs no shell. Its only child process in any
+operation is `resize2fs` in `grow`.
+
+**The existing-mount check** serves `umount`, `rmdir-lost-found`, `trim` and `grow`, so each of
+them names the image as well as the mount point. The mount point is opened once, without
+following a symbolic link (`O_NOFOLLOW`, as a directory), and its descriptor must show the
+root of a loop mount: loop major number, ext4 root inode 2. The image is opened without
+following a link and must be a regular file owned by `SUDO_UID`. Sysfs is asked only which
+`/dev` name the mounted device has. The identity check is the kernel's own
+`LOOP_GET_STATUS64` record for that device, which must name exactly the image file, by host
+device and inode, so the backing path sysfs renders is never trusted. The mount descriptor is
+held across the operation, except in `umount`, where an open descriptor would keep the mount
+busy. Where an operation refuses an image attached to two or more loop devices, it finds the
+attachments by reading `LOOP_GET_STATUS64` for every bound loop device in `/sys/block` and
+matching the same device and inode. A device that vanishes or is unbound during that scan is
+skipped, and a device it cannot inspect for any other reason refuses the operation.
+
+- **`mount IMAGE MOUNT-POINT [--fresh]`** attaches or reuses a loop device and mounts it. The
+  image is opened read-write without following a link, held across the mount, and must be a
+  singly linked regular file owned by the invoking user. The mount point is pinned by an
+  `O_PATH` descriptor opened without following a link, and must be an empty directory the
+  user owns, with nothing mounted on it: its device must be its parent's device, and it must
+  not be that parent. If one loop device already holds the image, the helper opens that
+  device read-write and re-checks `LOOP_GET_STATUS64` on the descriptor it will hold across
+  `mount(2)`. The device must still be backed by that image, with no offset, no size limit
+  and not read-only. Two or more devices refuse, and `--fresh` refuses while any device holds
+  the image. Otherwise it takes a free device from `/dev/loop-control` (up to eight tries
+  when a device is busy) and attaches the open image descriptor with `LOOP_CONFIGURE`, or
+  `LOOP_SET_FD` plus `LOOP_SET_STATUS64` when that ioctl is refused as invalid or unsupported,
+  with the autoclear flag either way. It then calls `mount(2)` on the device name and
+  `/proc/self/fd/<pinned mount point>`, as ext4, read-write, with `MS_NOSUID`, `MS_NODEV` and
+  `MS_NOATIME` and the ext4 option `discard`. Execution is allowed, because slots run the
+  programs they build. A failed mount detaches only a device this call attached, never a
+  reused one. After a successful mount the mount-point path must show that device, and the
+  helper prints `attached /dev/loopN` or `reused /dev/loopN`.
+- **`umount IMAGE MOUNT-POINT [--discard-stale-copies]`** runs the existing-mount check and
+  closes the mount descriptor, so it does not keep the mount busy. It refuses an image attached
+  to two or more loop devices, unless `--discard-stale-copies` records the caller's decision to discard
+  the stale copy (see the image attached twice, above), and checks by `lstat` that the
+  path still has the device and inode it checked, and calls `umount2` on that path with
+  `UMOUNT_NOFOLLOW` only. There is no lazy, forced or expired unmount in the helper, so a busy
+  mount refuses. Autoclear frees the loop device once nothing holds it.
+- **`rmdir-lost-found IMAGE MOUNT-POINT`** is the root fallback for the `lost+found` directory
+  `mkfs.ext4` leaves at a fresh image root, after wrkslots has tried to remove it as the user.
+  It runs the existing-mount check and makes one call, `rmdir("lost+found")` relative to the
+  pinned mount-root descriptor, so no path can redirect it and no other name can be removed. A
+  missing entry is a no-op. The helper does not check who owns the entry, and `rmdir` itself
+  refuses a non-empty directory or anything that is not a directory.
+- **`trim IMAGE MOUNT-POINT`** runs the existing-mount check with a read-only mount descriptor
+  and issues one `FITRIM` ioctl on that descriptor, from offset 0 over the whole file system
+  with a minimum length of 0. That returns blocks freed inside the image to the sparse host
+  file. Kernel mounts already discard online, so this is a backstop. Unlike `mount`, `umount`
+  and `grow`, neither `trim` nor `rmdir-lost-found` makes a double-attachment refusal.
+- **`grow IMAGE MOUNT-POINT`** grows a mounted image online. wrkslots first truncates the image
+  file to the larger ceiling as the user. The helper then runs the existing-mount check with a
+  read-only descriptor held across the operation, refuses an image attached to two or more loop
+  devices, issues `LOOP_SET_CAPACITY` on the mounted loop device so it picks up the larger
+  file, and runs `resize2fs /dev/loopN` with no other argument, under a 600-second timeout.
+  `resize2fs` is never taken from the caller's `PATH`: the helper takes the first executable
+  of that name in `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin` that is owned by root and writable
+  by neither group nor others, and refuses when there is none. The device name comes from the
+  mounted device's sysfs entry, never from an argument. The helper does not check that the
+  file grew, so `resize2fs` decides what a same-size device means, and it runs as root on a
+  file system the invoking user owns and could have written by hand.
+- **`detach-orphan DEVICE IMAGE MOUNT-POINT`** is the one operation that cannot run the
+  existing-mount check, because the image file was deleted while still loop-mounted and its
+  device and inode no longer exist. `DEVICE` must be `/dev/loop` followed by digits. The
+  backing file the kernel renders in `/sys/block/loopN/loop/backing_file` must end in
+  ` (deleted)` and otherwise be exactly `IMAGE`, as a string. That path, normalised, must end
+  in `slot-images/<type>/<slot>/slot.img` or `slot-images/<type>/<slot>/state.img`. An
+  `IMAGE.json` beside the image is read as root when one exists, and an unreadable or invalid
+  record refuses. A state image must be mounted at the `state` directory beside it. For a slot
+  image, a recorded `location` must be the mount point; with no record, or no location in it,
+  that part of the check has nothing to compare. Last, `/proc/self/mountinfo` must show that
+  device's major and minor numbers mounted at exactly `MOUNT-POINT`, with only an escaped space
+  decoded. Only then does it call
+  `umount2` on that path with `UMOUNT_NOFOLLOW`, refusing a busy mount rather than unmounting
+  lazily, and issue `LOOP_CLR_FD` on the device, where an already-autocleared device is
+  success. It prints the device, deleted image and mount point it acted on.
+
+**A loop mount whose backing image was deleted** is what `detach-orphan` exists for: a teardown
+that removed the slot tree under a live mount, for example, leaves the loop device stranded,
+because the normal unmount verifies an image that is gone. Detach exactly that device with:
 
 ```sh
 wrkslots image detach-orphan --device /dev/loop7 \
@@ -3979,14 +4102,65 @@ wrkslots image detach-orphan --device /dev/loop7 \
   --mount-point <slot location>
 ```
 
-For a state image, `--image .../state.img` takes `--mount-point <image directory>/state`. The
-helper (through the same `sudo -n` path) acts only when the kernel shows the device's backing
-file as deleted, that path is exactly `--image` under this registry's
-`slot-images/<type>/<slot>/` tree, and the device is mounted exactly at `--mount-point`; it
-refuses anything else, refuses a backing file that is not deleted (use the normal unmount),
-and refuses a busy mount rather than unmounting lazily. It prints the exact device, image
-path, and mount point it acted on. A sudoers rule pinning the helper's exact arguments must
-allow the `detach-orphan DEVICE IMAGE MOUNT-POINT` form.
+For a state image, `--image .../state.img` takes `--mount-point <image directory>/state`. A
+backing file that is not deleted refuses: use the normal unmount.
+
+**What the checks do not prove.** An auditor should price the grant on these limits, not on the
+slot layout wrkslots happens to call it with:
+
+- `mount`, `umount`, `rmdir-lost-found`, `trim` and `grow` have no registry or path allowlist.
+  Whoever holds the grant can call the helper directly, and can mount any singly linked ext4
+  image file they own on any empty directory they own, then trim or grow it while it is mounted.
+  `MS_NOSUID` and `MS_NODEV` contain the setuid programs and device nodes inside, and execution
+  stays allowed. The kernel still parses and writes a file system the user could have crafted
+  byte by byte, and `resize2fs` reads and writes it as root. That kernel and tool surface is the grant.
+- `detach-orphan` cannot prove ownership of a deleted file. It requires a non-zero `SUDO_UID`
+  and then never compares it with anything, and the `IMAGE.json` it reads is an ordinary
+  user-writable record, not root-owned evidence. The deleted backing string, the
+  `slot-images/<type>/<slot>/` shape and the mount table are the whole check, so it can detach
+  any mount on the host that meets that shape, including another user's stranded slot image.
+- Descriptors pin most of the work, with path-shaped ends. `mount` names the loop device by
+  its `/dev` path while holding it open, and checks the mount-point path afterwards. `umount`
+  and `detach-orphan` call `umount2` on a path, after the checks above and with
+  `UMOUNT_NOFOLLOW`, so a directory entry swapped between the last check and that call is not
+  descriptor-proven the way a pinned descriptor is.
+
+**A narrow sudoers rule, and when it is sound.** This grants the kernel slot-image backend and
+no other privileged command wrkslots runs. Replace the user and every path, and check the result
+with `visudo -c`:
+
+```text
+alice ALL=(root) NOPASSWD: /usr/bin/true "", /usr/bin/python3.12 -I /usr/local/lib/python3.12/site-packages/wrkslots/imagehelper.py *
+```
+
+- **A user-writable helper makes this rule passwordless root, not a narrow grant.** The helper
+  path is always the `imagehelper.py` in the running wrkslots package, with links resolved,
+  so a source checkout, a user virtual environment and a user site installation all name code
+  the granted user can edit and then run as root. Write this rule only for a root-owned
+  installation that wrkslots actually runs, where the helper, every directory above it, the
+  interpreter and the libraries and site directories it loads are writable by neither the
+  granted user nor any group they hold. `-I` isolates the interpreter from `PYTHONPATH`, the
+  user site directory and the script directory, and the helper imports only the standard
+  library. Do not add `SETENV`.
+- **Every path must match what wrkslots runs, exactly.** The interpreter is the real path of the
+  running interpreter, so a `/usr/bin/python3` link to `python3.12` is granted as `python3.12`.
+  The helper path has its links resolved too. `/usr/bin/true` stands for the path sudo resolves
+  the bare word `true` to on that host. An installation path holding a space or a sudoers
+  metacharacter (a comma, colon, equals sign, backslash or wildcard) does not fit this template
+  as written.
+- **The `true` entry is load-bearing.** Backend selection probes `sudo -n true`, not the helper,
+  so a helper-only grant leaves `kernel` refused and lets `auto` choose FUSE. The `""` grants
+  `true` with no arguments at all. Root sandbox isolation probes the same way, so it gets past
+  that check on this grant and is then denied at its own helper.
+- **The `*` is the helper's arguments, and it matches across whitespace**, as sudoers wildcards
+  in command arguments do. The interpreter, `-I` and the helper path before it are fixed, and
+  the helper refuses an operation or option outside the six above. Split the entry into one per
+  operation (`... imagehelper.py mount *`, and so on) to withhold `detach-orphan`, which only
+  the recovery command needs, or to make an upgrade that adds an operation ask for a new rule.
+  As written, `*` grants whatever operations the installed helper grows.
+- **Update the rule with the installation.** A new interpreter or a moved package no longer
+  matches. The `true` probe still succeeds, so `auto` selects the kernel backend and the helper
+  call is then denied by sudo, rather than anything falling back quietly.
 
 ### Converting an existing slot in place
 
@@ -4009,7 +4183,8 @@ image (the slot's private HOME layer).
 Instead of one image per slot, the opt-in `worktrees_image` section puts every slot of the project
 in one sparse btrfs image, one subvolume per slot, so slots can reflink and snapshot between each
 other and a per-slot qgroup limit (`slot_quota_bytes`) bounds each one. Mounting is kernel-only
-(`sudo -n mount -o loop`; btrfs has no unprivileged FUSE fallback). Every command remounts the
+(`sudo -n mount -o loop,compress=zstd:3,noatime`, run directly rather than through the per-slot
+root image helper above; btrfs has no unprivileged FUSE fallback). Every command remounts the
 image on load, and slot-writing commands refuse unless it is verifiably mounted, so a slot is never
 written onto the host file system underneath an empty mount point. Scope the section to the hosts
 that have the image with its `machines` list (see "Host-scoped sections").
@@ -4019,7 +4194,12 @@ Enabling takes three steps, in either order for the first two: create the image 
 before the section exists), add the `worktrees_image` section naming that file, then
 `wrkslots worktrees-image mount`. Until the image exists and is mounted, slot-writing commands
 refuse — including `create` — so run no slot command between enabling the section and mounting.
-The image file is created owner-only (0600): it holds every slot.
+The image file is created owner-only (0600): it holds every slot. Its create order is the
+NOCOW order above and, unlike a per-slot image, a failed `chattr +C` refuses the creation and
+removes the new file: a zero-byte file first, `chattr +C`, truncation to size, then
+`mkfs.btrfs`. NOCOW costs this image no compression overall, because the host file gives up
+host compression while the btrfs file system inside compresses with `compress=zstd:3`; the
+419 MB versus 119 MB measurement above is the per-slot ext4 cost.
 
 `mount_at` chooses the layout:
 
