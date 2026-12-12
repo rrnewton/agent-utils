@@ -495,3 +495,229 @@ def test_orphan_custody_dagrun_boxed(
     finally:
         _cleanup_orphan(tmp_path)
         _stop(proc)
+
+
+# One reaping pass, driven in a clean subprocess (#3002
+# orphan-reaper-latency). A subprocess because the scenario forks real
+# zombie children and becomes a subreaper: in the pytest process its
+# snapshot could see another case's children, and leader exclusion would
+# happily reap them. The cgroup reading is the one stubbed seam in the
+# dagrun arm (its predicate has its own case above; a test process cannot
+# put children in three step cgroups), and the peek is stubbed to the
+# leader, because which zombie ``waitid(WNOWAIT)`` reports first is the
+# kernel's choice, not a contract -- the regression is what a pass does
+# once the peek blocks. The snapshot, the zombies and every ``waitpid``
+# are real. Waiting is on observed ``/proc`` state, never a duration: the
+# deadlines only bound a failure, and no assertion reads a clock except
+# through deadlines the scenario sets itself.
+_REAPER_PASS_SCENARIO = """
+import importlib.util
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+edition, module_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("orphan_custody_scenario", module_path)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+
+def stat_of(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    tail = stat[stat.rfind(b") ") + 2:].split()
+    return tail[0].decode("ascii"), int(tail[1])
+
+
+def wait_until(predicate, what):
+    deadline = time.monotonic() + 60
+    while not predicate():
+        assert time.monotonic() < deadline, f"never observed: {what}"
+        time.sleep(0.005)
+
+
+def zombie_of(pid, parent):
+    return stat_of(pid) == ("Z", parent)
+
+
+def fork_exit(code):
+    pid = os.fork()
+    if pid == 0:
+        os._exit(code)
+    return pid
+
+
+def adopted_zombies(count):
+    # An intermediate leaves count exited children and then exits itself,
+    # so the zombies reparent to this subreaper exactly as a step's do.
+    report_r, report_w = os.pipe()
+    release_r, release_w = os.pipe()
+    intermediate = os.fork()
+    if intermediate == 0:
+        os.close(report_r)
+        os.close(release_w)
+        pids = [fork_exit(3) for _ in range(count)]
+        os.write(report_w, json.dumps(pids).encode("utf-8"))
+        os.close(report_w)
+        os.read(release_r, 1)
+        os._exit(0)
+    os.close(report_w)
+    os.close(release_r)
+    chunks = []
+    while True:
+        chunk = os.read(report_r, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(report_r)
+    pids = json.loads(b"".join(chunks))
+    wait_until(
+        lambda: all(zombie_of(pid, intermediate) for pid in pids),
+        "the intermediate's children as its zombies",
+    )
+    os.write(release_w, b"x")
+    os.close(release_w)
+    waited, _status = os.waitpid(intermediate, 0)
+    assert waited == intermediate
+    wait_until(
+        lambda: all(zombie_of(pid, os.getpid()) for pid in pids),
+        "the zombies reparented to the subreaper",
+    )
+    return intermediate, pids
+
+
+if edition == "dagrun":
+    module._set_child_subreaper(True)
+    custody = module._Custody()
+    custody.active = True
+    cgroups = {}
+    module._proc_cgroup_path = cgroups.get
+else:
+    module.set_child_subreaper(True)
+    custody = module.OrphanCustody()
+    cgroups = {}
+
+leader = fork_exit(7)
+second_leader = fork_exit(8)
+gone, adoptees = adopted_zombies(12)
+protected = {leader: 7, second_leader: 8}
+if edition == "dagrun":
+    helper = fork_exit(9)
+    unknown = fork_exit(10)
+    protected[helper] = 9
+    protected[unknown] = 10
+    custody.register_pending("step-a", Path("/sys/fs/cgroup/scope/step-a"))
+    custody.register_pending("step-b", Path("/sys/fs/cgroup/scope/step-b"))
+    custody.register_leader("step-a", leader)
+    custody.register_leader("step-b", second_leader)
+    cgroups[leader] = "/scope/step-a"
+    cgroups[second_leader] = "/scope/step-b"
+    cgroups[helper] = "/scope"
+    # unknown is absent: an unreadable cgroup is never an adoptee. gone
+    # keeps a step cgroup so the snapshot really reaches its waitpid.
+    cgroups[gone] = "/scope/step-a"
+    for index, pid in enumerate(adoptees):
+        cgroups[pid] = ("/scope/step-a", "/scope/step-a/nested", "/scope/step-b")[index % 3]
+else:
+    custody.register_leader(leader)
+    custody.register_leader(second_leader)
+wait_until(
+    lambda: all(zombie_of(pid, os.getpid()) for pid in protected),
+    "the protected children as zombies",
+)
+
+# The peek blocks on the leader, and the snapshot opens with a candidate
+# that is already gone: its ECHILD must not abandon the rest. One pass,
+# one scan, every adoptee -- the count is the regression, because a return
+# to one adoptee per scan would leave eleven zombies standing here.
+real_snapshot = custody._zombie_children
+custody._zombie_children = lambda: [gone, *real_snapshot()]
+custody._peek_exited_child = lambda: leader
+pass_started = time.monotonic()
+assert custody._reap_adoptees(), "the blocked pass reaped nothing"
+assert custody.proc_scans == 1, f"one pass took {custody.proc_scans} scans"
+assert custody._next_scan_at > pass_started, "the scan armed no pause"
+assert sorted(custody.reaped_adoptees) == sorted(adoptees), custody.reaped_adoptees
+assert all(stat_of(pid) is None for pid in adoptees), "adoptee zombies remain"
+assert all(zombie_of(pid, os.getpid()) for pid in protected), "a protected zombie was taken"
+del custody._zombie_children
+
+# No adoptees behind the lingering leader: passes inside the pause never
+# scan, and the first pass after it scans exactly once and finds nothing.
+custody._next_scan_at = time.monotonic() + 3600
+for _ in range(20):
+    assert not custody._reap_adoptees()
+assert custody.proc_scans == 1, f"paused passes scanned: {custody.proc_scans}"
+custody._next_scan_at = 0.0
+assert not custody._reap_adoptees()
+assert custody.proc_scans == 2, f"the due pass took {custody.proc_scans - 1} scans"
+assert all(zombie_of(pid, os.getpid()) for pid in protected)
+
+# The peek path is not paced: with the scan pause far in the future, one
+# pass drains every adoptee the peek yields and scans not at all.
+peeked = [fork_exit(3) for _ in range(3)]
+for pid in peeked:
+    cgroups[pid] = "/scope/step-a"
+wait_until(
+    lambda: all(zombie_of(pid, os.getpid()) for pid in peeked),
+    "the peek-path children as zombies",
+)
+custody._next_scan_at = time.monotonic() + 3600
+sequence = iter([*peeked, None])
+custody._peek_exited_child = lambda: next(sequence)
+assert custody._reap_adoptees()
+assert custody.proc_scans == 2, "the peek path scanned"
+assert all(stat_of(pid) is None for pid in peeked)
+
+# A peeked adoptee that is already gone ends the pass at once -- the peek
+# would only report that same zombie again -- and scans nothing.
+custody._peek_exited_child = lambda: peeked[0]
+assert not custody._reap_adoptees()
+assert custody.proc_scans == 2
+
+# Every protected status is still its own waiter's to take, intact.
+for pid, code in protected.items():
+    waited, status = os.waitpid(pid, 0)
+    assert waited == pid and os.WIFEXITED(status) and os.WEXITSTATUS(status) == code, pid
+print(json.dumps({"adoptees": len(adoptees), "protected": len(protected),
+                  "proc_scans": custody.proc_scans}))
+"""
+
+
+@pytest.mark.parametrize("edition", ["dagrun", "scripts"])
+def test_one_pass_reaps_every_adoptee_behind_a_leader_zombie(
+    tmp_path: Path, edition: str
+) -> None:
+    """#3002: one blocked pass is one ``/proc`` scan, however many adoptees.
+
+    The dagrun arm also leaves a helper (outside every step cgroup) and an
+    unknown-cgroup child in the snapshot; the scripts arm's protected
+    children are its registered leaders, leader exclusion being its whole
+    identification. In the scripts arm this is also the starvation case:
+    before the snapshot fallback, a leader zombie ahead of the adoptees
+    left all of them unreaped until the leader's waiter ran.
+    """
+    scenario = tmp_path / "reaper_pass_scenario.py"
+    scenario.write_text(_REAPER_PASS_SCENARIO, encoding="utf-8")
+    module_path = (
+        REPO_ROOT / "py/dagrun/orphan_custody.py"
+        if edition == "dagrun"
+        else SCRIPTS / "orphan_custody.py"
+    )
+    proc = subprocess.run(
+        [PY, str(scenario), edition, str(module_path)],
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert report["adoptees"] == 12
+    assert report["protected"] == (4 if edition == "dagrun" else 2)
+    assert report["proc_scans"] == 2

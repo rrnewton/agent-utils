@@ -21,6 +21,22 @@ same non-adoptee zombie at once until its real waiter reaps it, which would
 spin. Five milliseconds keeps zombie lifetimes short without adding load
 that could widen unrelated fork/exec races (#2792).
 
+One pass reaps every adoptee it can see (#3002 orphan-reaper-latency).
+``WNOWAIT`` reports one zombie and, while that zombie stays, reports it
+again, so peeking alone can neither enumerate nor skip past a leader zombie
+whose waiter is slow -- and with no way past it, this reaper used to leave
+every adoptee behind a leader zombie unreaped until that waiter ran, however
+long load descheduled it. A pass therefore drains the adoptees the peek
+yields -- reaping one is what lets the next peek move on -- and, when the
+peek blocks on a non-adoptee, takes one ``/proc`` snapshot and reaps every
+positively identified adoptee in it, exactly as dagrun's editions do.
+Reaping one adoptee per scan would cost a read of every process's ``stat``
+per adoptee, so under load a batch of adoptee zombies outlived the liveness
+probes waiting for them to be gone. Scans are also paced: the peek path
+stays at the poll cadence, but a pass that scanned does not scan again until
+a short pause has elapsed, so a lingering leader zombie with no adoptees
+behind it cannot keep a core reading ``/proc``.
+
 Usage::
 
     custody = OrphanCustody()
@@ -46,6 +62,14 @@ from pathlib import Path
 _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37
 _POLL_SECONDS = 0.005
+#: Pause after a ``/proc`` snapshot before the reaper may take another.
+#: Reading every process's ``stat`` is the one expensive step a pass can
+#: take; without the pause a leader zombie that lingers while its waiter
+#: is descheduled would be rescanned at the poll cadence. Only the scan is
+#: paced -- adoptees the peek itself yields are still reaped at once -- and
+#: the pause is short against the seconds a probe waits for a zombie to be
+#: gone, while freeing the core for the waiter that unblocks the peek.
+_PROC_SCAN_PAUSE_SECONDS = 0.05
 
 
 def custody_available() -> bool:
@@ -131,6 +155,16 @@ class OrphanCustody:
         self._leader_expected = False
         self.active = False
         self.reaped_adoptees: list[int] = []
+        #: ``/proc`` snapshots taken. Diagnostic, like ``reaped_adoptees``:
+        #: one blocked pass must cost one snapshot however many adoptees
+        #: it reaps, which is the #3002 regression test's whole assertion.
+        self.proc_scans = 0
+        # Serializes whole reaping passes, so a drain can never interleave
+        # between the reaper thread's snapshot and its waitpids and claim
+        # the same zombies. Registration never takes this lock, so a pass
+        # holding it can still read the registry.
+        self._reap_lock = threading.Lock()
+        self._next_scan_at = 0.0
 
     def start(self, *, expect_leader: bool = True) -> bool:
         """Become a subreaper and start the reaper thread. False when unavailable."""
@@ -191,34 +225,98 @@ class OrphanCustody:
             return None
         return None if info is None else int(info.si_pid)
 
-    def _reap_one_adoptee(self) -> bool:
-        """Reap one positively-identified adoptee; True when one was reaped."""
-        pid = self._peek_exited_child()
-        if pid is None or pid <= 0:
-            return False
-        if not self._is_adoptee(pid):
-            return False
+    def _reap_pid(self, pid: int) -> bool:
         try:
             reaped, _status = os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            return False
-        except InterruptedError:
+        except (ChildProcessError, InterruptedError):
             return False
         if reaped != pid:
             return False
         self.reaped_adoptees.append(pid)
         return True
 
+    def _reap_adoptees(self) -> bool:
+        """Reap every adoptee zombie one pass can see; True when any went.
+
+        The peek is drained first: ``WNOWAIT`` leaves the zombie it reports
+        in place and reports that same zombie again, so the only way past
+        one is to reap it, and a non-adoptee is never reaped. A leader
+        zombie ahead of adoptees therefore blocks the peek until its own
+        waiter runs, and must not starve them meanwhile: the pass then
+        takes one ``/proc`` snapshot -- at most one per pause interval --
+        and reaps every positively identified adoptee in it, never the
+        blocker or a registered leader. Adoptees that exit after the
+        snapshot are the next pass's work.
+
+        A snapshotted zombie's pid cannot be reused under the pass: the
+        zombie pins it until its parent reaps it, this process is that
+        parent, the only waiters for adoptees are these serialized passes,
+        and every other waiter waits for its own exact pid, which positive
+        identification excludes. ``waitpid`` is by exact pid regardless, so
+        a candidate already gone answers ``ECHILD`` and is skipped, never
+        a reason to abandon the rest of the snapshot. No start-time
+        recheck could do better: it would only shrink a window the pinned
+        zombie already closes.
+        """
+        with self._reap_lock:
+            reaped = False
+            while True:
+                pid = self._peek_exited_child()
+                if pid is None or pid <= 0:
+                    return reaped
+                if not self._is_adoptee(pid):
+                    break
+                if not self._reap_pid(pid):
+                    # Gone already, or interrupted: the peek would report
+                    # the same zombie again, so end the pass instead of
+                    # spinning on it. The caller's poll is the retry.
+                    return reaped
+                reaped = True
+            if time.monotonic() < self._next_scan_at:
+                return reaped
+            snapshot = self._zombie_children()
+            self._next_scan_at = time.monotonic() + _PROC_SCAN_PAUSE_SECONDS
+            return self._reap_from_snapshot(snapshot, blocker=pid) or reaped
+
+    def _reap_from_snapshot(self, candidates: list[int], *, blocker: int) -> bool:
+        """Reap every adoptee in one ``/proc`` snapshot, except its blocker."""
+        reaped = False
+        for candidate in candidates:
+            if candidate != blocker and self._is_adoptee(candidate):
+                reaped = self._reap_pid(candidate) or reaped
+        return reaped
+
+    def _zombie_children(self) -> list[int]:
+        self.proc_scans += 1
+        own_pid = os.getpid()
+        zombies: list[int] = []
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return zombies
+        for name in names:
+            if not name.isdecimal():
+                continue
+            pid = int(name)
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_bytes()
+            except OSError:
+                continue
+            tail = stat[stat.rfind(b") ") + 2 :].split()
+            if len(tail) >= 2 and tail[0] == b"Z" and tail[1] == str(own_pid).encode():
+                zombies.append(pid)
+        return zombies
+
     def _reap_loop(self) -> None:
         while not self._stop.is_set():
-            if not self._reap_one_adoptee():
+            if not self._reap_adoptees():
                 self._stop.wait(_POLL_SECONDS)
 
     def drain(self, timeout: float = 2.0) -> None:
         """Reap adoptees until none remain (bounded); leaders are never touched."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self._reap_one_adoptee():
+            if self._reap_adoptees():
                 continue
             if self._peek_exited_child() is None:
                 return
