@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-eden-systemctl-no-reload: pass --no-reload to systemctl --user disable in Eden removal'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-edenreload
@@ -48,3 +48,8 @@ Filed 2026-12-01 by mu-edenreload for coordb; the number is from coordb. Related
 Eden CLI reload behaviour: unknown. `eden --help` and `eden start --help` were read; neither mentions systemctl, the user manager, or any reload. Whether `eden clone` (which starts the per-slot daemon implicitly, per the `restart_slot_daemon` docstring in `py/wrkslots/eden.py`) or `eden start --if-not-running` internally asks the user manager to reload cannot be proven from help output, and the owner's rule forbids inspecting the Eden installation to find out. If a future reload is traced to the eden CLI itself, that is a new issue, not a guess folded into this one.
 
 Update 2026-12-01 ~2 PM ET: the afternoon user-manager reloads were the host's package-update timer (package scriptlets), not wrkslots. The no-implicit-reload rule stays in force regardless, so this fix is still required before Eden removals and creates resume.
+
+[spacecraft-preview] Closed after verification. Exact disable argv and
+failure hint carry `--no-reload`, and no implicit-reload verb in the
+sequence lacks it. Eden suite passed 143 tests under no-new-privs with
+the sudo guard on. Later wrkslots gate shards were green.
