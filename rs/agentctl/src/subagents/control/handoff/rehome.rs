@@ -3,7 +3,7 @@
 use super::*;
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
-    fn handoff_for_id(&self, id: &str) -> Result<Journal> {
+    pub(super) fn handoff_for_id(&self, id: &str) -> Result<Journal> {
         let journal = self
             .read_handoff()?
             .ok_or_else(|| fail("no coordinator handoff has been planned"))?;
@@ -175,8 +175,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 self.save_handoff(&journal)?;
             }
         }
-        let mut report = journal.report(Ok(()));
-        report["lane_routes_verified"] = json!(true);
-        Ok(report)
+        if journal.rehome_completed_at.is_none() {
+            journal.rehome_completed_at = Some(now_seconds());
+            self.save_handoff(&journal)?;
+        }
+        Ok(journal.report(Ok(())))
     }
 }

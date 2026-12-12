@@ -323,6 +323,11 @@ pub type AgentResult<T> = std::result::Result<T, AgentError>;
 
 /// Herdr operations required by the durable interactive-agent transport.
 pub trait AgentApi: Send + Sync {
+    /// Exact registered recipient bound to this managed delivery client, if any.
+    fn receipt_recipient(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// List every live pane.
     fn panes(&self) -> crate::error::Result<Vec<Pane>>;
     /// Read validated identity and readiness fields for one pane.
@@ -1669,6 +1674,21 @@ fn record_verified_submission(document: &mut Map<String, Value>, verified: bool)
         document.insert("verified_submission".to_owned(), Value::Bool(true));
     } else {
         document.remove("verified_submission");
+    }
+}
+
+fn record_managed_submission<A: AgentApi + ?Sized>(
+    document: &mut Map<String, Value>,
+    verified: bool,
+    client: &A,
+) {
+    record_verified_submission(document, verified);
+    document.remove("delivery_recipient");
+    if let Some((name, token)) = client.receipt_recipient().filter(|_| verified) {
+        document.insert(
+            "delivery_recipient".to_owned(),
+            json!({"agent": name, "token": token_marker(token)}),
+        );
     }
 }
 
@@ -3533,7 +3553,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     }
                                     let document = &mut documents[index];
                                     strip_paste_stamps(document);
-                                    record_verified_submission(document, verified);
+                                    record_managed_submission(document, verified, client);
                                     document.insert(
                                         "delivery_state".to_owned(),
                                         json!(if queued { "queued" } else { "processed" }),
@@ -4290,7 +4310,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         runtime.prompt_printed(&identifier);
                     }
                     strip_paste_stamps(&mut document);
-                    record_verified_submission(&mut document, verified);
+                    record_managed_submission(&mut document, verified, client);
                     // A `/goal` command typed raw is proved by the harness's answer, which the
                     // chat bridge quotes in its reply: see `crate::goal_command`. A raw slash
                     // command that is not goal-shaped keeps its answer as `slash_answer`
@@ -4832,6 +4852,7 @@ pub(crate) fn requeue_failed_id(
         "stranded_passes",
         "paste_label",
         "verified_submission",
+        "delivery_recipient",
         "transcript_proof",
         "typed_as",
         "inflight_at",

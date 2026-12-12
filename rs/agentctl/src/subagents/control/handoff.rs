@@ -4,6 +4,7 @@
 use super::*;
 
 mod rehome;
+mod routing;
 
 const SCHEMA: &str = "agentctl-coordinator-handoff/v1";
 
@@ -63,6 +64,10 @@ struct Journal {
     brief_receipt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     moves: Vec<LaneMove>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rehome_completed_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    route_receipts: Vec<routing::RouteReceipt>,
 }
 
 /// An intent retains the original edge in the immutable planned lane inventory.
@@ -100,8 +105,11 @@ impl Journal {
         json!({
             "schema": self.schema,
             "id": self.id,
-            "phase": if !self.moves.is_empty() { "rehome" } else if self.prepared.is_some() { "prepared" } else { "planned" },
+            "phase": if self.rehome_completed_at.is_some() || !self.moves.is_empty() { "rehome" } else if self.prepared.is_some() { "prepared" } else { "planned" },
             "brief_receipt": self.brief_receipt,
+            "rehome_completed_at": self.rehome_completed_at,
+            "lane_routes_verified": verified && self.rehome_completed_at.is_some(),
+            "route_receipts": self.route_receipts,
             "lane_moves": self.moves.iter().map(|intent| json!({
                 "lane": intent.lane, "applied": intent.applied
             })).collect::<Vec<_>>(),
@@ -118,7 +126,9 @@ impl Journal {
             "launch_purpose": self.purpose(),
             "routing_ready": false,
             "exit_ready": false,
-            "next": if self.prepared.is_some() {
+            "next": if self.rehome_completed_at.is_some() {
+                "Acknowledge a verified lane notice and explicitly addressed team receipt; designation, chat and exit remain gated"
+            } else if self.prepared.is_some() {
                 "Acknowledge the handoff brief and re-home lanes; chat routing and exit require separate proof"
             } else {
                 "Verify the profile is chat-disabled, start it with --no-edges and the launch purpose, then run coordinator handoff prepare"
@@ -437,6 +447,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             prepared: None,
             brief_receipt: None,
             moves: Vec::new(),
+            rehome_completed_at: None,
+            route_receipts: Vec::new(),
         };
         self.save_handoff(&journal)?;
         Ok(journal.report(Ok(())))

@@ -178,9 +178,31 @@ original direct edges. It preserves nested managers. Retry the same ID after int
 The journal records an intent before each write, and the retry accepts only the preserved
 original edge or the exact intended successor edge on the same lane generation. Once a move
 intent exists, preparation abort refuses even when the receipt for that move is missing.
-A successful re-home verifies the local registry manager routes. It leaves actual lane notices,
-team declarations, chat ownership, designation and exit gated. Keep the outgoing coordinator
-running. The independent legacy commands do not consult the journal.
+A successful re-home verifies the local registry manager routes. After a moved
+direct lane's normal child-done notice or an explicitly addressed team message
+is submitted to the successor, the successor can record that delivery:
+
+```sh
+agentctl --registry R coordinator handoff acknowledge-route HANDOFF_ID MESSAGE_ID
+```
+
+Use the queue ID from the actual notice or team message. The journal accepts one
+proof of each kind after the re-home boundary. It requires a proved successor
+caller and the verified submission's delivery-time generation and pane. Team
+evidence also requires the original queue target and reply route in its ledger.
+A duplicate acknowledgement is safe to repeat. If an older journal re-homed
+lanes before this command existed, retry `rehome` to record the boundary
+before collecting new receipts. If the old queue knows the same ID, or the
+successor only has a pending or uncertain submission, inspect both queues with
+`agentctl receipt`. Keep the original ID and queue state during reconciliation.
+
+The inter-team queue deliverer supports explicitly named targets. The registry
+route continues to target the outgoing designation until that designation
+changes, and existing ledger claims retain their original target. The
+acknowledgement does not change declarations, redirect existing claims or prove
+the successor can send as the team coordinator. Keep the outgoing coordinator
+running. Chat state, credential ownership, designation and exit require their
+own proof. The independent legacy commands do not consult the journal.
 
 ## Coordinator handover: retire a coordinator without losing team messages
 

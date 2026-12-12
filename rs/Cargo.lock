@@ -49,6 +49,7 @@ version = "0.2.0"
 dependencies = [
  "agent-harness",
  "agent-queue",
+ "agent-teams",
  "base64",
  "chat-subscription",
  "chat-subscription-plugin",

@@ -6975,6 +6975,10 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
 }
 
 impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
+    fn receipt_recipient(&self) -> Option<(&str, &str)> {
+        Some((&self.record.name, &self.record.token))
+    }
+
     fn withdraw_staged_prompt(
         &self,
         pane_id: &str,
