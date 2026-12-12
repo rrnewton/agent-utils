@@ -1458,15 +1458,7 @@ struct JournalCheckout {
 }
 
 fn listed_worktrees(repository: &Path) -> Result<BTreeSet<PathBuf>> {
-    let stdout =
-        crate::git_storage_state::git_run(repository, &["worktree", "list", "--porcelain"])?;
-    let mut paths = BTreeSet::new();
-    for line in stdout.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            paths.insert(PathBuf::from(path.trim()));
-        }
-    }
-    Ok(paths)
+    crate::git_storage_state::git_listed_worktrees(repository)
 }
 
 /// The present checkouts of one validated journal, inspected

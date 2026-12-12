@@ -51,6 +51,8 @@ const OPERATION_STATE_NAMES: [&str; 7] = [
 struct GitOutput {
     code: i32,
     stdout: String,
+    /// Stdout before the lossy decode, for byte-structural listings.
+    stdout_bytes: Vec<u8>,
     stderr: String,
 }
 
@@ -546,6 +548,7 @@ fn git_run_env(
     Ok(GitOutput {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stdout_bytes: output.stdout,
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
@@ -572,6 +575,33 @@ fn git_maybe(repo: &Path, args: &[&str], no_optional_locks: bool) -> Result<Stri
         args,
         git_run_paced_env(repo, args, false, None, None, no_optional_locks)?,
     )
+}
+
+/// One checked `-z` worktree listing through this module's own Git
+/// environment (alternate stores, optional locks), byte-structural
+/// (#2790): the same one process the line listing took.
+fn git_worktree_records(
+    repo: &Path,
+    no_optional_locks: bool,
+) -> Result<Vec<crate::git_storage_state::WorktreeRecord>> {
+    let args = ["worktree", "list", "--porcelain", "-z"];
+    let output = git_run_paced_env(repo, &args, false, None, None, no_optional_locks)?;
+    if output.code != 0 {
+        let detail = output.stderr.trim();
+        return Err(format!(
+            "Git refused in {}: git {}{}",
+            repo.display(),
+            args.join(" "),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ));
+    }
+    Ok(crate::git_storage_state::parse_worktree_list_z(
+        &output.stdout_bytes,
+    ))
 }
 
 fn git_checked(repo: &Path, args: &[&str], output: GitOutput) -> Result<String> {
@@ -924,16 +954,11 @@ fn verify_existing_worktree_maybe(
             repository.display()
         ));
     }
-    let listing = git_maybe(
-        repository,
-        &["worktree", "list", "--porcelain"],
-        no_optional_locks,
-    )?;
-    let listed = listing.lines().any(|line| {
-        line.strip_prefix("worktree ")
-            .map(|path| Path::new(path.trim()) == checkout)
-            .unwrap_or(false)
-    });
+    let listed = git_worktree_records(repository, no_optional_locks)?
+        .iter()
+        .any(|record| {
+            crate::git_storage_state::worktree_record_path(record).as_deref() == Some(checkout)
+        });
     if !listed {
         return Err(format!(
             "Git does not list {} as a worktree of {}",
@@ -2284,14 +2309,10 @@ pub(crate) struct AccountingEntry {
 }
 
 fn listed_worktrees(repository: &Path) -> Result<Vec<PathBuf>> {
-    let listing = git(repository, &["worktree", "list", "--porcelain"])?;
-    let mut paths = Vec::new();
-    for line in listing.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            paths.push(PathBuf::from(path.trim()));
-        }
-    }
-    Ok(paths)
+    Ok(git_worktree_records(repository, false)?
+        .iter()
+        .filter_map(crate::git_storage_state::worktree_record_path)
+        .collect())
 }
 
 fn is_ancestor(path: &Path, ancestor: &str, descendant: &str) -> Result<bool> {

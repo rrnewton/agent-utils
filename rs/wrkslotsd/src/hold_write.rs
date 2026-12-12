@@ -394,16 +394,10 @@ pub(crate) fn foreign_checkouts(
         }
     }
     for repository in &repositories {
-        let Ok(listing) =
-            crate::git_storage_state::git_run(repository, &["worktree", "list", "--porcelain"])
-        else {
+        let Ok(listing) = crate::git_storage_state::git_listed_worktrees(repository) else {
             continue;
         };
-        for line in listing.lines() {
-            let Some(raw) = line.strip_prefix("worktree ") else {
-                continue;
-            };
-            let registered = PathBuf::from(raw.trim());
+        for registered in listing {
             if !registered.starts_with(&slot_directory) {
                 continue;
             }

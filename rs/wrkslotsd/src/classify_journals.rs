@@ -434,14 +434,7 @@ fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
 }
 
 fn listed_worktrees(repo: &Path) -> Result<BTreeSet<PathBuf>> {
-    let out = git_text(repo, &["worktree", "list", "--porcelain"])?;
-    let mut set = BTreeSet::new();
-    for line in out.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            set.insert(PathBuf::from(path));
-        }
-    }
-    Ok(set)
+    crate::git_storage_state::git_listed_worktrees(repo)
 }
 
 fn expected_checkout(cfg: &Cfg, slot_path: &Path, name: &str) -> Result<(String, PathBuf)> {

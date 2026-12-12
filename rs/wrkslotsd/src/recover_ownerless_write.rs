@@ -444,10 +444,13 @@ pub(crate) fn recover_ownerless_agent_worktree(
             target.display()
         ));
     }
-    let listed = git(&repository, &["worktree", "list", "--porcelain"])?;
-    if !listed
-        .lines()
-        .any(|line| line == format!("worktree {}", target.display()))
+    let listed = git(&repository, &["worktree", "list", "--porcelain", "-z"])?;
+    if !crate::git_storage_state::parse_worktree_list_z(listed.as_bytes())
+        .iter()
+        .any(|record| {
+            crate::git_storage_state::worktree_record_path(record).as_deref()
+                == Some(target.as_path())
+        })
     {
         return Err(format!(
             "ownerless agent worktree is not registered by its source repository: {}",

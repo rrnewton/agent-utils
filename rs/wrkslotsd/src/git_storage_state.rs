@@ -141,17 +141,74 @@ fn git_common_directory(repository: &Path) -> Result<PathBuf> {
     Ok(common)
 }
 
-fn git_listed_worktrees(repository: &Path) -> Result<BTreeSet<PathBuf>> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let stdout = git_run_bytes(repository, &["worktree", "list", "--porcelain"])?;
-    let mut paths = BTreeSet::new();
-    for line in stdout.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if let Some(rest) = line.strip_prefix(b"worktree ") {
-            paths.insert(PathBuf::from(std::ffi::OsStr::from_bytes(rest)));
+/// One `git worktree list --porcelain -z` record: every field Git
+/// printed, its value as bytes, `None` for a field printed without
+/// one (`detached`, `bare`, a reasonless `locked`).
+pub(crate) type WorktreeRecord = BTreeMap<String, Option<Vec<u8>>>;
+
+/// Records of a `-z` worktree listing, byte-structural (#2790,
+/// Python `_parse_worktree_list_z`): NUL ends a field and an empty
+/// field ends a record, so a path holding a newline, a trailing
+/// carriage return, a Unicode line separator or non-UTF8 bytes stays
+/// itself, and `HEAD`, `branch`, `detached`, `bare`, `locked` and
+/// `prunable` keep the values Git printed, a reason's newlines
+/// included. Nothing is trimmed.
+pub(crate) fn parse_worktree_list_z(stdout: &[u8]) -> Vec<WorktreeRecord> {
+    let mut records = Vec::new();
+    let mut current = WorktreeRecord::new();
+    for field in stdout.split(|byte| *byte == 0) {
+        if field.is_empty() {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+            continue;
         }
+        let (key, value) = match field.iter().position(|byte| *byte == b' ') {
+            Some(at) => (&field[..at], Some(field[at + 1..].to_vec())),
+            None => (field, None),
+        };
+        current.insert(String::from_utf8_lossy(key).into_owned(), value);
     }
-    Ok(paths)
+    if !current.is_empty() {
+        records.push(current);
+    }
+    records
+}
+
+/// The path one listing record names, byte for byte.
+pub(crate) fn worktree_record_path(record: &WorktreeRecord) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    record
+        .get("worktree")
+        .and_then(Option::as_ref)
+        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+}
+
+/// One listing field as text, empty when absent or valueless: only
+/// for the fields Git prints as text (`HEAD`, `branch`, a reason),
+/// never for the path.
+pub(crate) fn worktree_record_text(record: &WorktreeRecord, key: &str) -> String {
+    record
+        .get(key)
+        .and_then(Option::as_ref)
+        .map(|value| String::from_utf8_lossy(value).into_owned())
+        .unwrap_or_default()
+}
+
+/// One `worktree list --porcelain -z` call's records (#2790): the
+/// same one Git process the line listing took.
+pub(crate) fn git_worktree_records(repository: &Path) -> Result<Vec<WorktreeRecord>> {
+    Ok(parse_worktree_list_z(&git_run_bytes(
+        repository,
+        &["worktree", "list", "--porcelain", "-z"],
+    )?))
+}
+
+pub(crate) fn git_listed_worktrees(repository: &Path) -> Result<BTreeSet<PathBuf>> {
+    Ok(git_worktree_records(repository)?
+        .iter()
+        .filter_map(worktree_record_path)
+        .collect())
 }
 
 fn git_worktree_identity(checkout: &Path) -> Result<(PathBuf, PathBuf, String)> {

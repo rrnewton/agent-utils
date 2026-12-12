@@ -174,12 +174,13 @@ fn verify_existing_worktree(repository: &Path, checkout: &Path) -> Result<String
             repository.display()
         ));
     }
-    let listing = git(repository, &["worktree", "list", "--porcelain"])?;
-    let listed = listing.lines().any(|line| {
-        line.strip_prefix("worktree ")
-            .map(|path| Path::new(path.trim()) == absolute.as_path())
-            .unwrap_or(false)
-    });
+    let listing = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let listed = crate::git_storage_state::parse_worktree_list_z(listing.as_bytes())
+        .iter()
+        .any(|record| {
+            crate::git_storage_state::worktree_record_path(record).as_deref()
+                == Some(absolute.as_path())
+        });
     if !listed {
         return Err(format!(
             "Git does not list {} as a worktree of {}",

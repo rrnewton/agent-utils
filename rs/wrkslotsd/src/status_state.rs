@@ -1066,19 +1066,37 @@ pub(crate) fn registration_path_state(path: Option<&Path>) -> &'static str {
     }
 }
 
-/// (branch, detached HEAD) of a nested worktree read from its links as
-/// files (Python `_nested_worktree_head`).
-fn nested_worktree_head(path: &Path) -> (Option<String>, Option<String>) {
+/// One nested worktree link's bytes, or `None` (#2790, Python
+/// `_read_nested_link`): `O_NONBLOCK` so a FIFO returns instead of
+/// hanging a status, `O_NOFOLLOW` so a symlink link is never
+/// followed, a regular file required of the open descriptor, and at
+/// most `limit + 1` bytes read, so an oversized file is headless
+/// rather than loaded or silently truncated.
+fn read_nested_link(path: &Path, limit: usize) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    const LIMIT: usize = 64 * 1024;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut raw = Vec::new();
-    let Ok(file) = std::fs::File::open(path.join(".git")) else {
+    file.take((limit + 1) as u64).read_to_end(&mut raw).ok()?;
+    (raw.len() <= limit).then_some(raw)
+}
+
+/// (branch, detached HEAD) of a nested worktree read from its links as
+/// files (Python `_nested_worktree_head`): any unreadable,
+/// non-regular, symlinked or oversized link is headless, never a hang.
+fn nested_worktree_head(path: &Path) -> (Option<String>, Option<String>) {
+    const LIMIT: usize = 64 * 1024;
+    let Some(raw) = read_nested_link(&path.join(".git"), LIMIT) else {
         return (None, None);
     };
-    if file.take((LIMIT + 1) as u64).read_to_end(&mut raw).is_err()
-        || raw.len() > LIMIT
-        || !raw.starts_with(b"gitdir: ")
-    {
+    if !raw.starts_with(b"gitdir: ") {
         return (None, None);
     }
     // The administrative path is bytes (#2790): a lossy decode loses
@@ -1100,13 +1118,9 @@ fn nested_worktree_head(path: &Path) -> (Option<String>, Option<String>) {
     if !admin.is_absolute() {
         admin = path.join(admin);
     }
-    let mut head_raw = Vec::new();
-    let Ok(head_file) = std::fs::File::open(admin.join("HEAD")) else {
+    let Some(head_raw) = read_nested_link(&admin.join("HEAD"), 4096) else {
         return (None, None);
     };
-    if head_file.take(4096).read_to_end(&mut head_raw).is_err() {
-        return (None, None);
-    }
     let head = String::from_utf8_lossy(&head_raw).trim().to_string();
     if let Some(reference) = head.strip_prefix("ref: ") {
         let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);

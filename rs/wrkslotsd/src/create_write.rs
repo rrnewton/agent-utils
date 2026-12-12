@@ -655,15 +655,15 @@ fn assert_target_clear(
         } else {
             cfg.root.join(&item.repository)
         };
-        let listing = git(&repo_cwd, &["worktree", "list", "--porcelain"])?;
-        for line in listing.lines() {
-            if let Some(path) = line.strip_prefix("worktree ") {
-                if Path::new(path.trim()) == target_abs.as_path() {
-                    return Err(format!(
-                        "create target {} is already a registered worktree",
-                        item.destination
-                    ));
-                }
+        let listing = git(&repo_cwd, &["worktree", "list", "--porcelain", "-z"])?;
+        for record in crate::git_storage_state::parse_worktree_list_z(listing.as_bytes()) {
+            if crate::git_storage_state::worktree_record_path(&record).as_deref()
+                == Some(target_abs.as_path())
+            {
+                return Err(format!(
+                    "create target {} is already a registered worktree",
+                    item.destination
+                ));
             }
         }
     }
@@ -1385,9 +1385,11 @@ fn create_slot_inner(
             ));
         }
         // Target-clear: branch not registered to another worktree.
-        let listed = git(&repository, &["worktree", "list", "--porcelain"])?;
-        for line in listed.lines() {
-            if line == format!("branch refs/heads/{branch}") {
+        let listed = git(&repository, &["worktree", "list", "--porcelain", "-z"])?;
+        for record in crate::git_storage_state::parse_worktree_list_z(listed.as_bytes()) {
+            if crate::git_storage_state::worktree_record_text(&record, "branch")
+                == format!("refs/heads/{branch}")
+            {
                 return Err(format!(
                     "branch {branch} is already checked out in another worktree"
                 ));

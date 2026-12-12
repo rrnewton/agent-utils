@@ -248,13 +248,22 @@ def test_storage_scan_git_calls_grow_per_checkout_not_per_finding(
         root = _registry(tmp_path / f"case-{slots}", slots)
         calls = {"n": 0}
         original_run = wrkslots_cli._GitVcs._run
+        original_bytes = wrkslots_cli._GitVcs._run_bytes
 
         def counting(repository: object, args: object, **kwargs: object) -> object:
             calls["n"] += 1
             return original_run(repository, args, **kwargs)  # type: ignore[arg-type]
 
+        def counting_bytes(repository: object, args: object, **kwargs: object) -> object:
+            # The worktree list is bytes at -z (#2790), still one process.
+            calls["n"] += 1
+            return original_bytes(repository, args, **kwargs)  # type: ignore[arg-type]
+
         monkeypatch.setattr(
             wrkslots_cli._GitVcs, "_run", staticmethod(counting)
+        )
+        monkeypatch.setattr(
+            wrkslots_cli._GitVcs, "_run_bytes", staticmethod(counting_bytes)
         )
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(

@@ -27221,6 +27221,43 @@ def _caller_rewrite_transport_url(checkout: Path, recorded_url: str) -> str:
     return expanded_url
 
 
+def _parse_worktree_list_z(
+    stdout: bytes, *, strict: bool = False
+) -> list[dict[str, str | None]]:
+    """Records of ``git worktree list --porcelain -z``, byte-structural (#2790).
+
+    NUL ends a field and an empty field ends a record, so a path holding a
+    newline, a trailing carriage return, a Unicode line separator or
+    non-UTF8 bytes (surrogateescape, as ``_GitVcs._run`` decodes) stays
+    itself, and ``HEAD``, ``branch``, ``detached``, ``bare``, ``locked`` and
+    ``prunable`` keep the values Git printed, a reason's newlines included.
+    A field Git prints without a value answers None. ``strict`` refuses a
+    record starting without its worktree path or repeating a field, as the
+    exact-registration reads always have.
+    """
+
+    records: list[dict[str, str | None]] = []
+    current: dict[str, str | None] = {}
+    for field in stdout.split(b"\0"):
+        if not field:
+            if current:
+                records.append(current)
+                current = {}
+            continue
+        raw_key, separator, raw_value = field.partition(b" ")
+        key = raw_key.decode("utf-8", "surrogateescape")
+        if strict and not current and key != "worktree":
+            raise Refusal("Git worktree inventory starts without a worktree path")
+        if strict and key in current:
+            raise Refusal(f"Git worktree inventory repeats field {key!r}")
+        current[key] = (
+            raw_value.decode("utf-8", "surrogateescape") if separator else None
+        )
+    if current:
+        records.append(current)
+    return records
+
+
 class _GitVcs:
     """The small Git boundary used by slot operations."""
 
@@ -27444,14 +27481,17 @@ class _GitVcs:
         *,
         input_bytes: bytes | None = None,
         env_overrides: Mapping[str, str] | None = None,
-        timeout_seconds: float,
-        timeout_refusal: str,
+        timeout_seconds: float | None = None,
+        timeout_refusal: str | None = None,
         config: Sequence[tuple[str, str]] = (),
     ) -> subprocess.CompletedProcess[bytes]:
         """Run Git as _run does, passing input and output as bytes, unchecked.
 
         Path names Git reports or reads are bytes, and need be neither UTF-8
-        nor free of carriage returns. The command is always bounded.
+        nor free of carriage returns. Text mode would also rewrite a lone
+        carriage return, so byte-structural listings come through here even
+        at ``-z`` (#2790). ``timeout_seconds`` bounds this one command when
+        given; otherwise the item budget alone applies, as for _run.
         ``config`` is as for _run.
         """
 
@@ -27459,10 +27499,13 @@ class _GitVcs:
         command, env, what = _GitVcs._invocation(
             repository, args, env_overrides, config=config
         )
+        _count_subprocess()
         seconds, expired = _GitVcs._bound(what, timeout_seconds, timeout_refusal)
-        if seconds is None:
-            raise StateError("a bytes Git command needs a bound")
         try:
+            if seconds is None:
+                return subprocess.run(
+                    command, capture_output=True, check=False, env=env, input=input_bytes
+                )
             return _run_bytes_within_item_budget(
                 command,
                 seconds=seconds,
@@ -27725,39 +27768,50 @@ class _GitVcs:
         )
         return self.head(destination)
 
+    def _worktree_listing(
+        self, repository: Path, *, env_overrides: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        """One unchecked ``worktree list --porcelain -z``, as bytes (#2790)."""
+
+        return self._run_bytes(
+            repository,
+            ["worktree", "list", "--porcelain", "-z"],
+            env_overrides=env_overrides,
+        )
+
+    def worktree_records(
+        self,
+        repository: Path,
+        *,
+        strict: bool = False,
+        env_overrides: Mapping[str, str] | None = None,
+    ) -> list[dict[str, str | None]]:
+        """One checked worktree listing's records, refusing as _run does (#2790)."""
+
+        result = self._worktree_listing(repository, env_overrides=env_overrides)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).decode(
+                "utf-8", "surrogateescape"
+            ).strip()
+            raise Refusal(
+                f"Git refused in {repository}: git worktree list --porcelain -z"
+                + (f": {detail}" if detail else "")
+            )
+        return _parse_worktree_list_z(result.stdout, strict=strict)
+
     def listed_worktrees(self, repository: Path) -> set[Path]:
-        result = self._run(repository, ["worktree", "list", "--porcelain"])
-        paths: set[Path] = set()
-        for line in result.stdout.splitlines():
-            if line.startswith("worktree "):
-                paths.add(Path(line.removeprefix("worktree ")).absolute())
-        return paths
+        return {
+            Path(path).absolute()
+            for record in self.worktree_records(repository)
+            if (path := record.get("worktree")) is not None
+        }
 
     def worktree_registration(
         self, repository: Path, checkout: Path
     ) -> tuple[str, str | None] | None:
         """Return the exact administrative HEAD and branch for one registered path."""
 
-        result = self._run(repository, ["worktree", "list", "--porcelain", "-z"])
-        fields = result.stdout.split("\x00")
-        if fields and fields[-1] == "":
-            fields.pop()
-        records: list[dict[str, str | None]] = []
-        current: dict[str, str | None] | None = None
-        for field in fields:
-            key, separator, value = field.partition(" ")
-            if key == "worktree":
-                if current is not None:
-                    records.append(current)
-                current = {"worktree": value}
-                continue
-            if current is None:
-                raise Refusal("Git worktree inventory starts without a worktree path")
-            if key in current:
-                raise Refusal(f"Git worktree inventory repeats field {key!r}")
-            current[key] = value if separator else None
-        if current is not None:
-            records.append(current)
+        records = self.worktree_records(repository, strict=True)
         target = checkout.absolute()
         matches = [
             record
@@ -31334,27 +31388,11 @@ class _GitVcs:
         A lock taken without ``--reason`` reads as ``(True, None)``.
         """
 
-        result = self._run(repository, ["worktree", "list", "--porcelain", "-z"])
-        fields = result.stdout.split("\x00")
-        if fields and fields[-1] == "":
-            fields.pop()
         target = checkout.absolute()
         found: dict[str, str | None] | None = None
-        current: dict[str, str | None] | None = None
-        for field in fields:
-            key, separator, value = field.partition(" ")
-            if key == "worktree":
-                if current is not None and Path(str(current.get("worktree"))).absolute() == target:
-                    found = current
-                current = {"worktree": value}
-                continue
-            if current is None:
-                raise Refusal("Git worktree inventory starts without a worktree path")
-            if key in current:
-                raise Refusal(f"Git worktree inventory repeats field {key!r}")
-            current[key] = value if separator else None
-        if current is not None and Path(str(current.get("worktree"))).absolute() == target:
-            found = current
+        for record in self.worktree_records(repository, strict=True):
+            if Path(str(record.get("worktree"))).absolute() == target:
+                found = record
         if found is None:
             return None
         if "locked" not in found:
@@ -37914,14 +37952,12 @@ def _ttl_rescue_layout(
     (Round-2 review: no rev-parse cross-check — with ``.git`` present
     it cannot disagree, and without it the listed-path check refuses.)
     """
-    listing = _GitVcs._run(
-        checkout_dir, ["worktree", "list", "--porcelain"], check=False,
-        env_overrides={"GIT_NO_LAZY_FETCH": "1"},
+    listing = _GitVcs()._worktree_listing(
+        checkout_dir, env_overrides={"GIT_NO_LAZY_FETCH": "1"}
     )
+    records = _parse_worktree_list_z(listing.stdout)
     worktrees = [
-        Path(line[len("worktree "):])
-        for line in listing.stdout.splitlines()
-        if line.startswith("worktree ")
+        Path(path) for record in records if (path := record.get("worktree")) is not None
     ]
     if listing.returncode != 0 or not worktrees:
         raise Refusal(
@@ -37931,12 +37967,10 @@ def _ttl_rescue_layout(
             "or removed. remedy: restore the checkout's Git metadata"
         )
     branch_of: dict[Path, str] = {}
-    current: Path | None = None
-    for line in listing.stdout.splitlines():
-        if line.startswith("worktree "):
-            current = Path(line[len("worktree "):])
-        elif current is not None and line.startswith("branch refs/heads/"):
-            branch_of[current] = line[len("branch refs/heads/"):]
+    for record in records:
+        path, branch = record.get("worktree"), record.get("branch")
+        if path is not None and branch is not None and branch.startswith("refs/heads/"):
+            branch_of[Path(path)] = branch[len("refs/heads/"):]
     own = [w for w in worktrees if w.resolve() == checkout_dir.resolve()]
     if len(own) != 1:
         raise Refusal(
@@ -54809,28 +54843,62 @@ def _registration_path_state(path: Path | None) -> str:
         return "other"
     return "present" if stat.S_ISDIR(mode) else "other"
 
+def _read_nested_link(path: Path, limit: int) -> bytes | None:
+    """One nested worktree link's bytes, or None (#2790).
+
+    The rename guard's discipline, without its refusals: ``O_NONBLOCK`` so
+    a FIFO returns instead of hanging a status, ``O_NOFOLLOW`` so a symlink
+    link is never followed, a regular file required of the open descriptor,
+    and at most ``limit + 1`` bytes read, so an oversized file is headless
+    rather than loaded or silently truncated into a branch it never named.
+    """
+
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    raw = b"".join(chunks)
+    return None if len(raw) > limit else raw
+
+
 def _nested_worktree_head(path: Path) -> tuple[str | None, str | None]:
     """(branch, detached HEAD) of a nested worktree, read from its links, or (None, None).
 
     Reads ``<path>/.git`` and the administrative directory's ``HEAD`` as
     files; no Git process runs, so a status over many nested worktrees
-    stays cheap. Any unreadable link answers (None, None).
+    stays cheap. Any unreadable, non-regular, symlinked or oversized link
+    answers (None, None) -- the row is headless, never a hang (#2790).
     """
 
-    try:
-        raw = (path / ".git").read_bytes()[: _GITDIR_FILE_LIMIT + 1]
-    except OSError:
-        return None, None
+    raw = _read_nested_link(path / ".git", _GITDIR_FILE_LIMIT)
     prefix = b"gitdir: "
-    if len(raw) > _GITDIR_FILE_LIMIT or not raw.startswith(prefix):
+    if raw is None or not raw.startswith(prefix):
         return None, None
     admin = Path(os.fsdecode(raw[len(prefix) :].strip()))
     if not admin.is_absolute():
         admin = path / admin
-    try:
-        head = (admin / "HEAD").read_bytes()[:4096].decode("utf-8", errors="replace").strip()
-    except OSError:
+    head_raw = _read_nested_link(admin / "HEAD", 4096)
+    if head_raw is None:
         return None, None
+    head = head_raw.decode("utf-8", errors="replace").strip()
     if head.startswith("ref: "):
         ref = head[len("ref: ") :]
         return ref.removeprefix("refs/heads/"), None
@@ -60856,8 +60924,8 @@ class _RebindGitVcs(_GitVcs):
         *,
         input_bytes: bytes | None = None,
         env_overrides: Mapping[str, str] | None = None,
-        timeout_seconds: float,
-        timeout_refusal: str,
+        timeout_seconds: float | None = None,
+        timeout_refusal: str | None = None,
         config: Sequence[tuple[str, str]] = (),
     ) -> subprocess.CompletedProcess[bytes]:
         return _GitVcs._run_bytes(
@@ -67189,29 +67257,19 @@ def _reap_stray_worktrees(args: argparse.Namespace, config: Config) -> int:
     fatal: Refusal | None = None
     for repository in sorted(repositories, key=str):
         try:
-            listed = vcs._run(
-                repository, ["worktree", "list", "--porcelain", "-z"], check=False
-            )
+            listed = vcs._worktree_listing(repository)
         except (Refusal, OSError, ValueError) as exc:
             fatal = Refusal(f"cannot list worktrees of {repository}: {exc}")
             break
         if listed.returncode != 0:
             fatal = Refusal(
-                f"cannot list worktrees of {repository}: {listed.stderr.strip()}"
+                f"cannot list worktrees of {repository}: {listed.stderr.decode('utf-8', 'surrogateescape').strip()}"
             )
             break
-        entries: list[dict[str, object]] = []
-        current: dict[str, object] = {}
-        for field in listed.stdout.split("\0"):
-            if not field:
-                if current:
-                    entries.append(current)
-                    current = {}
-                continue
-            key, _, value = field.partition(" ")
-            current[key] = value if value else True
-        if current:
-            entries.append(current)
+        entries: list[dict[str, object]] = [
+            {key: value if value else True for key, value in record.items()}
+            for record in _parse_worktree_list_z(listed.stdout)
+        ]
         for entry in sorted(entries, key=lambda item: str(item.get("worktree", ""))):
             process_entry(repository, entry)
     rows = planned if not args.apply else reaped
@@ -67369,25 +67427,15 @@ def _doctor_stray_worktrees(config: Config, extra: Sequence[str]) -> list[dict[s
         )
 
     for repository in sorted(repositories, key=str):
-        listed = vcs._run(
-            repository, ["worktree", "list", "--porcelain", "-z"], check=False
-        )
+        listed = vcs._worktree_listing(repository)
         if listed.returncode != 0:
             raise Refusal(
-                f"cannot list worktrees of {repository}: {listed.stderr.strip()}"
+                f"cannot list worktrees of {repository}: {listed.stderr.decode('utf-8', 'surrogateescape').strip()}"
             )
-        entries: list[dict[str, object]] = []
-        current: dict[str, object] = {}
-        for field in listed.stdout.split("\0"):
-            if not field:
-                if current:
-                    entries.append(current)
-                    current = {}
-                continue
-            key, _, value = field.partition(" ")
-            current[key] = value if value else True
-        if current:
-            entries.append(current)
+        entries: list[dict[str, object]] = [
+            {key: value if value else True for key, value in record.items()}
+            for record in _parse_worktree_list_z(listed.stdout)
+        ]
         for entry in entries:
             raw_path = entry.get("worktree")
             if not isinstance(raw_path, str) or entry.get("bare"):
@@ -102912,24 +102960,12 @@ def _ownerless_clone_object_types(
 def _ownerless_clone_worktrees(
     vcs: _GitVcs, git_dir: Path
 ) -> list[dict[str, str]]:
-    result = vcs._run(
-        git_dir,
-        ["worktree", "list", "--porcelain", "-z"],
-        env_overrides=_ownerless_clone_git_env(git_dir),
-    )
-    records: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for field in result.stdout.split("\0"):
-        if not field:
-            if current:
-                records.append(current)
-                current = {}
-            continue
-        name, _separator, value = field.partition(" ")
-        current[name] = value
-    if current:
-        records.append(current)
-    return records
+    return [
+        {key: value or "" for key, value in record.items()}
+        for record in vcs.worktree_records(
+            git_dir, env_overrides=_ownerless_clone_git_env(git_dir)
+        )
+    ]
 
 
 def _ownerless_clone_checkout_blockers(

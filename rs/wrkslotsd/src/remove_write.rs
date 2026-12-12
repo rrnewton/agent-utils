@@ -1698,18 +1698,17 @@ fn repair_registration(repository: &Path, checkout_path: &Path) -> Result<()> {
             return Err(format!("cannot repair linked-worktree gitdir: {error}"));
         }
     }
-    let listing = git(repository, &["worktree", "list", "--porcelain"])?;
+    let listing = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
     let absolute = checkout_path
         .canonicalize()
         .unwrap_or_else(|_| checkout_path.to_path_buf());
-    if !listing.lines().any(|line| {
-        line.strip_prefix("worktree ")
-            .map(|path| {
-                *path.trim() == *absolute.to_string_lossy()
-                    || Path::new(path.trim()) == checkout_path
-            })
-            .unwrap_or(false)
-    }) {
+    if !crate::git_storage_state::parse_worktree_list_z(listing.as_bytes())
+        .iter()
+        .any(|record| {
+            crate::git_storage_state::worktree_record_path(record)
+                .is_some_and(|path| path == absolute || path == checkout_path)
+        })
+    {
         return Err(format!(
             "Git did not repair worktree registration for {}",
             checkout_path.display()
@@ -4652,13 +4651,14 @@ fn checkout_registration_gone(repository: &Path, path: &Path) -> bool {
     if admin.exists() {
         return false;
     }
-    let Ok(listing) = git(repository, &["worktree", "list", "--porcelain"]) else {
+    let Ok(listing) = git(repository, &["worktree", "list", "--porcelain", "-z"]) else {
         return false;
     };
-    !listing
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree "))
-        .any(|listed| Path::new(listed) == path)
+    !crate::git_storage_state::parse_worktree_list_z(listing.as_bytes())
+        .iter()
+        .any(|record| {
+            crate::git_storage_state::worktree_record_path(record).as_deref() == Some(path)
+        })
 }
 
 fn reclaim_checkout(cfg: &Cfg, checkout: &Value, repository: &Path) -> Result<Value> {

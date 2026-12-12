@@ -20,7 +20,9 @@ use crate::active_state::{
 };
 use crate::batch_text::sort_keys;
 use crate::finish_write::stored_path;
-use crate::git_storage_state::git_run;
+use crate::git_storage_state::{
+    git_listed_worktrees, git_run, git_worktree_records, worktree_record_path, worktree_record_text,
+};
 use crate::global_state::discover_machines;
 
 type Result<T> = std::result::Result<T, String>;
@@ -94,55 +96,27 @@ fn path_forms(path: &Path) -> BTreeSet<PathBuf> {
 }
 
 fn listed_worktrees(repository: &Path) -> Result<Vec<PathBuf>> {
-    let listed = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
-    let mut paths = Vec::new();
-    for field in listed.split('\0') {
-        for line in field.lines() {
-            if let Some(value) = line.strip_prefix("worktree ") {
-                paths.push(norm_path(Path::new(value)));
-            }
-        }
-    }
-    Ok(paths)
+    Ok(git_listed_worktrees(repository)?
+        .iter()
+        .map(|path| norm_path(path))
+        .collect())
 }
 
 fn worktree_lock_state(
     repository: &Path,
     registered: &Path,
 ) -> Result<Option<(bool, Option<String>)>> {
-    let listed = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
     let target = norm_path(registered);
-    let mut current: Option<(PathBuf, bool, Option<String>)> = None;
-    for field in listed.split('\0') {
-        for line in field.lines() {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            match key {
-                "worktree" => {
-                    if let Some((path, locked, reason)) = current.take() {
-                        if path == target {
-                            return Ok(Some((locked, reason)));
-                        }
-                    }
-                    current = Some((norm_path(Path::new(value)), false, None));
-                }
-                "locked" => {
-                    if let Some((_, locked, reason)) = current.as_mut() {
-                        *locked = true;
-                        *reason = if value.is_empty() {
-                            None
-                        } else {
-                            Some(value.to_string())
-                        };
-                    }
-                }
-                _ => {}
+    for record in git_worktree_records(repository)? {
+        if worktree_record_path(&record).map(|path| norm_path(&path)) == Some(target.clone()) {
+            if !record.contains_key("locked") {
+                return Ok(Some((false, None)));
             }
+            let reason = worktree_record_text(&record, "locked");
+            return Ok(Some((true, (!reason.is_empty()).then_some(reason))));
         }
     }
-    match current {
-        Some((path, locked, reason)) if path == target => Ok(Some((locked, reason))),
-        _ => Ok(None),
-    }
+    Ok(None)
 }
 
 /// Python's `assert_ordinary_index`, as the removal routes run
@@ -606,37 +580,16 @@ pub(crate) fn reap_stray_worktrees(
     let mut stray: Vec<Value> = Vec::new();
     let mut retained: Vec<Value> = Vec::new();
     for repository in &repositories {
-        let listed = git(repository, &["worktree", "list", "--porcelain", "-z"])
+        let mut entries = git_worktree_records(repository)
             .map_err(|e| format!("cannot list worktrees of {}: {e}", repository.display()))?;
-        // git_run returns stdout text; -z fields separated by NUL.
-        let mut entries: Vec<std::collections::BTreeMap<String, String>> = Vec::new();
-        let mut current = std::collections::BTreeMap::new();
-        for field in listed.split('\0') {
-            // Records also split on blank lines encoded as empty fields.
-            if field.is_empty() {
-                if !current.is_empty() {
-                    entries.push(current);
-                    current = std::collections::BTreeMap::new();
-                }
-                continue;
-            }
-            for line in field.lines() {
-                let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-                current.insert(key.to_string(), value.to_string());
-            }
-        }
-        if !current.is_empty() {
-            entries.push(current);
-        }
-        entries.sort_by_key(|entry| entry.get("worktree").cloned().unwrap_or_default());
+        entries.sort_by_key(|entry| entry.get("worktree").cloned().flatten().unwrap_or_default());
         for entry in &entries {
-            let Some(raw_path) = entry.get("worktree") else {
+            let Some(path) = worktree_record_path(entry) else {
                 continue;
             };
             if entry.contains_key("bare") {
                 continue;
             }
-            let path = PathBuf::from(raw_path);
             if path == *repository {
                 continue;
             }
@@ -646,12 +599,12 @@ pub(crate) fn reap_stray_worktrees(
             {
                 continue;
             }
-            let head = entry.get("HEAD").cloned().unwrap_or_default();
+            let head = worktree_record_text(entry, "HEAD");
             let row = json!({
                 "repository": repository.to_string_lossy(),
                 "path": path.to_string_lossy(),
                 "head": head,
-                "branch": entry.get("branch").cloned().unwrap_or_default(),
+                "branch": worktree_record_text(entry, "branch"),
             });
             if let Some(found) = live_use(&path) {
                 retained.push(json!({
@@ -1040,50 +993,30 @@ pub(crate) fn doctor_stray_worktrees(
         }));
     };
     for repository in &repositories {
-        let listed = git(repository, &["worktree", "list", "--porcelain", "-z"])
+        let entries = git_worktree_records(repository)
             .map_err(|e| format!("cannot list worktrees of {}: {e}", repository.display()))?;
-        let mut entries: Vec<std::collections::BTreeMap<String, String>> = Vec::new();
-        let mut current = std::collections::BTreeMap::new();
-        for field in listed.split('\0') {
-            if field.is_empty() {
-                if !current.is_empty() {
-                    entries.push(current);
-                    current = std::collections::BTreeMap::new();
-                }
-                continue;
-            }
-            for line in field.lines() {
-                let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-                current.insert(key.to_string(), value.to_string());
-            }
-        }
-        if !current.is_empty() {
-            entries.push(current);
-        }
         for entry in &entries {
-            let Some(raw_path) = entry.get("worktree") else {
+            let Some(path) = worktree_record_path(entry) else {
                 continue;
             };
             if entry.contains_key("bare") {
                 continue;
             }
-            let path = PathBuf::from(raw_path);
             if path == *repository || owned.contains(&path) {
                 continue;
             }
             let enclosing = slot_dirs.iter().find(|(dir, _)| within(&path, dir));
-            let branch = entry
-                .get("branch")
-                .cloned()
-                .unwrap_or_default()
+            let branch = worktree_record_text(entry, "branch");
+            let branch = branch
                 .strip_prefix("refs/heads/")
                 .map(str::to_string)
-                .unwrap_or_else(|| entry.get("branch").cloned().unwrap_or_default());
+                .unwrap_or(branch);
+            let head = worktree_record_text(entry, "HEAD");
             add_row(
                 repository,
                 &path,
                 &branch,
-                entry.get("HEAD").map(String::as_str).unwrap_or_default(),
+                &head,
                 if enclosing.is_some() {
                     "nested-in-slot"
                 } else {

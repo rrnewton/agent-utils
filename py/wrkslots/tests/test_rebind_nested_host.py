@@ -884,3 +884,187 @@ def test_nested_counts_follow_the_records_validation_root(tmp_path: Path) -> Non
     assert held.returncode == 0, held.stderr
     assert "hold: 1 nested registrations (1 present, 0 absent)" in held.stderr
     assert str(impostor) not in held.stderr
+
+
+def _rust(*args: str) -> subprocess.CompletedProcess[str]:
+    from wrkslots.tests.rust_binary import rust_wrkslotsd
+
+    return subprocess.run(
+        [str(rust_wrkslotsd()), *args],
+        capture_output=True, text=True, check=False, timeout=900,
+        env={**os.environ, "WRKSLOTSD_FIXTURE_WRITER": "1"},
+    )
+
+
+def test_worktree_list_z_records_keep_every_field_and_byte() -> None:
+    """#2790 review: one ``-z`` record per tree, nothing line-shaped."""
+
+    sha = "a" * 40
+    stdout = b"\0".join(
+        [
+            b"worktree /repo", b"bare", b"",
+            b"worktree /s/lane\nx\r", f"HEAD {sha}".encode(),
+            b"branch refs/heads/lane/x", b"locked why\nnot", b"",
+            "worktree /s/lane\u2028sep\x85".encode() + b"\xff",
+            f"HEAD {sha}".encode(), b"detached",
+            b"prunable gitdir file points to non-existent location", b"", b"",
+        ]
+    )
+    assert wrkslots_cli._parse_worktree_list_z(stdout) == [
+        {"worktree": "/repo", "bare": None},
+        {
+            "worktree": "/s/lane\nx\r", "HEAD": sha,
+            "branch": "refs/heads/lane/x", "locked": "why\nnot",
+        },
+        {
+            "worktree": "/s/lane\u2028sep\x85\udcff", "HEAD": sha,
+            "detached": None,
+            "prunable": "gitdir file points to non-existent location",
+        },
+    ]
+    with pytest.raises(wrkslots_cli.Refusal, match="repeats field"):
+        wrkslots_cli._parse_worktree_list_z(
+            b"worktree /s\0HEAD a\0HEAD b\0\0", strict=True
+        )
+    with pytest.raises(wrkslots_cli.Refusal, match="without a worktree"):
+        wrkslots_cli._parse_worktree_list_z(b"HEAD a\0\0", strict=True)
+
+
+def test_newline_cr_and_separator_paths_are_rows_and_counts_in_both_editions(
+    tmp_path: Path,
+) -> None:
+    """#2790 review: the census listing is ``-z`` bytes, so a present tree
+    whose name holds a newline, ends in a carriage return, or holds the
+    separators ``str.splitlines`` splits at is a row (never absent), an
+    absent newline registration stays absent, and hold counts both."""
+
+    project, repository, trees = _live_host(tmp_path)
+    parent = trees["x"].parent
+    weird = {
+        "lane\nx": "lane/newline",
+        "lane-cr\r": "lane/cr",
+        "lane\u2028sep\x85\u2029": "lane/separators",
+        "lane\vy\fz": "lane/controls",
+    }
+    for name, branch in weird.items():
+        git(repository, "worktree", "add", "-q", "-b", branch, str(parent / name), "HEAD")
+    # A locked reason holding a newline forges no field of its own.
+    git(repository, "worktree", "lock", "--reason", "why\nnot", str(parent / "lane\nx"))
+    gone = parent / "gone\nx"
+    git(repository, "worktree", "add", "-q", "--detach", str(gone), "HEAD")
+    shutil.rmtree(gone)
+    expected = {str(parent / name): branch for name, branch in weird.items()}
+
+    def check_status(result: subprocess.CompletedProcess[str]) -> None:
+        status = _json(result)
+        (row,) = [item for item in _items(status, "active") if item["slot"] == "slot01"]
+        nested = cast(list[dict[str, object]], row["nested_worktrees"])
+        assert len(nested) == 7
+        assert {
+            str(item["path"]): item["branch"]
+            for item in nested if str(item["path"]) in expected
+        } == expected
+        assert all(item["depth"] == 1 for item in nested if str(item["path"]) in expected)
+        absent = [
+            item for item in _items(status, "registry_storage_inconsistencies")
+            if item["slot"] == "slot01"
+        ]
+        assert [item["kind"] for item in absent] == ["nested-registration-absent"] * 2
+        assert any(str(gone) in str(item["detail"]) for item in absent)
+
+    check_status(command(project, "status", "--format", "json"))
+    check_status(_rust("status-text", "--root", str(project), "--format", "json"))
+    for doctor in (
+        _json(command(project, "doctor", "--format", "json")),
+        _json(_rust("doctor-text", "--root", str(project), "--format", "json")),
+    ):
+        nested = cast(list[dict[str, object]], doctor["nested_worktrees"])
+        assert expected.items() <= {
+            str(item["path"]): item["branch"] for item in nested
+        }.items()
+        assert cast(dict[str, int], doctor["counts_by_kind"])[
+            "nested-registration-absent"
+        ] == 2
+    # The same census counts the hold in each edition; the second hold
+    # is the already-held answer, warned and counted before it returns.
+    for held in (
+        command(project, "hold", "slot01", "--reason", "shared host"),
+        _rust("hold", "slot01", "--reason", "shared host", "--root", str(project)),
+    ):
+        assert held.returncode == 0, held.stderr
+        assert "hold: 9 nested registrations (7 present, 2 absent)" in held.stderr
+        assert str(parent / "lane\nx") in held.stderr
+
+
+def test_fifo_oversized_and_symlink_nested_links_are_headless_in_both_editions(
+    tmp_path: Path,
+) -> None:
+    """#2790 review: status/doctor never hang on, follow, or load a nested
+    link. A FIFO ``.git`` or admin ``HEAD``, either link oversized (the
+    HEAD one naming a branch in its first bytes, so truncation would
+    show it), and either link a symlink to a valid file are all present
+    headless rows. The fake admins are the links' own targets: Git's
+    listing reads the real admin, so only the row's read is judged."""
+
+    project, repository, trees = _live_host(tmp_path)
+    parent = trees["x"].parent
+    names = [
+        "fifo-dotgit", "fifo-head", "big-dotgit", "big-head",
+        "link-dotgit", "link-head",
+    ]
+    lanes = {}
+    for name in names:
+        lanes[name] = parent / name
+        git(
+            repository, "worktree", "add", "-q", "-b", f"lane/{name}",
+            str(lanes[name]), "HEAD",
+        )
+
+    def fake_admin(name: str, head: bytes | None) -> Path:
+        admin = tmp_path / f"admin-{name}"
+        admin.mkdir()
+        if head is None:
+            os.mkfifo(admin / "HEAD")
+        else:
+            (admin / "HEAD").write_bytes(head)
+        (lanes[name] / ".git").write_bytes(b"gitdir: " + os.fsencode(admin) + b"\n")
+        return admin
+
+    (lanes["fifo-dotgit"] / ".git").unlink()
+    os.mkfifo(lanes["fifo-dotgit"] / ".git")
+    fake_admin("fifo-head", None)
+    admin = fake_admin("big-dotgit", b"ref: refs/heads/lane/big-dotgit\n")
+    (lanes["big-dotgit"] / ".git").write_bytes(
+        b"gitdir: " + os.fsencode(admin) + b"\n" + b" " * (64 * 1024)
+    )
+    fake_admin("big-head", b"ref: refs/heads/lane/big-head\n" + b" " * 4096)
+    admin = fake_admin("link-dotgit", b"ref: refs/heads/lane/link-dotgit\n")
+    target = tmp_path / "dotgit-target"
+    target.write_bytes(b"gitdir: " + os.fsencode(admin) + b"\n")
+    (lanes["link-dotgit"] / ".git").unlink()
+    (lanes["link-dotgit"] / ".git").symlink_to(target)
+    admin = tmp_path / "admin-link-head"
+    admin.mkdir()
+    head_target = tmp_path / "head-target"
+    head_target.write_bytes(b"ref: refs/heads/lane/link-head\n")
+    (admin / "HEAD").symlink_to(head_target)
+    (lanes["link-head"] / ".git").write_bytes(b"gitdir: " + os.fsencode(admin) + b"\n")
+
+    def check(nested: list[dict[str, object]]) -> None:
+        found = {str(item["path"]): item for item in nested}
+        for name in names:
+            row = found[str(lanes[name])]
+            assert (row["branch"], row["head"], row["depth"]) == (None, None, 1), name
+
+    for result in (
+        command(project, "status", "--format", "json"),
+        _rust("status-text", "--root", str(project), "--format", "json"),
+    ):
+        status = _json(result)
+        (row,) = [item for item in _items(status, "active") if item["slot"] == "slot01"]
+        check(cast(list[dict[str, object]], row["nested_worktrees"]))
+    for result in (
+        command(project, "doctor", "--format", "json"),
+        _rust("doctor-text", "--root", str(project), "--format", "json"),
+    ):
+        check(cast(list[dict[str, object]], _json(result)["nested_worktrees"]))
