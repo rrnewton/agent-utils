@@ -12814,6 +12814,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // Coordinator-lean (#2322) and command-guard (#2994) rendering, from
         // the named profile's settings, in one settings file.
         let (lean, guard) = self.settings_policy(options.profile.as_deref(), &cwd)?;
+        // The guard's own folder is the registered working directory
+        // (#2999/#3011), which a slot below may still move; keep where
+        // this render pointed it and the operator's own --settings, so
+        // the file can be rendered again for the slot. Lean renders no
+        // folder, so a lean-only launch needs neither.
+        let guard_render = guard
+            .as_ref()
+            .map(|_| (cwd.clone(), structured_arguments.clone()));
         if lean.is_some() || guard.is_some() {
             structured_arguments = self.rendered_settings_arguments(
                 &structured_arguments,
@@ -13044,6 +13052,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 (cwd, None)
             }
         };
+        // #3011: the slot is the registered working directory, so a
+        // guard rendered for the caller's folder renders again for it,
+        // from the operator's settings rather than the rendered file.
+        // The arguments keep the same --settings path in the same
+        // place, so a root relay line already built from them launches
+        // with the updated file.
+        if let Some((_, source)) = guard_render.filter(|(folder, _)| *folder != cwd) {
+            arguments = self.rendered_settings_arguments(
+                &arguments,
+                Some(&source),
+                lean.as_ref(),
+                guard.as_ref(),
+                agent_name,
+                &cwd,
+            )?;
+        }
         // Record the boxed form of the arguments, so status and revive replay
         // what actually ran (#1583: the box replaces the harness sandbox).
         if slot_isolation.as_deref() == Some("userns") {

@@ -512,3 +512,79 @@ fn configured_roots_render_into_the_hook_with_the_registered_own_folder() {
         .unwrap();
     assert_eq!(hooks(&settings), rendered);
 }
+
+#[test]
+fn a_slot_start_renders_the_slot_as_the_guards_own_folder() {
+    // #3011: a --slot start without --cwd renders settings before the
+    // slot is resolved, but the registered working directory (and so
+    // the guard's own folder, #2999) is the slot, not the caller's
+    // folder. The fake Herdr reports every pane at the fixture root,
+    // so the slot is there and the caller is a subfolder of it.
+    let fixture = Fixture::new().with_registry_name(".agentctl");
+    let caller = fixture.root.join("caller");
+    let project = fixture.root.join("project");
+    fs::create_dir_all(&caller).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let protected = fixture.root.parent().unwrap().display().to_string();
+    write_profiles(
+        &fixture,
+        &json!({"guarded": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions", "--settings",
+                     "{\"env\":{\"KEEP\":\"1\"}}"],
+            "command_guard": {"protected_roots": [protected]},
+        }}),
+    );
+    let executable = fake_wrkslots(&fixture.root, &fixture.root, "ok");
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &caller,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                profile: Some("guarded".to_owned()),
+                harness: "claude".to_owned(),
+                harness_args: vec![
+                    "--dangerously-skip-permissions".to_owned(),
+                    "--settings".to_owned(),
+                    "{\"env\":{\"KEEP\":\"1\"}}".to_owned(),
+                ],
+                slot: Some(SlotLaunch {
+                    slot: "s1".to_owned(),
+                    isolation: Some("cgroup".to_owned()),
+                    project: Some(project),
+                    executable: Some(executable),
+                    ..SlotLaunch::default()
+                }),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let manager = fixture.manager();
+    let record = manager.load("worker").unwrap();
+    assert_eq!(
+        record.cwd,
+        fs::canonicalize(&fixture.root)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    let settings = crate::command_guard::settings_path(&manager.registry, "worker");
+    assert_eq!(
+        settings_arguments(&record.arguments),
+        vec![&settings.display().to_string()]
+    );
+    let rendered: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        rendered["env"]["KEEP"], "1",
+        "the operator's settings merge"
+    );
+    let rendered = hooks(&settings);
+    assert_eq!(rendered.len(), 1);
+    assert!(
+        rendered[0].contains(&format!("'--own-folder' '{}'", record.cwd)),
+        "{}",
+        rendered[0]
+    );
+}
