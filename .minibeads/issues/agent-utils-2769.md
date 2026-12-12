@@ -1,6 +1,6 @@
 ---
 title: 'agent-teams-unparseable-possibly-submitted-requarantined: an unparseable post that may already be typed must never be quarantined for a replay'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -34,3 +34,5 @@ This is the same defect class that #2566 fixed on the raw unverified-post path (
 # Notes
 
 Found by the #2566 round-17 delta review (code reading); the defect is also present on the base this issue was filed from. agent-teams is Rust-only, so there is no Python edition of this change. The delivered-record already carries a `possibly_submitted` marker on the raw unverified path; reusing that same optional field needs no schema change, and older builds reading the record ignore fields they do not know, so a mixed-version pair stays safe. Priority 1 under the no-lossy-or-duplicating-transport rule.
+
+Verified on main 71bb71195: code landed in 50c0fc2c2; unparseable tests pass.
