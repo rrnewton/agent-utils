@@ -522,10 +522,11 @@ def _refuse_native_session_disagreement(record: AgentRecord) -> None:
     stale by an older writer is the same shape as other fields rewritten
     wrongly, so there is no majority heal. A live interactive record
     heals by repeating the explicit new-conversation rebind.
-    ``headless.session`` (#2731) is named the same way when it
-    dissents; an interactive revive never selects it, because a
-    wrapper record is refused by mode and adapter, and anchor does
-    not apply to it, so the remedy below qualifies the rebind."""
+    ``headless.session`` (#2731) is named the same way when this
+    check reads it; the named-record revive stops a wrapper before
+    choosing a conversation, without naming that session,
+    and anchor does not apply to it, so the remedy below qualifies
+    the rebind."""
     recorded = _recorded_session_selectors(record)
     if len({value for _field, value in recorded}) > 1:
         raise AgentDeliveryError(
@@ -580,14 +581,22 @@ def _sync_launch_spec_native_session(record: AgentRecord) -> None:
 
 def _headless_session(record: AgentRecord) -> str | None:
     """A real wrapper record's session (#2731): the harness-wrapper
-    adapter and its own schema, never a stray ``headless`` key."""
+    adapter and its own schema, never a stray ``headless`` key.
+    Validity is the Rust census's: every headless adapter and its
+    unknown-harness fallback accept only a hyphenated UUID (ASCII
+    hex, either case), so a string Rust ignores binds, disputes,
+    and applies nothing here either."""
     if record.adapter != "harness-wrapper":
         return None
     headless = record._unknown.get("headless")
     if not isinstance(headless, dict) or headless.get("schema") != "agentctl-headless/v1":
         return None
     session = headless.get("session")
-    return session if isinstance(session, str) and session and "\0" not in session else None
+    if not isinstance(session, str) or re.fullmatch(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", session) is None:
+        return None
+    return session
 
 
 def _clear_headless_session(record: AgentRecord) -> None:

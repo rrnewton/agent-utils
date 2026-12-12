@@ -39,12 +39,13 @@ Staffed 2026-12-03 with mu-ownerasks.
 archived back-fill commit for #2731
 agentctl-native-session-every-harness, reworked onto the landed
 #1603 agentctl-orphaned-harness census. One field-named census now
-counts a real wrapper's `headless.session` beside the top field,
-pair, resume, goal pin, and launch spec, in both editions.
-Selection stays #1603's: a goal pin is veto-only and an interactive
-revive never selects `headless.session`, though a sole or dissenting
-wrapper session is named by that field in the refusal. Stop and the
-explicit back-fill may fill the uniform field from a sole goal or
+counts a real wrapper's valid (hyphenated-UUID) `headless.session`
+beside the top field, pair, resume, goal pin, and launch spec, with
+the same validity in both editions. Selection stays #1603's: a goal
+pin is veto-only, and the named-record interactive revive stops a
+wrapper before choosing a conversation, without naming a sole or
+dissenting wrapper session. Stop and the explicit back-fill may
+fill the uniform field from a sole goal or
 wrapper session. `agentctl doctor --archived-native-sessions` is
 read-only by default, heads only, fingerprint only; one explicit
 apply batch writes appliable exactly-one rows under the identity

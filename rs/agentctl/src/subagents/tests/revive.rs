@@ -5215,6 +5215,41 @@ fn no_sessions(record: &mut AgentRecord) {
 }
 
 #[test]
+fn public_revive_stops_a_wrapper_without_naming_its_session() {
+    // #2731: the census names headless.session when a disagreement
+    // check reads it, but the named-record revive stops a wrapper
+    // by mode and adapter before disagreement, sole or dissenting,
+    // and its generic refusal names no session.
+    let x = "11111111-1111-1111-1111-111111111111";
+    for goal in [None, Some("22222222-2222-2222-2222-222222222222")] {
+        let (fixture, mut old) = recoverable("codex", true);
+        no_sessions(&mut old);
+        old.goal_session_id = goal.map(str::to_owned);
+        old.adapter = "harness-wrapper".to_owned();
+        old.mode = "headless".to_owned();
+        old.backend = "none".to_owned();
+        old.extra.insert(
+            "headless".to_owned(),
+            json!({"schema": "agentctl-headless/v1", "harness": "codex", "session": x}),
+        );
+        fixture.manager().save(&old).unwrap();
+        let refused = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("revive requires a local interactive"),
+            "goal={goal:?}: {refused}"
+        );
+        assert!(!refused.contains("headless.session"), "{refused}");
+        assert!(!refused.contains(x), "{refused}");
+        assert!(!journal_path(&fixture, &old).exists(), "goal={goal:?}");
+        assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+    }
+}
+
+#[test]
 fn revive_refuses_a_top_absent_session_the_launch_spec_contradicts() {
     // #1603 agentctl-orphaned-harness: with no top-level native
     // session, revive took the spec's id over every other form the

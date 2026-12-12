@@ -443,7 +443,7 @@ def _recorded_revive_session(record: AgentRecord) -> str | None:
     provider check ``_conversation`` makes when no spec session
     bypasses it. ``goal_session_id`` is veto-only and never selects,
     and neither does ``headless.session`` (#2731): this revive is
-    interactive, so a wrapper session only vetoes or dissents.
+    interactive, and its named-record entry stops a wrapper earlier.
     A new plan refuses a disagreement first; a pending journal's proof
     keeps revive's own spec preference for the choice already made.
     """

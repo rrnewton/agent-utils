@@ -888,8 +888,9 @@ impl AgentRecord {
     /// dissent an earlier build left is not healed here, because a
     /// genuine disagreement has the same shape, and repeating that
     /// rebind is the live repair. `headless.session` is named the
-    /// same way when it dissents; an interactive revive never selects
-    /// it, because a wrapper record is refused by mode and adapter.
+    /// same way when this check reads it; the named-record revive
+    /// stops a wrapper before choosing a conversation, without
+    /// naming that session.
     pub(super) fn session_disagreement(&self) -> Option<Vec<(&'static str, &str)>> {
         let recorded = self.recorded_session_selectors();
         let distinct: BTreeSet<&str> = recorded.iter().map(|(_, value)| *value).collect();

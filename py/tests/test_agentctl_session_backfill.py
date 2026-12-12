@@ -676,6 +676,19 @@ def test_headless_session_is_in_the_one_census_by_field(
     record.adapter, record.mode, record.backend = "harness-wrapper", "headless", "none"
     assert _recorded_session_selectors(record) == [("headless.session", _X)]
     assert _session_bindings(record) == [_X]
+    # The Rust census's validity, exactly: a hyphenated UUID in
+    # either case counts; anything else binds and disputes nothing.
+    headless = record._unknown["headless"]
+    assert isinstance(headless, dict)
+    upper = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+    headless["session"] = upper
+    assert _recorded_session_selectors(record) == [("headless.session", upper)]
+    for invalid in ("not-a-uuid", _X.replace("-", ""), "{" + _X + "}",
+                    "gggggggg-gggg-gggg-gggg-gggggggggggg", _X + "0", ""):
+        headless["session"] = invalid
+        assert _recorded_session_selectors(record) == [], invalid
+        assert _session_bindings(record) == [], invalid
+    headless["session"] = _X
     assert ManagedAgents._record_binds_session(record, "codex", _X)
     assert not ManagedAgents._record_binds_session(record, "claude", _X)
     record.goal_session_id = _Y
@@ -697,6 +710,32 @@ def test_headless_session_is_in_the_one_census_by_field(
     _clear_session_selectors_naming(record, "codex", _X)
     assert _recorded_session_selectors(record) == [
         ("native_session", _Z), ("goal_session_id", _Y)]
+
+
+def test_public_revive_stops_a_wrapper_without_naming_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2731: the census names headless.session when a disagreement
+    # check reads it, but the named-record revive itself stops a
+    # wrapper at load, sole or dissenting, and names no session.
+    from agentctl.errors import AgentDeliveryError
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    path = _null_recorded_session(manager)
+    document = json.loads(path.read_text())
+    document.update({"adapter": "harness-wrapper", "mode": "headless",
+                     "backend": "none",
+                     "headless": {"schema": "agentctl-headless/v1",
+                                  "harness": "codex", "session": _X}})
+    for goal in (None, _Y):
+        document["goal_session_id"] = goal
+        path.write_text(json.dumps(document))
+        with pytest.raises(AgentDeliveryError) as refused:
+            manager.revive("worker")
+        assert "unsupported runtime adapter" in str(refused.value)
+        assert "headless.session" not in str(refused.value)
+        assert _X not in str(refused.value)
 
 
 def test_v2_goal_binds_and_stays_readable(

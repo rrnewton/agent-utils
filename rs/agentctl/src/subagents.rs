@@ -23898,8 +23898,10 @@ its drain would also type, so it was not queued",
         // A sessionless ordinary stop claims a session (#2731), so it
         // holds the identity lock from before any pane lock through
         // archival, exactly as back-fill apply does: neither can claim
-        // a session the other just took. Exact-byte legacy recovery
-        // captures nothing and takes no new lock.
+        // a session the other just took. Archival is the end of that
+        // claim, so each ordinary path drops the lock before slot
+        // removal, whose subprocess may run for an hour. Exact-byte
+        // legacy recovery captures nothing and takes no new lock.
         let capture_lock = record.native_session.is_none()
             && !crate::unknown_harness::is_unknown(&record.harness)
             && !options.recover_legacy_adoption;
@@ -24030,6 +24032,7 @@ its drain would also type, so it was not queued",
                     if let Some((missing, detail)) = self.closed_foreign_target(&record) {
                         let result =
                             self.archive_closed_foreign(agent_name, record, missing, &detail)?;
+                        drop(identity_lock);
                         return self.remove_slot_after_retire(
                             agent_name,
                             slot_judgement,
@@ -24110,6 +24113,7 @@ its drain would also type, so it was not queued",
             if let Some(warning) = native_session_warning {
                 result["native_session_warning"] = json!(warning);
             }
+            drop(identity_lock);
             return self.remove_slot_after_retire(agent_name, slot_judgement, result, kept_slot);
         }
         let panes = self.client.panes()?;
@@ -24132,6 +24136,7 @@ its drain would also type, so it was not queued",
                 let pinned = self.pinned_agent_directory(agent_name)?;
                 let result =
                     self.retire_managed_dead_locked(&record, &pinned, options, recovery)?;
+                drop(identity_lock);
                 return self.remove_slot_after_retire(
                     &record.name,
                     slot_judgement,
@@ -24249,6 +24254,7 @@ its drain would also type, so it was not queued",
         if let Some(warning) = native_session_warning {
             stopped["native_session_warning"] = json!(warning);
         }
+        drop(identity_lock);
         self.remove_slot_after_retire(&record.name, slot_judgement, stopped, kept_slot)
     }
 }
@@ -33717,6 +33723,30 @@ fi
             [("headless.session", x)]
         );
         assert_eq!(record.recorded_session_values(), [x]);
+        // The validity Python mirrors, exactly: a hyphenated UUID
+        // in either case counts; anything else binds nothing.
+        let upper = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA";
+        record.extra.get_mut("headless").unwrap()["session"] = json!(upper);
+        assert_eq!(
+            record.recorded_session_selectors(),
+            [("headless.session", upper)]
+        );
+        for invalid in [
+            "not-a-uuid".to_owned(),
+            x.replace('-', ""),
+            format!("{{{x}}}"),
+            "gggggggg-gggg-gggg-gggg-gggggggggggg".to_owned(),
+            format!("{x}0"),
+            String::new(),
+        ] {
+            record.extra.get_mut("headless").unwrap()["session"] = json!(invalid);
+            assert!(
+                record.recorded_session_selectors().is_empty(),
+                "{invalid:?}"
+            );
+            assert!(record.recorded_session_values().is_empty(), "{invalid:?}");
+        }
+        record.extra.get_mut("headless").unwrap()["session"] = json!(x);
         assert!(super::ManagedAgents::<Fake>::record_binds_session(
             &record, "codex", x
         ));

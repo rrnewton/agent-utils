@@ -844,16 +844,18 @@ runners, and the exact-byte `retire-dead-native`,
 One field-named census governs all of it in both editions: the
 landed #1603 agentctl-orphaned-harness selectors (`native_session`,
 `session_value`, `resume`, `goal_session_id`, and
-`launch_spec.native_session`) plus a real wrapper's
-`headless.session`. Selection stays #1603's: `goal_session_id` is
+`launch_spec.native_session`) plus a real wrapper's valid
+(hyphenated-UUID) `headless.session`, the same validity in both
+editions. Selection stays #1603's: `goal_session_id` is
 veto-only, so no revive, restart, or refresh selects a goal-only
 session; a caller or argv selector contradicting any selector
 refuses an anchor, which carries a sole recorded copy only when no
-other evidence names one, and disagreeing fields refuse by field
-and id. An interactive revive never selects `headless.session`
-either, because a wrapper record is refused by mode and adapter; a
-sole or dissenting wrapper session is named by that field in the
-refusal. Stop and the explicit
+other evidence names one, and a disagreement check refuses by
+field and id. An interactive revive never selects
+`headless.session` either: the named-record path stops a wrapper
+before choosing a conversation (Python at load, Rust in preflight
+or by mode and adapter), without naming a sole or dissenting
+wrapper session. Stop and the explicit
 back-fill are the archive actions that may fill the uniform field
 from a sole goal (asserted) or wrapper (observed) session. An
 explicit new-conversation rebind histories every former id, moves an
