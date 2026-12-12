@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod rehome;
+
 const SCHEMA: &str = "agentctl-coordinator-handoff/v1";
 
 fn forbidden_chat_argument(argument: &str) -> bool {
@@ -57,6 +59,19 @@ struct Journal {
     lanes: Vec<Lane>,
     successor: Successor,
     prepared: Option<Generation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brief_receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moves: Vec<LaneMove>,
+}
+
+/// An intent retains the original edge in the immutable planned lane inventory.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LaneMove {
+    lane: String,
+    destination: Edge,
+    applied: bool,
 }
 
 impl Journal {
@@ -85,7 +100,11 @@ impl Journal {
         json!({
             "schema": self.schema,
             "id": self.id,
-            "phase": if self.prepared.is_some() { "prepared" } else { "planned" },
+            "phase": if !self.moves.is_empty() { "rehome" } else if self.prepared.is_some() { "prepared" } else { "planned" },
+            "brief_receipt": self.brief_receipt,
+            "lane_moves": self.moves.iter().map(|intent| json!({
+                "lane": intent.lane, "applied": intent.applied
+            })).collect::<Vec<_>>(),
             "verified": verified,
             "blocker": blocker,
             "planned_at": self.planned_at,
@@ -100,7 +119,7 @@ impl Journal {
             "routing_ready": false,
             "exit_ready": false,
             "next": if self.prepared.is_some() {
-                "Await a cutover adapter that can prove brief receipt, lane routing and chat ownership"
+                "Acknowledge the handoff brief and re-home lanes; chat routing and exit require separate proof"
             } else {
                 "Verify the profile is chat-disabled, start it with --no-edges and the launch purpose, then run coordinator handoff prepare"
             },
@@ -201,12 +220,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 continue;
             }
             let mut parents = manager_chain(&nodes, registry, &record.name);
-            if parents.iter().any(|parent| parent == successor) {
-                return Err(fail(format!(
-                    "successor already manages {:?}; cannot verify the original lane inventory",
-                    record.name
-                )));
-            }
             let parent = if parents.is_empty() {
                 outgoing.name.clone()
             } else {
@@ -268,7 +281,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     fn verify_handoff_inventory(&self, journal: &Journal) -> Result<()> {
-        let (designation, outgoing, lanes) = self.handoff_inventory(&journal.successor.name)?;
+        let (designation, outgoing, mut lanes) = self.handoff_inventory(&journal.successor.name)?;
         if designation.set_at != journal.designation_at
             || designation.token != journal.designation_token
             || outgoing != journal.outgoing
@@ -276,6 +289,28 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail(
                 "outgoing coordinator or designation generation changed",
             ));
+        }
+        for (actual, expected) in lanes.iter_mut().zip(&journal.lanes) {
+            if actual.generation.name != expected.generation.name {
+                break;
+            }
+            if let Some(intent) = journal
+                .moves
+                .iter()
+                .find(|intent| intent.lane == actual.generation.name)
+            {
+                if actual.generation.manager.as_ref() == Some(&intent.destination)
+                    && actual.parent == intent.destination.agent
+                {
+                    actual.generation.manager = expected.generation.manager.clone();
+                    actual.parent = expected.parent.clone();
+                } else if intent.applied {
+                    return Err(fail(format!(
+                        "applied handoff edge for {:?} changed",
+                        intent.lane
+                    )));
+                }
+            }
         }
         if lanes != journal.lanes {
             return Err(fail("lane inventory or a recorded lane generation changed"));
@@ -400,6 +435,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             lanes,
             successor,
             prepared: None,
+            brief_receipt: None,
+            moves: Vec::new(),
         };
         self.save_handoff(&journal)?;
         Ok(journal.report(Ok(())))
@@ -463,6 +500,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail(
                 "coordinator handoff ID does not match the active journal",
             ));
+        }
+        if active.is_some_and(|journal| !journal.moves.is_empty()) {
+            return Err(fail("lane re-home may already have changed an edge; rollback is not supported by preparation abort"));
         }
         fs::rename(directory.join("active.json"), &archive)
             .map_err(|error| fail(format!("cannot archive coordinator handoff: {error}")))?;

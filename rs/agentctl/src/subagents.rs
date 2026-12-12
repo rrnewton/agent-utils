@@ -8787,7 +8787,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         agent_name: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> Result<LifecycleLock> {
-        use agent_queue::registry::Location;
         name(agent_name)?;
         // The lifecycle lock belongs to the agent: locking by a kept old
         // name locks the renamed agent (#1777).
@@ -8800,6 +8799,17 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
             None => agent_name,
         };
+        self.lock_exact_with_runtime(agent_name, runtime)
+    }
+
+    /// Take the existing lifecycle lock without following a name alias.
+    fn lock_exact_with_runtime(
+        &self,
+        agent_name: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> Result<LifecycleLock> {
+        use agent_queue::registry::Location;
+        name(agent_name)?;
         agent::create_private_directory(&self.registry, "agent registry", true, true)?;
         agent::create_private_directory(
             &agent_queue::registry::locks_directory(&self.registry),

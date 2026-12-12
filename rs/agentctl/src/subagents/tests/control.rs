@@ -1,5 +1,5 @@
 use super::*;
-use crate::subagents::control::{harness_repo_origins, host_index_path};
+use crate::subagents::control::{harness_repo_origins, host_index_path, MANAGED_BY};
 use agent_queue::identity::{Ancestor, Ancestry};
 
 const FAKE_BOOT: &str = "22222222-3333-4444-5555-666666666666";
@@ -2171,22 +2171,7 @@ fn coordinator_handoff_reopens_and_verifies_the_planned_successor_and_lanes() {
     successor.set_purpose(plan["launch_purpose"].as_str());
     successor.arguments = vec!["--yolo".to_owned()];
     successor.user_args = Some(successor.arguments.clone());
-    let launch = crate::subagents::launch_spec::build(crate::subagents::launch_spec::SpecFields {
-        source: "start",
-        captured_at: successor.created_at,
-        harness: &successor.harness,
-        executable: None,
-        argv: &successor.arguments,
-        cwd: &successor.cwd,
-        profile: successor.profile.as_deref(),
-        environment_names: &[],
-        slot: None,
-        slot_project: None,
-        slot_isolation: None,
-        workspace_label: None,
-        native_session: None,
-    })
-    .unwrap();
+    let launch = handoff_start_spec(&successor);
     let mut unsafe_launch = launch.clone();
     unsafe_launch["argv"] = json!(["--yolo", "--channels=plugin:discord"]);
     successor.launch_spec = Some(unsafe_launch);
@@ -2333,4 +2318,181 @@ fn coordinator_handoff_rejects_stale_inventory_and_designation_without_mutation(
     );
     assert_eq!(manager.coordinator_handoff_status().unwrap(), fresh);
     assert_eq!(manager.coordinator_show().unwrap()["name"], "worker");
+}
+
+fn handoff_start_spec(record: &AgentRecord) -> Value {
+    crate::subagents::launch_spec::build(crate::subagents::launch_spec::SpecFields {
+        source: "start",
+        captured_at: record.created_at,
+        harness: &record.harness,
+        executable: None,
+        argv: &record.arguments,
+        cwd: &record.cwd,
+        profile: record.profile.as_deref(),
+        environment_names: &[],
+        slot: None,
+        slot_project: None,
+        slot_isolation: None,
+        workspace_label: None,
+        native_session: None,
+    })
+    .unwrap()
+}
+
+fn handoff_prepared_rehome(fixture: &Fixture) -> Value {
+    coordinator_handoff_profile(fixture);
+    for (name, pid) in [("old", 81), ("direct", 82), ("manager", 83), ("nested", 84)] {
+        coordinator_handoff_agent(fixture, name, pid);
+    }
+    let manager = fixture.manager();
+    manager.coordinator_set("old").unwrap();
+    manager
+        .manage("nested", ManageAction::By("manager".to_owned()))
+        .unwrap();
+    let plan = manager
+        .plan_coordinator_handoff("new", "operator", &fixture.root)
+        .unwrap();
+    coordinator_handoff_agent(fixture, "new", 85);
+    let mut record = manager.load("new").unwrap();
+    record.profile = Some("operator".to_owned());
+    record.arguments = vec!["--yolo".to_owned()];
+    record.user_args = Some(record.arguments.clone());
+    record.set_purpose(plan["launch_purpose"].as_str());
+    record.launch_spec = Some(handoff_start_spec(&record));
+    manager.save(&record).unwrap();
+    manager
+        .prepare_coordinator_handoff(plan["id"].as_str().unwrap())
+        .unwrap()
+}
+
+fn write_handoff_brief(fixture: &Fixture, journal_id: &str, token: &str, verified: bool) {
+    let queue = fixture.manager().queue("new").unwrap();
+    let processed = queue.join("processed");
+    agent::create_private_directory(&processed, "test receipt directory", true, false).unwrap();
+    agent::atomic_json(&processed.join("brief-1.json"), &json!({
+        "id": "brief-1", "text": format!("Handoff brief {journal_id}\nRestore operator context"),
+        "recipient_agent": "new", "recipient_token": agent::token_marker(token),
+        "verified_submission": verified,
+    })).unwrap();
+}
+
+#[test]
+fn coordinator_handoff_rehome_reconciles_each_interruption_without_changing_nested_edges() {
+    let fixture = Fixture::new();
+    let plan = handoff_prepared_rehome(&fixture);
+    let id = plan["id"].as_str().unwrap();
+    let manager = fixture.manager();
+    let nested = record(&fixture, "nested");
+    let successor = manager.load("new").unwrap();
+    assert!(manager.rehome_coordinator_handoff(id).is_err());
+    assert!(manager.load("direct").unwrap().edge(MANAGED_BY).is_none());
+
+    write_handoff_brief(&fixture, id, "wrong-generation", true);
+    let mut caller = fixture.manager();
+    caller.caller_ancestry = called_from(&[85]);
+    assert!(caller
+        .acknowledge_coordinator_handoff(id, "brief-1")
+        .is_err());
+    write_handoff_brief(&fixture, id, &successor.token, false);
+    assert!(caller
+        .acknowledge_coordinator_handoff(id, "brief-1")
+        .is_err());
+    write_handoff_brief(&fixture, "different-plan", &successor.token, true);
+    assert!(caller
+        .acknowledge_coordinator_handoff(id, "brief-1")
+        .is_err());
+    write_handoff_brief(&fixture, id, &successor.token, true);
+    assert!(manager
+        .acknowledge_coordinator_handoff(id, "brief-1")
+        .is_err());
+    caller
+        .acknowledge_coordinator_handoff(id, "brief-1")
+        .unwrap();
+
+    // Interrupt after the first intent, then after the second edge write.
+    // The absence of journal completion for either case is intentional.
+    let journal_path = registry(&fixture).join("coordinator-handoffs/active.json");
+    let mut journal = agent::read_private_json(&journal_path).unwrap();
+    let destination = json!({
+        "agent": "new", "token": successor.token,
+        "registry": canonical_registry(&fixture), "proof": "assigned",
+    });
+    journal["moves"] = json!([
+        {"lane": "direct", "destination": destination, "applied": false},
+        {"lane": "manager", "destination": destination, "applied": false},
+    ]);
+    agent::atomic_json(&journal_path, &journal).unwrap();
+    assert!(manager.abort_coordinator_handoff(id).is_err());
+    manager
+        .manage("manager", ManageAction::By("new".to_owned()))
+        .unwrap();
+    let already_moved = record(&fixture, "manager");
+
+    let restarted = fixture.manager();
+    restarted
+        .manage("direct", ManageAction::By("manager".to_owned()))
+        .unwrap();
+    let unrelated = record(&fixture, "direct");
+    assert!(restarted.rehome_coordinator_handoff(id).is_err());
+    assert_eq!(record(&fixture, "direct"), unrelated);
+    assert_eq!(record(&fixture, "manager"), already_moved);
+    restarted.manage("direct", ManageAction::Clear).unwrap();
+
+    let report = restarted.rehome_coordinator_handoff(id).unwrap();
+    assert_eq!(report["lane_routes_verified"], true);
+    assert_eq!(report["routing_ready"], false);
+    assert_eq!(report["exit_ready"], false);
+    assert_eq!(report["lane_moves"][0]["applied"], true);
+    assert_eq!(report["lane_moves"][1]["applied"], true);
+    assert_eq!(
+        restarted.manager_target("direct").unwrap(),
+        ("new".to_owned(), false)
+    );
+    assert_eq!(
+        restarted.manager_target("nested").unwrap(),
+        ("manager".to_owned(), false)
+    );
+    assert_eq!(record(&fixture, "nested"), nested);
+    assert_eq!(record(&fixture, "manager"), already_moved);
+    assert_eq!(restarted.coordinator_show().unwrap()["name"], "old");
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
+    assert_eq!(restarted.rehome_coordinator_handoff(id).unwrap(), report);
+    assert!(restarted.abort_coordinator_handoff(id).is_err());
+}
+
+#[test]
+fn coordinator_handoff_rehome_refuses_replaced_lane_and_changed_designation() {
+    let fixture = Fixture::new();
+    let plan = handoff_prepared_rehome(&fixture);
+    let id = plan["id"].as_str().unwrap();
+    let mut manager = fixture.manager();
+    let successor = manager.load("new").unwrap();
+    write_handoff_brief(&fixture, id, &successor.token, true);
+    manager.caller_ancestry = called_from(&[85]);
+    manager
+        .acknowledge_coordinator_handoff(id, "brief-1")
+        .unwrap();
+    let mut direct = manager.load("direct").unwrap();
+    direct.token = "direct-replacement".to_owned();
+    manager.save(&direct).unwrap();
+    let failure = manager.rehome_coordinator_handoff(id).unwrap_err();
+    assert!(
+        failure.to_string().contains("generation changed"),
+        "{failure}"
+    );
+    assert!(manager.load("manager").unwrap().edge(MANAGED_BY).is_none());
+
+    manager.coordinator_set("manager").unwrap();
+    let failure = manager.rehome_coordinator_handoff(id).unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("designation generation changed"),
+        "{failure}"
+    );
+    assert!(manager.load("direct").unwrap().edge(MANAGED_BY).is_none());
+    assert_eq!(
+        manager.abort_coordinator_handoff(id).unwrap()["phase"],
+        "aborted"
+    );
 }

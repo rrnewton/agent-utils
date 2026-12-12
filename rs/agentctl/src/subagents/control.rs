@@ -2922,7 +2922,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
-        if let Some(edge) = &edge {
+        let previous = record.edge(MANAGED_BY);
+        self.save_manager_edge(&mut record, edge.as_ref())?;
+        Ok(json!({
+            "name": record.name,
+            "token": record.token,
+            "managed_by": edge,
+            "previous": previous,
+        }))
+    }
+
+    /// Apply a manager edge while the caller holds the target lifecycle lock.
+    fn save_manager_edge(&self, record: &mut AgentRecord, edge: Option<&Edge>) -> Result<()> {
+        let agent_name = &record.name;
+        if let Some(edge) = edge {
             if edge.agent == record.name || record.answers_to(&edge.token) {
                 return Err(fail(format!("agent {agent_name:?} cannot manage itself")));
             }
@@ -2943,15 +2956,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 current = tree_parent(&nodes, Path::new(&registry), node);
             }
         }
-        let previous = record.edge(MANAGED_BY);
-        record.set_edge(MANAGED_BY, edge.as_ref());
-        self.save(&record)?;
-        Ok(json!({
-            "name": record.name,
-            "token": record.token,
-            "managed_by": edge,
-            "previous": previous,
-        }))
+        record.set_edge(MANAGED_BY, edge);
+        self.save(record)
     }
 
     /// Name the Herdr viewer tab of `agent_name`, or clear it (#1225
