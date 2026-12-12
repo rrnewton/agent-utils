@@ -17396,7 +17396,11 @@ def _heavy_memory_floor_bytes(mem_total: int) -> int | None:
     poll = number("poll_s", _MEMORY_FLOOR_POLL_S)
     if heavy_min is None or heavy_percent is None or light is None or poll is None:
         return None
-    return math.ceil(max(heavy_min * (1 << 30), heavy_percent / 100.0 * mem_total))
+    floor = max(heavy_min * (1 << 30), heavy_percent / 100.0 * mem_total)
+    # Clamp before the integer conversion: a valid finite value can
+    # scale to float infinity, and anything at or above MemTotal
+    # already means a zero budget.
+    return mem_total if floor >= mem_total else math.ceil(floor)
 
 
 def _warming_permit_count_for(
@@ -17575,13 +17579,23 @@ def _acquire_warming_permit(
     try:
         try:
             for fd in fds:
-                threading.Thread(
+                helper = threading.Thread(
                     target=wait_in_kernel,
                     args=(fd,),
                     name="wrkslots-warming-permit",
                     daemon=True,
-                ).start()
+                )
+                # Recorded before start(): CPython spawns the OS
+                # thread and only then waits for it, so an
+                # interruption inside start() can leave a live
+                # helper the cancellation must not close under.
+                # RuntimeError alone proves no thread spawned.
                 started.append(fd)
+                try:
+                    helper.start()
+                except RuntimeError:
+                    started.remove(fd)
+                    raise
         except RuntimeError as exc:
             # Thread pressure is exactly what a herd makes; it degrades
             # to cold like every other permit failure, never a crash.

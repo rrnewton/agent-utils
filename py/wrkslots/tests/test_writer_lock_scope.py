@@ -959,6 +959,14 @@ def test_warming_permits_read_the_shared_memory_floor(
     # A lowered floor does not loosen the host reserve.
     floor_file.write_text("heavy_min_gib = 0\nheavy_percent_of_total = 0\n")
     assert cli._warming_permit_count(control) == 10
+    # A valid extreme floor clamps to MemTotal instead of overflowing
+    # the float-to-bytes conversion: 1e308 is finite, but either key
+    # scaled to bytes is not, and anything at or above MemTotal
+    # already means a zero budget.
+    for extreme in ("heavy_min_gib = 1e308\n", "heavy_percent_of_total = 1e308\n"):
+        floor_file.write_text(extreme)
+        assert cli._heavy_memory_floor_bytes(256 * gib) == 256 * gib, extreme
+        assert cli._warming_permit_count(control) == 1, extreme
 
     # Present but malformed fails closed to one permit, never the
     # defaults and never a refused command -- every key is judged,
@@ -1046,6 +1054,81 @@ def test_warming_helper_failure_and_interruption_cancel_the_wait(
             _drop_permit(item)
         _wait_permit_free(permits / "permit-00.lock")
         _wait_permit_free(permits / "permit-01.lock")
+
+
+def test_warming_interruption_during_helper_startup_keeps_its_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A helper is recorded before ``start()``, not after it (#2835).
+
+    CPython spawns the OS thread and only then waits for it inside
+    ``start()``, so an interruption there leaves a live helper that a
+    post-``start()`` record never names -- and the cancellation would
+    close its descriptor under it, for its ``flock`` to land on a
+    closed or reused number. A ``RuntimeError`` is the one startup
+    outcome that proves no thread spawned, so only it unrecords.
+    """
+
+    for mode in ("interrupted-start", "failed-start"):
+        control = tmp_path / mode
+        control.mkdir()
+        monkeypatch.setattr(cli, "_warming_permit_count", lambda _control: 2)
+        held = [_hold_permit(control, 0), _hold_permit(control, 1)]
+        permits = control / cli._WRITER_WARMING_PERMIT_DIRECTORY
+        attempts: list[int] = []
+        threads: list[threading.Thread] = []
+        entered = threading.Event()
+        gate = threading.Event()
+        real_flock = fcntl.flock
+
+        def flock(fd: int, operation: int) -> None:
+            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+                attempts.append(fd)
+            elif operation == fcntl.LOCK_EX:
+                # Hold the spawned helper just short of its kernel
+                # wait until the interruption has been judged.
+                entered.set()
+                gate.wait(60)
+            real_flock(fd, operation)
+
+        class _Thread(threading.Thread):
+            def start(self) -> None:
+                threads.append(self)
+                if mode == "failed-start":
+                    raise RuntimeError("can't start new thread")
+                super().start()
+                assert entered.wait(60)
+                raise KeyboardInterrupt
+
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(threading, "Thread", _Thread)
+                patched.setattr(fcntl, "flock", flock)
+                if mode == "interrupted-start":
+                    with pytest.raises(KeyboardInterrupt):
+                        cli._acquire_warming_permit(control, 60.0)
+                else:
+                    fd, failure = cli._acquire_warming_permit(control, 60.0)
+                    assert fd is None
+                    assert failure is not None and "helper thread" in failure
+            # Checked before anything else can reuse a number.
+            assert len(attempts) == 2
+            if mode == "interrupted-start":
+                os.fstat(attempts[0])  # the live helper's, still open
+                with pytest.raises(OSError):
+                    os.fstat(attempts[1])  # never started, closed
+            else:
+                for attempt in attempts:
+                    with pytest.raises(OSError):
+                        os.fstat(attempt)
+        finally:
+            for item in held:
+                _drop_permit(item)
+            gate.set()
+        if mode == "interrupted-start":
+            threads[0].join(60)
+            assert not threads[0].is_alive()
+            _wait_permit_free(permits / "permit-00.lock")
 
 
 def test_warming_never_waits_inside_a_configuration_lock(
