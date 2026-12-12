@@ -3249,6 +3249,14 @@ pub const PROBE_LOCK_WAIT_RETRY_SECS: u64 = 5;
 /// host) plus a margin (#1193 census route).
 pub const PROBE_PACED_RETRY_SECS: u64 = 11;
 
+/// Where a donor retains its latest failed probe's output tail
+/// (#1286), replaced on every failed re-probe and removed on a pass.
+const LAST_PROBE_FAILURE_FILE: &str = "last-probe-failure.log";
+
+/// Bytes of a failed probe's output retained (#1286): the tail, where
+/// the cause sits, never unbounded probe output.
+const LAST_PROBE_FAILURE_BYTES: usize = 4096;
+
 /// The probe back-off after a pause whose current delay is `delay`: doubled,
 /// capped at ten minutes.
 fn doubled_probe_delay(delay: std::time::Duration) -> std::time::Duration {
@@ -3363,11 +3371,37 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 impl Worker<'_> {
+    /// Retain a failed probe's output tail (#1286): replaced whole on
+    /// every failure, logged, and kept beside the donor's work, so a
+    /// faulted donor's current cause stays visible instead of being
+    /// deleted with the probe's temporary output.
+    fn retain_probe_failure(&self, output: &str) {
+        let text = if output.trim().is_empty() {
+            "probe failed with no output"
+        } else {
+            output.trim_end()
+        };
+        let mut start = text.len().saturating_sub(LAST_PROBE_FAILURE_BYTES);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let tail = &text[start..];
+        let path = self.options.work.join(LAST_PROBE_FAILURE_FILE);
+        let _ = write_private(&path, format!("{tail}\n").as_bytes());
+        eprintln!(
+            "merge-queue donor {}: probe failed; latest failure in {}: {tail}",
+            self.options.name,
+            path.display()
+        );
+    }
+
     /// Probe the validator after a host-scope refusal: `MQ_PROBE=1`, admission checks
     /// only; exit 0 means ready. A non-`command` validator is probed by claiming again
     /// after the back-off (the queue re-faults it if it still refuses host-wide).
     fn probe_host_validator(&self, cfg: &crate::state::ValidatorConfig) -> bool {
         if cfg.kind != "command" || cfg.run.trim().is_empty() {
+            // A pass by construction clears any retained failure (#1286).
+            let _ = std::fs::remove_file(self.options.work.join(LAST_PROBE_FAILURE_FILE));
             return true;
         }
         // A probe that fails only on the validator's entry lock wait
@@ -3380,6 +3414,7 @@ impl Worker<'_> {
         for attempt in 1..=PROBE_LOCK_WAIT_ATTEMPTS {
             let (passed, output) = self.probe_once(cfg);
             if passed {
+                let _ = std::fs::remove_file(self.options.work.join(LAST_PROBE_FAILURE_FILE));
                 return true;
             }
             let lock_wait = output.contains(ENTRY_LOCK_WAIT_MARKER);
@@ -3389,6 +3424,7 @@ impl Worker<'_> {
             // probe returns above.
             let paced = crate::validate::gh_paced_refusal(&output);
             if attempt == PROBE_LOCK_WAIT_ATTEMPTS || !(lock_wait || paced) {
+                self.retain_probe_failure(&output);
                 return false;
             }
             let (cause, delay) = if paced {
@@ -5251,6 +5287,53 @@ mod unit {
             run,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_failed_probe_retains_only_its_latest_bounded_failure() {
+        // #1286: the current cause stays visible after the temporary
+        // probe output is deleted; a re-probe replaces it bounded, an
+        // empty failure is named, and a pass clears it.
+        let work = temp("probe-failure-output");
+        let (options, route) = probe_worker(&work);
+        let worker = Worker {
+            options: &options,
+            route: &route,
+            host: "h1".to_owned(),
+            slots: Mutex::new(vec![0]),
+            host_pause: Mutex::new(None),
+            probe_passed: AtomicBool::new(false),
+            next_host_delay: Mutex::new(std::time::Duration::from_secs(60)),
+            last_validator: Mutex::new(None),
+            next_fault_probe: Mutex::new(std::time::Instant::now()),
+            fault_probe_current: Mutex::new(std::time::Duration::from_secs(60)),
+            paced_refusals: Mutex::new(0),
+        };
+        let retained = work.join(LAST_PROBE_FAILURE_FILE);
+        assert!(!worker.probe_host_validator(&probe_cfg("echo first-cause; exit 1".to_owned())));
+        assert_eq!(std::fs::read_to_string(&retained).unwrap(), "first-cause\n");
+        assert!(!worker.probe_host_validator(&probe_cfg(
+            "head -c 20000 /dev/zero | tr '\\0' x; echo newest-cause; exit 1".to_owned()
+        )));
+        let text = std::fs::read_to_string(&retained).unwrap();
+        assert!(text.len() <= LAST_PROBE_FAILURE_BYTES + 1, "{}", text.len());
+        assert!(
+            text.ends_with("newest-cause\n") && !text.contains("first"),
+            "{text}"
+        );
+        assert!(!worker.probe_host_validator(&probe_cfg("exit 1".to_owned())));
+        assert_eq!(
+            std::fs::read_to_string(&retained).unwrap(),
+            "probe failed with no output\n"
+        );
+        assert!(worker.probe_host_validator(&probe_cfg("exit 0".to_owned())));
+        assert!(!retained.exists(), "a pass clears the retained failure");
+        assert!(!worker.probe_host_validator(&probe_cfg("echo again; exit 1".to_owned())));
+        assert!(retained.exists());
+        let mut other = probe_cfg(String::new());
+        other.kind = "builtin".to_owned();
+        assert!(worker.probe_host_validator(&other));
+        assert!(!retained.exists(), "a non-command pass clears it too");
     }
 
     #[test]

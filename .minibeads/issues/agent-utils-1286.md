@@ -1,6 +1,6 @@
 ---
 title: 'donor-probe-output: a faulted donor discards the probe failure text'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-11-11T11:00:00.000000000+00:00
@@ -24,3 +24,5 @@ In `rs/merge-queue/src/donor.rs`: retain the last probe failure text after a fai
 # Notes
 
 Reported 2026-11-11. Issue-only for now. Item 3 of the donor-jobs-cap findings relayed to this lane.
+
+[spacecraft-preview] Closed. A final failed probe logs and retains its 4096-byte output tail in the donor work directory's last-probe-failure.log, replaced whole on every failure, named when empty, and removed on a pass. Focused probe tests, format and clippy pass; the full gate is coordinator-sequenced.

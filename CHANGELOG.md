@@ -31,6 +31,9 @@ Older changes are in the git history. If your team went down, start with the
 **vibe-talk**
 - Summaries can run on a Muse harness process (`backend = "muse_exec"`): one isolated, tool-free `muse exec` call per summary through the public launcher, which owns the gateway agent identity, with per-kind fallback chains and the loud health banner (#2964).
 
+**merge-queue**
+- A faulted donor retains and logs its latest failed probe's bounded output tail in `last-probe-failure.log`, replaced on every re-probe and cleared on a pass (#1286 donor-probe-output).
+
 **docs**
 - The owner vibe-talk backlog staffing proposal, [`ai_docs/reports/research/2026-12-09-owner-ui-staffing-proposal.md`](ai_docs/reports/research/2026-12-09-owner-ui-staffing-proposal.md), reads the audited 82 rows against their landed commits and proposes lane queues, a close pass, and the owner decisions that unblock the rest (task `owner-ui-backlog-plan`; no tracking issue filed).
 
