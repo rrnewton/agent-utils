@@ -1,6 +1,6 @@
 ---
 title: 'existing-tab-adoption: make discovery and post-adoption guarantees unambiguous'
-status: open
+status: closed
 priority: 2
 issue_type: task
 external_ref: gh-123
@@ -25,3 +25,5 @@ Put the read-only discovery sequence (pane list/get, workspace get; workspace ID
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #123 existing-tab-adoption (https://github.com/rrnewton/agent-utils/issues/123) during Request 098 triage. Non-goals from that audit remain: no auto-adoption by cwd/title, no rename/takeover, no relaxed identity assertions. Adjacent closed work (#928 native-session-collision, #916/#948 session capture) does not cover the post-adoption submission gap.
+
+Verified on main: code landed in 3472b42dc; Rust adoption 106 and Python adoption 181 tests pass.
