@@ -1943,6 +1943,15 @@ def _acquire_flock(descriptor: int) -> bool:
     return True
 
 
+def _lock_deadline_error(purpose: str) -> AgentDeliveryError:
+    return AgentDeliveryError(
+        f"send gave up at its deadline waiting to lock {purpose}; "
+        "the queued item (if any) is intact and was not duplicated: "
+        "check it with `agentctl status` for this agent, or retire "
+        "it with `agentctl queue retire` / `agentctl cancel`"
+    )
+
+
 def _acquire_flock_bounded(descriptor: int, *, deadline: float | None,
                            sleep: Callable[[float], None],
                            monotonic: Callable[[], float],
@@ -1968,12 +1977,7 @@ def _acquire_flock_bounded(descriptor: int, *, deadline: float | None,
             break
         except BlockingIOError:
             if monotonic() >= deadline:
-                raise AgentDeliveryError(
-                    f"send gave up at its deadline waiting to lock {purpose}; "
-                    "the queued item (if any) is intact and was not duplicated: "
-                    "check it with `agentctl status` for this agent, or retire "
-                    "it with `agentctl queue retire` / `agentctl cancel`"
-                ) from None
+                raise _lock_deadline_error(purpose) from None
             sleep(0.01)
     with _HELD_FLOCKS_GUARD:
         _HELD_FLOCKS[key] = _HELD_FLOCKS.get(key, 0) + 1
@@ -2210,6 +2214,32 @@ def _lock_target_within(name: str, purpose: str, seconds: float) -> _TargetLock:
                         f"{purpose} for {name} is held by another sender"
                     ) from None
                 time.sleep(0.05)
+
+    return _lock_target(name, purpose, wait)
+
+
+def _lock_target_bounded(
+    name: str, purpose: str, *, deadline: float | None,
+    sleep: Callable[[float], None], monotonic: Callable[[], float],
+) -> _TargetLock:
+    """Lock one target like ``_lock_target``, giving up at `deadline`.
+
+    With no deadline the wait is the kernel's blocking flock, as in
+    :func:`_acquire_flock_bounded`.  A retake after a yield must not
+    outlive a drain's deadline while holding queue delivery (#2640).
+    """
+    if deadline is None:
+        return _lock_target(name, purpose)
+
+    def wait(descriptor: int, _path: str) -> None:
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if monotonic() >= deadline:
+                    raise _lock_deadline_error(purpose) from None
+                sleep(0.01)
 
     return _lock_target(name, purpose, wait)
 
@@ -4071,9 +4101,11 @@ def drain(
 ) -> QueueResult:
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
-    With `deadline` (seconds from the call), every wait — the queue
-    lock, readiness — ends by then (#2036); a prompt already being typed is
-    typed to its end first, never cut mid-typing (#2874).
+    With `deadline` (seconds from the call), the queue-lock, readiness
+    and pane-retake waits before typing end by then (#2036, #2640); the
+    first pane lock holds no queue lock and is not bounded by it.  A prompt
+    already being typed is typed to its end first, never cut mid-typing
+    (#2874), and its commit is not abandoned at the deadline.
 
     With ``deliver_while_working``, a Claude Code pane that is working is also typed into and
     Claude Code queues the prompt; one it never accepts is taken back out and stays pending.
@@ -4164,7 +4196,10 @@ def _drain(
         order (rename, move, repair, revive), and with no deadline a
         wait here would be permanent, as the post-typing wait always
         was.  Only the exact pane is retaken, never a fresh resolution
-        that could lock a different pane than the one typed into.
+        that could lock a different pane than the one typed into.  A
+        bounded retake bounds both waits by the drain's deadline, so
+        it never holds delivery past that deadline waiting for the
+        pane; the post-typing commit is unbounded instead.
         """
         nonlocal target_lock
         if delivery_outer:
@@ -4179,7 +4214,11 @@ def _drain(
         target_lock.close()
         target_lock = None
         _take_delivery(bounded=bounded)
-        target_lock = _lock_target(locked_pane_id, "host-wide target lock")
+        target_lock = _lock_target_bounded(
+            locked_pane_id, "host-wide target lock",
+            deadline=deadline_end if bounded else None,
+            sleep=sleep, monotonic=monotonic,
+        )
         return True
 
     try:
@@ -4259,7 +4298,9 @@ def _drain(
                 allow_followups = not str(document.get("text", "")).lstrip().startswith("/")
                 # The readiness budget the waits below have not spent yet.
                 # Lock waits are not readiness, so they never eat it; the
-                # drain's own deadline still ends every wait (#2640).
+                # deadline still caps readiness and bounds the delivery
+                # and pane-retake waits (#2640).  The first pane lock,
+                # taken with no delivery held, has no deadline.
                 ready_remaining = ready_timeout
                 info: AgentPaneInfo | None = None
                 readiness_error: AgentDeliveryError | HerdrUnavailable | None = None
@@ -4328,6 +4369,16 @@ def _drain(
                     # or moved while this drain waited only in memory must
                     # never be recreated in inbox/ as pending.
                     if not os.path.exists(path):
+                        break
+                    # A tombstone or cancelled copy can land while the
+                    # pane is yielded and leave the inbox item behind,
+                    # because cancellation cannot take delivery then
+                    # (#2640).  Set it aside, never write it back as
+                    # pending or count a blocked pass for it.
+                    if _retired(root, os.path.basename(path)):
+                        _set_aside_retired(root, path, document, max_artifact_bytes=max_artifact_bytes)
+                        cancelled.append(identifier)
+                        blocked = None
                         break
                     # Write back only what changed: an unchanged busy
                     # artifact is not rewritten on every pass, while a
@@ -4407,6 +4458,21 @@ def _drain(
                     else:
                         _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
                     break
+                # The last retirement look before typing, after the
+                # inflight move and the claim (#2640, as in Rust): a
+                # tombstone or cancelled copy that landed during the
+                # readiness wait or the pane yield can leave the inbox
+                # item behind, because cancellation could not take
+                # delivery then, so existence and a reload prove
+                # nothing about retirement.
+                if _retired(root, os.path.basename(path)):
+                    try:
+                        _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
+                    finally:
+                        os.close(claim_descriptor)
+                    _remove_claim_lock(inflight, os.path.basename(path))
+                    cancelled.append(identifier)
+                    break
                 try:
                     # Typing runs without the queue lock (#1480); the item is
                     # claimed in inflight under its claim lock.
@@ -4448,8 +4514,15 @@ def _drain(
                     # waiting for this pane gets it first, the claim above
                     # keeps the typed item this drain's, and the exact pane
                     # is retaken after delivery for the verdict reads below.
-                    _retake_delivery(bounded=False)
-                    os.close(claim_descriptor)
+                    try:
+                        _retake_delivery(bounded=False)
+                    finally:
+                        # A failed retake must not leak the claim flock:
+                        # the unlocked inflight item is then recovered
+                        # as possibly submitted, never left to a dead
+                        # owner.  The claim file goes only under a
+                        # delivery lock this drain actually retook.
+                        os.close(claim_descriptor)
                     _remove_claim_lock(inflight, os.path.basename(path))
                     if isinstance(delivery_error, _NotStaged):
                         staged_error = delivery_error

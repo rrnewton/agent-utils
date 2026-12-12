@@ -206,33 +206,50 @@ def test_typing_yields_the_pane_before_the_commit_lock(tmp_path: Path) -> None:
 def test_a_second_drain_in_one_thread_takes_the_delivery_lock_again(
         tmp_path: Path) -> None:
     """A raw unlock once left the counted hold registered, so every later
-    relock in the thread was a no-op and the claim ran unprotected."""
+    relock in the thread was a no-op and the claim ran unprotected.
+
+    Both drains run on the one worker thread, because the counted
+    registry keys a hold by thread id: a first drain elsewhere could
+    not leave a hold this worker would mistake for its own.  The main
+    thread only holds delivery between them, so it can rescue a wedged
+    worker before a red run reports it."""
     fake = _ContendedPane()
     enqueue(str(tmp_path), "first", message_id="m1")
-    assert drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path),
-                 ready_timeout=0).delivered == ("m1",)
-    enqueue(str(tmp_path), "second", message_id="m2")
-    holder = os.open(tmp_path / ".delivery.lock", os.O_RDWR)
-    fcntl.flock(holder, fcntl.LOCK_EX)
+    first_done = threading.Event()
+    go = threading.Event()
     outcome: list[object] = []
 
     def run() -> None:
         try:
             outcome.append(drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path),
+                                 ready_timeout=0))
+            first_done.set()
+            assert go.wait(5), "main thread never took the delivery lock"
+            outcome.append(drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path),
                                  ready_timeout=0, deadline=0.2))
         except BaseException as error:  # surfaced by the assertions below
             outcome.append(error)
+            first_done.set()
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
+    assert first_done.wait(5), "the first drain never finished"
+    first = outcome[0]
+    assert isinstance(first, QueueResult), repr(first)
+    assert first.delivered == ("m1",)
+    enqueue(str(tmp_path), "second", message_id="m2")
+    holder = os.open(tmp_path / ".delivery.lock", os.O_RDWR)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    go.set()
     try:
         worker.join(5)
         assert not worker.is_alive(), "the second drain typed past the delivery holder"
     finally:
         os.close(holder)
         worker.join(5)
-    assert isinstance(outcome[0], AgentDeliveryError), repr(outcome[0])
-    assert "deadline" in str(outcome[0])
+    assert isinstance(outcome[1], AgentDeliveryError), repr(outcome[1])
+    assert "deadline" in str(outcome[1])
+    assert "queue delivery lock" in str(outcome[1])
     assert fake.runs == ["first"]
     assert (tmp_path / "inbox/m2.json").exists()
 
@@ -295,6 +312,129 @@ def test_an_item_retired_during_the_yield_is_never_typed(tmp_path: Path) -> None
     assert competitor.got_pane
     assert fake.runs == []
     assert result.delivered == ()
+
+
+def _retire_leaving_the_inbox_item(root: Path, mode: str) -> None:
+    """Retire m1 the way cancellation can while a competitor holds
+    delivery: the tombstone is written without a lock and its delivery
+    try-lock fails, or a cancelled copy appears, and either way the
+    inbox item is still there (#2640)."""
+    if mode == "tombstone":
+        (root / "cancel").mkdir(exist_ok=True)
+        (root / "cancel/m1.json").write_text('{"id": "m1"}\n', encoding="utf-8")
+    else:
+        (root / "cancelled").mkdir(exist_ok=True)
+        (root / "cancelled/m1.json").write_bytes((root / "inbox/m1.json").read_bytes())
+
+
+@pytest.mark.parametrize("mode", ["tombstone", "cancelled-copy"])
+def test_a_retirement_leaving_the_inbox_item_is_never_typed(
+        tmp_path: Path, mode: str) -> None:
+    enqueue(str(tmp_path), "hello", message_id="m1")
+    enqueue(str(tmp_path), "next", message_id="m2")
+    fake = _ContendedPane()
+    competitor = _DeliveryThenPane(
+        tmp_path, lambda: _retire_leaving_the_inbox_item(tmp_path, mode))
+    _compete_at_readiness(fake, competitor)
+
+    result = _drain_beside(fake, tmp_path, competitor, ready_timeout=5.0)
+
+    assert competitor.got_pane
+    assert fake.runs == ["next"], "the retired prompt was typed, or its follower was lost"
+    assert result.cancelled == ("m1",)
+    assert result.delivered == ("m2",)
+    assert not (tmp_path / "inbox/m1.json").exists()
+    assert (tmp_path / "cancelled/m1.json").exists()
+    assert not (tmp_path / "inflight/m1.json").exists()
+    assert not (tmp_path / "inflight/m1.json.claim").exists()
+
+
+@pytest.mark.parametrize("mode", ["tombstone", "cancelled-copy"])
+def test_a_blocked_retirement_is_set_aside_not_written_back(
+        tmp_path: Path, mode: str) -> None:
+    enqueue(str(tmp_path), "hello", message_id="m1")
+    fake = _ContendedPane()
+    fake.status = "blocked"
+    competitor = _DeliveryThenPane(
+        tmp_path, lambda: _retire_leaving_the_inbox_item(tmp_path, mode))
+    _compete_at_readiness(fake, competitor)
+
+    result = _drain_beside(fake, tmp_path, competitor, ready_timeout=5.0)
+
+    assert competitor.got_pane
+    assert fake.runs == []
+    assert result.cancelled == ("m1",)
+    assert result.blocked is None
+    assert result.pending == ()
+    assert not (tmp_path / "inbox/m1.json").exists()
+    assert (tmp_path / "cancelled/m1.json").exists()
+
+
+def test_the_pane_retake_ends_at_the_deadline(tmp_path: Path) -> None:
+    """The competitor gives delivery back but keeps the pane, so the
+    drain retakes delivery and then waits for the pane: that wait ends
+    at the drain's deadline instead of holding delivery past it."""
+    enqueue(str(tmp_path), "hello", message_id="m1")
+    fake = _ContendedPane()
+    release_pane = threading.Event()
+
+    def under_pane() -> None:
+        competitor._close_delivery()
+        assert release_pane.wait(10), "the test never released the pane"
+
+    competitor = _DeliveryThenPane(tmp_path, under_pane)
+    _compete_at_readiness(fake, competitor)
+    outcome: list[object] = []
+
+    def run() -> None:
+        try:
+            outcome.append(drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path),
+                                 ready_timeout=5.0, deadline=2.0))
+        except BaseException as error:  # surfaced by the assertions below
+            outcome.append(error)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        worker.join(8)
+        assert not worker.is_alive(), "the pane retake outlived the drain deadline"
+    finally:
+        release_pane.set()
+        worker.join(5)
+        competitor.thread.join(5)
+    assert competitor.got_pane
+    assert competitor.error is None, repr(competitor.error)
+    assert isinstance(outcome[0], AgentDeliveryError), repr(outcome[0])
+    assert "deadline" in str(outcome[0])
+    assert "host-wide target lock" in str(outcome[0])
+    assert fake.runs == []
+    assert (tmp_path / "inbox/m1.json").exists()
+
+
+def test_a_failed_commit_retake_does_not_leak_the_claim(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    enqueue(str(tmp_path), "hello", message_id="m1")
+    fake = _ContendedPane()
+    fake.receipt = SubmissionReceipt("enter", 1, 0.1, "composer cleared")
+    typed = threading.Event()
+    fake.on_prompt = typed.set
+    original = agent_api._verify_queue_lock
+
+    def verify(root: str, directory_identity: tuple[int, int], path: str,
+               descriptor: int, purpose: str) -> None:
+        if typed.is_set():
+            raise OSError("queue generation changed")
+        original(root, directory_identity, path, descriptor, purpose)
+
+    monkeypatch.setattr(agent_api, "_verify_queue_lock", verify)
+
+    with pytest.raises(OSError, match="queue generation changed"):
+        drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path), ready_timeout=0)
+
+    assert fake.runs == ["hello"]
+    assert (tmp_path / "inflight/m1.json").exists()
+    assert not agent_api._claim_owner_alive(str(tmp_path / "inflight"), "m1.json"), \
+        "the failed retake leaked the claim flock to a dead owner"
 
 
 def test_a_caller_holding_delivery_drains_without_yielding_it(tmp_path: Path) -> None:

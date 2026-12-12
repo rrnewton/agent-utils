@@ -77,9 +77,19 @@ has it, the drain releases the exact pane, waits for delivery, retakes
 that pane after it and probes readiness again under both locks before
 claiming. A pane ready now proceeds; one that is not keeps a terminal or
 spent first look, and otherwise returns to the readiness wait with the
-budget its waits have not spent. The item is still re-read under delivery,
-so one retired during the yield is never typed. After typing, the claim
-keeps the item this drain's across the same yield, and the exact pane is
-retaken for the verdict reads. Python releases delivery through the
-counted registry and verifies the queue generation on each take, as Rust
-already did.
+budget its waits have not spent. The item is still re-read under delivery.
+After typing, the claim keeps the item this drain's across the same yield,
+and the exact pane is retaken for the verdict reads. Python releases
+delivery through the counted registry and verifies the queue generation
+on each take, as Rust already did.
+
+[spacecraft-preview] Review correction, 2026-12-12. A re-read alone did
+not prove an item unretired in Python, because cancellation writes its
+tombstone without a lock and cannot take delivery while a competitor
+holds it, so the inbox item can remain. Python now takes the same last
+retirement look as Rust, after the inflight move and the claim, and sets
+a blocked retired item aside instead of writing it back as pending. Its
+pre-typing pane retake is bounded by the drain deadline, so it never
+holds delivery past that deadline; the first pane lock, taken with no
+delivery held, and the post-typing commit remain unbounded. A failed
+commit retake closes the claim instead of leaking its flock.
