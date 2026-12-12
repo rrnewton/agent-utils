@@ -5494,6 +5494,14 @@ args = sys.argv[1:]
 if args[:2] == ["pane", "read"]:
     if (here / "confirmed").exists():
         print("Muse Code 1.4.24\n\n────────────────\n❯\n────────────────\nkiki · xhigh · /work/project · YOLO")
+    elif (here / "capture").exists():
+        screen = (here / "capture").read_text()
+        rows = ["1. Review hooks", "2. Trust all and continue", "3. Continue without trusting"]
+        for i, row in enumerate(rows):
+            screen = screen.replace("⟩ " + row, "  " + row)
+            if i == sel:
+                screen = screen.replace("  " + row, "⟩ " + row, 1)
+        print(screen, end="")
     else:
         options = ["Review hooks", "Trust all and continue", "Continue without trusting"]
         lines = ["Review plugin hooks", "39 new or changed hooks need your trust.", "Hooks run commands on your machine when their event matches.", "Approval follows the declaration, including after script updates.", "", ""]
@@ -5562,6 +5570,43 @@ elif args[:2] == ["pane", "send-keys"]:
         assert!(!answered);
         assert!(!root.join("keys").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn answering_the_exact_real_capture() {
+        let _guard = EXECUTABLE_FIXTURE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (decision, keys, confirmed) in [
+            ("decline", "Down\nDown\nEnter\n", "2"),
+            ("trust", "Down\nEnter\n", "1"),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "agentctl-hooks-real-{}-{}-{decision}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("capture"), HOOKS_TRUST_DIALOG_REAL).unwrap();
+            let client = dialog_herdr(&root);
+            assert_eq!(
+                client
+                    .answer_hooks_trust_dialog(
+                        "p1",
+                        decision,
+                        Instant::now() + Duration::from_secs(30)
+                    )
+                    .unwrap(),
+                (true, Some(23))
+            );
+            assert_eq!(fs::read_to_string(root.join("keys")).unwrap(), keys);
+            assert_eq!(
+                fs::read_to_string(root.join("confirmed")).unwrap(),
+                confirmed
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

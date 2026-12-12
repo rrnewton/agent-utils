@@ -1,6 +1,6 @@
 ---
 title: 'hooks-dialog-real-capture-answer-test: drive the exact real capture through the answer path'
-status: open
+status: closed
 priority: 2
 issue_type: task
 labels:
@@ -25,3 +25,5 @@ updated_at: 2026-11-20T00:00:00+00:00
 # Notes
 
 Follow-up to #1932 agentctl-muse-hooks-trust-auto-decline; not a landing blocker for it (review verdict SAFE).
+
+[spacecraft-preview] Closed. Exact real capture answered decline and trust in both editions, exact keys, no Esc.

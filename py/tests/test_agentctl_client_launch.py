@@ -1155,6 +1155,12 @@ class _DialogRunner:
                 screen = _MUSE_COMPOSER
             elif screen == HOOKS_TRUST_DIALOG:
                 screen = _hooks_dialog(self.selection)
+            elif screen == HOOKS_TRUST_DIALOG_REAL:
+                rows = ["1. Review hooks", "2. Trust all and continue",
+                        "3. Continue without trusting"]
+                for i, row in enumerate(rows):
+                    screen = screen.replace(f"⟩ {row}", f"  {row}").replace(
+                        f"  {row}", f"⟩ {row}" if i == self.selection else f"  {row}", 1)
             return subprocess.CompletedProcess(argv, 0, screen, "")
         if argv[1:3] == ["pane", "send-keys"]:
             key = argv[4]
@@ -1164,7 +1170,7 @@ class _DialogRunner:
                 if self.vanish:
                     # A person cleared the dialog mid-answer.
                     self.vanished = True
-            elif key == "Enter" and self.screen == HOOKS_TRUST_DIALOG:
+            elif key == "Enter" and self.screen in (HOOKS_TRUST_DIALOG, HOOKS_TRUST_DIALOG_REAL):
                 self.confirmed = self.selection
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[1:3] == ["pane", "get"]:
@@ -1459,15 +1465,16 @@ def test_custom_muse_launch_stops_when_the_dialog_vanishes_mid_answer() -> None:
 def test_the_real_muse_dialog_is_recognised_and_answered() -> None:
     assert muse_hooks_trust_dialog(HOOKS_TRUST_DIALOG_REAL)
     assert muse_hooks_trust_count(HOOKS_TRUST_DIALOG_REAL) == 23
-    fake = _DialogRunner(HOOKS_TRUST_DIALOG)
-    seen: list[tuple[str, int | None]] = []
-    fake.client().start_pane_agent(
-        "worker", "muse", "p1", (), timeout=5,
-        hooks_trust="decline",
-        on_hooks_trust=lambda decision, count: seen.append((decision, count)),
-    )
-    assert fake.keys == ["Down", "Down", "Enter"]
-    assert seen == [("decline", 39)]
+    for decision, keys, confirmed in (
+            ("decline", ["Down", "Down", "Enter"], 2),
+            ("trust", ["Down", "Enter"], 1)):
+        fake = _DialogRunner(HOOKS_TRUST_DIALOG_REAL)
+        seen: list[tuple[str, int | None]] = []
+        fake.client().start_pane_agent(
+            "worker", "muse", "p1", (), timeout=5, hooks_trust=decision,
+            on_hooks_trust=lambda d, count: seen.append((d, count)))
+        assert fake.keys == keys and fake.confirmed == confirmed
+        assert seen == [(decision, 23)]
 
 
 def test_a_verbatim_quote_at_the_bottom_is_never_answered() -> None:
