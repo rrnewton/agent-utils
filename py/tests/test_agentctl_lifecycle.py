@@ -4346,6 +4346,35 @@ def test_a_move_that_went_first_leaves_the_layout_two_lock_held(
     assert files == [] and _flock_free(current.lifecycle)
 
 
+def test_a_move_that_went_first_keeps_hardlinked_layout_locks_held(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    _layout_one(manager.registry, "alpha")
+    registry_layout.prepare(manager.registry)
+    legacy = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    os.link(legacy.lifecycle, current.lifecycle)
+    assert os.path.samefile(legacy.lifecycle, current.lifecycle)
+    blocker = [_hold_flock(legacy.lifecycle, fcntl.LOCK_EX)]
+
+    def parked(count: int) -> None:
+        assert count == 1
+        _let_flock_go(blocker.pop())
+        (manager.registry / "alpha").rename(manager.registry / "agents" / "alpha")
+
+    sleeps = _parked_ordinary_sleeps(monkeypatch, parked)
+    with manager._lock("alpha"):
+        # The counted set took one real flock on the shared inode, through
+        # the legacy name. Letting the stale name go must not close that
+        # descriptor: a competitor still cannot take the current lock.
+        assert registry_layout.locate(manager.registry, "alpha") == registry_layout.CURRENT
+        assert not _flock_free(current.lifecycle)
+        with manager._lock("alpha"):
+            assert not _flock_free(current.lifecycle)
+        assert not _flock_free(current.lifecycle)
+    assert sleeps == [0.01] and _flock_free(current.lifecycle)
+
+
 def test_a_set_no_lock_of_which_is_current_is_taken_again(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, _fake = setup(tmp_path, monkeypatch)

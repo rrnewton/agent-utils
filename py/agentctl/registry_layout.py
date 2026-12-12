@@ -472,7 +472,12 @@ def _current_lifecycle_locks(registry: Path, name: str,
     the stale layout-1 lock is let go: retaking the current lock would
     reopen exactly the window one acquisition closed, for a lower waiter
     to pass a ranked waiter whose gates the acquisition has just released
-    (#2834). An error in the check lets the whole set go and propagates."""
+    (#2834). Hardlinked layout names share one inode, on which the counted
+    acquisition took the one real flock through the first name alone, so
+    that descriptor moves to the kept lock before the stale counted hold
+    is closed: closing it instead would release the shared inode and leave
+    the body unlocked. An error in the check lets the whole set go and
+    propagates."""
     def still(file: _LifecycleLockFiles) -> bool:
         return lock_still_current(registry, name, file.location, file.lock, file.path)
 
@@ -484,6 +489,15 @@ def _current_lifecycle_locks(registry: Path, name: str,
     if start is None:
         _close_lifecycle_locks(files, counted=True)
         return None
+    for dropped in files[:start]:
+        if not dropped.took:
+            continue
+        for kept in files[start:]:
+            if (kept.took is False
+                    and agent._flock_key(kept.lock) == agent._flock_key(dropped.lock)):
+                dropped.lock, kept.lock = kept.lock, dropped.lock
+                dropped.took, kept.took = kept.took, dropped.took
+                break
     _close_lifecycle_locks(files[:start], counted=True)
     return files[start:]
 
