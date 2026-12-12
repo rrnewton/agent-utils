@@ -503,6 +503,18 @@ pub struct RestoreConfig {
 impl RestoreConfig {
     /// Read and validate `<registry>/restore.json`; an absent file is an empty configuration.
     pub fn load(registry: &Path) -> Result<Self> {
+        Self::load_inner(registry, true)
+    }
+
+    /// [`Self::load`] without the unknown-keys warning, for the
+    /// headless wrapper's periodic reload (#2733): a warning every
+    /// tick from every wrapper says nothing the commands that load
+    /// the same file loudly have not said.
+    pub(crate) fn load_quiet(registry: &Path) -> Result<Self> {
+        Self::load_inner(registry, false)
+    }
+
+    fn load_inner(registry: &Path, warn_unknown: bool) -> Result<Self> {
         let path = registry.join(CONFIG_FILE);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -516,7 +528,7 @@ impl RestoreConfig {
         let config: Self = serde_json::from_str(&text)
             .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
         let unknown = config.unknown_paths();
-        if !unknown.is_empty() {
+        if warn_unknown && !unknown.is_empty() {
             eprintln!(
                 "agentctl: warning: {} has key(s) this agentctl does not know: {}; ignoring \
                  them (a newer agentctl may use them)",
@@ -741,17 +753,19 @@ pub(crate) fn protected_coordinators<A: ManagedApi + ?Sized>(
 
 /// [`protected_coordinators`] for a caller holding no config (the
 /// headless wrapper's periodic viewer ensure, #2733): load
-/// `restore.json`, follow the designation as the commands do, and
-/// judge by the same set. An unreadable config contributes no
-/// configured name; the designation still protects its coordinator.
+/// `restore.json` quietly, follow the designation as the commands
+/// do, and judge by the same set. An unreadable or invalid config
+/// is an error, never an empty one: the other commands refuse that
+/// file, and a restore-only coordinator must not lose protection
+/// to a periodic tick that guessed the set.
 pub(crate) fn protected_coordinators_in_registry<A: ManagedApi + ?Sized>(
     client: &A,
     manager: &ManagedAgents<'_, A>,
     registry: &Path,
-) -> std::collections::BTreeSet<String> {
-    let mut config = RestoreConfig::load(registry).unwrap_or_else(|_| RestoreConfig::empty());
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut config = RestoreConfig::load_quiet(registry)?;
     let _ = designation_problem(client, registry, &mut config);
-    protected_coordinators(manager, &config)
+    Ok(protected_coordinators(manager, &config))
 }
 
 impl RestoreConfig {
@@ -8787,6 +8801,7 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
                     // #2733: a protected coordinator's dead viewer
                     // heals in place or afresh, never by closing its tab.
                     allow_close && !census.evidence.protected_coordinators.contains(&agent.name),
+                    census.evidence.protected_coordinators.contains(&agent.name),
                     Some(own),
                 );
                 match recreated {
@@ -8800,6 +8815,21 @@ fn census_viewer_findings<A: ManagedApi + ?Sized>(
                             now.as_deref().or(Some(tab)),
                             "unproven",
                             reason,
+                        )));
+                    }
+                    // The locked proof found the stale tail this
+                    // census missed (#2733): kept and reported
+                    // exactly as the census proof's own finding.
+                    Ok((now, crate::subagents::ViewerRecreation::StaleTailProtected(reason))) => {
+                        findings.push(headless_viewer_finding(headless_viewer_row(
+                            &agent.name,
+                            now.as_deref().or(Some(tab)),
+                            "stale-tail-protected",
+                            format!(
+                                "{reason}; protected coordinator, replaced only by a \
+                                 deliberate turnover (agentctl repair {})",
+                                agent.name
+                            ),
                         )));
                     }
                     Ok((now, crate::subagents::ViewerRecreation::StillDead(still))) => {
@@ -9495,6 +9525,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                     closes_allowed
                         && recorded_inside
                         && !census.evidence.protected_coordinators.contains(&agent),
+                    census.evidence.protected_coordinators.contains(&agent),
                 ) {
                     Ok(_) => {}
                     Err(crate::subagents::ViewerEnsureError::InspectionUnproven(error)) => {

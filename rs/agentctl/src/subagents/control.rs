@@ -1581,6 +1581,10 @@ pub(crate) enum ViewerRecreation {
     /// A proof under the viewer lock could not prove the state either
     /// way (#2791): nothing may call this failed or alert on it.
     Unproven(String),
+    /// The final proof under the viewer lock found a protected
+    /// coordinator's live stale tail (#2733), whatever an earlier
+    /// proof saw: kept exactly as found, with the stale reason.
+    StaleTailProtected(String),
 }
 
 /// What one pane of a recorded viewer tab provably runs (#2791). The
@@ -3254,22 +3258,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         workspace: &str,
         allow_close: bool,
     ) -> Result<String> {
-        self.ensure_headless_viewer_typed(agent_name, workspace, allow_close)
+        self.ensure_headless_viewer_typed(agent_name, workspace, allow_close, false)
             .map_err(ViewerEnsureError::error)
     }
 
     /// [`Self::ensure_headless_viewer_with_close`] with the stage kept
     /// (#2791), for a caller that rows the outcome: an unreadable
     /// pre-action inspection is unproven, while a close, create,
-    /// typing, or save error is a failure.
+    /// typing, or save error is a failure. A `protected` coordinator's
+    /// live stale tail is kept by this locked proof itself (#2733),
+    /// whatever an earlier census or proof saw.
     pub(crate) fn ensure_headless_viewer_typed(
         &self,
         agent_name: &str,
         workspace: &str,
         allow_close: bool,
+        protected: bool,
     ) -> std::result::Result<String, ViewerEnsureError> {
         let _viewer = self.viewer_lock(agent_name)?;
-        self.ensure_headless_viewer_inner(agent_name, workspace, allow_close)
+        self.ensure_headless_viewer_inner(agent_name, workspace, allow_close, protected)
     }
 
     /// The ensure path itself; the caller holds the viewer lock.
@@ -3278,6 +3285,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         workspace: &str,
         allow_close: bool,
+        protected: bool,
     ) -> std::result::Result<String, ViewerEnsureError> {
         // Inspect OUTSIDE the record lock (Herdr calls can be slow); that
         // lock is taken only to re-check and record, so a wrapper hook
@@ -3328,7 +3336,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // its label cannot be read (closing it still needs
                 // ours below); the only other dead shape, a sole
                 // foreign pane, is left alone on an unreadable label.
+                // #2733: protection judges here, in the locked proof,
+                // not only in a caller's earlier one — a stale tail
+                // that listing missed or saw idle is still kept, and
+                // withholding the close alone would not stop a fresh
+                // console being created and recorded over it.
                 let keep = (young && all_idle)
+                    || (protected && matches!(&proof, HeadlessViewerProof::StaleTail(_)))
                     || match proof {
                         HeadlessViewerProof::Live | HeadlessViewerProof::Unproven(_) => {
                             ours || label_unreadable
@@ -3473,26 +3487,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// [`Self::viewer_workspace`]. This is the entry `start --mode headless` and
     /// the headless wrapper itself call, so no start path can forget the tab.
     pub fn ensure_headless_console_tab(&self, agent_name: &str) -> Result<String> {
-        self.ensure_headless_console_tab_with_close(agent_name, true)
+        self.ensure_headless_console_tab_with_close(agent_name, true, false)
     }
 
     /// The wrapper's periodic ensure (#2733): automatic, so a protected
-    /// coordinator's stale tail is kept as found (its recorded tab is
-    /// the answer) and no protected tab is ever closed to replace it;
-    /// a missing or proven-dead viewer still heals. A deliberate
+    /// coordinator's stale tail is kept as found by the ensure path's
+    /// own locked proof (no earlier proof to miss it) and no protected
+    /// tab is ever closed to replace it; a missing or proven-dead
+    /// viewer still heals. An unreadable `restore.json` leaves the
+    /// protected set unproven, so this errors and the wrapper backs
+    /// off instead of healing by the ordinary rules. A deliberate
     /// start or `repair` keeps the ordinary path.
     pub(crate) fn ensure_headless_console_tab_automatic(&self, agent_name: &str) -> Result<String> {
         let protected =
-            crate::restore::protected_coordinators_in_registry(self.client, self, &self.registry)
+            crate::restore::protected_coordinators_in_registry(self.client, self, &self.registry)?
                 .contains(agent_name);
-        if protected {
-            if let Ok((Some(tab), HeadlessViewerProof::StaleTail(_))) =
-                self.headless_viewer_proof(agent_name)
-            {
-                return Ok(tab);
-            }
-        }
-        self.ensure_headless_console_tab_with_close(agent_name, !protected)
+        self.ensure_headless_console_tab_with_close(agent_name, !protected, protected)
     }
 
     /// [`Self::ensure_headless_console_tab`], closing a replaced viewer tab only
@@ -3501,9 +3511,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         allow_close: bool,
+        protected: bool,
     ) -> Result<String> {
         let _viewer = self.viewer_lock(agent_name)?;
-        self.ensure_headless_console_tab_locked(agent_name, allow_close)
+        self.ensure_headless_console_tab_locked(agent_name, allow_close, protected)
             .map_err(ViewerEnsureError::error)
     }
 
@@ -3517,6 +3528,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         allow_close: bool,
+        protected: bool,
     ) -> std::result::Result<String, ViewerEnsureError> {
         let record = self
             .load(agent_name)
@@ -3536,12 +3548,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // falls back to the currently resolved viewer workspace — but only when
         // creating the tab there failed at all; a later failure has already
         // closed the tab it created and is reported as-is (#1973).
-        match self.ensure_headless_viewer_inner(agent_name, &workspace, allow_close) {
+        match self.ensure_headless_viewer_inner(agent_name, &workspace, allow_close, protected) {
             Err(ViewerEnsureError::CreationFailed { error, closed }) => {
                 match self.viewer_workspace() {
                     Some(fallback) if fallback != workspace => {
-                        match self.ensure_headless_viewer_inner(agent_name, &fallback, allow_close)
-                        {
+                        match self.ensure_headless_viewer_inner(
+                            agent_name,
+                            &fallback,
+                            allow_close,
+                            protected,
+                        ) {
                             // The close already changed the viewer, so
                             // an unreadable fallback inspection is not
                             // pre-action unproven (#2791); with nothing
@@ -3622,7 +3638,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         allow_close: bool,
     ) -> Result<(Option<String>, ViewerRecreation)> {
-        self.recreate_headless_viewer_in_workspace(agent_name, allow_close, None)
+        self.recreate_headless_viewer_in_workspace(agent_name, allow_close, false, None)
     }
 
     /// [`Self::recreate_headless_viewer`], creating a fresh tab only in
@@ -3630,10 +3646,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// workspace its census proved, never a workspace resolved afresh;
     /// `repair` and restore name none and keep the recorded workspace).
     /// An in-place recreation likewise stays inside a named workspace.
+    /// A `protected` coordinator's stale tail is kept by the proofs
+    /// under the lock themselves (#2733) — the first, the ensure
+    /// path's, and the reproof of a kept tab — so a caller's earlier
+    /// proof that errored, listed nothing, or saw it idle can never
+    /// heal it; only a proven-dead viewer recreates.
     pub(crate) fn recreate_headless_viewer_in_workspace(
         &self,
         agent_name: &str,
         allow_close: bool,
+        protected: bool,
         workspace: Option<&str>,
     ) -> Result<(Option<String>, ViewerRecreation)> {
         let _viewer = self.viewer_lock(agent_name)?;
@@ -3652,6 +3674,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "agent {agent_name:?} records no viewer tab to recreate"
                 )),
             )),
+            HeadlessViewerProof::StaleTail(reason) if protected => {
+                Ok((recorded, ViewerRecreation::StaleTailProtected(reason)))
+            }
             HeadlessViewerProof::Dead(_) | HeadlessViewerProof::StaleTail(_) => {
                 let tab = recorded.unwrap_or_default();
                 // In place when the recorded tab is ours, holds exactly
@@ -3704,8 +3729,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // close, create, typing, or save error propagates as
                 // the failure it is.
                 let ensured = match match workspace {
-                    Some(own) => self.ensure_headless_viewer_inner(agent_name, own, allow_close),
-                    None => self.ensure_headless_console_tab_locked(agent_name, allow_close),
+                    Some(own) => {
+                        self.ensure_headless_viewer_inner(agent_name, own, allow_close, protected)
+                    }
+                    None => {
+                        self.ensure_headless_console_tab_locked(agent_name, allow_close, protected)
+                    }
                 } {
                     Ok(tab) => tab,
                     Err(ViewerEnsureError::InspectionUnproven(error)) => {
@@ -3721,6 +3750,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 } else {
                     match self.headless_viewer_proof(agent_name) {
                         Ok((_, HeadlessViewerProof::Live)) => ViewerRecreation::EnsuredExisting,
+                        Ok((_, HeadlessViewerProof::StaleTail(reason))) if protected => {
+                            ViewerRecreation::StaleTailProtected(reason)
+                        }
                         Ok((
                             _,
                             HeadlessViewerProof::Dead(reason)
@@ -3783,7 +3815,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "name": agent_name, "state": "unproven",
                         "viewer_tab_id": now.or(tab), "reason": reason,
                     }),
-                    ViewerRecreation::StillDead(reason) => {
+                    ViewerRecreation::StillDead(reason)
+                    | ViewerRecreation::StaleTailProtected(reason) => {
                         return Err(fail(format!(
                             "viewer for {agent_name} was not recreated: {reason}"
                         )));
@@ -3851,7 +3884,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     row["state"] = json!("dead");
                     row["reason"] = json!(reason);
                 } else {
-                    match self.recreate_headless_viewer(agent_name, allow_close) {
+                    match self.recreate_headless_viewer_in_workspace(
+                        agent_name,
+                        allow_close,
+                        protected,
+                        None,
+                    ) {
                         Ok((now, how)) => {
                             if let Some(now) = now {
                                 row["viewer_tab_id"] = json!(now);
@@ -3861,6 +3899,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                                 ViewerRecreation::Unproven(reason) => {
                                     row["state"] = json!("unproven");
                                     row["reason"] = json!(reason);
+                                }
+                                ViewerRecreation::StaleTailProtected(reason) => {
+                                    row["state"] = json!("stale-tail-protected");
+                                    row["reason"] = json!(format!(
+                                        "{reason}; protected coordinator, replaced only by a deliberate turnover"
+                                    ));
                                 }
                                 ViewerRecreation::StillDead(reason) => {
                                     row["state"] = json!("failed");

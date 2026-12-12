@@ -236,8 +236,11 @@ pub struct Evidence {
 
 /// The recorded tabs of the protected coordinators (#2733): each one's
 /// viewer tab, seat tab, and the tab Herdr places its recorded pane
-/// in. A same-named duplicate none of these names is not the
-/// coordinator's tab and keeps the ordinary rules.
+/// in — the pane listing's, or the census fate's when both listings
+/// missed a pane `pane get` proved live, so a stale seat tab never
+/// leaves that tab's siblings closable. A same-named duplicate none
+/// of these names is not the coordinator's tab and keeps the ordinary
+/// rules.
 #[must_use]
 pub fn protected_tabs(
     panes: &[PaneFacts],
@@ -254,12 +257,13 @@ pub fn protected_tabs(
                     .find(|pane| pane.pane_id == pane_id)
                     .map(|pane| pane.tab_id.clone())
             });
-            let seat_tab = evidence
-                .seats
-                .iter()
-                .find(|seat| seat.agent == agent.name)
-                .and_then(|seat| seat.tab_id.clone());
-            [agent.viewer_tab_id.clone(), pane_tab, seat_tab]
+            let seat = evidence.seats.iter().find(|seat| seat.agent == agent.name);
+            let seat_tab = seat.and_then(|seat| seat.tab_id.clone());
+            let fate_tab = seat.and_then(|seat| match &seat.fate {
+                Some(PaneFate::Live { tab_id }) => tab_id.clone(),
+                _ => None,
+            });
+            [agent.viewer_tab_id.clone(), pane_tab, seat_tab, fate_tab]
                 .into_iter()
                 .flatten()
         })
@@ -3611,6 +3615,53 @@ mod tests {
             ),
             "{actions:?}"
         );
+    }
+
+    #[test]
+    fn a_live_pane_both_listings_missed_still_protects_its_tab() {
+        // #2733 review: the coordinator's seat tab is stale and its
+        // live pane is in no listing, but the census fate (`pane get`)
+        // places it in a tab holding a graced idle sibling. That
+        // sibling is kept; unprotected, the same shape closes it.
+        let panes = vec![
+            pane("w1:p2", "w1:t1", "w1", "scratch", true, false),
+            pane("w1:p3", "w1:t3", "w1", "scratch", true, false),
+        ];
+        let mut evidence = Evidence::complete("w1");
+        evidence.protected_coordinators.insert("coord".into());
+        evidence.seats.push(SeatClaim {
+            agent: "coord".into(),
+            tab_id: Some("w1:t-stale".into()),
+            pane_id: Some("w1:p1".into()),
+            fate: Some(PaneFate::Live {
+                tab_id: Some("w1:t1".into()),
+            }),
+        });
+        let bare = BTreeMap::from([("w1:p2".to_owned(), 0.0), ("w1:p3".to_owned(), 0.0)]);
+        let plan_it = |evidence: &Evidence| {
+            plan(
+                &panes,
+                &[],
+                &[agent("coord", Some("w1:p1"))],
+                &bare,
+                &BTreeMap::new(),
+                10_000.0,
+                600.0,
+                evidence,
+            )
+        };
+        let (rows, actions) = plan_it(&evidence);
+        assert_eq!(rows[0].verdict, "keep (coordinator tab)");
+        assert!(
+            matches!(
+                actions[..],
+                [TabAction::ClosePane { ref pane_id, .. }] if pane_id == "w1:p3"
+            ),
+            "{actions:?}"
+        );
+        evidence.protected_coordinators.clear();
+        let (_, actions) = plan_it(&evidence);
+        assert_eq!(actions.len(), 2, "{actions:?}");
     }
 
     #[test]

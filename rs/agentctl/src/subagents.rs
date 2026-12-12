@@ -24401,6 +24401,7 @@ pub(crate) mod tests {
                     moves: Mutex::new(Vec::new()),
                     panes_calls: AtomicU64::new(0),
                     panes_fail_on_call: AtomicU64::new(0),
+                    panes_empty_before_call: AtomicU64::new(0),
                     pane_info_calls: AtomicU64::new(0),
                     runs: Mutex::new(Vec::new()),
                     slot_commands: Mutex::new(Vec::new()),
@@ -24951,6 +24952,9 @@ pub(crate) mod tests {
         /// How many times `panes` was called.
         pub(crate) panes_calls: AtomicU64,
         pub(crate) panes_fail_on_call: AtomicU64,
+        /// Listings before this numbered call answer empty (#2733: a
+        /// pane an earlier proof missed, present for the locked one).
+        pub(crate) panes_empty_before_call: AtomicU64,
         /// How many times `pane_info` was called.
         pub(crate) pane_info_calls: AtomicU64,
         /// Every text written to a pane with `run`, such as a prompt, in order, and a line for
@@ -25504,6 +25508,10 @@ pub(crate) mod tests {
                 return Err(AdapterError::unavailable(
                     "pane query failed after allocation",
                 ));
+            }
+            let empty_before = self.panes_empty_before_call.load(Ordering::Relaxed);
+            if empty_before > 0 && call < empty_before {
+                return Ok(Vec::new());
             }
             if !self.harness_pids.lock().unwrap().is_empty()
                 && self

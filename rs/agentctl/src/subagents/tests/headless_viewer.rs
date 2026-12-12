@@ -1054,7 +1054,7 @@ fn an_unreadable_ensure_inspection_is_unproven_in_every_caller() {
             .panes_fail_on_call
             .store(calls + 3, Ordering::Relaxed);
         let (tab, how) = manager
-            .recreate_headless_viewer_in_workspace("lead", true, workspace)
+            .recreate_headless_viewer_in_workspace("lead", true, false, workspace)
             .unwrap();
         assert_eq!(tab.as_deref(), Some("w1:t5"), "{workspace:?}");
         assert!(matches!(how, ViewerRecreation::Unproven(_)), "{how:?}");
@@ -1086,7 +1086,7 @@ fn an_unreadable_ensure_inspection_is_unproven_in_every_caller() {
     let manager = sole_foreign_viewer(&fixture, true);
     fixture.client.fail_panes.store(true, Ordering::Relaxed);
     assert!(matches!(
-        manager.ensure_headless_viewer_typed("lead", "w1", true),
+        manager.ensure_headless_viewer_typed("lead", "w1", true, false),
         Err(ViewerEnsureError::InspectionUnproven(_))
     ));
     let fixture = Fixture::new();
@@ -1097,7 +1097,7 @@ fn an_unreadable_ensure_inspection_is_unproven_in_every_caller() {
     )
     .unwrap();
     assert!(matches!(
-        manager.ensure_headless_viewer_typed("lead", "w1", true),
+        manager.ensure_headless_viewer_typed("lead", "w1", true, false),
         Err(ViewerEnsureError::InspectionUnproven(_))
     ));
     assert_eq!(creates(&fixture), 0);
@@ -1113,7 +1113,7 @@ fn viewer_close_create_typing_and_save_errors_stay_failures() {
     report(&fixture, "w1:t5", "w1", 1);
     fixture.client.fail_close_tab.store(true, Ordering::Relaxed);
     let error = manager
-        .recreate_headless_viewer_in_workspace("lead", true, Some("w1"))
+        .recreate_headless_viewer_in_workspace("lead", true, false, Some("w1"))
         .unwrap_err()
         .to_string();
     assert!(error.contains("tab close failed"), "{error}");
@@ -1126,7 +1126,7 @@ fn viewer_close_create_typing_and_save_errors_stay_failures() {
         .fail_create_tab
         .store(true, Ordering::Relaxed);
     let error = manager
-        .recreate_headless_viewer_in_workspace("lead", true, Some("w1"))
+        .recreate_headless_viewer_in_workspace("lead", true, false, Some("w1"))
         .unwrap_err()
         .to_string();
     assert!(error.contains("tab creation failed"), "{error}");
@@ -1139,7 +1139,7 @@ fn viewer_close_create_typing_and_save_errors_stay_failures() {
         .fail_viewer_typing
         .store(true, Ordering::Relaxed);
     let error = manager
-        .recreate_headless_viewer_in_workspace("lead", true, Some("w1"))
+        .recreate_headless_viewer_in_workspace("lead", true, false, Some("w1"))
         .unwrap_err()
         .to_string();
     assert!(error.contains("viewer typing failed"), "{error}");
@@ -1154,7 +1154,7 @@ fn viewer_close_create_typing_and_save_errors_stay_failures() {
     let manager = sole_foreign_viewer(&fixture, true);
     let directory = fixture.root.join("registry/agents/lead");
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
-    let outcome = manager.recreate_headless_viewer_in_workspace("lead", true, Some("w1"));
+    let outcome = manager.recreate_headless_viewer_in_workspace("lead", true, false, Some("w1"));
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(outcome.is_err(), "a save error is a failure: {outcome:?}");
     assert_eq!(fixture.client.viewer_commands.lock().unwrap().len(), 1);
@@ -1261,4 +1261,97 @@ fn automatic_paths_keep_a_protected_stale_tail_and_repair_turns_it_over() {
     let repaired = manager.repair_headless_viewer("lead").unwrap();
     assert_eq!(repaired["state"], "recreated", "{repaired}");
     assert_ne!(repaired["viewer_tab_id"], "w1:t5");
+}
+
+#[test]
+fn a_stale_tail_only_the_locked_proof_sees_is_never_healed() {
+    // #2733 review: protection judges in the final locked proof, not
+    // only a caller's earlier one. Restore's row first lists nothing
+    // (dead), then the locked proof finds the live stale tail.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    report(&fixture, "w1:t5", "w1", 1);
+    let calls = fixture.client.panes_calls.load(Ordering::Relaxed);
+    fixture
+        .client
+        .panes_empty_before_call
+        .store(calls + 2, Ordering::Relaxed);
+    let row = manager
+        .restore_headless_viewer_with_close("lead", false, false, true)
+        .unwrap();
+    assert_eq!(row["state"], "stale-tail-protected", "{row}");
+    assert_eq!(row["viewer_tab_id"], "w1:t5");
+    assert_eq!(creates(&fixture), 0);
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+
+    // Deeper: the locked proof and the in-place recheck both list
+    // nothing, and only the ensure path sees the tail. Withholding
+    // the close alone would create and record a console over it.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    report(&fixture, "w1:t5", "w1", 1);
+    let calls = fixture.client.panes_calls.load(Ordering::Relaxed);
+    fixture
+        .client
+        .panes_empty_before_call
+        .store(calls + 3, Ordering::Relaxed);
+    let (tab, how) = manager
+        .recreate_headless_viewer_in_workspace("lead", false, true, Some("w1"))
+        .unwrap();
+    assert_eq!(tab.as_deref(), Some("w1:t5"));
+    assert!(
+        matches!(how, ViewerRecreation::StaleTailProtected(_)),
+        "{how:?}"
+    );
+    assert_eq!(
+        manager.load("lead").unwrap().viewer_kind().as_deref(),
+        Some("tail")
+    );
+    assert_eq!(creates(&fixture), 0);
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unreadable_restore_config_errors_instead_of_dropping_protection() {
+    // #2733 review: a restore-only coordinator whose restore.json
+    // the other commands refuse must not be healed by the wrapper's
+    // periodic tick under the ordinary rules; the error is what the
+    // wrapper backs off on.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    report(&fixture, "w1:t5", "w1", 1);
+    fs::write(
+        manager.registry.join("restore.json"),
+        json!({"schema": "wrong", "coordinator": "lead"}).to_string(),
+    )
+    .unwrap();
+    let error = manager
+        .ensure_headless_console_tab_automatic("lead")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("restore.json"), "{error}");
+    assert_eq!(creates(&fixture), 0);
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    // A valid file with a key this build does not know still protects
+    // on the quiet periodic reload.
+    fs::write(
+        manager.registry.join("restore.json"),
+        json!({
+            "schema": "agentctl-restore/v1",
+            "coordinator": "lead",
+            "from_a_newer_agentctl": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        manager
+            .ensure_headless_console_tab_automatic("lead")
+            .unwrap(),
+        "w1:t5"
+    );
+    assert_eq!(creates(&fixture), 0);
 }
