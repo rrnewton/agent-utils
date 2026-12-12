@@ -30,9 +30,10 @@ asserts:
   and reject an unknown selected tag or the dependency-ignoring flag without a selection.
   A successful ``sweep`` must produce the same width rows and table schema; measured timing cells
   and the ``--profile`` table are not byte-compared because runtimes legitimately differ.
-* The memory-aware ``--max-steps`` decision and modeled footprint from ``--max-mem`` match,
-  including effective-width scaling, hard/default/engine-only runnable steps, prompt refusal when
-  even one step cannot fit, CPA infeasibility driven by learned RSS, and signed-64 saturation.
+* The ``--max-mem`` planning line and in-run modeled packing match. The static count is only a
+  planning bound, so the final step ceiling stays the base ceiling. Cases include backfill past
+  a blocked step, effective-width scaling, hard/default/engine-only runnable steps, prompt
+  refusal when even one step cannot fit, CPA infeasibility, and signed-64 saturation.
 * ``run`` keeps active-step fan-out (``-s``) independent from its total CPU budget
   (``-j`` / ``--max-cpus``): the same fork-based guest workload records normalized step/worker
   overlap under both engines, including two full-width steps whose aggregate live workers exceed
@@ -62,7 +63,7 @@ asserts:
   (so the contention-discounted median durations, high-percentile rss estimates, and dispatch order
   all match); the ``critical-path`` order differs from ``greedy-lpt`` (the planner really reorders);
   the hint-only ``--no-profile-feedback`` plan is also identical; and the ``--max-mem`` sizing fed by
-  the store's rss estimates matches across builds and throttles below the CPU count.
+  the store's rss estimates matches across builds, with a static count of one.
 * The deterministic ``scaling_model_*.json`` sidecar rebuilt from one fixed raw profile store is
   byte-identical across builds, including workload digests and the trailing newline.
 * The standalone interactive sweep report embeds the same schema-1 historical dataset in both
@@ -212,8 +213,9 @@ _COUNTS_RE = re.compile(
     r"(\d+) dependency-skipped, (\d+) not launched"
 )
 _SIZING_RE = re.compile(
-    r"-> modeled memory ceiling (\d+) active steps "
+    r"-> modeled static ceiling (\d+) active steps "
     r"\(worst-case (\d+) bytes fits budget (\d+) bytes\); "
+    r"runtime memory packing may exceed it within budget; "
     r"base active-step ceiling (\d+); final --max-steps (\d+)"
 )
 _SIZING_REFUSAL_RE = re.compile(
@@ -1145,9 +1147,8 @@ def representative_fixtures() -> list[Fixture]:
         )
     )
 
-    # A memory-modeled DAG sized against a tight budget: the chosen --max-steps and footprint are
-    # compared; the budget throttles below any plausible CPU count so the check is
-    # CPU-count-independent.
+    # A memory-modeled DAG against a tight budget: the static planning count, footprint, and
+    # unlowered base/final ceilings are compared across builds.
     fixtures.append(
         Fixture(
             "sized",
@@ -1842,26 +1843,25 @@ def _counts(stderr: str) -> tuple[int, int, int, int, int, int] | None:
 
 
 def _sizing_details(stderr: str) -> tuple[int, int, int, int, int] | None:
-    """Return ``(memory_ceiling, footprint, budget, base_ceiling, final_ceiling)``."""
+    """Return ``(static_ceiling, footprint, budget, base_ceiling, final_ceiling)``.
+
+    The static count bounds every reachable set of one size, but runtime
+    packing bounds the set actually running. It must therefore never
+    lower the caller's or CPU-derived ceiling: final equals base, even
+    when the static count is smaller. Returning all five numbers keeps a
+    caller from mistaking the static count for the applied ceiling.
+    """
     m = _SIZING_RE.search(stderr)
     if not m:
         return None
-    memory_steps = int(m.group(1))
+    static_steps = int(m.group(1))
     footprint = int(m.group(2))
     budget = int(m.group(3))
     base = int(m.group(4))
     selected = int(m.group(5))
-    if selected != min(base, memory_steps):
+    if selected != base:
         return None
-    return memory_steps, footprint, budget, base, selected
-
-
-def _sizing(stderr: str) -> tuple[int, int, int] | None:
-    details = _sizing_details(stderr)
-    if details is None:
-        return None
-    _memory_steps, footprint, budget, _base, selected = details
-    return selected, footprint, budget
+    return static_steps, footprint, budget, base, selected
 
 
 def _sizing_refusal(stderr: str) -> tuple[int, int] | None:
@@ -3476,7 +3476,7 @@ def compare_fixture(py: list[str], rs: list[str], fx: Fixture, rep: Report) -> N
         else:
             rep.ok(label)
 
-        # 5) --max-mem sizing decision, when the fixture supplies a budget.
+        # 5) --max-mem planning line, when the fixture supplies a budget.
         if fx.max_mem is not None:
             po = run(
                 py,
@@ -3493,7 +3493,7 @@ def compare_fixture(py: list[str], rs: list[str], fx: Fixture, rep: Report) -> N
                 ),
             )
             label = f"{fx.name}/sizing"
-            ps, rss = _sizing(po.stderr), _sizing(ro.stderr)
+            ps, rss = _sizing_details(po.stderr), _sizing_details(ro.stderr)
             prefusal, rrefusal = _sizing_refusal(po.stderr), _sizing_refusal(ro.stderr)
             if (
                 po.returncode == ro.returncode == 2
@@ -3504,7 +3504,7 @@ def compare_fixture(py: list[str], rs: list[str], fx: Fixture, rep: Report) -> N
             elif ps is None or rss is None:
                 rep.bad(label, f"missing sizing line py={po.stderr!r} rs={ro.stderr!r}")
             elif ps != rss:
-                rep.bad(label, f"(--max-steps, footprint, budget) py={ps} rs={rss}")
+                rep.bad(label, f"(static, footprint, budget, base, final) py={ps} rs={rss}")
             else:
                 rep.ok(label)
 
@@ -4178,8 +4178,8 @@ _FEEDBACK_DAG = {
 #: A fixed synthetic per-step profile store for :data:`_FEEDBACK_DAG`. g.heavy's 20s sample was
 #: taken under 60% other-work contention, so the reader must DISCOUNT it back to ~8s (matching the
 #: uncontended 8s sample) — proving contention-discounted median duration recovery. peak_bytes give
-#: the memory model its rss estimates (6 GiB for heavy/solo => a tight --max-mem budget throttles to
-#: --max-steps 1). Written with the pinned SYNTH identity so the file name matches what the reader
+#: the memory model its rss estimates (6 GiB for heavy/solo => a tight --max-mem budget has a
+#: static count of 1). Written with the pinned SYNTH identity so the file name matches what the reader
 #: loads.
 _FEEDBACK_STORE_CSV = (
     "timestamp,machine_id,container_class,git_sha,outer_jobs,profile_base_sha,enforcement_kind,"
@@ -4335,8 +4335,8 @@ def compare_plan_feedback(py: list[str], rs: list[str], rep: Report) -> None:
     * the ``critical-path`` scheduled order DIFFERS from ``greedy-lpt`` (the planner actually
       reorders), while both remain identical across builds.
     * ``plan`` with feedback OFF (``--no-profile-feedback``) is also byte-identical (hint-only path).
-    * the memory-aware ``--max-mem`` sizing decision, now fed the store's rss estimates, matches
-      across builds AND throttles below the CPU count (proving the store feeds the memory model).
+    * the ``--max-mem`` planning line, now fed the store's rss estimates, matches across builds
+      with a static count of one and an unlowered final ceiling.
     """
     extra = {
         "DAGRUN_MACHINE_ID": SYNTH_MACHINE,
@@ -4409,9 +4409,9 @@ def compare_plan_feedback(py: list[str], rs: list[str], rep: Report) -> None:
         else:
             rep.ok("plan-feedback:no-feedback")
 
-        # Memory-aware sizing fed by the store's rss estimates: both builds must pick the same
-        # --max-steps and throttle below the CPU count (the 6 GiB heavy+solo pair overflows an
-        # 8 GiB budget).
+        # Planning fed by the store's rss estimates: the 6 GiB heavy+solo pair overflows an
+        # 8 GiB budget, so the static count is one. Runtime packing, not that count, governs
+        # admission, and _sizing_details refuses a final ceiling below the base.
         po = run(
             py,
             ("run", "--dag", dag_path, "-q", "-k", "--max-mem", "8G", "--perf-dir", store,
@@ -4424,7 +4424,7 @@ def compare_plan_feedback(py: list[str], rs: list[str], rep: Report) -> None:
              NOPROF, UNBOXED),
             extra,
         )
-        ps, rss = _sizing(po.stderr), _sizing(ro.stderr)
+        ps, rss = _sizing_details(po.stderr), _sizing_details(ro.stderr)
         if ps is None or rss is None:
             rep.bad(
                 "plan-feedback:sizing",
@@ -4433,13 +4433,13 @@ def compare_plan_feedback(py: list[str], rs: list[str], rep: Report) -> None:
         elif ps != rss:
             rep.bad(
                 "plan-feedback:sizing",
-                f"(--max-steps, footprint, budget) py={ps} rs={rss}",
+                f"(static, footprint, budget, base, final) py={ps} rs={rss}",
             )
         elif ps[0] != 1:
             rep.bad(
                 "plan-feedback:sizing",
-                "expected the store's rss estimates to throttle to --max-steps 1; "
-                f"got --max-steps {ps[0]}",
+                "expected the store's rss estimates to give a static count of 1; "
+                f"got {ps}",
             )
         else:
             rep.ok("plan-feedback:sizing")
@@ -5464,12 +5464,14 @@ def compare_cpa_planner(py: list[str], rs: list[str], rep: Report) -> None:
 
 
 def compare_memory_hardening(py: list[str], rs: list[str], rep: Report) -> None:
-    """Cross-check the memory semantics that must agree before scheduling begins.
+    """Cross-check the memory semantics that must agree in planning and scheduling.
 
     These cases are intentionally CLI-level rather than duplicate unit tests. They prove that the
     two independently packaged implementations make the same externally visible decision after
-    config loading, profile enrichment, CPA allocation, and ``--max-mem`` sizing:
+    config loading, profile enrichment, CPA allocation, and ``--max-mem`` packing:
 
+    * a blocked heavy step waits while lighter steps backfill, with the static count below the
+      unlowered final ceiling;
     * CPU-bound caps use each step's effective width;
     * hard-cap-only, default-capped, and selected ``engine_only`` steps remain real memory demand;
     * an infeasible one-step budget refuses before the guest can spawn;
@@ -5487,7 +5489,7 @@ def compare_memory_hardening(py: list[str], rs: list[str], rep: Report) -> None:
         dag: Mapping[str, object],
         budget: str,
         max_cpus: int,
-        expected: tuple[int, int, int],
+        expected: tuple[int, int, int, int, int],
     ) -> None:
         dag_path = os.path.join(directory, f"{label}.json")
         with open(dag_path, "w", encoding="utf-8") as handle:
@@ -5497,7 +5499,7 @@ def compare_memory_hardening(py: list[str], rs: list[str], rep: Report) -> None:
             "--unsafe-no-cgroups", "-q", NOPROF, NOFB,
         )
         po, ro = run(py, args), run(rs, args)
-        py_sizing, rs_sizing = _sizing(po.stderr), _sizing(ro.stderr)
+        py_sizing, rs_sizing = _sizing_details(po.stderr), _sizing_details(ro.stderr)
         if po.returncode != ro.returncode or po.returncode != 0:
             rep.bad(f"memory:{label}", f"py={po}\nrs={ro}")
         elif py_sizing is None or rs_sizing is None:
@@ -5601,13 +5603,14 @@ def compare_memory_hardening(py: list[str], rs: list[str], rep: Report) -> None:
             width_scaled,
             "3G",
             8,
-            (1, 2 * gib, 3 * gib),
+            # Static count one, but the -j8 base and final ceiling stay eight.
+            (1, 2 * gib, 3 * gib, 8, 8),
         )
 
         # A nonbinding memory model must never loosen the CPU-derived active-step base. Four
-        # independent 1-GiB steps fit the 16-GiB memory budget, so the modeled ceiling reaches the
+        # independent 1-GiB steps fit the 16-GiB memory budget, so the static count reaches the
         # host CPU count; explicit -j1 still makes the final active-step ceiling exactly one. A
-        # genuinely one-CPU host cannot demonstrate a strictly looser memory ceiling and is
+        # genuinely one-CPU host cannot demonstrate a strictly looser static count and is
         # reported as a capability skip after all remaining invariants agree.
         nonbinding = {
             "mem_cap_factor": 1.0,
@@ -5655,13 +5658,13 @@ def compare_memory_hardening(py: list[str], rs: list[str], rep: Report) -> None:
         else:
             rep.bad(
                 "memory:nonbinding-max-mem-keeps-cpu-base",
-                f"expected memory ceiling >1 (or one-CPU capability) but final S=1; "
+                f"expected static count >1 (or one-CPU capability) but final S=1; "
                 f"py={pnon} details={pdetails} rs={rnon} details={rdetails}",
             )
 
         # Six-exabyte caps overflow an i64 when two siblings co-run. The modeled peak must
         # saturate to the i64::MAX unbounded sentinel, which fits no finite budget (including MAX),
-        # so sizing safely falls back to one finite-width step. Wrapping could admit both.
+        # so the static count is one and packing admits only one at a time. Wrapping could admit both.
         huge = 6_000_000_000_000_000_000
         saturated = {
             "mem_cap_factor": 1.0,
@@ -5684,8 +5687,100 @@ def compare_memory_hardening(py: list[str], rs: list[str], rep: Report) -> None:
             saturated,
             str(i64_max),
             2,
-            (1, huge, i64_max),
+            (1, huge, i64_max, 2, 2),
         )
+
+        # Runtime packing, not only its planning line. Dispatch order is
+        # heavy, blocked, light-a, light-b. At budget 10 the static count
+        # is one, but 6 + 2 + 2 fits. Those three wait for each other's
+        # markers, so the run passes only if the light steps backfill past
+        # the blocked 5-byte step. That step passes only after heavy ends.
+        pack_steps = []
+        for job, priority, cap, cmd in (
+            (
+                "heavy",
+                40,
+                6,
+                'touch "$MEMORY_PACK_DIR/heavy-started"; '
+                'while [ ! -e "$MEMORY_PACK_DIR/light-a-started" ] || '
+                '[ ! -e "$MEMORY_PACK_DIR/light-b-started" ]; do sleep 0.01; done; '
+                'touch "$MEMORY_PACK_DIR/heavy-done"',
+            ),
+            (
+                "blocked",
+                30,
+                5,
+                '[ -e "$MEMORY_PACK_DIR/heavy-done" ]',
+            ),
+            (
+                "light-a",
+                20,
+                2,
+                'touch "$MEMORY_PACK_DIR/light-a-started"; '
+                'while [ ! -e "$MEMORY_PACK_DIR/heavy-started" ] || '
+                '[ ! -e "$MEMORY_PACK_DIR/light-b-started" ]; do sleep 0.01; done',
+            ),
+            (
+                "light-b",
+                10,
+                2,
+                'touch "$MEMORY_PACK_DIR/light-b-started"; '
+                'while [ ! -e "$MEMORY_PACK_DIR/heavy-started" ] || '
+                '[ ! -e "$MEMORY_PACK_DIR/light-a-started" ]; do sleep 0.01; done',
+            ),
+        ):
+            pack_steps.append(
+                {
+                    "group": "pack",
+                    "job": job,
+                    "priority": priority,
+                    "timeout": 20,
+                    "cpu_timeout": 60,
+                    "jobs_flag": "",
+                    "hint": {"hard_mem_max_bytes": cap},
+                    "cmd": cmd,
+                }
+            )
+        pack_path = os.path.join(tmp, "runtime-packing.json")
+        with open(pack_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "mem_cap_factor": 1.0,
+                    "mem_cap_floor_bytes": 0,
+                    "outer_mem_safety_factor": 1.0,
+                    "steps": pack_steps,
+                },
+                handle,
+            )
+        pack_args = (
+            "run", "--dag", pack_path, "--max-steps", "4", "--max-cpus", "4",
+            "--max-mem", "10", "--unsafe-no-cgroups", NOPROF, NOFB,
+        )
+        pack_outcomes = {}
+        for engine, command in (("py", py), ("rs", rs)):
+            pack_dir = os.path.join(tmp, f"pack-{engine}")
+            os.makedirs(pack_dir, exist_ok=True)
+            pack_outcomes[engine] = run(
+                command, pack_args, {"MEMORY_PACK_DIR": pack_dir}
+            )
+        pack_wait = (
+            "[pack.blocked] WAIT memory: modeled footprint 11 bytes "
+            "(running caps 6 bytes + step cap 5 bytes, with floor/safety) "
+            "does not fit budget 10 bytes"
+        )
+        if all(
+            outcome.returncode == 0
+            and _sizing_details(outcome.stderr) == (1, 6, 10, 4, 4)
+            and outcome.stdout.count(pack_wait) == 1
+            for outcome in pack_outcomes.values()
+        ):
+            rep.ok("memory:runtime-packing-backfills")
+        else:
+            rep.bad(
+                "memory:runtime-packing-backfills",
+                f"expected static 1, final 4, one blocked WAIT, and a passing "
+                f"barrier in both builds; outcomes={pack_outcomes}",
+            )
 
         marker_step = {
             "group": "memory",
@@ -7714,8 +7809,8 @@ def compare_run_parallel_limits(py: list[str], rs: list[str], rep: Report) -> No
         # derived, and from `-j200` with no `-s` that must read 200 in both. Every guest-evidence
         # case above uses 1 or 3, so a clamp on the default -- `min(max_cpus, 8)` is the
         # one-token version -- leaves all of them green while falsifying the shipped sentence.
-        # Only the base is asserted: the modelled memory ceiling is a property of the host, and
-        # _sizing_details already refuses any line whose final ceiling is not min(base, memory).
+        # The static count is a property of the host. Base and final are not: packing must
+        # leave both at 200, and _sizing_details refuses any line whose final is not its base.
         gib = 1024**3
         wide_default = {
             "mem_cap_factor": 1.0,
@@ -7744,7 +7839,7 @@ def compare_run_parallel_limits(py: list[str], rs: list[str], rep: Report) -> No
             pwide.returncode == rwide.returncode == 0
             and pwd is not None
             and pwd == rwd
-            and pwd[3] == 200
+            and pwd[3:] == (200, 200)
         ):
             rep.ok("run-limits:absent-step-ceiling-follows-cpu-budget-two-hundred")
         else:

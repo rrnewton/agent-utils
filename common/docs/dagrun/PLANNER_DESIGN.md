@@ -42,14 +42,17 @@ last step finishing — subject to five constraints that all coexist on the one 
    The boxed run scope also gets `CPUQuota=P*100%` as a bandwidth backstop. CFS quota is not an
    instantaneous CPU-identity/thread-count cap; exact eligible CPU identities are the separate
    `--cores K` cpuset feature.
-3. **Per-step memory caps.** Each step has a modeled peak memory footprint; the worst-case sum over
-   any set of steps that can co-run must fit a RAM budget. The reachable-concurrent-set model
+3. **Per-step memory caps.** Each step has a modeled peak memory footprint. CPA checks the
+   worst-case sum over sets that can co-run when it allocates widths. At run time, packing
+   checks the set actually running, so a light step can backfill past a blocked heavy step.
+   The reachable-concurrent-set model
    (`schedulable_peak_mem_bytes`) uses an exact-width measured peak when sufficiently replicated,
    otherwise the conservative width-scaled fallback. Exact-width evidence must be uncensored; a
    peak reached under an active ceiling is only a lower bound. Memory is therefore a function of
    width, not one scalar silently reused at every allocation.
 4. **An active-step ceiling.** `run --max-steps S` independently bounds how many DAG nodes may be
-   active. It defaults to `P`; `--max-mem` may derive a tighter ceiling.
+   active. It defaults to `P`. `--max-mem` does not lower it. Its printed static count is a
+   planning bound, and in-run packing bounds the modeled footprint instead.
 5. **Named scarce-resource semaphores.** Arbitrary caller-named capacities in `DagConfig.resource_caps`
    (e.g. `{"browser": 1}`) bound how many demanders co-run — which in turn bounds the *achievable*
    concurrency and therefore how much of `P` can actually be kept busy.
@@ -410,7 +413,7 @@ A tentative widening `p_i -> next(p_i)` is rejected unless **all** hold:
   allocation is infeasible. Hard-cap-only, default-capped, and selected `engine_only` steps
   participate; intentional skips do not. `mem_budget` comes from `--max-mem`; absent, the memory
   constraint is off and only the requested ceiling is evaluated. Exact
-  dependency/resource-compatible subset enumeration in the later active-step sizing pass is capped
+  dependency/resource-compatible subset enumeration in the static planning pass is capped
   at 100,000 candidates; wider searches conservatively sum the largest caps.
 - **Named-resource feasibility is unchanged by width** (widths do not change `hint.resources`), so
   named-resource caps never *block a widening*. They still serialize live steps that demand the

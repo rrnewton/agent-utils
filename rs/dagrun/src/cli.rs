@@ -309,7 +309,7 @@ delegated_children: opt into child dagrun; preserves cgroups or names an unboxed
   ({maxsteps} bounds active DAG steps; {maxcpus} caps each width + outer CPU bandwidth)\n  \
 - learned est_duration / rss from the profile store override the DAG hints at plan time\n    (disable with --no-profile-feedback; inspect with the plan subcommand / --show-plan)\n  \
 - a failing step fails the run (exit 1) and, by default, eager-cancels in-flight steps\n    ({keepgoing} continues launching independent ready steps; failed dependents are skipped)\n  \
-- {maxmem} derives a conservative model-based active-step ceiling from RAM hints\n\n\
+- {maxmem} packs the modeled per-step caps inside 8G as the run goes\n    (a step that does not fit yet waits, lighter steps backfill; --max-steps still bounds active steps)\n\n\
 {note}  cgroup-v2 per-step boxing is ON by default; {acf} downgrades to a best-effort\n        unboxed run. Sweeps use {outputdir} ({perfalias} is an alias); other commands use\n        {perfdir} for profiling artifacts.\n\n\
 {exits}  0 = all steps passed | 1 = a step failed | 2 = bad usage / bad DAG file | 3 = INCOMPLETE:\n           a step produced no result (never a pass), or cgroup boxing required but unavailable (use {acf})\n",
         banner = banner(c),
@@ -482,7 +482,7 @@ fn run_help(c: &Palette) -> String {
             ),
             (
                 "--max-mem SPEC",
-                "RAM budget (e.g. 8G): becomes the outer scope's MemoryMax (it can tighten the derived host boundary, never widen it) and derives a conservative model-based --max-steps ceiling; with explicit --max-steps, the tighter value wins. A nested run inherits its delegated parent's finite ceiling as the default and upper bound, enforced at the nested aggregate root",
+                "RAM budget (e.g. 8G, 4096M): becomes the outer scope's MemoryMax (it can tighten the derived host boundary, never widen it) and packs the modeled per-step caps inside it as the run goes, clamped to the verified outer MemoryMax when that is smaller: a ready step whose cap would take the running footprint (configured floor and safety factor included) over the budget waits, named in one WAIT line, while lighter ready steps may backfill. --max-steps remains the active-step ceiling, and a budget no single runnable step fits is refused before scheduling. The packing models this run alone, with no live host headroom and no other process. A nested run inherits its delegated parent's finite ceiling as the default and upper bound, enforced at the nested aggregate root",
             ),
             (
                 "--selected TAG[,TAG...]",
@@ -1704,6 +1704,31 @@ fn select_max_mem_bytes(a: &RunArgs, inherited_max_mem_bytes: Option<i64>) -> Op
     }
 }
 
+/// Bound a memory budget by the own scope's verified `MemoryMax`.
+///
+/// `--max-mem` can only tighten the derived host boundary, so the live scope may be smaller
+/// than the request. Planning and in-run packing must use the smaller number, or they can
+/// admit a modeled footprint the scope then OOM-kills as a group. Only the
+/// read-back-verified own-scope route carries a cap here. A delegated run's budget is
+/// already bounded by its aggregate root, and an unboxed run has no outer scope. No budget
+/// stays no budget: the derived scope alone does not switch packing on.
+fn clamp_max_mem_to_outer_scope(budget: Option<i64>, cgroups: &BoxedCgroups) -> Option<i64> {
+    let outer = cgroups
+        .as_ref()
+        .and_then(|manager| manager.verified_outer_memory_max_bytes());
+    let (Some(budget), Some(outer)) = (budget, outer) else {
+        return budget;
+    };
+    if outer >= budget {
+        return Some(budget);
+    }
+    eprintln!(
+        "{PROG}: --max-mem {budget} bytes exceeds the verified outer scope \
+         MemoryMax {outer} bytes; planning and memory packing use {outer} bytes"
+    );
+    Some(outer)
+}
+
 fn uses_inherited_memory_budget(a: &RunArgs, inherited_max_mem_bytes: Option<i64>) -> bool {
     let Some(parent) = inherited_max_mem_bytes else {
         return false;
@@ -1724,12 +1749,10 @@ fn inherited_cores_error(a: &RunArgs, inherited_max_cpus: Option<i64>) -> Option
     })
 }
 
-// Choose the outer active-step ceiling (`-s`). `--max-mem` independently derives a conservative
-// model-based ceiling;
-// when the caller supplied both, the tighter value wins and is announced.
-fn apply_memory_step_ceiling(base: i64, memory_steps: i64) -> i64 {
-    base.min(memory_steps)
-}
+// Choose the outer active-step ceiling (`-s`): the caller's value, or the CPU budget.
+// `--max-mem` no longer lowers it. The static count only refuses a graph whose one-step
+// footprint cannot fit and prints the planning bound, because the scheduler packs
+// the caps of the steps actually running within the same budget (#1592).
 
 #[cfg(test)]
 fn select_max_steps(cfg: &DagConfig, a: &RunArgs, max_cpus: i64) -> i64 {
@@ -1762,27 +1785,22 @@ fn select_max_steps_with_budget(
                     sized_cfg.mem_cap_floor_bytes = sized_cfg.mem_cap_floor_bytes.min(budget);
                 }
                 let (memory_steps, footprint) = jobs_for_budget(&sized_cfg, budget);
+                let budget_source = match max_mem.filter(|raw| parse_size(raw) == Some(budget)) {
+                    Some(raw) => format!("--max-mem {raw}"),
+                    None => format!("effective --max-mem {budget} bytes"),
+                };
                 if memory_steps == 0 {
-                    let budget_source = match max_mem.filter(|raw| parse_size(raw) == Some(budget))
-                    {
-                        Some(raw) => format!("--max-mem {raw}"),
-                        None => format!("effective delegated --max-mem {budget} bytes"),
-                    };
                     eprintln!(
                         "{PROG}: {budget_source}: REFUSED — minimum runnable footprint \
                          {footprint} bytes cannot fit safely within budget {budget} bytes"
                     );
                     return 0;
                 }
-                let selected = apply_memory_step_ceiling(base, memory_steps);
-                let budget_source = match max_mem.filter(|raw| parse_size(raw) == Some(budget)) {
-                    Some(raw) => format!("--max-mem {raw}"),
-                    None => format!("effective delegated --max-mem {budget} bytes"),
-                };
                 eprintln!(
-                    "{PROG}: {budget_source} -> modeled memory ceiling {memory_steps} active steps \
-                     (worst-case {footprint} bytes fits budget {budget} bytes); base active-step \
-                     ceiling {base}; final --max-steps {selected}"
+                    "{PROG}: {budget_source} -> modeled static ceiling {memory_steps} active steps \
+                     (worst-case {footprint} bytes fits budget {budget} bytes); runtime memory \
+                     packing may exceed it within budget; base active-step ceiling {base}; final \
+                     --max-steps {base}"
                 );
                 let ncpu = cpu_count();
                 let modeled = cfg.steps.iter().any(|s| {
@@ -1796,12 +1814,12 @@ fn select_max_steps_with_budget(
                 if memory_steps == ncpu && !modeled {
                     eprintln!(
                         "{PROG}: note: no runnable step has a positive hard/RSS/default memory \
-cap, so the modeled footprint is only the mem_cap_floor_bytes floor ({} bytes) and {budget_source} did \
-not throttle (modeled memory ceiling {memory_steps} = CPU count; final --max-steps {selected})",
+cap, so the modeled footprint is only the effective mem_cap_floor_bytes floor ({} bytes) and {budget_source} did \
+not throttle (modeled static ceiling {memory_steps} = CPU count; final --max-steps {base})",
                         sized_cfg.mem_cap_floor_bytes,
                     );
                 }
-                return selected;
+                return base;
             }
         }
     }
@@ -2019,7 +2037,7 @@ fn resolve_cgroups(
                 }
             }
         }
-        let mgr = Cgroups::new();
+        let mgr = Cgroups::new().with_verified_outer_memory_max(expected_memory_max);
         if mgr.enabled() {
             install_scope_teardown();
             // NAME THE OBSERVED CGROUP, not the intention. A reader can now check the claim
@@ -4676,7 +4694,7 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         return 2;
     }
     let stress_active = a.stress > 1;
-    let stressed = if stress_active {
+    let mut stressed = if stress_active {
         let code = stress_expansion_guard(&with_args, a.stress);
         if code != 0 {
             return code;
@@ -4719,6 +4737,15 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
     if let Err(code) = require_timeseries_cgroups("run", a.profile_timeseries, &cgroups) {
         return code;
     }
+    // The verified scope is the first point its real cap is known. Clamp before CPA, the
+    // final stress guard, the planning refusal, and packing, so none models a footprint
+    // the scope cannot hold. Admission above reserved the unclamped request, which only
+    // over-reserves. A selected subgraph's floor was bounded to the request, so bound it
+    // again to the number that now governs.
+    let effective_max_mem_bytes = clamp_max_mem_to_outer_scope(effective_max_mem_bytes, &cgroups);
+    if let Some(budget) = effective_max_mem_bytes.filter(|_| selected_subgraph) {
+        stressed.mem_cap_floor_bytes = stressed.mem_cap_floor_bytes.min(budget);
+    }
 
     // Opt-in --cores K: constrain the whole run tree to K reserved cores. Apply it here,
     // after the boxing re-exec has settled (the re-exec'd in-scope child re-enters cmd_run and
@@ -4754,7 +4781,7 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
 
     // Plan-time profile-store feedback: refine each step's est_duration_s
     // and rss_baseline_bytes from the recorded store, then pick the dispatch order for --planner.
-    // The applied cfg (refined hints) feeds both memory-aware --max-steps sizing and the scheduler.
+    // The applied cfg (refined hints) feeds both static memory sizing and the scheduler.
     let planner = Planner::from_value(&a.planner).unwrap_or(Planner::GreedyLpt);
     let feedback_dir = resolve_feedback_dir(a.perf_dir.as_deref(), a.no_profile_feedback);
     let (core_budget, mem_budget) = planning_budgets_with_memory(
@@ -4817,7 +4844,7 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
     }
     let mut applied = cap_config_max_cpus(&apply_plan_to_config(cfg, &plan), max_cpus);
     // Censoring-aware memory feedback (opt-in), applied AFTER the ordinary plan so it has the last
-    // word on rss_baseline_bytes and BEFORE the memory-aware --max-steps sizing that reads it. It
+    // word on rss_baseline_bytes and BEFORE the static memory sizing that reads it. It
     // is handed the PRE-plan config as well, so a step it declines to estimate goes back to its
     // authored baseline (or a larger proven floor) when this stricter path declines to estimate.
     applied = apply_memory_feedback(
@@ -4966,6 +4993,12 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         resource_caps_path,
         a.profile_timeseries,
         runtime_skips,
+        // The already-effective budget: the requested --max-mem, tightened
+        // by an inherited delegated ceiling or the verified outer scope.
+        // The config floor was clamped to it above for a selection or an
+        // inherited budget, so runtime packing reads the floor static
+        // sizing read. Absent or unparseable without a parent stays None.
+        effective_max_mem_bytes,
     );
     if custody {
         crate::orphan_custody::stop_custody();
@@ -7180,26 +7213,91 @@ mod tests {
     }
 
     #[test]
-    fn cores_and_memory_can_only_tighten_run_limits() {
-        let mut args = parse_run_args(&[
+    fn cores_can_only_tighten_the_cpu_budget() {
+        let args = parse_run_args(&[
             "--max-cpus".into(),
             "8".into(),
             "--cores".into(),
             "3".into(),
             "--max-steps".into(),
             "9".into(),
-            "--max-mem".into(),
-            "2G".into(),
         ])
         .unwrap();
         assert_eq!(select_max_cpus(&args), 3);
+        assert_eq!(select_max_steps(&tiny(), &args, 3), 9);
+    }
 
-        let cfg = tiny();
-        let memory_steps = jobs_for_budget(&cfg, parse_size("2G").unwrap()).0;
-        assert_eq!(select_max_steps(&cfg, &args, 3), 9.min(memory_steps));
+    fn memory_packing_cfg() -> DagConfig {
+        dag_from_json(
+            r#"{"mem_cap_floor_bytes":0,"outer_mem_safety_factor":1.0,"steps":[
+              {"group":"g","job":"six","cmd":"true","hint":{"hard_mem_max_bytes":6}},
+              {"group":"g","job":"five","cmd":"true","hint":{"hard_mem_max_bytes":5}},
+              {"group":"g","job":"two-a","cmd":"true","hint":{"hard_mem_max_bytes":2}},
+              {"group":"g","job":"two-b","cmd":"true","hint":{"hard_mem_max_bytes":2}}]}"#,
+        )
+        .unwrap()
+    }
 
-        args.max_mem = None;
-        assert_eq!(select_max_steps(&cfg, &args, 3), 9);
+    #[test]
+    fn max_mem_planning_count_never_lowers_the_step_ceiling() {
+        // The worst pair busts budget 10, so the static count is one.
+        // It is printed, never applied: the scheduler packs 6 + 2 + 2,
+        // so the caller or CPU ceiling survives in both directions.
+        let cfg = memory_packing_cfg();
+        assert_eq!(jobs_for_budget(&cfg, 10), (1, 6));
+        let absent = parse_run_args(&[]).unwrap();
+        assert_eq!(select_max_steps(&cfg, &absent, 7), 7);
+        let budgeted = parse_run_args(&["--max-mem=10".into()]).unwrap();
+        assert_eq!(select_max_steps(&cfg, &budgeted, 7), 7);
+        let tighter = parse_run_args(&["--max-steps=3".into(), "--max-mem=10".into()]).unwrap();
+        assert_eq!(select_max_steps(&cfg, &tighter, 7), 3);
+        let wider = parse_run_args(&["--max-steps=9".into(), "--max-mem=10".into()]).unwrap();
+        assert_eq!(select_max_steps(&cfg, &wider, 7), 9);
+
+        // An inherited budget clamps only the modeled floor. Its static
+        // count still does not lower the ceiling the caller supplied.
+        let mut inherited = cfg;
+        inherited.mem_cap_floor_bytes = 100;
+        let caller = parse_run_args(&["--max-steps=4".into()]).unwrap();
+        assert_eq!(
+            select_max_steps_with_budget(&inherited, &caller, 4, Some(10), false),
+            0
+        );
+        assert_eq!(
+            select_max_steps_with_budget(&inherited, &caller, 4, Some(10), true),
+            4
+        );
+    }
+
+    #[test]
+    fn verified_outer_scope_clamps_the_memory_budget() {
+        // --max-mem only tightens the derived host boundary, so the live
+        // scope can be smaller than the request. That smaller number is
+        // what planning and packing receive in cmd_run.
+        let boxed: BoxedCgroups = Some(Arc::new(
+            Cgroups::new().with_verified_outer_memory_max(Some(5)),
+        ));
+        assert_eq!(clamp_max_mem_to_outer_scope(Some(100), &boxed), Some(5));
+        assert_eq!(clamp_max_mem_to_outer_scope(Some(5), &boxed), Some(5));
+        assert_eq!(clamp_max_mem_to_outer_scope(None, &boxed), None);
+        assert_eq!(clamp_max_mem_to_outer_scope(Some(100), &None), Some(100));
+        let cfg = memory_packing_cfg();
+        let caller = parse_run_args(&["--max-steps=4".into(), "--max-mem=100".into()]).unwrap();
+        assert_eq!(
+            select_max_steps_with_budget(&cfg, &caller, 4, Some(100), false),
+            4
+        );
+        assert_eq!(
+            select_max_steps_with_budget(
+                &cfg,
+                &caller,
+                4,
+                clamp_max_mem_to_outer_scope(Some(100), &boxed),
+                false
+            ),
+            0,
+            "the 6-byte step cannot fit the verified 5-byte scope"
+        );
     }
 
     #[test]
@@ -7368,8 +7466,10 @@ mod tests {
 
     #[test]
     fn nonbinding_max_mem_cannot_loosen_default_max_steps_past_max_cpus() {
-        assert_eq!(apply_memory_step_ceiling(2, 316), 2);
-        assert_eq!(apply_memory_step_ceiling(2, 1), 1);
+        // Every step fits budget 100 together, but no caller ceiling was
+        // supplied, so the two-CPU default remains the step ceiling.
+        let args = parse_run_args(&["--max-mem=100".into()]).unwrap();
+        assert_eq!(select_max_steps(&memory_packing_cfg(), &args, 2), 2);
     }
 
     #[test]

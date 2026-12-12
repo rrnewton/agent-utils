@@ -3,6 +3,9 @@
 The scheduler gates on dependencies, named resource capacities, and active-step count; orders ready
 work by estimated duration; and stops launching after a failure. ``max_cpus`` caps the width of
 each individual step, while concurrent steps may deliberately overcommit that outer bandwidth.
+When a memory budget is supplied, the ready loop also packs the modeled per-step caps of the
+actual running set inside it, skipping a step that does not fit yet so lighter work can backfill.
+That model is in-run only: it reads no live host headroom and coordinates with no other process.
 Per-step supervision reaps complete process trees and records structured outcomes.
 """
 
@@ -92,6 +95,10 @@ from dagrun.protocols import (
 )
 from dagrun.sizing import (
     CapOomVerdict,
+    _memory_footprint_fits,
+    _modeled_footprint_bytes,
+    _modeled_step_mem_cap_bytes,
+    _saturating_sum_i64,
     _step_mem_cap_for_inner_jobs,
     classify_memory_cap_oom,
     independent_failure_signal,
@@ -838,6 +845,7 @@ class Runner:
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
+        max_mem_bytes: int | None = None,
     ) -> None: ...
 
     @overload
@@ -856,6 +864,7 @@ class Runner:
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
+        max_mem_bytes: int | None = None,
     ) -> None: ...
 
     @overload
@@ -874,6 +883,7 @@ class Runner:
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
+        max_mem_bytes: int | None = None,
     ) -> None: ...
 
     def __init__(
@@ -891,6 +901,7 @@ class Runner:
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
         loadavg_path: Path = PROC_LOADAVG_PATH,
+        max_mem_bytes: int | None = None,
     ) -> None:
         self.loadavg_path = loadavg_path
         if profile_timeseries_interval_s is not None and not (
@@ -914,6 +925,12 @@ class Runner:
         self.cpu_jobs = self.max_cpus
         self.cfg = cap_config_max_cpus(cfg, self.max_cpus)
         self.max_steps = max(1, max_steps)
+        # Modeled in-run memory budget, or None for the unchanged
+        # no-budget scheduler.  The CLI passes its already effective
+        # --max-mem, which an inherited delegated ceiling may have set
+        # or tightened; the caps priced against it come from the
+        # CPU-capped config above, exactly as spawn enforces them.
+        self.max_mem_bytes = max_mem_bytes
         self.cgroups = cgroups
         self.keep_going = keep_going
         # verbosity: 0 quiet(+failures), 1 default(+summaries), >=2 stream child stdout.
@@ -985,6 +1002,14 @@ class Runner:
         # uncounted. A supervisor that dies between the two would otherwise leave the count
         # permanently inflated, and ``max_concurrent_steps`` is a max over it.
         self.counted_processes: set[str] = set()
+        # Modeled memory reserved by admitted, unretired steps, by tag.
+        # Empty without a budget.  Keying by tag rather than keeping a
+        # running total makes a double release unrepresentable: retire
+        # pops the one entry admission stored, whatever it priced then.
+        self.memory_reserved_bytes: dict[str, int] = {}
+        # Tags already named in a memory WAIT line; one per step, however
+        # many ready-loop passes find it still blocked.
+        self.memory_wait_reported: set[str] = set()
         # Tags whose admission-time accounting (named resources, cores_used, proc/nonces) has
         # already been handed back. A retired tag deliberately remains in ``running`` until its
         # terminal outcome is published; otherwise the ready loop can launch it a second time in
@@ -1130,6 +1155,49 @@ class Runner:
         width = effective_cpu_count(step, self.cfg.default_step_cpu_count)
         return width if (width is not None and width > 0) else 1
 
+    def _reserve_memory(self, step: Step) -> bool:
+        """Reserve ``step``'s modeled cap if the running set still fits.
+
+        Caller holds :attr:`lock` and has already found the step ready on
+        dependencies, artifacts, active-step count, and named resources,
+        so memory is the only gate left.  Without a budget this always
+        admits and records nothing.  With one, the existing footprint
+        function prices the reserved caps plus this step's width-scaled
+        cap, configured floor and outer safety factor included, and the
+        reservation is stored by tag for :meth:`_retire` to hand back.
+
+        A refusal is not a failure: the ready loop keeps scanning, so a
+        lighter later step can backfill, and this step is reconsidered
+        whenever a running step retires.  The graph is finite and every
+        step runs at most once, so backfill cannot starve it past the
+        steps that were already there.  One WAIT line names the first
+        refusal; later passes stay quiet.
+        """
+        if self.max_mem_bytes is None:
+            return True
+        cap = _modeled_step_mem_cap_bytes(
+            self.cfg,
+            step,
+            effective_cpu_count(step, self.cfg.default_step_cpu_count),
+        )
+        reserved = _saturating_sum_i64(tuple(self.memory_reserved_bytes.values()))
+        footprint = _modeled_footprint_bytes(self.cfg, (reserved, cap))
+        if not _memory_footprint_fits(footprint, self.max_mem_bytes):
+            if step.tag not in self.memory_wait_reported:
+                self.memory_wait_reported.add(step.tag)
+                # Directly, not through _emit: the caller holds the lock
+                # _emit would try to take again.
+                print(
+                    f"[{step.tag}] WAIT memory: modeled footprint {footprint} bytes "
+                    f"(running caps {reserved} bytes + step cap {cap} bytes, with "
+                    f"floor/safety) does not fit "
+                    f"budget {self.max_mem_bytes} bytes",
+                    flush=True,
+                )
+            return False
+        self.memory_reserved_bytes[step.tag] = cap
+        return True
+
     def _acquire(self, step: Step) -> None:
         for r, n in step.hint.resources.items():
             self.resource_avail[r] -= n
@@ -1165,10 +1233,13 @@ class Runner:
         landing AFTER a normal release would otherwise release a second time. That drifts
         ``resource_avail`` ABOVE its declared cap, which is worse than the leak it looks like: the
         cap silently stops being a cap, and the next run's over-admission has no visible cause.
+        The modeled memory reservation rides the same once-only path, so a spawn failure frees
+        its bytes for the step that was waiting on them.
         """
         if step.tag in self.retired:
             return False
         self.retired.add(step.tag)
+        self.memory_reserved_bytes.pop(step.tag, None)
         self.running_procs.pop(step.tag, None)
         self.running_nonces.pop(step.tag, None)
         self._uncount_process(step.tag)
@@ -1460,7 +1531,8 @@ class Runner:
         """Drive the DAG to completion; returns ``True`` when no genuine failure occurred.
 
         Greedy ready-set loop: each pass launches every currently-ready step (deps satisfied,
-        resources free, and under the active-step limit, in LPT order) on its own daemon supervisor
+        resources free, under the active-step limit, and inside the modeled memory budget when
+        one was supplied, in LPT order) on its own daemon supervisor
         thread, then sleeps. Terminates when nothing is running AND either every step has a
         terminal outcome (done or dep-skipped) OR fail-fast has tripped — the fail-fast clause
         is REQUIRED: once ``stop`` is set, steps whose deps SUCCEEDED are neither launched nor
@@ -1633,6 +1705,8 @@ class Runner:
                             break
                         if not self._res_free(step):
                             continue
+                        if not self._reserve_memory(step):
+                            continue  # keep scanning: a lighter step may backfill
                         launchable.append(step)
                         self.running.add(tag)
                         self._acquire(step)
@@ -1650,6 +1724,11 @@ class Runner:
                     # And with nothing running, no supervisor thread can be mutating `done` or
                     # `resource_avail`, so the counts read below are stable rather than merely
                     # sampled, and `resource_avail` has returned to the configured caps.
+                    # Memory reservations are a subset of `running`, so they are empty here
+                    # too: a memory-blocked step at this point does not fit the budget even
+                    # alone (or the configured floor does not), which the CLI refuses before
+                    # scheduling and a direct library caller meets as this refusal, with the
+                    # step's WAIT line above naming the numbers.
                     accounted = (
                         len(self.done)
                         + len(skipped)
@@ -2857,6 +2936,7 @@ def run_dag_limited(
     run_timeout_s: int | None = None,
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
+    max_mem_bytes: int | None = None,
 ) -> RunResult:
     """Type signature accepting the canonical per-step-width keyword."""
 
@@ -2878,6 +2958,7 @@ def run_dag_limited(
     run_timeout_s: int | None = None,
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
+    max_mem_bytes: int | None = None,
 ) -> RunResult:
     """Type signature accepting matching canonical and compatibility keywords."""
 
@@ -2899,6 +2980,7 @@ def run_dag_limited(
     run_timeout_s: int | None = None,
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
+    max_mem_bytes: int | None = None,
 ) -> RunResult:
     """Type signature accepting the compatibility per-step-width keyword."""
 
@@ -2919,6 +3001,7 @@ def run_dag_limited(
     run_timeout_s: int | None = None,
     profile_timeseries_interval_s: float | None = None,
     runtime_skips: Mapping[str, str] | None = None,
+    max_mem_bytes: int | None = None,
 ) -> RunResult:
     """Run a DAG with independent active-step and per-step CPU-width limits.
 
@@ -2953,6 +3036,14 @@ def run_dag_limited(
     :param profile_timeseries_interval_s: opt-in cgroup CPU sampling interval. Requires active
         cgroup-v2 containment. Samples remain in :class:`RunResult` and a supplied metrics sink
         writes them separately from the aggregate profile rows.
+    :param max_mem_bytes: modeled in-run memory budget, or ``None`` to leave admission
+        unchanged.  A ready step starts only when the footprint of the running steps' modeled
+        caps plus its own width-scaled cap, configured floor and outer safety factor included,
+        fits this budget; otherwise the scan continues so lighter steps can backfill, and one
+        WAIT line names the blocked step.  ``max_steps`` stays the active-step ceiling either
+        way.  This is a model of this run alone: no live host headroom, no other process, and
+        no outer cgroup is established here.  The CLI refuses a budget no single step fits
+        before scheduling; a direct caller who supplies one gets the terminal-starve refusal.
     """
     # FIRST, before anything walks the graph. The loader already refuses these, so this is the
     # door a LIBRARY caller comes through with a hand-built DagConfig -- and a cycle reaching the
@@ -3054,6 +3145,7 @@ def run_dag_limited(
         run_timeout_s=run_timeout_s,
         profile_timeseries_interval_s=profile_timeseries_interval_s,
         runtime_skips=runtime_skips,
+        max_mem_bytes=max_mem_bytes,
     )
     window: RunWindow = sink.start_run_window()
     ok = runner.run()

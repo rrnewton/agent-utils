@@ -59,7 +59,8 @@ leaves a self-managed fixed width unchanged; the run helpers then reject it if
 it exceeds `max_cpus`. Library helpers do not establish an outer scope, so
 `max_cpus` is a whole-run bandwidth cap only when the caller supplies equivalent
 outer containment; it does not serialize steps whose declared widths sum above
-that value.
+that value. Modeled memory packing is in the CLI `--max-mem` path. The public
+library wrappers keep their existing signatures and take no memory budget.
 
 For Rust harnesses, cargo-nextest supplies libtest's `--exact TEST` arguments,
 so the process snapshot can bind each child to its test. Ordinary `cargo test`
@@ -283,7 +284,12 @@ reachable memory footprint. With `--max-mem`, it compares each feasible overlap
 ceiling down to serial execution and selects the widths/overlap with the smallest
 no-overcommit modeled makespan. It does not model how co-running work changes
 either curve; its reference makespan explains allocation, while the live runtime
-may oversubscribe the outer CPU quota.
+may oversubscribe the outer CPU quota. At run time, `--max-mem` packs the modeled
+caps of the steps actually running. A step that does not fit yet waits, lighter
+ready steps may backfill, and `--max-steps` remains the active-step ceiling. The
+printed static count is only a planning bound. A smaller verified outer
+`MemoryMax` clamps planning and packing. Packing models one run alone, with no
+live host headroom per step and no other process.
 
 Runs and sweeps auto-append raw CSV measurements to `./.dagrun/profiles/`
 relative to the current directory. Sweeps call this `--output-dir` (with

@@ -10,6 +10,8 @@
 //   thread, then sleeps briefly. Per-step widths may overcommit the outer CPU bandwidth.
 // * Dependency gating + dep-FAILURE skip-closure (a failed dep transitively skips dependents).
 // * Named-resource capacity buckets (`hint.resources` vs `cfg.resource_caps`).
+// * With a memory budget, modeled packing of the running steps' width-scaled caps, with
+//   lighter ready steps backfilling past one that does not fit. No budget changes nothing.
 // * Longest-processing-time (LPT) dispatch order (descending `est_duration_s`, stable).
 // * Per-step supervision via `bash -c` in its own process group (whole-tree teardown).
 // * Fail-fast (eager-exit): by default the first genuine failure stops launching NEW steps and
@@ -65,6 +67,7 @@ use crate::model::{
 use crate::proccpu::{ProcessGroupCpu, CPU_SOURCE_CGROUP, CPU_SOURCE_PROCFS};
 use crate::profile_enrich::{resolve_effective_inner_jobs, step_enrichment_columns};
 use crate::resource_caps::{Acquire as SharedResourceAcquire, Coordinator as ResourceCoordinator};
+use crate::sizing::{memory_footprint_fits, modeled_footprint_bytes, modeled_step_mem_cap_bytes};
 use crate::test_results::structured_test_results_recovery_path;
 use crate::test_results::TestResult;
 use crate::test_results::TestResults;
@@ -597,6 +600,13 @@ struct Shared {
     aborted: HashMap<String, AbortCause>,
     /// Remaining capacity per named scarce resource.
     resource_avail: HashMap<String, i64>,
+    /// Tag -> the width-scaled memory cap that step reserved at admission.
+    /// Empty without a memory budget. A tag is removed only by [`retire`],
+    /// so spawn failure and supervisor crashes release it exactly as a
+    /// normal finish does.
+    memory_reserved_bytes: HashMap<String, i64>,
+    /// Tags already given their one memory wait line.
+    memory_wait_reported: HashSet<String>,
     /// A genuine (non-aborted) step failed.
     failed: bool,
     /// Stop scheduling new steps after a fail-fast failure or outer run timeout.
@@ -633,7 +643,7 @@ struct Shared {
     /// matching uncount. A supervisor that dies between the two would otherwise leave the count
     /// permanently inflated, and `max_concurrent_steps` is a max over it.
     counted_processes: HashSet<String>,
-    /// Tags whose admission-time accounting (named resources, pids/nonces) has already been
+    /// Tags whose admission-time accounting (named resources, memory, pids/nonces) has already been
     /// handed back. A retired tag deliberately remains in `running` until its terminal outcome
     /// is published; otherwise the ready loop can launch it a second time in the narrow
     /// retire-then-publish window. See [`retire`].
@@ -1392,6 +1402,7 @@ fn retire(sh: &mut Shared, step: &Step) -> bool {
     }
     sh.running_pids.remove(&tag);
     sh.running_nonces.remove(&tag);
+    sh.memory_reserved_bytes.remove(&tag);
     uncount_process(sh, &tag);
     release(sh, step);
     true
@@ -1742,6 +1753,15 @@ fn warn(line: &str) {
         .push(line.to_string());
 }
 
+/// Why one otherwise-ready step does not fit the modeled memory budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoryWait {
+    cap_bytes: i64,
+    reserved_bytes: i64,
+    footprint_bytes: i64,
+    budget_bytes: i64,
+}
+
 /// The runner owns the immutable graph + policy and the shared mutable state.
 struct Runner {
     steps: Arc<HashMap<String, Step>>,
@@ -1760,6 +1780,14 @@ struct Runner {
     cgroups: BoxedCgroups,
     /// Multiplier from a step's measured RSS baseline to its inner memory cap.
     mem_cap_factor: f64,
+    /// Effective `--max-mem` or inherited ceiling to pack running caps
+    /// within. `None` leaves admission exactly as it was. Only the
+    /// crate-only CLI path sets it; public library wrappers pass `None`.
+    max_mem_bytes: Option<i64>,
+    /// Run-level modeled footprint floor, as static sizing read it.
+    mem_cap_floor_bytes: i64,
+    /// Run-level modeled footprint safety factor, as static sizing read it.
+    outer_mem_safety_factor: f64,
     /// SMALL forcing-function defaults applied to a step that DECLARES NOTHING for a dimension
     /// (see `model::DEFAULT_SMALL_*`): an undeclared step is boxed into a tight
     /// 1-GiB memory.max / 1-core cpu.max / 10-s CPU-time floor so it must declare real needs.
@@ -1911,6 +1939,9 @@ impl Runner {
             default_jobs_env: capped.default_jobs_env.clone(),
             cgroups,
             mem_cap_factor: capped.mem_cap_factor,
+            max_mem_bytes: None,
+            mem_cap_floor_bytes: capped.mem_cap_floor_bytes,
+            outer_mem_safety_factor: capped.outer_mem_safety_factor,
             default_step_mem_cap_bytes: capped.default_step_mem_cap_bytes,
             default_step_cpu_count: capped.default_step_cpu_count,
             default_step_cpu_timeout: capped.default_step_cpu_timeout,
@@ -1931,6 +1962,8 @@ impl Runner {
                 running_pids: HashMap::new(),
                 aborted: HashMap::new(),
                 resource_avail,
+                memory_reserved_bytes: HashMap::new(),
+                memory_wait_reported: HashSet::new(),
                 failed: false,
                 stop: false,
                 step_profile_rows: Vec::new(),
@@ -1951,6 +1984,46 @@ impl Runner {
             })),
             #[cfg(test)]
             supervisor_override: None,
+        }
+    }
+
+    /// The memory reservation `step` may take now, or why it must wait.
+    ///
+    /// `Ok(None)` is the no-budget run: nothing is reserved and admission
+    /// is unchanged. With a budget, the step charges the same
+    /// width-scaled cap static sizing and spawn use, and the running
+    /// caps plus it must fit after the same floor and safety factor.
+    /// This only decides; the caller records the reservation under the
+    /// same lock, once every other gate has also admitted the step.
+    fn memory_reservation(&self, sh: &Shared, step: &Step) -> Result<Option<i64>, MemoryWait> {
+        let Some(budget_bytes) = self.max_mem_bytes else {
+            return Ok(None);
+        };
+        let cap_bytes = modeled_step_mem_cap_bytes(
+            step,
+            effective_cpu_count(step, self.default_step_cpu_count),
+            self.mem_cap_factor,
+            self.default_step_mem_cap_bytes,
+        );
+        let reserved_bytes = sh
+            .memory_reserved_bytes
+            .values()
+            .copied()
+            .fold(0, i64::saturating_add);
+        let footprint_bytes = modeled_footprint_bytes(
+            self.mem_cap_floor_bytes,
+            self.outer_mem_safety_factor,
+            reserved_bytes.saturating_add(cap_bytes),
+        );
+        if memory_footprint_fits(footprint_bytes, budget_bytes) {
+            Ok(Some(cap_bytes))
+        } else {
+            Err(MemoryWait {
+                cap_bytes,
+                reserved_bytes,
+                footprint_bytes,
+                budget_bytes,
+            })
         }
     }
 
@@ -2386,6 +2459,30 @@ impl Runner {
                         if !res_free(&sh, &step) {
                             continue;
                         }
+                        // Modeled memory packing. Continuing the scan is
+                        // the point: a lighter ready step behind this one
+                        // may still fit. The gate sits before the shared
+                        // resource tickets, whose strict order would let
+                        // a memory-blocked step queue ahead of that
+                        // backfill, and the reservation is recorded only
+                        // after the tickets admit the step too.
+                        let memory_reservation = match self.memory_reservation(&sh, &step) {
+                            Ok(reservation) => reservation,
+                            Err(wait) => {
+                                if sh.memory_wait_reported.insert(tag.clone()) {
+                                    emit(&format!(
+                                        "[{tag}] WAIT memory: modeled footprint {} bytes \
+                                         (running caps {} bytes + step cap {} bytes, with \
+                                         floor/safety) does not fit budget {} bytes",
+                                        wait.footprint_bytes,
+                                        wait.reserved_bytes,
+                                        wait.cap_bytes,
+                                        wait.budget_bytes,
+                                    ));
+                                }
+                                continue;
+                            }
+                        };
                         let resource_reservation = match &self.resource_coordinator {
                             Some(coordinator)
                                 if step.hint.resources.values().any(|demand| *demand > 0) =>
@@ -2444,6 +2541,9 @@ impl Runner {
                             _ => Ok(None),
                         };
                         sh.running.insert(tag.clone());
+                        if let Some(bytes) = memory_reservation {
+                            sh.memory_reserved_bytes.insert(tag.clone(), bytes);
+                        }
                         acquire(&mut sh, &step);
                         launchable.push((step, resource_reservation));
                     }
@@ -2460,7 +2560,8 @@ impl Runner {
                     // `Runner::new`, so it is >= 1). And with `running` empty no worker thread can
                     // be mutating `sh.done` or `sh.resource_avail`, so the counts read below are
                     // stable rather than merely sampled, and `resource_avail` has returned to the
-                    // configured caps.
+                    // configured caps. No memory stays reserved either, so a memory-blocked
+                    // step here does not fit the budget even alone; the CLI refuses it earlier.
                     let accounted = sh.done.len()
                         + skipped.len()
                         + self.intentional_skips.len()
@@ -5398,6 +5499,7 @@ pub fn run_dag_boxed_deadline_limited_with_cpu(
         resource_caps_path,
         None,
         Vec::new(),
+        None,
     )
 }
 
@@ -5427,12 +5529,15 @@ pub fn run_dag_boxed_deadline_limited_with_resource_caps(
         resource_caps_path,
         None,
         Vec::new(),
+        None,
     )
 }
 
-/// CLI-only deepest scheduler path carrying an opt-in cgroup time-series interval.
+/// CLI-only deepest scheduler path, carrying the effective memory budget
+/// and an opt-in cgroup time-series interval.
 ///
-/// Public library wrappers intentionally retain their existing signatures and pass no interval.
+/// Public library wrappers intentionally retain their existing signatures
+/// and pass no budget or interval, so library admission is unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
     cfg: &DagConfig,
@@ -5446,6 +5551,7 @@ pub(crate) fn run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
     resource_caps_path: Option<PathBuf>,
     profile_timeseries_interval: Option<Duration>,
     runtime_skips: Vec<(String, String)>,
+    max_mem_bytes: Option<i64>,
 ) -> RunResult {
     run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
         cfg,
@@ -5460,6 +5566,7 @@ pub(crate) fn run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
         resource_caps_path,
         profile_timeseries_interval,
         runtime_skips,
+        max_mem_bytes,
     )
 }
 
@@ -5487,6 +5594,7 @@ pub(crate) fn run_dag_boxed_limited_with_timeseries(
         None,
         profile_timeseries_interval,
         Vec::new(),
+        None,
     )
 }
 
@@ -5504,6 +5612,7 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
     resource_caps_path: Option<PathBuf>,
     profile_timeseries_interval: Option<Duration>,
     runtime_skips: Vec<(String, String)>,
+    max_mem_bytes: Option<i64>,
 ) -> RunResult {
     if let Some(interval) = profile_timeseries_interval {
         if !(Duration::from_millis(50)..=Duration::from_secs(10)).contains(&interval) {
@@ -5713,6 +5822,7 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
         profile_timeseries_interval,
     );
     runner.runtime_skips = runtime_skips;
+    runner.max_mem_bytes = max_mem_bytes;
     // ANNOUNCE THE EVIDENCE PATH ONCE, AT THE START. A durable log nobody can find is not
     // evidence; and printing it only on failure is printing it only where the run still had a
     // chance to print something. Stated up front, it is on the console even for a run that is
@@ -7997,6 +8107,7 @@ int main(void) {
                 "setup.node22".to_string(),
                 "host node v16 < 20; Node 22 not provisioned".to_string(),
             )],
+            None,
         );
         assert!(res.ok);
         assert!(!forbidden.exists());
@@ -8370,6 +8481,479 @@ int main(void) {
         assert_eq!(default_width_limited.max_concurrent_steps, 2);
 
         let _ = std::fs::remove_dir_all(&barrier_root);
+    }
+
+    // ------------------------------------------------- modeled memory packing (#1592)
+    //
+    // File barriers, not elapsed time: a step announces that it started
+    // and waits until the test releases it. Scheduler state read under
+    // its lock distinguishes "not admitted" from "admitted but slow to
+    // spawn", which a started file alone cannot do. Tags are unique per
+    // case because EMITTED is process-wide and tests run concurrently.
+
+    fn packing_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("dagrun_packing_{label}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn packing_step(dir: &std::path::Path, group: &str, job: &str, cap: i64) -> Step {
+        // The bound only keeps a failed run from wedging the suite; the
+        // release guard frees every barrier long before it can fire.
+        let mut item = step(
+            group,
+            job,
+            &format!(
+                "touch \"$DAGRUN_TEST_PACKING/{job}.started\"; \
+                 for _ in $(seq 1 6000); do \
+                   [ -e \"$DAGRUN_TEST_PACKING/{job}.release\" ] && exit 0; sleep 0.01; \
+                 done; exit 9"
+            ),
+            &[],
+            0.0,
+            &[],
+        );
+        item.env.insert(
+            "DAGRUN_TEST_PACKING".to_string(),
+            dir.to_string_lossy().into_owned(),
+        );
+        item.hint.hard_mem_max_bytes = Some(cap);
+        item
+    }
+
+    fn packing_cfg(steps: Vec<Step>, floor: i64, safety: f64) -> DagConfig {
+        DagConfig {
+            steps,
+            mem_cap_factor: 1.0,
+            mem_cap_floor_bytes: floor,
+            outer_mem_safety_factor: safety,
+            default_step_cpu_timeout: 0,
+            ..Default::default()
+        }
+    }
+
+    fn packing_runner(
+        cfg: &DagConfig,
+        order: &[&str],
+        budget: Option<i64>,
+        keep_going: bool,
+        max_cpus: i64,
+    ) -> Runner {
+        let mut runner = Runner::new(
+            cfg,
+            4,
+            max_cpus,
+            keep_going,
+            0,
+            None,
+            Some(order.iter().map(|tag| tag.to_string()).collect()),
+            None,
+            None,
+            None,
+            None,
+        );
+        runner.max_mem_bytes = budget;
+        runner
+    }
+
+    fn wait_packing_started(dir: &std::path::Path, jobs: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !jobs
+            .iter()
+            .all(|job| dir.join(format!("{job}.started")).exists())
+        {
+            assert!(Instant::now() < deadline, "steps never started: {jobs:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn release_packing(dir: &std::path::Path, jobs: &[&str]) {
+        for job in jobs {
+            let _ = std::fs::write(dir.join(format!("{job}.release")), "");
+        }
+    }
+
+    struct PackingRelease {
+        dir: PathBuf,
+        jobs: Vec<String>,
+    }
+
+    impl Drop for PackingRelease {
+        fn drop(&mut self) {
+            for job in &self.jobs {
+                let _ = std::fs::write(self.dir.join(format!("{job}.release")), "");
+            }
+        }
+    }
+
+    fn run_packing_barrier(
+        runner: &Runner,
+        dir: &std::path::Path,
+        jobs: &[&str],
+        body: impl FnOnce(),
+    ) -> (bool, f64) {
+        thread::scope(|scope| {
+            // Declared first, so on a panic it drops after the handle and
+            // before the scope joins the runner: no barrier stays held.
+            let _release = PackingRelease {
+                dir: dir.to_path_buf(),
+                jobs: jobs.iter().map(|job| job.to_string()).collect(),
+            };
+            let handle = scope.spawn(|| runner.run());
+            body();
+            handle.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn light_steps_backfill_around_a_memory_blocked_step() {
+        // Budget 10 with caps 6, 5, 2, 2: the worst pair busts it, so
+        // the static planning count is one. The actual set 6 + 2 + 2
+        // fits exactly, and 6 and 5 are never admitted together.
+        let dir = packing_dir("backfill");
+        let jobs = ["six", "five", "two-a", "two-b"];
+        let cfg = packing_cfg(
+            jobs.iter()
+                .zip([6, 5, 2, 2])
+                .map(|(job, cap)| packing_step(&dir, "pack", job, cap))
+                .collect(),
+            0,
+            1.0,
+        );
+        assert_eq!(crate::sizing::jobs_for_budget(&cfg, 10), (1, 6));
+        let runner = packing_runner(
+            &cfg,
+            &["pack.six", "pack.five", "pack.two-a", "pack.two-b"],
+            Some(10),
+            false,
+            4,
+        );
+        let (ok, wall) = run_packing_barrier(&runner, &dir, &jobs, || {
+            wait_packing_started(&dir, &["six", "two-a", "two-b"]);
+            {
+                let sh = lock_shared(&runner.shared);
+                assert_eq!(
+                    sh.running,
+                    HashSet::from([
+                        "pack.six".to_string(),
+                        "pack.two-a".to_string(),
+                        "pack.two-b".to_string(),
+                    ])
+                );
+                assert_eq!(
+                    sh.memory_reserved_bytes,
+                    HashMap::from([
+                        ("pack.six".to_string(), 6),
+                        ("pack.two-a".to_string(), 2),
+                        ("pack.two-b".to_string(), 2),
+                    ])
+                );
+            }
+            assert!(!dir.join("five.started").exists());
+            release_packing(&dir, &["six", "two-a", "two-b"]);
+            wait_packing_started(&dir, &["five"]);
+            release_packing(&dir, &["five"]);
+        });
+        assert!(ok);
+        assert!(lock_shared(&runner.shared).memory_reserved_bytes.is_empty());
+        assert_eq!(runner.result(wall).max_concurrent_steps, 3);
+        assert_eq!(
+            emitted_containing("[pack.five] WAIT memory:"),
+            vec!["[pack.five] WAIT memory: modeled footprint 11 bytes \
+                 (running caps 6 bytes + step cap 5 bytes, with floor/safety) \
+                 does not fit budget 10 bytes"
+                .to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_budget_admits_the_same_steps_unchanged() {
+        let dir = packing_dir("absent");
+        let jobs = ["six", "five", "two-a", "two-b"];
+        let cfg = packing_cfg(
+            jobs.iter()
+                .zip([6, 5, 2, 2])
+                .map(|(job, cap)| packing_step(&dir, "nopack", job, cap))
+                .collect(),
+            0,
+            1.0,
+        );
+        let runner = packing_runner(
+            &cfg,
+            &["nopack.six", "nopack.five", "nopack.two-a", "nopack.two-b"],
+            None,
+            false,
+            4,
+        );
+        let (ok, _wall) = run_packing_barrier(&runner, &dir, &jobs, || {
+            wait_packing_started(&dir, &jobs);
+            let sh = lock_shared(&runner.shared);
+            assert_eq!(sh.running.len(), 4);
+            assert!(sh.memory_reserved_bytes.is_empty());
+            drop(sh);
+            release_packing(&dir, &jobs);
+        });
+        assert!(ok);
+        assert!(emitted_containing("[nopack.")
+            .iter()
+            .all(|line| { !line.contains("WAIT memory") }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safety_factor_bounds_the_actual_running_set() {
+        // Raw caps 3 + 3 fit budget 10, but the existing footprint
+        // function applies the outer safety factor first: 2 x 6 = 12.
+        let dir = packing_dir("safety");
+        let cfg = packing_cfg(
+            vec![
+                packing_step(&dir, "packsafety", "first", 3),
+                packing_step(&dir, "packsafety", "second", 3),
+            ],
+            0,
+            2.0,
+        );
+        let runner = packing_runner(
+            &cfg,
+            &["packsafety.first", "packsafety.second"],
+            Some(10),
+            false,
+            4,
+        );
+        let (ok, _wall) = run_packing_barrier(&runner, &dir, &["first", "second"], || {
+            wait_packing_started(&dir, &["first"]);
+            {
+                let sh = lock_shared(&runner.shared);
+                assert_eq!(sh.running, HashSet::from(["packsafety.first".to_string()]));
+                assert_eq!(
+                    sh.memory_reserved_bytes,
+                    HashMap::from([("packsafety.first".to_string(), 3)])
+                );
+            }
+            release_packing(&dir, &["first"]);
+            wait_packing_started(&dir, &["second"]);
+            release_packing(&dir, &["second"]);
+        });
+        assert!(ok);
+        let waits = emitted_containing("[packsafety.second] WAIT memory:");
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert!(waits[0].contains("modeled footprint 12 bytes"), "{waits:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footprint_floor_is_a_lower_bound_not_an_addend() {
+        // max(floor 9, caps 6 + 4) = 10 fits. Charging the floor on top
+        // of the caps would refuse a set the planning footprint admits.
+        let dir = packing_dir("floor");
+        let cfg = packing_cfg(
+            vec![
+                packing_step(&dir, "packfloor", "six", 6),
+                packing_step(&dir, "packfloor", "four", 4),
+            ],
+            9,
+            1.0,
+        );
+        let runner = packing_runner(
+            &cfg,
+            &["packfloor.six", "packfloor.four"],
+            Some(10),
+            false,
+            4,
+        );
+        let (ok, _wall) = run_packing_barrier(&runner, &dir, &["six", "four"], || {
+            wait_packing_started(&dir, &["six", "four"]);
+            {
+                let sh = lock_shared(&runner.shared);
+                assert_eq!(
+                    sh.memory_reserved_bytes,
+                    HashMap::from([
+                        ("packfloor.six".to_string(), 6),
+                        ("packfloor.four".to_string(), 4),
+                    ])
+                );
+            }
+            release_packing(&dir, &["six", "four"]);
+        });
+        assert!(ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reservation_uses_the_width_scaled_cap() {
+        // A CPU-bound 2-byte baseline at width 8 reserves 4, exactly the
+        // cap spawn enforces, so 4 + 5 busts budget 8 where the unscaled
+        // 2 + 5 would have fitted.
+        let dir = packing_dir("width");
+        let mut wide = packing_step(&dir, "packwide", "wide", 0);
+        wide.hint.hard_mem_max_bytes = None;
+        wide.hint.rss_baseline_bytes = Some(2);
+        wide.hint.classification = StepClass::CpuBound;
+        wide.hint.preferred_inner_jobs = Some(8);
+        wide.jobs_flag = Some(String::new());
+        let cfg = packing_cfg(
+            vec![wide, packing_step(&dir, "packwide", "five", 5)],
+            0,
+            1.0,
+        );
+        let runner = packing_runner(&cfg, &["packwide.wide", "packwide.five"], Some(8), false, 8);
+        let (ok, _wall) = run_packing_barrier(&runner, &dir, &["wide", "five"], || {
+            wait_packing_started(&dir, &["wide"]);
+            {
+                let sh = lock_shared(&runner.shared);
+                assert_eq!(sh.running, HashSet::from(["packwide.wide".to_string()]));
+                assert_eq!(
+                    sh.memory_reserved_bytes,
+                    HashMap::from([("packwide.wide".to_string(), 4)])
+                );
+            }
+            release_packing(&dir, &["wide"]);
+            wait_packing_started(&dir, &["five"]);
+            release_packing(&dir, &["five"]);
+        });
+        assert!(ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_failure_retires_its_reservation_exactly_once() {
+        // The NUL in the environment makes spawn itself refuse. Five was
+        // blocked by six in the admission scan, so it can run afterwards
+        // only if the spawn-failure retire handed the reservation back.
+        let dir = packing_dir("spawn");
+        let mut six = step("packspawn", "six", "true", &[], 0.0, &[]);
+        six.env
+            .insert("BAD".to_string(), "embedded\0nul".to_string());
+        six.hint.hard_mem_max_bytes = Some(6);
+        let mut five = step("packspawn", "five", "true", &[], 0.0, &[]);
+        five.hint.hard_mem_max_bytes = Some(5);
+        let cfg = packing_cfg(vec![six, five], 0, 1.0);
+        let runner = packing_runner(
+            &cfg,
+            &["packspawn.six", "packspawn.five"],
+            Some(10),
+            true,
+            4,
+        );
+        let (ok, wall) = runner.run();
+        assert!(!ok);
+        let outcomes: HashMap<String, StepOutcome> = runner
+            .result(wall)
+            .outcomes
+            .into_iter()
+            .map(|outcome| (outcome.tag.clone(), outcome))
+            .collect();
+        assert!(outcomes["packspawn.six"].summary.contains("spawn failed"));
+        assert!(outcomes["packspawn.five"].ok);
+        {
+            let mut sh = lock_shared(&runner.shared);
+            assert!(sh.memory_reserved_bytes.is_empty());
+            assert!(!retire(&mut sh, &runner.steps["packspawn.six"]));
+            assert!(sh.memory_reserved_bytes.is_empty());
+        }
+        assert_eq!(emitted_containing("[packspawn.five] WAIT memory:").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infeasible_memory_budget_is_a_terminal_starve_not_a_hang() {
+        // The CLI refuses this graph before scheduling. A crate caller
+        // who supplies it anyway gets the existing refusal, with the
+        // wait line naming the numbers, not a silent sleep.
+        let mut eleven = step("packstarve", "eleven", "true", &[], 0.0, &[]);
+        eleven.hint.hard_mem_max_bytes = Some(11);
+        let cfg = packing_cfg(vec![eleven], 0, 1.0);
+        let runner = packing_runner(&cfg, &["packstarve.eleven"], Some(10), false, 4);
+        let (ok, wall) = runner.run();
+        assert!(!ok);
+        let result = runner.result(wall);
+        assert!(result.outcomes.is_empty());
+        assert_eq!(result.not_launched, vec!["packstarve.eleven".to_string()]);
+        assert_eq!(
+            emitted_containing("[packstarve.eleven] WAIT memory:").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn memory_reservation_charges_the_default_and_keeps_absence_unbounded() {
+        let undeclared = step("packdefault", "step", "true", &[], 0.0, &[]);
+        let mut cfg = packing_cfg(vec![undeclared], 0, 1.0);
+        cfg.default_step_mem_cap_bytes = Some(7);
+        let runner = packing_runner(&cfg, &["packdefault.step"], Some(10), false, 4);
+        {
+            let sh = lock_shared(&runner.shared);
+            assert_eq!(
+                runner.memory_reservation(&sh, &runner.steps["packdefault.step"]),
+                Ok(Some(7))
+            );
+        }
+        cfg.default_step_mem_cap_bytes = None;
+        let runner = packing_runner(&cfg, &["packdefault.step"], Some(i64::MAX), false, 4);
+        let sh = lock_shared(&runner.shared);
+        let wait = runner
+            .memory_reservation(&sh, &runner.steps["packdefault.step"])
+            .unwrap_err();
+        assert_eq!(wait.cap_bytes, i64::MAX);
+        assert_eq!(wait.footprint_bytes, i64::MAX);
+    }
+
+    #[test]
+    fn shared_resource_wait_does_not_hold_a_memory_reservation() {
+        // Rust-only gate order. The 9-byte step waits on a shared ticket
+        // another holder owns; reserving its bytes first would also block
+        // the 2-byte step behind it at budget 10.
+        let dir = packing_dir("shared");
+        let state = dir.join("resource-caps.json");
+        std::fs::write(&state, br#"{"next_ticket":0,"requests":[]}"#).unwrap();
+        let capacities = caps(&[("slot", 1)]);
+        let external = ResourceCoordinator::new(state.clone(), capacities.clone()).unwrap();
+        let SharedResourceAcquire::Granted {
+            reservation: holder,
+            ..
+        } = external
+            .try_acquire("external.holder", &caps(&[("slot", 1)]))
+            .unwrap()
+        else {
+            panic!("the external holder must be granted the slot");
+        };
+        let mut holder = Some(holder);
+        let mut heavy = packing_step(&dir, "packshared", "heavy", 9);
+        heavy.hint.resources = caps(&[("slot", 1)]);
+        let mut cfg = packing_cfg(
+            vec![heavy, packing_step(&dir, "packshared", "light", 2)],
+            0,
+            1.0,
+        );
+        cfg.resource_caps = capacities.clone();
+        let mut runner = packing_runner(
+            &cfg,
+            &["packshared.heavy", "packshared.light"],
+            Some(10),
+            false,
+            4,
+        );
+        runner.resource_coordinator = Some(ResourceCoordinator::new(state, capacities).unwrap());
+        let (ok, _wall) = run_packing_barrier(&runner, &dir, &["heavy", "light"], || {
+            wait_packing_started(&dir, &["light"]);
+            {
+                let sh = lock_shared(&runner.shared);
+                assert_eq!(sh.running, HashSet::from(["packshared.light".to_string()]));
+                assert_eq!(
+                    sh.memory_reserved_bytes,
+                    HashMap::from([("packshared.light".to_string(), 2)])
+                );
+            }
+            release_packing(&dir, &["light"]);
+            drop(holder.take());
+            wait_packing_started(&dir, &["heavy"]);
+            release_packing(&dir, &["heavy"]);
+        });
+        assert!(ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[derive(Default)]
@@ -10694,6 +11278,8 @@ int main(void) {
         sh.active_processes = 2;
         sh.counted_processes.insert(one.tag());
         sh.counted_processes.insert("g.peer".to_string());
+        sh.memory_reserved_bytes.insert(one.tag(), 6);
+        sh.memory_reserved_bytes.insert("g.peer".to_string(), 2);
 
         // The child-exit path uncounts as soon as `try_wait` returns, LONG before the step
         // retires. `retire` then uncounts again, which is why `uncount_process` needs its own
@@ -10720,6 +11306,11 @@ int main(void) {
         assert_eq!(
             sh.active_processes, 1,
             "retiring twice must not uncount a child that belongs to another step"
+        );
+        assert_eq!(
+            sh.memory_reserved_bytes,
+            HashMap::from([("g.peer".to_string(), 2)]),
+            "only the retiring step's modeled bytes come back"
         );
     }
 

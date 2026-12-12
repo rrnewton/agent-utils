@@ -82,6 +82,14 @@ pub(crate) fn nested_coordinator_restore_failures() -> u64 {
 pub trait CgroupManager: Send + Sync {
     /// Whether per-step containment is actually usable on this host.
     fn enabled(&self) -> bool;
+    /// The own scope's `MemoryMax` after it was read back off the live unit.
+    ///
+    /// DEFAULTS TO `None`. Only the verified own-scope route has such a number: a delegated
+    /// aggregate root already bounds the run budget, and an unverified or absent scope has
+    /// nothing planning may clamp to.
+    fn verified_outer_memory_max_bytes(&self) -> Option<i64> {
+        None
+    }
     /// What this manager actually contains, for the durable record.
     ///
     /// DEFAULTS TO `Unknown`, DELIBERATELY. An implementation that does not answer must not have
@@ -2461,6 +2469,8 @@ pub struct Cgroups {
     /// owning scheduler reads `memory.events.local` instead. Cleared on cleanup because sweeps
     /// may reuse a tag with the same manager.
     delegated: Mutex<HashSet<String>>,
+    /// Set only by the CLI after the own scope's limits read back as requested.
+    verified_outer_memory_max: Option<i64>,
 }
 
 impl Cgroups {
@@ -2573,6 +2583,7 @@ impl Cgroups {
             delegated_ancestor_cpu_known: true,
             nested_coordinator: None,
             delegated: Mutex::new(HashSet::new()),
+            verified_outer_memory_max: None,
         }
     }
 
@@ -2659,6 +2670,7 @@ impl Cgroups {
             delegated_ancestor_cpu_known: true,
             nested_coordinator: None,
             delegated: Mutex::new(HashSet::new()),
+            verified_outer_memory_max: None,
         };
         let Some(own) = my_cgroup_path() else {
             return disabled;
@@ -2695,7 +2707,14 @@ impl Cgroups {
             delegated_ancestor_cpu_known: true,
             nested_coordinator: None,
             delegated: Mutex::new(HashSet::new()),
+            verified_outer_memory_max: None,
         }
+    }
+
+    /// Record the own scope's `MemoryMax` after the CLI verified the live readback.
+    pub(crate) fn with_verified_outer_memory_max(mut self, cap: Option<i64>) -> Self {
+        self.verified_outer_memory_max = cap;
+        self
     }
 
     /// What this manager can enforce.
@@ -2713,6 +2732,10 @@ impl Default for Cgroups {
 impl CgroupManager for Cgroups {
     fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    fn verified_outer_memory_max_bytes(&self) -> Option<i64> {
+        self.verified_outer_memory_max
     }
 
     /// The two routes report DIFFERENT states, which is the point: `Full` boxes the run, `KillOnly`
@@ -3816,6 +3839,7 @@ mod tests {
             delegated_ancestor_cpu_known: true,
             nested_coordinator: None,
             delegated: Mutex::new(HashSet::new()),
+            verified_outer_memory_max: None,
         };
         let marker = scope.join("user-command-ran");
         let wrapped = cg.prepare_command(
@@ -3851,6 +3875,7 @@ mod tests {
             delegated_ancestor_cpu_known: true,
             nested_coordinator: None,
             delegated: Mutex::new(HashSet::new()),
+            verified_outer_memory_max: None,
         };
         let applied = scope.join(sanitize("g.j")).join("memory.max");
 
@@ -4116,6 +4141,7 @@ mod tests {
             delegated_ancestor_cpu_known: true,
             nested_coordinator: None,
             delegated: Mutex::new(HashSet::new()),
+            verified_outer_memory_max: None,
         }
     }
 

@@ -560,19 +560,30 @@ boundary, never widen it. The binding ceiling is named on stderr and the live va
 back before work starts, so `--max-mem 20G` bounds what the run can actually take from the
 host rather than only what its arithmetic assumed. A `MemoryMax` is a CEILING, not a
 reservation: two such runs on one 32 GiB host are each bounded at 20 GiB, and neither is
-holding 20 GiB — sizing a host for concurrent runs is still the caller's arithmetic. It is
-a whole-run ceiling, not an admission gate either: two steps whose
-caps each fit the budget can still be admitted together when their sum does not, and the
-scope's own `memory.max` is then what stops the run.
+holding 20 GiB — sizing a host for concurrent runs is still the caller's arithmetic.
+When the verified outer `MemoryMax` is smaller than the request, planning and
+packing below use that smaller number. A delegated run is already bounded by
+its aggregate root.
 
-`--max-mem` also derives a conservative, model-based `--max-steps` ceiling from the worst-case
-footprint at each step's applied inner width. If an explicit step ceiling is
-also present, the tighter value wins. Hard caps, learned/authored RSS, runtime
-defaults, the outer safety factor, and selected `engine_only` steps all count;
-intentional skips do not. If even one runnable step or the configured footprint
-floor exceeds the budget, the run refuses instead of claiming one step fits.
-CPA reports the same state as `infeasible-memory`. Named resources act as semaphores in
-addition to the step and memory limits. A failed step prevents only dependent work. With
+In the run, `--max-mem` packs modeled caps. A ready step starts only when the
+footprint of the running steps plus its own width-scaled cap fits the budget.
+The configured floor and outer safety factor are included. A step that does
+not fit yet waits, with one named `WAIT memory` line. Lighter ready steps may
+backfill past it. `--max-steps` remains the active-step ceiling, whether it
+was explicit or came from `--max-cpus`. The printed modeled static ceiling is
+only a planning bound over reachable sets. It no longer lowers that ceiling,
+so one heavy pair does not serialize light steps that fit around one of them.
+CPA still uses reachable sets when it allocates widths.
+
+Hard caps, learned or authored RSS, runtime defaults, and selected
+`engine_only` steps all count. Intentional skips do not. If even one runnable
+step or the configured footprint floor exceeds the budget, the run refuses
+before scheduling. CPA reports the same state as `infeasible-memory`. This is
+a model of one run alone. It reads no live host headroom per step and
+coordinates with no other process, so actual use can differ from the caps.
+Per-step caps and the outer scope remain the kernel backstops. Named
+resources act as semaphores in addition to the step and memory limits. A
+failed step prevents only dependent work. With
 `--keep-going`, independent ready work continues to launch; without it, the final report names
 every step that was not launched.
 
@@ -1125,9 +1136,9 @@ space, a quote or a `$(...)` stays one argument instead of becoming shell syntax
 
 ## Host-wide memory admission
 
-`--max-mem` gates ONE process against a snapshot of the host. It has no notion
-of what other runner invocations have already committed to, so two runs started
-a second apart each see the same headroom and both take it. `run --admission`
+`--max-mem` packs ONE run inside its own budget. It has no notion of what
+other runner invocations have already committed to, so two runs started a
+second apart can each take the same headroom. `run --admission`
 adds the missing shared state:
 
 ```sh
@@ -1140,6 +1151,8 @@ ledger every runner on the host shares -- the sibling of the core-reservation
 ledger, with the same `(pid, /proc starttime)` dead-holder reclaim, so a crashed
 run cannot subtract memory forever. It requires `--max-mem`: admission reserves
 a NUMBER, and the only figure available without one describes the whole host.
+Admission runs before scope bring-up, so it reserves the request even when the
+verified scope later clamps planning and packing to a smaller cap.
 
 There are three answers, not two:
 

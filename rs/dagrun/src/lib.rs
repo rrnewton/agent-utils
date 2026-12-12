@@ -5,7 +5,7 @@
 
 // dagrun library.
 //
-// Load a DAG of CI/build steps from JSON, model it, size it (memory-aware active-step ceiling), visualize
+// Load a DAG of CI/build steps from JSON, model it, size it (modeled memory planning), visualize
 // it (Graphviz DOT / ASCII), and RUN it concurrently with dependency + scarce-resource
 // gating and eager-exit on first failure.
 //

@@ -45,7 +45,8 @@ should call `run_dag_limited(..., max_steps=S, max_cpus=P)` when those limits
 differ. The former `cpu_jobs=P` keyword remains a compatibility alias. Library
 calls do not establish an outer cgroup, so `max_cpus=P` is a whole-run bandwidth
 cap only when the caller supplies equivalent outer containment; it is never a
-summed-width admission gate.
+summed-width admission gate. `run_dag_limited(..., max_mem_bytes=B)` adds the
+modeled in-run memory packing described below. `run_dag` has no such keyword.
 
 ## Quick start
 
@@ -133,7 +134,12 @@ reachable memory footprint. With `--max-mem`, it compares each feasible overlap
 ceiling down to serial execution and selects the widths/overlap with the smallest
 no-overcommit modeled makespan. It does not model how co-running work changes
 either curve; its reference makespan explains allocation, while the live runtime
-may oversubscribe the outer CPU quota.
+may oversubscribe the outer CPU quota. At run time, `--max-mem` packs the modeled
+caps of the steps actually running. A step that does not fit yet waits, lighter
+ready steps may backfill, and `--max-steps` remains the active-step ceiling. The
+printed static count is only a planning bound. A smaller verified outer
+`MemoryMax` clamps planning and packing. Packing models one run alone, with no
+live host headroom per step and no other process.
 
 Runs and sweeps auto-append raw CSV measurements to `./.dagrun/profiles/`
 relative to the current directory. Sweeps call this `--output-dir` (with

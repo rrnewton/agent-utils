@@ -43,7 +43,8 @@ leaves a self-managed fixed width unchanged; the run helpers then reject it if
 it exceeds `max_cpus`. Library helpers do not establish an outer scope, so
 `max_cpus` is a whole-run bandwidth cap only when the caller supplies equivalent
 outer containment; it does not serialize steps whose declared widths sum above
-that value.
+that value. Modeled memory packing is in the CLI `--max-mem` path. The public
+library wrappers keep their existing signatures and take no memory budget.
 
 For Rust harnesses, cargo-nextest supplies libtest's `--exact TEST` arguments,
 so the process snapshot can bind each child to its test. Ordinary `cargo test`

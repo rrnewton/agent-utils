@@ -30,7 +30,9 @@ pre-0.13 outer-fan-out-only library caller should migrate to the limited API and
 choose both values deliberately. These library calls do not establish an outer
 CPU quota: without caller-supplied containment, `max_cpus` caps individual
 runner-controlled widths but does not cap aggregate bandwidth or serialize
-overlapping widths.
+overlapping widths. `run_dag_limited(..., max_mem_bytes=B)` adds modeled
+in-run memory packing, with no outer cgroup established by the call. `run_dag`
+has no such keyword.
 The low-level `allocate_widths(...)` helper raises
 `InfeasibleAllocationError` when a self-managed fixed command width exceeds
 its core budget; 0.15 makes that refusal explicit instead of returning a

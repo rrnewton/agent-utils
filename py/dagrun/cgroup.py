@@ -2379,6 +2379,10 @@ class Cgroups:
         # can bound each worker's PID count — the one axis cpu.max/memory.max cannot contain (a
         # fork bomb exhausts PIDs, not CPU or RAM). See :meth:`set_worker_pids_max`.
         self.worker_pids_max: int | None = None
+        # The own scope's MemoryMax after the CLI read it back off the live unit. Set only on
+        # that verified route: a delegated aggregate root already bounds the run budget, and
+        # an unverified or absent scope has no number planning may clamp to.
+        self.verified_outer_memory_max_bytes: int | None = None
         # A top-level run discovers its systemd scope from the in-scope sentinel. A nested run
         # receives an already-empty step root from its parent and adopts that exact root only
         # after the CLI verified the live ``root/supervisor`` membership.

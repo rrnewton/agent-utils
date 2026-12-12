@@ -1,7 +1,9 @@
 """Memory-footprint modeling and safe concurrency selection.
 
 The model enumerates dependency-compatible and resource-compatible steps that may run
-together, then chooses the largest concurrency that fits the supplied memory budget.
+together for planning and infeasibility checks.  At run time the scheduler applies the
+same per-step caps and footprint function to the set that is actually running, so a
+light step can backfill around a heavy one that does not fit yet.
 """
 
 from __future__ import annotations
@@ -245,6 +247,26 @@ def _step_mem_cap_for_inner_jobs(
     return max(cap, _scaled_for_width_i64(cap, inner_jobs))
 
 
+def _modeled_step_mem_cap_bytes(
+    cfg: DagConfig, step: Step, inner_jobs: int | None
+) -> int:
+    """One step's modeled cap under ``cfg``, with absence kept unbounded.
+
+    This is the width-scaled hard, RSS-derived, or default cap that spawn
+    enforces.  When no finite cap exists the i64 sentinel makes every
+    finite budget refuse the step instead of charging it nothing.
+    Planning and in-run packing share this so they cannot price the same
+    step differently.
+    """
+    cap = _step_mem_cap_for_inner_jobs(
+        step,
+        inner_jobs,
+        mem_cap_factor=cfg.mem_cap_factor,
+        default_cap_bytes=cfg.default_step_mem_cap_bytes,
+    )
+    return _I64_MAX if cap is None else cap
+
+
 def transitive_deps(steps: Sequence[Step]) -> dict[str, set[str]]:
     """Map each step tag to all transitive dependencies without recursive call depth.
 
@@ -315,13 +337,7 @@ def schedulable_peak_mem_bytes(
             width_for_step = inner_jobs
         else:
             width_for_step = effective_cpu_count(step, cfg.default_step_cpu_count)
-        cap = _step_mem_cap_for_inner_jobs(
-            step,
-            width_for_step,
-            mem_cap_factor=cfg.mem_cap_factor,
-            default_cap_bytes=cfg.default_step_mem_cap_bytes,
-        )
-        return _I64_MAX if cap is None else cap
+        return _modeled_step_mem_cap_bytes(cfg, step, width_for_step)
 
     if width == 0:
         return 0, ()
@@ -385,6 +401,16 @@ def _outer_mem_footprint_bytes(cfg: DagConfig, peak: int) -> int:
     )
 
 
+def _modeled_footprint_bytes(cfg: DagConfig, caps: Sequence[int]) -> int:
+    """Footprint of one concrete set of step caps, floor and safety included.
+
+    The saturating sum is the point: two caps whose total overflows i64
+    yield the unbounded sentinel, which fits no finite budget, rather
+    than a wrapped small number that would admit both steps.
+    """
+    return _outer_mem_footprint_bytes(cfg, _saturating_sum_i64(caps))
+
+
 def _memory_footprint_fits(footprint: int, budget: int) -> bool:
     """Whether a finite, non-overflowed footprint fits a finite budget."""
     return 0 <= footprint < _I64_MAX and footprint <= budget
@@ -396,6 +422,12 @@ def jobs_for_budget(cfg: DagConfig, budget: int) -> tuple[int, int]:
     The count is capped at the CPU count. Returns ``(0, one_step_footprint)`` when even one runnable
     step (or the configured floor) exceeds ``budget``; callers must refuse rather than silently
     execute an infeasible graph.
+
+    This is a static planning count, not the runtime ceiling.  It bounds
+    every reachable set of one size, so one heavy pair can hold it at one
+    while many light steps would fit together.  The scheduler instead
+    bounds the actual running set with the same footprint function, up
+    to the caller's own active-step ceiling.
     """
     ncpu = os.cpu_count() or 4
     one = jobs_footprint_bytes(cfg, 1)

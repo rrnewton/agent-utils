@@ -36,7 +36,8 @@ quota, these helpers do not cap aggregate CPU bandwidth or serialize overlapping
 widths. `cap_config_max_cpus` applies the same per-step cap to runner-controlled
 commands without starting a run; it leaves
 self-managed fixed widths unchanged so the run helpers can refuse an
-over-budget command truthfully.
+over-budget command truthfully. Modeled memory packing is in the CLI
+`--max-mem` path. The public library wrappers take no memory budget.
 The low-level `allocate_widths(...)` helper returns
 `Result<HashMap<_, _>, InfeasibleAllocationError>`; 0.15 makes an over-budget
 self-managed fixed command an explicit error rather than an executable-looking

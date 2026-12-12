@@ -362,7 +362,7 @@ def test_python_api_keeps_cpu_jobs_compatibility_aliases() -> None:
 def test_an_absent_step_ceiling_defaults_to_the_resolved_cpu_budget() -> None:
     """#36 dag-core-budget-split: an absent ``-s`` follows the RESOLVED ``-j``, at any size.
 
-    ``test_max_mem_and_explicit_max_steps_use_tighter_ceiling`` already pins the default at 7,
+    ``test_max_mem_planning_count_never_lowers_the_step_ceiling`` already pins the default at 7,
     but it hands ``_select_max_steps`` a bare 7 rather than resolving a typed flag, and 7 is
     small enough that a clamp on the default (``min(max_cpus, 8)`` is the one-token version)
     would leave it green.  The README and the user guide tell a user that ``run -j200`` alone
@@ -446,15 +446,18 @@ def test_delegated_parent_clamps_explicit_and_default_run_budgets(
     )
 
 
-def test_max_mem_and_explicit_max_steps_use_tighter_ceiling(
+def test_max_mem_planning_count_never_lowers_the_step_ceiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = _sleep_cfg(count=1)
     monkeypatch.setattr("dagrun.cli.jobs_for_budget", lambda _cfg, _budget: (5, 123))
+    # The static planning count is five in every budgeted call.  It is
+    # printed, never applied: the scheduler packs the actual running
+    # set, so the caller or CPU ceiling survives in both directions.
     assert _select_max_steps(cfg, _run_args(), 7) == 7
-    assert _select_max_steps(cfg, _run_args(max_mem="1G"), 7) == 5
+    assert _select_max_steps(cfg, _run_args(max_mem="1G"), 7) == 7
     assert _select_max_steps(cfg, _run_args(max_steps=3, max_mem="1G"), 7) == 3
-    assert _select_max_steps(cfg, _run_args(max_steps=9, max_mem="1G"), 7) == 5
+    assert _select_max_steps(cfg, _run_args(max_steps=9, max_mem="1G"), 7) == 9
 
 
 def test_nonbinding_max_mem_cannot_loosen_default_max_steps_past_max_cpus(
@@ -465,7 +468,7 @@ def test_nonbinding_max_mem_cannot_loosen_default_max_steps_past_max_cpus(
 
     assert _select_max_steps(cfg, _run_args(max_mem="1G"), 2) == 2
     evidence = capsys.readouterr().err
-    assert "modeled memory ceiling 316 active steps" in evidence
+    assert "modeled static ceiling 316 active steps" in evidence
     assert "base active-step ceiling 2" in evidence
     assert "final --max-steps 2" in evidence
 

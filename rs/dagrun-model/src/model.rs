@@ -243,7 +243,7 @@ pub struct WriteDomainPolicy {
 /// Per-step scheduling knowledge: scarce-resource demand, cost estimate, memory.
 ///
 /// Every field is optional (has a default). With none supplied the runner falls back to a
-/// fixed concurrency with no memory model; supplying them enables memory-aware active-step sizing and
+/// fixed concurrency with no memory model; supplying them enables modeled memory planning and packing and
 /// longest-processing-time dispatch ordering.
 #[derive(Debug, Clone, Default)]
 pub struct ResourceHint {
@@ -1311,7 +1311,8 @@ pub struct DagConfig {
     pub resource_caps: BTreeMap<String, i64>,
     /// Multiplier from a step's measured RSS baseline to its inner memory cap (headroom).
     pub mem_cap_factor: f64,
-    /// Lower bound (bytes) on the modeled worst-case footprint. Default 8 GiB.
+    /// Lower bound (bytes) on the modeled footprint, so planning and in-run packing never
+    /// conclude "0 fits". Default 8 GiB.
     pub mem_cap_floor_bytes: i64,
     /// Multiplier applied to the modeled peak to leave headroom. 1.0 = no inflation.
     pub outer_mem_safety_factor: f64,

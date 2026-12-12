@@ -165,6 +165,21 @@ pub(crate) fn step_mem_cap_for_inner_jobs_optional(
     }
 }
 
+/// The cap one step charges to a modeled footprint at `inner_jobs`.
+///
+/// Static sizing and runtime packing share this, so a step cannot be
+/// planned at one width-scaled cap and admitted at another. A step with
+/// no hard, RSS-derived, or default cap is unbounded, never free.
+pub(crate) fn modeled_step_mem_cap_bytes(
+    step: &Step,
+    inner_jobs: Option<i64>,
+    mem_cap_factor: f64,
+    default_cap_bytes: Option<i64>,
+) -> i64 {
+    step_mem_cap_for_inner_jobs_optional(step, inner_jobs, mem_cap_factor, default_cap_bytes)
+        .unwrap_or(i64::MAX)
+}
+
 /// Map each step tag to all transitive dependencies using an explicit deterministic DFS stack.
 ///
 /// This cannot overflow the call stack on a reverse-topological chain thousands of nodes deep.
@@ -260,13 +275,7 @@ pub fn schedulable_peak_mem_bytes(
 ) -> (i64, Vec<String>) {
     peak_mem_over_sets(cfg, jobs, &|s| {
         let width = inner_jobs.or_else(|| effective_cpu_count(s, cfg.default_step_cpu_count));
-        step_mem_cap_for_inner_jobs_optional(
-            s,
-            width,
-            cfg.mem_cap_factor,
-            cfg.default_step_mem_cap_bytes,
-        )
-        .unwrap_or(i64::MAX)
+        modeled_step_mem_cap_bytes(s, width, cfg.mem_cap_factor, cfg.default_step_mem_cap_bytes)
     })
 }
 
@@ -283,13 +292,7 @@ pub fn schedulable_peak_mem_bytes_widths(
             .get(&s.tag())
             .copied()
             .or_else(|| effective_cpu_count(s, cfg.default_step_cpu_count));
-        step_mem_cap_for_inner_jobs_optional(
-            s,
-            width,
-            cfg.mem_cap_factor,
-            cfg.default_step_mem_cap_bytes,
-        )
-        .unwrap_or(i64::MAX)
+        modeled_step_mem_cap_bytes(s, width, cfg.mem_cap_factor, cfg.default_step_mem_cap_bytes)
     })
 }
 
@@ -421,19 +424,32 @@ pub fn jobs_footprint_bytes(cfg: &DagConfig, jobs: i64, inner_jobs: Option<i64>)
 
 /// Apply the run-level floor and safety factor to one modeled peak.
 pub(crate) fn outer_mem_footprint_bytes(cfg: &DagConfig, peak: i64) -> i64 {
+    modeled_footprint_bytes(cfg.mem_cap_floor_bytes, cfg.outer_mem_safety_factor, peak)
+}
+
+/// Apply one floor and safety factor to one modeled peak.
+///
+/// The scheduler keeps only those two config fields, so this is the form
+/// runtime packing calls. Static sizing reaches it through
+/// [`outer_mem_footprint_bytes`], and the arithmetic stays in one place.
+pub(crate) fn modeled_footprint_bytes(
+    mem_cap_floor_bytes: i64,
+    outer_mem_safety_factor: f64,
+    peak: i64,
+) -> i64 {
     if peak == i64::MAX {
         return i64::MAX;
     }
-    let scaled = if cfg.outer_mem_safety_factor.is_finite() && cfg.outer_mem_safety_factor > 0.0 {
+    let scaled = if outer_mem_safety_factor.is_finite() && outer_mem_safety_factor > 0.0 {
         if peak > 0 {
-            ((peak as f64 * cfg.outer_mem_safety_factor) as i64).max(1)
+            ((peak as f64 * outer_mem_safety_factor) as i64).max(1)
         } else {
             0
         }
     } else {
         i64::MAX
     };
-    cfg.mem_cap_floor_bytes.max(0).max(scaled)
+    mem_cap_floor_bytes.max(0).max(scaled)
 }
 
 /// Whether a finite, non-overflowed footprint fits a finite budget.
@@ -441,7 +457,9 @@ pub(crate) fn memory_footprint_fits(footprint: i64, budget: i64) -> bool {
     (0..i64::MAX).contains(&footprint) && footprint <= budget
 }
 
-/// Largest active-step ceiling, capped at CPU count, whose worst-case footprint fits `budget`.
+/// Largest static active-step ceiling, capped at CPU count, whose worst-case footprint fits
+/// `budget`. Runtime packing may run more steps when the steps actually ready are lighter, so
+/// this count is a planning bound and the infeasibility check, not the run's step ceiling.
 /// Returns `(0, one_step_footprint)` when even one runnable step or the configured floor cannot
 /// fit; callers must refuse rather than execute an infeasible graph.
 pub fn jobs_for_budget(cfg: &DagConfig, budget: i64) -> (i64, i64) {

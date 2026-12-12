@@ -25,3 +25,15 @@ Gate per-step starts in both schedulers on live headroom (admission: MemAvailabl
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #113 dagrun-scheduler-memory-admission (https://github.com/rrnewton/agent-utils/issues/113) during Request 098 triage. Per-step cgroup boxing may be unavailable in the reporting environment, which is what made the static bound's cost visible.
+
+[spacecraft-preview] Modeled in-run slice, #1592 dagrun-scheduler-memory-admission. This issue stays open.
+
+Delivered: CLI `--max-mem` in both editions packs the modeled caps of the steps actually running. A blocked step waits with one named line, and lighter ready steps backfill. `--max-steps` remains the ceiling. The static sizer is now a printed planning bound and the one-step infeasibility refusal. CPA still uses reachable sets for width allocation. Python `run_dag_limited(..., max_mem_bytes=B)` exposes the same packing. A cross-language barrier case proves static count one, final ceiling four, and light steps alive beside the heavy step.
+
+Outer scope decision: clamp, do not merely record the gap. When the verified own-scope `MemoryMax` is smaller than `--max-mem`, CPA, the final stress guard, the planning refusal, and packing use the smaller number. A delegated run is already bounded by its aggregate root. An unboxed run has no outer cap. No budget still means no packing. Whole-run `--admission` runs before bring-up, so it may reserve the unclamped request.
+
+Still open, so the acceptance criteria are not met as written:
+
+- No live headroom. Packing does not re-read `MemAvailable` per step, and actual use can differ from modeled caps. A step can start when its modeled cap fits the budget but live headroom does not.
+- No cross-process per-step ledger. `--admission` remains a whole-run reservation made once before scope bring-up.
+- Rust public library wrappers take no memory budget. Python `run_dag(jobs=)` also has no packing keyword. Its combined limit is documented, and Rust names `combined_limit`, but neither compatibility call packs.

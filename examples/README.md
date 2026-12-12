@@ -97,16 +97,18 @@ dagrun run --dag examples/03-scarce-resource-browser.json --allow-cgroup-failure
 
 Each step carries a memory hint: `build.compile` and `test.integration` set `rss_baseline_bytes`
 (estimated peak RSS), and `test.fuzz` additionally pins a `hard_mem_max_bytes` cap that overrides its
-baseline. With those hints, `--max-mem` derives the largest `--max-steps` ceiling whose modeled
-worst-case footprint fits a RAM budget, instead of you hard-coding a number:
+baseline. With those hints, `--max-mem` packs the modeled caps of the steps actually
+running. The printed static count is a planning bound, and `--max-steps` remains the
+active-step ceiling:
 
 ```sh
-dagrun run --dag examples/04-memory-aware.json --max-mem 4G --allow-cgroup-failure   # -> --max-steps 1 (worst case 4 GiB)
-dagrun run --dag examples/04-memory-aware.json --max-mem 8G --allow-cgroup-failure   # -> --max-steps 2 (worst case 7 GiB)
+dagrun run --dag examples/04-memory-aware.json --max-mem 4G --allow-cgroup-failure   # static 1; one fits at a time
+dagrun run --dag examples/04-memory-aware.json --max-mem 8G --allow-cgroup-failure   # static 2 (worst pair 7 GiB)
 ```
 
-A 4 GiB budget only fits one step at a time; 8 GiB fits the two largest that can co-run; a large
-enough budget lets all three run at once when `--max-steps` permits it. `--max-cpus` separately caps
+A 4 GiB budget only fits one step at a time, because every pair is larger. An 8 GiB
+budget fits any pair, but not all three at 9 GiB. A large enough budget lets all three
+run at once when `--max-steps` permits it. `--max-cpus` separately caps
 each runner-controlled step width, while a boxed run's outer quota arbitrates their aggregate CPU
 bandwidth. Without `--max-mem`, `--max-steps` defaults to the effective CPU target. (This example
 sets `mem_cap_factor: 1.0`, `mem_cap_floor_bytes: 0`, and `outer_mem_safety_factor: 1.0` so the

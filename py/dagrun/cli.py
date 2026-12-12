@@ -366,8 +366,8 @@ def _quickstart(c: Palette) -> str:
   - Linux cgroup-v2 per-step memory/CPU boxing is ON BY DEFAULT (the tool's primary purpose):
     {k('run')} re-execs inside a systemd --user scope and caps each step in its own child cgroup
     {c.dim('(no cgroup-v2 + systemd --user scope? the run errors — pass')} {k('--allow-cgroup-failure')} {c.dim('to run un-boxed)')}
-  - {k('run --max-mem 8G')} derives a conservative model-based active-step ceiling from RAM hints
-    {c.dim('(with explicit --max-steps, the tighter ceiling wins)')}
+  - {k('run --max-mem 8G')} packs the modeled per-step caps inside 8G as the run goes
+    {c.dim('(a step that does not fit yet waits, lighter steps backfill; --max-steps still bounds active steps)')}
   - {k('run --perf-dir DIR')} writes per-step + whole-run resource-usage CSVs into DIR
 
 {h('Python API')}  {c.dim('(same engine, in code)')}
@@ -554,10 +554,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-mem",
         metavar="SPEC",
         default=None,
-        help="RAM budget (e.g. 8G, 4096M): becomes the outer scope's MemoryMax (it can tighten the derived host "
-        "boundary, never widen it) and derives a conservative model-based --max-steps ceiling; with explicit "
-        "--max-steps, the tighter value wins. A nested run inherits its delegated parent's finite ceiling as "
-        "the default and upper bound, enforced at the nested aggregate root",
+        help="RAM budget (e.g. 8G, 4096M): becomes the outer scope's MemoryMax (it can tighten "
+        "the derived host boundary, never widen it) and packs the modeled per-step caps "
+        "inside it as the run goes, clamped to the verified outer MemoryMax when that is "
+        "smaller: a ready step whose cap would take the running footprint "
+        "(configured floor and safety factor included) over the budget waits, named in one "
+        "WAIT line, while lighter ready steps may backfill. --max-steps remains the "
+        "active-step ceiling, and a budget no single runnable step fits is refused before "
+        "scheduling. The packing models this run alone, with no live host headroom and no "
+        "other process. A nested run inherits its delegated parent's finite ceiling as the "
+        "default and upper bound, enforced at the nested aggregate root",
     )
     run_p.add_argument(
         "--selected",
@@ -3414,6 +3420,37 @@ def _select_max_mem_bytes(
     return requested
 
 
+def _clamp_max_mem_to_outer_scope(
+    budget: int | None, cgroups: CgroupManager | None
+) -> int | None:
+    """Bound a memory budget by the own scope's verified ``MemoryMax``.
+
+    ``--max-mem`` can only tighten the derived host boundary, so the live
+    scope may be smaller than the request. Planning and in-run packing
+    must use the smaller number, or they can admit a modeled footprint
+    the scope then OOM-kills as a group. Only the read-back-verified
+    own-scope route carries a cap here. A delegated run's budget is
+    already bounded by its aggregate root, and an unboxed run has no
+    outer scope. No budget stays no budget: the derived scope alone does
+    not switch packing on.
+    """
+    from dagrun import cgroup as cg
+
+    outer = (
+        cgroups.verified_outer_memory_max_bytes
+        if isinstance(cgroups, cg.Cgroups)
+        else None
+    )
+    if budget is None or outer is None or outer >= budget:
+        return budget
+    print(
+        f"{PROG}: --max-mem {budget} bytes exceeds the verified outer scope "
+        f"MemoryMax {outer} bytes; planning and memory packing use {outer} bytes",
+        file=sys.stderr,
+    )
+    return outer
+
+
 def _uses_inherited_memory_budget(
     ns: argparse.Namespace,
     inherited_max_mem_bytes: int | None,
@@ -3446,7 +3483,16 @@ def _select_max_steps(
     effective_max_mem_bytes: int | None = None,
     inherited_memory_budget: bool = False,
 ) -> int:
-    """Resolve the active-step ceiling, combining explicit and memory-derived limits."""
+    """Resolve the active-step ceiling, refusing an infeasible memory budget.
+
+    The ceiling is the caller's explicit ``--max-steps`` or the CPU
+    budget, with or without a memory budget.  ``jobs_for_budget`` is
+    consulted only to refuse a budget no single runnable step fits and
+    to print its static planning count; its count no longer lowers the
+    runtime ceiling, because the scheduler packs the actual running
+    set inside the same budget and a heavy pair must not serialize
+    light steps that fit around one of them.  Returns 0 on refusal.
+    """
     explicit = int(ns.max_steps) if isinstance(ns.max_steps, int) else None
     base = explicit if explicit is not None else max_cpus
     max_mem = ns.max_mem if isinstance(ns.max_mem, str) and ns.max_mem else None
@@ -3469,7 +3515,7 @@ def _select_max_steps(
     budget_source = (
         f"--max-mem {max_mem}"
         if max_mem is not None and parse_size(max_mem) == budget
-        else f"effective delegated --max-mem {budget} bytes"
+        else f"effective --max-mem {budget} bytes"
     )
     sized_cfg = (
         dataclasses.replace(cfg, mem_cap_floor_bytes=min(cfg.mem_cap_floor_bytes, budget))
@@ -3484,11 +3530,11 @@ def _select_max_steps(
             file=sys.stderr,
         )
         return 0
-    selected = min(base, memory_steps)
     print(
-        f"{PROG}: {budget_source} -> modeled memory ceiling {memory_steps} active steps "
-        f"(worst-case {footprint} bytes fits budget {budget} bytes); base active-step ceiling "
-        f"{base}; final --max-steps {selected}",
+        f"{PROG}: {budget_source} -> modeled static ceiling {memory_steps} active steps "
+        f"(worst-case {footprint} bytes fits budget {budget} bytes); runtime memory "
+        f"packing may exceed it within budget; base active-step ceiling {base}; final "
+        f"--max-steps {base}",
         file=sys.stderr,
     )
     ncpu = os.cpu_count() or 4
@@ -3506,11 +3552,11 @@ def _select_max_steps(
             f"{PROG}: note: no runnable step has a positive hard/RSS/default memory cap, so "
             f"the modeled footprint is only the effective mem_cap_floor_bytes floor "
             f"({sized_cfg.mem_cap_floor_bytes} bytes) and {budget_source} did not throttle "
-            f"(modeled memory ceiling {memory_steps} = CPU count; final --max-steps "
-            f"{selected})",
+            f"(modeled static ceiling {memory_steps} = CPU count; final --max-steps "
+            f"{base})",
             file=sys.stderr,
         )
-    return selected
+    return base
 
 
 def _effective_run_timeout(ns: argparse.Namespace) -> int | None:
@@ -3735,6 +3781,7 @@ def _resolve_cgroup_manager(
             return None, 3
         manager = cg.Cgroups(naming)
         if manager.enabled:
+            manager.verified_outer_memory_max_bytes = expected_memory_max
             cg.install_scope_teardown(naming=naming)
             # NAME THE OBSERVED CGROUP, not the intention, so a reader can check the claim
             # against /sys/fs/cgroup instead of taking the word ACTIVE for it.
@@ -4397,6 +4444,19 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
             file=sys.stderr,
         )
         return 3
+    # The verified scope is the first point its real cap is known. Clamp before CPA, the
+    # final stress guard, the planning refusal, and packing, so none models a footprint
+    # the scope cannot hold. Admission above reserved the unclamped request, which only
+    # over-reserves. A selected subgraph's floor was bounded to the request, so bound it
+    # again to the number that now governs.
+    effective_max_mem_bytes = _clamp_max_mem_to_outer_scope(
+        effective_max_mem_bytes, cgroups
+    )
+    if effective_max_mem_bytes is not None and selected_subgraph:
+        cfg = dataclasses.replace(
+            cfg,
+            mem_cap_floor_bytes=min(cfg.mem_cap_floor_bytes, effective_max_mem_bytes),
+        )
 
     # Opt-in --cores K: constrain the whole run tree to K reserved cores. Apply it here,
     # after the boxing re-exec has settled (the re-exec'd in-scope child re-enters _run and applies
@@ -4433,8 +4493,8 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
 
     # Plan-time profile-store feedback: refine each step's est_duration_s
     # and rss_baseline_bytes from the recorded store, then pick the dispatch order for the chosen
-    # --planner. The applied cfg (with refined hints) is what both the memory-aware --max-steps
-    # sizing below and the scheduler see, so planning improves automatically as runs accumulate.
+    # --planner. The applied cfg (with refined hints) is what both the memory planning
+    # check below and the scheduler see, so planning improves automatically as runs accumulate.
     planner = Planner.from_value(str(ns.planner)) or Planner.GREEDY_LPT
     feedback_dir = _resolve_feedback_dir(ns.perf_dir, bool(ns.no_profile_feedback))
     max_mem = ns.max_mem if isinstance(ns.max_mem, str) and ns.max_mem else None
@@ -4495,7 +4555,7 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
     authored = cfg
     cfg = cap_config_max_cpus(apply_plan_to_config(cfg, plan), max_cpus)
     # Censoring-aware memory feedback (opt-in), applied AFTER the ordinary plan so it has the last
-    # word on rss_baseline_bytes and BEFORE the memory-aware --max-steps sizing that reads it. It
+    # word on rss_baseline_bytes and BEFORE the memory planning check that reads it. It
     # is handed the PRE-plan config as well, so a step it declines to estimate goes back to its
     # authored baseline (or a larger proven floor) when this stricter path declines to estimate.
     cfg = _apply_memory_feedback(
@@ -4605,6 +4665,11 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
             run_timeout_s=_effective_run_timeout(ns),
             profile_timeseries_interval_s=profile_timeseries_interval_s,
             runtime_skips=runtime_skips or None,
+            # The already effective budget: an inherited delegated
+            # ceiling or the verified outer scope may have tightened it.
+            # Absent a budget the scheduler admits exactly as it did
+            # before packing.
+            max_mem_bytes=effective_max_mem_bytes,
         )
     finally:
         if custody:

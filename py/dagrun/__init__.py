@@ -3,7 +3,8 @@
 Define your graph as :class:`Step` values (each carrying a :class:`ResourceHint`) in a
 :class:`DagConfig`, then call :func:`run_dag_limited`. The runner gives you:
 
-* independent active-step and total-CPU limits, with memory-aware step sizing,
+* independent active-step and total-CPU limits, with modeled in-run memory packing
+  when ``run_dag_limited`` is given ``max_mem_bytes``,
 * optional per-step containment and measurement through injected protocols,
 * Graphviz + ASCII DAG visualization.
 

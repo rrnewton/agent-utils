@@ -29,4 +29,5 @@ should call `run_dag_limited(..., max_steps=S, max_cpus=P)` when those limits
 differ. The former `cpu_jobs=P` keyword remains a compatibility alias. Library
 calls do not establish an outer cgroup, so `max_cpus=P` is a whole-run bandwidth
 cap only when the caller supplies equivalent outer containment; it is never a
-summed-width admission gate.
+summed-width admission gate. `run_dag_limited(..., max_mem_bytes=B)` adds the
+modeled in-run memory packing described below. `run_dag` has no such keyword.

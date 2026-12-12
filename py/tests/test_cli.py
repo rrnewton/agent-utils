@@ -943,7 +943,7 @@ def test_wrong_document_error_names_the_path_contents_and_next_action(tmp_path: 
 
 
 def test_run_max_mem_exits_0() -> None:
-    # --max-mem picks a memory-aware active-step ceiling; a passing DAG still exits 0.
+    # --max-mem packs modeled caps in run; a passing DAG still exits 0.
     with tempfile.TemporaryDirectory() as tmp:
         dag = _demo_path(tmp)
         rc, _, err = _capture(["run", "--max-mem", "8G", "--dag", dag, "-q", _ACF])
@@ -971,7 +971,7 @@ def test_run_max_mem_counts_the_undeclared_step_default() -> None:
 
 def test_run_max_mem_with_baseline_no_note() -> None:
     # A DAG whose step carries an rss_baseline_bytes participates in the memory model, so the
-    # no-throttle note is NOT emitted even when the chosen -j lands at the CPU count.
+    # nothing-to-pack note is NOT emitted even when the planning count lands at the CPU count.
     with tempfile.TemporaryDirectory() as tmp:
         dag = Path(tmp) / "dag.json"
         dag.write_text(
@@ -985,14 +985,14 @@ def test_run_max_mem_with_baseline_no_note() -> None:
 
 
 def test_run_max_cpus_and_max_mem_control_independent_limits() -> None:
-    # --max-cpus sets total CPU capacity while --max-mem independently derives max active steps.
+    # --max-cpus sets total CPU capacity and the step ceiling; --max-mem only packs inside it.
     with tempfile.TemporaryDirectory() as tmp:
         dag = _demo_path(tmp)
         rc, _, err = _capture(
             ["run", "--max-cpus", "2", "--max-mem", "8G", "--dag", dag, "-q", _ACF]
         )
         assert rc == 0
-        assert "--max-mem 8G -> modeled memory ceiling" in err
+        assert "--max-mem 8G -> modeled static ceiling" in err
         assert "base active-step ceiling 2; final --max-steps 2" in err
 
 
