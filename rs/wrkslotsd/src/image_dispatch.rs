@@ -719,6 +719,12 @@ fn fuse_available() -> bool {
 }
 
 /// Python `resolve_backend` for one record's preference.
+///
+/// No O_TRUNC probe or auto-fallback warning here (#1599
+/// image-fuse-otrunc): both are provision-only in Python, provisioning
+/// stays Python, and this fixture-gated path only remounts existing
+/// records, which Python deliberately never probes or traps. Whoever
+/// ports provisioning ports the probe and the warning with it.
 fn resolve_backend(
     preference: &str,
     tools: &crate::image_ops::ToolPaths,

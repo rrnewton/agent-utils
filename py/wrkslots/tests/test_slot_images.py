@@ -2271,3 +2271,107 @@ def test_usage_keeps_the_first_error_when_stat_and_statvfs_both_fail(
     # can appear there by chance (#2345 slot-images-errno-substring).
     assert f"Errno {errno.ENOTCONN}" not in error
     assert os.strerror(errno.ENOTCONN) not in error
+
+
+def _fake_provision_host(
+    monkeypatch: pytest.MonkeyPatch, *, sudo: bool, truncate_ignoring: bool = False
+) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
+    """Provision's host seams faked: mounts are plain directories (#1599).
+
+    With ``truncate_ignoring``, ``os.open`` strips ``O_TRUNC`` for the probe
+    file only, so a genuine file keeps its tail exactly as fuse2fs 1.47.1
+    left Git's shorter submodule ``.git`` pointers -- no fake file system.
+    """
+    monkeypatch.delenv("WRKSLOTS_IMAGE_BACKEND", raising=False)
+    monkeypatch.setattr(slotimage, "_via_user_manager", lambda anchor=None: False)
+    monkeypatch.setattr(slotimage, "sudo_available", lambda: sudo)
+    monkeypatch.setattr(slotimage, "fuse_available", lambda: True)
+    monkeypatch.setattr(
+        slotimage, "make_image_file",
+        lambda path, _size: path.write_bytes(b"image"),
+    )
+    mounted: list[tuple[Path, Path]] = []
+    unmounted: list[tuple[Path, Path]] = []
+
+    def fake_mount(image_file: Path, mount_point: Path, backend: str, *, fresh: bool = False) -> str:
+        mounted.append((image_file, mount_point))
+        return backend
+
+    monkeypatch.setattr(slotimage, "mount", fake_mount)
+    monkeypatch.setattr(slotimage, "_prepare_fresh_root", lambda *args: None)
+    monkeypatch.setattr(
+        slotimage, "unmount",
+        lambda image_file, mount_point: unmounted.append((image_file, mount_point)),
+    )
+    if truncate_ignoring:
+        real_open = os.open
+
+        def ignoring_open(path: object, flags: int, mode: int = 0o777, **kwargs: object) -> int:
+            if str(path).endswith(".wrkslots-otrunc-probe"):
+                flags &= ~os.O_TRUNC
+            return real_open(path, flags, mode, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(os, "open", ignoring_open)
+    return mounted, unmounted
+
+
+def _provision_fake(tmp_path: Path, backend: str = "auto") -> slotimage.SlotImage:
+    (tmp_path / "slots").mkdir(exist_ok=True)
+    return slotimage.provision(
+        tmp_path / "control", "agent", "s1", tmp_path / "slots" / "s1",
+        slotimage.ImageSettings(backend=backend),
+    )
+
+
+def test_provision_refuses_a_truncate_ignoring_fuse_and_names_the_auto_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1599 image-fuse-otrunc: auto without sudo warns naming the fuse
+    fallback, and a truncate-ignoring fuse2fs is refused on the fresh,
+    still-empty image -- mount undone, no ready record, no checkout."""
+    mounted, unmounted = _fake_provision_host(monkeypatch, sudo=False, truncate_ignoring=True)
+    with pytest.raises(slotimage.ImageError) as caught:
+        _provision_fake(tmp_path)
+    message = str(caught.value)
+    assert "ignores O_TRUNC" in message and "41" in message and "6" in message
+    assert "fuse2fs" in message and "worktree" in message
+    assert "it was unmounted again" in message
+    warning = capsys.readouterr().err
+    assert "auto" in warning and "fuse" in warning and "sudo" in warning
+    # Only the slot image was mounted, it was undone, and the record never
+    # left provisioning; the probe file left no residue in the root.
+    assert [point.name for _image, point in mounted] == ["s1"]
+    assert unmounted == mounted
+    record = json.loads(
+        (tmp_path / "control" / "slot-images" / "agent" / "s1" / "IMAGE.json").read_text()
+    )
+    assert record["phase"] == "provisioning" and record["backend"] == "fuse"
+    assert os.listdir(tmp_path / "slots" / "s1") == []
+
+
+def test_provision_accepts_a_truncate_honouring_fuse_without_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1599 control: the same auto fallback, unstripped, provisions ready."""
+    _fake_provision_host(monkeypatch, sudo=False)
+    image = _provision_fake(tmp_path)
+    assert image.phase == "ready" and image.backend == "fuse"
+    assert os.listdir(image.location) == []
+    assert "fell back to fuse" in capsys.readouterr().err
+
+
+def test_provision_kernel_and_explicit_fuse_do_not_warn_and_kernel_never_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1599: only the silent auto fallback warns; the kernel backend is
+    not probed (a stripped O_TRUNC cannot refuse it), while an explicit
+    fuse choice still gets the probe's protection."""
+    _fake_provision_host(monkeypatch, sudo=True, truncate_ignoring=True)
+    image = _provision_fake(tmp_path)
+    assert image.backend == "kernel" and image.phase == "ready"
+    assert capsys.readouterr().err == ""
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(slotimage.ImageError, match="ignores O_TRUNC"):
+        _provision_fake(other, backend="fuse")
+    assert capsys.readouterr().err == ""

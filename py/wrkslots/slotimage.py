@@ -24,7 +24,11 @@ Nothing here changes host configuration. Mounting uses either:
 * ``kernel``: ``sudo -n mount -o loop`` (fast, needs passwordless sudo), or
 * ``fuse``: ``fuse2fs`` as the invoking user (no privilege, slower metadata).
 
-``auto`` picks ``kernel`` when ``sudo -n`` works and falls back to ``fuse``.
+``auto`` picks ``kernel`` when ``sudo -n`` works and falls back to ``fuse``,
+warning by name at provision: some fuse2fs builds (1.47.1 in #1599
+image-fuse-otrunc) ignore ``O_TRUNC``, corrupting files Git rewrites shorter,
+so a fresh fuse image is probed for truncation and refused before any
+checkout exists. Existing slots are never probed or trapped on remount.
 Images are sparse and are never pre-reserved: the ceiling is an upper bound on
 the file's apparent size, not an allocation. Deleted blocks are returned to the
 host (``discard`` for kernel mounts, ``fstrim`` on unmount for FUSE mounts).
@@ -97,7 +101,8 @@ IMAGE_DOCS: dict[str, str] = {
     "backend": (
         "How slot images are mounted: kernel (sudo -n mount -o loop), fuse (fuse2fs, no "
         "privilege, slower for metadata-heavy work), or auto (default: kernel when sudo -n "
-        "works, else fuse)."
+        "works, else fuse, warning by name; a fresh fuse image is probed for O_TRUNC "
+        "and refused if fuse2fs ignores it)."
     ),
 }
 
@@ -782,6 +787,19 @@ def fuse_available() -> bool:
 def resolve_backend(preference: str) -> str:
     """Pick the concrete backend for ``preference`` on this host, or refuse."""
 
+    return _resolve_backend(preference)[0]
+
+
+def _resolve_backend(preference: str) -> tuple[str, str | None]:
+    """The concrete backend, plus why ``auto`` fell back to fuse, if it did.
+
+    Only that fallback carries a reason (#1599 image-fuse-otrunc): it was
+    silent, so a host without passwordless sudo ran Git checkouts on
+    fuse2fs unknowingly. Remounts resolve a record's concrete backend and
+    stay quiet; provisioning, the one place a backend is chosen for a new
+    slot, prints the reason.
+    """
+
     override = os.environ.get("WRKSLOTS_IMAGE_BACKEND")
     if override:
         preference = override
@@ -789,11 +807,16 @@ def resolve_backend(preference: str) -> str:
         raise ImageError(f"image backend must be one of {', '.join(BACKENDS)}, not {preference!r}")
     _via_user_manager()  # a slot's box refuses before any backend is probed
     if preference in ("auto", "kernel") and sudo_available():
-        return "kernel"
+        return "kernel", None
     if preference == "kernel":
         raise ImageError("kernel image backend needs passwordless sudo (sudo -n true failed)")
     if fuse_available():
-        return "fuse"
+        fallback = (
+            "image backend auto fell back to fuse (fuse2fs) because sudo -n true failed"
+            if preference == "auto"
+            else None
+        )
+        return "fuse", fallback
     raise ImageError(
         "no image backend is usable: sudo -n is unavailable and fuse2fs or /dev/fuse is missing"
     )
@@ -1728,6 +1751,65 @@ def detach_orphan(device: str, image_file: Path, mount_point: Path) -> str:
     ).strip()
 
 
+#: The one file :func:`_probe_truncate` writes in a fresh image root.
+_OTRUNC_PROBE_NAME = ".wrkslots-otrunc-probe"
+
+
+def _probe_truncate(mount_point: Path) -> None:
+    """Refuse a fresh fuse image whose fuse2fs ignores ``O_TRUNC`` (#1599).
+
+    fuse2fs 1.47.1 leaves the tail when a file is rewritten shorter with
+    ``O_TRUNC``, so Git's shorter submodule ``.git`` pointers corrupt.
+    Write 41 bytes, rewrite 6 with ``O_TRUNC``, and compare the read-back,
+    on the still-empty root before any checkout exists. Provision only:
+    probing every remount would write into a populated checkout and trap
+    existing slots out of removal and recovery, so slots provisioned
+    before this probe keep mounting unprobed. The probe file is removed
+    either way; a probe that cannot run or clean up refuses too, since
+    an unproven backend is the hazard itself.
+    """
+
+    path = mount_point / _OTRUNC_PROBE_NAME
+    longer, shorter = b"x" * 41, b"short\n"
+    failure: ImageError | None = None
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(descriptor, longer)
+        finally:
+            os.close(descriptor)
+        descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(descriptor, shorter)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        observed = path.read_bytes()
+    except OSError as exc:
+        failure = ImageError(
+            f"cannot probe the fuse image at {mount_point} for O_TRUNC: {exc}"
+        )
+    else:
+        if observed != shorter:
+            failure = ImageError(
+                f"fuse2fs at {mount_point} ignores O_TRUNC: wrote {len(longer)} bytes, "
+                f"rewrote {len(shorter)} with O_TRUNC, and read back {len(observed)} "
+                f"bytes {observed!r}; refusing to provision a Git checkout on it, "
+                "because files Git rewrites shorter (submodule .git pointers) would "
+                "corrupt -- use passwordless sudo for the kernel backend, a "
+                "truncate-honouring fuse2fs, or the worktree representation"
+            )
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if failure is None:
+            failure = ImageError(f"cannot remove the O_TRUNC probe {path}: {exc}")
+    if failure is not None:
+        raise failure
+
+
 def _prepare_fresh_root(image_file: Path, mount_point: Path, anchor: Path | None = None) -> None:
     lost = mount_point / "lost+found"
     if lost.is_dir() and not lost.is_symlink():
@@ -1758,7 +1840,9 @@ def provision(
     directory = image_directory(control, slot_type, slot)
     if directory.exists() or directory.is_symlink():
         raise ImageError(f"slot image directory already exists: {directory}")
-    backend = resolve_backend(settings.backend)
+    backend, fallback = _resolve_backend(settings.backend)
+    if fallback is not None:
+        print(f"wrkslots: warning: {fallback}", file=sys.stderr)
     directory.mkdir(parents=True, mode=0o700)
     image = SlotImage(
         directory=directory,
@@ -1778,6 +1862,15 @@ def provision(
     location.mkdir(mode=0o755)
     mount(image.slot_image, image.location, backend)
     _prepare_fresh_root(image.slot_image, image.location, image.directory)
+    if backend == "fuse":
+        # Before the state image mounts and long before a checkout: a
+        # truncate-ignoring fuse2fs (#1599) is refused and its mount
+        # undone, leaving the usual provisioning-phase record for the
+        # caller's journal to abort. One image proves the host's fuse2fs.
+        try:
+            _probe_truncate(image.location)
+        except ImageError as exc:
+            raise ImageError(f"{exc}{_undo_mount(image.slot_image, image.location)}") from exc
     mount(image.state_image, image.state_mount, backend)
     _prepare_fresh_root(image.state_image, image.state_mount, image.directory)
     for name in STATE_SUBDIRECTORIES:

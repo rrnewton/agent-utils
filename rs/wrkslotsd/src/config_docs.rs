@@ -90,7 +90,7 @@ pub(crate) const IDENTITY_DOCS: &[(&str, &str)] = &[
 pub(crate) const IMAGE_DOCS: &[(&str, &str)] = &[
     ("ceiling_bytes", "Apparent size of each new slot image in bytes (default 512 GiB). Images are sparse: an upper bound, not a reservation. Raise one slot later with `wrkslots image grow`."),
     ("state_ceiling_bytes", "Apparent size of each slot's state image (its private $HOME layer) in bytes (default 128 GiB)."),
-    ("backend", "How slot images are mounted: kernel (sudo -n mount -o loop), fuse (fuse2fs, no privilege, slower for metadata-heavy work), or auto (default: kernel when sudo -n works, else fuse)."),
+    ("backend", "How slot images are mounted: kernel (sudo -n mount -o loop), fuse (fuse2fs, no privilege, slower for metadata-heavy work), or auto (default: kernel when sudo -n works, else fuse, warning by name; a fresh fuse image is probed for O_TRUNC and refused if fuse2fs ignores it)."),
 ];
 
 pub(crate) const WORKTREES_IMAGE_DOCS: &[(&str, &str)] = &[

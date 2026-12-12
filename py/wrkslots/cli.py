@@ -116145,7 +116145,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
         default=None,
         help=(
             "how slot images are mounted: kernel (sudo -n mount -o loop), fuse (fuse2fs, no "
-            "privilege), or auto (kernel when sudo -n works, else fuse; default)"
+            "privilege), or auto (kernel when sudo -n works, else fuse, warning by "
+            "name at provision; default). A fresh fuse image is probed for O_TRUNC and "
+            "refused if fuse2fs ignores it"
         ),
     )
     init.add_argument(

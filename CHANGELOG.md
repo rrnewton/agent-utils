@@ -16,6 +16,9 @@ Older changes are in the git history. If your team went down, start with the
 - `agentctl set-model NAME MODEL --live` changes an idle local Muse pane without restart and updates its record only after Muse's answer and footer prove the switch; unproved harnesses and AgentCloud refuse by name (#2988 agentctl-live-model-change).
 - agentctl 0.2.0: agents and Herdr tabs order by the owner policy — lead coordinator and liaison seats, then coordinators (agents with direct reports) by transitive report count, then workers pinned to a live chat thread, then other workers (#2950 agentctl-tab-ordering-policy).
 
+**wrkslots**
+- Provisioning a slot image warns by name when `auto` falls back to fuse without passwordless sudo, and probes a fresh fuse image for `O_TRUNC`, refusing a truncate-ignoring fuse2fs before any checkout exists; existing slots keep mounting unprobed (#1599 image-fuse-otrunc).
+
 **vibe-talk**
 - Summaries can run on a Muse harness process (`backend = "muse_exec"`): one isolated, tool-free `muse exec` call per summary through the public launcher, which owns the gateway agent identity, with per-kind fallback chains and the loud health banner (#2964).
 

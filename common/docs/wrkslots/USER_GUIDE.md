@@ -3835,6 +3835,19 @@ Nothing is written to host configuration; mounts are created and removed by wrks
 | `fuse` | `fuse2fs` as the invoking user, in a transient user service | `/dev/fuse`, `fuse2fs` | no privilege; metadata-heavy work is about ten times slower |
 | `auto` (default) | `kernel` when `sudo -n true` works, else `fuse` | either | |
 
+Some fuse2fs builds (1.47.1 in the report behind #1599 image-fuse-otrunc) ignore `O_TRUNC`:
+rewriting a file shorter leaves its old tail, which corrupts files Git rewrites shorter, such as
+submodule `.git` pointers. Provisioning therefore warns by name when `auto` falls back to fuse
+because `sudo -n true` failed, and probes every fresh fuse image before any checkout exists --
+write 41 bytes, rewrite 6 with `O_TRUNC`, compare the read-back -- refusing and unmounting it,
+naming the observed bytes, when truncation is ignored. Conversion to an image provisions the same
+way, so it is covered too. There is no fallback to offer on refusal (the kernel backend was
+already unavailable or fuse was chosen explicitly): use passwordless sudo, a truncate-honouring
+fuse2fs, or the worktree representation. Existing slots are never probed on remount: probing a
+populated checkout would write into it and could trap a slot out of removal and recovery, so a
+slot provisioned before this probe on a bad fuse2fs keeps mounting unprobed -- convert it to
+worktrees if you suspect one.
+
 `WRKSLOTS_IMAGE_BACKEND` overrides the choice for one command. Every wrkslots command first
 mounts any image-backed slot whose image is not mounted (after a reboot, for example), at the
 location its `IMAGE.json` records, so lifecycle logic always sees the slot content. A slot that
