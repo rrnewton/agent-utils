@@ -937,13 +937,38 @@ def test_warming_permits_read_the_shared_memory_floor(
 
     control = tmp_path / "control"
     control.mkdir()
-    monkeypatch.setattr(cli, "_host_mem_total_bytes", lambda: 256 * gib)
     monkeypatch.setattr(
         cli,
         "_warming_event_census",
         lambda _control: (103_842, 103_842 * 27_000, 0),
     )
     floor_file = tmp_path / "memory-floor.toml"
+    # A MemTotal too large to convert to float -- through the override
+    # or a corrupt file; /proc/meminfo cannot produce one -- is unknown,
+    # not an OverflowError out of the floor's percent scaling, which
+    # even a zero floor reaches (0.0 times the integer still converts
+    # it). Judged in bytes, not KiB: 10**308 KiB converts, its byte
+    # product does not. One past CPython's integer-string limit likewise.
+    for huge in ("9" * 400, "1" + "0" * 308, "9" * 5000):
+        meminfo.write_text(f"MemTotal: {huge} kB\n")
+        for floor_text in (
+            None,
+            "heavy_min_gib = 0\nheavy_percent_of_total = 0\n",
+        ):
+            if floor_text is None:
+                floor_file.unlink(missing_ok=True)
+            else:
+                floor_file.write_text(floor_text)
+            assert cli._warming_permit_count(control) == 1, (
+                len(huge),
+                floor_text,
+            )
+            assert cli._host_mem_total_bytes() is None, len(huge)
+    # A huge but float-representable MemTotal is still read as written.
+    meminfo.write_text(f"MemTotal: {'1' + '0' * 305} kB\n")
+    assert cli._host_mem_total_bytes() == 1024 * 10**305
+    floor_file.unlink()
+    monkeypatch.setattr(cli, "_host_mem_total_bytes", lambda: 256 * gib)
     # Absent file: the contract defaults (64 GiB binds at 256 GiB).
     assert cli._heavy_memory_floor_bytes(256 * gib) == 64 * gib
     assert cli._warming_permit_count(control) == 10

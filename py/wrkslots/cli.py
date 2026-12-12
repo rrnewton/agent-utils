@@ -17328,7 +17328,14 @@ def _warmed_process_estimate_bytes(
 
 
 def _host_mem_total_bytes() -> int | None:
-    """MemTotal from the #2062 meminfo, or None when it cannot be read."""
+    """MemTotal from the #2062 meminfo, or None when it cannot be read.
+
+    A total too large to convert to float cannot be read either: only
+    the override or a corrupt file can produce one, and the floor's
+    percent scaling would raise ``OverflowError`` on it -- even at a
+    zero percent, whose multiplication still converts the integer --
+    instead of the one permit an unknown host gets.
+    """
 
     path = Path(os.environ.get(_MEMORY_FLOOR_MEMINFO_ENV) or _MEMINFO_PATH)
     try:
@@ -17342,7 +17349,16 @@ def _host_mem_total_bytes() -> int | None:
                 kib = int(parts[1])
             except ValueError:
                 return None
-            return kib * 1024 if kib > 0 else None
+            if kib <= 0:
+                return None
+            mem_total = kib * 1024
+            try:
+                # Judged in bytes, not KiB: 10**308 KiB converts to
+                # float, its byte product does not.
+                float(mem_total)
+            except OverflowError:
+                return None
+            return mem_total
     return None
 
 
