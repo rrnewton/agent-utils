@@ -541,3 +541,103 @@ def test_oversize_snapshot_write_warns_instead_of_silently_skipping(
     _locked_fold(config)
     assert not _snapshot_path(config).exists()
     assert "event snapshot not written (oversize)" in capsys.readouterr().err
+
+
+def test_corrupt_or_forged_snapshot_never_suppresses_rewriting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No claimed field is trusted for the threshold (#2705).
+
+    A forged high count and deeply nested JSON each read through the
+    bounded verified loader as no snapshot, so the next locked fold
+    rewrites a valid one instead of skipping forever; a symlink is
+    never followed by the loader or the atomic writer.
+    """
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path, count=6)
+    path = _snapshot_path(config)
+    total = len(cli._event_files(cli._event_directory(config)))
+    for bad in ('{"count": 1000000000}', "[" * 10000 + "]" * 10000):
+        path.write_text(bad, encoding="utf-8")
+        _locked_fold(config)
+        assert json.loads(path.read_text(encoding="utf-8"))["count"] == total
+    target = tmp_path / "elsewhere.json"
+    target.write_text('{"count": 1000000000}', encoding="utf-8")
+    path.unlink()
+    path.symlink_to(target)
+    _locked_fold(config)
+    assert path.is_symlink()
+    assert target.read_text(encoding="utf-8") == '{"count": 1000000000}'
+
+
+def test_snapshot_written_past_the_event_memo_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One chain's bracketed identities are never cleared (#2705).
+
+    The cap is shrunk below the log and the clock frozen so nothing is
+    memo-kept: clearing on overflow (the old behaviour) lost the early
+    identities and wrote nothing once a log passed 131k events.
+    """
+
+    frozen_ns = time.time_ns()
+    monkeypatch.setattr(cli, "_event_memo_clock_ns", lambda: frozen_ns)
+    monkeypatch.setattr(cli, "_EVENT_MEMO_ENTRIES_LIMIT", 3)
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path, count=12)
+    with cli._event_memo_scope():
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            cli._states_from_events(config, config.machine)
+    payload = json.loads(_snapshot_path(config).read_text(encoding="utf-8"))
+    assert payload["count"] == len(cli._event_files(cli._event_directory(config)))
+    assert len(payload["identities"]) == payload["count"]
+
+
+def test_busy_snapshot_stays_inside_the_schema_one_older_reader_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pinned post-#2567 reader resumes this; it is not ignored (#2705).
+
+    Only pre-#2567 readers never look at the file. The schema-1 loader
+    and deserializer predate the writer relaxations, so the busy-host
+    snapshot (pending operation, outstanding journal, young tail)
+    must stay inside their domain: same schema, same exact key sets,
+    a pending map they already parse, and event bytes untouched.
+    """
+
+    frozen_ns = time.time_ns()
+    monkeypatch.setattr(cli, "_event_memo_clock_ns", lambda: frozen_ns)
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path, count=6)
+    writer = cli._event_writer(config, "testhost")
+    writer.append(
+        "operation-progress-recorded",
+        {
+            "slot": "bench",
+            "operation": "heartbeat",
+            "journal": {"schema": 1, "kind": "heartbeat", "slot": "bench", "generation": 1},
+        },
+    )
+    cli._atomic_write_json(
+        cli._journal_path(config),
+        {"schema": 1, "kind": "heartbeat", "slot": "other", "machine": "testhost", "generation": 1},
+    )
+    before = {p.name: p.read_bytes() for p in cli._event_files(cli._event_directory(config))}
+    with cli._event_memo_scope():
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            cli._states_from_events(config, config.machine)
+    assert {p.name: p.read_bytes() for p in cli._event_files(cli._event_directory(config))} == before
+    payload = json.loads(_snapshot_path(config).read_text(encoding="utf-8"))
+    assert payload["schema"] == 1
+    assert set(payload) == {"schema", "machine", "config", "count", "tip", "identities", "fold", "sha256"}
+    assert set(payload["fold"]) == {
+        "active_revision", "active_records", "active_agents", "archive_revision",
+        "archive_records", "archive_ids", "archived_slots",
+        "absent_validate_recoveries", "absent_agent_recoveries",
+        "quarantined_records", "path_checks", "companions",
+    }
+    _fold, companions = cli._snapshot_fold_from_obj(payload["fold"])
+    assert companions["pending-operations"]
+    with cli._event_memo_scope():
+        assert cli._load_event_snapshot(config, config.machine) is not None

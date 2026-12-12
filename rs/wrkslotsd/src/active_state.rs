@@ -66,6 +66,10 @@ pub(crate) struct Cfg {
     /// whole configuration, not only the fields this struct carries.
     /// Empty for fixture configurations built by hand in tests.
     pub(crate) config_sha256: String,
+    /// Validated `worktrees_image` object applying on this host (#2705).
+    pub(crate) worktrees_image: Option<Value>,
+    /// Live image state, or `disabled`, mirroring Python `Config`.
+    pub(crate) worktrees_image_state: String,
 }
 
 impl Cfg {
@@ -1655,6 +1659,39 @@ pub(crate) fn load_cfg(
     let worktrees_path = PathBuf::from(text("worktrees")?);
     let (eden_backing_root, eden_backing_paths) =
         eden_backing_config(&config, &control_path, &worktrees_path);
+    let worktrees_image = config
+        .get("worktrees_image")
+        .filter(|value| value.is_object())
+        .cloned();
+    // Python `worktreesimage.current_state`: the direct mount is the
+    // slots directory, otherwise the image beside its parent. This
+    // loader never mounts, so an unmounted image simply digests as such.
+    let worktrees_image_state = match &worktrees_image {
+        None => "disabled".to_owned(),
+        Some(image) => {
+            let mount_dir =
+                if image.get("mount_at").and_then(Value::as_str) == Some("worktrees_dir") {
+                    worktrees_path.clone()
+                } else {
+                    worktrees_path
+                        .parent()
+                        .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
+                        .unwrap_or_default()
+                };
+            let entries = std::fs::read_to_string("/proc/self/mountinfo")
+                .map(|text| crate::image_mounts::parse_mountinfo(&text))
+                .unwrap_or_default();
+            let exists = mount_dir.is_dir();
+            let empty = if exists {
+                std::fs::read_dir(&mount_dir)
+                    .map(|mut items| items.next().is_none())
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            crate::worktrees_image::classify_mount(&mount_dir, &entries, exists, empty).to_owned()
+        }
+    };
     let cfg = Cfg {
         config_sha256,
         root: PathBuf::from(text("root")?),
@@ -1682,6 +1719,8 @@ pub(crate) fn load_cfg(
             .unwrap_or(false),
         eden_backing_root,
         eden_backing_paths,
+        worktrees_image,
+        worktrees_image_state,
         validation_exclusion_roots: config
             .get("validation_exclusion_roots")
             .and_then(Value::as_array)
@@ -1751,6 +1790,8 @@ mod eden_mount_tests {
             validation_exclusion_roots: Vec::new(),
             remote_ssh_commands: Vec::new(),
             config_sha256: String::new(),
+            worktrees_image: None,
+            worktrees_image_state: "disabled".to_owned(),
             root,
         }
     }

@@ -6871,6 +6871,8 @@ mod private_history_tests {
             validation_exclusion_roots: Vec::new(),
             remote_ssh_commands: Vec::new(),
             config_sha256: String::new(),
+            worktrees_image: None,
+            worktrees_image_state: "disabled".to_owned(),
         };
         let history = submodule_private_history(&cfg, &repo, &repo, &kept, false)
             .unwrap()
@@ -6915,6 +6917,8 @@ mod private_history_tests {
             validation_exclusion_roots: Vec::new(),
             remote_ssh_commands: Vec::new(),
             config_sha256: String::new(),
+            worktrees_image: None,
+            worktrees_image_state: "disabled".to_owned(),
         };
         (base, repo, kept, cfg)
     }

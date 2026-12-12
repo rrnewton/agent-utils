@@ -1648,6 +1648,8 @@ mod tests {
         let root = control.parent().unwrap_or(&control).to_path_buf();
         Cfg {
             config_sha256: String::new(),
+            worktrees_image: None,
+            worktrees_image_state: "disabled".to_owned(),
             root: root.clone(),
             worktrees: control.clone(),
             control,

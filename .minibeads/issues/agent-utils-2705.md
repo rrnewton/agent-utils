@@ -149,11 +149,16 @@ Cheaper per-event costs (no behaviour change):
   not the remaining cost.
 
 Reader skew: Stage 1 adds no event field and no file inside
-`EVENTS.<machine>/`. The snapshot lives at the control top level, where
-readers of every vintage simply never look (the #2039 index precedent),
-so a pinned older reader is unaffected: it replays in full, exactly as
-today. This is the #1124 lesson: both editions validate events with
-exact key sets, so any new persisted event field bricks a pinned older
+`EVENTS.<machine>/`. The snapshot lives at the control top level, but
+it is NOT ignored by every vintage (corrected 2026-12-08): only
+pre-#2567 readers never look at it. A pinned post-#2567 Python reader
+does, and its schema-1 deserializer already accepts the non-empty
+pending map and young-tail identities the relaxed writer now produces,
+so on rollback it may resume the new-domain snapshot rather than
+replay in full. That is safe only because schema, key sets and event
+bytes are unchanged, which the older-reader test pins; a real
+pre-change checkout was also probed (Notes). This is the #1124
+lesson: both editions validate events with exact key sets, so any new persisted event field bricks a pinned older
 reader on every command sharing the registry. Stage 2 (deleting events
 1..K) is not skew-safe — both loaders require sequence 1..N contiguous
 from `previous = 0*64` and an older reader on a compacted log refuses
@@ -188,14 +193,18 @@ the consumer lead's OK.
   rewritten tail each make the snapshot fall back to a full replay,
   never a wrong fold.
 - Cross-edition differential: a snapshot written by the Python edition
-  resumes in Rust with byte-identical results, and a snapshot with a
-  mismatched config digest falls back in both. (Amended 2026-12-04,
+  resumes in Rust with byte-identical results, a snapshot with a
+  mismatched config digest falls back in both, and Rust never serves
+  a prefix whose envelopes, kinds, journal operations or revisions
+  its full replay refuses (a completed `create-eden` included).
+  (Amended 2026-12-04,
   liaison 1725: Python writes, Rust resumes — the directions that
   exist in production. A Rust snapshot writer is follow-up #2781,
   tied to the wrkslotsd writer cutover.)
-- A pinned older reader (the loader before this change) reads a
-  registry that carries a snapshot exactly as it does today: the
-  snapshot file is never looked at and no event is reinterpreted.
+- A pinned older reader: pre-#2567 never looks at the snapshot; the
+  loader before this change (post-#2567) resumes a busy-host schema-1
+  snapshot (pending operation, outstanding journal, young tail) with
+  the same state and pending map, and no event byte changes.
 - No event file, event field or `EVENTS.<machine>/` entry changes in
   Stage 1; the existing wrkslots suites (Python and
   `cargo test -p wrkslotsd`, under the local no-sudo test rules) pass.
@@ -264,3 +273,32 @@ events replays cold in 1.317 s and snapshot-served in 0.164 s with 0
 event parses and byte-equal state; its snapshot is 2,100,859 bytes.
 The full-size synthetic snapshot size and CPU-time read go in this
 section from the step-36 run.
+
+Delta-review fixes and measurement (2026-12-08): the unverified
+count hint is gone (the threshold uses only the bounded, no-follow
+verified loader, so a forged high count or deeply nested JSON cannot
+suppress rewriting); one chain's bracketed identities are never
+cleared at the 131,072 memo cap; Rust checks the ported config digest
+(differential-tested against Python including a worktrees-image
+configuration), loads every prefix envelope and refuses unknown
+kinds, journal operations (completed `create-eden` included),
+revision breaks and duplicate fold records, saving only payload
+transition re-application on that summary path, which still has no
+production caller. A real pre-change (post-#2567) checkout probed
+against a busy-host snapshot resumed it with 0 event parses and the
+same pending map, confirming the corrected skew claim above.
+Synthetic 103,842-event log (small held/released/progress events,
+chain extended directly after 36,944 writer appends; no consumer
+data): cold full replay 5.807 s wall / 5.774 s CPU,
+threshold-crossing locked write 6.612 / 6.573 s, locked
+below-threshold list read 6.600 / 6.566 s (mutations still load the
+log, plus the verified threshold check), snapshot-served 0.632 /
+0.629 s with 0 parses and equal state; snapshot 10,904,408 bytes of
+the 67,108,864 cap, mostly identities. NOT measured: a copy of the
+real 103k log in either edition after the change — the earlier copy
+was deleted, locating and copying the live 2.8 GB registry again was
+not authorised for this step and carries private slot data, so the
+real snapshot size (whole release events and archives included),
+status/mutation split by phase, and Rust numbers remain unrun. The
+synthetic size cannot prove the real fold fits the cap; oversize now
+warns by name instead of skipping silently.

@@ -238,12 +238,198 @@ pub fn replay(events_dir: &Path) -> Result<ReplaySummary, ObserverError> {
 const SNAPSHOT_SCHEMA: u64 = 1;
 const SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Python `_snapshot_config_digest`, reproduced exactly (#2705).
+///
+/// Python digests `str(WorktreesImageSettings)`, so the image object
+/// is rendered as that dataclass repr, not as JSON. Any spelling this
+/// edition cannot reproduce simply mismatches and falls back.
+pub(crate) fn snapshot_config_digest(
+    cfg: &crate::active_state::Cfg,
+    machine: &str,
+) -> Option<String> {
+    fn tuple(items: &[String]) -> String {
+        match items {
+            [] => "()".to_owned(),
+            [only] => format!("({only},)"),
+            _ => format!("({})", items.join(", ")),
+        }
+    }
+    fn image_repr(image: &Value) -> Option<String> {
+        use crate::storage_state::py_repr;
+        let text = |key: &str| image.get(key)?.as_str();
+        // Python `Path(raw).as_posix()` drops empty and `.` parts.
+        let path = text("path")?
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        let quota = match image.get("slot_quota_bytes")? {
+            Value::Null => "None".to_owned(),
+            value => value.as_i64()?.to_string(),
+        };
+        let machines = match image.get("machines")? {
+            Value::Null => "None".to_owned(),
+            Value::Array(names) => tuple(
+                &names
+                    .iter()
+                    .map(|name| name.as_str().map(py_repr))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            _ => return None,
+        };
+        let backing = match image.get("eden_backing_repo")? {
+            Value::Null => "None".to_owned(),
+            Value::Array(pairs) => tuple(
+                &pairs
+                    .iter()
+                    .map(|pair| {
+                        let pair = pair.as_array()?;
+                        Some(format!(
+                            "EdenBacking(name={}, path={})",
+                            py_repr(pair.first()?.as_str()?),
+                            py_repr(pair.get(1)?.as_str()?)
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            _ => return None,
+        };
+        Some(format!(
+            "WorktreesImageSettings(relative_path={}, size_bytes={}, \
+             filesystem={}, mount={}, slot_quota_bytes={quota}, \
+             machines={machines}, mount_at={}, quota_mode={}, \
+             eden_backing_repos={backing})",
+            py_repr(&path),
+            image.get("size_bytes")?.as_i64()?,
+            py_repr(text("fs")?),
+            py_repr(text("mount")?),
+            py_repr(text("mount_at")?),
+            py_repr(text("quota_mode")?),
+        ))
+    }
+    let image = match &cfg.worktrees_image {
+        None => Value::Null,
+        Some(image) => Value::String(image_repr(image)?),
+    };
+    canonical_sha256(&serde_json::json!({
+        "root": cfg.root.to_string_lossy(),
+        "worktrees": cfg.worktrees.to_string_lossy(),
+        "control": cfg.control.to_string_lossy(),
+        "machine": machine,
+        "default_remote": cfg.default_remote,
+        "default_landed_ref": cfg.default_landed_ref,
+        "layout": cfg.layout,
+        "eden_mount_root": crate::active_state::eden_mount_root(cfg).to_string_lossy(),
+        "worktrees_image": image,
+        "worktrees_image_state": cfg.worktrees_image_state,
+    }))
+    .ok()
+}
+
+/// The project configuration governing this log, if one ancestor's
+/// `.wrkslots.yml` names exactly this control directory and machine.
+/// No configuration, or an invalid one, means no snapshot: the
+/// observer replay itself stays path-independent and replays in full.
+fn snapshot_config(events_dir: &Path, machine: &str) -> Option<crate::active_state::Cfg> {
+    let control = fs::canonicalize(events_dir).ok()?.parent()?.to_path_buf();
+    control.ancestors().find_map(|ancestor| {
+        let candidate = ancestor.join(".wrkslots.yml");
+        if !candidate.exists() && !candidate.is_symlink() {
+            return None;
+        }
+        let (cfg, _selected) = crate::active_state::load_cfg(Some(ancestor), None).ok()?;
+        (cfg.control == control && cfg.machine == machine).then_some(cfg)
+    })
+}
+
+/// Validate every prefix envelope this edition's full replay would
+/// load (#2705): exact envelope keys, schema, machine, sequence,
+/// hash chain and digest via `load_event`, a kind this edition knows,
+/// a journal operation it knows on every operation-bearing event
+/// (a completed `create-eden` therefore falls back, as full replay
+/// refuses it), one import with no duplicate slots or archive ids,
+/// and revision continuity. Returns the derived revisions, which the
+/// snapshot fold must match. Payload transitions are not re-applied:
+/// that fold is what the snapshot saves, under the same local-writer
+/// trust the Python resume already places in a re-signable file.
+fn prefix_revisions(events_dir: &Path, machine: &str, count: u64, tip: &str) -> Option<(u64, u64)> {
+    let mut previous = ZERO_DIGEST.to_owned();
+    let mut revisions: Option<(u64, u64)> = None;
+    for sequence in 1..=count {
+        let event = load_event(
+            &events_dir.join(format!("{sequence:020}.json")),
+            machine,
+            sequence,
+            &previous,
+        )
+        .ok()?;
+        let payload = event.payload.as_object()?;
+        match event.kind.as_str() {
+            "state-imported" => {
+                if revisions.is_some() {
+                    return None;
+                }
+                let active = payload.get("active")?.as_object()?;
+                let archive = payload.get("archive")?.as_object()?;
+                validate_state_header(active, machine, "imported active state").ok()?;
+                validate_state_header(archive, machine, "imported archive state").ok()?;
+                let mut slots = BTreeSet::new();
+                for record in active.get("slots")?.as_array()? {
+                    if !slots.insert(record.get("slot")?.as_str()?) {
+                        return None;
+                    }
+                }
+                let mut ids = BTreeSet::new();
+                let mut archived = BTreeSet::new();
+                for record in archive.get("records")?.as_array()? {
+                    if !ids.insert(record.get("archive_id")?.as_str()?)
+                        || !archived.insert(record.get("slot")?.as_str()?)
+                    {
+                        return None;
+                    }
+                }
+                revisions = Some((
+                    active.get("revision")?.as_u64()?,
+                    archive.get("revision")?.as_u64()?,
+                ));
+            }
+            "active-state-recorded" | "archive-state-recorded" => {
+                let (active, archive) = revisions?;
+                let is_active = event.kind == "active-state-recorded";
+                continued_revision(
+                    if is_active { active } else { archive },
+                    payload.get("previous_revision")?,
+                    payload.get("revision")?,
+                    if is_active { "active" } else { "archive" },
+                )
+                .ok()?;
+                let revision = payload.get("revision")?.as_u64()?;
+                revisions = Some(if is_active {
+                    (revision, archive)
+                } else {
+                    (active, revision)
+                });
+            }
+            "operation-progress-recorded" | "operation-completed" | "recovery-started" => {
+                if !JOURNAL_OPERATIONS.contains(&payload.get("operation")?.as_str()?) {
+                    return None;
+                }
+            }
+            "slot-held" | "slot-hold-released" | "reclaim-started" | "retirement-attempted" => {}
+            kind if NON_STATE_EVENT_KINDS.contains(&kind) => {}
+            _ => return None,
+        }
+        previous = event.sha256;
+    }
+    (previous == tip).then_some(revisions?)
+}
+
 /// The summary a verified Python-written snapshot serves, if it covers
 /// the whole log (#2705).
 ///
 /// The snapshot (`SNAPSHOT.<machine>.json` beside the log, never inside
 /// it) is advisory in both editions: its self-hash, machine, the
-/// per-file identity sweep and the tip digest are verified here, and
+/// per-file identity sweep, config digest and prefix are checked, and
 /// any defect falls back to the full replay above. The identity sweep
 /// cannot distinguish a same-tick inode reuse with the same size on a
 /// prefix file; that theoretical rewrite is the writer's own filesystem
@@ -253,16 +439,17 @@ const SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// which the snapshot does not store, so a tail fold cannot be
 /// reconstructed exactly and is replayed in full instead.
 ///
-/// The snapshot path must not widen what this replay accepts, so it
-/// refuses folds the full replay would judge differently: a fold with
-/// quarantined records (the Python fold quarantines by configuration,
-/// this replay never does, so the archive counters could disagree),
-/// records that fail this edition's own record validators, and pending
-/// journals whose operation this edition does not know. The config
-/// digest itself is not ported: those refusals are what make an
-/// unchecked digest safe here. Prefix event envelopes stay
-/// writer-validated, exactly as in the Python resume; the streamed
-/// replay and its per-event consumers never resume.
+/// The config digest is ported (`snapshot_config_digest`) and checked
+/// against the project configuration governing this log; without one,
+/// or on a mismatch, this falls back, exactly as Python does. Every
+/// prefix envelope is then loaded and checked (`prefix_revisions`),
+/// so a log whose envelopes, kinds, operations or revisions this
+/// edition refuses is never served from a snapshot; only re-applying
+/// payload transitions is saved. A fold with quarantined records
+/// (Python quarantines by configuration, this replay never does),
+/// duplicate slots, agents or archive ids, records failing this
+/// edition's validators, or revisions disagreeing with the prefix
+/// also falls back. The streamed replay never resumes.
 fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -301,6 +488,10 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
     if object.get("schema")?.as_u64()? != SNAPSHOT_SCHEMA
         || object.get("machine")?.as_str()? != machine
     {
+        return None;
+    }
+    let cfg = snapshot_config(events_dir, &machine)?;
+    if object.get("config")?.as_str()? != snapshot_config_digest(&cfg, &machine)? {
         return None;
     }
     let count = object.get("count")?.as_u64()?;
@@ -346,35 +537,13 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
             return None;
         }
     }
-    let tip_path = events_dir.join(format!("{count:020}.json"));
-    let mut contents = Vec::new();
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&tip_path)
-        .ok()?
-        .take(MAX_EVENT_BYTES + 1)
-        .read_to_end(&mut contents)
-        .ok()?;
-    if contents.len() as u64 > MAX_EVENT_BYTES {
-        return None;
-    }
-    let tip_value: Value = serde_json::from_slice(&contents).ok()?;
-    let tip_object = tip_value.as_object()?;
-    if tip_object.get("sha256")?.as_str()? != tip
-        || tip_object.get("sequence")?.as_u64()? != count
-        || tip_object.get("machine")?.as_str()? != machine
-    {
-        return None;
-    }
-    let mut core = tip_object.clone();
-    core.remove("sha256");
-    if canonical_sha256(&Value::Object(core)).ok()? != tip {
-        return None;
-    }
+    let (prefix_active, prefix_archive) = prefix_revisions(events_dir, &machine, count, tip)?;
     let fold = object.get("fold")?.as_object()?;
     let active_revision = fold.get("active_revision")?.as_u64()?;
     let archive_revision = fold.get("archive_revision")?.as_u64()?;
+    if (active_revision, archive_revision) != (prefix_active, prefix_archive) {
+        return None;
+    }
     if !fold
         .get("quarantined_records")?
         .as_array()
@@ -383,6 +552,8 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
         return None;
     }
     let active_records = fold.get("active_records")?.as_array()?;
+    let mut active_slots = BTreeSet::new();
+    let mut active_agents = BTreeSet::new();
     for entry in active_records {
         let pair = entry.as_array()?;
         if pair.len() != 2 {
@@ -390,18 +561,29 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
         }
         let validated =
             validate_active_record(&pair[1], &machine, "event snapshot active record").ok()?;
-        if pair[0].as_str()? != validated.meta.slot {
+        if pair[0].as_str()? != validated.meta.slot
+            || !active_slots.insert(validated.meta.slot.clone())
+            || (validated.meta.has_unique_agent()
+                && !active_agents.insert(validated.meta.agent.clone()))
+        {
             return None;
         }
     }
     let archive_records = fold.get("archive_records")?.as_array()?;
+    let mut archive_ids = BTreeSet::new();
+    let mut archived_slots = BTreeSet::new();
     for entry in archive_records {
-        validate_archive_record(entry, &machine, "event snapshot archive record").ok()?;
+        let meta =
+            validate_archive_record(entry, &machine, "event snapshot archive record").ok()?;
+        if !archive_ids.insert(meta.archive_id) || !archived_slots.insert(meta.slot) {
+            return None;
+        }
     }
     let companions = fold.get("companions")?.as_object()?;
+    let mut pending_paths = BTreeSet::new();
     for entry in companions.get("pending-operations")?.as_array()? {
         let pair = entry.as_array()?;
-        if pair.len() != 2 || !pair[0].is_string() {
+        if pair.len() != 2 || !pending_paths.insert(pair[0].as_str()?) {
             return None;
         }
         let kind = pair[1].as_object()?.get("kind")?.as_str()?;
@@ -409,9 +591,10 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
             return None;
         }
     }
+    let mut held_slots = BTreeSet::new();
     for entry in companions.get("holds")?.as_array()? {
         let pair = entry.as_array()?;
-        if pair.len() != 2 || !pair[0].is_string() || !pair[1].is_object() {
+        if pair.len() != 2 || !held_slots.insert(pair[0].as_str()?) || !pair[1].is_object() {
             return None;
         }
     }

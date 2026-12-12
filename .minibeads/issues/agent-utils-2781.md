@@ -30,13 +30,12 @@ Port the Python writer (`_write_event_snapshot` in
 (`append_event` in `rs/wrkslotsd/src/ensure_states.rs`, which already
 loads and verifies the full chain before appending):
 
-- Config digest: reproduce `_snapshot_config_digest` exactly, which
-  needs `worktrees_image` and `worktrees_image_state` carried in the
-  Rust `Cfg` (today absent), plus the derived Eden mount root
-  (configured value, or the per-host default keyed by machine and the
-  root hash). A snapshot whose digest the Python reader cannot
-  reproduce is silently unusable by Python, so the differential below
-  is the proof, not the code reading.
+- Config digest: reuse `snapshot_config_digest` in `replay.rs`,
+  ported for #2705's resume side with `worktrees_image` and
+  `worktrees_image_state` now carried in the Rust `Cfg` and a
+  Python differential over an image configuration. A snapshot whose
+  digest the Python reader cannot reproduce is silently unusable by
+  Python, so the writer differential below is still the proof.
 - Fold serialization: emit the schema-1 fold object byte-compatibly —
   active records as `[slot, record]` pairs, archive records, and the
   three companions. The pending-operations companion needs the journal

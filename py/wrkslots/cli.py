@@ -12668,13 +12668,30 @@ def _verify_event_paths(
     memo = _ACTIVE_EVENT_MEMO[-1].files
     bracketed = _ACTIVE_EVENT_MEMO[-1].bracketed
 
+    chain_prefix = str(paths[0].parent) + os.sep if paths else ""
+    evicted = False
+
     def note_bracketed(
         key: tuple[str, str], identity: _EventFileIdentity | None
     ) -> None:
-        # Bounded like the event memo itself (#2705 review): a scope
-        # that verifies more files than the cap keeps only the latest.
-        if key not in bracketed and len(bracketed) >= _EVENT_MEMO_ENTRIES_LIMIT:
-            bracketed.clear()
+        # Bounded across chains (#2705): overflow evicts other logs,
+        # never this one. One chain may exceed the memo cap -- a
+        # snapshot needs every identity, so clearing the early files
+        # of a >131k-event log would silently stop it being written,
+        # while one tuple per event is bounded by the log just read.
+        nonlocal evicted
+        if (
+            not evicted
+            and key not in bracketed
+            and len(bracketed) >= _EVENT_MEMO_ENTRIES_LIMIT
+        ):
+            evicted = True
+            for old in [
+                item
+                for item in bracketed
+                if item[1] != machine or not item[0].startswith(chain_prefix)
+            ]:
+                del bracketed[old]
         bracketed[key] = identity
 
     observed_ns = _event_memo_clock_ns()
@@ -12876,7 +12893,8 @@ def _event_index_path(directory: Path, machine: str) -> Path:
     It lives at the control top level, never inside ``EVENTS.<machine>/``:
     the event log refuses unexpected entries, while readers of every
     vintage simply never look at this file. The folded-state snapshot
-    (``SNAPSHOT.<machine>.json``, #2567) follows the same rule.
+    (``SNAPSHOT.<machine>.json``, #2567) also lives there, but readers
+    since #2567 do look at it; see ``_snapshot_path``.
     """
 
     return directory.parent / f"EVENT-INDEX.{machine}.json"
@@ -12920,11 +12938,13 @@ def _snapshot_path(config: Config, machine: str) -> Path:
     """The folded-state snapshot beside one machine's event log (#2567).
 
     Like EVENT-INDEX it lives at the control top level, never inside
-    ``EVENTS.<machine>/``: readers of every vintage simply never look at
-    it, and the event log itself is unchanged. It is not a trust
-    boundary: the self-hash catches corruption, not forgery; the
-    load-time identity sweep plus the tip digest are what make a stale
-    or forged snapshot fall back to a full replay.
+    ``EVENTS.<machine>/``, and the event log itself is unchanged. Only
+    pre-#2567 readers never look at it: a pinned post-#2567 reader does,
+    and its schema-1 deserializer already accepts the pending map and
+    young-tail identities #2705 now writes, so it may resume rather
+    than replay in full. It is not a trust boundary: the self-hash
+    catches corruption, not forgery by a local writer who re-signs it;
+    the identity sweep plus tip digest make a stale snapshot fall back.
     """
 
     _validate_name(machine, "machine")
@@ -13145,25 +13165,33 @@ def _load_event_snapshot(
     """
 
     path = _snapshot_path(config, machine)
-    if path.is_symlink():
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     try:
-        size = path.stat().st_size
-    except OSError:
-        return None
-    if size > _SNAPSHOT_MAX_BYTES:
-        _warn_snapshot_unusable(machine, "oversize")
-        return None
-    try:
-        raw = _as_mapping(
-            json.loads(path.read_text(encoding="utf-8")), "event snapshot"
-        )
+        with os.fdopen(descriptor, "rb") as stream:
+            status = os.fstat(stream.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                _warn_snapshot_unusable(machine, "corrupt")
+                return None
+            if status.st_size > _SNAPSHOT_MAX_BYTES:
+                _warn_snapshot_unusable(machine, "oversize")
+                return None
+            encoded = stream.read(_SNAPSHOT_MAX_BYTES + 1)
+        if len(encoded) > _SNAPSHOT_MAX_BYTES:
+            _warn_snapshot_unusable(machine, "oversize")
+            return None
+        raw = _as_mapping(json.loads(encoded.decode("utf-8")), "event snapshot")
+        payload = {key: value for key, value in raw.items() if key != "sha256"}
+        digest = _event_digest(payload)
     except (OSError, ValueError, Refusal, RecursionError):
         _warn_snapshot_unusable(machine, "corrupt")
         return None
-    payload = {key: value for key, value in raw.items() if key != "sha256"}
-    if raw.get("sha256") != _event_digest(payload):
+    if raw.get("sha256") != digest:
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     schema_value = raw.get("schema")
@@ -13193,7 +13221,7 @@ def _load_event_snapshot(
             _warn_snapshot_unusable(machine, "stale")
             return None
         fold, companions = _snapshot_fold_from_obj(raw["fold"])
-    except (IndexError, KeyError, OSError, Refusal, TypeError, ValueError):
+    except (IndexError, KeyError, OSError, RecursionError, Refusal, TypeError, ValueError):
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     _recheck_replay_repositories(config, fold)
@@ -13204,24 +13232,6 @@ def _load_event_snapshot(
             if spec is not None:
                 _remember_fold(config, machine, spec, count, tip, state, identities)
     return count, tip, fold, identities
-
-
-def _snapshot_count_hint(config: Config, machine: str) -> int:
-    """The existing snapshot's claimed count, unverified (#2705 review).
-
-    Only a work-skipping hint for the writer's threshold: any defect
-    reads as 0, and the verified load in `_write_event_snapshot` still
-    governs whether a write replaces the snapshot.
-    """
-
-    try:
-        raw = json.loads(_snapshot_path(config, machine).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return 0
-    if not isinstance(raw, dict):
-        return 0
-    count = raw.get("count")
-    return count if type(count) is int and count > 0 else 0
 
 
 def _maybe_write_event_snapshot(
@@ -13268,12 +13278,15 @@ def _write_event_snapshot(
 ) -> None:
     if any(identity is None for identity in identities) or len(identities) != count:
         return
-    # The threshold decides before any O(N) freezing work (#2705
-    # review): an unverified count read is enough to skip, because a
-    # forged count can only suppress an advisory write, never serve
-    # state; the verified check below still governs the write itself.
-    hinted = _snapshot_count_hint(config, machine)
-    if count - hinted < max(_SNAPSHOT_MIN_TAIL, hinted // 10):
+    # The threshold decides before any companion folding (#2705), on
+    # the verified load only: it is size-bounded, refuses a symlink,
+    # and turns corrupt or deeply nested JSON into no snapshot. An
+    # unverified count hint could let a forged high count suppress
+    # rewriting forever, so no claimed field is read here.
+    path = _snapshot_path(config, machine)
+    verified = _load_event_snapshot(config, machine, remember=False)
+    existing = 0 if verified is None else verified[0]
+    if count - existing < max(_SNAPSHOT_MIN_TAIL, existing // 10):
         return
     states = dict(companions) if companions is not None else {}
     if any(spec.name not in states for spec in _COMPANION_FOLDS):
@@ -13306,11 +13319,6 @@ def _write_event_snapshot(
                     return
                 states[str(spec.name)] = state
     if any(spec.name not in states for spec in _COMPANION_FOLDS):
-        return
-    path = _snapshot_path(config, machine)
-    verified = _load_event_snapshot(config, machine, remember=False)
-    existing = 0 if verified is None else verified[0]
-    if count - existing < max(_SNAPSHOT_MIN_TAIL, existing // 10):
         return
     for leftover in path.parent.glob(f"{path.name}.tmp.*"):
         try:
