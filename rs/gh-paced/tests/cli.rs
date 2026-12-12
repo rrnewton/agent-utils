@@ -2471,8 +2471,10 @@ fn terminal_interrupt_after_gh_exits_ends_gh_paced() {
 
 /// Snapshot directories in the state directory, by name.
 fn snapshot_dirs(sb: &Sandbox) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(sb.path("state"))
-        .unwrap()
+    let mut v: Vec<String> = ["state", "state/snapshots"]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(sb.path(d)).ok())
+        .flatten()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("snap-"))
@@ -2555,7 +2557,7 @@ fn background_helper_keeps_the_snapshot() {
         1,
         "the copies outlive the wrapper while the helper runs"
     );
-    let snap = sb.path(&format!("state/{}", dirs[0]));
+    let snap = sb.path(&format!("state/snapshots/{}", dirs[0]));
     let started = event_time(&sb, "start", "issue comment 1 --body-file=");
     let gh_args = sb.starts()[0].1.clone();
     assert!(

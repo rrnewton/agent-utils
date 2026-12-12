@@ -1168,7 +1168,7 @@ account:
   write's in-flight slot (see [Waiting and refusing](#waiting-and-refusing)).
   It is removed when the write ends, unless a process gh started still holds
   it.
-- `snap-<pid>-<start ticks>-<nonce>/` holds one invocation's private copies of
+- `snapshots/snap-<pid>-<start ticks>-<nonce>/` holds one invocation's private copies of
   the body files it sends (directories 0700, files 0600, at most 64 MiB per
   file), plus a `.lock` file that the invocation locks and gh inherits. It is
   removed when the invocation ends, unless a process gh started still holds
@@ -1183,7 +1183,7 @@ account:
 
 The state file is replaced atomically (written to a temporary file, then
 renamed). A state file that cannot be parsed is kept for inspection as
-`<account>.json.corrupt-<unix-seconds>` (a hard link; `-1`, `-2`, ... is
+`corrupt/<account>.json.corrupt-<unix-seconds>` (a hard link; `-1`, `-2`, ... is
 appended if that name is taken) and replaced, by one rename, with a recovery
 state, so the state path never goes missing and a crash during recovery cannot
 leave a fresh start. Because the lost file may have held a full hour of calls,

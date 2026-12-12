@@ -17,3 +17,5 @@ updated_at: 2026-10-27T22:15:30.711082676+00:00
 [opus 5.5] Found by the #593 registry-agents-subdir audit (AGENTS.md rule: a growing collection gets its own directory). The gh-paced state directory ($XDG_STATE_HOME/gh-paced) holds the per-account files (<acct>.json, leases, cooldowns) beside one snap-<pid>-<start>-<nonce>/ directory per running invocation (rs/gh-paced/src/snapshot.rs) and <acct>.json.corrupt-<n> asides that are never pruned. Snapshots are swept when abandoned, so they stay bounded by concurrency, but they still mix with the fixed files; the asides grow without bound. Low priority.
 
 Proposed fix: snapshots/snap-.../ and corrupt/<acct>.json.<n>, with readers and the sweep accepting the old places for a deprecation period.
+
+[spacecraft-preview] Partial: snapshots/corrupt subdirs, legacy root snapshots still swept, corrupt asides migrated opportunistically on corruption; explicit migration command/deprecation issue remain.

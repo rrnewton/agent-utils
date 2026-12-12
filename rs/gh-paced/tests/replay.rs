@@ -694,7 +694,7 @@ fn corrupt_state_pauses_the_account_for_an_hour() {
         )),
         "{text}"
     );
-    let aside = dir.join(format!("replay.json.corrupt-{}", T0.floor() as i64));
+    let aside = dir.join(format!("corrupt/replay.json.corrupt-{}", T0.floor() as i64));
     assert_eq!(
         std::fs::read(&aside).unwrap(),
         garbage,

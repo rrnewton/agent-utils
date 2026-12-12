@@ -5,7 +5,7 @@
 //! gh reads it, which can be many minutes later after a pacing sleep: a small, clean file could
 //! be swapped for an archive. The classifier also reads GraphQL documents from files to tell a
 //! query from a mutation. So before anything inspects a file, the wrapper copies it to
-//! `<state dir>/snap-<pid>-<start>-<nonce>/<n>/<original file name>` (directories mode 0700,
+//! `<state dir>/snapshots/snap-<pid>-<start>-<nonce>/<n>/<original file name>` (directories mode 0700,
 //! files 0600), rewrites the argument to point at the copy, and runs everything after that on
 //! the rewritten arguments. The original file name is kept because gh uses it (a gist's file
 //! names come from it).
@@ -165,7 +165,9 @@ pub fn take(
         let dir = match &snap.dir {
             Some(d) => d.clone(),
             None => {
-                let d = state_dir.join(dir_name(nonce));
+                let parent = state_dir.join("snapshots");
+                let _ = std::fs::create_dir_all(&parent);
+                let d = parent.join(dir_name(nonce));
                 let lock = locked_dir(&d);
                 // Recorded before checking the lock, so a failure still removes the directory.
                 snap.dir = Some(d.clone());
@@ -218,9 +220,10 @@ pub fn sweep(state_dir: &Path) -> usize {
 
 /// [`sweep`] with the creator liveness test supplied.
 pub fn sweep_with(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> usize {
-    let Ok(entries) = std::fs::read_dir(state_dir) else {
-        return 0;
-    };
+    let entries = [state_dir.to_path_buf(), state_dir.join("snapshots")]
+        .into_iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten();
     let now = std::time::SystemTime::now();
     let mut removed = 0;
     for e in entries.flatten() {

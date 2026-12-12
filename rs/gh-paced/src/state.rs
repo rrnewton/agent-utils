@@ -9,14 +9,14 @@
 //!   damaged state file cannot shorten a long Retry-After pause (every load takes the later of
 //!   the two);
 //! - `<account>.lease-<nonce>`: one file per running WRITE (see "Write leases" below);
-//! - `snap-<pid>-<ticks>-<nonce>/`: private copies of the body files one running invocation
+//! - `snapshots/snap-<pid>-<ticks>-<nonce>/`: private copies of the body files one running invocation
 //!   sends (see `snapshot`).
 //!
 //! The lock is held only for short read-modify-write steps, never across a sleep or a network
 //! call. Saving writes a temporary file and renames it over the old one, so a crash leaves
 //! either the old or the new state, and a reader without the lock (`status`) always sees one
 //! whole file. A file that cannot be parsed is kept for inspection as
-//! `<account>.json.corrupt-<unix-seconds>` (a hard link, else a copy) and replaced, at once and
+//! `corrupt/<account>.json.corrupt-<unix-seconds>` (a hard link, else a copy) and replaced, at once and
 //! by an atomic rename, by the caller's recovery state (the wrapper blocks every class for an
 //! hour and adds a pause, see `wrapper::recovery_state`), with every still-held write lease
 //! restored as an in-flight write. The state path never goes missing in between, so a crash
@@ -347,13 +347,15 @@ pub fn load(paths: &Paths, now: f64, recovery: &dyn Fn(f64) -> State) -> Loaded 
         Err(why) => {
             merge_recovery(&mut loaded.state, recovery(now));
             let saved = save(paths, &loaded.state);
-            let aside = paths.dir.join(format!(
+            let aside = paths.dir.join("corrupt").join(format!(
                 "{}.cooldown.corrupt-{}",
                 paths.account,
                 now.floor() as i64
             ));
             if saved.is_ok() {
+                let _ = std::fs::create_dir_all(paths.dir.join("corrupt"));
                 let _ = std::fs::rename(paths.cooldown(), &aside);
+                migrate_corrupt(&paths.dir);
             }
             let mut text = format!(
                 "cooldown record {} is unusable ({why}); every hourly budget is treated as used \
@@ -514,7 +516,10 @@ fn quarantine(
 ) -> Loaded {
     let path = paths.state();
     let base = format!("{}.json.corrupt-{}", paths.account, now.floor() as i64);
-    let kept = keep_aside(&path, &paths.dir, &base, bytes);
+    let corrupt = paths.dir.join("corrupt");
+    let _ = std::fs::create_dir_all(&corrupt);
+    let kept = keep_aside(&path, &corrupt, &base, bytes);
+    migrate_corrupt(&paths.dir);
     let mut state = recovery(now);
     let held = held_leases(paths, now);
     let restored = held.len();
@@ -537,6 +542,58 @@ fn quarantine(
         state,
         warning: Some(warning),
         fresh: false,
+    }
+}
+
+/// Exactly an aside this tool wrote: `<account>.json.corrupt-<secs>[-n]`
+/// or the cooldown twin.
+fn is_corrupt_aside(name: &str) -> bool {
+    let Some((head, tail)) = name.rsplit_once(".corrupt-") else {
+        return false;
+    };
+    let Some(account) = head
+        .strip_suffix(".json")
+        .or_else(|| head.strip_suffix(".cooldown"))
+    else {
+        return false;
+    };
+    valid_account(account)
+        && tail.split('-').count() <= 2
+        && tail
+            .split('-')
+            .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Move legacy root corrupt asides into corrupt/ (#600), never clobbering:
+/// a hard link claims the first free name, then the root name goes.
+fn migrate_corrupt(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !is_corrupt_aside(&name) || !e.path().is_file() {
+            continue;
+        }
+        let corrupt = dir.join("corrupt");
+        if std::fs::create_dir_all(&corrupt).is_err() {
+            continue;
+        }
+        for n in 0..100 {
+            let dest = if n == 0 {
+                corrupt.join(&name)
+            } else {
+                corrupt.join(format!("{name}-{n}"))
+            };
+            match std::fs::hard_link(e.path(), &dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(e.path());
+                    break;
+                }
+                Err(x) if x.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -905,7 +962,7 @@ mod tests {
         );
         assert_eq!(loaded.state.in_flight[0].class, Class::Write);
         assert_eq!(
-            std::fs::read(dir.join("acct.json.corrupt-1234")).expect("aside"),
+            std::fs::read(dir.join("corrupt/acct.json.corrupt-1234")).expect("aside"),
             b"{not json"
         );
         let on_disk = load_readonly(&paths).expect("the recovery state was saved");
@@ -931,11 +988,11 @@ mod tests {
             "second copy named"
         );
         assert_eq!(
-            std::fs::read(dir.join("acct.json.corrupt-1234")).expect("first"),
+            std::fs::read(dir.join("corrupt/acct.json.corrupt-1234")).expect("first"),
             b"first"
         );
         assert_eq!(
-            std::fs::read(dir.join("acct.json.corrupt-1234-1")).expect("second"),
+            std::fs::read(dir.join("corrupt/acct.json.corrupt-1234-1")).expect("second"),
             b"second"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -992,7 +1049,7 @@ mod tests {
             Some(2134.0)
         );
         assert!(!paths.cooldown().exists());
-        assert!(dir.join("acct.cooldown.corrupt-1234").exists());
+        assert!(dir.join("corrupt/acct.cooldown.corrupt-1234").exists());
         assert_eq!(load_readonly(&paths).expect("saved"), loaded.state);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1171,5 +1228,29 @@ mod tests {
             _ => None,
         };
         assert!(state_dir(&env).is_err());
+    }
+
+    #[test]
+    fn corrupt_migration_never_clobbers_or_overmatches() {
+        let dir = tmpdir("migrate");
+        std::fs::create_dir_all(dir.join("corrupt")).unwrap();
+        std::fs::write(dir.join("corrupt/acct.json.corrupt-1234"), "new").unwrap();
+        std::fs::write(dir.join("acct.json.corrupt-1234"), "legacy").unwrap();
+        std::fs::write(dir.join("acct.cooldown.corrupt-99-1"), "cool").unwrap();
+        std::fs::write(dir.join("notes.corrupt-1234"), "x").unwrap();
+        std::fs::write(dir.join("acct.json.corrupt-abc"), "x").unwrap();
+        migrate_corrupt(&dir);
+        assert_eq!(
+            std::fs::read(dir.join("corrupt/acct.json.corrupt-1234")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("corrupt/acct.json.corrupt-1234-1")).unwrap(),
+            b"legacy"
+        );
+        assert!(dir.join("corrupt/acct.cooldown.corrupt-99-1").exists());
+        assert!(dir.join("notes.corrupt-1234").exists());
+        assert!(dir.join("acct.json.corrupt-abc").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
