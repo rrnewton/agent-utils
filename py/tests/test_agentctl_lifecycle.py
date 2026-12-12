@@ -1797,6 +1797,115 @@ def registry_bytes(registry: Path) -> dict[str, bytes]:
             for path in registry.rglob("*") if path.is_file()}
 
 
+def _record_session_disagreement(record: AgentRecord, top: str, spec_session: str) -> None:
+    """Make the top field and launch spec name different conversations.
+
+    ``session_value`` and ``resume`` stay aligned with the top field, so
+    record loading accepts the row and only the spec disagrees (#1603
+    agentctl-orphaned-harness).
+    """
+    assert record.native_session is not None
+    spec = record.launch_spec
+    assert spec is not None
+    record.native_session = {**record.native_session, "value": top}
+    record.session_agent, record.session_value, record.resume = record.harness, top, top
+    record.goal_session_id = None
+    record.set_launch_spec({**spec, "native_session": {
+        "agent": record.harness, "value": spec_session, "source": "observed"}})
+
+
+def _record_top_absent_selectors(
+    record: AgentRecord, session_value: str | None, resume: str | None,
+    goal_session_id: str | None, spec_session: str | None,
+) -> None:
+    """Drop the top field and leave only the named selectors (#1603
+    agentctl-orphaned-harness)."""
+    spec = record.launch_spec
+    assert spec is not None
+    record.native_session = None
+    record.session_agent = record.harness if session_value is not None else None
+    record.session_value, record.resume = session_value, resume
+    record.goal_session_id = goal_session_id
+    record.set_launch_spec({**spec, "native_session": (
+        None if spec_session is None else {
+            "agent": record.harness, "value": spec_session, "source": "observed"})})
+
+
+def _set_spec_session(
+    record: AgentRecord, session: str | None, source: str = "caller",
+) -> None:
+    spec = record.launch_spec
+    assert spec is not None
+    record.set_launch_spec({**spec, "native_session": (
+        None if session is None else {
+            "agent": record.harness, "value": session, "source": source})})
+
+
+@pytest.mark.parametrize("shape", ["top-wrong", "spec-wrong"])
+def test_revive_refuses_a_native_session_disagreement_naming_both_ids(
+    shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: revive preferred the spec
+    # silently, so one shape resumed the right conversation by luck and
+    # the reverse resumed the wrong one. A new plan refuses either way.
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    correct = old.native_session["value"]
+    top, spec_session = (
+        ("top-wrong-session", correct) if shape == "top-wrong"
+        else (correct, "spec-wrong-session"))
+    _record_session_disagreement(old, top, spec_session)
+    manager._save(old)
+
+    plan = manager.revive("worker", dry_run=True)
+    assert plan["action"] == "blocked", plan
+    assert top in str(plan["reason"]) and spec_session in str(plan["reason"])
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.revive("worker")
+    assert top in str(refused.value) and spec_session in str(refused.value)
+    assert len(fake.launched) == 1 and fake.closed == []
+    assert not list((manager.registry / ".revives").glob("*.json"))
+
+
+@pytest.mark.parametrize("shape", [
+    "session-and-resume", "session-only", "resume-only", "goal-only",
+    "session-vs-resume",
+])
+def test_revive_refuses_a_top_absent_session_disagreement_naming_both_ids(
+    shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: comparing only the top field with
+    # the spec missed a native_session of None, so revive silently took
+    # the spec's conversation over session_value and resume. Every
+    # recorded selector must agree, including goal_session_id, the
+    # asserted form binding and ownership already count, and the two
+    # top fields with no spec session at all.
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    recorded, other = old.native_session["value"], "other-session"
+    selectors: dict[str, tuple[str | None, str | None, str | None, str | None]] = {
+        "session-and-resume": (recorded, recorded, None, other),
+        "session-only": (recorded, None, None, other),
+        "resume-only": (None, recorded, None, other),
+        "goal-only": (None, None, recorded, other),
+        "session-vs-resume": (recorded, other, None, None),
+    }
+    _record_top_absent_selectors(old, *selectors[shape])
+    manager._save(old)
+
+    plan = manager.revive("worker", dry_run=True)
+    assert plan["action"] == "blocked", plan
+    assert recorded in str(plan["reason"]) and other in str(plan["reason"])
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.revive("worker")
+    assert recorded in str(refused.value) and other in str(refused.value)
+    if shape == "goal-only":
+        assert "goal_session_id" in str(plan["reason"])
+        assert "goal_session_id" in str(refused.value)
+    assert len(fake.launched) == 1 and fake.closed == []
+    assert not list((manager.registry / ".revives").glob("*.json"))
+
+
 @pytest.mark.parametrize("harness", ["codex", "claude", "muse"])
 def test_revive_resumes_exact_conversation_and_keeps_its_queue(
     harness: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -2110,13 +2219,14 @@ def test_restart_refuses_a_live_pane_with_a_queued_prompt(
     assert "/exit" not in fake.staged.values()
 
 
-@pytest.mark.parametrize("change", ["pane", "token"])
+@pytest.mark.parametrize("change", ["pane", "token", "session"])
 def test_restart_refuses_when_the_record_changes_during_the_idle_proof(
     change: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # #2838 agentctl-model-failure-idle: the proof is bound to the
     # captured pane and generation, so a move or a reused registration
-    # refuses instead of exiting whatever the capture pointed at.
+    # refuses instead of exiting whatever the capture pointed at. The
+    # captured session is bound too (#1603 agentctl-orphaned-harness).
     manager, fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
     screen = fake.read
     changed = {"value": False}
@@ -2127,6 +2237,9 @@ def test_restart_refuses_when_the_record_changes_during_the_idle_proof(
             current = manager.get("worker")
             if change == "pane":
                 current.pane_id = "w9:p9"
+            elif change == "session":
+                _record_top_absent_selectors(
+                    current, None, None, "goal-only-session", None)
             else:
                 current.token = "replacement-generation"
             manager._save(current)
@@ -2137,6 +2250,480 @@ def test_restart_refuses_when_the_record_changes_during_the_idle_proof(
         manager.restart("worker", when_idle=True, wait_timeout=5)
     assert "/exit" not in fake.submitted
     assert "/exit" not in fake.staged.values()
+
+
+@pytest.mark.parametrize(
+    "top_absent", [False, True], ids=["top-present", "top-absent"])
+def test_restart_refuses_a_native_session_disagreement_before_any_input(
+    top_absent: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: Python restart has no revive
+    # preflight, so checking only in revive would exit the live harness
+    # first and refuse afterwards. With the top field absent it exited
+    # and then revived the spec's conversation over session_value and
+    # resume, so that shape refuses before any input too.
+    manager, fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    top = old.native_session["value"]
+    if top_absent:
+        _record_top_absent_selectors(old, top, top, None, "spec-wrong-session")
+    else:
+        _record_session_disagreement(old, top, "spec-wrong-session")
+    manager._save(old)
+    submitted, staged, keys = list(fake.submitted), dict(fake.staged), list(fake.keys_sent)
+
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.restart("worker", wait_timeout=5, stop_background_tasks=True)
+
+    assert top in str(refused.value) and "spec-wrong-session" in str(refused.value)
+    assert fake.submitted == submitted and fake.staged == staged
+    assert fake.keys_sent == keys
+
+
+def test_revive_refuses_a_sole_differing_goal_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: goal_session_id never selects the
+    # conversation, but it still vetoes alone. A goal left behind by a
+    # rebind written before the writer aligned it is, on disk, the same
+    # shape as a record whose other fields were rewritten wrongly, so a
+    # dead record is not silently healed by majority.
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    recorded = old.native_session["value"]
+    _record_session_disagreement(old, recorded, recorded)
+    old.goal_session_id = "goal-only-session"
+    manager._save(old)
+
+    plan = manager.revive("worker", dry_run=True)
+    assert plan["action"] == "blocked", plan
+    assert "goal_session_id" in str(plan["reason"])
+    assert recorded in str(plan["reason"]) and "goal-only-session" in str(plan["reason"])
+    assert len(fake.launched) == 1 and fake.closed == []
+
+
+def test_revive_a_sole_goal_session_refuses_a_discovered_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: a disagreement needs two ids, so
+    # it cannot see a sole veto-only goal pin. Discovery by cwd must not
+    # then choose another conversation for a new revive plan.
+    from agentctl import revive as recovery
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="muse")
+    _record_top_absent_selectors(old, None, None, "goal-session", None)
+    manager._save(old)
+    monkeypatch.setattr(
+        recovery, "_discover_muse_session", lambda _record: "discovered-session")
+
+    plan = manager.revive("worker", dry_run=True)
+
+    assert plan["action"] == "blocked", plan
+    assert "goal_session_id" in str(plan["reason"])
+    assert "goal-session" in str(plan["reason"])
+    assert "discovered-session" in str(plan["reason"])
+    with pytest.raises(AgentDeliveryError, match="goal_session_id"):
+        manager.revive("worker")
+    assert len(fake.launched) == 1 and fake.closed == []
+    assert not list((manager.registry / ".revives").glob("*.json"))
+
+
+def test_revive_pins_a_goal_only_discovery_for_the_whole_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the goal check discovered one
+    # conversation and the candidate discovered again, so a neighbour
+    # session becoming newest between them was resumed and the goal
+    # pin cleared. The plan's choice is the only discovery.
+    from agentctl import revive as recovery
+    manager, _fake, old = prepare_revive(tmp_path, monkeypatch, harness="muse")
+    _record_top_absent_selectors(old, None, None, "goal-session", None)
+    manager._save(old)
+    discoveries: list[str] = []
+
+    def discover(_record: AgentRecord) -> str:
+        discoveries.append("goal-session" if not discoveries else "other-session")
+        return discoveries[-1]
+
+    monkeypatch.setattr(recovery, "_discover_muse_session", discover)
+
+    result = manager.revive("worker")
+
+    assert result["revived"] is True, result
+    assert discoveries == ["goal-session"]
+    revived = manager.get("worker")
+    assert revived.native_session is not None
+    assert revived.native_session["value"] == revived.resume == "goal-session"
+    assert revived.arguments[-2:] == ["resume", "goal-session"]
+
+
+def test_revive_dry_runs_name_the_planned_and_candidate_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: fresh and abandoned revives
+    # are Rust-only and this edition invents no auto-fresh session,
+    # but its plan row still ignored the session a policy discovered
+    # and the candidate a journal launched, naming only a top field
+    # this record does not have.
+    from agentctl import revive as recovery
+    manager, _fake, old = prepare_revive(tmp_path, monkeypatch, harness="muse")
+    _record_top_absent_selectors(old, None, None, "goal-session", None)
+    manager._save(old)
+    discovered = ["goal-session"]
+    monkeypatch.setattr(
+        recovery, "_discover_muse_session", lambda _record: discovered[0])
+
+    plan = manager.revive("worker", dry_run=True)
+
+    assert plan["action"] == "revive", plan
+    # Discovery is observed, even though the goal pin it agrees with
+    # was asserted; the candidate launched below is the asserted copy.
+    assert plan["native_session"] == {
+        "schema": "agentctl-native-session/v1", "agent": "muse",
+        "value": "goal-session", "source": "observed"}
+    write = recovery._write_journal
+
+    def interrupt(journal_manager: ManagedAgents, journal: dict[str, object]) -> None:
+        if journal["phase"] == "ready":
+            raise AgentDeliveryError("interrupted before ready publication")
+        write(journal_manager, journal)
+
+    monkeypatch.setattr(recovery, "_write_journal", interrupt)
+    with pytest.raises(AgentDeliveryError, match="interrupted before ready publication"):
+        manager.revive("worker")
+    discovered[0] = "other-session"
+    before = registry_bytes(manager.registry)
+
+    plan = manager.revive("worker", dry_run=True)
+
+    assert plan["action"] == "recover", plan
+    # The candidate's own structured pin, not a source inferred from
+    # the old record: the old goal-only record selects nothing a
+    # revive can resume, so inference downgraded this to observed.
+    assert plan["native_session"] == {
+        "schema": "agentctl-native-session/v1", "agent": "muse",
+        "value": "goal-session", "source": "asserted"}
+    assert registry_bytes(manager.registry) == before
+    monkeypatch.setattr(recovery, "_write_journal", write)
+    assert manager.revive("worker", expected_token=old.token)["revived"] is True
+    revived = manager.get("worker")
+    assert revived.native_session is not None
+    assert revived.native_session["value"] == revived.resume == "goal-session"
+
+
+@pytest.mark.parametrize(("shape", "source"), [
+    ("session-only", "observed"),
+    ("resume-only", "asserted"),
+    ("spec-observed", "observed"),
+    ("spec-caller", "asserted"),
+    ("spec-argv", "asserted"),
+    ("session-spec-caller", "observed"),
+    ("resume-spec-observed", "asserted"),
+])
+def test_revive_dry_run_keeps_the_chosen_session_provenance(
+    shape: str, source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the plan row inferred a source
+    # from whether the old record still selected the pinned id, so a
+    # sole observed session_value was upgraded to asserted, and the
+    # policy then called every spec selector asserted while an
+    # unpinned row kept a spec-observed session observed. The pin
+    # reuses that fallback, as in the Rust edition: caller and argv
+    # spec sources are asserted, and a reported session or resume
+    # naming the spec's conversation keeps the fallback's provenance.
+    manager, _fake, old = prepare_revive(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    recorded = old.native_session["value"]
+    selectors: dict[str, tuple[str | None, str | None, str | None, str | None]] = {
+        "session-only": (recorded, None, None, None),
+        "resume-only": (None, recorded, None, None),
+        "spec-observed": (None, None, None, recorded),
+        "spec-caller": (None, None, None, recorded),
+        "spec-argv": (None, None, None, recorded),
+        "session-spec-caller": (recorded, None, None, recorded),
+        "resume-spec-observed": (None, recorded, None, recorded),
+    }
+    _record_top_absent_selectors(old, *selectors[shape])
+    spec_source = {
+        "spec-observed": "observed", "spec-caller": "caller",
+        "spec-argv": "argv", "session-spec-caller": "caller",
+        "resume-spec-observed": "observed",
+    }.get(shape)
+    if spec_source is not None:
+        _set_spec_session(old, recorded, spec_source)
+    manager._save(old)
+
+    plan = manager.revive("worker", dry_run=True)
+
+    assert plan["action"] == "revive", plan
+    assert plan["native_session"] == {
+        "schema": "agentctl-native-session/v1", "agent": old.harness,
+        "value": recorded, "source": source}
+
+
+@pytest.mark.parametrize("shape", ["spec", "profile-spec", "profile-spec-null"])
+def test_revive_dry_run_keeps_an_observed_top_session_beside_a_spec(
+    shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the Rust launch plan called a
+    # spec's conversation asserted even when the top field had observed
+    # that same conversation, and a profile refresh first copied the
+    # top field into a null spec session as asserted. A spec or its
+    # refresh changes the launch policy, not that provenance.
+    if shape == "spec":
+        manager, _fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude")
+    else:
+        path = _settings_profile(tmp_path)
+        manager, _fake, old = prepare_revive(
+            tmp_path, monkeypatch, harness="claude", profile="claude-recovery",
+            model="opus", harness_args=("--dangerously-skip-permissions",))
+        _gain_settings(path)
+    assert old.native_session is not None
+    recorded = old.native_session["value"]
+    old.native_session = {**old.native_session, "source": "observed"}
+    old.session_agent = old.session_value = old.resume = old.goal_session_id = None
+    _set_spec_session(old, None if shape == "profile-spec-null" else recorded)
+    manager._save(old)
+
+    plan = manager.revive("worker", dry_run=True)
+
+    assert plan["action"] == "revive", plan
+    assert plan["native_session"] == {
+        "schema": "agentctl-native-session/v1", "agent": "claude",
+        "value": recorded, "source": "observed"}
+    if shape != "spec":
+        assert "profile_refresh" in plan, plan
+
+
+@pytest.mark.parametrize(("shape", "source"), [
+    ("session-only", "observed"),
+    ("resume-only", "asserted"),
+    ("spec-observed", "observed"),
+    ("spec-caller", "asserted"),
+    ("spec-argv", "asserted"),
+    ("goal-only", None),
+    ("session-vs-resume", None),
+    ("incomplete-provider", None),
+])
+def test_unpinned_revive_rows_name_the_recorded_session(
+    shape: str, source: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: a blocked or skipped row has no
+    # launch-plan pin, but this edition named only the top field while
+    # the Rust edition fell back to the record's reported session,
+    # resume or launch spec. The spec's caller and argv sources are
+    # asserted in the top field's vocabulary; a veto-only goal, a
+    # flat-field contradiction and an incomplete provider name none,
+    # and no row discovers a session for the document alone.
+    manager, _fake, old = prepare_revive(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    recorded = old.native_session["value"]
+    selectors: dict[str, tuple[str | None, str | None, str | None, str | None]] = {
+        "session-only": (recorded, None, None, None),
+        "resume-only": (None, recorded, None, None),
+        "spec-observed": (None, None, None, recorded),
+        "spec-caller": (None, None, None, recorded),
+        "spec-argv": (None, None, None, recorded),
+        "goal-only": (None, None, recorded, None),
+        "session-vs-resume": (recorded, "other-session", None, None),
+        "incomplete-provider": (None, recorded, None, None),
+    }
+    _record_top_absent_selectors(old, *selectors[shape])
+    if shape.startswith("spec-"):
+        _set_spec_session(old, recorded, shape.removeprefix("spec-"))
+    if shape == "incomplete-provider":
+        old.session_agent = old.harness
+    old.harness_identity = old.anchor_rule = None
+    manager._save(old)
+    expected = None if source is None else {
+        "schema": "agentctl-native-session/v1", "agent": old.harness,
+        "value": recorded, "source": source}
+
+    blocked = manager.revive("worker", dry_run=True)
+    assert blocked["action"] == "blocked", blocked
+    assert blocked["native_session"] == expected, blocked
+    old.lifecycle = "stopped"
+    manager._save(old)
+    skipped = manager.revive("worker", dry_run=True)
+    assert skipped["action"] == "skip", skipped
+    assert skipped["native_session"] == expected, skipped
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_restart_a_derived_only_session_refuses_before_any_input(
+    harness: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: no selector records the running
+    # argv's session and this edition discovers none for Claude or
+    # Codex, so restart exited the harness and revive then stranded it.
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness=harness)
+    assert old.pane_id is not None
+    _record_top_absent_selectors(old, None, None, None, None)
+    manager._save(old)
+    fake.infos[old.pane_id] = replace(
+        fake.infos[old.pane_id], agent=harness, status="idle",
+        session_agent=None, session_value=None)
+    fake.custom_at_idle_shell = True
+    monkeypatch.setattr(
+        fake, "foreground_session", lambda _pane, _harness: "running-session")
+    submitted, staged, keys = list(fake.submitted), dict(fake.staged), list(fake.keys_sent)
+
+    with pytest.raises(AgentDeliveryError, match="no usable native conversation"):
+        manager.restart("worker", wait_timeout=5)
+
+    assert fake.submitted == submitted and fake.staged == staged
+    assert fake.keys_sent == keys
+
+
+def test_restart_a_derived_only_muse_refuses_another_discovered_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the planned conversation is a
+    # selector restart must agree with before the exit, not a
+    # discovery revive makes once the running harness is gone.
+    from agentctl import revive as recovery
+    manager, fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    assert old.pane_id is not None
+    _record_top_absent_selectors(old, None, None, None, None)
+    manager._save(old)
+    fake.infos[old.pane_id] = replace(
+        fake.infos[old.pane_id], session_agent="muse", session_value="running-session")
+    monkeypatch.setattr(
+        fake, "foreground_session", lambda _pane, _harness: "running-session")
+    monkeypatch.setattr(
+        recovery, "_discover_muse_session", lambda _record: "other-session")
+    submitted, staged, keys = list(fake.submitted), dict(fake.staged), list(fake.keys_sent)
+
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.restart("worker", wait_timeout=5, stop_background_tasks=True)
+
+    assert "running-session" in str(refused.value)
+    assert "other-session" in str(refused.value)
+    assert "bind-session" in str(refused.value)
+    assert fake.submitted == submitted and fake.staged == staged
+    assert fake.keys_sent == keys
+
+
+def test_restart_pins_a_derived_only_muse_session_through_the_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: agreeing with discovery before
+    # the exit is not enough while the idle wait can let a neighbour
+    # become newest; the planned session itself is what revive resumes.
+    from agentctl import revive as recovery
+    manager, fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    assert old.pane_id is not None
+    _record_top_absent_selectors(old, None, None, None, None)
+    manager._save(old)
+    fake.infos[old.pane_id] = replace(
+        fake.infos[old.pane_id], session_agent="muse", session_value="running-session")
+    monkeypatch.setattr(
+        fake, "foreground_session", lambda _pane, _harness: "running-session")
+    discoveries: list[str] = []
+
+    def discover(_record: AgentRecord) -> str:
+        discoveries.append("running-session" if not discoveries else "other-session")
+        return discoveries[-1]
+
+    monkeypatch.setattr(recovery, "_discover_muse_session", discover)
+
+    result = manager.restart(
+        "worker", when_idle=True, wait_timeout=5, stop_background_tasks=True)
+
+    assert result["action"] == "restarted" and result["session"] == "running-session", result
+    assert discoveries == ["running-session"]
+    restarted = manager.get("worker")
+    assert restarted.native_session is not None
+    assert restarted.native_session["value"] == restarted.resume == "running-session"
+    assert restarted.arguments[-2:] == ["resume", "running-session"]
+
+
+@pytest.mark.parametrize("shape", ["goal-only", "spec-only"])
+def test_restart_counts_a_goal_or_spec_session_before_any_input(
+    shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: restart read only the top field,
+    # session_value and resume, so a running argv naming another id
+    # exited the harness before revive saw the goal or spec session. A
+    # sole goal pin has no session revive can resume at all.
+    manager, fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    recorded = old.native_session["value"]
+    _record_top_absent_selectors(
+        old, None, None,
+        recorded if shape == "goal-only" else None,
+        recorded if shape == "spec-only" else None)
+    manager._save(old)
+    monkeypatch.setattr(
+        fake, "foreground_session", lambda _pane, _harness: "other-session")
+    submitted, staged, keys = list(fake.submitted), dict(fake.staged), list(fake.keys_sent)
+
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.restart("worker", wait_timeout=5, stop_background_tasks=True)
+
+    assert recorded in str(refused.value)
+    assert ("goal_session_id" if shape == "goal-only" else "other-session") in str(refused.value)
+    assert fake.submitted == submitted and fake.staged == staged
+    assert fake.keys_sent == keys
+
+
+def test_restart_resumes_a_spec_only_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the launch spec is a session
+    # revive resumes, so restart must not call it unknown when the
+    # running argv names none.
+    manager, fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    assert old.native_session is not None
+    recorded = old.native_session["value"]
+    _record_top_absent_selectors(old, None, None, None, recorded)
+    manager._save(old)
+    monkeypatch.setattr(fake, "foreground_session", lambda _pane, _harness: None)
+
+    result = manager.restart(
+        "worker", when_idle=True, wait_timeout=5, stop_background_tasks=True)
+
+    assert result["action"] == "restarted" and result["session"] == recorded, result
+    restarted = manager.get("worker")
+    assert restarted.native_session is not None
+    assert restarted.native_session["value"] == restarted.resume == recorded
+
+
+def test_restart_after_a_new_conversation_rebind_with_a_bound_goal_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: bind-session records the asserted
+    # conversation in goal_session_id, so an authorised new-conversation
+    # rebind that moved every other selector left the agent
+    # unrestartable under the disagreement check.
+    manager, fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    assert old.native_session is not None and old.pane_id is not None
+    assert old.custom_process_identity is not None
+    previous, process, pane = (
+        old.native_session["value"], old.custom_process_identity, old.pane_id)
+    old.goal_session_id = previous
+    manager._save(old)
+    monkeypatch.setattr(fake, "harness_identity", lambda _pane, _kind="": process)
+    fake.command_lines[process.pid] = (
+        "/usr/local/bin/muse", *old.arguments, "resume", "sess-new")
+    fake.infos[pane] = replace(
+        fake.infos[pane], session_agent="muse", session_value="sess-new")
+
+    manager.anchor_new_conversation("worker", "sess-new")
+
+    saved = manager.get("worker")
+    assert saved.goal_session_id == "sess-new"
+    assert saved.native_session is not None
+    assert saved.native_session["value"] == saved.session_value == "sess-new"
+    assert saved.resume in (None, "sess-new")
+    assert saved.launch_spec is not None
+    assert cast(dict[str, object], saved.launch_spec["native_session"])["value"] == "sess-new"
+    assert saved._unknown["former_sessions"] == [previous]
+    result = manager.restart(
+        "worker", when_idle=True, wait_timeout=5, stop_background_tasks=True)
+    assert result["action"] == "restarted" and result["session"] == "sess-new", result
+    restarted = manager.get("worker")
+    assert restarted.native_session is not None
+    assert restarted.native_session["value"] == restarted.resume == "sess-new"
 
 
 def test_revive_delivers_three_queued_prompts_in_order_and_archives_none(

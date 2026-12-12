@@ -16,7 +16,7 @@ from typing import cast
 
 import pytest
 
-from agentctl import agent, cli, legacy_cli
+from agentctl import agent, cli, launch_spec, legacy_cli
 import agentctl.subagents as subagents_module
 from agentctl.client import (
     AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, PaneShellProof,
@@ -1314,9 +1314,47 @@ def test_conflicting_started_pane_remains_stoppable_if_initial_close_fails(
     failed = sessions.get("owned")
     assert failed.lifecycle == "launch_failed"
     assert failed.session_agent is None and failed.session_value is None
+    # #1603 agentctl-orphaned-harness: capture filled the top field, so
+    # clearing routing alone left the failed record binding the owner's
+    # session even while its pane could not be closed.
+    assert failed.native_session is None
+    assert not sessions._record_binds_session(failed, "codex", "native-session")
     monkeypatch.setattr(fake, "close_pane", original_close)
     assert sessions.stop("owned")["pane_closed"] is True
     assert sessions.status("foreign")["agent_status"] == "idle"
+
+
+def test_conflicting_started_pane_binds_the_session_in_no_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: a resume claimed while the launch
+    # ran names the session in the top field, resume and launch spec as
+    # well as routing. Closing the conflicting pane must unbind all of
+    # them, or the failed record stays a second owner.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    original_start = fake.start_agent
+
+    def start_agent(
+        name: str, kind: str, pane_id: str, arguments: tuple[str, ...], *, timeout: float,
+    ) -> None:
+        original_start(name, kind, pane_id, arguments, timeout=timeout)
+        owner = sessions.get("foreign")
+        owner.goal_session_id = "claimed-late"
+        sessions._save(owner)
+
+    monkeypatch.setattr(fake, "start_agent", start_agent)
+    with pytest.raises(AgentDeliveryError, match="closed the conflicting new pane"):
+        sessions.start("owned", cwd=str(tmp_path), harness="codex", resume="claimed-late")
+
+    failed = sessions.get("owned")
+    assert failed.lifecycle == "launch_failed"
+    assert failed.session_agent is None and failed.session_value is None
+    assert failed.native_session is None and failed.resume is None
+    assert failed.goal_session_id is None
+    assert failed.launch_spec is not None
+    assert failed.launch_spec["native_session"] is None
+    assert not sessions._record_binds_session(failed, "codex", "claimed-late")
 
 
 def test_headless_start_stops_runtime_if_session_is_claimed_by_adopted_agent(
@@ -1341,6 +1379,10 @@ def test_headless_start_stops_runtime_if_session_is_claimed_by_adopted_agent(
     failed = sessions.get("headless")
     assert failed.lifecycle == "launch_failed"
     assert failed.session_value is None
+    # #1603 agentctl-orphaned-harness: the worker sync filled the top
+    # field too, so clearing routing alone kept a second owner.
+    assert failed.native_session is None
+    assert not sessions._record_binds_session(failed, "codex", "native-session")
     assert actions == ["start", "stop"]
     assert sessions.status("foreign")["agent_status"] == "idle"
 
@@ -1601,6 +1643,230 @@ def test_adopt_without_reported_session_can_be_bound_for_native_goal_inspection(
     binding = json.loads((tmp_path / "registry/agents/foreign/queue/target.json").read_text())
     assert binding["kind"] == "pane" and binding["pane_id"] == pane
     assert fake.submitted == ["still pane-bound"]
+
+
+def _spec_only_session(record: AgentRecord, session: str) -> None:
+    """Leave ``session`` only in the launch spec, as an anchor once wrote it."""
+    record.resume = record.goal_session_id = None
+    record.session_agent = record.session_value = None
+    record.native_session = None
+    record.set_launch_spec(launch_spec.build(
+        source="anchor", captured_at=record.created_at, harness=record.harness,
+        executable=None, argv=record.arguments, cwd=record.cwd,
+        native_session=(session, "observed")))
+
+
+def _adopt_sessionless_second(
+    sessions: Sessions, fake: FakeManagedClient, tmp_path: Path,
+) -> str:
+    fake.create_tab(workspace_id="w1", label="second", cwd=str(tmp_path))
+    second = fake.presentations[-1].pane_id
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle", None, None)
+    sessions.adopt(
+        "second", pane_id=second, expected_workspace="subagents",
+        expected_cwd=str(tmp_path), harness="codex")
+    return second
+
+
+def test_bind_session_refuses_a_spec_only_live_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: ownership omitted
+    # launch_spec.native_session, so a spec-only seat owned nothing.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    owner = sessions.get("foreign")
+    _spec_only_session(owner, "spec-only-session")
+    sessions._save(owner)
+    _adopt_sessionless_second(sessions, fake, tmp_path)
+
+    with pytest.raises(AgentDeliveryError, match="already registered as 'foreign'"):
+        sessions.bind_session("second", "spec-only-session")
+    assert sessions.get("second").native_session is None
+
+
+def test_bind_session_refuses_then_transfers_a_spec_only_archived_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: a spec-only archived seat binds
+    # too, and the same-seat transfer (#2981
+    # bind-archived-session-transfer) must clear the spec as well as
+    # the top fields, or the session stays doubly owned.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    archive = Path(str(stopped["archive"])) / "agent.json"
+    owner = AgentRecord.load(archive, "foreign")
+    _spec_only_session(owner, "spec-only-session")
+    agent._atomic_json(str(archive), owner.to_document())
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None)
+    second = _adopt_sessionless_second(sessions, fake, tmp_path)
+
+    with pytest.raises(AgentDeliveryError, match="already registered as 'foreign'"):
+        sessions.bind_session("second", "spec-only-session")
+
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "spec-only-session")
+    result = sessions.bind_session("second", "spec-only-session")
+    transferred = cast("list[dict[str, object]]", result["transferred_from"])
+    assert transferred[0]["name"] == "foreign"
+    record = sessions.get("second")
+    assert record.native_session is not None
+    assert record.native_session["value"] == "spec-only-session"
+    saved = json.loads(archive.read_text())
+    assert saved.get("native_session") is None
+    assert saved["launch_spec"]["native_session"] is None
+
+
+def test_bind_session_transfer_keeps_an_unrelated_spec_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: only the transferred session is
+    # the transfer's to clear. Clearing the spec unconditionally freed
+    # an unrelated conversation the archived seat still owned, where
+    # the Rust edition clears it only when it names that session.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    archive = Path(str(stopped["archive"])) / "agent.json"
+    owner = AgentRecord.load(archive, "foreign")
+    _spec_only_session(owner, "unrelated-spec-session")
+    owner.resume = "transferred-session"
+    agent._atomic_json(str(archive), owner.to_document())
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None)
+    second = _adopt_sessionless_second(sessions, fake, tmp_path)
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "transferred-session")
+
+    result = sessions.bind_session("second", "transferred-session")
+
+    transferred = cast("list[dict[str, object]]", result["transferred_from"])
+    assert transferred[0]["name"] == "foreign"
+    saved = json.loads(archive.read_text())
+    assert saved.get("resume") is None
+    assert saved["launch_spec"]["native_session"]["value"] == "unrelated-spec-session"
+
+
+def test_bind_session_transfer_clears_only_the_transferred_selectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: only the spec was cleared by id;
+    # every flat field went unconditionally, freeing conversations the
+    # archived seat still owned in its top field, routing and resume.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    archive = Path(str(stopped["archive"])) / "agent.json"
+    owner = AgentRecord.load(archive, "foreign")
+    _spec_only_session(owner, "unrelated-spec-session")
+    owner.native_session = {
+        "schema": "agentctl-native-session/v1", "agent": "codex",
+        "value": "unrelated-flat-session", "source": "observed"}
+    owner.session_agent, owner.session_value = "codex", "unrelated-flat-session"
+    owner.resume = "unrelated-flat-session"
+    owner.goal_session_id = "transferred-session"
+    agent._atomic_json(str(archive), owner.to_document())
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None)
+    second = _adopt_sessionless_second(sessions, fake, tmp_path)
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "transferred-session")
+
+    sessions.bind_session("second", "transferred-session")
+
+    saved = AgentRecord.load(archive, "foreign")
+    assert saved.goal_session_id is None
+    assert saved.native_session is not None
+    assert saved.native_session["value"] == "unrelated-flat-session"
+    assert (saved.session_agent, saved.session_value) == ("codex", "unrelated-flat-session")
+    assert saved.resume == "unrelated-flat-session"
+    assert saved.launch_spec is not None
+    assert cast(dict[str, str], saved.launch_spec["native_session"])["value"] == (
+        "unrelated-spec-session")
+    assert not sessions._record_binds_session(saved, "codex", "transferred-session")
+
+
+def test_bind_session_transfer_keeps_another_providers_same_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: ownership is provider-local, so
+    # clearing by id alone would erase a Claude spec naming the same
+    # string as the transferred Codex session, and dropping
+    # session_agent would re-home the Codex goal pin left behind.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    archive = Path(str(stopped["archive"])) / "agent.json"
+    owner = AgentRecord.load(archive, "foreign")
+    owner.harness = "claude"
+    _spec_only_session(owner, "transferred-session")
+    owner.session_agent, owner.session_value = "codex", "transferred-session"
+    owner.goal_session_id = "codex-goal-session"
+    agent._atomic_json(str(archive), owner.to_document())
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None)
+    second = _adopt_sessionless_second(sessions, fake, tmp_path)
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "transferred-session")
+
+    sessions.bind_session("second", "transferred-session")
+
+    saved = AgentRecord.load(archive, "foreign")
+    assert saved.session_value is None and saved.session_agent == "codex"
+    assert saved.goal_session_id == "codex-goal-session"
+    assert saved.launch_spec is not None
+    assert cast(dict[str, str], saved.launch_spec["native_session"])["value"] == (
+        "transferred-session")
+    assert sessions._record_binds_session(saved, "claude", "transferred-session")
+    assert not sessions._record_binds_session(saved, "codex", "transferred-session")
+
+
+def test_bind_session_refuses_a_spec_owner_under_another_session_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: a flat record with no top field
+    # may carry a session_agent other than its harness, and gating spec
+    # ownership on it hid the owner from its own harness while binding
+    # the spec's session under the other provider. The spec binds under
+    # the record's harness, as in the Rust edition.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    owner = sessions.get("foreign")
+    _spec_only_session(owner, "spec-only-session")
+    owner.session_agent = "claude"
+    sessions._save(owner)
+    _adopt_sessionless_second(sessions, fake, tmp_path)
+
+    with pytest.raises(AgentDeliveryError, match="already registered as 'foreign'"):
+        sessions.bind_session("second", "spec-only-session")
+    assert sessions.get("second").native_session is None
+    assert not sessions._record_binds_session(
+        sessions.get("foreign"), "claude", "spec-only-session")
+
+
+def test_bind_session_refuses_to_replace_its_own_spec_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: binding another id over a
+    # spec-only session would manufacture the disagreement revive
+    # refuses; binding the spec's own id stays allowed.
+    sessions, _fake, pane = setup_foreign(tmp_path, monkeypatch, native_session=False)
+    adopt(sessions, pane, tmp_path)
+    record = sessions.get("foreign")
+    _spec_only_session(record, "spec-only-session")
+    sessions._save(record)
+
+    with pytest.raises(AgentDeliveryError, match="already bound native session"):
+        sessions.bind_session("foreign", "another-session")
+    assert sessions.get("foreign").native_session is None
+    assert sessions.bind_session("foreign", "spec-only-session")["source"] == "explicit"
 
 
 def test_bind_session_refuses_an_authoritative_owner_in_another_record(

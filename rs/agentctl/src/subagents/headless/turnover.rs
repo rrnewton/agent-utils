@@ -627,6 +627,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             {
                 spec.insert("session".to_owned(), json!(new_session));
             }
+            // The headless session is this record's one conversation
+            // selector by construction; any flat selector an older
+            // writer left naming another id goes with the old session
+            // (#1603 agentctl-orphaned-harness).
+            switching.clear_session_selectors_differing_from(Some(&new_session));
             set_marker(&mut switching, None);
             self.save(&switching)?;
         }

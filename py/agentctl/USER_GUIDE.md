@@ -3886,8 +3886,10 @@ longer matches needs `--replace`, for the same reason.
 spec, which is what `revive` replays. `--session-id ID` names the native
 conversation when Herdr reports none; a Claude agent anchoring itself can pass
 `--session-id "$CLAUDE_CODE_SESSION_ID"`. An ID that contradicts Herdr's report
-is refused. Without it, the conversation is Herdr's report, then the one
-agentctl recorded at start, then the one the command line selects. When the
+or a session the record already holds is refused; changing conversations is
+the explicit `--new-conversation` rebind, with its queue safeguards. Without
+it, the conversation is Herdr's report, then the one agentctl recorded at
+start, then the one the command line selects. When the
 command line cannot be read, a replaced harness loses its old spec and
 `--session-id` is refused; the result's `launch_spec_source` says which spec,
 if any, the record now holds.

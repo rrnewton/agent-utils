@@ -26,8 +26,9 @@ from agentctl.profiles import (
     validate_structured_harness_argument_conflicts,
 )
 from agentctl.subagents import (
-    LIST_PROBE_TIMEOUT, AgentRecord, ManagedAgents, _WorkspaceClient, _name,
-    _native_session, resolve_purpose, validated_purpose,
+    LIST_PROBE_TIMEOUT, AgentRecord, ManagedAgents, _WorkspaceClient,
+    _clear_session_selectors_naming, _name, _native_session,
+    _spec_native_session, resolve_purpose, validated_purpose,
 )
 
 
@@ -173,10 +174,9 @@ class Sessions(ManagedAgents):
                                             harness_args=list(arguments))
                     self._sync_worker_record(record, response, save=False)
                     if record.session_value is not None:
-                        owner = self._identity_owner(
-                            record.session_agent or record.harness,
-                            record.session_value, exclude=name,
-                        )
+                        session_agent = record.session_agent or record.harness
+                        session = record.session_value
+                        owner = self._identity_owner(session_agent, session, exclude=name)
                         if owner is not None:
                             try:
                                 self._worker(record, "stop")
@@ -184,7 +184,10 @@ class Sessions(ManagedAgents):
                                 detail = f"; could not stop the conflicting new runtime: {stop_error}"
                             else:
                                 detail = "; stopped the conflicting new runtime"
-                            record.session_agent = record.session_value = None
+                            # The sync filled the top field too (#1603
+                            # agentctl-orphaned-harness): the failed record
+                            # binds the owner's session in no form.
+                            _clear_session_selectors_naming(record, session_agent, session)
                             raise AgentDeliveryError(
                                 f"native session is already registered as {owner.name!r}{detail}"
                             )
@@ -208,8 +211,23 @@ class Sessions(ManagedAgents):
             if isinstance(session, str) and (not session or "\0" in session):
                 raise AgentDeliveryError("worker reported an invalid native session identity")
             record.session_value = session if isinstance(session, str) else None
+            record.session_agent = record.harness if record.session_value is not None else None
             record.native_session = (None if record.session_value is None
                                      else _native_session(record.harness, record.session_value, "observed"))
+            # The worker is authoritative for a turn conversation
+            # (#1603 agentctl-orphaned-harness), at start, reset,
+            # repair and migrate alike: a copy of another one in any
+            # selector does not survive to veto it or make the record
+            # unloadable, and no pin is invented for the worker's
+            # observed session.
+            if record.resume not in (None, record.session_value):
+                record.resume = None
+            if record.goal_session_id not in (None, record.session_value):
+                record.goal_session_id = None
+            spec = record.launch_spec
+            if spec is not None and _spec_native_session(record) not in (
+                    None, record.session_value):
+                spec["native_session"] = None
             pane = runtime.get("presentation_pane")
             record.pane_id = pane if isinstance(pane, str) else None
         if save:

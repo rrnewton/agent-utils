@@ -332,7 +332,7 @@ def parser() -> argparse.ArgumentParser:
         help="replace anchors that no longer match (the pane may hold another program; inspect it first)")
     anchor.add_argument("--session-id", metavar="ID",
         help="native conversation id to record in the launch spec when Herdr reports none; a Claude agent "
-        "anchoring itself can pass \"$CLAUDE_CODE_SESSION_ID\". Refused if it contradicts Herdr's report. "
+        "anchoring itself can pass \"$CLAUDE_CODE_SESSION_ID\". Refused if it contradicts Herdr's report or a session the record already holds; use --new-conversation to change conversations. "
         "Default: Herdr's report, then the conversation the harness command line selects")
     anchor.add_argument("--new-conversation", action="store_true",
         help="with --replace --session-id NEW, rebind the record to a fresh conversation running in its "

@@ -395,6 +395,23 @@ def _native_session(agent_kind: str, value: str, source: str) -> dict[str, str]:
             "value": value, "source": source}
 
 
+def _spec_native_session(record: AgentRecord) -> str | None:
+    """The native session the launch spec recorded, when it names one."""
+    spec = record.launch_spec
+    native = None if spec is None else spec.get("native_session")
+    value = native.get("value") if isinstance(native, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _spec_native_source(record: AgentRecord) -> str | None:
+    """Where the launch spec's native session came from, when valid."""
+    spec = record.launch_spec
+    native = None if spec is None else spec.get("native_session")
+    source = native.get("source") if isinstance(native, dict) else None
+    return (source if isinstance(source, str)
+            and source in launch_spec.NATIVE_SOURCES else None)
+
+
 def _effective_native_session(record: AgentRecord) -> str | None:
     """The record's native session, or the one its launch spec recorded
     when the top-level field is empty, as the Rust edition's
@@ -403,10 +420,115 @@ def _effective_native_session(record: AgentRecord) -> str | None:
     none."""
     if record.native_session is not None:
         return record.native_session.get("value")
+    return _spec_native_session(record)
+
+
+def _recorded_session_selectors(record: AgentRecord) -> list[tuple[str, str]]:
+    """Every conversation the record names, by field (#1603
+    agentctl-orphaned-harness). The launch spec counts even for a
+    writer replacing it: it may hold the sole recorded conversation,
+    and replacing that conversation is the explicit new-conversation
+    rebind, never a side effect of capture or a hand-resume re-pin."""
+    selectors: list[tuple[str, str | None]] = [
+        ("native_session",
+         None if record.native_session is None else record.native_session.get("value")),
+        ("session_value", record.session_value),
+        ("resume", record.resume),
+        ("goal_session_id", record.goal_session_id),
+        ("launch_spec.native_session", _spec_native_session(record)),
+    ]
+    return [(field, value) for field, value in selectors if value is not None]
+
+
+def _differing_session_selectors(
+    record: AgentRecord, value: str,
+) -> list[tuple[str, str]]:
+    """The recorded selectors naming a conversation other than ``value``."""
+    return [(field, held) for field, held in _recorded_session_selectors(record)
+            if held != value]
+
+
+def _clear_session_selectors_naming(
+    record: AgentRecord, session_agent: str, value: str,
+) -> None:
+    """Drop every selector binding one provider-local session, and no other.
+
+    Each form binds under its own provider, as
+    ``ManagedAgents._record_binds_session`` reads it (#1603
+    agentctl-orphaned-harness): the plain fields under ``session_agent``,
+    the top field under the agent it names, and the launch spec under
+    the record's harness. Clearing by id alone would erase another
+    provider's same string, and clearing every field would free
+    unrelated conversations. ``session_agent`` stays while a plain
+    selector left behind still needs it as its provider.
+    """
+    if (record.session_agent or record.harness) == session_agent:
+        cleared = value in (record.session_value, record.resume, record.goal_session_id)
+        if record.session_value == value:
+            record.session_value = None
+        if record.resume == value:
+            record.resume = None
+        if record.goal_session_id == value:
+            record.goal_session_id = None
+        if (cleared and record.session_value is None and record.resume is None
+                and record.goal_session_id is None):
+            record.session_agent = None
+    top = record.native_session
+    if top is not None and top.get("agent") == session_agent and top.get("value") == value:
+        record.native_session = None
     spec = record.launch_spec
-    native = None if spec is None else spec.get("native_session")
-    value = native.get("value") if isinstance(native, dict) else None
-    return value if isinstance(value, str) else None
+    if (spec is not None and record.harness == session_agent
+            and _spec_native_session(record) == value):
+        spec["native_session"] = None
+
+
+def _refuse_native_session_disagreement(record: AgentRecord) -> None:
+    """Refuse a relaunch whose record names two conversations (#1603
+    agentctl-orphaned-harness). Readers have preferred different fields
+    -- the top field, ``session_value`` and ``resume``, or the spec --
+    so every recorded selector must agree, including
+    ``goal_session_id``, the asserted form binding and ownership
+    already count: with the top field absent, a spec naming another
+    conversation would otherwise win silently. Loading holds the top
+    field and the two beside it together, but neither the goal field
+    nor the spec, and no caller may rely on that here.
+
+    The goal field is veto-only: no relaunch selects it, but a differing
+    one still refuses even as the sole dissenting selector. Writers that
+    change the conversation align or clear it, and on disk a copy left
+    stale by an older writer is the same shape as other fields rewritten
+    wrongly, so there is no majority heal. A live record heals by
+    repeating the explicit new-conversation rebind."""
+    recorded = _recorded_session_selectors(record)
+    if len({value for _field, value in recorded}) > 1:
+        raise AgentDeliveryError(
+            f"agent {record.name!r} native session disagreement: "
+            + ", ".join(f"{field} is {value!r}" for field, value in recorded)
+            + "; refusing to choose a conversation to resume: rebind it "
+            "explicitly while it runs (anchor --replace --session-id ID "
+            "--new-conversation), or correct the record so every field "
+            "names the intended conversation")
+
+
+def _record_checked_session(
+    record: AgentRecord, session: str | None, source: str = "asserted",
+) -> None:
+    """Record a checked conversation on the record, not its spec alone.
+
+    Capture has already refused a session contradicting any selector
+    (#1603 agentctl-orphaned-harness), so present selectors name this
+    conversation and absent ones gain no invented pin. The top field
+    still needs a caller session and the session of a spec being
+    dropped alike: a changed, unreadable harness drops the stale spec
+    that would otherwise be its sole selectable copy, caller or not.
+    The top field's vocabulary is observed or asserted.
+    """
+    if session is None:
+        return
+    if record.native_session is None:
+        record.native_session = _native_session(
+            record.harness, session, "observed" if source == "observed" else "asserted")
+    record.session_agent = record.harness if record.session_value is not None else None
 
 
 def _capture_native_session(record: AgentRecord, info: AgentPaneInfo) -> None:
@@ -421,10 +543,14 @@ def _capture_native_session(record: AgentRecord, info: AgentPaneInfo) -> None:
     provider = info.session_agent or record.harness
     if provider != record.harness:
         raise AgentDeliveryError("started agent reported a different native session provider")
-    if record.native_session is not None:
-        if record.native_session["value"] != info.session_value:
-            raise AgentDeliveryError("started agent reported a different native conversation")
-    else:
+    # Every selector, not the top field alone (#1603
+    # agentctl-orphaned-harness): filling it over a goal session or
+    # spec naming another conversation would manufacture the
+    # disagreement a relaunch refuses.
+    if any(value != info.session_value
+           for _field, value in _recorded_session_selectors(record)):
+        raise AgentDeliveryError("started agent reported a different native conversation")
+    if record.native_session is None:
         record.native_session = _native_session(provider, info.session_value, "observed")
     _capture_resolved_model(record)
 
@@ -4732,19 +4858,43 @@ class ManagedAgents:
         """Read a spec from the pinned harness's own command line, or ``None``.
 
         The conversation is, in order: one the caller names, the one Herdr reports, the
-        one agentctl recorded at start, and the one the command line selects. A caller's
-        conversation that contradicts Herdr's report is refused.
+        one agentctl recorded at start, the one the command line selects,
+        and the one every recorded selector already names. A caller's
+        conversation that contradicts Herdr's report is refused, as is any
+        chosen conversation contradicting a selector the record already
+        holds, the old spec's included (#1603
+        agentctl-orphaned-harness): changing conversations is the
+        explicit new-conversation rebind, with its queue safeguards,
+        never a spec written over the rest of the record.
         """
-        if identity is None:
-            return None
-        argv = self.client.process_command_line(identity)
-        if argv is None or not launch_spec._bounded_arguments(list(argv[1:])):
-            return None
+        selectors = _recorded_session_selectors(record)
+
+        def refuse_differing(value: str) -> None:
+            differing = [(field, held) for field, held in selectors if held != value]
+            if differing:
+                raise AgentDeliveryError(
+                    f"session {value!r} contradicts the recorded session "
+                    f"for {record.name!r} ("
+                    + ", ".join(f"{field} is {held!r}" for field, held in differing)
+                    + "); rebind a new conversation with anchor --replace "
+                    "--session-id ID --new-conversation instead")
+
         reported = record.session_value if record._session_source != "asserted" else None
         if session is not None and reported is not None and session != reported:
             raise AgentDeliveryError(
                 f"session {session!r} contradicts the session Herdr reports for {record.name!r}"
             )
+        # Before the command line: a changed, unreadable harness drops
+        # the stale spec, so its session must veto while it still sits
+        # there, and a disagreement is never healed by that drop.
+        if session is not None:
+            refuse_differing(session)
+        _refuse_native_session_disagreement(record)
+        if identity is None:
+            return None
+        argv = self.client.process_command_line(identity)
+        if argv is None or not launch_spec._bounded_arguments(list(argv[1:])):
+            return None
         selected: str | None = None
         if record.harness in ("claude", "codex", "muse"):
             try:
@@ -4759,6 +4909,14 @@ class ManagedAgents:
             else (selected, "argv") if selected is not None
             else None
         )
+        if native is not None:
+            refuse_differing(native[0])
+        elif selectors:
+            # No caller, report, top field or argv selector: a goal,
+            # resume or spec copy is still the recorded conversation,
+            # and capture must not erase its sole copy. They agree, or
+            # the disagreement check above refused.
+            native = (selectors[0][1], _spec_native_source(record) or "asserted")
         return launch_spec.build(
             source=source, captured_at=time.time(), harness=record.harness,
             executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
@@ -4871,13 +5029,25 @@ class ManagedAgents:
     def _record_binds_session(
         other: AgentRecord, session_agent: str, session_value: str,
     ) -> bool:
-        """Whether `other` binds this exact provider-local session."""
+        """Whether `other` binds this exact provider-local session.
+
+        Each form binds under its own provider, as the Rust edition's
+        ``record_binds_session``: the plain fields under
+        ``session_agent``, the top field under the agent it names, and
+        the launch spec's conversation (#1603
+        agentctl-orphaned-harness) under the record's harness, from
+        which a flat record with no top field may have
+        ``session_agent`` differ.
+        """
+        top = other.native_session
         return (
-            (other.session_agent or other.harness) == session_agent
-            and session_value in (
-                other.resume, other.session_value, other.goal_session_id,
-                None if other.native_session is None else other.native_session["value"],
-            )
+            ((other.session_agent or other.harness) == session_agent
+             and session_value in (
+                 other.resume, other.session_value, other.goal_session_id))
+            or (top is not None and top.get("agent") == session_agent
+                and top.get("value") == session_value)
+            or (other.harness == session_agent
+                and _spec_native_session(other) == session_value)
         )
 
     def _live_identity_owner(
@@ -5028,11 +5198,13 @@ class ManagedAgents:
     def revive(
         self, name: str, *, dry_run: bool = False,
         expected_token: str | None = None, startup_timeout: float = 30.0,
+        _planned_conversation: str | None = None,
     ) -> dict[str, object]:
         """Resume one positively dead owned harness in a fresh tab."""
         from agentctl.revive import _deliver_carried, revive
         result = revive(self, name, dry_run=dry_run, expected_token=expected_token,
-                        startup_timeout=startup_timeout)
+                        startup_timeout=startup_timeout,
+                        planned_conversation=_planned_conversation)
         if not dry_run and result.get("revived") is True:
             _deliver_carried(self, name, result)
         return result
@@ -5130,7 +5302,12 @@ class ManagedAgents:
                         raise AgentDeliveryError(
                             f"native session is already registered as {session_owner.name!r}"
                         )
-                promoted.session_agent, promoted.session_value = info.session_agent, info.session_value
+                if info.session_value is not None:
+                    # A report naming none learns nothing (#1603
+                    # agentctl-orphaned-harness): it must not clear a
+                    # sole observed selector.
+                    promoted.session_agent = info.session_agent
+                    promoted.session_value = info.session_value
                 promoted.terminal_id = info.terminal_id
                 promoted.harness_identity, promoted.anchor_rule = identity, ANCHOR_RULE
                 promoted.lifecycle, promoted.error = "running", None
@@ -5590,15 +5767,21 @@ class ManagedAgents:
                 info.session_agent, info.session_value, exclude=name
             )
             if owner is not None:
+                # A registered owner is definitive (#1603
+                # agentctl-orphaned-harness): capture may have filled the
+                # top field, and a resume names it in resume and the spec
+                # too, so the failed record binds it in no form, whether
+                # the pane closes or remains for stop. The ambiguity
+                # below keeps the recorded conversation for inspection.
+                _clear_session_selectors_naming(
+                    record, info.session_agent, info.session_value)
                 try:
                     self.client.close_pane(record.pane_id)
                 except HerdrRunError as close_error:
-                    record.session_agent = record.session_value = None
                     raise AgentDeliveryError(
                         f"native session is already registered as {owner.name!r}; "
                         f"could not close the conflicting new pane: {close_error}"
                     ) from close_error
-                record.session_agent = record.session_value = None
                 raise AgentDeliveryError(
                     f"native session is already registered as {owner.name!r}; "
                     "closed the conflicting new pane"
@@ -7818,7 +8001,8 @@ class ManagedAgents:
                 record = self._load(name)
                 info = self._checked(record)
                 for existing in (record.resume, record.goal_session_id, record.session_value, info.session_value,
-                                 None if record.native_session is None else record.native_session["value"]):
+                                 None if record.native_session is None else record.native_session["value"],
+                                 _spec_native_session(record)):
                     if existing is not None and existing != session_id:
                         raise AgentDeliveryError("refusing to replace an already bound native session")
                 # A live or pending-claim owner refuses absolutely (#928).
@@ -7877,11 +8061,12 @@ class ManagedAgents:
                                 other.session_agent = other.session_value = None
                             other._nested_storage = None
                             other._session_source = None
-                        other.session_value = None
-                        other.session_agent = None
-                        other.goal_session_id = None
-                        other.resume = None
-                        other.native_session = None
+                        # Every form binds (#1603
+                        # agentctl-orphaned-harness), so leaving the
+                        # transferred session in any of them would keep it
+                        # doubly owned. A different selector, or another
+                        # provider's same id, is not this transfer's to erase.
+                        _clear_session_selectors_naming(other, record.harness, session_id)
                         agent._atomic_json(str(path), other.to_document())
                         transferred_from.append({
                             "name": other.name,
@@ -8007,6 +8192,7 @@ class ManagedAgents:
 
     def _dead_pane_proof(
         self, record: AgentRecord, *, operation: str, allow_reported_dead: bool = False,
+        planned_session: str | None = None,
     ) -> _DeadPaneProof:
         """Prove one exact absent-agent, one-pane tab and idle shell generation."""
         pane_id = record.pane_id
@@ -8043,10 +8229,21 @@ class ManagedAgents:
                 )
             stale_report = (allow_reported_dead and record.adapter in ("herdr-pane", "herdr-relay")
                 and record.pane_reported_by_agentctl and info.agent in (None, record.harness)
-                and (info.session_agent, info.session_value) in (
+                and ((info.session_agent, info.session_value) in (
                     (None, None), (record.session_agent, record.session_value),
                     (record.harness, record.resume),
-                    (record.harness, None if record.native_session is None else record.native_session["value"])))
+                    (record.harness, None if record.native_session is None else record.native_session["value"]))
+                    # A goal or spec session is the recorded conversation
+                    # too (#1603 agentctl-orphaned-harness), under the
+                    # provider that form binds. A revive plan's pinned
+                    # discovery is the same proof for a record naming
+                    # none: exactly that session, never discovery again.
+                    or (info.session_agent is not None and info.session_value is not None
+                        and self._record_binds_session(
+                            record, info.session_agent, info.session_value))
+                    or (planned_session is not None
+                        and (info.session_agent, info.session_value)
+                        == (record.harness, planned_session))))
             if info.agent is not None and not stale_report:
                 raise AgentDeliveryError(
                     f"refusing to {operation} {record.name!r}: pane still reports agent {info.agent!r}"
@@ -9992,6 +10189,10 @@ class ManagedAgents:
                         record, harness, source="anchor", workspace_label=label, session=session,
                     )
                     if spec is not None or changed:
+                        if spec is None:
+                            _record_checked_session(
+                                record, _spec_native_session(record),
+                                _spec_native_source(record) or "asserted")
                         # A replaced harness makes an older spec describe another program.
                         record.set_launch_spec(spec)
                     elif session is not None:
@@ -9999,6 +10200,7 @@ class ManagedAgents:
                             f"cannot read the command line of the {record.harness} process of "
                             f"pane {record.pane_id}, so --session-id cannot be recorded"
                         )
+                    _record_checked_session(record, session)
                     self._save(record)
                     current = record.launch_spec
                     return {
@@ -10078,6 +10280,7 @@ class ManagedAgents:
                     f"launch of {record.name!r}"
                 )
             record.set_launch_spec(spec)
+            _record_checked_session(record, session)
             self._save(record)
             return {
                 "name": record.name, "pane_id": record.pane_id,
@@ -10138,11 +10341,12 @@ class ManagedAgents:
             value = launch_spec.resumed_session(record.harness, recorded, list(argv[1:]))
         except AgentDeliveryError:
             raise refusal("the foreground argv is not the recorded argv resumed") from None
+        # Every selector counts (#1603 agentctl-orphaned-harness),
+        # the spec being replaced included: a hand-resumed pin is not
+        # the authorised new-conversation rebind.
         known = [
             session,
-            None if record.native_session is None else record.native_session["value"],
-            record.session_value,
-            record.resume,
+            *(held for _field, held in _recorded_session_selectors(record)),
         ]
         if any(item is not None and item != value for item in known):
             raise refusal("the resumed session contradicts the recorded session")
@@ -10172,6 +10376,7 @@ class ManagedAgents:
         record.terminal_id = info.terminal_id
         record.custom_process_identity = candidate
         record.native_session = _native_session(record.harness, value, "observed")
+        record.session_agent = record.harness if record.session_value is not None else None
         if record.lifecycle == "launch_failed":
             record.lifecycle, record.error = "running", None
         record.set_launch_spec(spec)
@@ -10261,14 +10466,21 @@ class ManagedAgents:
                         f"{listed}; pass --deliver-pending to deliver them to the new "
                         "conversation, or --cancel-pending to cancel them"
                     )
-                previous_session = (
-                    (None if record.native_session is None else record.native_session["value"])
-                    or record.session_value
-                )
-                if previous_session is not None and previous_session != session:
+                # Any selector may be the only copy of an old id: a v2
+                # asserted session lives in the goal field alone, and this
+                # rebind also repairs selectors that disagree, so every
+                # distinct former id enters the history, not the first
+                # selector alone (#1603 agentctl-orphaned-harness).
+                selectors = _recorded_session_selectors(record)
+                previous_session = selectors[0][1] if selectors else None
+                former: list[str] = []
+                for _field, held in selectors:
+                    if held != session and held not in former:
+                        former.append(held)
+                if former:
                     history = record._unknown.setdefault("former_sessions", [])
-                    if isinstance(history, list) and previous_session not in history:
-                        history.append(previous_session)
+                    if isinstance(history, list):
+                        history.extend(held for held in former if held not in history)
                 previous_pid = (record.harness_identity if record.custom_process_identity is None
                                 else record.custom_process_identity)
                 if record.adapter in ("herdr-pane", "herdr-relay"):
@@ -10287,6 +10499,14 @@ class ManagedAgents:
                 # Validation requires a recorded resume to agree with the native session (#948).
                 if record.resume is not None:
                     record.resume = session
+                # A bound or v3-decoded goal session moves with the
+                # conversation (#1603 agentctl-orphaned-harness): left
+                # behind, it vetoes every relaunch and any checked read
+                # of a pane reporting the new session. Only an existing
+                # pin moves, as with resume; an observed record gains no
+                # asserted pin here.
+                if record.goal_session_id is not None:
+                    record.goal_session_id = session
                 if record.lifecycle == "launch_failed":
                     record.lifecycle, record.error = "running", None
                 label: str | None = None

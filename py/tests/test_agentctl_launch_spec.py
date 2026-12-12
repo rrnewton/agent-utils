@@ -13,7 +13,7 @@ from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient
 from agentctl.errors import AgentDeliveryError, HerdrUnavailable
 from agentctl.sessions import Sessions
 from agentctl.subagents import AgentRecord, _native_session, wrkslots_executable
-from .test_herdr_subagents import FakeManagedClient, setup
+from .test_herdr_subagents import FakeManagedClient, _nested_v2_record, setup
 
 CODEX = "/usr/local/bin/codex_cli/codex"
 CLAUDE = "/usr/local/bin/claude_code/claude"
@@ -160,6 +160,10 @@ def test_anchor_records_a_caller_conversation_and_refuses_a_contradiction(
     assert spec is not None and spec["native_session"] == {
         "agent": "claude", "value": "after-clear", "source": "caller",
     }
+    # The caller-named conversation is the record's own too, not the
+    # spec's alone (#1603 agentctl-orphaned-harness).
+    native = sessions.get("lead").native_session
+    assert native is not None and native["value"] == "after-clear"
     other_root = tmp_path / "other"
     other_root.mkdir()
     other, _other_fake, other_pane = foreign(other_root, monkeypatch, harness="claude", reported="reported",
@@ -171,18 +175,165 @@ def test_anchor_records_a_caller_conversation_and_refuses_a_contradiction(
     assert other.get("lead").launch_spec == before
 
 
+def test_anchor_refuses_a_caller_session_contradicting_a_bound_goal_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: plain anchor names a conversation
+    # the record does not yet know. It must not write that id into the
+    # spec alone over a bound goal session, bypassing the queue and
+    # pending-prompt safeguards of a new-conversation rebind.
+    sessions, fake, pane = foreign(tmp_path, monkeypatch, harness="claude")
+    adopt(sessions, pane, tmp_path, harness="claude")
+    sessions.bind_session("lead", "sess-old")
+    record = sessions.get("lead")
+    record.native_session = None  # the legacy asserted form: goal alone
+    sessions._save(record)
+    before = sessions.get("lead").to_document()
+    fake.command_lines[500] = (CLAUDE, "--dangerously-skip-permissions", "--resume", "sess-new")
+    with pytest.raises(AgentDeliveryError, match="contradicts the recorded session"):
+        sessions.anchor("lead", session="sess-new")
+    assert sessions.get("lead").to_document() == before
+
+
+def test_anchor_capture_counts_a_spec_only_session_and_keeps_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: capture replaces the spec, but
+    # the old spec's conversation still binds. A caller or argv naming
+    # another one is a new-conversation rebind, and a capture whose
+    # argv names none must not erase the sole recorded conversation.
+    sessions, fake, pane = foreign(
+        tmp_path, monkeypatch, harness="claude",
+        command_line=(CLAUDE, "--dangerously-skip-permissions"))
+    adopt(sessions, pane, tmp_path, harness="claude")
+    record = sessions.get("lead")
+    assert record.launch_spec is not None and record.native_session is None
+    record.set_launch_spec({**record.launch_spec, "native_session": {
+        "agent": "claude", "value": "sess-old", "source": "caller"}})
+    sessions._save(record)
+    before = sessions.get("lead").to_document()
+    with pytest.raises(AgentDeliveryError, match="contradicts the recorded session"):
+        sessions.anchor("lead", session="sess-new")
+    fake.command_lines[500] = (
+        CLAUDE, "--dangerously-skip-permissions", "--resume", "sess-new")
+    with pytest.raises(AgentDeliveryError, match="contradicts the recorded session"):
+        sessions.anchor("lead")
+    assert sessions.get("lead").to_document() == before
+
+    fake.command_lines[500] = (
+        CLAUDE, "--dangerously-skip-permissions", "--model", "opus")
+    sessions.anchor("lead")
+    record = sessions.get("lead")
+    assert record.launch_spec is not None
+    assert record.launch_spec["argv"] == [
+        "--dangerously-skip-permissions", "--model", "opus"]
+    assert record.launch_spec["native_session"] == {
+        "agent": "claude", "value": "sess-old", "source": "caller"}
+    record.goal_session_id = "sess-other"
+    sessions._save(record)
+    before = sessions.get("lead").to_document()
+    with pytest.raises(AgentDeliveryError, match="native session disagreement"):
+        sessions.anchor("lead")
+    assert sessions.get("lead").to_document() == before
+
+
+@pytest.mark.parametrize("schema", ["v2", "v3"])
+def test_a_nested_new_conversation_rebind_aligns_its_goal_session_and_heals_a_stale_one(
+    schema: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: v2 keeps an asserted session in
+    # goal_session_id alone and decoding v3 copies the native session
+    # there, so migrating through an authorised rebind carried the old
+    # id into the flat record. Repeating the rebind is also the live
+    # remedy for a record written before the writer aligned it; no
+    # revive or restart guesses instead.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="codex")
+    path = manager.registry / "agents" / "worker" / "agent.json"
+    nested = _nested_v2_record(json.loads(path.read_text(encoding="utf-8")))
+    if schema == "v2":
+        nested["session_agent"] = nested["session_value"] = None
+        nested["goal_session_id"] = "session-1"
+    else:
+        nested["schema"] = "agentctl-session/v3"
+        nested["native_session"] = {
+            "schema": "agentctl-native-session/v1",
+            "agent": nested.pop("session_agent"),
+            "value": nested.pop("session_value"),
+            "source": "observed",
+        }
+        nested["goal"] = {
+            "schema": "agentctl-goal/v1",
+            "objective": nested.pop("goal"),
+            "message_id": nested.pop("goal_message_id"),
+            "native_command": nested.pop("goal_command"),
+        }
+        for key in ("goal_delivery", "goal_session_id", "goal_messages"):
+            nested.pop(key)
+    path.write_text(json.dumps(nested), encoding="utf-8")
+    record = manager.get("worker")
+    assert record.goal_session_id == "session-1" and record.pane_id is not None
+    process = fake.harness_identity(record.pane_id, "codex")
+    assert process is not None
+    monkeypatch.setattr(
+        fake, "process_liveness",
+        lambda expected: "alive" if expected == process else "unknown", raising=False)
+    fake.command_lines[process.pid] = (
+        "/usr/local/bin/codex", "resume", "sess-new", *record.arguments)
+    fake.infos[record.pane_id] = replace(
+        fake.infos[record.pane_id], session_agent="codex", session_value="sess-new")
+
+    result = manager.anchor_new_conversation("worker", "sess-new")
+
+    saved = manager.get("worker")
+    assert result["migrated_from"] == f"agentctl-session/{schema}"
+    assert saved.goal_session_id == saved.session_value == "sess-new"
+    assert saved.native_session is not None and saved.native_session["value"] == "sess-new"
+    assert saved._unknown["former_sessions"] == ["session-1"]
+    saved.goal_session_id = "session-1"  # as the unaligned writer left it
+    manager._save(saved)
+    manager.anchor_new_conversation("worker", "sess-new")
+    assert manager.get("worker").goal_session_id == "sess-new"
+
+
 def test_anchor_drops_a_stale_spec_when_the_replaced_harness_is_unreadable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions, fake, pane = foreign(tmp_path, monkeypatch, command_line=(CODEX, "resume", "one"))
     adopt(sessions, pane, tmp_path)
     assert sessions.get("lead").launch_spec is not None
+    assert sessions.get("lead").native_session is None
     fake.harness_pids[pane] = 501
     result = sessions.anchor("lead", replace=True)
     assert result["replaced"] is True and result["launch_spec_source"] is None
-    assert sessions.get("lead").launch_spec is None
+    record = sessions.get("lead")
+    assert record.launch_spec is None
+    # #1603 agentctl-orphaned-harness: no caller named it, but the spec
+    # being dropped held the sole conversation, so the record keeps it.
+    assert record.native_session is not None and record.native_session["value"] == "one"
     with pytest.raises(AgentDeliveryError, match="--session-id cannot be recorded"):
-        sessions.anchor("lead", session="named")
+        sessions.anchor("lead", session="one")
+
+
+def test_anchor_replace_unreadable_counts_the_spec_it_drops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: a changed, unreadable harness
+    # drops its stale spec, so the caller session is checked against
+    # that spec before the drop and recorded on the record itself.
+    sessions, fake, pane = foreign(tmp_path, monkeypatch, command_line=(CODEX, "resume", "one"))
+    adopt(sessions, pane, tmp_path)
+    assert sessions.get("lead").native_session is None
+    fake.harness_pids[pane] = 501
+    before = sessions.get("lead").to_document()
+    with pytest.raises(AgentDeliveryError, match="contradicts the recorded session"):
+        sessions.anchor("lead", replace=True, session="other")
+    assert sessions.get("lead").to_document() == before
+    result = sessions.anchor("lead", replace=True, session="one")
+    assert result["replaced"] is True and result["launch_spec_source"] is None
+    record = sessions.get("lead")
+    assert record.launch_spec is None
+    assert record.native_session is not None and record.native_session["value"] == "one"
 
 
 def test_revive_replays_an_adopted_spec_as_an_owned_agent_and_leaves_the_old_pane(
@@ -358,7 +509,9 @@ def test_promote_pins_a_live_harness_behind_a_failed_launch_without_touching_its
         sessions.promote("liteinst")
 
 
-@pytest.mark.parametrize("failure", ["absent", "other-harness", "other-session", "renamed", "token"])
+@pytest.mark.parametrize(
+    "failure", ["absent", "other-harness", "other-session", "goal-session", "spec-session",
+                "renamed", "token"])
 def test_promote_refuses_unless_the_launched_harness_is_provably_there(
     failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -371,11 +524,45 @@ def test_promote_refuses_unless_the_launched_harness_is_provably_there(
         fake.infos[pane] = replace(fake.infos[pane], agent="claude", session_agent=None, session_value=None)
     elif failure == "other-session":
         fake.infos[pane] = replace(fake.infos[pane], session_value="another-conversation")
+    elif failure == "goal-session":
+        # #1603 agentctl-orphaned-harness: capture must not fill the top
+        # field over a goal session naming another conversation.
+        assert record.launch_spec is not None
+        record.native_session = record.resume = None
+        record.goal_session_id = "another-conversation"
+        record.set_launch_spec({**record.launch_spec, "native_session": None})
+        sessions._save(record)
+    elif failure == "spec-session":
+        # #1603 agentctl-orphaned-harness: the spec binds capture too.
+        assert record.launch_spec is not None
+        record.native_session = record.resume = record.goal_session_id = None
+        record.session_agent = record.session_value = None
+        record.set_launch_spec({**record.launch_spec, "native_session": {
+            "agent": "codex", "value": "another-conversation", "source": "caller"}})
+        sessions._save(record)
     elif failure == "renamed":
         fake.launched = [("someone", *entry[1:]) for entry in fake.launched]
     with pytest.raises((AgentDeliveryError, HerdrUnavailable)):
         sessions.promote("liteinst", expected_token="stale" if failure == "token" else None)
     assert sessions.get("liteinst").lifecycle == "launch_failed"
+
+
+def test_promote_without_a_report_keeps_a_sole_observed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: capture that learns no session
+    # must not clear the only selector the record holds.
+    sessions, fake, record = failed_codex_launch(tmp_path, monkeypatch)
+    pane = cast(str, record.pane_id)
+    assert record.launch_spec is not None
+    record.native_session = record.resume = record.goal_session_id = None
+    record.session_agent, record.session_value = "codex", "sole-conversation"
+    record.set_launch_spec({**record.launch_spec, "native_session": None})
+    sessions._save(record)
+    fake.infos[pane] = replace(fake.infos[pane], session_agent=None, session_value=None)
+    sessions.promote("liteinst", expected_token=record.token)
+    promoted = sessions.get("liteinst")
+    assert (promoted.session_agent, promoted.session_value) == ("codex", "sole-conversation")
 
 
 @pytest.mark.parametrize(
@@ -489,6 +676,26 @@ def test_a_relay_launch_records_its_spec_and_anchor_backfills_one_from_the_pinne
         sessions.anchor("worker")
 
 
+def test_custom_anchor_records_a_caller_session_on_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: as in plain anchor, a custom
+    # pane's caller session is not the spec's sole copy.
+    sessions, fake, identity = relay_worker(tmp_path, monkeypatch)
+    record = sessions.get("worker")
+    record.native_session = record.resume = record.goal_session_id = None
+    record.session_agent = record.session_value = None
+    record.set_launch_spec(None)
+    sessions._save(record)
+    fake.command_lines[identity.pid] = ("/opt/bin/codex", *record.arguments)
+    sessions.anchor("worker", session="relay-conversation")
+    saved = sessions.get("worker")
+    assert saved.native_session is not None
+    assert saved.native_session["value"] == "relay-conversation"
+    assert saved.launch_spec is not None
+    assert cast(dict[str, str], saved.launch_spec["native_session"])["value"] == "relay-conversation"
+
+
 def test_anchor_replace_pins_a_hand_resumed_claude_behind_a_relay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -502,6 +709,9 @@ def test_anchor_replace_pins_a_hand_resumed_claude_behind_a_relay(
     record.native_session = None
     record.session_value = None
     record.resume = None
+    # #1603 agentctl-orphaned-harness: a goal session alone still names
+    # the recorded conversation this re-pin must resume.
+    record.goal_session_id = "sess-old"
     sessions._save(record)
     monkeypatch.setattr(fake, "process_liveness",
                         lambda expected: "alive" if expected == identity else "unknown", raising=False)
@@ -511,11 +721,54 @@ def test_anchor_replace_pins_a_hand_resumed_claude_behind_a_relay(
     )
     with pytest.raises(AgentDeliveryError, match="not provably alive"):
         sessions.anchor("worker")
+    with pytest.raises(AgentDeliveryError, match="contradicts the recorded session"):
+        sessions.anchor("worker", replace=True)
+    record.goal_session_id = None
+    sessions._save(record)
     result = sessions.anchor("worker", replace=True)
     assert result["replaced"] is True
     saved = sessions.get("worker")
     assert saved.custom_process_identity == identity
     assert saved.native_session is not None and saved.native_session["value"] == recorded_session
+
+
+def test_anchor_replace_refuses_a_hand_resume_against_a_spec_only_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the spec being replaced is the
+    # sole copy of the recorded conversation when its argv names none,
+    # as a caller-named anchor leaves it. A hand resume of another
+    # conversation is not the authorised new-conversation rebind.
+    sessions, fake, identity = relay_worker(tmp_path, monkeypatch, harness="claude")
+    record = sessions.get("worker")
+    assert record.launch_spec is not None
+    record.custom_process_identity = replace(identity, pid=9999)
+    record.native_session = record.resume = record.goal_session_id = None
+    record.session_agent = record.session_value = None
+    record.set_launch_spec({**record.launch_spec,
+                            "argv": ["--dangerously-skip-permissions"],
+                            "native_session": {"agent": "claude", "value": "sess-spec",
+                                               "source": "caller"}})
+    sessions._save(record)
+    monkeypatch.setattr(fake, "process_liveness",
+                        lambda expected: "alive" if expected == identity else "unknown",
+                        raising=False)
+    monkeypatch.setattr(fake, "relay_process", lambda pane: identity, raising=False)
+    fake.command_lines[identity.pid] = (
+        "/usr/local/bin/claude", "--dangerously-skip-permissions",
+        "--resume", "sess-new")
+    before = sessions.get("worker").to_document()
+    with pytest.raises(AgentDeliveryError, match="contradicts the recorded session"):
+        sessions.anchor("worker", replace=True)
+    assert sessions.get("worker").to_document() == before
+    fake.command_lines[identity.pid] = (
+        "/usr/local/bin/claude", "--dangerously-skip-permissions",
+        "--resume", "sess-spec")
+    assert sessions.anchor("worker", replace=True)["replaced"] is True
+    saved = sessions.get("worker")
+    assert saved.native_session is not None and saved.native_session["value"] == "sess-spec"
+    assert saved.launch_spec is not None
+    assert cast(dict[str, str], saved.launch_spec["native_session"])["value"] == "sess-spec"
 
 
 def _resumed_elsewhere(
@@ -563,10 +816,42 @@ def test_a_new_conversation_rebind_moves_the_queue_and_holds_old_prompts(
     ]
     saved = sessions.get("worker")
     assert saved.session_value is None
+    # #1603 agentctl-orphaned-harness: an observed record gains no
+    # asserted goal pin from the rebind.
+    assert saved.goal_session_id is None
     binding = json.loads(Path(queue, "target.json").read_text())
     assert binding["kind"] == "pane" and binding["pane_id"] == saved.pane_id
     assert agent.queue_binding_mismatch(queue, saved.target()) is None
     assert "queue_binding_mismatch" not in sessions.status("worker")
+
+
+def test_a_new_conversation_rebind_histories_every_former_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the authorised rebind is also the
+    # repair for a record whose selectors disagree, so taking only the
+    # first selector as the former session erased the goal and spec ids
+    # it aligned over.
+    sessions, _fake, _queue = _resumed_elsewhere(tmp_path, monkeypatch)
+    record = sessions.get("worker")
+    assert record.launch_spec is not None
+    record.resume = "sess-old"
+    record.goal_session_id = "sess-goal"
+    record.set_launch_spec({**record.launch_spec, "native_session": {
+        "agent": "claude", "value": "sess-spec", "source": "caller"}})
+    record._unknown["former_sessions"] = ["sess-earlier", "sess-goal"]
+    sessions._save(record)
+
+    sessions.anchor_new_conversation("worker", "sess-new")
+
+    saved = sessions.get("worker")
+    assert saved._unknown["former_sessions"] == [
+        "sess-earlier", "sess-goal", "sess-old", "sess-spec"]
+    assert saved.native_session is not None
+    assert saved.native_session["value"] == saved.resume == "sess-new"
+    assert saved.goal_session_id == "sess-new" and saved.session_value is None
+    assert saved.launch_spec is not None
+    assert cast(dict[str, str], saved.launch_spec["native_session"])["value"] == "sess-new"
 
 
 def test_status_names_a_record_and_queue_target_mismatch(

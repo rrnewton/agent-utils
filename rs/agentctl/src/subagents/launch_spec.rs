@@ -26,7 +26,7 @@ pub(super) const SCHEMA_SET: &str = "agentctl-launch-spec/v2-set";
 const SOURCES: [&str; 4] = ["start", "adopt", "anchor", "revive"];
 /// Where the conversation came from: chosen by agentctl, reported by Herdr, read from the
 /// harness's own argument vector, or supplied by the caller.
-const NATIVE_SOURCES: [&str; 4] = ["asserted", "observed", "argv", "caller"];
+pub(super) const NATIVE_SOURCES: [&str; 4] = ["asserted", "observed", "argv", "caller"];
 const KEYS: [&str; 14] = [
     "schema",
     "source",
@@ -461,8 +461,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Read a spec from the pinned harness's own command line, or `None`.
     ///
     /// The conversation is, in order: one the caller names, the one Herdr reports, the one
-    /// agentctl recorded at start, and the one the command line selects. A caller's
-    /// conversation that contradicts Herdr's report is refused.
+    /// agentctl recorded at start, the one the command line selects, and
+    /// the one every recorded selector already names, so a goal-only,
+    /// resume-only or spec-only session no other evidence names is
+    /// carried forward rather than erased. A caller's conversation
+    /// that contradicts Herdr's report is refused, as is any chosen
+    /// conversation contradicting a selector the record already holds,
+    /// the old spec's included (#1603 agentctl-orphaned-harness):
+    /// changing conversations is the explicit new-conversation rebind,
+    /// with its queue safeguards, never a spec written over the rest of
+    /// the record. A writer authoritative for a rotation (the Codex
+    /// session follow) clears the old selectors before it captures.
     pub(super) fn captured_launch_spec(
         &self,
         record: &AgentRecord,
@@ -471,15 +480,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         workspace_label: Option<&str>,
         session: Option<&str>,
     ) -> Result<Option<Value>> {
-        let Some(identity) = identity else {
-            return Ok(None);
+        let refuse_differing = |value: &str| -> Result<()> {
+            let differing = record.differing_session_selectors(value);
+            if differing.is_empty() {
+                return Ok(());
+            }
+            Err(fail(format!(
+                "session {value:?} contradicts the recorded session for {:?} ({}); \
+                 rebind it with `agentctl anchor {} --replace --session-id {value} \
+                 --new-conversation` if that is the intended conversation",
+                record.name,
+                differing
+                    .iter()
+                    .map(|(field, recorded)| format!("{field} is {recorded:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                record.name
+            )))
         };
-        let Some(argv) = self.client.process_command_line(identity) else {
-            return Ok(None);
-        };
-        if argv.is_empty() || !bounded_arguments(&argv[1..]) {
-            return Ok(None);
-        }
         let reported = record.observed_session_value();
         if let (Some(session), Some(reported)) = (session, reported) {
             if session != reported {
@@ -488,6 +506,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     record.name
                 )));
             }
+        }
+        // Before the command line: an anchor whose process changed
+        // records a caller-named session even when no spec can be read,
+        // and drops the old spec then, so no selector may be skipped
+        // here and a disagreement is never healed by that drop.
+        if let Some(session) = session {
+            refuse_differing(session)?;
+        }
+        super::revive::refuse_recorded_session_disagreement(record, "anchor")?;
+        let Some(identity) = identity else {
+            return Ok(None);
+        };
+        let Some(argv) = self.client.process_command_line(identity) else {
+            return Ok(None);
+        };
+        if argv.is_empty() || !bounded_arguments(&argv[1..]) {
+            return Ok(None);
         }
         let selected = if matches!(record.harness.as_str(), "claude" | "codex" | "muse" | "agy") {
             argv_conversation(&record.harness, &argv[1..]).unwrap_or(None)
@@ -498,11 +533,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .native_session
             .as_ref()
             .map(|native| native.value.as_str());
+        let spec_source = record
+            .launch_spec
+            .as_ref()
+            .and_then(|spec| spec["native_session"]["source"].as_str())
+            .filter(|source| NATIVE_SOURCES.contains(source))
+            .unwrap_or("asserted");
         let native = session
             .map(|value| (value, "caller"))
             .or_else(|| reported.map(|value| (value, "observed")))
             .or_else(|| recorded.map(|value| (value, "asserted")))
-            .or_else(|| selected.as_deref().map(|value| (value, "argv")));
+            .or_else(|| selected.as_deref().map(|value| (value, "argv")))
+            .or_else(|| {
+                // They agree, or the disagreement check above refused.
+                record
+                    .recorded_session_selectors()
+                    .first()
+                    .map(|(_, value)| (*value, spec_source))
+            });
+        if let Some((value, _)) = native {
+            refuse_differing(value)?;
+        }
         build(SpecFields {
             source,
             captured_at: unix_seconds(),

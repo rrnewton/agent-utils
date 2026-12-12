@@ -8,8 +8,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // capture, not a rotation: start could not see the rollout before
         // the first prompt, so the watch observes it after the first turn
         // from the pinned pane's own report, exactly as a rotation is
-        // observed. An asserted (operator-named) session is never followed.
-        let initial_capture = initial.native_session.is_none() && initial.session_value.is_none();
+        // observed. An asserted (operator-named) session is never followed,
+        // in any form (#1603 agentctl-orphaned-harness): a spec-only
+        // session is a named conversation, not an initial capture.
+        let initial_capture = initial.recorded_session_selectors().is_empty();
         if initial.harness != "codex"
             || initial.harness_anchor().is_none()
             || initial.lifecycle != "running"
@@ -88,6 +90,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record.session_agent = Some("codex".into());
         record.session_value = Some(session.clone());
         record.native_session = Some(NativeSession::new("codex", &session, "observed"));
+        // This follow is authoritative for the rotation it proved in
+        // the pinned process (#1603 agentctl-orphaned-harness), and a
+        // goal pin or resume already refused it above: the old spec's
+        // session is the one selector left to clear, before the spec
+        // capture that would otherwise veto the new conversation.
+        record.clear_session_selectors_differing_from(Some(&session));
         // Refresh the existing process anchor's spec using supported provenance, and
         // validate it before changing the durable queue binding.
         record.launch_spec =

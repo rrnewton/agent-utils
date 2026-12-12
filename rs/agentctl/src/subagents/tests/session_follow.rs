@@ -324,6 +324,66 @@ fn a_discovered_conversation_is_bound_only_into_a_free_record_that_names_none() 
     assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
 }
 
+#[test]
+fn a_spec_only_session_is_neither_an_initial_capture_nor_a_free_record() {
+    // #1603 agentctl-orphaned-harness: the launch spec's session is
+    // a named conversation. The Codex follow must not take the pane's
+    // report as an initial capture over it, and the chat bridge's
+    // discovered bind has nothing to bind into such a record.
+    let spec_only = |record: &mut AgentRecord| {
+        let cwd = record.cwd.clone();
+        let harness = record.harness.clone();
+        record.launch_spec = Some(
+            crate::subagents::launch_spec::build(crate::subagents::launch_spec::SpecFields {
+                source: "anchor",
+                captured_at: 1.0,
+                harness: &harness,
+                executable: None,
+                argv: &[],
+                cwd: &cwd,
+                profile: None,
+                environment_names: &[],
+                slot: None,
+                slot_project: None,
+                slot_isolation: None,
+                workspace_label: None,
+                native_session: Some(("sess-old", "caller")),
+            })
+            .unwrap(),
+        );
+    };
+    let fixture = Fixture::new();
+    unreported_codex(&fixture);
+    let manager = fixture.manager();
+    let mut record = manager.read_record("foreign").unwrap();
+    spec_only(&mut record);
+    manager.save(&record).unwrap();
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("codex".into()), Some("sess-new".into())));
+    assert!(!manager.follow_observed_session("foreign").unwrap());
+    assert_eq!(manager.read_record("foreign").unwrap(), record);
+
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .report_session
+        .store(false, Ordering::Relaxed);
+    fixture.adopt();
+    let manager = fixture.manager();
+    let mut record = manager.read_record("foreign").unwrap();
+    record.harness = "claude".into();
+    record.session_agent = None;
+    record.session_value = None;
+    record.native_session = None;
+    spec_only(&mut record);
+    manager.save(&record).unwrap();
+    assert!(!manager
+        .bind_discovered_session("foreign", "sess-new")
+        .unwrap());
+    assert_eq!(manager.read_record("foreign").unwrap(), record);
+}
+
 /// A lock dropped while a copy of its descriptor lives on, as in a child that another thread
 /// forked and that has not reached exec yet, is free at once: the guards unlock rather than
 /// only close. Before they did, the bind right after a dropped lock found it "lifecycle busy"

@@ -23,8 +23,10 @@ from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable,
 from agentctl.profiles import LaunchProfile, check_required_env, check_stored_override, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256, _bind_command,
-    _PinnedAgentDirectory, _WorkspaceClient, _missing_target, _name, _native_session,
-    _rename_directory_noreplace_at, _slot_shell_command, _with_model_override,
+    _PinnedAgentDirectory, _WorkspaceClient, _differing_session_selectors,
+    _missing_target, _name, _native_session, _recorded_session_selectors,
+    _refuse_native_session_disagreement, _rename_directory_noreplace_at,
+    _slot_shell_command, _spec_native_session, _spec_native_source, _with_model_override,
     discovered_slot_project,
     display_token_shapes, expected_token_shape, harness_arguments,
     token_marker, token_matches, wrkslots_executable,
@@ -222,30 +224,101 @@ def _discover_muse_session(record: AgentRecord) -> str | None:
     return None if best is None else best[1]
 
 
-def _conversation(record: AgentRecord) -> str:
+def _conversation_native_session(
+    record: AgentRecord, pinned: str | None = None,
+) -> dict[str, str]:
+    """The record's own conversation, with the provenance of the
+    selector that chose it (#1603 agentctl-orphaned-harness): the top
+    field as recorded, a ``resume`` asserted, and a reported
+    ``session_value``, a plan pin or a discovery observed. A plan row
+    carries this structured session instead of inferring a source
+    from whether the old record still selects the id, which upgraded
+    a sole reported session to asserted."""
     if record._session_source != "asserted" and (
             (record.session_agent is None) != (record.session_value is None)
             or record.session_agent not in (None, record.harness)):
         raise AgentDeliveryError("recorded native conversation provider is incomplete or conflicts with the harness")
+    reported = record.session_value if record._session_source != "asserted" else None
     values = [value for value in (
-        None if record.native_session is None else record.native_session["value"], record.resume,
-        record.session_value if record._session_source != "asserted" else None,
+        None if record.native_session is None else record.native_session["value"],
+        record.resume, reported,
     ) if value is not None]
+    native = (
+        dict(record.native_session) if record.native_session is not None
+        else _native_session(record.harness, record.resume, "asserted")
+        if record.resume is not None
+        else _native_session(record.session_agent or record.harness, reported, "observed")
+        if reported is not None else None)
     if not values:
-        discovered = _discover_muse_session(record)
+        # A plan or candidate pin (#1603 agentctl-orphaned-harness)
+        # replaces discovery only here: a recorded conversation and
+        # the provider check above still decide first.
+        discovered = pinned if pinned is not None else _discover_muse_session(record)
         if discovered is not None:
             values = [discovered]
-    if not values or any(not value or "\0" in value for value in values):
+            native = _native_session(record.harness, discovered, "observed")
+    if native is None or not values or any(not value or "\0" in value for value in values):
         raise AgentDeliveryError("record has no usable native conversation; supply its reported ID when starting a replacement")
     if len(set(values)) != 1:
         raise AgentDeliveryError("recorded native conversation identities conflict")
-    return values[0]
+    return native
 
 
-def _extras(record: AgentRecord) -> tuple[str, ...]:
+def _conversation(record: AgentRecord, pinned: str | None = None) -> str:
+    return _conversation_native_session(record, pinned)["value"]
+
+
+def _mapped_spec_native_session(record: AgentRecord, value: str) -> dict[str, str]:
+    """The launch spec's session in the top field's vocabulary
+    (#1603 agentctl-orphaned-harness): observed stays observed, and
+    its caller and argv sources are asserted."""
+    return _native_session(
+        record.harness, value,
+        "observed" if _spec_native_source(record) == "observed" else "asserted")
+
+
+def _record_native_session(record: AgentRecord) -> dict[str, str] | None:
+    """The conversation the record itself names, with no discovery
+    (#1603 agentctl-orphaned-harness), as the Rust edition's
+    ``conversation_from_record``: the top field as recorded, a
+    ``resume`` asserted, a reported ``session_value`` observed, then
+    the launch spec's, whose caller and argv sources are asserted in
+    the top field's vocabulary. ``None`` when it names none a revive
+    may resume: an incomplete or conflicting provider, flat fields
+    contradicting the chosen session, or a veto-only goal pin alone.
+    """
+    if record._session_source != "asserted" and (
+            (record.session_agent is None) != (record.session_value is None)
+            or record.session_agent not in (None, record.harness)):
+        return None
+    reported = record.session_value if record._session_source != "asserted" else None
+    spec = _spec_native_session(record)
+    if record.native_session is not None:
+        native = dict(record.native_session)
+    elif record.resume is not None:
+        native = _native_session(record.harness, record.resume, "asserted")
+    elif reported is not None:
+        native = _native_session(record.session_agent or record.harness, reported, "observed")
+    elif spec is not None:
+        native = _mapped_spec_native_session(record, spec)
+    else:
+        return None
+    value = native.get("value")
+    if (native.get("schema") != "agentctl-native-session/v1"
+            or native.get("agent") != record.harness
+            or native.get("source") not in ("observed", "asserted")
+            or not value or "\0" in value
+            or record.session_agent not in (None, native.get("agent"))
+            or record.session_value not in (None, value)
+            or record.resume not in (None, value)):
+        return None
+    return native
+
+
+def _extras(record: AgentRecord, pinned: str | None = None) -> tuple[str, ...]:
     arguments = tuple(record.arguments)
     if record.harness == "claude" and arguments[:1] == ("--session-id",):
-        if len(arguments) < 2 or arguments[1] != _conversation(record) or record.resume is not None:
+        if len(arguments) < 2 or arguments[1] != _conversation(record, pinned) or record.resume is not None:
             raise AgentDeliveryError("recorded Claude conversation selector conflicts")
         arguments = arguments[2:]
     old_resume = record.resume
@@ -268,13 +341,94 @@ def _extras(record: AgentRecord) -> tuple[str, ...]:
     return extra
 
 
-def _revive_conversation(record: AgentRecord) -> str:
-    """The conversation a revive resumes: the launch spec's, else the record's own."""
+def _revive_native_session(
+    record: AgentRecord, pinned: str | None = None,
+) -> dict[str, str]:
+    """The structured conversation a revive resumes: the launch
+    spec's, else the record's own. A top field naming the spec's
+    conversation keeps its own provenance. Otherwise, when the
+    record fallback names that conversation, the pin carries exactly
+    an unpinned row's provenance (#1603 agentctl-orphaned-harness),
+    as in the Rust edition; only when the fallback names another
+    conversation or none does the spec's mapped source decide, so
+    the spec's value still verifies a journal already launched."""
     spec = record.launch_spec
     native = None if spec is None else spec["native_session"]
     if isinstance(native, dict):
-        return cast(str, native["value"])
-    return _conversation(record)
+        value = cast(str, native["value"])
+        top = record.native_session
+        if top is not None and top["value"] == value:
+            return dict(top)
+        recorded = _record_native_session(record)
+        if recorded is not None and recorded["value"] == value:
+            return recorded
+        return _mapped_spec_native_session(record, value)
+    return _conversation_native_session(record, pinned)
+
+
+def _revive_conversation(record: AgentRecord, pinned: str | None = None) -> str:
+    """The conversation a revive resumes: the launch spec's, else the record's own."""
+    return _revive_native_session(record, pinned)["value"]
+
+
+def _planned_native_session(
+    record: AgentRecord, planned: str | None = None,
+) -> dict[str, str]:
+    """The one structured conversation a new revive plan chooses
+    (#1603 agentctl-orphaned-harness), source included.
+
+    Discovery happens only here for a new plan, so a neighbour session
+    becoming newest afterwards cannot change the candidate. A
+    disagreement needs two ids, so it cannot see a sole veto-only goal
+    pin: the choice must agree with every recorded selector too. A
+    restart's planned session is that choice carried through its
+    exit; a record rewritten to another conversation meanwhile
+    refuses instead of silently replacing it. A journal already
+    launched never reaches a new plan, so its choice stands.
+    """
+    native = _revive_native_session(record, planned)
+    chosen = native["value"]
+    if planned is not None and chosen != planned:
+        raise AgentDeliveryError(
+            f"refusing to revive {record.name!r} on session {chosen!r}: "
+            f"its restart planned {planned!r} before the exit, and "
+            "agentctl will not choose another conversation")
+    differing = _differing_session_selectors(record, chosen)
+    if differing:
+        raise AgentDeliveryError(
+            f"refusing to revive {record.name!r} on session {chosen!r}: "
+            "it contradicts the recorded session ("
+            + ", ".join(f"{field} is {held!r}" for field, held in differing)
+            + "), and agentctl will not choose between them; correct the record "
+            "so every field names the intended conversation, then revive again")
+    return native
+
+
+def _recorded_revive_session(record: AgentRecord) -> str | None:
+    """The recorded session a revive can resume without discovery.
+
+    This mirrors ``_revive_conversation`` (#1603
+    agentctl-orphaned-harness): the launch spec first, then the top
+    field, ``resume`` and an observed ``session_value``, with the
+    provider check ``_conversation`` makes when no spec session
+    bypasses it. ``goal_session_id`` is veto-only and never selects.
+    A new plan refuses a disagreement first; a pending journal's proof
+    keeps revive's own spec preference for the choice already made.
+    """
+    spec = _spec_native_session(record)
+    if spec is not None:
+        return spec
+    if record._session_source != "asserted" and (
+            (record.session_agent is None) != (record.session_value is None)
+            or record.session_agent not in (None, record.harness)):
+        return None
+    for value in (
+            None if record.native_session is None else record.native_session["value"],
+            record.resume,
+            record.session_value if record._session_source != "asserted" else None):
+        if value is not None:
+            return value if value and "\0" not in value else None
+    return None
 
 
 def _revived_adapter(record: AgentRecord) -> str:
@@ -282,24 +436,24 @@ def _revived_adapter(record: AgentRecord) -> str:
     return "herdr" if record.adapter == "herdr-foreign" else record.adapter
 
 
-def _recorded_arguments(record: AgentRecord) -> tuple[str, ...]:
+def _recorded_arguments(record: AgentRecord, pinned: str | None = None) -> tuple[str, ...]:
     """The harness arguments ``record`` itself recorded, replayed for
     its conversation: the vector a revive launched before a recorded
     model override was applied to it (#2838)."""
     spec = record.launch_spec
     if spec is not None:
         return tuple(launch_spec.replay_arguments(
-            record.harness, cast(list[str], spec["argv"]), _revive_conversation(record),
+            record.harness, cast(list[str], spec["argv"]), _revive_conversation(record, pinned),
         ))
     return tuple(harness_arguments(
-        record.harness, model=record.model, resume=_conversation(record),
+        record.harness, model=record.model, resume=_conversation(record, pinned),
         extra=(*reasoning_arguments(record.harness, record.reasoning_effort),
-               *_extras(record))))
+               *_extras(record, pinned))))
 
 
-def _expected_arguments(record: AgentRecord) -> tuple[str, ...]:
+def _expected_arguments(record: AgentRecord, pinned: str | None = None) -> tuple[str, ...]:
     """The exact harness arguments a revive of ``record`` launches."""
-    arguments = _recorded_arguments(record)
+    arguments = _recorded_arguments(record, pinned)
     # #2838: a set-model override recorded after launch wins over the
     # replayed vector, as in the Rust edition.
     if record.model_override is not None:
@@ -383,7 +537,9 @@ def _refuse_rust_only_launch(record: AgentRecord, selected: LaunchProfile) -> No
         )
 
 
-def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRefresh | None:
+def _profile_refresh(
+    manager: ManagedAgents, record: AgentRecord, pinned: str | None = None,
+) -> _ProfileRefresh | None:
     """Rebuild ``record``'s launch from its profile as it stands now (#1928).
 
     ``None`` for a record with no profile or no launch spec. A profile that
@@ -429,7 +585,7 @@ def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRef
     )
     base = harness_arguments(record.harness, model=declared_model, extra=structured)
     arguments = launch_spec.replay_arguments(
-        record.harness, base, _revive_conversation(record))
+        record.harness, base, _revive_conversation(record, pinned))
     arguments = tuple(enforce_safety_arguments(
         record.harness, arguments, codex_non_login_shell=codex_non_login_shell))
     effective = copy.copy(record)
@@ -482,6 +638,10 @@ def _refresh_report(old: AgentRecord, candidate: AgentRecord) -> dict[str, objec
 
 @dataclass(frozen=True)
 class _LaunchPolicy:
+    # The plan's one chosen conversation, source included (#1603
+    # agentctl-orphaned-harness), as the Rust launch plan's native
+    # session: no later row re-derives its provenance from the id.
+    native_session: dict[str, str]
     arguments: tuple[str, ...]
     environment: tuple[str, ...]
     slot_command: str | None
@@ -496,12 +656,21 @@ class _LaunchPolicy:
     reasoning_effort: str | None = None
     environment_names: tuple[str, ...] = ()
 
+    @property
+    def conversation(self) -> str:
+        return self.native_session["value"]
 
-def _policy(manager: ManagedAgents, record: AgentRecord) -> _LaunchPolicy:
+
+def _policy(
+    manager: ManagedAgents, record: AgentRecord, planned: str | None = None,
+) -> _LaunchPolicy:
     if (record.lifecycle != "running" or record.mode != "interactive" or record.backend != "herdr"
             or record.adapter not in ("herdr", "herdr-pane", "herdr-relay", "herdr-foreign")
             or record.harness not in ("claude", "codex", "muse")):
         raise AgentDeliveryError("revive requires a running Claude, Codex, or Muse interactive Herdr record")
+    # New plans only (#1603 agentctl-orphaned-harness): a pending journal
+    # never reaches _policy, and this precedes any profile refresh.
+    _refuse_native_session_disagreement(record)
     spec = record.launch_spec
     if record.adapter == "herdr-foreign" and spec is None:
         raise AgentDeliveryError(
@@ -514,6 +683,14 @@ def _policy(manager: ManagedAgents, record: AgentRecord) -> _LaunchPolicy:
         raise AgentDeliveryError("record has an incomplete move; finish that move before revive")
     if not Path(record.cwd).is_dir() or str(Path(record.cwd).resolve()) != record.cwd:
         raise AgentDeliveryError("recorded working directory is missing or changed")
+    # A veto-only selector chooses now (#1603 agentctl-orphaned-harness),
+    # before a profile refresh can rebuild around another discovery.
+    # Other records choose at the first use below, so a legacy record
+    # keeps its profile refusal instead of gaining a session one.
+    native = (
+        _planned_native_session(record, planned)
+        if _recorded_session_selectors(record) and _recorded_revive_session(record) is None
+        else None)
     environment: tuple[str, ...] = ()
     refresh: _ProfileRefresh | None = None
     if spec is not None:
@@ -532,11 +709,14 @@ def _policy(manager: ManagedAgents, record: AgentRecord) -> _LaunchPolicy:
         # Declared settings apply at the next natural restart or restore
         # (#1928): rebuild the launch from the profile's current definition
         # instead of replaying the stored arguments forever.
-        refresh = _profile_refresh(manager, record)
+        if record.profile is not None and native is None:
+            native = _planned_native_session(record, planned)
+        refresh = _profile_refresh(
+            manager, record, None if native is None else native["value"])
         if refresh is not None:
             environment = refresh.environment
     else:
-        extra = _extras(record)
+        extra = _extras(record, native["value"] if native is not None else planned)
         if record.profile is not None:
             root = configuration_root(record.cwd, manager.registry)
             _path, profiles = load_profiles(root)
@@ -554,7 +734,9 @@ def _policy(manager: ManagedAgents, record: AgentRecord) -> _LaunchPolicy:
     _req_registry, _req_profile, _req_profiles = required_env_for_launch(record.cwd, manager.registry, record.profile)
     check_required_env(record.harness, effective_environment(environment),
                        registry_required=_req_registry, profile=_req_profile, profiles=_req_profiles)
-    arguments = _expected_arguments(record)
+    if native is None:
+        native = _planned_native_session(record, planned)
+    arguments = _expected_arguments(record, native["value"])
     if refresh is not None:
         arguments = refresh.arguments
     # #1822: a relaunch from arguments with no bypass flag refuses, as a
@@ -604,7 +786,7 @@ def _policy(manager: ManagedAgents, record: AgentRecord) -> _LaunchPolicy:
     if workspace is None and project_workspace is None and isinstance(recorded_label, str):
         # Without project policy, return to the workspace the agent was launched or adopted in.
         workspace = manager.client.workspace_id_for_label(recorded_label)
-    return _LaunchPolicy(arguments, environment, slot_command, relay_command, workspace, relay_executable,
+    return _LaunchPolicy(native, arguments, environment, slot_command, relay_command, workspace, relay_executable,
         healed_slot_project,
         model=record.model if refresh is None else refresh.model,
         reasoning_effort=record.reasoning_effort if refresh is None else refresh.reasoning_effort,
@@ -708,7 +890,16 @@ def _journal_gone_entry_applies(manager: ManagedAgents, record: AgentRecord) -> 
     )
 
 
-def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
+def _proof(
+    manager: ManagedAgents, record: AgentRecord, planned: str | None = None,
+) -> dict[str, object]:
+    if planned is None:
+        # An open journal already pinned the stale report it proved
+        # (#1603 agentctl-orphaned-harness); only that exact report
+        # verifies again, so completion never discovers a session.
+        journal = _journal_proof(manager, record.name)
+        reported = None if journal is None else journal.get("reported_session_value")
+        planned = reported if isinstance(reported, str) else None
     # Previous-boot proof (#1944): boot change proves death; a missing pane
     # plus a stale Herdr agent object cannot block revive.
     if _journal_gone_entry_applies(manager, record):
@@ -721,7 +912,7 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
             named = manager.client.agent_pane(record.name)
         except Exception:
             named = None
-        session = record.native_session.get("value") if isinstance(record.native_session, dict) else record.session_value
+        session = _recorded_revive_session(record)
         reports_session = False
         if named is not None and session is not None:
             try:
@@ -784,7 +975,8 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
         if any(pane.pane_id == record.pane_id or pane.tab_id == record.tab_id for pane in _census(manager)):
             raise AgentDeliveryError("recorded presentation changed during the missing-pane proof")
         return result
-    proof = manager._dead_pane_proof(record, operation="revive", allow_reported_dead=True)
+    proof = manager._dead_pane_proof(
+        record, operation="revive", allow_reported_dead=True, planned_session=planned)
     _census(manager)
     if manager.client.process_liveness(_old_process(record)) != "dead":
         raise AgentDeliveryError("harness process death changed during revive proof")
@@ -800,7 +992,7 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
     return result
 
 
-def _name_available(manager: ManagedAgents, record: AgentRecord) -> None:
+def _name_available(manager: ManagedAgents, record: AgentRecord, conversation: str) -> None:
     # Previous-boot proof (#1944): ignore a stale-only Herdr agent object
     # (Herdr offers no agent-object deletion) when the recorded pane is gone.
     override, message = manager._boot_override(record)
@@ -810,7 +1002,7 @@ def _name_available(manager: ManagedAgents, record: AgentRecord) -> None:
             named = manager.client.agent_pane(record.name)
         except Exception:
             named = None
-        session = record.native_session.get("value") if isinstance(record.native_session, dict) else record.session_value
+        session = _recorded_revive_session(record)
         reports_session = False
         if named is not None and session is not None:
             try:
@@ -822,7 +1014,7 @@ def _name_available(manager: ManagedAgents, record: AgentRecord) -> None:
     if override == "refuse":
         raise AgentDeliveryError(message or "the recorded Herdr agent name points at a live pane")
     if override == "applies":
-        owner = manager._identity_owner(record.harness, _revive_conversation(record), exclude=record.name)
+        owner = manager._identity_owner(record.harness, conversation, exclude=record.name)
         if owner is not None:
             raise AgentDeliveryError(f"native conversation is already registered as {owner.name!r}")
         return
@@ -834,14 +1026,43 @@ def _name_available(manager: ManagedAgents, record: AgentRecord) -> None:
     else:
         if pane != record.pane_id:
             raise AgentDeliveryError("managed name points to a different live presentation")
-    owner = manager._identity_owner(record.harness, _revive_conversation(record), exclude=record.name)
+    owner = manager._identity_owner(record.harness, conversation, exclude=record.name)
     if owner is not None:
         raise AgentDeliveryError(f"native conversation is already registered as {owner.name!r}")
 
 
-def _plan(record: AgentRecord, action: str, reason: str | None) -> dict[str, object]:
+def _candidate_native_session(candidate: AgentRecord) -> dict[str, str] | None:
+    """A launched candidate's structured pin (#1603
+    agentctl-orphaned-harness), as in the Rust edition: its top
+    field as recorded, else its asserted ``resume``. Those are the
+    copies candidate verification checks; its spec is not, and the
+    old record cannot say where the candidate's session came from,
+    so no source is inferred from either."""
+    if candidate.native_session is not None:
+        return dict(candidate.native_session)
+    if candidate.resume is not None:
+        return _native_session(candidate.harness, candidate.resume, "asserted")
+    return None
+
+
+def _plan(
+    record: AgentRecord, action: str, reason: str | None,
+    pinned: dict[str, str] | None = None,
+) -> dict[str, object]:
+    # A structured session a policy or a launched candidate already
+    # chose wins over the top field (#1603 agentctl-orphaned-harness),
+    # source included: it may be discovered, named only in the spec,
+    # or the candidate's, while the top field is absent or names what
+    # a pending journal replaced. Inferring the source here from the
+    # id upgraded a sole reported session and downgraded an asserted
+    # candidate. Without a pin the row names only what the record
+    # itself names, the top field or its resume, reported or spec
+    # fallback, so a dry run never discovers a session for the
+    # document alone. This edition has no fresh or auto-fresh plan,
+    # so no pin is ephemeral.
+    native = dict(pinned) if pinned is not None else _record_native_session(record)
     return {"name": record.name, "token": record.token, "harness": record.harness, "profile": record.profile,
-        "model": record.model, "cwd": record.cwd, "slot": record.slot, "native_session": record.native_session,
+        "model": record.model, "cwd": record.cwd, "slot": record.slot, "native_session": native,
         "action": action, "reason": reason}
 
 
@@ -941,7 +1162,8 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
             current = _proof(manager, original)
             if current != journal["proof"] and not (published and current["kind"] == "missing"):
                 raise AgentDeliveryError("stale revive presentation changed")
-            result = _plan(record, "recover", "incomplete revive transaction; rerun the same command")
+            result = _plan(record, "recover", "incomplete revive transaction; rerun the same command",
+                           _candidate_native_session(candidate))
         except (HerdrRunError, OSError, ValueError) as exc:
             result = _plan(record, "blocked", str(exc))
         result["transaction_phase"] = journal["phase"]
@@ -959,15 +1181,15 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
                 skipped["slot_owner"] = slot_owner
             return skipped
         policy = _policy(manager, record)
-        _name_available(manager, record)
-        _proof(manager, record)
+        _name_available(manager, record, policy.conversation)
+        _proof(manager, record, policy.conversation)
         destination = manager.registry / "archive" / f"{record.name}-{record.token}"
         if os.path.lexists(destination):
             raise AgentDeliveryError("revive archive destination already exists")
         _read_record(manager, manager._directory(name), name, identity=identity, digest=_digest(content))
-        result = _plan(record, "revive", None)
+        result = _plan(record, "revive", None, policy.native_session)
         result["workspace_id"] = policy.workspace_id
-        refresh = _profile_refresh(manager, record)
+        refresh = _profile_refresh(manager, record, policy.conversation)
         if refresh is not None and refresh.fields:
             result["profile_refresh"] = {"fields": refresh.fields, "flags": refresh.flags}
         return result
@@ -984,7 +1206,7 @@ def _write_journal(manager: ManagedAgents, journal: dict[str, object]) -> None:
 
 
 def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> AgentRecord:
-    conversation = _revive_conversation(old)
+    conversation = policy.conversation
     slot_project = policy.healed_slot_project or old.slot_project
     # #2838: no previous generation's resolved model survives the
     # relaunch; launch capture reads the harness's own record again.
@@ -1032,14 +1254,19 @@ def _same_policy(candidate: AgentRecord, old: AgentRecord,
     # A candidate launched by a refreshing revive carries the profile's
     # current policy, not the old generation's (#1928). An in-flight
     # journal also finishes against its own recorded launch spec
-    # (#1992): either generation's policy verifies.
-    if refresh is not None and _same_policy_recorded(candidate, old, None):
+    # (#1992): either generation's policy verifies. The candidate is
+    # the durable pin for a discovered conversation (#1603
+    # agentctl-orphaned-harness): a recorded old conversation still
+    # decides first, but verification never discovers another.
+    pinned = _recorded_revive_session(candidate)
+    if refresh is not None and _same_policy_recorded(candidate, old, None, pinned):
         return True
-    return _same_policy_recorded(candidate, old, refresh)
+    return _same_policy_recorded(candidate, old, refresh, pinned)
 
 
 def _same_policy_recorded(candidate: AgentRecord, old: AgentRecord,
-                          refresh: _ProfileRefresh | None = None) -> bool:
+                          refresh: _ProfileRefresh | None = None,
+                          pinned: str | None = None) -> bool:
     if (candidate.name != old.name
             or candidate.token == old.token or candidate.harness != old.harness
             or candidate.cwd != old.cwd or candidate.adapter != _revived_adapter(old)
@@ -1049,9 +1276,10 @@ def _same_policy_recorded(candidate: AgentRecord, old: AgentRecord,
             or candidate.reasoning_effort != (old.reasoning_effort if refresh is None else refresh.reasoning_effort)
             or candidate.environment_names != (list(old.environment_names) if refresh is None else list(refresh.environment_names))
             or candidate.slot != old.slot or not _slot_project_matches(candidate, old)
-            or candidate.slot_isolation != old.slot_isolation or candidate.paused != old.paused
-            or candidate.resume != _revive_conversation(old)
-            or _conversation(candidate) != _revive_conversation(old)):
+            or candidate.slot_isolation != old.slot_isolation or candidate.paused != old.paused):
+        return False
+    conversation = _revive_conversation(old, pinned)
+    if candidate.resume != conversation or _conversation(candidate) != conversation:
         return False
     # Candidate verification only (#2838): a candidate journalled before
     # a recorded model override was applied to the revive vector
@@ -1059,7 +1287,7 @@ def _same_policy_recorded(candidate: AgentRecord, old: AgentRecord,
     # must not strand it. A fresh revive launches the override vector
     # only, through _policy, and no other arguments verify.
     allowed = ((refresh.arguments,) if refresh is not None
-               else (_recorded_arguments(old), _expected_arguments(old)))
+               else (_recorded_arguments(old, conversation), _expected_arguments(old, conversation)))
     return tuple(candidate.arguments) in allowed
 
 
@@ -1142,7 +1370,7 @@ def _answer_candidate_hooks_trust(
 
 
 def _ready(manager: ManagedAgents, candidate: AgentRecord, old: AgentRecord, proof: dict[str, object]) -> None:
-    if (candidate.lifecycle != "running" or not _same_policy(candidate, old, _profile_refresh(manager, old))
+    if (candidate.lifecycle != "running" or not _same_policy(candidate, old, _profile_refresh(manager, old, _recorded_revive_session(candidate)))
             or candidate.terminal_id is None or (candidate.harness_anchor is None if candidate.adapter == "herdr"
                                                else candidate.custom_process_identity is None)):
         raise AgentDeliveryError("revive candidate lacks the recorded policy or independent runtime anchors")
@@ -1577,7 +1805,7 @@ def _preserve_unlaunched_setup(
                         raise AgentDeliveryError("orphaned revive candidate has unexpected contents")
                 if "agent.json" in candidate_entries:
                     candidate, _bytes, _held = _read_record(manager, stage, old.name, identity=(staged.device, staged.inode))
-                    if (candidate.lifecycle != "starting" or not _same_policy(candidate, old, _profile_refresh(manager, old))
+                    if (candidate.lifecycle != "starting" or not _same_policy(candidate, old, _profile_refresh(manager, old, _recorded_revive_session(candidate)))
                             or candidate._unknown.get("revived_from") != old.token
                             or candidate.pane_reported_by_agentctl
                             or any(value is not None for value in (
@@ -1587,7 +1815,7 @@ def _preserve_unlaunched_setup(
                         raise AgentDeliveryError("orphaned revive candidate may have been launched; no automatic relaunch")
                 manager._verify_pinned_parent_directory(staged, label="orphaned revive candidate")
         _read_record(manager, manager._directory(old.name), old.name, identity=identity, digest=_digest(content))
-        if _proof(manager, old) != proof or set(os.listdir(held.descriptor)) != entries:
+        if _proof(manager, old, cast("str | None", proof["reported_session_value"])) != proof or set(os.listdir(held.descriptor)) != entries:
             raise AgentDeliveryError("old generation or orphaned setup changed before recovery")
         manager._verify_pinned_parent_directory(held, label="orphaned revive setup")
         manager._verify_pinned_parent_directory(parent, label="revive journal directory")
@@ -1599,13 +1827,18 @@ def _preserve_unlaunched_setup(
             raise AgentDeliveryError("orphaned revive setup publication changed generation")
         manager._verify_pinned_parent_directory(parent, label="revive journal directory")
         _read_record(manager, manager._directory(old.name), old.name, identity=identity, digest=_digest(content))
-        if _proof(manager, old) != proof:
+        if _proof(manager, old, cast("str | None", proof["reported_session_value"])) != proof:
             raise AgentDeliveryError("old presentation changed while preserving revive setup")
 
 
 def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected_token: str | None = None,
-           startup_timeout: float = 30.0) -> dict[str, object]:
-    """Resume one verified dead generation, or inspect its immutable recovery plan."""
+           startup_timeout: float = 30.0, planned_conversation: str | None = None) -> dict[str, object]:
+    """Resume one verified dead generation, or inspect its immutable recovery plan.
+
+    ``planned_conversation`` is a restart's pre-exit choice (#1603
+    agentctl-orphaned-harness), never a caller selector: a pending
+    journal ignores it and finishes the candidate already launched.
+    """
     _name(name)
     if not math.isfinite(startup_timeout) or not 0 < startup_timeout <= 300:
         raise AgentDeliveryError("startup timeout must be between 0 and 300 seconds")
@@ -1623,9 +1856,9 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
         old, content, identity = _read_record(manager, manager._directory(name), name)
         if expected_token is not None and not token_matches(expected_token, old.token):
             raise AgentDeliveryError("agent was replaced before revive")
-        policy = _policy(manager, old)
-        _name_available(manager, old)
-        proof = _proof(manager, old)
+        policy = _policy(manager, old, planned_conversation)
+        _name_available(manager, old, policy.conversation)
+        proof = _proof(manager, old, policy.conversation)
         if os.path.lexists(manager.registry / "archive" / f"{name}-{old.token}"):
             raise AgentDeliveryError("revive archive destination already exists")
         parent = manager.registry / ".revives"
@@ -1683,10 +1916,10 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     """Restart one live agent in its own pane (R1 restart-when-idle): wait
     for an idle turn with nothing queued, exit the harness gracefully, then
     revive in the same pane with the recorded session. Refuses with no
-    state changed when the session is unknown or contradicts the running
-    argv, when queued input is in flight, when Muse's panel lists
-    background items, or when Claude's background-task exit dialog
-    appears.
+    state changed when the recorded sessions disagree, when the session is
+    unknown or contradicts the running argv, when queued input is in
+    flight, when Muse's panel lists background items, or when Claude's
+    background-task exit dialog appears.
     """
     _name(name)
     record = manager._load(name)
@@ -1694,10 +1927,20 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         raise AgentDeliveryError(f"agent {name!r} has no recorded pane to restart in")
     if record.harness not in ("muse", "claude", "codex"):
         raise AgentDeliveryError(f"restart supports Muse, Claude, and Codex, not {record.harness!r}")
-    recorded = (
-        (None if record.native_session is None else record.native_session["value"])
-        or record.session_value or record.resume
-    )
+    # Before any input (#1603 agentctl-orphaned-harness): revive alone
+    # would refuse only after /exit. The recorded session is the one
+    # revive resumes, the launch spec included, so a running argv
+    # naming another id refuses here; a sole veto-only goal pin has no
+    # such session, and exiting first would strand it or let discovery
+    # choose another conversation.
+    _refuse_native_session_disagreement(record)
+    recorded = _recorded_revive_session(record)
+    selectors = _recorded_session_selectors(record)
+    if recorded is None and selectors:
+        raise AgentDeliveryError(
+            f"agent {name!r} has no recorded session revive can resume ("
+            + ", ".join(f"{field} is {held!r}" for field, held in selectors)
+            + "); refusing to restart it before its harness exits")
     derived: str | None = None
     foreground = getattr(manager.client, "foreground_session", None)
     if foreground is not None:
@@ -1712,6 +1955,19 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     session = recorded if recorded is not None else derived
     if session is None:
         raise AgentDeliveryError(f"no recorded or running session for {name!r}; refusing to restart without one")
+    # The launch plan itself, before the exit (#1603
+    # agentctl-orphaned-harness), as in the Rust edition: a running
+    # argv no selector records strands Claude or Codex in revive and
+    # leaves Muse discovery free to choose a neighbour. Its pinned
+    # conversation must be the running one, and that pin -- not a
+    # second discovery after the idle wait -- is what revive resumes.
+    planned = _policy(manager, record)
+    if planned.conversation != session:
+        raise AgentDeliveryError(
+            f"restart session {session!r} for {name!r} is not the conversation "
+            f"revive would resume ({planned.conversation!r}); refusing to restart "
+            "it on another one: record the running session with "
+            f"`agentctl bind-session {name} {session}`, then restart again")
     identity = record.custom_process_identity
     alive = identity is not None and manager.client.process_liveness(identity) == "alive"
     if not alive:
@@ -1735,6 +1991,17 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
                 f"{name!r} changed while waiting to exit: its record no longer "
                 f"names pane {pane} running {record.harness} under the captured "
                 "generation; nothing was restarted")
+        # The session proof is bound too (#1603
+        # agentctl-orphaned-harness): a selector rewritten, cleared or
+        # left goal-only while waiting must refuse before /exit, not in
+        # the revive afterwards.
+        _refuse_native_session_disagreement(current)
+        if ((_recorded_session_selectors(current) or recorded is not None)
+                and _recorded_revive_session(current) != session):
+            raise AgentDeliveryError(
+                f"{name!r} changed while waiting to exit: its record no longer "
+                f"names session {session!r} under the captured generation; "
+                "nothing was restarted")
 
     def idle() -> tuple[bool, str]:
         # Idle is the verified status `agentctl status` reports (#2838
@@ -1840,7 +2107,8 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         if not shelled:
             raise AgentDeliveryError(f"{name!r} did not exit to a bare shell; it was not restarted")
     old_pid = None if identity is None else identity.pid
-    result = manager.revive(name, expected_token=record.token, startup_timeout=startup_timeout)
+    result = manager.revive(name, expected_token=record.token, startup_timeout=startup_timeout,
+                            _planned_conversation=planned.conversation)
     new = manager._load(name)
     renamed = False
     try:

@@ -3171,13 +3171,22 @@ impl AgentRecord {
                 ))
             }
         };
-        if let Some(native) = self.native_session.as_ref() {
-            if &native.agent != agent || &native.value != value {
-                return Err(fail(
-                    "started agent reports a different native conversation than requested",
-                ));
-            }
-        } else {
+        // Every recorded selector binds, not the top field and the
+        // goal pin alone (#1603 agentctl-orphaned-harness): filling
+        // the top field over a resume-only, session-only or spec-only
+        // record would manufacture the disagreement a relaunch
+        // refuses, or silently choose the reported conversation.
+        if !self.differing_session_selectors(value).is_empty()
+            || self
+                .native_session
+                .as_ref()
+                .is_some_and(|native| &native.agent != agent)
+        {
+            return Err(fail(
+                "started agent reports a different native conversation than requested",
+            ));
+        }
+        if self.native_session.is_none() {
             self.native_session = Some(NativeSession::new(agent, value, "observed"));
         }
         self.capture_resolved_model();
@@ -10985,6 +10994,30 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             session,
         )?;
         if spec.is_some() || changed {
+            if spec.is_none() && record.native_session.is_none() {
+                // An unreadable replaced harness drops the stale spec
+                // below, but it may hold the only resumable copy of the
+                // conversation -- alone, or beside a veto-only goal pin
+                // (#1603 agentctl-orphaned-harness). Capture has already
+                // refused a disagreement, so keep that session on the
+                // record itself. The top field's vocabulary is
+                // observed/asserted, as for a caller-named session.
+                if let Some(native) = record.effective_native_session() {
+                    record.native_session = Some(NativeSession::new(
+                        &record.harness,
+                        &native.value,
+                        if native.source == "observed" {
+                            "observed"
+                        } else {
+                            "asserted"
+                        },
+                    ));
+                    record.session_agent = record
+                        .session_value
+                        .as_ref()
+                        .map(|_| record.harness.clone());
+                }
+            }
             // A replaced harness makes an older spec describe another program.
             record.launch_spec = spec;
         } else if session.is_some() {
@@ -11203,16 +11236,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         let id = launch_spec::resumed_session(&record.harness, &recorded, &argv[1..])
             .map_err(|_| refusal("the foreground argv is not the recorded argv resumed"))?;
-        let known = [
-            session,
-            record
-                .native_session
-                .as_ref()
-                .map(|native| native.value.as_str()),
-            record.session_value.as_deref(),
-            record.resume.as_deref(),
-        ];
-        if known.iter().flatten().any(|value| *value != id) {
+        // Every recorded selector binds (#1603
+        // agentctl-orphaned-harness): a hand-resumed pin is not the
+        // authorised new-conversation rebind.
+        if session.is_some_and(|value| value != id)
+            || !record.differing_session_selectors(&id).is_empty()
+        {
             return Err(refusal(
                 "the resumed session contradicts the recorded session",
             ));
@@ -11425,18 +11454,27 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 waiting.len()
             )));
         }
-        let previous_session = record
-            .native_session
-            .as_ref()
-            .map(|native| native.value.clone())
-            .or_else(|| record.session_value.clone());
-        if let Some(previous) = previous_session.as_deref() {
-            if previous != session {
-                let history = record
-                    .extra
-                    .entry("former_sessions".to_owned())
-                    .or_insert_with(|| json!([]));
-                if let Some(list) = history.as_array_mut() {
+        // Any selector may be the only copy of an old id -- a goal-only
+        // bind, a spec-only anchor -- and a disagreeing record's ids
+        // are all former sessions once this rebind moves it (#1603
+        // agentctl-orphaned-harness).
+        let selectors = record.recorded_session_selectors();
+        let previous_session = selectors.first().map(|(_, value)| (*value).to_owned());
+        let former: Vec<String> = selectors
+            .iter()
+            .map(|(_, value)| *value)
+            .filter(|value| *value != session)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if !former.is_empty() {
+            let history = record
+                .extra
+                .entry("former_sessions".to_owned())
+                .or_insert_with(|| json!([]));
+            if let Some(list) = history.as_array_mut() {
+                for previous in &former {
                     if !list.iter().any(|value| value.as_str() == Some(previous)) {
                         list.push(json!(previous));
                     }
@@ -11470,6 +11508,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // Validation requires a recorded resume to agree with the native session (#948).
         if record.resume.is_some() {
             record.resume = Some(session.to_owned());
+        }
+        // A recorded goal session follows too (#1603
+        // agentctl-orphaned-harness): `bind-session` wrote the old id
+        // there, and decoding a v3 row synthesizes it from the old
+        // native session, so leaving it made this authorised rebind
+        // refuse its own restart and kept the live typing pin and the
+        // goal query on the old conversation. A record with none
+        // gains no asserted binding from a rebind.
+        if record.goal_session_id.is_some() {
+            record.goal_session_id = Some(session.to_owned());
         }
         if reported {
             record.session_agent = Some(record.harness.clone());
@@ -11705,14 +11753,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 )));
             }
         }
-        promoted.session_agent = info.session_agent.clone();
-        promoted.session_value = info.session_value.clone();
         promoted.terminal_id = info.terminal_id.clone();
         promoted.harness_identity = Some(identity.clone());
         promoted.anchor_rule = Some(ANCHOR_RULE);
         // A harness that names its conversation only by the files it holds
         // (Muse, Codex) gets it recorded here too, from the process just
-        // pinned, as at start and adopt (#1934).
+        // pinned, as at start and adopt (#1934). Before the pane's report
+        // replaces the flat fields (#1603 agentctl-orphaned-harness): a
+        // pane reporting none must not erase a session-only record's one
+        // selector and then let a held session take its place.
         if promoted.native_session.is_none() {
             if let Some(warning) = revive::capture_held_session(&mut promoted) {
                 eprintln!("agentctl: warning: {warning}");
@@ -11720,6 +11769,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             if let Some(warning) = self.guard_duplicate_capture(&mut promoted) {
                 eprintln!("agentctl: warning: {warning}");
             }
+        }
+        if info.session_value.is_some() {
+            // A report naming none learns nothing: it must not clear a
+            // sole observed selector.
+            promoted.session_agent = info.session_agent.clone();
+            promoted.session_value = info.session_value.clone();
         }
         promoted.lifecycle = "running".to_owned();
         promoted.error = None;
@@ -13007,7 +13062,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         ))
     }
 
-    /// Whether `other` binds the named native session.
+    /// Whether `other` binds the named native session, in any form the
+    /// record carries: the launch spec's conversation binds too (#1603
+    /// agentctl-orphaned-harness), under the record's harness.
     fn record_binds_session(other: &AgentRecord, session_agent: &str, session_value: &str) -> bool {
         (other.session_agent.as_deref().unwrap_or(&other.harness) == session_agent
             && (other.session_value.as_deref() == Some(session_value)
@@ -13016,6 +13073,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             || other.native_session.as_ref().is_some_and(|native| {
                 native.agent == session_agent && native.value == session_value
             })
+            || (other.harness == session_agent
+                && other.launch_spec_session() == Some(session_value))
     }
 
     /// A live or pending-claim record binding the session, if any: the
@@ -14912,19 +14971,33 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             _ => None,
         };
         if let Some(owner) = owner {
+            // Capture wrote the reported session to the top field, and
+            // a requested one may also sit in a resume or the launch
+            // spec (#1603 agentctl-orphaned-harness): every form
+            // binds, so clearing the routing fields alone would leave
+            // the failed record owning another seat's conversation.
+            // Routing goes with it, so a pane that would not close
+            // stays stoppable by its pane.
+            let conflicting = (
+                record
+                    .session_agent
+                    .clone()
+                    .expect("an owner was found for a reported session"),
+                record
+                    .session_value
+                    .clone()
+                    .expect("an owner was found for a reported session"),
+            );
+            record.clear_session_selectors_naming(&conflicting.0, &conflicting.1);
             let pane = record.pane_id.as_deref().expect("launched pane");
             match self.client.close_pane(pane) {
                 Ok(()) => {
-                    record.session_agent = None;
-                    record.session_value = None;
                     return Err(fail(format!(
                         "native session is already registered as {:?}; closed the conflicting new pane",
                         owner.name
                     )));
                 }
                 Err(error) => {
-                    record.session_agent = None;
-                    record.session_value = None;
                     return Err(fail(format!(
                         "native session is already registered as {:?}; could not close the conflicting new pane: {error}",
                         owner.name
@@ -17855,6 +17928,12 @@ its drain would also type, so it was not queued",
     pub fn restart_with_resume(&self, agent_name: &str) -> Result<String> {
         let _lock = self.lock(agent_name)?;
         let record = self.load(agent_name)?;
+        // This path plans no revive and reads the flat fields before
+        // the launch spec, the opposite order from revive, so a
+        // record naming two conversations refuses here too, before
+        // anything is ended (#1603 agentctl-orphaned-harness). No
+        // fresh-revive exemption: this restart resumes a recorded id.
+        revive::refuse_recorded_session_disagreement(&record, "restart")?;
         // A same-pane relaunch cannot re-apply a recorded launch environment: the tab's
         // environment died with its original shell, and typing the values would put them
         // in scrollback (#1139, #1412). Refuse before anything is ended, naming the
@@ -17900,6 +17979,22 @@ its drain would also type, so it was not queued",
             // A session anchor recorded only in the launch spec (or the
             // top-level field bind-session wrote) still resumes (#948).
             .or_else(|| record.effective_native_session().map(|native| native.value));
+        // A new session only when none is recorded (#1603
+        // agentctl-orphaned-harness): a sole goal pin is veto-only, so
+        // it is not resumed here, but starting a new conversation
+        // under it would leave the pin naming the old one.
+        if session.is_none() && !record.recorded_session_selectors().is_empty() {
+            return Err(fail(format!(
+                "agent {agent_name} names a conversation only in {} and no session this \
+                 restart can resume; refusing to restart it on a new one",
+                record
+                    .recorded_session_selectors()
+                    .iter()
+                    .map(|(field, value)| format!("{field} {value:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
         let adapter = crate::harness::adapter(&record.harness).ok_or_else(|| {
             fail(format!(
                 "agent {agent_name}: no launch adapter for harness {:?}",
@@ -19781,6 +19876,17 @@ its drain would also type, so it was not queued",
         let response =
             crate::worker_repair::recreate_window(std::path::Path::new(&home), agent_name)
                 .map_err(fail)?;
+        self.sync_turn_runner_record(&mut record, &response)?;
+        Ok(response)
+    }
+
+    /// Sync one turn-runner worker's row into its record, when the
+    /// worker reported one. The worker is authoritative for the
+    /// conversation (#1603 agentctl-orphaned-harness): a reset or
+    /// repair naming another session, or none, clears every selector
+    /// of the old one -- the goal pin, a resume and the launch spec's
+    /// session included -- and invents no pin for the observed one.
+    fn sync_turn_runner_record(&self, record: &mut AgentRecord, response: &Value) -> Result<()> {
         if let Some(row) = response.get("record").filter(|row| row.is_object()) {
             record.mode = if row.get("mode").and_then(Value::as_str) == Some("tui") {
                 "interactive".to_owned()
@@ -19803,13 +19909,14 @@ its drain would also type, so it was not queued",
             record.native_session = session
                 .as_ref()
                 .map(|value| NativeSession::new(&record.harness, value, "observed"));
+            record.clear_session_selectors_differing_from(session.as_deref());
             record.pane_id = row
                 .get("presentation_pane")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            self.save(&record)?;
+            self.save(record)?;
         }
-        Ok(response)
+        Ok(())
     }
 
     /// Reset one idle headless turn-runner worker under the lifecycle lock.
@@ -19830,34 +19937,7 @@ its drain would also type, so it was not queued",
             .ok_or_else(|| fail("turn-runner session has no runtime directory"))?;
         let response = crate::worker_reset::reset_agent(std::path::Path::new(&home), agent_name)
             .map_err(fail)?;
-        if let Some(row) = response.get("record").filter(|row| row.is_object()) {
-            record.mode = if row.get("mode").and_then(Value::as_str) == Some("tui") {
-                "interactive".to_owned()
-            } else {
-                "headless".to_owned()
-            };
-            if let Some(backend) = row.get("backend").and_then(Value::as_str) {
-                record.backend = backend.to_owned();
-            }
-            let session = row
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if let Some(value) = &session {
-                if value.is_empty() || value.contains('\0') {
-                    return Err(fail("worker reported an invalid native session identity"));
-                }
-            }
-            record.session_value.clone_from(&session);
-            record.native_session = session
-                .as_ref()
-                .map(|value| NativeSession::new(&record.harness, value, "observed"));
-            record.pane_id = row
-                .get("presentation_pane")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            self.save(&record)?;
-        }
+        self.sync_turn_runner_record(&mut record, &response)?;
         Ok(response)
     }
 
@@ -20681,13 +20761,13 @@ its drain would also type, so it was not queued",
         agent_name: &str,
         session_id: &str,
     ) -> Result<bool> {
+        // No selector at all (#1603 agentctl-orphaned-harness): a
+        // spec-only session already names the conversation, so there
+        // is nothing to bind rather than a refusal to retry.
         let names_none = |record: &AgentRecord| {
             record.harness == "claude"
                 && record.lifecycle == "running"
-                && record.native_session.is_none()
-                && record.session_value.is_none()
-                && record.goal_session_id.is_none()
-                && record.resume.is_none()
+                && record.recorded_session_selectors().is_empty()
         };
         if !names_none(&self.load(agent_name)?) {
             return Ok(false);
@@ -20739,23 +20819,16 @@ its drain would also type, so it was not queued",
             }
             Err(error) => return Err(error),
         };
-        let recovery_session = record
-            .native_session
-            .as_ref()
-            .map(|native| native.value.clone());
-        for existing in [
-            &record.goal_session_id,
-            &record.session_value,
-            &info.as_ref().and_then(|info| info.session_value.clone()),
-            &record.resume,
-            &recovery_session,
-        ]
-        .into_iter()
-        .flatten()
+        // Every recorded selector is already bound, the launch spec's
+        // included (#1603 agentctl-orphaned-harness): binding a second
+        // id over one would manufacture the disagreement revive refuses.
+        if !record.differing_session_selectors(session_id).is_empty()
+            || info
+                .as_ref()
+                .and_then(|info| info.session_value.as_deref())
+                .is_some_and(|reported| reported != session_id)
         {
-            if existing != session_id {
-                return Err(fail("refusing to replace an already bound native session"));
-            }
+            return Err(fail("refusing to replace an already bound native session"));
         }
         // A live or pending-claim owner refuses absolutely (#928): two
         // live seats must never record one conversation. An archived
@@ -20824,11 +20897,11 @@ its drain would also type, so it was not queued",
                 // session being cleared; migrate it to flat schema 1
                 // through the canonical writer first.
                 owner.migrate_nested_to_flat();
-                owner.session_value = None;
-                owner.session_agent = None;
-                owner.goal_session_id = None;
-                owner.resume = None;
-                owner.native_session = None;
+                // Every form binds (#1603 agentctl-orphaned-harness), so
+                // leaving the transferred session in any of them would
+                // keep it doubly owned. A different selector, or another
+                // provider's same id, is not this transfer's to erase.
+                owner.clear_session_selectors_naming(&record.harness, session_id);
                 agent::atomic_json(&path, &owner.document()?)?;
                 transferred_from.push(json!({
                     "name": owner.name,
@@ -23664,6 +23737,7 @@ pub(crate) mod tests {
                     fresh_presentations: AtomicBool::new(false),
                     dead_panes: Mutex::new(BTreeSet::new()),
                     stale_reported_panes: Mutex::new(BTreeSet::new()),
+                    session_only_panes: Mutex::new(BTreeMap::new()),
                     sessionless_panes: Mutex::new(BTreeSet::new()),
                     liveness_unknown: AtomicBool::new(false),
                     custom_processes: Mutex::new(BTreeMap::new()),
@@ -24222,6 +24296,8 @@ pub(crate) mod tests {
         fresh_presentations: AtomicBool,
         dead_panes: Mutex<BTreeSet<String>>,
         stale_reported_panes: Mutex<BTreeSet<String>>,
+        /// Panes reporting only a session identity, with no agent kind.
+        session_only_panes: Mutex<BTreeMap<String, (String, String)>>,
         /// Panes Herdr reports no `agent_session` for, whatever their
         /// foreground argv resumes.
         sessionless_panes: Mutex<BTreeSet<String>>,
@@ -24816,6 +24892,7 @@ pub(crate) mod tests {
             let changed_after_save = changed_after_save || owned_changed_after_save;
             let dead = self.dead_panes.lock().unwrap().contains(pane);
             let stale_report = self.stale_reported_panes.lock().unwrap().contains(pane);
+            let session_only = self.session_only_panes.lock().unwrap().get(pane).cloned();
             let report_session = !self.sessionless_panes.lock().unwrap().contains(pane)
                 && (stale_report
                     || (!dead
@@ -24831,14 +24908,18 @@ pub(crate) mod tests {
                         .then(|| pair[1].clone())
                 })
             });
-            let reported_agent = if report_session {
+            let reported_agent = if let Some((agent, _)) = &session_only {
+                Some(agent.clone())
+            } else if report_session {
                 session_override
                     .as_ref()
                     .map_or_else(|| Some(kind.to_owned()), |(agent, _)| agent.clone())
             } else {
                 None
             };
-            let reported_value = if !report_session {
+            let reported_value = if let Some((_, value)) = &session_only {
+                Some(value.clone())
+            } else if !report_session {
                 None
             } else if changed_after_save {
                 Some("replacement-thread".to_owned())
@@ -24876,7 +24957,8 @@ pub(crate) mod tests {
                 } else {
                     self.root.display().to_string()
                 },
-                agent: (!self.no_agent_kind.load(Ordering::Relaxed)
+                agent: (session_only.is_none()
+                    && !self.no_agent_kind.load(Ordering::Relaxed)
                     && (stale_report || (self.started.load(Ordering::Relaxed) && !dead)))
                     .then(|| kind.to_owned()),
                 status: self
@@ -31437,39 +31519,61 @@ fi
 
     #[test]
     fn conflicting_started_pane_remains_stoppable_if_initial_close_fails() {
-        let fixture = Fixture::new();
-        fixture.start(None);
-        let holder_path = fixture.root.join("registry/agents/worker/agent.json");
-        let mut holder = agent::read_private_json(&holder_path).unwrap();
-        holder["adapter"] = json!("turn-runner");
-        holder["mode"] = json!("headless");
-        holder["backend"] = json!("tmux");
-        holder["runtime_home"] = json!(fixture.root.join("runtime"));
-        holder["pane_id"] = json!("headless-pane");
-        agent::atomic_json(&holder_path, &holder).unwrap();
-        fixture.client.panes.lock().unwrap().clear();
-        fixture.client.fail_close.store(true, Ordering::Relaxed);
-        let error = fixture
-            .manager()
-            .start(
-                "second",
-                &fixture.root,
-                StartOptions {
-                    workspace_id: Some("workspace".to_owned()),
-                    harness_args: vec!["--yolo".to_owned()],
-                    ..StartOptions::default()
-                },
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("could not close"), "{error}");
-        let failed = fixture.manager().load("second").unwrap();
-        assert_eq!(failed.lifecycle, "launch_failed");
-        assert!(failed.session_agent.is_none() && failed.session_value.is_none());
-        fixture.client.fail_close.store(false, Ordering::Relaxed);
-        assert_eq!(
-            fixture.manager().stop("second").unwrap()["pane_closed"],
-            true
-        );
+        // #1603 agentctl-orphaned-harness: capture wrote the reported
+        // session to the top field before the owner check, so clearing
+        // the routing fields alone left the failed record binding
+        // another seat's conversation, whether its pane closed or not.
+        for fail_close in [false, true] {
+            let fixture = Fixture::new();
+            fixture.start(None);
+            let holder_path = fixture.root.join("registry/agents/worker/agent.json");
+            let mut holder = agent::read_private_json(&holder_path).unwrap();
+            holder["adapter"] = json!("turn-runner");
+            holder["mode"] = json!("headless");
+            holder["backend"] = json!("tmux");
+            holder["runtime_home"] = json!(fixture.root.join("runtime"));
+            holder["pane_id"] = json!("headless-pane");
+            agent::atomic_json(&holder_path, &holder).unwrap();
+            fixture.client.panes.lock().unwrap().clear();
+            fixture
+                .client
+                .fail_close
+                .store(fail_close, Ordering::Relaxed);
+            let error = fixture
+                .manager()
+                .start(
+                    "second",
+                    &fixture.root,
+                    StartOptions {
+                        workspace_id: Some("workspace".to_owned()),
+                        harness_args: vec!["--yolo".to_owned()],
+                        ..StartOptions::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(if fail_close {
+                    "could not close"
+                } else {
+                    "closed the conflicting new pane"
+                }),
+                "fail_close={fail_close}: {error}"
+            );
+            let failed = fixture.manager().load("second").unwrap();
+            assert_eq!(failed.lifecycle, "launch_failed", "fail_close={fail_close}");
+            assert!(
+                failed.recorded_session_selectors().is_empty(),
+                "fail_close={fail_close}: {:?}",
+                failed.recorded_session_selectors()
+            );
+            if fail_close {
+                fixture.client.fail_close.store(false, Ordering::Relaxed);
+                assert_eq!(
+                    fixture.manager().stop("second").unwrap()["pane_closed"],
+                    true
+                );
+            }
+        }
     }
 
     #[test]

@@ -3913,6 +3913,9 @@ fn revive_all_snapshots_tokens_and_continues_independent_blocked_records() {
     peer.native_session = None;
     peer.session_agent = None;
     peer.session_value = None;
+    // The clone's spec named the worker's session, which now binds
+    // (#1603 agentctl-orphaned-harness); this peer names none.
+    peer.clear_launch_spec_session();
     peer.harness_identity = None;
     peer.anchor_rule = None;
     peer.pane_id = Some("unknown-pane".to_owned());
@@ -5065,6 +5068,1445 @@ fn revive_refuses_a_session_recorded_for_an_archived_codex_peer() {
 }
 
 #[test]
+fn revive_duplicate_refusal_distinguishes_a_recorded_spec_session_from_a_discovered_one() {
+    // #1603 agentctl-orphaned-harness: `observed` is provenance, not
+    // evidence that revive discovered the session. A launch spec may
+    // record an observed session, so the duplicate refusal must use
+    // whether the record names it, while a session found on disk for
+    // a record naming none stays discovered.
+    let (fixture, mut old) = recoverable("claude", false);
+    let recorded = old.effective_native_session().unwrap().value;
+    no_sessions(&mut old);
+    set_spec_session_source(&mut old, &recorded, "observed");
+    fixture.manager().save(&old).unwrap();
+    let mut peer = old.clone();
+    peer.name = "peer-seat".to_owned();
+    peer.token = "peer-token".to_owned();
+    peer.lifecycle = "stopped".to_owned();
+    plant_archived(&fixture, &peer);
+    let refused = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("already registered as \"peer-seat\"; it was recorded for \"worker\""),
+        "{refused}"
+    );
+    assert!(!refused.contains("discovered"), "{refused}");
+
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    fixture.manager().save(&old).unwrap();
+    let (store, _store_guard) = pretend_muse_store(&fixture);
+    let discovered = "44444444-4444-4444-8444-444444444444";
+    fake_muse_journal(&store, discovered, &fixture.root);
+    let elsewhere = fixture.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let mut peer = old.clone();
+    peer.name = "peer-seat".to_owned();
+    peer.token = "peer-token".to_owned();
+    peer.lifecycle = "stopped".to_owned();
+    peer.cwd = elsewhere.to_string_lossy().into_owned();
+    peer.native_session = Some(NativeSession::new("muse", discovered, "observed"));
+    plant_archived(&fixture, &peer);
+    let refused = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains(
+            "already registered as \"peer-seat\"; it was discovered, not recorded for \"worker\""
+        ),
+        "{refused}"
+    );
+}
+
+/// Name `session` only in `record`'s launch spec, building a valid spec
+/// when the fixture record has none (#1603 agentctl-orphaned-harness).
+fn set_spec_session(record: &mut AgentRecord, session: &str) {
+    set_spec_session_source(record, session, "caller");
+}
+
+fn set_spec_session_source(record: &mut AgentRecord, session: &str, source: &str) {
+    if let Some(spec) = record.launch_spec.as_mut() {
+        spec["native_session"] = json!({
+            "agent": record.harness, "value": session, "source": source
+        });
+        return;
+    }
+    let spec = crate::subagents::launch_spec::build(crate::subagents::launch_spec::SpecFields {
+        source: "adopt",
+        captured_at: 1.0,
+        harness: &record.harness,
+        executable: None,
+        argv: &[],
+        cwd: &record.cwd,
+        profile: record.profile.as_deref(),
+        environment_names: &record.environment_names,
+        slot: record.slot.as_deref(),
+        slot_project: record.slot_project.as_deref(),
+        slot_isolation: record.slot_isolation.as_deref(),
+        workspace_label: None,
+        native_session: Some((session, source)),
+    })
+    .unwrap();
+    record.launch_spec = Some(spec);
+}
+
+/// The #1603 agentctl-orphaned-harness shape: the top-level session and the launch spec's name
+/// different conversations, with `session_value` aligned with the top
+/// field so the record still loads.
+fn disagreeing(record: &mut AgentRecord, top: &str, spec: &str) {
+    record.native_session = Some(NativeSession::new(&record.harness.clone(), top, "asserted"));
+    record.session_agent = Some(record.harness.clone());
+    record.session_value = Some(top.to_owned());
+    record.resume = None;
+    record.goal_session_id = None;
+    set_spec_session(record, spec);
+}
+
+#[test]
+fn revive_refuses_disagreeing_session_fields_naming_both_ids() {
+    // #1603 agentctl-orphaned-harness: neither direction may be chosen silently. Revive proper
+    // preferred the spec, other readers the top field, so one shape
+    // revived the correct conversation by luck and the reverse shape
+    // the wrong one.
+    for (top, spec) in [("top-wrong", "spec-correct"), ("top-correct", "spec-wrong")] {
+        let (fixture, mut old) = recoverable("claude", false);
+        disagreeing(&mut old, top, spec);
+        fixture.manager().save(&old).unwrap();
+        let plan = fixture
+            .manager()
+            .revive("worker", true, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "blocked", "{plan}");
+        let reason = plan["reason"].as_str().unwrap();
+        assert!(reason.contains(top) && reason.contains(spec), "{reason}");
+        let refused = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(top) && refused.contains(spec), "{refused}");
+        assert!(
+            !journal_path(&fixture, &old).exists(),
+            "a refused plan left a revive journal"
+        );
+        assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+    }
+}
+
+/// Clear every recorded session form, so a test names exactly the
+/// forms it means to (#1603 agentctl-orphaned-harness).
+fn no_sessions(record: &mut AgentRecord) {
+    record.native_session = None;
+    record.session_agent = None;
+    record.session_value = None;
+    record.resume = None;
+    record.goal_session_id = None;
+    record.clear_launch_spec_session();
+}
+
+#[test]
+fn revive_refuses_a_top_absent_session_the_launch_spec_contradicts() {
+    // #1603 agentctl-orphaned-harness: with no top-level native
+    // session, revive took the spec's id over every other form the
+    // record names, silently. Each form alone must refuse, naming
+    // the field and both ids; so must two forms with no spec session
+    // at all, and a three-way disagreement names all three.
+    for (field, value) in [
+        ("session_value", "session-a"),
+        ("resume", "resume-a"),
+        ("goal_session_id", "goal-a"),
+    ] {
+        let (fixture, mut old) = recoverable("claude", false);
+        no_sessions(&mut old);
+        match field {
+            "session_value" => {
+                old.session_agent = Some(old.harness.clone());
+                old.session_value = Some(value.to_owned());
+            }
+            "resume" => old.resume = Some(value.to_owned()),
+            _ => old.goal_session_id = Some(value.to_owned()),
+        }
+        set_spec_session(&mut old, "spec-b");
+        fixture.manager().save(&old).unwrap();
+        let plan = fixture
+            .manager()
+            .revive("worker", true, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "blocked", "{field}: {plan}");
+        let reason = plan["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(field) && reason.contains(value) && reason.contains("spec-b"),
+            "{field}: {reason}"
+        );
+        let refused = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(value) && refused.contains("spec-b"),
+            "{field}: {refused}"
+        );
+        assert!(
+            !journal_path(&fixture, &old).exists(),
+            "{field}: a refused plan left a revive journal"
+        );
+        assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+    }
+    for spec in [None, Some("spec-b")] {
+        let (fixture, mut old) = recoverable("claude", false);
+        no_sessions(&mut old);
+        old.session_agent = Some(old.harness.clone());
+        old.session_value = Some("session-a".to_owned());
+        old.resume = Some("resume-c".to_owned());
+        if let Some(spec) = spec {
+            set_spec_session(&mut old, spec);
+        }
+        fixture.manager().save(&old).unwrap();
+        let refused = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        for id in ["session-a", "resume-c"].into_iter().chain(spec) {
+            assert!(refused.contains(id), "spec={spec:?}: {refused}");
+        }
+        assert!(!journal_path(&fixture, &old).exists(), "spec={spec:?}");
+    }
+}
+
+#[test]
+fn restart_refuses_a_top_absent_disagreement_before_exit() {
+    // #1603 agentctl-orphaned-harness: restart read the spec's id as
+    // the recorded one and its revive preflight saw no top-level
+    // field to contradict it, so it exited the harness and revived
+    // the spec's conversation over `session_value`. The plain path
+    // and the profile refresh, which rebuilds the spec around that
+    // same id before planning, must both refuse first.
+    let (fixture, mut old) = live_muse_worker();
+    no_sessions(&mut old);
+    old.session_agent = Some("muse".to_owned());
+    old.session_value = Some("session-a".to_owned());
+    set_spec_session(&mut old, "spec-b");
+    fixture.manager().save(&old).unwrap();
+    let refused = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("session-a") && refused.contains("spec-b"),
+        "{refused}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not touch the harness"
+    );
+    assert!(
+        !fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", old.token))
+            .exists(),
+        "a refused restart left a restart journal"
+    );
+    assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+
+    let (fixture, mut old, _path) = profile_fixture();
+    no_sessions(&mut old);
+    old.session_agent = Some("claude".to_owned());
+    old.session_value = Some("session-a".to_owned());
+    set_spec_session(&mut old, "spec-b");
+    fixture.manager().save(&old).unwrap();
+    let refused = fixture
+        .manager()
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(30),
+            TIMEOUT,
+            false,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("session-a") && refused.contains("spec-b"),
+        "a profile refresh laundered the disagreement: {refused}"
+    );
+    assert_eq!(fixture.manager().load("worker").unwrap(), old);
+}
+
+#[test]
+fn restart_with_resume_refuses_a_top_absent_disagreement_before_ending_anything() {
+    // #1603 agentctl-orphaned-harness: the same-pane recovery
+    // restart plans no revive and preferred `session_value`, the
+    // opposite id from revive's spec, so it needs the refusal of
+    // its own, before it ends the harness.
+    let (fixture, mut old) = recoverable("claude", false);
+    no_sessions(&mut old);
+    old.session_agent = Some("claude".to_owned());
+    old.session_value = Some("session-a".to_owned());
+    set_spec_session(&mut old, "spec-b");
+    fixture.manager().save(&old).unwrap();
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    assert!(
+        old.harness_anchor().is_some(),
+        "the fixture must reach the relaunch this refuses"
+    );
+    let refused = fixture
+        .manager()
+        .restart_with_resume("worker")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("session-a") && refused.contains("spec-b"),
+        "{refused}"
+    );
+    assert!(
+        fixture.client.ended.lock().unwrap().is_empty(),
+        "a refused same-pane restart must not end the harness"
+    );
+    assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+}
+
+/// A live Muse worker whose `sess-old` conversation `bind-session`
+/// asserted (so `goal_session_id` names it too), whose pane now runs
+/// the recorded argv resumed on `sess-new` (#1603
+/// agentctl-orphaned-harness).
+fn bound_muse_resumed_elsewhere() -> Fixture {
+    let (fixture, old) = recoverable("muse", false);
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .bind_session("worker", "sess-old", None)
+        .unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    assert_eq!(record.goal_session_id.as_deref(), Some("sess-old"));
+    fixture
+        .client
+        .custom_processes
+        .lock()
+        .unwrap()
+        .remove(&pane);
+    let mut fresh = vec!["/usr/local/bin/muse".to_owned()];
+    fresh.extend(record.arguments.iter().cloned());
+    fresh.extend(["resume".to_owned(), "sess-new".to_owned()]);
+    fixture
+        .client
+        .command_lines
+        .lock()
+        .unwrap()
+        .insert(300, fresh);
+    fixture
+}
+
+/// The authorised new-conversation rebind of
+/// [`bound_muse_resumed_elsewhere`], with the process it pinned live
+/// in the pane as the fake's custom process.
+fn rebind_to_sess_new(fixture: &Fixture) -> AgentRecord {
+    fixture
+        .manager()
+        .anchor_new_conversation("worker", "sess-new", PendingChoice::Refuse)
+        .unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    fixture.client.custom_processes.lock().unwrap().insert(
+        record.pane_id.clone().unwrap(),
+        record.custom_process_identity.clone().unwrap(),
+    );
+    record
+}
+
+#[test]
+fn an_authorised_rebind_of_a_bound_session_restarts() {
+    // #1603 agentctl-orphaned-harness: `bind-session` wrote the old
+    // id into `goal_session_id` too, and the new-conversation rebind
+    // left it there, so the disagreement refusal made an authorised
+    // rebind unrestartable. The rebind is the
+    // operator's word on the current conversation, so a recorded
+    // goal session follows it, as a recorded resume already did.
+    let fixture = bound_muse_resumed_elsewhere();
+    let record = rebind_to_sess_new(&fixture);
+    assert_eq!(record.goal_session_id.as_deref(), Some("sess-new"));
+    assert_eq!(record.session_disagreement(), None);
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["session"], "sess-new", "{result}");
+}
+
+#[test]
+fn a_stale_goal_session_refuses_until_the_rebind_is_repeated() {
+    // #1603 agentctl-orphaned-harness, the stale-record decision: a
+    // record an earlier build rebound without moving
+    // `goal_session_id` is not healed by choosing the other fields
+    // over it. That shape is also a genuine disagreement -- an
+    // operator-bound goal session against primaries nothing proves
+    // authorised -- and `goal_session_id` is the live typing pin as
+    // well as a binding, so it keeps its veto. Repeating the
+    // authorised rebind is the live repair, as it is for a queue
+    // binding an earlier rebind left behind (#1020).
+    let fixture = bound_muse_resumed_elsewhere();
+    let mut record = rebind_to_sess_new(&fixture);
+    record.goal_session_id = Some("sess-old".to_owned());
+    fixture.manager().save(&record).unwrap();
+    let refused = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("goal_session_id")
+            && refused.contains("sess-old")
+            && refused.contains("sess-new"),
+        "{refused}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not touch the harness"
+    );
+    let repaired = rebind_to_sess_new(&fixture);
+    assert_eq!(repaired.goal_session_id.as_deref(), Some("sess-new"));
+    assert_eq!(repaired.session_disagreement(), None);
+}
+
+#[test]
+fn automatic_capture_never_writes_over_any_recorded_selector() {
+    // #1603 agentctl-orphaned-harness: a record naming its
+    // conversation in any one form alone -- a spec-only anchor, a
+    // resume-only or goal-only older record, the flat observed field,
+    // or the top field -- is never given a different native session
+    // by the pane's report or by the files its process holds. The
+    // recorded id itself still captures.
+    let (fixture, mut base) = recoverable("muse", false);
+    no_sessions(&mut base);
+    let mut info = fixture
+        .client
+        .pane_info(base.pane_id.as_ref().unwrap())
+        .unwrap();
+    info.session_agent = Some("muse".to_owned());
+    info.session_value = Some("sess-new".to_owned());
+    let id = "33333333-3333-4333-8333-333333333333";
+    let pid = base.custom_process_identity.as_ref().unwrap().pid;
+    let lock = fake_muse_session_as(&fixture, id, pid);
+    let _held = pretend_held(vec![lock]);
+    for field in [
+        "native_session",
+        "session_value",
+        "resume",
+        "goal_session_id",
+        "launch_spec.native_session",
+    ] {
+        let mut record = base.clone();
+        let name = |record: &mut AgentRecord, value: &str| match field {
+            "native_session" => {
+                record.native_session = Some(NativeSession::new("muse", value, "asserted"))
+            }
+            "session_value" => {
+                record.session_agent = Some("muse".to_owned());
+                record.session_value = Some(value.to_owned());
+            }
+            "resume" => record.resume = Some(value.to_owned()),
+            "goal_session_id" => record.goal_session_id = Some(value.to_owned()),
+            _ => set_spec_session(record, value),
+        };
+        name(&mut record, "sess-old");
+        assert!(
+            record.capture_native_session(&info).is_err(),
+            "{field}: a pane report was recorded over it"
+        );
+        assert_eq!(
+            crate::subagents::revive::capture_held_session(&mut record),
+            None
+        );
+        assert_eq!(
+            record
+                .native_session
+                .as_ref()
+                .map(|native| native.value.as_str()),
+            (field == "native_session").then_some("sess-old"),
+            "{field}: a held session was recorded over it"
+        );
+        // The recorded id itself is no contradiction.
+        no_sessions(&mut record);
+        name(&mut record, id);
+        assert_eq!(
+            crate::subagents::revive::capture_held_session(&mut record),
+            None
+        );
+        assert_eq!(record.native_session.as_ref().unwrap().value, id, "{field}");
+    }
+}
+
+#[test]
+fn a_goal_only_record_is_neither_auto_freshed_nor_restarted_new() {
+    // #1603 agentctl-orphaned-harness: `goal_session_id` is veto-only,
+    // so a record naming nothing else has no session a revive may
+    // discover or invent and no session a same-pane restart may
+    // resume. Neither path may clear the pin by choosing another
+    // conversation; only an explicit fresh mark may.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    old.launch_spec = None;
+    old.goal_session_id = Some("sess-old".to_owned());
+    fixture.manager().save(&old).unwrap();
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"].as_str().unwrap().contains("goal_session_id"),
+        "{plan}"
+    );
+    assert!(!journal_path(&fixture, &old).exists());
+
+    let (fixture, mut old) = recoverable("claude", false);
+    no_sessions(&mut old);
+    old.goal_session_id = Some("sess-old".to_owned());
+    fixture.manager().save(&old).unwrap();
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    let refused = fixture
+        .manager()
+        .restart_with_resume("worker")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("goal_session_id"), "{refused}");
+    assert!(
+        fixture.client.ended.lock().unwrap().is_empty(),
+        "a refused same-pane restart must not end the harness"
+    );
+}
+
+#[test]
+fn a_goal_only_record_does_not_revive_a_discovered_session() {
+    // #1603 agentctl-orphaned-harness: a sole goal pin disagrees with
+    // nothing on the record, so the disagreement refusal cannot see
+    // it. The one session discovery finds for the cwd is still not
+    // the pinned conversation, and the plan must refuse it rather
+    // than clear the pin by reviving it.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    old.goal_session_id = Some("sess-old".to_owned());
+    fixture.manager().save(&old).unwrap();
+    let (store, _store_guard) = pretend_muse_store(&fixture);
+    let discovered = "44444444-4444-4444-8444-444444444444";
+    fake_muse_journal(&store, discovered, &fixture.root);
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    let reason = plan["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("goal_session_id")
+            && reason.contains("sess-old")
+            && reason.contains(discovered),
+        "{reason}"
+    );
+    assert!(!journal_path(&fixture, &old).exists());
+    assert_eq!(fixture.manager().load("worker").unwrap(), old);
+}
+
+#[test]
+fn a_goal_only_revive_keeps_its_planned_session_when_a_neighbour_appears() {
+    // #1603 agentctl-orphaned-harness: the plan already pinned the
+    // one discovery agreeing with the goal, but candidate checking
+    // discovered the cwd again. A neighbour appearing at launch made
+    // that several and stranded the journal; the candidate is the pin.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    let goal = "44444444-4444-4444-8444-444444444444";
+    old.goal_session_id = Some(goal.to_owned());
+    fixture.manager().save(&old).unwrap();
+    let (store, _store_guard) = pretend_muse_store(&fixture);
+    fake_muse_journal(&store, goal, &fixture.root);
+    let neighbour = "55555555-5555-4555-8555-555555555555";
+    let neighbour_store = store.clone();
+    let neighbour_root = fixture.root.clone();
+    let candidate = fixture
+        .root
+        .join("registry/.revives")
+        .join(&old.token)
+        .join("new/agent.json");
+    *fixture.client.on_read.lock().unwrap() = Some(Box::new(move || {
+        if candidate.exists() {
+            fake_muse_journal(&neighbour_store, neighbour, &neighbour_root);
+        }
+    }));
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert!(
+        store
+            .join("sessions/2026/11/06")
+            .join(neighbour)
+            .join("session.jsonl")
+            .exists(),
+        "the launch hook never added the neighbour"
+    );
+    assert_eq!(result["revived"], true, "{result}");
+    let revived = fixture.manager().load("worker").unwrap();
+    assert_eq!(revived.resume.as_deref(), Some(goal));
+    assert_eq!(revived.native_session.unwrap().value, goal);
+}
+
+#[test]
+fn restart_refuses_before_exit_when_revive_would_choose_another_session() {
+    // #1603 agentctl-orphaned-harness: the running argv names a
+    // conversation no selector records, and the revive preflight
+    // would auto-fresh a Muse record with no spec. Restart must
+    // compare that plan with the running session before the exit,
+    // not exit one conversation and revive another.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    old.launch_spec = None;
+    fixture.manager().save(&old).unwrap();
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+    let pid = old.custom_process_identity.as_ref().unwrap().pid;
+    fixture.client.command_lines.lock().unwrap().insert(
+        pid,
+        vec![
+            "/usr/local/bin/muse".to_owned(),
+            "--approval-mode=never".to_owned(),
+            "resume".to_owned(),
+            "sess-running".to_owned(),
+        ],
+    );
+    let refused = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("sess-running"), "{refused}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not touch the harness"
+    );
+    assert_eq!(fixture.manager().load("worker").unwrap(), old);
+}
+
+#[test]
+fn restart_pins_a_derived_only_session_through_the_exit() {
+    // #1603 agentctl-orphaned-harness: agreeing with the preflight
+    // plan is not enough while the idle wait can add a neighbour
+    // session to the cwd. Revive then discovered several, auto-freshed
+    // a Muse record with no spec, and stranded its journal in
+    // verification. The planned session itself is what resumes, and
+    // the candidate is its durable pin afterwards.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    old.launch_spec = None;
+    fixture.manager().save(&old).unwrap();
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+    let running = "44444444-4444-4444-8444-444444444444";
+    let pid = old.custom_process_identity.as_ref().unwrap().pid;
+    fixture.client.command_lines.lock().unwrap().insert(
+        pid,
+        vec![
+            "/usr/local/bin/muse".to_owned(),
+            "--approval-mode=never".to_owned(),
+            "resume".to_owned(),
+            running.to_owned(),
+        ],
+    );
+    let (store, _store_guard) = pretend_muse_store(&fixture);
+    fake_muse_journal(&store, running, &fixture.root);
+    let neighbour_store = store.clone();
+    let neighbour_root = fixture.root.clone();
+    *fixture.client.on_run.lock().unwrap() = Some(Box::new(move |text| {
+        if text == "/exit" {
+            fake_muse_journal(
+                &neighbour_store,
+                "55555555-5555-4555-8555-555555555555",
+                &neighbour_root,
+            );
+        }
+    }));
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["session"], running, "{result}");
+    let restarted = fixture.manager().load("worker").unwrap();
+    assert_eq!(restarted.resume.as_deref(), Some(running));
+    assert_eq!(restarted.native_session.unwrap().value, running);
+    assert_eq!(
+        &restarted.arguments[restarted.arguments.len() - 2..],
+        ["resume", running]
+    );
+}
+
+#[test]
+fn a_fresh_revive_resumes_neither_disagreeing_session() {
+    // #1603 agentctl-orphaned-harness: an explicit fresh revive chooses neither recorded id, so
+    // the disagreement does not strand the record.
+    let (fixture, mut old) = recoverable("claude", false);
+    disagreeing(&mut old, "top-wrong", "spec-correct");
+    fixture.manager().save(&old).unwrap();
+    let fresh = fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    let new = fixture.manager().load("worker").unwrap();
+    assert_eq!(new.native_session.unwrap().value, fresh);
+    assert_ne!(fresh, "top-wrong");
+    assert_ne!(fresh, "spec-correct");
+}
+
+#[test]
+fn an_orphan_stale_session_neither_becomes_nor_vetoes_the_conversation() {
+    // #1603 agentctl-orphaned-harness: the recorded pane's snapshot
+    // agrees its stale report with the record's conversation, but an
+    // orphan candidate (#2882) is classified by label, directory and
+    // idle shell alone. Its session report is unvalidated, so it may
+    // not supply a conversation the record names none of, nor veto
+    // the one the record names.
+    let (fixture, mut old) = recoverable("claude", false);
+    no_sessions(&mut old);
+    fixture.manager().save(&old).unwrap();
+    orphan_candidate(&fixture, &old, "orphan", "orphan-tab");
+    fixture.client.session_only_panes.lock().unwrap().insert(
+        "orphan".to_owned(),
+        ("claude".to_owned(), "orphan-stale".to_owned()),
+    );
+    let info = fixture.client.pane_info("orphan").unwrap();
+    assert_eq!(info.agent, None);
+    assert_eq!(info.session_value.as_deref(), Some("orphan-stale"));
+    let _procs = super::pretend_processes(Vec::new());
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no native conversation"),
+        "{plan}"
+    );
+    assert_eq!(plan["native_session"], serde_json::Value::Null, "{plan}");
+    assert!(!journal_path(&fixture, &old).exists());
+
+    let (fixture, old) = recoverable("claude", false);
+    let recorded = old.effective_native_session().unwrap().value;
+    orphan_candidate(&fixture, &old, "orphan", "orphan-tab");
+    fixture.client.session_only_panes.lock().unwrap().insert(
+        "orphan".to_owned(),
+        ("claude".to_owned(), "orphan-stale".to_owned()),
+    );
+    let _procs = super::pretend_processes(Vec::new());
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    let revived = fixture.manager().load("worker").unwrap();
+    assert_eq!(revived.native_session.unwrap().value, recorded);
+    assert_eq!(revived.resume.as_deref(), Some(recorded.as_str()));
+}
+
+#[test]
+fn a_fresh_revive_reproves_the_stale_report_not_the_fresh_session() {
+    // #1603 agentctl-orphaned-harness: the record names no session,
+    // so its recorded pane's stale report was agreed with the one
+    // discovery, and a fresh mark then chose another conversation.
+    // Re-proving the presentation before launch with the fresh id as
+    // the pin made the snapshot compare the report with that id and
+    // refuse its own proof; the proved report is the pin.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    old.pane_reported_by_agentctl = true;
+    fixture.manager().save(&old).unwrap();
+    let (store, _store_guard) = pretend_muse_store(&fixture);
+    let stale = "44444444-4444-4444-8444-444444444444";
+    fake_muse_journal(&store, stale, &fixture.root);
+    fixture
+        .client
+        .stale_reported_panes
+        .lock()
+        .unwrap()
+        .insert(old.pane_id.clone().unwrap());
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("muse".to_owned()), Some(stale.to_owned())));
+    assert_eq!(
+        fixture
+            .client
+            .pane_info(old.pane_id.as_ref().unwrap())
+            .unwrap()
+            .session_value
+            .as_deref(),
+        Some(stale)
+    );
+    let fresh = fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    assert_ne!(fresh, stale);
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    let revived = fixture.manager().load("worker").unwrap();
+    assert_eq!(revived.native_session.unwrap().value, fresh);
+    assert_eq!(revived.resume.as_deref(), Some(fresh.as_str()));
+}
+
+#[test]
+fn a_pending_revive_plan_keeps_the_candidate_session_when_a_neighbour_appears() {
+    // #1603 agentctl-orphaned-harness: the plan document discovered
+    // the cwd again, so a neighbour appearing after the candidate
+    // launched made a recover plan name no session. The candidate
+    // is the pin, as it is for verification.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    fixture.manager().save(&old).unwrap();
+    let (store, _store_guard) = pretend_muse_store(&fixture);
+    let discovered = "44444444-4444-4444-8444-444444444444";
+    fake_muse_journal(&store, discovered, &fixture.root);
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(plan["native_session"]["value"], discovered, "{plan}");
+    assert_eq!(plan["native_session"]["source"], "observed", "{plan}");
+    super::super::revive::fail_once("launched");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    fake_muse_journal(
+        &store,
+        "55555555-5555-4555-8555-555555555555",
+        &fixture.root,
+    );
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "recover", "{plan}");
+    assert_eq!(plan["native_session"]["value"], discovered, "{plan}");
+    // The candidate's structured pin, not the discovery that chose
+    // it or a source inferred from the sessionless old record.
+    assert_eq!(plan["native_session"]["source"], "asserted", "{plan}");
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        fixture.manager().load("worker").unwrap().resume.as_deref(),
+        Some(discovered)
+    );
+}
+
+#[test]
+fn a_revive_dry_run_keeps_the_chosen_session_provenance() {
+    // #1603 agentctl-orphaned-harness: the structured session the
+    // launch plan chose carries its own source, but the plan called
+    // every spec selector asserted while an unpinned row kept a
+    // spec-observed session observed. The pin reuses that fallback,
+    // as in the Python edition: caller and argv spec sources are
+    // asserted, and a reported session or resume naming the spec's
+    // conversation keeps the fallback's provenance.
+    for (shape, source) in [
+        ("session-only", "observed"),
+        ("resume-only", "asserted"),
+        ("spec-observed", "observed"),
+        ("spec-caller", "asserted"),
+        ("spec-argv", "asserted"),
+        ("session-spec-caller", "observed"),
+        ("resume-spec-observed", "asserted"),
+    ] {
+        let (fixture, mut old) = recoverable("claude", false);
+        let recorded = old.effective_native_session().unwrap().value;
+        no_sessions(&mut old);
+        match shape {
+            "session-only" | "session-spec-caller" => {
+                old.session_agent = Some(old.harness.clone());
+                old.session_value = Some(recorded.clone());
+                if shape == "session-spec-caller" {
+                    set_spec_session_source(&mut old, &recorded, "caller");
+                }
+            }
+            "resume-only" | "resume-spec-observed" => {
+                old.resume = Some(recorded.clone());
+                if shape == "resume-spec-observed" {
+                    set_spec_session_source(&mut old, &recorded, "observed");
+                }
+            }
+            spec => {
+                set_spec_session_source(&mut old, &recorded, spec.strip_prefix("spec-").unwrap())
+            }
+        }
+        fixture.manager().save(&old).unwrap();
+        let plan = fixture
+            .manager()
+            .revive("worker", true, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "revive", "{shape}: {plan}");
+        assert_eq!(plan["native_session"]["value"], recorded, "{shape}: {plan}");
+        assert_eq!(plan["native_session"]["source"], source, "{shape}: {plan}");
+        assert!(!journal_path(&fixture, &old).exists(), "{shape}");
+    }
+}
+
+#[test]
+fn a_revive_dry_run_keeps_an_observed_top_session_beside_a_spec() {
+    // #1603 agentctl-orphaned-harness: the launch plan called a
+    // spec's conversation asserted even when the top field had
+    // observed that same conversation, and a profile refresh first
+    // copied the top field into a null spec session as asserted. A
+    // spec or its refresh changes the launch policy, not that
+    // provenance, as in the Python edition.
+    for shape in ["spec", "profile-spec", "profile-spec-null"] {
+        let (fixture, mut old, path) = if shape == "spec" {
+            let (fixture, old) = recoverable("claude", false);
+            (fixture, old, None)
+        } else {
+            let (fixture, old, path) = profile_fixture();
+            edit_profile(&path);
+            (fixture, old, Some(path))
+        };
+        let recorded = old.effective_native_session().unwrap().value;
+        old.native_session = Some(NativeSession::new(
+            &old.harness.clone(),
+            &recorded,
+            "observed",
+        ));
+        old.session_agent = None;
+        old.session_value = None;
+        old.resume = None;
+        old.goal_session_id = None;
+        if shape == "profile-spec-null" {
+            old.clear_launch_spec_session();
+        } else {
+            set_spec_session(&mut old, &recorded);
+        }
+        fixture.manager().save(&old).unwrap();
+        let expected = json!({
+            "schema": "agentctl-native-session/v1", "agent": "claude",
+            "value": recorded, "source": "observed"
+        });
+        let plan = fixture
+            .manager()
+            .revive("worker", true, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "revive", "{shape}: {plan}");
+        assert_eq!(plan["native_session"], expected, "{shape}: {plan}");
+        if path.is_some() {
+            assert!(!plan["profile_refresh"].is_null(), "{shape}: {plan}");
+            // The durable refresh keeps the spec copy's own source,
+            // and a copy it synthesizes from the top field keeps the
+            // top field's, so the plan after it is unchanged.
+            fixture.manager().refresh_profile("worker").unwrap();
+            let saved = fixture.manager().load("worker").unwrap();
+            assert_eq!(
+                saved.launch_spec.as_ref().unwrap()["native_session"]["source"],
+                if shape == "profile-spec-null" {
+                    "observed"
+                } else {
+                    "caller"
+                },
+                "{shape}"
+            );
+            let plan = fixture
+                .manager()
+                .revive("worker", true, Some(&old.token), TIMEOUT)
+                .unwrap();
+            assert_eq!(plan["action"], "revive", "{shape}: {plan}");
+            assert_eq!(plan["native_session"], expected, "{shape}: {plan}");
+        }
+    }
+}
+
+#[test]
+fn unpinned_revive_rows_name_the_recorded_session() {
+    // #1603 agentctl-orphaned-harness: a blocked or skipped row has
+    // no launch-plan pin, so it names the record's reported session,
+    // resume or launch spec, as in the Python edition. The spec's
+    // caller and argv sources are asserted in the top field's
+    // vocabulary, not invalid sessions the fallback dropped; a
+    // veto-only goal, a flat-field contradiction and an incomplete
+    // provider name none, and no row discovers a session alone.
+    for (shape, source) in [
+        ("session-only", Some("observed")),
+        ("resume-only", Some("asserted")),
+        ("spec-observed", Some("observed")),
+        ("spec-caller", Some("asserted")),
+        ("spec-argv", Some("asserted")),
+        ("goal-only", None),
+        ("session-vs-resume", None),
+        ("incomplete-provider", None),
+    ] {
+        let (fixture, mut old) = recoverable("claude", false);
+        let recorded = old.effective_native_session().unwrap().value;
+        no_sessions(&mut old);
+        match shape {
+            "session-only" | "session-vs-resume" => {
+                old.session_agent = Some(old.harness.clone());
+                old.session_value = Some(recorded.clone());
+                if shape == "session-vs-resume" {
+                    old.resume = Some("other-session".to_owned());
+                }
+            }
+            "resume-only" => old.resume = Some(recorded.clone()),
+            "goal-only" => old.goal_session_id = Some(recorded.clone()),
+            "incomplete-provider" => {
+                old.session_agent = Some(old.harness.clone());
+                old.resume = Some(recorded.clone());
+            }
+            spec => {
+                set_spec_session_source(&mut old, &recorded, spec.strip_prefix("spec-").unwrap())
+            }
+        }
+        old.harness_identity = None;
+        old.anchor_rule = None;
+        fixture.manager().save(&old).unwrap();
+        let expected = source.map_or(Value::Null, |source| {
+            json!({
+                "schema": "agentctl-native-session/v1", "agent": old.harness,
+                "value": recorded, "source": source
+            })
+        });
+        let blocked = fixture
+            .manager()
+            .revive("worker", true, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(blocked["action"], "blocked", "{shape}: {blocked}");
+        assert_eq!(blocked["native_session"], expected, "{shape}: {blocked}");
+        old.lifecycle = "stopped".to_owned();
+        fixture.manager().save(&old).unwrap();
+        let skipped = fixture
+            .manager()
+            .revive("worker", true, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(skipped["action"], "skip", "{shape}: {skipped}");
+        assert_eq!(skipped["native_session"], expected, "{shape}: {skipped}");
+    }
+}
+
+#[test]
+fn fresh_revive_dry_runs_name_the_fresh_session_not_the_recorded_one() {
+    // #1603 agentctl-orphaned-harness: the launch was already correct,
+    // but the revive and recover rows preferred the recorded conversation over
+    // the durable fresh mark, the candidate it launched, and the mark
+    // an abandoned candidate leaves for the relaunch.
+    let (fixture, mut old) = recoverable("claude", false);
+    disagreeing(&mut old, "top-wrong", "spec-correct");
+    fixture.manager().save(&old).unwrap();
+    let fresh = fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(plan["native_session"]["value"], fresh, "{plan}");
+    assert!(!journal_path(&fixture, &old).exists());
+
+    super::super::revive::fail_once("launched");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "recover", "{plan}");
+    assert_eq!(plan["native_session"]["value"], fresh, "{plan}");
+
+    let (_, candidate, _) =
+        super::super::revive::read_record_at(&stage_path(&fixture, &old), "worker").unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(candidate.pane_id.unwrap());
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert!(
+        plan["reason"].as_str().unwrap().contains("abandoned"),
+        "{plan}"
+    );
+    assert_eq!(plan["native_session"]["value"], fresh, "{plan}");
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .native_session
+            .unwrap()
+            .value,
+        fresh
+    );
+
+    // The other abandoned row: an unproven candidate whose launch
+    // failed in a pane this revive opened.
+    let (fixture, mut old) = recoverable("claude", false);
+    disagreeing(&mut old, "top-wrong", "spec-correct");
+    fixture.manager().save(&old).unwrap();
+    let fresh = fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    fixture
+        .client
+        .fail_start_once
+        .store(true, Ordering::Relaxed);
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(false, Ordering::Relaxed);
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert!(
+        plan["reason"].as_str().unwrap().contains("launch failed"),
+        "{plan}"
+    );
+    assert_eq!(plan["native_session"]["value"], fresh, "{plan}");
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .native_session
+            .unwrap()
+            .value,
+        fresh
+    );
+}
+
+#[test]
+fn an_auto_fresh_revive_dry_run_names_no_ephemeral_session() {
+    // #1603 agentctl-orphaned-harness: a Muse record naming no
+    // conversation gets a new id from each launch plan, so the id a
+    // dry run minted is not the one a real revive would use. An
+    // explicit fresh mark or a launched candidate is durable and is
+    // named; this ephemeral id is not.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    old.launch_spec = None;
+    fixture.manager().save(&old).unwrap();
+    let (_store, _store_guard) = pretend_muse_store(&fixture);
+    for _ in 0..2 {
+        let plan = fixture
+            .manager()
+            .revive("worker", true, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "revive", "{plan}");
+        assert_eq!(plan["native_session"], serde_json::Value::Null, "{plan}");
+    }
+    assert!(!journal_path(&fixture, &old).exists());
+    assert_eq!(fixture.manager().load("worker").unwrap(), old);
+}
+
+#[test]
+fn revive_archived_refuses_disagreeing_sessions_before_the_rename() {
+    // #1603 agentctl-orphaned-harness: the archived record is checked where it sits, so a refusal
+    // leaves it archived instead of restored and marked running.
+    let (fixture, mut old) = recoverable("claude", false);
+    disagreeing(&mut old, "top-wrong", "spec-correct");
+    old.lifecycle = "stopped".to_owned();
+    plant_archived(&fixture, &old);
+    fs::remove_dir_all(fixture.root.join("registry/agents/worker")).unwrap();
+    for dry_run in [true, false] {
+        let refused = fixture
+            .manager()
+            .revive_archived("worker", dry_run, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("top-wrong") && refused.contains("spec-correct"),
+            "{refused}"
+        );
+        assert!(
+            fixture
+                .root
+                .join(format!("registry/archive/worker-{}", old.token))
+                .exists(),
+            "the archive was renamed despite the refusal"
+        );
+        assert!(!fixture.root.join("registry/agents/worker").exists());
+    }
+}
+
+#[test]
+fn revive_refuses_a_session_a_peer_names_only_in_its_launch_spec() {
+    // #1603 agentctl-orphaned-harness: spec-only ownership was the hole
+    // in the #2124 agentctl-native-session-cross-binding owner scan, live and archived alike.
+    for archived in [false, true] {
+        let (fixture, mut old) = recoverable("codex", true);
+        let mut peer = old.clone();
+        peer.name = "peer-seat".to_owned();
+        peer.token = "peer-token".to_owned();
+        peer.lifecycle = if archived { "stopped" } else { "running" }.to_owned();
+        peer.pane_id = Some("peer-pane".to_owned());
+        peer.tab_id = Some("peer-tab".to_owned());
+        peer.terminal_id = Some("peer-terminal".to_owned());
+        peer.native_session = None;
+        peer.session_agent = None;
+        peer.session_value = None;
+        peer.resume = None;
+        peer.goal_session_id = None;
+        set_spec_session(&mut peer, "peer-thread");
+        if archived {
+            plant_archived(&fixture, &peer);
+        } else {
+            let directory = fixture.root.join("registry/agents/peer-seat");
+            agent::create_private_directory(&directory, "test live peer", false, false).unwrap();
+            fixture.manager().save(&peer).unwrap();
+        }
+        old.native_session = None;
+        old.launch_spec = None;
+        old.session_agent = Some("codex".to_owned());
+        old.session_value = Some("peer-thread".to_owned());
+        fixture.manager().save(&old).unwrap();
+        let refused = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("\"peer-seat\""),
+            "archived={archived}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn bind_session_refuses_a_session_the_launch_spec_contradicts() {
+    // #1603 agentctl-orphaned-harness: binding a second id over a
+    // spec-only record would manufacture the disagreement revive refuses.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .report_session
+        .store(false, Ordering::Relaxed);
+    fixture.adopt();
+    let mut record = fixture.manager().load("foreign").unwrap();
+    set_spec_session(&mut record, "spec-thread");
+    fixture.manager().save(&record).unwrap();
+    let refused = fixture
+        .manager()
+        .bind_session("foreign", "other-thread", None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("already bound"), "{refused}");
+    // The spec's own session still binds.
+    fixture
+        .manager()
+        .bind_session("foreign", "spec-thread", None)
+        .unwrap();
+    assert_eq!(
+        fixture
+            .manager()
+            .load("foreign")
+            .unwrap()
+            .native_session
+            .unwrap()
+            .value,
+        "spec-thread"
+    );
+}
+
+#[test]
+fn an_archived_transfer_clears_the_spec_session_and_keeps_a_differing_flat_one() {
+    // #1603 agentctl-orphaned-harness: a spec-only archived owner now
+    // binds, so the #2981 bind-archived-session-transfer same-seat transfer must clear the spec too,
+    // or the session stays doubly owned. A flat selector naming
+    // another conversation is not this transfer's to erase, any more
+    // than a differing spec session is.
+    for differing in [None, Some("other-thread")] {
+        let fixture = Fixture::new();
+        fixture.adopt();
+        fixture.manager().stop("foreign").unwrap();
+        let (owner_path, mut owner) = fixture
+            .manager()
+            .archived_records_with_paths()
+            .into_iter()
+            .next()
+            .unwrap();
+        owner.native_session = None;
+        owner.session_agent = None;
+        owner.session_value = None;
+        owner.resume = None;
+        owner.goal_session_id = differing.map(str::to_owned);
+        set_spec_session(&mut owner, "thread");
+        agent::atomic_json(&owner_path, &owner.document().unwrap()).unwrap();
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert("owned".to_owned());
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        let mut second = Fake::pane("second");
+        second.tab_id = "second-tab".to_owned();
+        fixture.client.panes.lock().unwrap().push(second);
+        let mut options = fixture.adopt_options();
+        options.pane_id = "second".to_owned();
+        fixture.manager().adopt("second", options).unwrap();
+        fixture.client.report_session.store(true, Ordering::Relaxed);
+        *fixture.client.session_override.lock().unwrap() =
+            Some((Some("codex".to_owned()), Some("thread".to_owned())));
+        let result = fixture
+            .manager()
+            .bind_session("second", "thread", None)
+            .unwrap();
+        assert_eq!(result["transferred_from"][0]["name"], "foreign", "{result}");
+        let archived = fixture.manager().archived_records_with_paths();
+        assert_eq!(archived.len(), 1);
+        let (_, owner) = &archived[0];
+        assert!(owner.native_session.is_none(), "differing={differing:?}");
+        assert_eq!(
+            owner.goal_session_id.as_deref(),
+            differing,
+            "a differing flat session is not this transfer's to erase"
+        );
+        assert_eq!(
+            owner.launch_spec.as_ref().unwrap()["native_session"],
+            Value::Null,
+            "differing={differing:?}: the transferred session stayed in the archived launch spec"
+        );
+    }
+}
+#[test]
+fn an_archived_transfer_keeps_another_providers_same_id() {
+    // #1603 agentctl-orphaned-harness: ownership is provider-local,
+    // so clearing by id alone would erase a Claude spec naming the
+    // same string as the transferred Codex session, and dropping
+    // `session_agent` would re-home the Codex goal pin left behind.
+    let fixture = Fixture::new();
+    fixture.adopt();
+    fixture.manager().stop("foreign").unwrap();
+    let (owner_path, mut owner) = fixture
+        .manager()
+        .archived_records_with_paths()
+        .into_iter()
+        .next()
+        .unwrap();
+    owner.harness = "claude".to_owned();
+    owner.native_session = None;
+    owner.session_agent = Some("codex".to_owned());
+    owner.session_value = Some("thread".to_owned());
+    owner.resume = None;
+    owner.goal_session_id = Some("codex-goal".to_owned());
+    owner.launch_spec = None;
+    set_spec_session(&mut owner, "thread");
+    agent::atomic_json(&owner_path, &owner.document().unwrap()).unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
+        .report_session
+        .store(false, Ordering::Relaxed);
+    let mut second = Fake::pane("second");
+    second.tab_id = "second-tab".to_owned();
+    fixture.client.panes.lock().unwrap().push(second);
+    let mut options = fixture.adopt_options();
+    options.pane_id = "second".to_owned();
+    fixture.manager().adopt("second", options).unwrap();
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("codex".to_owned()), Some("thread".to_owned())));
+    fixture
+        .manager()
+        .bind_session("second", "thread", None)
+        .unwrap();
+    let archived = fixture.manager().archived_records_with_paths();
+    let (_, owner) = &archived[0];
+    assert!(owner.session_value.is_none());
+    assert_eq!(owner.session_agent.as_deref(), Some("codex"));
+    assert_eq!(owner.goal_session_id.as_deref(), Some("codex-goal"));
+    assert_eq!(owner.launch_spec_session(), Some("thread"));
+}
+
+#[test]
 fn adopt_refuses_a_session_whose_owner_is_archived() {
     // #2124: adoption is a binding too; an archived seat still owns its
     // session, so a second name cannot adopt the pane reporting it.
@@ -5309,6 +6751,9 @@ fn discovered_session_bind_never_transfers_from_an_archived_owner() {
     worker.session_agent = None;
     worker.goal_session_id = None;
     worker.resume = None;
+    // Names none in any form (#1603 agentctl-orphaned-harness): the
+    // spec's session would already be bound.
+    worker.clear_launch_spec_session();
     fixture.manager().save(&worker).unwrap();
     fixture.client.report_session.store(true, Ordering::Relaxed);
     *fixture.client.session_override.lock().unwrap() =

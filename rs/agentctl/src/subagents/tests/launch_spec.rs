@@ -147,7 +147,17 @@ fn adopt_without_a_readable_command_line_records_no_spec_and_cannot_revive() {
 
 #[test]
 fn anchor_records_a_caller_conversation_and_refuses_a_contradiction() {
-    let (fixture, _) = adopted(Some(&[CODEX, "resume", "launched-as"]), false);
+    // No command line at adopt, so no recorded selector: the caller
+    // id outranks the argv selector read now (#1603
+    // agentctl-orphaned-harness). A spec that had recorded
+    // `launched-as` would bind it instead.
+    let (fixture, _) = adopted(None, false);
+    fixture
+        .client
+        .command_lines
+        .lock()
+        .unwrap()
+        .insert(300, strings(&[CODEX, "resume", "launched-as"]));
     let anchored = fixture
         .manager()
         .anchor("foreign", false, Some("after-clear"))
@@ -538,7 +548,318 @@ fn anchor_new_conversation_rebinds_a_fresh_muse_session() {
     assert_eq!(native.source, "asserted");
     assert_eq!(result["routing"], "pane");
     assert_eq!(saved.session_value, None);
+    // No goal session was recorded, so the rebind asserts none (#1603).
+    assert_eq!(saved.goal_session_id, None);
     assert!(saved.extra["former_sessions"].is_array());
+}
+
+/// A Muse worker naming its conversation only in `goal_session_id`,
+/// as a v2 bind or an older flat record leaves it (#1603
+/// agentctl-orphaned-harness).
+fn goal_only_muse() -> (Fixture, AgentRecord) {
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                harness_args: vec!["--model".to_owned(), "m".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.native_session = None;
+    record.session_agent = None;
+    record.session_value = None;
+    record.resume = None;
+    record.clear_launch_spec_session();
+    record.goal_session_id = Some("sess-old".to_owned());
+    fixture.manager().save(&record).unwrap();
+    (fixture, record)
+}
+
+#[test]
+fn an_ordinary_anchor_never_writes_over_a_goal_session() {
+    // #1603 agentctl-orphaned-harness: only the authorised
+    // new-conversation rebind may move a goal session. A spec
+    // backfilled from the pinned process, a caller-named session
+    // and a hand-resumed process each refuse a different id instead
+    // of manufacturing the disagreement restart refuses; the
+    // hand-resumed pin counts the launch spec's session too.
+    let resumed_argv = |record: &AgentRecord| {
+        let mut argv = vec!["/usr/local/bin/muse".to_owned()];
+        argv.extend(record.arguments.iter().cloned());
+        argv.extend(["resume".to_owned(), "sess-new".to_owned()]);
+        argv
+    };
+    let (fixture, record) = goal_only_muse();
+    let identity = record.custom_process_identity.clone().unwrap();
+    fixture
+        .client
+        .custom_processes
+        .lock()
+        .unwrap()
+        .insert(record.pane_id.clone().unwrap(), identity.clone());
+    fixture
+        .client
+        .command_lines
+        .lock()
+        .unwrap()
+        .insert(identity.pid, resumed_argv(&record));
+    for session in [None, Some("sess-new")] {
+        let refused = fixture
+            .manager()
+            .anchor("worker", false, session)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("goal_session_id"),
+            "{session:?}: {refused}"
+        );
+        assert_eq!(fixture.manager().load("worker").unwrap(), record);
+    }
+    // A caller-named session is refused before any command line is
+    // read: a changed process with an unreadable one still records it.
+    assert!(fixture
+        .manager()
+        .captured_launch_spec(&record, None, "anchor", None, Some("sess-new"))
+        .is_err());
+
+    for spec_only in [false, true] {
+        let (fixture, mut record) = goal_only_muse();
+        if spec_only {
+            record.goal_session_id = None;
+            record.launch_spec.as_mut().unwrap()["native_session"] = json!({
+                "agent": "muse", "value": "sess-old", "source": "caller"
+            });
+            fixture.manager().save(&record).unwrap();
+        }
+        fixture
+            .client
+            .custom_processes
+            .lock()
+            .unwrap()
+            .remove(record.pane_id.as_ref().unwrap());
+        fixture
+            .client
+            .command_lines
+            .lock()
+            .unwrap()
+            .insert(300, resumed_argv(&record));
+        let refused = fixture
+            .manager()
+            .anchor("worker", true, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("contradicts the recorded session"),
+            "spec_only={spec_only}: {refused}"
+        );
+        assert_eq!(fixture.manager().load("worker").unwrap(), record);
+    }
+}
+
+#[test]
+fn an_ordinary_anchor_never_writes_over_a_resume_or_spec_session() {
+    // #1603 agentctl-orphaned-harness: the spec capture checked the
+    // goal field alone, so an argv or caller id was written over a
+    // resume-only record (and a caller id silently aligned its
+    // resume), and over the launch spec's own session. Every recorded
+    // selector vetoes a different chosen conversation, before any
+    // command line is read for a caller id; a spec-only session no
+    // other evidence names is carried into the new spec, not erased.
+    for field in ["resume", "launch_spec.native_session"] {
+        let (fixture, mut record) = goal_only_muse();
+        record.goal_session_id = None;
+        if field == "resume" {
+            record.resume = Some("sess-old".to_owned());
+        } else {
+            record.launch_spec.as_mut().unwrap()["native_session"] = json!({
+                "agent": "muse", "value": "sess-old", "source": "caller"
+            });
+        }
+        fixture.manager().save(&record).unwrap();
+        let identity = record.custom_process_identity.clone().unwrap();
+        fixture
+            .client
+            .custom_processes
+            .lock()
+            .unwrap()
+            .insert(record.pane_id.clone().unwrap(), identity.clone());
+        let mut argv = vec!["/usr/local/bin/muse".to_owned()];
+        argv.extend(record.arguments.iter().cloned());
+        argv.extend(["resume".to_owned(), "sess-new".to_owned()]);
+        fixture
+            .client
+            .command_lines
+            .lock()
+            .unwrap()
+            .insert(identity.pid, argv);
+        for session in [None, Some("sess-new")] {
+            let refused = fixture
+                .manager()
+                .anchor("worker", false, session)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(field) && refused.contains("sess-old"),
+                "{field} {session:?}: {refused}"
+            );
+            assert_eq!(fixture.manager().load("worker").unwrap(), record);
+        }
+        assert!(
+            fixture
+                .manager()
+                .captured_launch_spec(&record, None, "anchor", None, Some("sess-new"))
+                .is_err(),
+            "{field}: a caller id passed before the command line"
+        );
+        if field != "resume" {
+            // No selector in the command line and no other evidence:
+            // the spec's session is the only copy, so it survives.
+            let mut argv = vec!["/usr/local/bin/muse".to_owned()];
+            argv.extend(record.arguments.iter().cloned());
+            fixture
+                .client
+                .command_lines
+                .lock()
+                .unwrap()
+                .insert(identity.pid, argv);
+            fixture.manager().anchor("worker", false, None).unwrap();
+            let saved = fixture.manager().load("worker").unwrap();
+            assert_eq!(saved.launch_spec_session(), Some("sess-old"));
+            assert_eq!(saved.session_disagreement(), None);
+            // A disagreement is never healed by a capture whose argv
+            // names no conversation at all.
+            let mut disagreeing = saved.clone();
+            disagreeing.goal_session_id = Some("sess-other".to_owned());
+            fixture.manager().save(&disagreeing).unwrap();
+            let refused = fixture
+                .manager()
+                .anchor("worker", false, None)
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("recorded sessions disagree"), "{refused}");
+            assert_eq!(fixture.manager().load("worker").unwrap(), disagreeing);
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_changed_anchor_keeps_the_spec_session_on_the_record() {
+    // #1603 agentctl-orphaned-harness: a replaced harness whose
+    // command line cannot be read drops the stale spec, but that spec
+    // may hold the only resumable copy of the conversation -- alone,
+    // or beside a veto-only goal pin. The session moves to the top
+    // field before the spec goes, with no caller id to record it.
+    for goal in [false, true] {
+        let (fixture, _) = adopted(Some(&[CODEX, "resume", "sess-old"]), false);
+        let mut record = fixture.manager().load("foreign").unwrap();
+        assert_eq!(
+            record.recorded_session_selectors(),
+            [("launch_spec.native_session", "sess-old")],
+            "goal={goal}"
+        );
+        if goal {
+            record.goal_session_id = Some("sess-old".to_owned());
+            fixture.manager().save(&record).unwrap();
+        }
+        let pane = record.pane_id.clone().unwrap();
+        fixture
+            .client
+            .harness_pids
+            .lock()
+            .unwrap()
+            .insert(pane, 501);
+        let result = fixture.manager().anchor("foreign", true, None).unwrap();
+        assert_eq!(result["replaced"], true, "goal={goal}: {result}");
+        assert_eq!(result["launch_spec_source"], Value::Null, "goal={goal}");
+        let saved = fixture.manager().load("foreign").unwrap();
+        assert!(saved.launch_spec.is_none(), "goal={goal}");
+        let native = saved.native_session.as_ref().expect("spec session kept");
+        assert_eq!(native.value, "sess-old", "goal={goal}");
+        assert_eq!(native.source, "asserted", "goal={goal}");
+        assert_eq!(
+            saved.goal_session_id.as_deref(),
+            goal.then_some("sess-old"),
+            "goal={goal}"
+        );
+        assert_eq!(saved.session_disagreement(), None, "goal={goal}");
+    }
+}
+
+#[test]
+fn a_new_conversation_rebind_remembers_a_goal_only_session() {
+    // #1603 agentctl-orphaned-harness: any selector may be the only
+    // copy of the old id, so the authorised rebind's history is not
+    // read from the top and flat fields alone.
+    let (fixture, record) = goal_only_muse();
+    fixture
+        .client
+        .custom_processes
+        .lock()
+        .unwrap()
+        .remove(record.pane_id.as_ref().unwrap());
+    let mut argv = vec!["/usr/local/bin/muse".to_owned()];
+    argv.extend(record.arguments.iter().cloned());
+    argv.extend(["resume".to_owned(), "sess-new".to_owned()]);
+    fixture
+        .client
+        .command_lines
+        .lock()
+        .unwrap()
+        .insert(300, argv);
+    let result = fixture
+        .manager()
+        .anchor_new_conversation("worker", "sess-new", PendingChoice::Refuse)
+        .unwrap();
+    assert_eq!(result["previous"]["session"], "sess-old", "{result}");
+    let saved = fixture.manager().load("worker").unwrap();
+    assert_eq!(saved.extra["former_sessions"], json!(["sess-old"]));
+    assert_eq!(saved.goal_session_id.as_deref(), Some("sess-new"));
+    assert_eq!(saved.session_disagreement(), None);
+}
+
+#[test]
+fn a_new_conversation_rebind_remembers_every_disagreeing_session() {
+    // #1603 agentctl-orphaned-harness: the authorised rebind is the
+    // live repair for a record whose fields disagree, so its history
+    // keeps every id it moves away from, not the first selector alone.
+    let (fixture, mut record) = goal_only_muse();
+    record.native_session = Some(NativeSession::new("muse", "sess-top", "asserted"));
+    record.launch_spec.as_mut().unwrap()["native_session"] = json!({
+        "agent": "muse", "value": "sess-spec", "source": "caller"
+    });
+    fixture.manager().save(&record).unwrap();
+    fixture
+        .client
+        .custom_processes
+        .lock()
+        .unwrap()
+        .remove(record.pane_id.as_ref().unwrap());
+    let mut argv = vec!["/usr/local/bin/muse".to_owned()];
+    argv.extend(record.arguments.iter().cloned());
+    argv.extend(["resume".to_owned(), "sess-new".to_owned()]);
+    fixture
+        .client
+        .command_lines
+        .lock()
+        .unwrap()
+        .insert(300, argv);
+    fixture
+        .manager()
+        .anchor_new_conversation("worker", "sess-new", PendingChoice::Refuse)
+        .unwrap();
+    let saved = fixture.manager().load("worker").unwrap();
+    assert_eq!(
+        saved.extra["former_sessions"],
+        json!(["sess-old", "sess-spec", "sess-top"])
+    );
+    assert_eq!(saved.goal_session_id.as_deref(), Some("sess-new"));
+    assert_eq!(saved.session_disagreement(), None);
 }
 
 // #1020 agentctl-rebind-queue-target: a new-conversation rebind keeps the record and its queue

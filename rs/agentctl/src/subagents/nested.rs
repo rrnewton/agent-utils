@@ -704,14 +704,175 @@ impl AgentRecord {
     /// The record's native session, or the one its launch spec recorded when
     /// the top-level field is empty (#948): anchor wrote only the spec, so a
     /// reader that stops at the top-level field calls a recorded session none.
+    /// The spec's caller and argv sources are asserted in the top field's
+    /// vocabulary (#1603 agentctl-orphaned-harness), never a native session
+    /// no reader of that field can accept.
     pub(super) fn effective_native_session(&self) -> Option<NativeSession> {
         if let Some(native) = &self.native_session {
             return Some(native.clone());
         }
+        self.launch_spec_native_session()
+    }
+
+    /// The launch spec's session in the top field's vocabulary
+    /// (#1603 agentctl-orphaned-harness): observed stays observed,
+    /// and its caller and argv sources are asserted.
+    pub(super) fn launch_spec_native_session(&self) -> Option<NativeSession> {
         let native = &self.launch_spec.as_ref()?["native_session"];
         let value = native["value"].as_str()?;
-        let source = native["source"].as_str().unwrap_or("asserted");
+        let source = if native["source"].as_str() == Some("observed") {
+            "observed"
+        } else {
+            "asserted"
+        };
         Some(NativeSession::new(&self.harness, value, source))
+    }
+
+    /// The conversation the launch spec names, under the record's harness:
+    /// a valid spec's native session already names that harness.
+    pub(super) fn launch_spec_session(&self) -> Option<&str> {
+        self.launch_spec.as_ref()?["native_session"]["value"].as_str()
+    }
+
+    /// Every conversation the record names, by field (#1603
+    /// agentctl-orphaned-harness). This is the one selector list:
+    /// capture, spec writing, disagreement and the authoritative
+    /// writers that clear an old conversation all read it, so a form
+    /// one of them counted and another did not cannot be written over.
+    pub(super) fn recorded_session_selectors(&self) -> Vec<(&'static str, &str)> {
+        [
+            (
+                "native_session",
+                self.native_session
+                    .as_ref()
+                    .map(|native| native.value.as_str()),
+            ),
+            ("session_value", self.session_value.as_deref()),
+            ("resume", self.resume.as_deref()),
+            ("goal_session_id", self.goal_session_id.as_deref()),
+            ("launch_spec.native_session", self.launch_spec_session()),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|value| (field, value)))
+        .collect()
+    }
+
+    /// The recorded selectors naming a conversation other than `value`.
+    pub(super) fn differing_session_selectors(&self, value: &str) -> Vec<(&'static str, &str)> {
+        self.recorded_session_selectors()
+            .into_iter()
+            .filter(|(_, recorded)| *recorded != value)
+            .collect()
+    }
+
+    /// Drop every selector naming a conversation other than `session`
+    /// (every selector, when it is `None`), for a writer authoritative
+    /// for the conversation: a turn-runner reset or repair, a headless
+    /// turnover. A selector already naming `session` stays, and none
+    /// is invented for it.
+    pub(super) fn clear_session_selectors_differing_from(&mut self, session: Option<&str>) {
+        if self
+            .native_session
+            .as_ref()
+            .is_some_and(|native| Some(native.value.as_str()) != session)
+        {
+            self.native_session = None;
+        }
+        if self.session_value.as_deref() != session {
+            self.session_agent = None;
+            self.session_value = None;
+        }
+        if self.resume.as_deref() != session {
+            self.resume = None;
+        }
+        if self.goal_session_id.as_deref() != session {
+            self.goal_session_id = None;
+        }
+        if self.launch_spec_session() != session {
+            self.clear_launch_spec_session();
+        }
+    }
+
+    /// Drop every selector binding one provider-local session, and no
+    /// other: a session transfer owns the transferred id in every
+    /// form, but a different selector on the archived record is not
+    /// its to erase. Each form binds under its own provider, as
+    /// ownership reads it (#1603 agentctl-orphaned-harness): the plain
+    /// fields under `session_agent`, the top field under the agent it
+    /// names, and the launch spec under the record's harness. Clearing
+    /// by id alone would erase another provider's same string, and
+    /// `session_agent` stays while a plain selector left behind still
+    /// needs it as its provider.
+    pub(super) fn clear_session_selectors_naming(&mut self, session_agent: &str, value: &str) {
+        if self.session_agent.as_deref().unwrap_or(&self.harness) == session_agent {
+            let cleared = [
+                self.session_value.as_deref(),
+                self.resume.as_deref(),
+                self.goal_session_id.as_deref(),
+            ]
+            .contains(&Some(value));
+            if self.session_value.as_deref() == Some(value) {
+                self.session_value = None;
+            }
+            if self.resume.as_deref() == Some(value) {
+                self.resume = None;
+            }
+            if self.goal_session_id.as_deref() == Some(value) {
+                self.goal_session_id = None;
+            }
+            if cleared
+                && self.session_value.is_none()
+                && self.resume.is_none()
+                && self.goal_session_id.is_none()
+            {
+                self.session_agent = None;
+            }
+        }
+        if self
+            .native_session
+            .as_ref()
+            .is_some_and(|native| native.agent == session_agent && native.value == value)
+        {
+            self.native_session = None;
+        }
+        if self.harness == session_agent && self.launch_spec_session() == Some(value) {
+            self.clear_launch_spec_session();
+        }
+    }
+
+    /// Every conversation the record names, by field, when they do not
+    /// all agree (#1603 agentctl-orphaned-harness). The forms are the
+    /// ones binding and ownership already count: the top-level native
+    /// session, the flat observed and asserted fields, and the launch
+    /// spec's. Readers have preferred different fields, and a missing
+    /// top-level field hid the rest, so no caller may choose between
+    /// them. A conversation selector in a recorded argument vector is
+    /// not a form: that vector is what ran once, capture prefers the
+    /// reported session over it, and a replay strips it.
+    ///
+    /// `goal_session_id` is the one veto-only secondary form: never
+    /// the conversation a revive or restart chooses, but an operator
+    /// binding, an ownership claim and the live typing pin, so its
+    /// dissent still refuses. A new-conversation rebind moves it; a
+    /// dissent an earlier build left is not healed here, because a
+    /// genuine disagreement has the same shape, and repeating that
+    /// rebind is the live repair.
+    pub(super) fn session_disagreement(&self) -> Option<Vec<(&'static str, &str)>> {
+        let recorded = self.recorded_session_selectors();
+        let distinct: BTreeSet<&str> = recorded.iter().map(|(_, value)| *value).collect();
+        (distinct.len() > 1).then_some(recorded)
+    }
+
+    /// Drop the launch spec's conversation, keeping the spec's shape: its
+    /// `native_session` key stays, as `null`.
+    pub(super) fn clear_launch_spec_session(&mut self) {
+        if let Some(spec) = self
+            .launch_spec
+            .as_mut()
+            .and_then(|spec| spec.as_object_mut())
+        {
+            spec.insert("native_session".to_owned(), Value::Null);
+        }
     }
 
     /// The `(session_agent, session_value)` pair a delivery target pins.

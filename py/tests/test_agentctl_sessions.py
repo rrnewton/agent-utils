@@ -16,7 +16,7 @@ from typing import cast
 
 import pytest
 
-from agentctl import cli, legacy_cli, mcp
+from agentctl import cli, launch_spec, legacy_cli, mcp
 from agentctl.client import CustomProcessIdentity, HerdrClient, Pane
 from agentctl.errors import (
     AgentCtlError, AgentDeliveryError, AgentPending, AgentPossiblySubmitted, HerdrUnavailable,
@@ -217,12 +217,27 @@ def test_malformed_native_reports_leave_a_loadable_failed_launch(
     assert fake.submitted == []
 
 
+def _turn_selectors(record: AgentRecord, session: str) -> None:
+    """Name one conversation in every selector a turn record can carry."""
+    record.session_agent, record.session_value = record.harness, session
+    record.resume = record.goal_session_id = session
+    record.set_launch_spec(launch_spec.build(
+        source="anchor", captured_at=record.created_at, harness=record.harness,
+        executable=None, argv=[], cwd=record.cwd,
+        native_session=(session, "observed")))
+
+
 def test_headless_reset_clears_the_recovery_conversation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions, _fake, _calls = setup(tmp_path, monkeypatch)
     sessions.start_session("worker", cwd=str(tmp_path), mode="headless")
-    assert sessions.get("worker").native_session is not None
+    started = sessions.get("worker")
+    assert started.native_session is not None
+    # #1603 agentctl-orphaned-harness: no copy of the reset
+    # conversation survives in any selector to veto the next one.
+    _turn_selectors(started, started.native_session["value"])
+    sessions._save(started)
 
     def worker(record: AgentRecord, action: str, **options: object) -> dict[str, object]:
         assert action == "reset"
@@ -232,6 +247,48 @@ def test_headless_reset_clears_the_recovery_conversation(
     sessions.runtime_operation("worker", "reset")
     record = sessions.get("worker")
     assert record.native_session is None and record.session_value is None
+    assert record.session_agent is None
+    assert record.resume is None and record.goal_session_id is None
+    assert record.launch_spec is not None and record.launch_spec["native_session"] is None
+
+
+@pytest.mark.parametrize("action", ["repair", "migrate"])
+def test_headless_sync_aligns_every_selector_with_the_worker(
+    action: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603 agentctl-orphaned-harness: the worker is authoritative for
+    # a turn conversation, so repair and migrate keep selectors that
+    # name its session and clear copies of another one, never leaving
+    # a disagreement behind.
+    sessions, _fake, _calls = setup(tmp_path, monkeypatch)
+    sessions.start_session("worker", cwd=str(tmp_path), mode="headless")
+    started = sessions.get("worker")
+    assert started.native_session is not None
+    old = started.native_session["value"]
+    _turn_selectors(started, old)
+    sessions._save(started)
+    reported = [old]
+
+    def worker(record: AgentRecord, called: str, **options: object) -> dict[str, object]:
+        assert called == action
+        return {"record": {"mode": "headless", "session_id": reported[0]},
+                "result": {action: True}}
+
+    monkeypatch.setattr(sessions, "_worker", worker)
+    sessions.runtime_operation("worker", action)
+    record = sessions.get("worker")
+    assert record.resume == record.goal_session_id == old
+    assert record.launch_spec is not None
+    assert cast(dict[str, str], record.launch_spec["native_session"])["value"] == old
+
+    reported[0] = "sess-new"
+    sessions.runtime_operation("worker", action)
+    record = sessions.get("worker")
+    assert record.session_agent == record.harness
+    assert record.session_value == "sess-new"
+    assert record.native_session is not None and record.native_session["value"] == "sess-new"
+    assert record.resume is None and record.goal_session_id is None
+    assert record.launch_spec is not None and record.launch_spec["native_session"] is None
 
 
 def test_asserted_recovery_conversation_cannot_authorize_input_without_anchors(

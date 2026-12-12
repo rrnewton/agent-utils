@@ -111,6 +111,72 @@ impl Worker {
 }
 
 #[test]
+fn a_turn_runner_reset_clears_every_selector_of_the_old_conversation() {
+    // #1603 agentctl-orphaned-harness: the worker is authoritative
+    // for its conversation, and a Codex reset leaves it none. The
+    // goal pin the Rust sync left behind -- and a resume or launch
+    // spec naming the old id -- must not survive to veto or revive
+    // the conversation the reset ended.
+    let worker = Worker::new();
+    let manager = worker.fixture.manager();
+    let mut record = manager.read_record("worker").unwrap();
+    record.native_session = Some(NativeSession::new("codex", "sess-old", "observed"));
+    record.session_agent = Some("codex".to_owned());
+    record.session_value = Some("sess-old".to_owned());
+    record.resume = Some("sess-old".to_owned());
+    record.goal_session_id = Some("sess-old".to_owned());
+    record.launch_spec.as_mut().unwrap()["native_session"] = json!({
+        "agent": "codex", "value": "sess-old", "source": "observed"
+    });
+    manager.save(&record).unwrap();
+    manager.reset("worker").unwrap();
+    let saved = manager.read_record("worker").unwrap();
+    assert!(
+        saved.native_session.is_none()
+            && saved.session_value.is_none()
+            && saved.resume.is_none()
+            && saved.goal_session_id.is_none()
+            && saved.launch_spec_session().is_none(),
+        "{saved:?}"
+    );
+    assert!(saved.launch_spec.is_some(), "the spec itself survives");
+}
+
+#[test]
+fn a_turn_runner_sync_to_a_new_session_clears_the_old_selectors_only() {
+    // #1603 agentctl-orphaned-harness: repair and reset share this
+    // sync. A worker row naming a new session clears the old goal
+    // and spec selectors, keeps a resume already naming the new
+    // session, and invents no asserted pin for the observed id.
+    let worker = Worker::new();
+    let manager = worker.fixture.manager();
+    let mut record = manager.read_record("worker").unwrap();
+    record.native_session = Some(NativeSession::new("codex", "sess-old", "observed"));
+    record.session_agent = Some("codex".to_owned());
+    record.session_value = Some("sess-old".to_owned());
+    record.resume = Some("sess-new".to_owned());
+    record.goal_session_id = Some("sess-old".to_owned());
+    record.launch_spec.as_mut().unwrap()["native_session"] = json!({
+        "agent": "codex", "value": "sess-old", "source": "observed"
+    });
+    manager
+        .sync_turn_runner_record(
+            &mut record,
+            &json!({"record": {
+                "mode": "headless", "backend": "tmux",
+                "session_id": "sess-new", "presentation_pane": null
+            }}),
+        )
+        .unwrap();
+    assert_eq!(record.session_value.as_deref(), Some("sess-new"));
+    assert_eq!(record.native_session.as_ref().unwrap().value, "sess-new");
+    assert_eq!(record.resume.as_deref(), Some("sess-new"));
+    assert_eq!(record.goal_session_id, None);
+    assert_eq!(record.launch_spec_session(), None);
+    assert_eq!(record.session_disagreement(), None);
+}
+
+#[test]
 fn live_runner_refuses_with_exit_69_and_doctor_advice() {
     let worker = Worker::new();
     worker.process(RUNNER, STARTED);

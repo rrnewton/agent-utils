@@ -657,6 +657,115 @@ fn anchor_keeps_an_asserted_v3_session_asserted() {
 }
 
 #[test]
+fn a_v3_new_conversation_rebind_restarts() {
+    // #1603 agentctl-orphaned-harness: a v3 row has no goal session
+    // of its own, so decoding one synthesizes `goal_session_id` from
+    // its native session, observed or asserted alike. The
+    // new-conversation rebind migrated the row to flat schema 1 and
+    // left that synthesized old id behind, so the disagreement
+    // refusal made an authorised rebind unrestartable.
+    for source in ["observed", "asserted"] {
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, Ordering::Relaxed);
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        fixture
+            .manager()
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    harness: "muse".to_owned(),
+                    harness_args: vec!["--approval-mode=never".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let rule = "─".repeat(40);
+        *fixture.client.screen.lock().unwrap() = Some(format!(
+            "old transcript\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+        ));
+        fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        let pane = record.pane_id.clone().unwrap();
+        if source == "observed" {
+            // The queue follows the session the pane was observed on,
+            // as a start that captured it would have bound it.
+            let queue = manager.queue("worker").unwrap();
+            let pane_bound = record.target().unwrap();
+            record.session_agent = Some("muse".to_owned());
+            record.session_value = Some("sess-old".to_owned());
+            manager.save(&record).unwrap();
+            agent::rebind_queue(&queue, &pane_bound, &record.target().unwrap()).unwrap();
+        }
+        let nested = as_v3(
+            nested_v2_record(&stored(&fixture)),
+            json!({
+                "schema": "agentctl-native-session/v1",
+                "agent": "muse",
+                "value": "sess-old",
+                "source": source,
+            }),
+        );
+        store(&fixture, &nested);
+        let record = manager.load("worker").unwrap();
+        assert_eq!(
+            record.goal_session_id.as_deref(),
+            Some("sess-old"),
+            "{source}"
+        );
+        fixture
+            .client
+            .custom_processes
+            .lock()
+            .unwrap()
+            .remove(&pane);
+        let mut fresh = vec!["/usr/local/bin/muse".to_owned()];
+        fresh.extend(record.arguments.iter().cloned());
+        fresh.extend(["resume".to_owned(), "sess-new".to_owned()]);
+        fixture
+            .client
+            .command_lines
+            .lock()
+            .unwrap()
+            .insert(300, fresh);
+        let rebound = manager
+            .anchor_new_conversation("worker", "sess-new", PendingChoice::Refuse)
+            .unwrap();
+        assert_eq!(rebound["migrated_from"], "agentctl-session/v3", "{source}");
+        let record = manager.load("worker").unwrap();
+        assert_eq!(
+            record.goal_session_id.as_deref(),
+            Some("sess-new"),
+            "{source}"
+        );
+        assert_eq!(record.session_disagreement(), None, "{source}");
+        fixture
+            .client
+            .custom_processes
+            .lock()
+            .unwrap()
+            .insert(pane, record.custom_process_identity.clone().unwrap());
+        let result = manager
+            .restart(
+                "worker",
+                false,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        assert_eq!(result["action"], "restarted", "{source}: {result}");
+        assert_eq!(result["session"], "sess-new", "{source}: {result}");
+    }
+}
+
+#[test]
 fn anchor_failure_leaves_the_nested_row_unchanged() {
     let fixture = Fixture::new();
     let nested = started_nested(&fixture);

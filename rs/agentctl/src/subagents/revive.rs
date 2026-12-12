@@ -435,7 +435,12 @@ pub(super) fn capture_held_session(record: &mut AgentRecord) -> Option<String> {
         [] => None,
         [id] => {
             let native = NativeSession::new(&record.harness, id, "observed");
-            if native.valid_for(record) {
+            // Every recorded selector binds (#1603
+            // agentctl-orphaned-harness), and `valid_for` counts only
+            // the flat fields: a held session contradicting a goal pin
+            // or the launch spec's session is recorded no more than
+            // one contradicting those.
+            if native.valid_for(record) && record.differing_session_selectors(id).is_empty() {
                 record.native_session = Some(native);
                 record.extra.remove(NATIVE_SESSION_UNKNOWN);
             }
@@ -1214,7 +1219,10 @@ impl<A: ManagedApi + ?Sized, D: AgentApi + ?Sized> RecoveryRouting<'_, '_, A, D>
     fn verify_exclusion(&self) -> crate::error::Result<()> {
         let proof = self
             .manager
-            .revive_proof(&self.exclusion.old)
+            .revive_proof(
+                &self.exclusion.old,
+                validated_proof_session(&self.exclusion.old, &self.exclusion.proof),
+            )
             .map_err(|error| AdapterError::unavailable(error.to_string()))?;
         if proof != self.exclusion.proof {
             return Err(AdapterError::unavailable(
@@ -1324,6 +1332,29 @@ fn orphan_proof_fell_back(journal: &Proof, old: &AgentRecord, current: &Proof) -
     journal.kind == "idle_shell"
         && old.pane_id.as_deref() != Some(journal.pane_id.as_str())
         && current.kind == "missing"
+}
+
+/// The stale session a proof may pin a conversation with (#1603
+/// agentctl-orphaned-harness): only the recorded pane's, whose
+/// snapshot agreed the report with the record's conversation. An
+/// orphan candidate is classified by label, directory and idle
+/// shell alone, so its report is unvalidated: it neither supplies
+/// nor vetoes a conversation, and re-proving it needs no pin, as
+/// the orphan search reads the report itself.
+fn validated_proof_session<'a>(record: &AgentRecord, proof: &'a Proof) -> Option<&'a str> {
+    (record.pane_id.as_deref() == Some(proof.pane_id.as_str()))
+        .then_some(proof.reported_session_value.as_deref())
+        .flatten()
+}
+
+/// The pin for re-proving `proof` before launch (#1603
+/// agentctl-orphaned-harness): the recorded pane's proved report
+/// when it made one, else the plan's session. A fresh plan's id is
+/// not the report the snapshot agreed with, so it must not replace
+/// that report; with no proved report, the plan still keeps a
+/// changed presentation from discovering the cwd again.
+fn reproof_session<'a>(record: &AgentRecord, proof: &'a Proof, planned: &'a str) -> &'a str {
+    validated_proof_session(record, proof).unwrap_or(planned)
 }
 
 impl Proof {
@@ -1821,6 +1852,11 @@ struct LaunchPlan {
     options: StartOptions,
     arguments: Vec<String>,
     native: NativeSession,
+    /// `native` was minted by this plan for a Muse record naming no
+    /// usable conversation (#741), so a later plan mints another. Only a
+    /// launched candidate makes such an id durable; a dry run must
+    /// not name it (#1603 agentctl-orphaned-harness).
+    ephemeral_native: bool,
     project_workspace: Option<String>,
     slot_command: Option<String>,
     relay_command: Option<String>,
@@ -1834,7 +1870,11 @@ struct LaunchPlan {
     healed_slot_project: Option<String>,
 }
 
-fn conversation(record: &AgentRecord) -> Result<NativeSession> {
+/// The conversation the record itself names, with no discovery:
+/// `None` when it names none a revive may resume. A plan document
+/// names this, or a pin a plan or candidate already chose, never a
+/// session it discovered for the document alone.
+fn conversation_from_record(record: &AgentRecord) -> Result<Option<NativeSession>> {
     if !record.session_asserted()
         && (record.session_agent.is_some() != record.session_value.is_some()
             || record
@@ -1845,6 +1885,38 @@ fn conversation(record: &AgentRecord) -> Result<NativeSession> {
         return Err(fail(
             "recorded native conversation provider is incomplete or conflicts with the harness",
         ));
+    }
+    let native = record
+        .native_session
+        .clone()
+        .or_else(|| {
+            record
+                .resume
+                .as_deref()
+                .map(|value| NativeSession::new(&record.harness, value, "asserted"))
+        })
+        .or_else(|| {
+            record.observed_session_value().map(|value| {
+                NativeSession::new(
+                    record.session_agent.as_deref().unwrap_or(&record.harness),
+                    value,
+                    "observed",
+                )
+            })
+        })
+        .or_else(|| record.effective_native_session());
+    if native
+        .as_ref()
+        .is_some_and(|native| !native.valid_for(record))
+    {
+        return Err(fail("record has contradictory native conversation IDs"));
+    }
+    Ok(native)
+}
+
+fn conversation(record: &AgentRecord, pinned: Option<&str>) -> Result<NativeSession> {
+    if let Some(native) = conversation_from_record(record)? {
+        return Ok(native);
     }
     // #2124: discovery on disk is the last resort, and several sessions
     // naming this cwd are never guessed between, for every harness: the
@@ -1859,25 +1931,11 @@ fn conversation(record: &AgentRecord) -> Result<NativeSession> {
         }
         SessionDiscovery::None => None,
     };
-    let native = record
-        .native_session
-        .clone()
-        .or_else(|| {
-            record
-                .resume
-                .as_deref()
-                .map(|value| NativeSession::new(&record.harness, value, "asserted"))
-        })
-        .or_else(|| {
-            record.session_value.as_deref().map(|value| {
-                NativeSession::new(
-                    record.session_agent.as_deref().unwrap_or(&record.harness),
-                    value,
-                    "observed",
-                )
-            })
-        })
-        .or_else(|| record.effective_native_session())
+    // A plan or candidate pin (#1603 agentctl-orphaned-harness)
+    // replaces discovery only here: a recorded conversation and
+    // the provider check above still decide first.
+    let native = pinned
+        .map(|value| NativeSession::new(&record.harness, value, "observed"))
         .or_else(|| discovered(discover_claude_session(&claude_config_roots(), record)))
         .or_else(|| discovered(discover_codex_session(record)))
         .or_else(|| discovered(discover_muse_session(record)))
@@ -1986,22 +2044,67 @@ pub(super) fn fresh_revive(record: &AgentRecord) -> Option<(String, String)> {
 }
 
 /// The conversation a revive starts: a requested fresh one, else the recorded one.
-fn revive_conversation(record: &AgentRecord) -> Result<NativeSession> {
+fn revive_conversation(record: &AgentRecord, pinned: Option<&str>) -> Result<NativeSession> {
     match fresh_revive(record) {
         Some((session, _)) => Ok(NativeSession::new(&record.harness, &session, "asserted")),
-        None => recorded_conversation(record),
+        None => recorded_conversation(record, pinned),
     }
 }
 
-/// The conversation a revive resumes: the launch spec's, else the record's own.
-fn recorded_conversation(record: &AgentRecord) -> Result<NativeSession> {
-    match record
-        .launch_spec
-        .as_ref()
-        .and_then(|spec| spec["native_session"]["value"].as_str())
-    {
-        Some(value) => Ok(NativeSession::new(&record.harness, value, "asserted")),
-        None => conversation(record),
+/// Refuse an `action` whose record names more than one conversation
+/// (#1603 agentctl-orphaned-harness), naming every field and id.
+pub(super) fn refuse_recorded_session_disagreement(
+    record: &AgentRecord,
+    action: &str,
+) -> Result<()> {
+    match record.session_disagreement() {
+        Some(recorded) => Err(fail(format!(
+            "refusing to {action} {:?}: its recorded sessions disagree ({}), and agentctl \
+             will not choose between them; correct the record so every field names the \
+             intended conversation, then {action} again",
+            record.name,
+            recorded
+                .iter()
+                .map(|(field, value)| format!("{field} {value:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a new revive, or a restart that relaunches through one,
+/// whose record names more than one conversation (#1603
+/// agentctl-orphaned-harness). An explicit fresh revive resumes none
+/// of them, so it passes. This stays out of
+/// [`recorded_conversation`]: candidate checking for a journal already
+/// launched must keep verifying the conversation that launch chose.
+fn refuse_session_disagreement(record: &AgentRecord, action: &str) -> Result<()> {
+    if fresh_revive(record).is_some() {
+        return Ok(());
+    }
+    refuse_recorded_session_disagreement(record, action)
+}
+
+/// The conversation a revive resumes: the launch spec's, else the
+/// record's own. A top field naming the spec's conversation keeps
+/// its own provenance. Otherwise, when the record fallback names
+/// that conversation, the pin carries exactly an unpinned row's
+/// provenance (#1603 agentctl-orphaned-harness), as in the Python
+/// edition; only when the fallback names another conversation or
+/// none does the spec's mapped source decide, so the spec's value
+/// still verifies a journal already launched.
+fn recorded_conversation(record: &AgentRecord, pinned: Option<&str>) -> Result<NativeSession> {
+    match record.launch_spec_native_session() {
+        Some(spec) => Ok(match &record.native_session {
+            Some(native) if native.value == spec.value => native.clone(),
+            _ => conversation_from_record(record)
+                .ok()
+                .flatten()
+                .filter(|native| native.value == spec.value)
+                .unwrap_or(spec),
+        }),
+        None => conversation(record, pinned),
     }
 }
 
@@ -2106,14 +2209,14 @@ fn with_declared_overrides(record: &AgentRecord, argv: Vec<String>) -> Result<Ve
 }
 
 /// The exact harness arguments a revive of `record` launches.
-fn expected_arguments(record: &AgentRecord) -> Result<Vec<String>> {
+fn expected_arguments(record: &AgentRecord, pinned: Option<&str>) -> Result<Vec<String>> {
     if let Some((session, _)) = fresh_revive(record) {
         if let Some(argv) = spec_arguments(record) {
             let argv = launch_spec::fresh_arguments(&record.harness, &argv, &session)?;
             return with_declared_overrides(record, argv);
         }
         // A fresh Muse with no recorded conversation has no selector to strip (#741).
-        let recorded = match recorded_conversation(record) {
+        let recorded = match recorded_conversation(record, pinned) {
             Ok(native) => native,
             Err(_error) if record.harness == "muse" => {
                 NativeSession::new("muse", &session, "asserted")
@@ -2123,7 +2226,7 @@ fn expected_arguments(record: &AgentRecord) -> Result<Vec<String>> {
         let policy = policy_arguments(record, &recorded)?;
         return fresh_selector(&record.harness, policy, &session);
     }
-    let native = recorded_conversation(record)?;
+    let native = recorded_conversation(record, pinned)?;
     if let Some(argv) = spec_arguments(record) {
         let argv = launch_spec::replay_arguments(&record.harness, &argv, &native.value)?;
         return with_declared_overrides(record, argv);
@@ -2388,6 +2491,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record: &AgentRecord,
         startup_timeout: Duration,
         reuse_pane: Option<String>,
+        pinned: Option<&str>,
     ) -> Result<LaunchPlan> {
         if record.lifecycle != "running" {
             return Err(fail("record lifecycle is not running"));
@@ -2427,6 +2531,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if !cwd.is_dir() || cwd != Path::new(&record.cwd) {
             return Err(fail("recorded starting directory changed"));
         }
+        // Before this plan's profile refresh (#1603
+        // agentctl-orphaned-harness): a refresh carries the spec's
+        // session forward, so it can never resolve the disagreement.
+        refuse_session_disagreement(record, "revive")?;
         if let Some(spec) = record.launch_spec.as_ref() {
             // Declared settings apply at the next natural restart or restore
             // (#1928, owner rule 319): a record started from a profile is
@@ -2448,17 +2556,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     cwd,
                     startup_timeout,
                     reuse_pane,
+                    pinned,
                 )?;
                 plan.refreshed = Some(refreshed);
                 return Ok(plan);
             }
-            return self.spec_launch_plan(record, spec, cwd, startup_timeout, reuse_pane);
+            return self.spec_launch_plan(record, spec, cwd, startup_timeout, reuse_pane, pinned);
         }
         // Muse with no recorded conversation starts fresh with a handoff brief (#741).
-        let auto_fresh_muse = record.harness == "muse"
-            && fresh_revive(record).is_none()
-            && conversation(record).is_err();
-        let recorded = match conversation(record) {
+        // One choice (#1603 agentctl-orphaned-harness): a second
+        // discovery could see a neighbour the first did not.
+        let found = conversation(record, pinned);
+        let auto_fresh_muse =
+            record.harness == "muse" && fresh_revive(record).is_none() && found.is_err();
+        let recorded = match found {
             Ok(native) => native,
             Err(_error) if auto_fresh_muse => {
                 NativeSession::new("muse", &new_conversation_id()?, "asserted")
@@ -2607,7 +2718,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &structured,
             )?,
         };
-        self.finish_launch_plan(record, options, arguments, native, cwd)
+        self.finish_launch_plan(record, options, arguments, native, auto_fresh_muse, cwd)
     }
 
     /// Launch what the spec says: its arguments with one explicit resume, and the environment
@@ -2621,6 +2732,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         cwd: PathBuf,
         startup_timeout: Duration,
         reuse_pane: Option<String>,
+        pinned: Option<&str>,
     ) -> Result<LaunchPlan> {
         let names = spec["environment_names"]
             .as_array()
@@ -2652,7 +2764,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.harness
             )));
         }
-        let native = revive_conversation(record)?;
+        let native = revive_conversation(record, pinned)?;
         let mut options = StartOptions {
             harness: record.harness.clone(),
             profile: record.profile.clone(),
@@ -2689,7 +2801,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             launch_spec::replay_arguments(&record.harness, &argv, &native.value)?
         };
         let arguments = with_declared_overrides(record, arguments)?;
-        self.finish_launch_plan(record, options, arguments, native, cwd)
+        self.finish_launch_plan(record, options, arguments, native, false, cwd)
     }
 
     /// The slot boxing, workspace policy, and identity checks every revive plan shares.
@@ -2699,8 +2811,35 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         mut options: StartOptions,
         arguments: Vec<String>,
         native: NativeSession,
+        ephemeral_native: bool,
         cwd: PathBuf,
     ) -> Result<LaunchPlan> {
+        // A new plan's chosen conversation must agree with every
+        // recorded selector (#1603 agentctl-orphaned-harness). The
+        // disagreement refusal above cannot see a sole veto-only goal
+        // pin, so discovery on disk or an auto-fresh Muse would
+        // otherwise choose another conversation and the candidate
+        // would clear the pin. An explicit fresh mark naming this
+        // exact session is the authorised exception; a journal
+        // already launched plans nothing here, so its chosen
+        // conversation stands.
+        let differing = record.differing_session_selectors(&native.value);
+        if !differing.is_empty()
+            && !fresh_revive(record).is_some_and(|(session, _)| session == native.value)
+        {
+            return Err(fail(format!(
+                "refusing to revive {:?} on session {:?}: it contradicts the recorded \
+                 session ({}), and agentctl will not choose between them; correct the \
+                 record so every field names the intended conversation, then revive again",
+                record.name,
+                native.value,
+                differing
+                    .iter()
+                    .map(|(field, value)| format!("{field} is {value:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
         // #2558: re-validate a stored override and re-render MCP/strict
         // on every relaunch; safety arguments end the vector.
         let arguments = self.render_relaunch_arguments(record, arguments, true)?;
@@ -2896,10 +3035,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                  so revive will not bind it twice (#928). Name this record's own \
                  session with `agentctl bind-session {} <id>` and revive again",
                 owner.name,
-                if native.source == "observed" {
-                    "discovered, not recorded"
-                } else {
+                if recorded {
                     "recorded"
+                } else {
+                    "discovered, not recorded"
                 },
                 record.name,
                 record.name
@@ -2909,6 +3048,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             options,
             arguments,
             native,
+            ephemeral_native,
             project_workspace,
             slot_command,
             relay_command,
@@ -3300,7 +3440,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
-    fn revive_proof(&self, record: &AgentRecord) -> Result<Proof> {
+    fn revive_proof(&self, record: &AgentRecord, pinned: Option<&str>) -> Result<Proof> {
+        // An open journal already pinned the recorded pane's stale
+        // report it proved (#1603 agentctl-orphaned-harness); only
+        // that exact report verifies again, so completion never
+        // discovers a session for it. An orphan report pins nothing.
+        let journalled = if pinned.is_none() {
+            self.journal_proof(&record.name)
+                .and_then(|proof| validated_proof_session(record, &proof).map(str::to_owned))
+        } else {
+            None
+        };
+        let pinned = pinned.or(journalled.as_deref());
         if matches!(self.revive_boot_override(record), BootOverride::Applies) {
             if let Some(refusal) = self.revive_holder_refusal(record) {
                 return Err(fail(refusal));
@@ -3478,7 +3629,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 (Some(agent), Some(value))
                     if stale_custom
                         && agent == &record.harness
-                        && value == &conversation(record)?.value => {}
+                        && value == &conversation(record, pinned)?.value => {}
                 _ => {
                     return Err(fail(
                         "recorded idle pane reports contradictory native session identity",
@@ -3547,7 +3698,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     fn candidate_policy_matches(&self, record: &AgentRecord, old: &AgentRecord) -> Result<bool> {
-        let native = revive_conversation(old)?;
+        // The candidate is the durable pin for a discovered
+        // conversation (#1603 agentctl-orphaned-harness): a fresh
+        // mark or recorded old conversation still decides first, but
+        // verification never discovers another.
+        let pinned = record
+            .native_session
+            .as_ref()
+            .map(|native| native.value.as_str())
+            .or(record.resume.as_deref());
+        let native = revive_conversation(old, pinned)?;
         // A candidate launched by a refreshing revive carries the profile's
         // current policy, not the old generation's (#1928).
         let refreshed = if old.profile.is_some() && old.launch_spec.is_some() {
@@ -3598,7 +3758,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         for effective in effectives {
             // An unrebuildable recorded generation is no match, not
             // an error: the refusal stays the ordinary one (#1992).
-            let expected_arguments = match expected_arguments(effective) {
+            let expected_arguments = match expected_arguments(effective, Some(&native.value)) {
                 Ok(arguments) => arguments,
                 Err(_) if std::ptr::eq(effective, old) => return Ok(false),
                 Err(error) => return Err(error),
@@ -3745,7 +3905,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .as_ref()
             .filter(|native| native.valid_for(candidate))
             .map(|native| native.value.clone())
-            .or_else(|| recorded_conversation(old).ok().map(|native| native.value))
+            .or_else(|| {
+                recorded_conversation(old, candidate.resume.as_deref())
+                    .ok()
+                    .map(|native| native.value)
+            })
             .ok_or_else(|| fail("retained candidate names no native session to match"))?;
         let pane = candidate
             .pane_id
@@ -3908,10 +4072,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(evidence)
     }
 
-    fn revive_plan_document(&self, record: &AgentRecord, action: &str, reason: &str) -> Value {
+    /// One revive plan row. `pinned` is a durable session a plan, a
+    /// candidate or a fresh mark already chose (#1603
+    /// agentctl-orphaned-harness), so it wins over the record: an
+    /// explicit fresh revive and the candidate it launched name the
+    /// fresh conversation, not the recorded one they replace.
+    /// Without one the row names only what the record names, so a
+    /// dry run never discovers the cwd for the document alone.
+    fn revive_plan_document(
+        &self,
+        record: &AgentRecord,
+        action: &str,
+        reason: &str,
+        pinned: Option<&NativeSession>,
+    ) -> Value {
+        let native = pinned
+            .cloned()
+            .or_else(|| conversation_from_record(record).ok().flatten());
         json!({ "name":record.name, "token":record.token, "harness":record.harness,
             "profile":record.profile, "model":record.model, "cwd":record.cwd, "slot":record.slot,
-            "native_session":conversation(record).ok(), "action":action, "reason":reason })
+            "native_session":native, "action":action, "reason":reason })
     }
 
     /// What a revive of `old` changed because it rebuilt the launch from the
@@ -4013,7 +4193,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Inspect the same generations that completion will use, without acquiring locks or saving.
     fn pending_revive_plan(&self, journal: &Journal, old: &AgentRecord, stopped: &[u8]) -> Value {
-        let inspection = (|| -> Result<()> {
+        let inspection = (|| -> Result<Option<NativeSession>> {
             let active_path = self.directory(&journal.name)?;
             let archive_path = self
                 .registry
@@ -4123,7 +4303,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // candidate, never for a changed presentation.
             let reused =
                 !published && candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
-            match self.revive_proof(old) {
+            match self.revive_proof(old, None) {
                 Ok(current) => {
                     if current != journal.proof
                         && !(published && current.kind == "missing")
@@ -4138,15 +4318,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     }
                 }
             }
-            Ok(())
+            // The candidate is the durable pin (#1603
+            // agentctl-orphaned-harness), as in verification.
+            Ok(candidate.native_session.clone().or_else(|| {
+                candidate
+                    .resume
+                    .as_deref()
+                    .map(|value| NativeSession::new(&candidate.harness, value, "asserted"))
+            }))
         })();
         let mut result = match inspection {
-            Ok(()) => self.revive_plan_document(
+            Ok(pinned) => self.revive_plan_document(
                 old,
                 "recover",
                 "incomplete revive transaction; rerun the same command without another launch",
+                pinned.as_ref(),
             ),
-            Err(error) => self.revive_plan_document(old, "blocked", &error.to_string()),
+            Err(error) => self.revive_plan_document(old, "blocked", &error.to_string(), None),
         };
         result["transaction_phase"] = json!(journal.phase);
         result
@@ -4156,6 +4344,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         timeout: Duration,
+        planned: Option<&str>,
     ) -> Result<(LaunchPlan, Proof)> {
         if let BootOverride::Refuse(message) = self.revive_boot_override(record) {
             return Err(fail(message));
@@ -4180,7 +4369,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )))
             }
         }
-        let proof = self.revive_proof(record)?;
+        let proof = self.revive_proof(record, planned)?;
         // Pane reuse (#744): a proved idle shell is relaunched in place. Custom panes
         // are the ones Herdr restores as shells; owned native presentations are
         // already closed and replaced by revive cleanup. A pane that still reports
@@ -4198,7 +4387,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             && record.workspace_id.as_deref() == Some(proof.workspace_id.as_str())
             && matches!(record.adapter.as_str(), "herdr-pane" | "herdr-relay"))
         .then(|| proof.pane_id.clone());
-        let plan = self.revive_launch_plan(record, timeout, reuse_pane)?;
+        // The recorded pane's stale report, which the proof just
+        // agreed with, is a pin too: planning must not discover the
+        // cwd a second time. An orphan report was agreed with
+        // nothing, and an explicit fresh mark already chose another
+        // conversation, so neither is.
+        let planned = planned.or_else(|| {
+            fresh_revive(record)
+                .is_none()
+                .then_some(validated_proof_session(record, &proof))
+                .flatten()
+        });
+        let plan = self.revive_launch_plan(record, timeout, reuse_pane, planned)?;
+        // A restart's pin is not a caller selector (#1603
+        // agentctl-orphaned-harness): a record rewritten to another
+        // conversation during the exit refuses instead of replacing it.
+        if let Some(planned) = planned.filter(|planned| *planned != plan.native.value) {
+            return Err(fail(format!(
+                "refusing to revive {:?} on session {:?}: its restart planned \
+                 {planned:?} before the exit, and agentctl will not choose \
+                 another conversation",
+                record.name, plan.native.value
+            )));
+        }
         Ok((plan, proof))
     }
 
@@ -4210,6 +4421,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         source: &PinnedAgentDirectory,
         content: &[u8],
         proof: &Proof,
+        planned: &str,
     ) -> Result<()> {
         match fs::symlink_metadata(operation) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -4317,7 +4529,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             None
         };
         if self.record_bytes(source)? != content
-            || self.revive_proof(old)? != *proof
+            || self.revive_proof(old, Some(reproof_session(old, proof, planned)))? != *proof
             || directory_names(&held)? != entries
         {
             return Err(fail(
@@ -4361,7 +4573,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail("orphaned revive setup publication changed generation"));
         }
         Self::verify_pinned_agent_directory(&parent)?;
-        if self.record_bytes(source)? != content || self.revive_proof(old)? != *proof {
+        if self.record_bytes(source)? != content
+            || self.revive_proof(old, Some(reproof_session(old, proof, planned)))? != *proof
+        {
             return Err(fail(
                 "old presentation changed while preserving revive setup",
             ));
@@ -4405,6 +4619,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "unknown agent {agent_name:?}; no archived record either"
             ))
         })?;
+        // Checked where it sits (#1603 agentctl-orphaned-harness), before
+        // the dry-run answer and before the rename: a disagreement must
+        // not restore the record and mark it running first.
+        refuse_session_disagreement(&read_record_at(&archived, agent_name)?.1, "revive")?;
         if dry_run {
             return Ok(
                 json!({"name": agent_name, "archived": archived, "action": "revive",
@@ -4443,7 +4661,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         startup_timeout: Duration,
     ) -> Result<Value> {
-        self.revive_with_mode(agent_name, false, None, startup_timeout, false, true)
+        self.revive_with_mode(agent_name, false, None, startup_timeout, false, true, None)
     }
 
     /// Wait for an idle turn with nothing queued, exit the harness in
@@ -4748,6 +4966,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.harness
             )));
         }
+        // Before the recorded session is read, the exit, and a
+        // profile refresh that rebuilds the spec around one of the
+        // ids (#1603 agentctl-orphaned-harness). A revive journal
+        // this restart resumes was already launched, so its chosen
+        // conversation stands, as in candidate checking.
+        if resuming_revive.is_none() {
+            refuse_session_disagreement(&record, "restart")?;
+        }
         let recorded = record
             .effective_native_session()
             .map(|native| native.value)
@@ -4772,6 +4998,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         };
+        // A sole goal pin is no recorded session above, but it still
+        // vetoes the running argv's (#1603 agentctl-orphaned-harness),
+        // before any exit. A resumed journal and an explicit fresh
+        // mark already chose their conversation.
+        if resuming_revive.is_none() && fresh_revive(&record).is_none() {
+            let differing = record.differing_session_selectors(&session);
+            if !differing.is_empty() {
+                return Err(fail(format!(
+                    "running session {session:?} contradicts the recorded session for \
+                     '{agent_name}' ({}); refusing to restart",
+                    differing
+                        .iter()
+                        .map(|(field, value)| format!("{field} is {value:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
         // Restart journal (R1 gap 2): planned -> exiting -> exited ->
         // removed on success, so an interrupted restart is visible and
         // resumable. `exiting` is written with the captured notes
@@ -4817,16 +5061,38 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // A resumed relaunch was already planned (and any profile
         // refresh applied) before its revive journal was written, so
         // neither is decided again here.
-        let profile_changes = if resuming_revive.is_some() {
-            None
+        let (profile_changes, planned) = if resuming_revive.is_some() {
+            (None, None)
         } else if refresh_profile {
             let (refreshed, changed) = self.refreshed_from_profile(&record)?;
-            self.revive_launch_plan(&refreshed, startup_timeout, Some(pane.clone()))?;
-            Some(changed)
+            let plan =
+                self.revive_launch_plan(&refreshed, startup_timeout, Some(pane.clone()), None)?;
+            (Some(changed), Some(plan.native.value))
         } else {
-            self.revive_launch_plan(&record, startup_timeout, Some(pane.clone()))?;
-            None
+            let plan =
+                self.revive_launch_plan(&record, startup_timeout, Some(pane.clone()), None)?;
+            (None, Some(plan.native.value))
         };
+        // The plan itself is a selector this restart must agree with
+        // (#1603 agentctl-orphaned-harness): a running argv naming a
+        // conversation no field records leaves discovery, or an
+        // auto-fresh Muse, free to choose another one, and the
+        // recorded selectors alone cannot veto it. Refuse while the
+        // harness still runs. An explicit fresh mark already chose
+        // its conversation, as a resumed journal did.
+        if fresh_revive(&record).is_none() {
+            if let Some(planned) = planned.as_deref().filter(|planned| *planned != session) {
+                return Err(fail(format!(
+                    "restart session {session:?} for '{agent_name}' is not the conversation \
+                     revive would resume ({planned:?}); refusing to restart it on another \
+                     one: record the running session with `agentctl bind-session \
+                     {agent_name} {session}`, then restart again"
+                )));
+            }
+        }
+        // Agreeing is not enough: that pin, not a second discovery
+        // after the idle wait, is what the revive below resumes.
+        let planned = planned.filter(|_| fresh_revive(&record).is_none());
         let identity = if record.anchors_with_harness_identity() {
             record.harness_anchor().cloned()
         } else {
@@ -4973,7 +5239,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if profile_changes.is_some() {
                 self.refresh_profile(agent_name)?;
             }
-            self.revive(agent_name, false, Some(&record.token), startup_timeout)
+            self.revive_with_mode(
+                agent_name,
+                false,
+                Some(&record.token),
+                startup_timeout,
+                false,
+                false,
+                planned.as_deref(),
+            )
         };
         let result = relaunch().map_err(|error| {
             fail(format!(
@@ -5287,9 +5561,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             startup_timeout,
             abandon_candidate,
             false,
+            None,
         )
     }
 
+    // A restart's planned conversation rides beside the revive flags
+    // (#1603 agentctl-orphaned-harness); a pending journal ignores it.
+    #[allow(clippy::too_many_arguments)]
     fn revive_with_mode(
         &self,
         agent_name: &str,
@@ -5298,6 +5576,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         startup_timeout: Duration,
         abandon_candidate: bool,
         recorded_only: bool,
+        planned: Option<&str>,
     ) -> Result<Value> {
         let mut result = self.revive_once(
             agent_name,
@@ -5306,6 +5585,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             startup_timeout,
             abandon_candidate,
             recorded_only,
+            planned,
         )?;
         if let Some(archive) = result["archive"].as_str().filter(|_| !dry_run) {
             match self.carry_over_queue(agent_name, Path::new(archive)) {
@@ -5358,6 +5638,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn revive_once(
         &self,
         agent_name: &str,
@@ -5366,6 +5647,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         startup_timeout: Duration,
         abandon_candidate: bool,
         recorded_only: bool,
+        planned: Option<&str>,
     ) -> Result<Value> {
         name(agent_name)?;
         if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
@@ -5400,6 +5682,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let (mut old, stopped) = stopped_artifact(&self.registry, &journal)?;
                 old.lifecycle = "running".to_owned();
                 if let Some(check) = self.abandonable(&journal)? {
+                    // Abandonment leaves the old record untouched (#1603
+                    // agentctl-orphaned-harness), so its explicit fresh
+                    // mark is the relaunch's durable pin. The dead
+                    // candidate's own id is not: a discovered or
+                    // auto-fresh relaunch plans again.
+                    let fresh = fresh_revive(&old)
+                        .map(|(session, _)| NativeSession::new(&old.harness, &session, "asserted"));
                     let mut plan = match (check, abandon_candidate) {
                         (CandidateCheck::Dead(evidence), _)
                         | (CandidateCheck::NotOurs(evidence), _)
@@ -5410,6 +5699,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                                 "the interrupted revive's candidate is abandoned ({evidence}): \
                                  the attempt is kept as evidence and the agent launches again"
                             ),
+                            fresh.as_ref(),
                         ),
                         (CandidateCheck::Live(evidence), true) => self.revive_plan_document(
                             &old,
@@ -5417,6 +5707,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             &format!(
                                 "the interrupted revive's candidate is not abandoned: {evidence}"
                             ),
+                            None,
                         ),
                         (CandidateCheck::Unproven(evidence), false) => {
                             match self.failed_candidate_pane(&journal)? {
@@ -5429,6 +5720,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                                          this revive opened and closes): the attempt is kept as \
                                          evidence and the agent launches again"
                                     ),
+                                    fresh.as_ref(),
                                 ),
                                 None => self.pending_revive_plan(&journal, &old, &stopped),
                             }
@@ -5461,30 +5753,45 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     &record,
                     "skip",
                     "record lifecycle is not running",
+                    None,
                 ));
             }
             if self.revive_liveness(&record) == ProcessLiveness::Alive {
-                let mut plan =
-                    self.revive_plan_document(&record, "skip", "recorded harness process is alive");
+                let mut plan = self.revive_plan_document(
+                    &record,
+                    "skip",
+                    "recorded harness process is alive",
+                    None,
+                );
                 if let Some(slot_owner) = self.live_slot_owner(&record) {
                     plan["slot_owner"] = slot_owner;
                 }
                 return Ok(plan);
             }
-            return Ok(match self.preflight_revive(&record, startup_timeout) {
-                Ok(_) => {
-                    let mut plan = self.revive_plan_document(
-                        &record,
-                        "revive",
-                        "recorded harness is dead and recovery policy is verified",
-                    );
-                    if let Some(report) = self.planned_profile_refresh(&record) {
-                        plan["profile_refresh"] = report;
+            return Ok(
+                match self.preflight_revive(&record, startup_timeout, planned) {
+                    Ok((launch, _proof)) => {
+                        // An auto-fresh id this plan minted is not the
+                        // one a real revive would mint (#1603
+                        // agentctl-orphaned-harness), and the record it
+                        // was minted for names no usable conversation, so the
+                        // row names none.
+                        let mut plan = self.revive_plan_document(
+                            &record,
+                            "revive",
+                            "recorded harness is dead and recovery policy is verified",
+                            (!launch.ephemeral_native).then_some(&launch.native),
+                        );
+                        if let Some(report) = self.planned_profile_refresh(&record) {
+                            plan["profile_refresh"] = report;
+                        }
+                        plan
                     }
-                    plan
-                }
-                Err(error) => self.revive_plan_document(&record, "blocked", &error.to_string()),
-            });
+                    Err(error) => {
+                        self.revive_plan_document(&record, "blocked", &error.to_string(), None)
+                    }
+                },
+            );
         }
         let _name = self.lock(agent_name)?;
         let _identity = self.identity_lock()?;
@@ -5573,6 +5880,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 startup_timeout,
                 false,
                 recorded_only,
+                planned,
             )?;
             result["abandoned_candidate"] = abandoned;
             return Ok(result);
@@ -5591,7 +5899,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "no recorded native session; recorded-only revive refuses discovery",
             ));
         }
-        let (plan, proof) = self.preflight_revive(&record, startup_timeout)?;
+        let (plan, proof) = self.preflight_revive(&record, startup_timeout, planned)?;
         let pinned = self.pinned_agent_directory(agent_name)?;
         let original = self.record_bytes(&pinned)?;
         let snapshot: AgentRecord =
@@ -5607,7 +5915,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let _pane = self.pane_lock(&proof.pane_id)?;
         if self.record_bytes(&pinned)? != original
             || self.revive_liveness(&record) != ProcessLiveness::Dead
-            || self.revive_proof(&record)? != proof
+            || self.revive_proof(
+                &record,
+                Some(reproof_session(&record, &proof, &plan.native.value)),
+            )? != proof
         {
             return Err(fail(
                 "revive source generation or runtime changed before launch",
@@ -5624,7 +5935,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent::create_private_directory(&root, "revive journal directory", false, false)?;
         agent::sync_directory(&self.registry)?;
         let operation = root.join(&record.token);
-        self.preserve_unlaunched_setup(&record, &operation, &pinned, &original, &proof)?;
+        self.preserve_unlaunched_setup(
+            &record,
+            &operation,
+            &pinned,
+            &original,
+            &proof,
+            &plan.native.value,
+        )?;
         DirBuilder::new()
             .mode(0o700)
             .create(&operation)
@@ -5788,7 +6106,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // so the idle-shell proof cannot be re-derived; it was proved at launch.
         let reused = candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
         let proof_stands = reused || {
-            let current = self.revive_proof(&record)?;
+            let current = self.revive_proof(&record, None)?;
             current == journal.proof || orphan_proof_fell_back(&journal.proof, &record, &current)
         };
         if self.record_bytes(&pinned)? != original || !proof_stands {
@@ -6368,7 +6686,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // missing proof (#2882): no snapshot of its changed pane.
                 let reused = candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
                 let fell_back = !reused && {
-                    let current = self.revive_proof(old)?;
+                    let current = self.revive_proof(old, None)?;
                     if current != journal.proof
                         && !orphan_proof_fell_back(&journal.proof, old, &current)
                     {
@@ -6389,7 +6707,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 if self.record_bytes(&pinned)? != bytes
                     || (!reused && {
-                        let current = self.revive_proof(old)?;
+                        let current = self.revive_proof(old, None)?;
                         current != journal.proof
                             && !orphan_proof_fell_back(&journal.proof, old, &current)
                     })
@@ -6452,7 +6770,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let current = if reused {
             journal.proof.clone()
         } else {
-            self.revive_proof(old)?
+            self.revive_proof(old, None)?
         };
         // An adopted agent's pane was never agentctl's to close, even as an idle shell.
         // Nor does cleanup close through a read-snapshotting client
@@ -6479,7 +6797,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // fresh proof naming the old recorded pane refuses too:
             // the recorded seat proves present again, so the stale
             // presentation cleanup guards is not gone.
-            let after_close = self.revive_proof(old)?;
+            let after_close = self.revive_proof(old, None)?;
             if after_close.kind != "missing"
                 && (after_close.pane_id == journal.proof.pane_id
                     || old.pane_id.as_deref() == Some(after_close.pane_id.as_str()))
@@ -6628,7 +6946,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Err(error) => {
                     blocked += 1;
                     let record = self.read_record(&name).ok();
-                    agents.push(record.as_ref().map_or_else(|| json!({"name":name,"token":expected,"action":"blocked","reason":error.to_string()}), |record| self.revive_plan_document(record, "blocked", &error.to_string())));
+                    agents.push(record.as_ref().map_or_else(|| json!({"name":name,"token":expected,"action":"blocked","reason":error.to_string()}), |record| self.revive_plan_document(record, "blocked", &error.to_string(), None)));
                 }
             }
         }
@@ -6875,9 +7193,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             names.sort();
         }
         let old_spec = record.launch_spec.as_ref();
+        // A refresh changes the launch, not the conversation's
+        // provenance (#1603 agentctl-orphaned-harness): the spec's
+        // copy keeps its own source, and a copy synthesized from the
+        // top field keeps the top field's.
         let session = old_spec
-            .and_then(|spec| spec["native_session"]["value"].as_str().map(str::to_owned))
-            .or_else(|| record.effective_native_session().map(|native| native.value));
+            .and_then(|spec| {
+                let native = &spec["native_session"];
+                let value = native["value"].as_str()?;
+                let source = native["source"]
+                    .as_str()
+                    .filter(|source| launch_spec::NATIVE_SOURCES.contains(source))
+                    .unwrap_or("asserted");
+                Some((value.to_owned(), source.to_owned()))
+            })
+            .or_else(|| {
+                record.native_session.as_ref().map(|native| {
+                    (
+                        native.value.clone(),
+                        if native.source == "observed" {
+                            "observed".to_owned()
+                        } else {
+                            "asserted".to_owned()
+                        },
+                    )
+                })
+            });
         let old_argv = spec_arguments(record).unwrap_or_else(|| record.arguments.clone());
         let mut changed = Vec::new();
         if record.model_override.is_none() && record.model != profile.model {
@@ -6916,7 +7257,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot_project: refreshed.slot_project.as_deref(),
             slot_isolation: refreshed.slot_isolation.as_deref(),
             workspace_label: label,
-            native_session: session.as_deref().map(|value| (value, "asserted")),
+            native_session: session
+                .as_ref()
+                .map(|(value, source)| (value.as_str(), source.as_str())),
         })?);
         if refreshed.args_override.is_some() {
             if let Some(spec) = refreshed
@@ -6953,6 +7296,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent '{agent_name}' still runs its harness; use `agentctl restart {agent_name} --refresh-profile`"
             )));
         }
+        // The refresh rebuilds the spec around one recorded id, so it
+        // may not choose between disagreeing selectors (#1603
+        // agentctl-orphaned-harness), as a revive plan may not. The
+        // shared rebuild itself stays unguarded for a journal already
+        // launched and for read-only drift.
+        refuse_session_disagreement(&record, "refresh")?;
         let (refreshed, changed) = self.refreshed_from_profile(&record)?;
         self.save(&refreshed)?;
         Ok(json!({
@@ -7414,9 +7763,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         {
             return Ok(None);
         }
-        let Ok(native) = recorded_conversation(&record) else {
+        let Ok(native) = recorded_conversation(&record, None) else {
             return Ok(None);
         };
+        // A discovered session contradicting a recorded selector -- a
+        // sole goal pin above all -- is not this record's conversation
+        // to judge missing and replace fresh (#1603
+        // agentctl-orphaned-harness); the revive plan refuses it.
+        if !record.differing_session_selectors(&native.value).is_empty() {
+            return Ok(None);
+        }
         // Only a verdict of "missing" from a real configuration directory starts fresh: a wrong
         // guess would throw away a conversation that could have been resumed.
         Ok(
