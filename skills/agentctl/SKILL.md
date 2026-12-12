@@ -140,6 +140,40 @@ An agentcloud profile's `title`, `workspace`, and `node_id` may contain `{name}`
 and `{cwd}` (the agent's directory); `--cloud-title` sets the title on the
 command line. The session title defaults to the agent name.
 
+## Prepare a coordinator succession
+
+For a named successor, use the journal before changing any lane or chat route.
+
+```sh
+agentctl --registry R coordinator handoff plan NEXT --profile PROFILE --cwd PROJECT
+agentctl --registry R start NEXT --profile PROFILE --cwd PROJECT --no-edges --purpose 'PURPOSE FROM PLAN'
+agentctl --registry R coordinator handoff prepare HANDOFF_ID
+agentctl --registry R coordinator handoff status
+agentctl --registry R coordinator handoff abort HANDOFF_ID
+```
+
+Use the exact purpose and ID printed by `plan`. Check the profile and its effective local
+configuration before starting it. The successor must use an owned interactive Herdr launch
+with chat and Discord disabled, a fresh conversation and no management edges. This command
+checks the recorded managed-start arguments against the checked profile and refuses explicit
+channel/plugin flags. This does not prove that ambient plugins are disabled or credentials
+are fenced. Keep the new coordinator
+idle and keep the outgoing coordinator in charge.
+
+The private journal pins the designation, original lane inventory, and prepared successor
+generation. An identical plan or prepare request can be repeated. Status rereads the evidence
+and reports changed generations instead of accepting whichever agent now has the same name.
+It exits 75 when an existing journal can no longer be verified. Use `abort HANDOFF_ID`
+to archive a stale or unwanted preparation and allow a fresh plan. The abort is repeatable
+and leaves any successor, lane, designation and chat route alone.
+
+A prepared report proves the planned runtime and lane inventory at verification time. Routing
+and exit stay gated. A later command must compare the saved generations and manager edges under
+their lifecycle locks before moving direct lane edges, prove lane notification and brief
+receipt, and reconcile pending chat delivery under a single bridge owner before authorizing
+designation and retirement. The independent legacy handover commands below do not consult
+this journal. Keep them out of a staged succession until those checks are available.
+
 ## Coordinator handover: retire a coordinator without losing team messages
 
 When the registry's designated coordinator changes (a session is retired and a successor takes over), inter-team delivery through `agent-teams` follows the designation — but only declarations that name the registry resolve it. A declaration pinned to the old coordinator's name keeps delivering into its unread queue while every listing shows the new coordinator as live. Hand over in this order:

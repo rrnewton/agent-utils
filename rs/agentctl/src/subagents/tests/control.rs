@@ -2072,3 +2072,265 @@ fn raw_slash_authorizes_after_the_delivery_lock_wait_not_before_it() {
         );
     }
 }
+
+fn coordinator_handoff_profile(fixture: &Fixture) {
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "--quiet"])
+        .current_dir(&fixture.root)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        fixture.root.join(".git/info/exclude"),
+        ".agentctl/profiles.json\n",
+    )
+    .unwrap();
+    let profiles = fixture.root.join(".agentctl");
+    agent::create_private_directory(&profiles, "test profile directory", false, false).unwrap();
+    agent::atomic_json(
+        &profiles.join("profiles.json"),
+        &json!({
+            "schema": "agentctl-profiles/v1",
+            "profiles": {
+                "operator": {
+                    "harness": "codex", "mode": "interactive", "argv": ["--yolo"]
+                }
+            }
+        }),
+    )
+    .unwrap();
+}
+
+fn coordinator_handoff_agent(fixture: &Fixture, name: &str, pid: u64) {
+    register(fixture, name, pid);
+    let manager = fixture.manager();
+    let mut record = manager.load(name).unwrap();
+    let pane = format!("{name}-pane");
+    record.cwd = fixture.root.display().to_string();
+    record.workspace_id = Some("workspace".to_owned());
+    record.terminal_id = Some(fixture.client.terminal(&pane));
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: pane.clone(),
+        tab_id: format!("{name}-tab"),
+        workspace_id: "workspace".to_owned(),
+    });
+    fixture
+        .client
+        .harness_pids
+        .lock()
+        .unwrap()
+        .insert(pane.clone(), pid);
+    fixture
+        .client
+        .herdr_names
+        .lock()
+        .unwrap()
+        .insert(name.to_owned(), pane.clone());
+    let session = format!("{name}-conversation");
+    record.session_agent = Some("codex".to_owned());
+    record.session_value = Some(session.clone());
+    record.native_session = Some(NativeSession::new("codex", &session, "observed"));
+    fixture.client.launches.lock().unwrap().insert(
+        pane,
+        ("codex".to_owned(), vec!["--session-id".to_owned(), session]),
+    );
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    manager.save(&record).unwrap();
+}
+
+#[test]
+fn coordinator_handoff_reopens_and_verifies_the_planned_successor_and_lanes() {
+    let fixture = Fixture::new();
+    coordinator_handoff_profile(&fixture);
+    coordinator_handoff_agent(&fixture, "old", 81);
+    coordinator_handoff_agent(&fixture, "manager", 82);
+    coordinator_handoff_agent(&fixture, "nested", 83);
+    let manager = fixture.manager();
+    manager.coordinator_set("old").unwrap();
+    manager
+        .manage("nested", ManageAction::By("manager".to_owned()))
+        .unwrap();
+    let plan = manager
+        .plan_coordinator_handoff("new", "operator", &fixture.root)
+        .unwrap();
+    assert_eq!(plan["phase"], "planned");
+    assert_eq!(plan["lanes"][0]["direct"], true);
+    assert_eq!(plan["lanes"][1]["parent"], "manager");
+    let id = plan["id"].as_str().unwrap();
+    assert!(manager.prepare_coordinator_handoff("wrong").is_err());
+    assert!(manager.prepare_coordinator_handoff(id).is_err());
+
+    coordinator_handoff_agent(&fixture, "new", 84);
+    let mut successor = manager.load("new").unwrap();
+    successor.profile = Some("operator".to_owned());
+    successor.set_purpose(plan["launch_purpose"].as_str());
+    successor.arguments = vec!["--yolo".to_owned()];
+    successor.user_args = Some(successor.arguments.clone());
+    let launch = crate::subagents::launch_spec::build(crate::subagents::launch_spec::SpecFields {
+        source: "start",
+        captured_at: successor.created_at,
+        harness: &successor.harness,
+        executable: None,
+        argv: &successor.arguments,
+        cwd: &successor.cwd,
+        profile: successor.profile.as_deref(),
+        environment_names: &[],
+        slot: None,
+        slot_project: None,
+        slot_isolation: None,
+        workspace_label: None,
+        native_session: None,
+    })
+    .unwrap();
+    let mut unsafe_launch = launch.clone();
+    unsafe_launch["argv"] = json!(["--yolo", "--channels=plugin:discord"]);
+    successor.launch_spec = Some(unsafe_launch);
+    manager.save(&successor).unwrap();
+    let error = manager.prepare_coordinator_handoff(id).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("recorded launch explicitly loads"),
+        "{error}"
+    );
+    successor.launch_spec = Some(launch);
+    successor.user_args = Some(vec!["--yolo".to_owned(), "--some-other-option".to_owned()]);
+    manager.save(&successor).unwrap();
+    let error = manager.prepare_coordinator_handoff(id).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("do not match the checked profile"),
+        "{error}"
+    );
+    successor.user_args = Some(successor.arguments.clone());
+    manager.save(&successor).unwrap();
+    fixture
+        .client
+        .sessionless_panes
+        .lock()
+        .unwrap()
+        .insert("new-pane".to_owned());
+    assert!(
+        manager.prepare_coordinator_handoff(id).is_err(),
+        "a missing conversation blocks preparation"
+    );
+    fixture
+        .client
+        .sessionless_panes
+        .lock()
+        .unwrap()
+        .remove("new-pane");
+
+    let restarted = fixture.manager();
+    let prepared = restarted.prepare_coordinator_handoff(id).unwrap();
+    assert_eq!(prepared["phase"], "prepared");
+    assert_eq!(prepared["verified"], true);
+    assert_eq!(prepared["routing_ready"], false);
+    assert_eq!(prepared["exit_ready"], false);
+    assert!(
+        !prepared.to_string().contains("new-generation"),
+        "status must redact tokens"
+    );
+    assert_eq!(restarted.prepare_coordinator_handoff(id).unwrap(), prepared);
+    assert_eq!(restarted.coordinator_handoff_status().unwrap(), prepared);
+    assert_eq!(restarted.coordinator_show().unwrap()["name"], "old");
+    assert_eq!(record(&fixture, "nested")["managed_by"]["agent"], "manager");
+    assert_eq!(
+        restarted
+            .plan_coordinator_handoff("new", "operator", &fixture.root)
+            .unwrap(),
+        prepared
+    );
+
+    successor.token = "replacement-generation".to_owned();
+    restarted.save(&successor).unwrap();
+    let stale = restarted.coordinator_handoff_status().unwrap();
+    assert_eq!(stale["verified"], false);
+    assert_eq!(stale["blocker"], "prepared successor generation changed");
+    assert!(restarted.prepare_coordinator_handoff(id).is_err());
+    let successor_before_abort = record(&fixture, "new");
+    assert_eq!(
+        restarted.abort_coordinator_handoff(id).unwrap()["phase"],
+        "aborted"
+    );
+    assert_eq!(record(&fixture, "new"), successor_before_abort);
+    assert_eq!(restarted.coordinator_show().unwrap()["name"], "old");
+    assert_eq!(record(&fixture, "nested")["managed_by"]["agent"], "manager");
+}
+
+#[test]
+fn coordinator_handoff_rejects_stale_inventory_and_designation_without_mutation() {
+    let fixture = Fixture::new();
+    coordinator_handoff_profile(&fixture);
+    coordinator_handoff_agent(&fixture, "old", 81);
+    coordinator_handoff_agent(&fixture, "worker", 82);
+    let manager = fixture.manager();
+    manager.coordinator_set("old").unwrap();
+    let plan = manager
+        .plan_coordinator_handoff("new", "operator", &fixture.root)
+        .unwrap();
+    let journal = registry(&fixture).join("coordinator-handoffs/active.json");
+    let contents = fs::read(&journal).unwrap();
+    assert!(manager
+        .plan_coordinator_handoff("other", "operator", &fixture.root)
+        .is_err());
+
+    let mut worker = manager.load("worker").unwrap();
+    worker.token = "worker-replacement".to_owned();
+    manager.save(&worker).unwrap();
+    let changed = manager.coordinator_handoff_status().unwrap();
+    assert_eq!(changed["verified"], false);
+    assert_eq!(
+        changed["blocker"],
+        "lane inventory or a recorded lane generation changed"
+    );
+    assert!(manager
+        .prepare_coordinator_handoff(plan["id"].as_str().unwrap())
+        .is_err());
+    assert_eq!(fs::read(&journal).unwrap(), contents);
+
+    manager.coordinator_set("worker").unwrap();
+    let changed = manager.coordinator_handoff_status().unwrap();
+    assert_eq!(changed["verified"], false);
+    assert_eq!(
+        changed["blocker"],
+        "outgoing coordinator or designation generation changed"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), contents);
+
+    let wrong = crate::chat_runtime::random_operation_uuid().unwrap();
+    assert!(manager.abort_coordinator_handoff(&wrong).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), contents);
+    assert!(manager.abort_coordinator_handoff("../active").is_err());
+
+    let id = plan["id"].as_str().unwrap();
+    let aborted = manager.abort_coordinator_handoff(id).unwrap();
+    assert_eq!(aborted["replayed"], false);
+    assert_eq!(
+        fs::read(aborted["archive"].as_str().unwrap()).unwrap(),
+        contents
+    );
+    assert!(!journal.exists());
+    assert!(manager.coordinator_handoff_status().is_err());
+    assert_eq!(
+        manager.abort_coordinator_handoff(id).unwrap()["replayed"],
+        true
+    );
+
+    let fresh = manager
+        .plan_coordinator_handoff("other", "operator", &fixture.root)
+        .unwrap();
+    assert_ne!(fresh["id"], plan["id"]);
+    assert_eq!(
+        manager.abort_coordinator_handoff(id).unwrap()["replayed"],
+        true
+    );
+    assert_eq!(manager.coordinator_handoff_status().unwrap(), fresh);
+    assert_eq!(manager.coordinator_show().unwrap()["name"], "worker");
+}

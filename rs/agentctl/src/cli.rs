@@ -540,6 +540,39 @@ enum CoordinatorCommand {
     Show,
     /// Remove the designation
     Clear,
+    /// Prepare a durable coordinator succession without changing control or chat routes
+    #[command(
+        subcommand,
+        after_help = "Examples:\n  agentctl coordinator handoff plan successor --profile coordinator --cwd .\n  agentctl coordinator handoff status\n  agentctl coordinator handoff prepare HANDOFF_ID\n  agentctl coordinator handoff abort HANDOFF_ID"
+    )]
+    Handoff(CoordinatorHandoffCommand),
+}
+
+#[derive(Subcommand)]
+enum CoordinatorHandoffCommand {
+    /// Record the designated coordinator, exact lane inventory and intended profile
+    Plan {
+        /// Unused registry name for the successor
+        successor: String,
+        /// Named local interactive launch profile
+        #[arg(long)]
+        profile: String,
+        /// Working directory for the successor launch (default: current directory)
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Read the journal and verify its current generations without making changes
+    Status,
+    /// Verify and pin the successor launched with the planned start command
+    Prepare {
+        /// Handoff ID printed by plan
+        id: String,
+    },
+    /// Archive this preparation journal without changing any agent or route
+    Abort {
+        /// Exact handoff ID printed by plan or status
+        id: String,
+    },
 }
 
 #[derive(Args)]
@@ -5292,7 +5325,11 @@ fn writes_registry(command: &Commands) -> bool {
         Commands::Restore(value) => !value.dry_run && !(value.migrate_reports && !value.apply),
         Commands::Revive(value) => !value.dry_run,
         Commands::RetireStaleRegistration(value) => !value.dry_run,
-        Commands::Coordinator(value) => !matches!(value.command, CoordinatorCommand::Show),
+        Commands::Coordinator(value) => !matches!(
+            value.command,
+            CoordinatorCommand::Show
+                | CoordinatorCommand::Handoff(CoordinatorHandoffCommand::Status)
+        ),
         Commands::Alias(value) => matches!(value.command, AliasCommand::Rm(_)),
         Commands::Team(value) => !matches!(
             value.command,
@@ -5470,7 +5507,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             crate::build_info::CHECKOUT_ENV
         ),
     }
-    if writes_registry(&command) {
+    if writes_registry(&command)
+        && !matches!(
+            &command,
+            Commands::Coordinator(Coordinator {
+                command: CoordinatorCommand::Handoff(_),
+            })
+        )
+    {
         // New writes use layout 2, and whatever layout-1 agents are idle move first (#593
         // registry-agents-subdir).
         if let Some(notice) = crate::registry_layout::auto_migrate(&args.registry, environment) {
@@ -7393,6 +7437,24 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 return Ok(if shown["designated"] == true { 0 } else { 1 });
             }
             CoordinatorCommand::Clear => manager.coordinator_clear()?,
+            CoordinatorCommand::Handoff(command) => {
+                let report = match command {
+                    CoordinatorHandoffCommand::Plan {
+                        successor,
+                        profile,
+                        cwd,
+                    } => manager.plan_coordinator_handoff(&successor, &profile, &cwd)?,
+                    CoordinatorHandoffCommand::Status => manager.coordinator_handoff_status()?,
+                    CoordinatorHandoffCommand::Prepare { id } => {
+                        manager.prepare_coordinator_handoff(&id)?
+                    }
+                    CoordinatorHandoffCommand::Abort { id } => {
+                        manager.abort_coordinator_handoff(&id)?
+                    }
+                };
+                write_json(&report).map_err(Failure::Output)?;
+                return Ok(if report["verified"] == false { 75 } else { 0 });
+            }
         },
         Commands::Set(value) => {
             let allow_coordinator = value.allow_coordinator;
@@ -13053,4 +13115,24 @@ fn ordinary_session_control_does_not_discover_plugins() {
         show_argv: false,
         message: None,
     })));
+}
+
+#[test]
+fn coordinator_handoff_cli_distinguishes_read_only_status_from_journal_writes() {
+    for (command, writes) in [
+        (vec!["status"], false),
+        (vec!["plan", "next", "--profile", "safe"], true),
+        (vec!["prepare", "id"], true),
+        (vec!["abort", "id"], true),
+    ] {
+        let parsed = Cli::try_parse_from(
+            ["agentctl", "coordinator", "handoff"]
+                .into_iter()
+                .chain(command),
+        )
+        .expect("coordinator handoff command parses");
+        let command = parsed.command.expect("subcommand");
+        assert_eq!(writes_registry(&command), writes);
+        assert!(!plugin_discovery_required(&command));
+    }
 }

@@ -24589,7 +24589,7 @@ pub(crate) fn random_operation_uuid() -> Result<String> {
     ))
 }
 
-fn valid_operation_uuid(value: &str) -> bool {
+pub(crate) fn valid_operation_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
