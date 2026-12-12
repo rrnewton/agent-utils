@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-test-b6-unkillable-child-identity-timing: test_b6_an_unkillable_child does not assume the child reports its identity within its 0.3 s timeout'
-status: open
+status: closed
 priority: 3
 issue_type: task
 assignee: unassigned
@@ -29,3 +29,5 @@ Test-only. Either let the child report its identity before the deadline starts (
 # Notes
 
 [opus 5] Filed 2026-11-30 by cl-census; coordb assigned the number. This is one of the two MUST3 starved-run follow-ups named in #2392's Notes. Related: #2392, #2642.
+
+[spacecraft-preview] Closed. The test accepts the documented start 0 when the starved child never reported, and its exact own ticks when it did; pid, boot id, abandonment and tainted refusal stay asserted. Passes unstarved and at CPUQuota=1%.

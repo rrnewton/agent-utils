@@ -1608,7 +1608,11 @@ def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_sco
         try:
             assert elapsed < _HANG_BACKSTOP_SECONDS  # never held: a hang backstop only
             assert helper.op == "sleep" and helper.result == "unmount-timeout"
-            assert helper.start == _start_ticks(helper.pid)  # the child's own report
+            # Starved, the child may not report within the bound (#2643):
+            # start 0 is the documented never-reported value, and the
+            # record still names the pid.  Reported, it is its own ticks.
+            assert helper.pid > 0
+            assert helper.start in (0, _start_ticks(helper.pid))
             assert helper.boot_id == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             assert "was not reaped after SIGKILL" in str(caught.value)
             assert supervise.abandoned() == [helper]
