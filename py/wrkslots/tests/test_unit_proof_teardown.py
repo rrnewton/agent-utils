@@ -936,7 +936,7 @@ def test_p1_1_a_unit_proof_journal_is_never_finished_as_an_ordinary_removal(
     canonical = tmp_path / "slots" / "val1"
     fenced = tmp_path / "slots" / ".val1.fenced.1.x"
     canonical.mkdir(parents=True)
-    monkeypatch.setattr(wrkslots, "_slot_directory", lambda *_a: canonical)
+    monkeypatch.setattr(wrkslots, "_record_slot_directory", lambda *_a: canonical)
     monkeypatch.setattr(wrkslots, "_finish_fenced_slot", lambda *_a: fenced)
     reached: list[bool] = []
 

@@ -22111,8 +22111,15 @@ def _stub_subvolume_finish(
     monkeypatch.setattr(
         wrkslots, "_stored_repository_path", lambda *_a: ("repo", repository)
     )
+    real_stored_path = wrkslots._stored_path
     monkeypatch.setattr(
-        wrkslots, "_stored_path", lambda _c, raw, _label: tmp_path / raw
+        wrkslots,
+        "_stored_path",
+        # Only the stub configuration: a real command in the same
+        # test (r4's recover) must read its seal targets for real.
+        lambda c, raw, label: (
+            tmp_path / raw if c is config else real_stored_path(c, raw, label)
+        ),
     )
     monkeypatch.setattr(
         wrkslots, "_write_journal", lambda *_a, **_k: calls.append("journal")

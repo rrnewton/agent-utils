@@ -25,7 +25,7 @@ use crate::active_state::{
 };
 use crate::canonical::canonical_sha256;
 use crate::config_validate::{
-    ensure_no_symlink_components, load_config, refuse_symlink, relative_inside, validate_name,
+    ensure_no_symlink_components, load_config, refuse_symlink, validate_name,
 };
 use crate::ensure_states::refuse_partial_state_allow_seals;
 use crate::finish_write::{
@@ -7138,8 +7138,10 @@ fn cleanup_target(cfg: &Cfg, value: &Value, label: &str) -> Result<(String, i64,
     }
     let slot = validate_name(as_str(&raw["slot"], &format!("{label}.slot"))?, "slot")?;
     let generation = as_int(&raw["generation"], &format!("{label}.generation"), 1)?;
-    let (_relative, path) = relative_inside(
-        &cfg.root,
+    // A scratch target is stored absolute (#2698), as in Python's
+    // `_private_cleanup_target_from_obj`.
+    let path = stored_path(
+        cfg,
         as_str(&raw["path"], &format!("{label}.path"))?,
         &format!("{label}.path"),
     )?;

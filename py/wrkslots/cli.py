@@ -14124,6 +14124,7 @@ def _record_path_check_key(record: ActiveRecord) -> tuple[object, ...]:
         record.slot,
         record.slot_type,
         record.layout,
+        record.validate_root,
         tuple(
             (
                 checkout.name,
@@ -95041,15 +95042,17 @@ def _validation_recovery_target(
             and target.name.startswith("validate-fresh-")
         ) or scratch_frozen
         if not allowed:
+            if config.validate_root is None:
+                raise Refusal(
+                    "frozen checkout path is outside the exact sibling validation directory: "
+                    f"{target}; preserve it or move it under {frozen_root}/validate-fresh-* "
+                    "before retrying"
+                )
             raise Refusal(
                 "frozen checkout path is outside both frozen validation roots: "
                 f"{target}; preserve it or move it under {frozen_root}/validate-fresh-* "
-                + (
-                    f"or {config.validate_root}/<slot>/checkout "
-                    if config.validate_root is not None
-                    else ""
-                )
-                + "before retrying"
+                f"or {config.validate_root}/<slot>/checkout "
+                "before retrying"
             )
         if scratch_frozen:
             _validate_name(target.parent.name, "validation recovery path name")

@@ -3838,17 +3838,22 @@ def test_sibling_draft_nodes_reads_other_ledgers(
 ) -> None:
     """Sibling ledgers are read for attribution marks, never written."""
     config = _scoped_config(tmp_path)
-    checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
-    sibling_checkout = dataclasses.replace(checkout, name="other")
+    # Each checkout sits in its own slot directory, as a valid row's
+    # does: the sibling ledger is found through the sibling record's
+    # directory (#2698), never through the finishing slot's.
+    checkout = dataclasses.replace(
+        wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]"),
+        path="slot/checkout",
+    )
+    sibling_checkout = dataclasses.replace(
+        checkout, name="other", path="sibling/checkout"
+    )
     node_a, node_b = "a" * 40, "b" * 40
     for slot_name, item, slot_nodes in (
         ("slot", checkout, (node_a,)),
         ("sibling", sibling_checkout, (node_b,)),
     ):
         path = wrkslots_cli._eden_draft_ledger_path(config, item)
-        # The ledger path is per checkout name under one slot dir in
-        # this fake config; write each under its own slot name by
-        # hand through the ledger writer with matching slot fields.
         wrkslots_cli._write_eden_draft_ledger(
             path,
             eden.DraftLedger(
@@ -3856,7 +3861,7 @@ def test_sibling_draft_nodes_reads_other_ledgers(
                 nodes=slot_nodes, captured_at=None, last_error=None,
             ),
         )
-    record = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
+    record = checkout
     own_record = dataclasses.replace(
         wrkslots_cli.ActiveRecord(
             slot="slot", agent="a", task="t", purpose="p",
@@ -4378,8 +4383,10 @@ def test_real_sl_sibling_unknown_and_public_nodes(
         wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]"),
         path=str(wc1), repository=str(backing),
     )
+    # In its own slot directory, as a valid row's checkout is: the
+    # sibling ledger resolves through the sibling record (#2698).
     sibling_checkout = dataclasses.replace(
-        checkout, name="other", path=str(tmp_path / "wc2")
+        checkout, name="other", path=str(tmp_path / "sibling" / "checkout")
     )
     ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
     sibling_path = wrkslots_cli._eden_draft_ledger_path(

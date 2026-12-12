@@ -268,8 +268,8 @@ whole store is bound writable into every box; `build_cache_root` keeps its ungua
 because only one slot's own subdirectory is ever used.
 
 Each validate row records its root. A row created before the key was set carries no field and keeps
-resolving under the legacy root, so the key can be set while legacy validations still run; archives
-likewise decode under their recorded root and never pin the configuration. Unsetting or changing
+resolving under the in-project validation directory, so the key can be set while those
+validations still run; archives likewise decode under their recorded root and never pin the configuration. Unsetting or changing
 `validate_root` while an active row references another root refuses by name in both editions,
 including `slot-blockers` — restore the named root, or retire those rows first. An interrupted
 create finishes under the root its journal's destinations name, and changing or unsetting the key

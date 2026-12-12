@@ -146,15 +146,19 @@ pub(crate) fn validation_recovery_target(
                 .is_some_and(|name| name.to_string_lossy().starts_with("validate-fresh-")))
             || scratch_frozen;
         if !allowed {
-            let scratch_hint = match &cfg.validate_root {
-                Some(root) => format!(" or {}/<slot>/checkout", root.display()),
-                None => String::new(),
-            };
-            return Err(format!(
-                "frozen checkout path is outside both frozen validation roots: {}; preserve it or move it under {}/validate-fresh-*{scratch_hint} before retrying",
-                target.display(),
-                frozen_root.display()
-            ));
+            return Err(match &cfg.validate_root {
+                None => format!(
+                    "frozen checkout path is outside the exact sibling validation directory: {}; preserve it or move it under {}/validate-fresh-* before retrying",
+                    target.display(),
+                    frozen_root.display()
+                ),
+                Some(root) => format!(
+                    "frozen checkout path is outside both frozen validation roots: {}; preserve it or move it under {}/validate-fresh-* or {}/<slot>/checkout before retrying",
+                    target.display(),
+                    frozen_root.display(),
+                    root.display()
+                ),
+            });
         }
         if scratch_frozen {
             let slot = target

@@ -648,6 +648,7 @@ def test_record_path_check_key_covers_every_field_the_check_reads(
         "slot",
         "slot_type",
         "layout",
+        "validate_root",
         "checkouts",
         "checkout.name",
         "checkout.path",
@@ -663,6 +664,9 @@ def test_record_path_check_key_covers_every_field_the_check_reads(
         "slot": dataclasses.replace(record, slot=f"{record.slot}-changed"),
         "slot_type": dataclasses.replace(record, slot_type=f"{record.slot_type}-changed"),
         "layout": dataclasses.replace(record, layout=f"{record.layout}-changed"),
+        "validate_root": dataclasses.replace(
+            record, validate_root="/validate-root-changed"
+        ),
         "checkout.name": dataclasses.replace(
             record, checkouts=(dataclasses.replace(first, name=f"{first.name}-x"), *rest)
         ),

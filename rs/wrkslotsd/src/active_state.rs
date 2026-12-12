@@ -1699,6 +1699,7 @@ fn record_path_check_key(record: &Value) -> Value {
         record.get("slot"),
         record.get("slot_type"),
         record.get("layout"),
+        record.get("validate_root"),
         checkouts
     ])
 }
