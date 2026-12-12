@@ -8211,7 +8211,6 @@ def lsof_tmpfs_fixture() -> Iterator[Path]:
 
 
 @pytest.mark.ordinary_environment
-@pytest.mark.load_quarantine  # #1267 wrkslots-load-robust: lsof under a real 22 s budget ran out at load 146-243 (gates on c510f825e and b0d212762, and b0d212762's solo rerun, 2026-12-04/05); out with #2806's fix
 def test_bounded_lsof_reports_installed_binary_file_and_alias_matches(
     tmp_path: Path, lsof_tmpfs_fixture: Path,
 ) -> None:
@@ -8255,7 +8254,7 @@ def test_bounded_lsof_reports_installed_binary_file_and_alias_matches(
     )
     try:
         assert process.stdout is not None
-        assert select.select([process.stdout], [], [], 5)[0], "holder did not become ready"
+        assert select.select([process.stdout], [], [], 600)[0], "holder did not become ready"
         readiness = process.stdout.readline()
         assert readiness, "holder exited before opening the selected files"
         descriptors = json.loads(readiness)
@@ -8286,8 +8285,11 @@ def test_bounded_lsof_reports_installed_binary_file_and_alias_matches(
         # Production's separate argv assertion retains the full-process census.
         arguments = ["-nP", "-Fpcfn", "-a", "-p", expected_pid]
         arguments.extend(("+D", str(selected)))
+        # Hang backstop only (#2806, as #1765): the verdict is lsof's
+        # content for this one pinned holder, never how long a loaded
+        # host takes to answer, so it is sized far past any loaded run.
         budget = wrkslots._ReadOnlyCommandBudget.start(
-            timeout_seconds=22, stdout_limit=16 * 1024 * 1024,
+            timeout_seconds=600, stdout_limit=16 * 1024 * 1024,
             stderr_limit=64 * 1024,
         )
         rc, stdout, stderr = wrkslots._run_same_uid_command(
@@ -8318,7 +8320,7 @@ def test_bounded_lsof_reports_installed_binary_file_and_alias_matches(
         assert len(matching) == 1
         assert matching[0][2].startswith(str(selected / "socket"))
         assert len(rows) == 6
-        _stdout, stderr_text = process.communicate("q", timeout=5)
+        _stdout, stderr_text = process.communicate("q", timeout=600)
         assert process.returncode == 0, stderr_text
     finally:
         terminate_process(process)
@@ -9285,7 +9287,6 @@ def test_batch_network_namespace_links_require_complete_generation_bound_records
 
 
 @pytest.mark.ordinary_environment
-@pytest.mark.load_quarantine(issue="#2065", expires="2026-12-12")  # hot-host-census-tests: a 22 s wall-clock budget around a real host census (46.5 s at load in gate 1795870439918991988-1bbc670c); C3's fixture inventory is the fix; extended 2026-12-05 to 2026-12-12: fix not landed, #2065 open; folded into #2806's fix (the same real-census 22 s pattern)
 @pytest.mark.parametrize("kind", ["relative-with-other-fd", "absolute-hardlink", "deleted-original", "rebound-original"])
 def test_batch_census_two_selected_trees_cannot_mask_socket_holder(
     tmp_path: Path, lsof_tmpfs_fixture: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
@@ -9322,7 +9323,7 @@ def test_batch_census_two_selected_trees_cannot_mask_socket_holder(
     )
     try:
         assert process.stdout is not None
-        assert select.select([process.stdout], [], [], 5)[0], "holder did not become ready"
+        assert select.select([process.stdout], [], [], 600)[0], "holder did not become ready"
         assert process.stdout.readline() == "ready\n"
         proc = Path(f"/proc/{process.pid}")
         generation = wrkslots._process_start_ticks(proc)
@@ -9342,9 +9343,43 @@ def test_batch_census_two_selected_trees_cannot_mask_socket_holder(
             assert (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino)
         observation = wrkslots._AbsentProcessObservation(process.pid, generation, "", namespace)
         monkeypatch.setattr(wrkslots, "_absent_validate_process_snapshot", lambda **_kw: (observation,))
+        # Pin the socket proof's world to this fixture too, as the
+        # proc-status socket cases do: only this process and the holder
+        # count as same-UID, so host churn and non-dumpable neighbours
+        # add no gaps, no privileged scan, and no census time (#2806).
+        real_uids = wrkslots._process_uids
+        allowed = {os.getpid(), process.pid}
+        monkeypatch.setattr(
+            wrkslots, "_process_uids",
+            lambda pid_dir: real_uids(pid_dir)
+            if pid_dir.name.isdigit() and int(pid_dir.name) in allowed else None,
+        )
+
+        def privileged_as_same_uid(
+            program: Path,
+            arguments: Sequence[str],
+            *,
+            input_data: bytes | None = None,
+            input_limit: int = 1024 * 1024,
+            budget: wrkslots._ReadOnlyCommandBudget | None = None,
+        ) -> tuple[int, bytes, bytes]:
+            # Every population above is pinned to this user's own
+            # processes, so this user can read each entry asked about;
+            # stand in for sudo, which a test run refuses (#2685), as
+            # the census-threads cases do.
+            del input_limit
+            assert budget is not None
+            return wrkslots._run_same_uid_command(
+                program, arguments, budget=budget, input_data=input_data
+            )
+
+        monkeypatch.setattr(wrkslots, "_run_root_owned_command", privileged_as_same_uid)
         (tmp_path / "unix.raw").write_bytes((proc / "net/unix").read_bytes())
+        # Hang backstops only (#2806, as #1765): the verdict is the census
+        # content, never a loaded host's census speed.  Each census gets
+        # its own, so the first cannot spend the second's.
         budget = wrkslots._ReadOnlyCommandBudget.start(
-            timeout_seconds=22, stdout_limit=16 * 1024 * 1024, stderr_limit=64 * 1024,
+            timeout_seconds=600, stdout_limit=16 * 1024 * 1024, stderr_limit=64 * 1024,
             input_limit=wrkslots._MOUNTINFO_CENSUS_BYTES_LIMIT,
         )
         with pytest.raises(wrkslots.Refusal, match=r"socket node that is not proven dead: .*: LIVE: ") as refused:
@@ -9352,9 +9387,17 @@ def test_batch_census_two_selected_trees_cannot_mask_socket_holder(
             # A's known match cannot make B's actual held socket safe to remove.
             census.assert_slot_unused(second, None)
         (tmp_path / "REFUSAL.txt").write_text(str(refused.value) + "\n")
-        clear = wrkslots._capture_lsof_process_path_census((unrelated,), budget=budget)
+
+        clear = wrkslots._capture_lsof_process_path_census(
+            (unrelated,),
+            budget=wrkslots._ReadOnlyCommandBudget.start(
+                timeout_seconds=600, stdout_limit=16 * 1024 * 1024,
+                stderr_limit=64 * 1024,
+                input_limit=wrkslots._MOUNTINFO_CENSUS_BYTES_LIMIT,
+            ),
+        )
         clear.assert_slot_unused(unrelated, None)
-        stdout_text, stderr_text = process.communicate("q", timeout=5)
+        stdout_text, stderr_text = process.communicate("q", timeout=600)
         assert process.returncode == 0, (stdout_text, stderr_text)
     finally:
         terminate_process(process)
