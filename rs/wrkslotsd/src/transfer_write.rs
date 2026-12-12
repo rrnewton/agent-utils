@@ -801,14 +801,23 @@ fn assert_rebind_commits_published(
     if uncontained.is_empty() {
         return Ok(());
     }
-    git_text_scrubbed(
+    // A landed ref that does not resolve here (never fetched, or gone)
+    // holds no patch-equivalent of anything, so the commits below
+    // refuse with the published-commits message rather than Git's raw
+    // "Needed a single revision" (Python `_assert_rebind_commits_published`).
+    let landed_commit = format!("{landed_ref}^{{commit}}");
+    let landed = git_text_scrubbed(
         path,
-        &os_args(&["rev-parse", "--verify", landed_ref]),
+        &os_args(&["rev-parse", "--verify", "--quiet", &landed_commit]),
         None,
-        &[0],
+        &[0, 1, 128],
     )?;
-    let cherry = git_text_scrubbed(path, &os_args(&["cherry", landed_ref, &head]), None, &[0])?;
-    let cherry_text = String::from_utf8_lossy(&cherry).into_owned();
+    let cherry_text = if is_sha(String::from_utf8_lossy(&landed).trim()) {
+        let cherry = git_text_scrubbed(path, &os_args(&["cherry", landed_ref, &head]), None, &[0])?;
+        String::from_utf8_lossy(&cherry).into_owned()
+    } else {
+        String::new()
+    };
     let equivalents: std::collections::HashSet<&str> = cherry_text
         .lines()
         .filter_map(|line| line.strip_prefix("- "))

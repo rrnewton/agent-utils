@@ -156,6 +156,21 @@ def _pair(tmp_path: Path, owner: dict[str, object] | None) -> tuple[Path, Path]:
     return _fixture(tmp_path / "rust", owner), _fixture(tmp_path / "oracle", owner)
 
 
+def _publish_head(worktree: Path) -> None:
+    """Record HEAD as pushed, as the Python suite's fixtures do with a push.
+
+    #2790: a rename refuses a commit since the recorded head that no
+    remote-tracking ref contains and the landed ref has no
+    patch-equivalent of. A fixture whose subject is the tree (ignored
+    evidence, hidden ignore edits) must therefore publish the commit
+    it makes to set that tree up, or the published-commits refusal
+    fires first and the tree rule is never judged. The landed ref is
+    deliberately left absent: remote containment alone must suffice.
+    """
+
+    _git(worktree, "update-ref", "refs/remotes/origin/suite/work", "HEAD")
+
+
 def _rust(
     root: Path, owner_pid: int, *, fixture: bool = True,
     extra: tuple[str, ...] = (), generation: str = "1",
@@ -265,6 +280,7 @@ def test_transfer_rename_with_ignored_files_matches_python(tmp_path: Path) -> No
         )
         _git(worktree, "add", ".gitignore")
         _git(worktree, "commit", "-qm", "ignore local evidence")
+        _publish_head(worktree)
         (worktree / ".buckconfig.local").symlink_to("x" * 44)
         evidence = worktree / "ignored" / "live-evidence.bin"
         evidence.parent.mkdir(parents=True)
@@ -728,6 +744,7 @@ def test_rebind_hidden_gitignore_edit_refuses(tmp_path: Path) -> None:
         (worktree / ".gitignore").write_text("*.md\n", encoding="utf-8")
         _git(worktree, "add", ".gitignore")
         _git(worktree, "commit", "-qm", "ignore md")
+        _publish_head(worktree)
         (worktree / ".gitignore").write_text("*.md\nauthored.py\n", encoding="utf-8")
         _git(worktree, "update-index", "--assume-unchanged", ".gitignore")
         (worktree / "authored.py").write_text("authored work\n", encoding="utf-8")
@@ -764,6 +781,7 @@ def test_rebind_non_utf8_filename_matches_python(tmp_path: Path) -> None:
         (worktree / ".gitignore").write_text("bad-*\n", encoding="utf-8")
         _git(worktree, "add", ".gitignore")
         _git(worktree, "commit", "-qm", "ignore bad name")
+        _publish_head(worktree)
         (worktree / os.fsdecode(raw_name)).write_bytes(b"content")
     rc = _python(oracle_root, os.getpid(), to_agent="agent-new")
     assert rc == 0
@@ -788,6 +806,7 @@ def test_rebind_clean_filter_hidden_gitignore_edit_refuses(tmp_path: Path) -> No
         (worktree / ".gitignore").write_text("ignored/\n", encoding="utf-8")
         _git(worktree, "add", ".gitignore")
         _git(worktree, "commit", "-qm", "ignore dir")
+        _publish_head(worktree)
         _git(worktree, "config", "filter.hide.clean",
              "git cat-file blob HEAD:.gitignore")
         common = _git(worktree, "rev-parse", "--git-common-dir").strip()
@@ -1060,18 +1079,29 @@ def test_rename_refuses_a_file_beside_nested_worktrees_in_both_editions(
     assert _active(rust_root)["revision"] == 7
 
 
-def _local_commit(root: Path) -> str:
+def _local_commit(root: Path, *, landed: bool = True) -> str:
     worktree = root / "worktrees" / "slot-a" / "repo"
-    _git(root.parent / "upstream-repo", "update-ref", "refs/remotes/origin/main", "HEAD")
+    if landed:
+        _git(
+            root.parent / "upstream-repo",
+            "update-ref", "refs/remotes/origin/main", "HEAD",
+        )
     (worktree / "local.txt").write_text("local\n", encoding="utf-8")
     _git(worktree, "add", "local.txt")
     _git(worktree, "commit", "-qm", "local work")
     return _git(worktree, "rev-parse", "HEAD")
 
 
-def test_rename_refuses_an_unpublished_commit_in_both_editions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("landed", [True, False], ids=["landed-ref", "no-landed-ref"])
+def test_rename_refuses_an_unpublished_commit_in_both_editions(
+    tmp_path: Path, landed: bool
+) -> None:
+    """With no landed ref here, the crafted refusal, never raw Git (#2790)."""
+
     rust_root, oracle_root = _pair(tmp_path, _dead_identity())
-    local = {root: _local_commit(root) for root in (rust_root, oracle_root)}
+    local = {
+        root: _local_commit(root, landed=landed) for root in (rust_root, oracle_root)
+    }
     with pytest.raises(wrkslots_cli.Refusal) as caught:
         _python(oracle_root, os.getpid(), to_agent="agent-host")
     assert "carries 1 commit(s) since its recorded head" in str(caught.value)
@@ -1080,6 +1110,7 @@ def test_rename_refuses_an_unpublished_commit_in_both_editions(tmp_path: Path) -
     assert result.returncode == 1
     assert "carries 1 commit(s) since its recorded head" in result.stderr
     assert f"(oldest: {local[rust_root]})" in result.stderr
+    assert "Needed a single revision" not in str(caught.value) + result.stderr
 
 
 def test_rename_refuses_an_uncontained_merge_in_both_editions(tmp_path: Path) -> None:

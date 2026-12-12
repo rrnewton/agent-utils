@@ -60928,7 +60928,24 @@ def _assert_rebind_commits_published(
     uncontained = [line for line in listed.stdout.split() if SHA_RE.fullmatch(line)]
     if not uncontained:
         return
-    equivalents = vcs.patch_equivalents(path, checkout.landed_ref, head)
+    # A landed ref that does not resolve here (never fetched, or gone)
+    # holds no patch-equivalent of anything, so the commits below
+    # refuse with the published-commits message rather than Git's raw
+    # "Needed a single revision" -- and identically in the Rust edition.
+    landed_resolves = (
+        vcs._fetched_tracking_tip(path, checkout.landed_ref) is not None
+        or vcs._run(
+            path,
+            ["rev-parse", "--verify", "--quiet", f"{checkout.landed_ref}^{{commit}}"],
+            check=False,
+        ).returncode
+        == 0
+    )
+    equivalents = (
+        vcs.patch_equivalents(path, checkout.landed_ref, head)
+        if landed_resolves
+        else frozenset()
+    )
     missing = [sha for sha in uncontained if sha not in equivalents]
     if missing:
         raise Refusal(
@@ -60950,8 +60967,8 @@ def _assert_clean_tree_for_rebind(
 
     Work in a checkout was authored under the recorded agent's name;
     renaming over it would silently reattribute that work. Cleanliness
-    is the working tree only (outside configured caches): the branch
-    and its commits keep their history either way.
+    is the working tree (outside configured caches), plus the
+    published-commits rule below.
 
     Gitignored files are not authored work and carry no attribution
     (#1870): they are routinely the slot's protected evidence, and a
