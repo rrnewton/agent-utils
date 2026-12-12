@@ -7,3 +7,4 @@ All other files are synthetic screen fixtures for the error formats, not
 claimed live captures. Tests pair them with mutations that remove or move the
 fault into a previous turn, prose, and tool output. Fresh live captures for
 Claude failures and account exhaustion remain desirable operator evidence.
+`codex-capacity-live.txt` is the live screen from #1602, with its background-terminal line and composer placeholder.

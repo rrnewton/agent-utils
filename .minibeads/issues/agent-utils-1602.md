@@ -1,6 +1,6 @@
 ---
 title: 'codex-capacity-live-screen: classify the live capacity screen with its background-terminal line and composer placeholder'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 external_ref: gh-293
@@ -32,3 +32,5 @@ Add the live capture as a classifier fixture. An empty composer (placeholder-onl
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #293 codex-capacity-live-screen (https://github.com/rrnewton/agent-utils/issues/293) during Request 098 triage. The placeholder-clears-error mechanism was read from classify(); the acceptance fixture is the proof. Builds on #585 agent-watch-recovery (closed).
+
+Delivered: placeholder-only rows do not clear anchored errors; live fixture classifies recoverable model-capacity, mutations still clear or stay no-fault.

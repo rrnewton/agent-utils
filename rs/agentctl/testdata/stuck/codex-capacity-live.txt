@@ -1,0 +1,4 @@
+■ Selected model is at capacity. Please try a different model.
+  1 background terminal running · /ps to view · /stop to close
+› Ask Codex to do anything
+  GPT-6.1-Sol medium · ... · Goal stalled (/goal resume)

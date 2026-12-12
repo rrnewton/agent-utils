@@ -51,7 +51,9 @@ pub fn classify(screen: &str) -> Option<StuckCause> {
         let user_turn = crate::harness::user_turn_glyphs().iter().any(|prefix| {
             line.strip_prefix(*prefix).is_some_and(|rest| {
                 let rest = rest.trim();
-                !rest.is_empty() && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                !rest.is_empty()
+                    && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && !crate::harness::composer_placeholders().contains(&rest)
             })
         });
         if user_turn
@@ -141,6 +143,10 @@ mod tests {
     const CASES: &[(&str, StuckCause)] = &[
         (
             include_str!("../testdata/stuck/codex-capacity.txt"),
+            StuckCause::ModelCapacity,
+        ),
+        (
+            include_str!("../testdata/stuck/codex-capacity-live.txt"),
             StuckCause::ModelCapacity,
         ),
         (
