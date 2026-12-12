@@ -1402,6 +1402,11 @@ fn selected(selection: Option<Selection>) -> Option<(&'static str, Vec<String>)>
     }
 }
 
+/// The expected selection a table case states, in [`selected`]'s shape.
+fn want(kind: &'static str, ids: &[&str]) -> Option<(&'static str, Vec<String>)> {
+    Some((kind, ids.iter().map(|id| (*id).to_owned()).collect()))
+}
+
 fn busy_at(
     items: Vec<PendingItem>,
     state: SelectionState,
@@ -1578,10 +1583,11 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
 /// A tombstone written the way `queue::cancel` writes it, without its
 /// lock-free set-aside, so the pending item stays for the drain to meet.
 fn plant_tombstone(fixture: &Fixture, id: &str) {
-    let cancel = fixture.queue().join("cancel");
-    fs::create_dir_all(&cancel).unwrap();
+    let queue_root = fixture.queue();
+    let directories = prepare(&queue_root).unwrap();
+    queue::prepare_lane(&queue_root, &directories.cancel).unwrap();
     atomic_json(
-        &cancel.join(format!("{id}.json")),
+        &directories.cancel.join(format!("{id}.json")),
         &json!({"id": id, "reason": "test tombstone", "cancelled_at": unix_seconds()}),
     )
     .unwrap();
@@ -2082,9 +2088,9 @@ fn headless_rank_order_and_the_older_item_barrier() {
     );
     assert_eq!(
         busy(pending),
-        Some((
+        want(
             "mandatory",
-            vec![
+            &[
                 "own-urgent",
                 "peer-1",
                 "agent-watch-1111111111111111",
@@ -2094,8 +2100,8 @@ fn headless_rank_order_and_the_older_item_barrier() {
                 CHILD_ID,
                 "normal-1",
                 "low-1",
-            ]
-        )),
+            ],
+        ),
         "head 5, then 2, 0, 8, 3, 7, 1, 4, 6"
     );
 
@@ -2178,9 +2184,9 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("peer-now", u, now),
             plain_item("low-2", l, now),
         ]),
-        Some((
+        want(
             "mandatory",
-            vec![
+            &[
                 "peer-head",
                 "own-urgent-tb",
                 "peer-tb",
@@ -2194,8 +2200,8 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
                 "n-now",
                 "low-1",
                 "low-2",
-            ]
-        ))
+            ],
+        )
     );
     // Head by rank then queue order; a watcher head carries backlog; a
     // turn-boundary urgent alone is not a head.
@@ -2205,11 +2211,11 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("peer-1", u, now),
             owner_item("own-1", u, now),
         ]),
-        Some(("mandatory", vec!["own-1", "peer-1", w1]))
+        want("mandatory", &["own-1", "peer-1", w1])
     );
     assert_eq!(
         busy(vec![watcher_item(w1, u, now), plain_item("n1", n, tb)]),
-        Some(("mandatory", vec![w1, "n1"]))
+        want("mandatory", &[w1, "n1"])
     );
     assert_eq!(busy(vec![plain_item("peer-tb", u, tb)]), None);
     assert_eq!(
@@ -2225,7 +2231,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             owner_item("own-tb", u, tb),
             plain_item("peer-head", u, now),
         ]),
-        Some(("mandatory", vec!["peer-head", "own-tb", "peer-tb"]))
+        want("mandatory", &["peer-head", "own-tb", "peer-tb"])
     );
     assert_eq!(
         busy(vec![
@@ -2233,7 +2239,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             watcher_item(w1, u, tb),
             watcher_item(w2, u, now),
         ]),
-        Some(("mandatory", vec![w2, "peer-tb", w1]))
+        want("mandatory", &[w2, "peer-tb", w1])
     );
     // A special before and after the head: non-urgent work before it
     // rides, work behind it does not, and batchable urgents pass it.
@@ -2245,7 +2251,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("head", u, now),
             watcher_item(w1, u, now),
         ]),
-        Some(("mandatory", vec!["head", w1, "n0"]))
+        want("mandatory", &["head", w1, "n0"])
     );
     assert_eq!(
         busy(vec![
@@ -2255,7 +2261,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("n1", n, tb),
             plain_item("peer-tb", u, tb),
         ]),
-        Some(("mandatory", vec!["head", "peer-tb", "n0"]))
+        want("mandatory", &["head", "peer-tb", "n0"])
     );
     // A special urgent never rides; an urgent or low special is still
     // the first special; of two specials the first bounds the backlog.
@@ -2273,7 +2279,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("head", u, now),
             plain_item("n1", n, tb),
         ]),
-        Some(("mandatory", vec!["head", "n0"]))
+        want("mandatory", &["head", "n0"])
     );
     for priority in [u, l] {
         assert_eq!(
@@ -2283,7 +2289,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
                 plain_item("n1", n, tb),
                 plain_item("head", u, now),
             ]),
-            Some(("mandatory", vec!["head", "n0"])),
+            want("mandatory", &["head", "n0"]),
             "{priority} special"
         );
     }
@@ -2295,7 +2301,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             slash_item("compact-2", n, tb),
             plain_item("head", u, now),
         ]),
-        Some(("mandatory", vec!["head", "n0"]))
+        want("mandatory", &["head", "n0"])
     );
     // A special head goes alone, with backlog waiting: a console slash
     // line and an urgent turnover handoff.
@@ -2311,7 +2317,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("peer-1", u, now),
             console_slash,
         ]),
-        Some(("single", vec!["console-1"]))
+        want("single", &["console-1"])
     );
     assert_eq!(
         busy(vec![
@@ -2319,7 +2325,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             watcher_item(w1, u, now),
             handoff("turnover-nonce1", now),
         ]),
-        Some(("single", vec!["turnover-nonce1"]))
+        want("single", &["turnover-nonce1"])
     );
     // No urgent head: turn-boundary work still waits, the older-item
     // barrier binds non-owner normal and low items, a blocked normal
@@ -2345,7 +2351,7 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("b1", n, now),
             plain_item("low-1", l, now),
         ]),
-        Some(("single", vec!["low-1"]))
+        want("single", &["low-1"])
     );
     assert_eq!(
         busy(vec![
@@ -2353,21 +2359,21 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             owner_item("own-low", l, now),
             owner_item("own-normal", n, now),
         ]),
-        Some(("single", vec!["own-normal"]))
+        want("single", &["own-normal"])
     );
     assert_eq!(
         busy(vec![
             plain_item("low-0", l, tb),
             owner_item("own-low", l, now)
         ]),
-        Some(("single", vec!["own-low"]))
+        want("single", &["own-low"])
     );
     assert_eq!(
         busy(vec![
             plain_item("peer-tb", u, tb),
             plain_item("n-now", n, now)
         ]),
-        Some(("single", vec!["n-now"]))
+        want("single", &["n-now"])
     );
     assert_eq!(
         busy(vec![
@@ -2375,14 +2381,14 @@ fn busy_selection_head_backlog_special_barrier_and_no_urgent_loop() {
             plain_item("n1", n, tb),
             plain_item("low-1", l, tb),
         ]),
-        Some(("single", vec!["n-now"]))
+        want("single", &["n-now"])
     );
     assert_eq!(
         busy(vec![
             plain_item("low-1", l, now),
             plain_item("n-now", n, now)
         ]),
-        Some(("single", vec!["n-now"]))
+        want("single", &["n-now"])
     );
 }
 
@@ -2405,7 +2411,7 @@ fn busy_selection_size_head_first_stop_at_first_non_fit() {
     let group = busy(queue.clone());
     assert_eq!(
         group,
-        Some(("mandatory", vec!["head", "own-urgent-tb"])),
+        want("mandatory", &["head", "own-urgent-tb"]),
         "head first, then the owner urgent; the owner normal does not fit"
     );
     let chosen: Vec<String> = group.map(|(_, ids)| ids).unwrap_or_default();
@@ -2422,7 +2428,7 @@ fn busy_selection_size_head_first_stop_at_first_non_fit() {
             sized_item("head", u, now, 130_000),
             plain_item("n1", n, tb),
         ]),
-        Some(("single", vec!["head"]))
+        want("single", &["head"])
     );
     assert_eq!(
         busy(vec![
@@ -2430,7 +2436,7 @@ fn busy_selection_size_head_first_stop_at_first_non_fit() {
             sized_item("peer-tb", u, tb, 70_000),
             plain_item("n1", n, tb),
         ]),
-        Some(("single", vec!["head"]))
+        want("single", &["head"])
     );
     // Exact fit and one byte over, with the section heading counted by
     // computing batch_section rather than restating the heading.
@@ -2441,11 +2447,11 @@ fn busy_selection_size_head_first_stop_at_first_non_fit() {
         - (batch_section(&probe.1).len() + 2);
     assert_eq!(
         busy(vec![head.clone(), sized_item("n1", n, tb, room)]),
-        Some(("mandatory", vec!["head", "n1"]))
+        want("mandatory", &["head", "n1"])
     );
     assert_eq!(
         busy(vec![head, sized_item("n1", n, tb, room + 1)]),
-        Some(("single", vec!["head"]))
+        want("single", &["head"])
     );
 }
 
@@ -2459,15 +2465,15 @@ fn busy_selection_fairness_release_and_special_hold() {
     let queue = || vec![plain_item("n1", n, tb), plain_item("peer-1", u, now)];
     assert_eq!(
         busy_at(queue(), sel_state(1, 0), &[("n1", 1)]),
-        Some(("single", vec!["n1"]))
+        want("single", &["n1"])
     );
     assert_eq!(
         busy_at(queue(), sel_state(1, 0), &[("n1", 2)]),
-        Some(("mandatory", vec!["peer-1", "n1"]))
+        want("mandatory", &["peer-1", "n1"])
     );
     assert_eq!(
         busy_at(queue(), sel_state(0, 3), &[("n1", 2)]),
-        Some(("single", vec!["n1"]))
+        want("single", &["n1"])
     );
     assert_eq!(
         busy_at(
@@ -2479,7 +2485,7 @@ fn busy_selection_fairness_release_and_special_hold() {
             sel_state(0, 3),
             &[],
         ),
-        Some(("single", vec![CHILD_ID]))
+        want("single", &[CHILD_ID])
     );
     // A newer batchable normal never replaces an older special, and the
     // release can pass a special that is not the oldest normal (the
@@ -2502,7 +2508,7 @@ fn busy_selection_fairness_release_and_special_hold() {
             sel_state(1, 0),
             &[("n1", 1)],
         ),
-        Some(("single", vec!["n1"]))
+        want("single", &["n1"])
     );
     // An owner urgent `now` item suppresses the release and carries the
     // aged normal. An owner turn-boundary urgent and an owner normal
@@ -2517,7 +2523,7 @@ fn busy_selection_fairness_release_and_special_hold() {
             sel_state(1, 0),
             &[("n1", 1)],
         ),
-        Some(("mandatory", vec!["own-1", "peer-1", "n1"]))
+        want("mandatory", &["own-1", "peer-1", "n1"])
     );
     for owner in [owner_item("own-1", u, tb), owner_item("own-1", n, now)] {
         assert_eq!(
@@ -2526,7 +2532,7 @@ fn busy_selection_fairness_release_and_special_hold() {
                 sel_state(1, 0),
                 &[("n1", 1)],
             ),
-            Some(("single", vec!["n1"]))
+            want("single", &["n1"])
         );
     }
     // The special hold: every non-owner item is held, low included; an
@@ -2546,13 +2552,13 @@ fn busy_selection_fairness_release_and_special_hold() {
     with_owner.push(owner_item("own-1", u, now));
     assert_eq!(
         busy_at(with_owner, sel_state(0, 3), &[("compact-1", 2)]),
-        Some(("single", vec!["own-1"]))
+        want("single", &["own-1"])
     );
     let mut owner_normal = held();
     owner_normal.push(owner_item("own-normal", n, now));
     assert_eq!(
         busy_at(owner_normal, sel_state(0, 3), &[("compact-1", 2)]),
-        Some(("single", vec!["own-normal"]))
+        want("single", &["own-normal"])
     );
     // Low alone is never released by fairness.
     assert_eq!(
@@ -2581,10 +2587,10 @@ fn idle_selection_preserves_owner_first_special_and_prefix() {
             sel_state(0, 0),
             &[],
         ),
-        Some((
+        want(
             "combined",
-            vec!["own-1", "own-low", "peer-1", w1, CHILD_ID, "n1", "low-1"]
-        ))
+            &["own-1", "own-low", "peer-1", w1, CHILD_ID, "n1", "low-1"],
+        )
     );
     // An aged special alone before non-owner work, by seen-age or by an
     // urgent-only boundary.
@@ -2597,11 +2603,11 @@ fn idle_selection_preserves_owner_first_special_and_prefix() {
     };
     assert_eq!(
         idle_at(queue(), sel_state(0, 0), &[("compact-1", 1)]),
-        Some(("single", vec!["compact-1"]))
+        want("single", &["compact-1"])
     );
     assert_eq!(
         idle_at(queue(), sel_state(1, 0), &[("compact-1", 2)]),
-        Some(("single", vec!["compact-1"]))
+        want("single", &["compact-1"])
     );
     // An owner item beats the aged special and may carry urgents in the
     // delivery-order prefix, unlike the busy special hold.
@@ -2615,7 +2621,7 @@ fn idle_selection_preserves_owner_first_special_and_prefix() {
             sel_state(1, 0),
             &[("compact-1", 1)],
         ),
-        Some(("combined", vec!["own-normal", "peer-1"]))
+        want("combined", &["own-normal", "peer-1"])
     );
     // A fresh special can be overtaken by one prefix batch, by design.
     assert_eq!(
@@ -2628,7 +2634,7 @@ fn idle_selection_preserves_owner_first_special_and_prefix() {
             sel_state(0, 0),
             &[("compact-1", 2)],
         ),
-        Some(("combined", vec!["peer-1", "n0"]))
+        want("combined", &["peer-1", "n0"])
     );
     // A special first item goes alone.
     assert_eq!(
@@ -2637,7 +2643,7 @@ fn idle_selection_preserves_owner_first_special_and_prefix() {
             sel_state(0, 0),
             &[("compact-1", 2)],
         ),
-        Some(("single", vec!["compact-1"]))
+        want("single", &["compact-1"])
     );
     // Only the first size group, no skip-to-fit.
     assert_eq!(
@@ -2651,7 +2657,7 @@ fn idle_selection_preserves_owner_first_special_and_prefix() {
             sel_state(0, 0),
             &[],
         ),
-        Some(("combined", vec!["n1", "n2"]))
+        want("combined", &["n1", "n2"])
     );
 }
 
