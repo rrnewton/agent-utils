@@ -407,7 +407,7 @@ mod tests {
     }
 
     /// #2817: the channel notice of a repoint carries the `[agentctl]` tag,
-    /// whether the summary already carries it or predates the rename.
+    /// whether the summary already carries it or has no field yet in the rename.
     #[test]
     fn the_repoint_channel_notice_carries_the_agentctl_tag() {
         struct Recording {

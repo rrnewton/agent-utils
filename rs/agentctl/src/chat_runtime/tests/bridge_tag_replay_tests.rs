@@ -23,7 +23,7 @@ fn uncertain_body() -> String {
     )
 }
 
-/// Store `body` as a reply with no origin field, as an older build did.
+/// Store `body` as a reply with no origin field, as an previous build did.
 fn legacy_reply(state: &BridgeState, key: &str, body: &str) {
     let route = state.next_reply_route(key).unwrap().expect("route");
     state.submit_reply(key, &route.identifier, body).unwrap();
@@ -43,7 +43,7 @@ fn rewrite_reply(
     write_document(&state.reply_path(key, ordinal), &reply).unwrap();
 }
 
-/// A reply an older build attempted is `sending`: the send path records
+/// A reply an previous build attempted is `sending`: the send path records
 /// that phase before any transport call, and no failure puts it back.
 fn mark_sending(state: &BridgeState, key: &str) {
     rewrite_reply(state, key, 1, |reply| reply.phase = ReplyPhase::Sending);
@@ -605,7 +605,7 @@ fn a_late_legacy_reply_reconciles_the_length_it_was_attempted_at() {
     }
 }
 
-/// A `pending` legacy reply was never attempted, so no ledger entry can
+/// A `pending` pre-origin reply was never attempted, so no ledger entry can
 /// hold its ID: its origin is backfilled as it moves to `sending`, and
 /// the equal-length old wording never goes first. A reply in parts keeps
 /// that origin in its later parts.

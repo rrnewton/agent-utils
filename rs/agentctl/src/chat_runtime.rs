@@ -4134,7 +4134,7 @@ impl ReceiptReactionRecord {
 /// a request's outbox, beside the agent's replies, and only this durable
 /// field tells them apart in a record this build wrote: an agent reply
 /// that copies a notice's fixed opening is still the agent's. A record
-/// with no field predates it and is recognised by that old text instead
+/// with no field is older than it and is recognised by that old text instead
 /// (see `BridgeState::reply_bridge_origin`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4413,7 +4413,7 @@ fn permanently_refused(failure: &OutboundFailure) -> bool {
 
 /// Send `submission`, reconciling an operation ID an older wording may
 /// already have bound (#2817), and give the receipt with the body that
-/// went out. `legacy_bodies` are the wire bodies that older build could
+/// went out. The fallback bodies are the wire bodies that previous build could
 /// have sent under this same ID, likeliest first, with one body of every
 /// length a late line's aging could have given it.
 ///
@@ -16991,7 +16991,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// The bridge origin of `reply`, or `None` for the agent's words
     /// (#2817). A record carrying the durable field is judged by it
     /// alone, so an agent reply copying a notice's opening stays the
-    /// agent's. A record without it predates the field and is recognised
+    /// agent's. A record without it is older than the field and is recognised
     /// by the old fixed text, in its own request: the uncertain report's
     /// opening naming the agent, a retirement notice's, or, on a request
     /// that is exactly one `/goal` command, the answers the bridge wrote
@@ -17064,7 +17064,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// (`59m ago` is a byte longer than `2h ago`), so the plain and
     /// current-age bodies alone can both conflict with the length the
     /// attempt bound. Each class carries the latest age of its length;
-    /// see [`send_with_legacy_reconciliation`] for what a body of the
+    /// see [`the reconciliation helper`] for what a body of the
     /// bound length settles, and for the kept-intent limit.
     fn legacy_reply_wire_bodies(
         &self,
@@ -17488,7 +17488,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// the downgrade happens during the top-level fallback, that id also
     /// becomes the fallback id, so a later pass resumes plain under it.
     /// Never a permanent failure: the reply goes on to post plain. A
-    /// legacy bridge reply backfills `backfill_origin` in this same
+    /// pre-origin bridge reply backfills `backfill_origin` in this same
     /// write (#2817): the fresh id has no ledger entry, so no later pass
     /// may reconcile it with an old wording, and a crash can never leave
     /// the origin recorded without the id it belongs to.
@@ -25145,10 +25145,10 @@ fn bridge_tagged(level: BridgeLevel, body: &str, italic: bool) -> String {
 }
 
 /// Split a known lead tag off `body`, giving the level it carried (or
-/// `level` when it carried none) and the remaining text. Legacy
+/// `level` when it carried none) and the remaining text. Pre-origin
 /// `[chat-bridge…]` leads, the interim `[agentctl]` lead, and the watcher's
 /// `[agentctl watch-agents]` lead rename here, so a restored warning or a
-/// queued post from an older build posts in the current wording.
+/// queued post from an previous build posts in the current wording.
 fn strip_bridge_lead(level: BridgeLevel, body: &str) -> (BridgeLevel, std::borrow::Cow<'_, str>) {
     use std::borrow::Cow;
     if let Some(rest) = body.strip_prefix(BRIDGE_TAG) {
