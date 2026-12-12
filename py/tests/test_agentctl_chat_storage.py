@@ -601,3 +601,36 @@ def test_launch_log_refuses_hardlink_before_truncation_and_keeps_draining(
     assert not worker.is_alive()
     assert failures and "unsafe Chat launch log" in failures[0]
     assert victim.read_bytes() == b"must survive"
+
+
+@pytest.mark.parametrize("when", ["open", "read"])
+def test_a_record_replaced_beside_the_reader_reads_as_the_earlier_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    """#398: records are written whole and renamed, so a lockless reader
+    whose open file loses its last link holds a complete earlier copy."""
+    path = tmp_path / "request.json"
+    path.write_bytes(b'{"value":"earlier"}'); path.chmod(0o600)
+    replacement = tmp_path / "new.json"
+    replacement.write_bytes(b'{"value":"later"}'); replacement.chmod(0o600)
+    done = False
+    if when == "open":
+        real_open = os.open
+        def opened(name: object, flags: int, mode: int = 0o777, **kw: object) -> int:
+            nonlocal done
+            fd = real_open(name, flags, mode, **kw)  # type: ignore[arg-type]
+            if not done and str(name) == str(path):
+                done = True; os.replace(replacement, path)
+            return fd
+        monkeypatch.setattr(os, "open", opened)
+    else:
+        real_read = os.read
+        def reading(fd: int, count: int) -> bytes:
+            nonlocal done
+            block = real_read(fd, count)
+            if not done:
+                done = True; os.replace(replacement, path)
+            return block
+        monkeypatch.setattr(os, "read", reading)
+    assert read_json(path, ArtifactClass("probe", 1024))[0] == {"value": "earlier"}
+    assert done

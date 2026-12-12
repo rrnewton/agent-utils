@@ -685,7 +685,7 @@ def _read_bounded_queue_json(
             raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
         if require_private and stat.S_IMODE(metadata.st_mode) & 0o077:
             raise AgentDeliveryError(f"{purpose} is not private: {display_path(path)}")
-        if metadata.st_nlink != 1:
+        if metadata.st_nlink > 1:  # 0: replaced after open, the earlier copy (#398)
             raise AgentDeliveryError(f"{purpose} must not be hard-linked: {display_path(path)}")
         if metadata.st_size > max_artifact_bytes:
             raise AgentDeliveryError(
@@ -711,8 +711,12 @@ def _read_bounded_queue_json(
             or final_metadata.st_mode != metadata.st_mode
             or final_metadata.st_uid != metadata.st_uid
             or final_metadata.st_mtime_ns != metadata.st_mtime_ns
-            or final_metadata.st_nlink != 1
-            or final_metadata.st_ctime_ns != metadata.st_ctime_ns
+            or final_metadata.st_nlink > 1
+            or final_metadata.st_nlink not in (metadata.st_nlink, 0)
+            # A rename over the file during the read moves ctime with
+            # the last link; content fields above still must hold (#398).
+            or (final_metadata.st_ctime_ns != metadata.st_ctime_ns
+                and not (metadata.st_nlink == 1 and final_metadata.st_nlink == 0))
         ):
             raise AgentDeliveryError(f"{purpose} changed while it was read: {display_path(path)}")
         decoded = json.loads(
