@@ -1,6 +1,6 @@
 ---
 title: 'imagehelper-root-ops-docs: document each privileged imagehelper operation and the nocow disk cost'
-status: open
+status: closed
 priority: 2
 issue_type: task
 external_ref: gh-291
@@ -25,3 +25,5 @@ Add a user-guide section enumerating each helper operation (mount/umount/trim/gr
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #291 imagehelper-root-ops-docs (https://github.com/rrnewton/agent-utils/issues/291) during Request 098 triage. Docs-only.
+
+Verified on main: docs landed in f26b58deb, six operations, sudoers audit, 419 MB versus 119 MB NOCOW measurement.
