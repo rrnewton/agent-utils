@@ -505,6 +505,19 @@ def _backend_or_skip() -> str:
         pytest.skip(f"no slot image backend on this host: {exc}")
 
 
+# #1599 image-fuse-otrunc: ``auto`` already prefers the kernel backend, so a
+# resolved ``fuse`` means passwordless sudo was unavailable here (the local
+# sudo guard, or no passwordless sudo in a gate, where the guard is off) or
+# fuse was forced. If that fuse2fs ignores O_TRUNC, provision correctly
+# refuses a fresh image and there is no safe real backend to exercise: the
+# real-mount tests below assert that named refusal left nothing behind, then
+# skip by name. The same lifecycle and mid-mount teardown logic runs on every
+# host against a fake truncate-honouring host
+# (test_fake_host_image_lifecycle_relocate_and_destroy and
+# test_fake_host_test_failing_mid_mount_is_released_by_teardown).
+_OTRUNC_REFUSAL = "ignores O_TRUNC"
+
+
 @pytest.mark.timeout(1800)
 def test_image_lifecycle_relocate_and_destroy(tmp_path: Path) -> None:
     backend = _backend_or_skip()
@@ -512,9 +525,21 @@ def test_image_lifecycle_relocate_and_destroy(tmp_path: Path) -> None:
     (control / "slots").mkdir(parents=True)
     location = control / "slots" / "s1"
     slotimage.register_layout(control, lambda _slot_type, slot: control / "slots" / slot)
-    image = slotimage.provision(
-        control, "agent", "s1", location, slotimage.ImageSettings(ceiling_bytes=2 * cli.GIB, backend=backend)
-    )
+    try:
+        image = slotimage.provision(
+            control, "agent", "s1", location,
+            slotimage.ImageSettings(ceiling_bytes=2 * cli.GIB, backend=backend),
+        )
+    except slotimage.ImageError as exc:
+        if backend != "fuse" or _OTRUNC_REFUSAL not in str(exc):
+            raise
+        # The refusal itself is the product working; a failed undo or any
+        # residue still fails here rather than skipping.
+        assert "it was unmounted again" in str(exc)
+        assert slotimage.load(control, "agent", "s1") is None
+        assert not slotimage.image_directory(control, "agent", "s1").exists()
+        assert not location.exists()
+        pytest.skip(f"real image lifecycle coverage lost: no safe image backend: {exc}")
     try:
         assert slotimage.is_mounted(image.slot_image, location)
         assert os.listdir(location) == []
@@ -590,6 +615,17 @@ def test_a_test_failing_mid_mount_leaves_no_mount_or_loop_device(tmp_path: Path)
     )
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
+    if backend == "fuse" and _OTRUNC_REFUSAL in output:
+        # Provision refused the fresh slot image before the state image (and
+        # so the forced failure) was reached. The undo must be complete --
+        # no images, no mount -- or this fails instead of skipping.
+        assert "1 failed" in output and "it was unmounted again" in output, output
+        assert sorted(basetemp.rglob("*.img")) == [], output
+        assert image_teardown.mounts_under(basetemp) == []
+        pytest.skip(
+            "real mid-mount teardown coverage lost: no safe image backend "
+            f"(fuse2fs {_OTRUNC_REFUSAL}, #1599 image-fuse-otrunc)"
+        )
     assert "forced failure mid-mount" in output
     assert "1 failed" in output and "error" not in output.splitlines()[-1], output
     images = sorted(basetemp.rglob("*.img"))
@@ -2461,3 +2497,159 @@ def test_probe_writes_all_bytes_and_backend_flip_is_refused_cleanly(
         _provision_fake(tmp_path)
     assert slotimage.load(tmp_path / "control", "agent", "s1") is None
     assert not (tmp_path / "slots" / "s1").exists()
+
+
+def test_fake_host_image_lifecycle_relocate_and_destroy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1599: the real lifecycle's logic on a host with no safe backend.
+
+    ``test_image_lifecycle_relocate_and_destroy`` skips where auto resolves
+    to a truncate-ignoring fuse2fs; this runs the same provision, content
+    refusal, relocate, and destroy against a fake truncate-honouring fuse
+    host. Only the mount seams are fake, and they behave as mounts do: an
+    image's entries live in the image (a side store), appear at the mount
+    point on mount, and leave it empty on unmount, with the fake table
+    deciding ``is_mounted``. What it cannot prove -- sparse allocation and
+    a real server's flush -- stays with the real test.
+    """
+    _fake_provision_host(monkeypatch, sudo=False)
+    table: list[slotimage.MountEntry] = []
+    stores: dict[Path, Path] = {}
+
+    def store(image_file: Path) -> Path:
+        if image_file not in stores:
+            stores[image_file] = tmp_path / "image-contents" / image_file.name
+            stores[image_file].mkdir(parents=True)
+        return stores[image_file]
+
+    def move_entries(source: Path, destination: Path) -> None:
+        assert os.listdir(destination) == []
+        for entry in list(source.iterdir()):
+            shutil.move(str(entry), str(destination / entry.name))
+
+    def fake_mount(
+        image_file: Path, mount_point: Path, backend: str, *, fresh: bool = False
+    ) -> str:
+        del fresh
+        assert backend == "fuse"
+        assert all(entry.mount_point != mount_point for entry in table)
+        move_entries(store(image_file), mount_point)
+        table.append(slotimage.MountEntry(mount_point, "fuse.ext4", str(image_file)))
+        return backend
+
+    def fake_unmount(image_file: Path, mount_point: Path) -> list[str]:
+        entry = next((item for item in table if item.mount_point == mount_point), None)
+        if entry is None:
+            return []
+        assert entry.source == str(image_file)
+        move_entries(mount_point, store(image_file))
+        table.remove(entry)
+        return []
+
+    monkeypatch.setattr(slotimage, "mount", fake_mount)
+    monkeypatch.setattr(slotimage, "unmount", fake_unmount)
+    monkeypatch.setattr(slotimage, "verification_table", lambda: list(table))
+    monkeypatch.setattr(slotimage, "_fuse_servers", lambda _image: [])
+
+    image = _provision_fake(tmp_path)  # auto, no sudo: the probed fuse path
+    assert image.backend == "fuse" and image.phase == "ready"
+    assert slotimage.is_mounted(image.slot_image, image.location)
+    assert os.listdir(image.location) == []
+    assert sorted(os.listdir(image.state_mount)) == ["home"]
+    (image.location / "kept").write_text("x", encoding="utf-8")
+    (image.location / "deleted").write_text("y", encoding="utf-8")
+    (image.location / "deleted").unlink()
+    with pytest.raises(slotimage.ImageError, match="is not empty"):
+        slotimage.destroy(image)
+    moved = slotimage.relocate(image, tmp_path / "slots" / ".s1.fenced")
+    assert not image.location.exists()
+    assert os.listdir(moved.location) == ["kept"]  # the deleted file stays gone
+    assert slotimage.image_for_location(tmp_path / "control", moved.location) == moved
+    (moved.location / "kept").unlink()
+    slotimage.destroy(moved)
+    assert not moved.location.exists() and not moved.directory.exists()
+    assert table == []
+
+
+# The fake-host twin of _MID_MOUNT_FAILURE: the seams are assigned, not
+# monkeypatched, so they are still in place when the teardown hook runs
+# after the test's fixtures are undone. The mount points are plain
+# directories, so the O_TRUNC probe is honoured and provisioning reaches
+# the state image on every host.
+_FAKE_MID_MOUNT_FAILURE = """
+from pathlib import Path
+
+from wrkslots import slotimage
+
+
+def test_fails_after_both_images_are_mounted(tmp_path: Path) -> None:
+    control = tmp_path / "control"
+    (control / "slots").mkdir(parents=True)
+    slotimage.register_layout(control, lambda _slot_type, slot: control / "slots" / slot)
+    table = []
+    slotimage._via_user_manager = lambda anchor=None: False
+    slotimage.fuse_available = lambda: True
+    slotimage.make_image_file = lambda path, _size: path.write_bytes(b"image")
+    slotimage.verification_table = lambda: list(table)
+
+    def fake_mount(image_file, mount_point, backend, *, fresh=False):
+        table.append(slotimage.MountEntry(mount_point, "fuse.ext4", str(image_file)))
+        return backend
+
+    def fake_unmount(image_file, mount_point):
+        with (tmp_path / "unmounted.log").open("a", encoding="utf-8") as log:
+            log.write(f"{image_file.name} {mount_point}\\n")
+        table[:] = [entry for entry in table if entry.mount_point != mount_point]
+        return []
+
+    def fail_on_the_state_image(image_file, mount_point, anchor=None):
+        if mount_point.name == slotimage.STATE_MOUNT_NAME:
+            raise RuntimeError("forced failure mid-mount")
+
+    slotimage.mount = fake_mount
+    slotimage.unmount = fake_unmount
+    slotimage._prepare_fresh_root = fail_on_the_state_image
+    slotimage.provision(
+        control, "agent", "s1", control / "slots" / "s1",
+        slotimage.ImageSettings(ceiling_bytes=2 * 1024**3, backend="fuse"),
+    )
+"""
+
+
+def test_fake_host_test_failing_mid_mount_is_released_by_teardown(tmp_path: Path) -> None:
+    """#1599/#1064: mid-mount teardown on a host with no safe real backend.
+
+    The inner test really fails inside provisioning, after both images are
+    mounted in the fake table, so only the teardown hook can release them:
+    it must find both recorded images under the inner tmp_path and unmount
+    deepest first. Loop devices and real servers stay with
+    ``test_a_test_failing_mid_mount_leaves_no_mount_or_loop_device``.
+    """
+    inner = tmp_path / "test_fake_mid_mount_failure.py"
+    inner.write_text(_FAKE_MID_MOUNT_FAILURE, encoding="utf-8")
+    basetemp = tmp_path / "inner-base"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "-p", "wrkslots.tests.image_teardown", "--basetemp", str(basetemp), str(inner)],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+            "WRKSLOTS_IMAGE_BACKEND": "fuse",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "forced failure mid-mount" in output
+    assert "1 failed" in output and "error" not in output.splitlines()[-1], output
+    images = sorted(basetemp.rglob("*.img"))
+    assert [image.name for image in images] == ["slot.img", "state.img"], output
+    logs = sorted(basetemp.rglob("unmounted.log"))
+    assert len(logs) == 1, output
+    released = logs[0].read_text(encoding="utf-8").splitlines()
+    assert [line.split()[0] for line in released] == ["state.img", "slot.img"], output
