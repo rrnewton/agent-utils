@@ -437,8 +437,13 @@ the ordered plan including pins and notify calls. A turnover run exits
 0, 1 or 4 with refresh's meanings, except that an unknown unit is
 skipped (never touched) and named with its remedy while every other
 eligible unit is refreshed as usual: such a run exits 75 so the alert
-stays visible (a rollback failure keeps 4), and the `run-failed` notify
-names each skipped unit and why. Run daily, also by a timer: with no
+stays visible (a rollback failure keeps 4). The `run-failed` notify
+goes to each affected registry and names each failing unit and why,
+as `exit-<code>: <unit>: <reason>`, never a blank unit. A
+needs-daemon-reload or inactive skip does not fail the run, and its
+`unit-done` verdict carries its reason. When every refresh is clean
+but the global binary move fails, the alert names that binary and its
+reason. Run daily, also by a timer: with no
 affecting change it restarts nothing, which is what makes a separate
 global-binary timer redundant on any host running turnover on a timer.
 

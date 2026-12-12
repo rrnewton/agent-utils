@@ -599,6 +599,67 @@ fn notify_command(
     flag.map(<[String]>::to_vec)
 }
 
+/// One named cause of a failing turnover (#3010). A cause with no
+/// registry of its own, such as the global binary, is reported to each
+/// discovered registry.
+struct RunFailure {
+    registry: Option<PathBuf>,
+    unit: String,
+    running: Option<String>,
+    detail: String,
+}
+
+/// A reason on one line, for a notify environment.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One refresh entry's verdict with its reason or error (#3010), so a
+/// notify reader sees why a unit was skipped or failed, not only that
+/// it was.
+fn refresh_entry_verdict(entry: &Value) -> String {
+    let action = entry["action"].as_str().unwrap_or("?");
+    let detail = entry["error"]
+        .as_str()
+        .or_else(|| entry["reason"].as_str())
+        .map(one_line)
+        .filter(|detail| !detail.is_empty());
+    let rollback = entry["rollback_error"]
+        .as_str()
+        .map(one_line)
+        .filter(|detail| !detail.is_empty());
+    match (detail, rollback) {
+        (Some(detail), Some(rollback)) => {
+            format!("{action}: {detail}; rollback failed: {rollback}")
+        }
+        (Some(detail), None) => format!("{action}: {detail}"),
+        (None, Some(rollback)) => format!("{action}: rollback failed: {rollback}"),
+        (None, None) => action.to_owned(),
+    }
+}
+
+/// The named cause in one refresh entry, when it is one (#3010). Skips
+/// never are: a needs-daemon-reload or inactive unit does not change
+/// the exit status. A unit left after another failure is not a cause
+/// either; the interrupted unit is.
+fn refresh_failure(registry: &Path, entry: &Value) -> Option<RunFailure> {
+    let cause = match entry["action"].as_str() {
+        Some("refused" | "failed-unchanged" | "rolled-back" | "rollback-failed") => true,
+        Some("not-attempted") => entry["reason"].as_str() == Some(super::refresh::INTERRUPTED),
+        _ => false,
+    };
+    cause.then(|| RunFailure {
+        registry: Some(registry.to_path_buf()),
+        unit: entry["unit"]
+            .as_str()
+            .filter(|unit| !unit.is_empty())
+            .unwrap_or("(unnamed refresh unit)")
+            .to_owned(),
+        running: entry["old"]["commit"].as_str().map(str::to_owned),
+        detail: refresh_entry_verdict(entry),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn notify(
     host: &dyn Host,
@@ -1320,6 +1381,9 @@ pub fn turnover(
     }
 
     let mut rolled_back: Vec<String> = Vec::new();
+    // #3010: the named causes of a failure, collected as they happen so
+    // the alert below never has to send a blank unit.
+    let mut failures: Vec<RunFailure> = Vec::new();
     if !options.report_only && !options.dry_run && any_refresh {
         let (snapshot, _built) = snapshot::build(
             host,
@@ -1403,7 +1467,7 @@ pub fn turnover(
                         ));
                         verdicts.insert(
                             rows[index].unit.clone(),
-                            ("pinned".to_owned(), rows[index].running.clone()),
+                            (one_line(&rows[index].detail), rows[index].running.clone()),
                         );
                     } else {
                         live.push(index);
@@ -1466,6 +1530,11 @@ pub fn turnover(
                     .into_iter()
                     .flatten()
                     .collect();
+                failures.extend(
+                    entries
+                        .iter()
+                        .filter_map(|entry| refresh_failure(registry, entry)),
+                );
                 for entry in &entries {
                     let reason = entry["reason"].as_str().unwrap_or("");
                     if entry["action"] == "skipped"
@@ -1530,7 +1599,7 @@ pub fn turnover(
                         verdicts.insert(
                             unit.to_owned(),
                             (
-                                entry["action"].as_str().unwrap_or("?").to_owned(),
+                                refresh_entry_verdict(entry),
                                 entry["old"]["commit"].as_str().map(str::to_owned),
                             ),
                         );
@@ -1540,10 +1609,12 @@ pub fn turnover(
             }
             for index in ordered_indices(&mine, &rows) {
                 let row = &rows[index];
-                let (verdict, old) = verdicts
-                    .get(&row.unit)
-                    .cloned()
-                    .unwrap_or_else(|| ("not-attempted".to_owned(), row.running.clone()));
+                let (verdict, old) = verdicts.get(&row.unit).cloned().unwrap_or_else(|| {
+                    (
+                        "not-attempted: the run stopped before its group".to_owned(),
+                        row.running.clone(),
+                    )
+                });
                 notify(
                     host,
                     command.as_deref(),
@@ -1574,6 +1645,12 @@ pub fn turnover(
                             Ok(detail) => notes.push(format!("global binary: {detail}")),
                             Err(error) => {
                                 notes.push(format!("global binary: {error}"));
+                                failures.push(RunFailure {
+                                    registry: None,
+                                    unit: row.unit.clone(),
+                                    running: row.running.clone(),
+                                    detail: one_line(&error),
+                                });
                                 exit_code = exit_code.max(1);
                             }
                         }
@@ -1619,42 +1696,102 @@ pub fn turnover(
     }
 
     // #1220: a failing scheduled outcome alerts the coordinator through
-    // the same notify mechanism, once per registry.
+    // the same notify mechanism, once per affected registry. #3010: the
+    // alert names each failing unit and why, never a blank unit. The
+    // causes collected above are the refresh and global failures; the
+    // rest are the decisions that fail a run without touching a unit.
     if !options.dry_run && scheduled_outcome(exit_code) == ScheduledOutcome::Failure {
-        for registry in &registries {
-            let command = notify_command(host, registry, options.notify.as_deref());
-            notify(
-                host,
-                command.as_deref(),
-                "run-failed",
-                registry,
-                "",
-                None,
-                &candidate,
-                &format!("exit-{exit_code}"),
-                &mut notes,
-            );
-        }
-        // #1493: the alert names each skipped unknown unit and why.
+        // #1493: each skipped unknown unit and why.
         for row in &skipped_unknown {
-            let Some(registry) = row.registry.as_deref() else {
-                continue;
-            };
-            let command = notify_command(host, registry, options.notify.as_deref());
             let why = if row.detail.is_empty() {
-                "the binary reports no commit".to_owned()
+                "the binary reports no commit"
             } else {
-                row.detail.clone()
+                &row.detail
             };
+            failures.push(RunFailure {
+                registry: row.registry.clone(),
+                unit: row.unit.clone(),
+                running: row.running.clone(),
+                detail: format!("skipped-unknown: {}", one_line(why)),
+            });
+        }
+        for (unit, error) in &unreadable {
+            failures.push(RunFailure {
+                registry: None,
+                unit: unit.clone(),
+                running: None,
+                detail: format!("unreadable: {}", one_line(error)),
+            });
+        }
+        for row in rows
+            .iter()
+            .chain(global_row.iter())
+            .filter(|row| row.decision == Decision::Ahead)
+        {
+            failures.push(RunFailure {
+                registry: row.registry.clone(),
+                unit: row.unit.clone(),
+                running: row.running.clone(),
+                detail: format!("ahead: {}", one_line(&row.detail)),
+            });
+        }
+        if options.report_only {
+            for row in gardening.iter().filter(|row| row.state == "unknown") {
+                failures.push(RunFailure {
+                    registry: Some(row.registry.clone()),
+                    unit: row
+                        .unit
+                        .clone()
+                        .unwrap_or_else(|| "tab-gardening".to_owned()),
+                    running: None,
+                    detail: format!("tab-gardening unknown: {}", one_line(&row.detail)),
+                });
+            }
+        }
+        if failures.is_empty() {
+            failures.push(RunFailure {
+                registry: None,
+                unit: "turnover".to_owned(),
+                running: None,
+                detail: "the run failed with no named unit cause in its report".to_owned(),
+            });
+        }
+        for registry in &registries {
+            let mine: Vec<&RunFailure> = failures
+                .iter()
+                .filter(|failure| {
+                    failure.registry.is_none()
+                        || failure.registry.as_deref() == Some(registry.as_path())
+                })
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let units = mine
+                .iter()
+                .map(|failure| failure.unit.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let verdict = format!(
+                "exit-{exit_code}: {}",
+                mine.iter()
+                    .map(|failure| format!("{}: {}", failure.unit, failure.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            let running = (mine.len() == 1)
+                .then(|| mine[0].running.as_deref())
+                .flatten();
+            let command = notify_command(host, registry, options.notify.as_deref());
             notify(
                 host,
                 command.as_deref(),
                 "run-failed",
                 registry,
-                &row.unit,
-                row.running.as_deref(),
+                &units,
+                running,
                 &candidate,
-                &format!("skipped-unknown: {why}"),
+                &verdict,
                 &mut notes,
             );
         }

@@ -1480,6 +1480,7 @@ fn turnover_continues_past_a_completed_rollback() {
     *world.fake.crashing.borrow_mut() = Some(destination.join(snapshot::AGENTCTL));
     let mut options = turnover_options(&world, checkout);
     options.report_only = false;
+    options.notify = Some(vec!["/bin/notify".to_owned()]);
     let report = turnover(&world.fake, &Tables, &options).unwrap();
     assert_eq!(report.exit_code, 1, "{}", report.text);
     let rolled = report.document["rolled_back"].as_array().unwrap();
@@ -1495,6 +1496,24 @@ fn turnover_continues_past_a_completed_rollback() {
             .contains("rolled back and left on the old binary:"),
         "{}",
         report.text
+    );
+    // #3010: the alert names the rolled-back units and why.
+    let failed = turnover_notifies(&world, "run-failed");
+    assert!(!failed.is_empty(), "{}", report.text);
+    assert!(
+        failed.iter().all(|environment| {
+            !environment["TURNOVER_UNIT"].is_empty()
+                && environment["TURNOVER_VERDICT"].starts_with("exit-1: ")
+                && environment["TURNOVER_VERDICT"].contains("rolled-back: ")
+        }),
+        "{failed:?}"
+    );
+    assert!(
+        failed.iter().any(|environment| {
+            environment["TURNOVER_UNIT"].contains("watch.service")
+                && environment["TURNOVER_UNIT"].contains("bridge.service")
+        }),
+        "{failed:?}"
     );
 }
 
@@ -2082,6 +2101,16 @@ fn an_interrupted_refresh_attempts_nothing_more() {
         .unwrap()
         .iter()
         .all(|row| row["action"] == "not-attempted"));
+    // #3010: the first unit carries the interrupt as its reason, so a
+    // turnover alert can name it; the rest were left after it.
+    let rows = report.document["services"].as_array().unwrap();
+    assert_eq!(rows[0]["reason"], "the refresh was interrupted");
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|row| row["reason"] == "not attempted after the failure above"),
+        "{rows:?}"
+    );
     assert!(world
         .fake
         .calls()
@@ -2421,12 +2450,22 @@ fn turnover_refuses_a_candidate_behind_a_running_commit() {
         "{}",
         report.text
     );
-    let calls = world.fake.notify_calls.borrow();
+    // #3010: the alert names the ahead units and why, never a blank unit.
+    let failed = turnover_notifies(&world, "run-failed");
+    assert!(!failed.is_empty(), "{}", report.text);
     assert!(
-        calls.iter().any(|(_, environment)| environment
+        failed.iter().all(|environment| {
+            !environment["TURNOVER_UNIT"].is_empty()
+                && environment["TURNOVER_VERDICT"].starts_with("exit-75: ")
+                && environment["TURNOVER_VERDICT"].contains("ahead: ")
+        }),
+        "{failed:?}"
+    );
+    assert!(
+        failed
             .iter()
-            .any(|(name, value)| name == "TURNOVER_VERDICT" && value == "exit-75")),
-        "{calls:?}"
+            .any(|environment| environment["TURNOVER_UNIT"].contains("bridge.service")),
+        "{failed:?}"
     );
 }
 
@@ -2553,17 +2592,22 @@ fn turnover_failure_alerts_the_coordinator_through_notify() {
     );
     let report = turnover(&world.fake, &Tables, &options).unwrap();
     assert_eq!(report.exit_code, 75, "{}", report.text);
-    let calls = world.fake.notify_calls.borrow();
+    // #3010: every alert names its units and why, never a blank unit.
+    let failed = turnover_notifies(&world, "run-failed");
+    assert!(!failed.is_empty(), "{}", report.text);
     assert!(
-        calls.iter().any(|(_, environment)| {
-            environment
-                .iter()
-                .any(|(name, value)| name == "TURNOVER_PHASE" && value == "run-failed")
-                && environment
-                    .iter()
-                    .any(|(name, value)| name == "TURNOVER_VERDICT" && value == "exit-75")
+        failed.iter().all(|environment| {
+            !environment["TURNOVER_UNIT"].is_empty()
+                && environment["TURNOVER_VERDICT"].starts_with("exit-75: ")
+                && environment["TURNOVER_VERDICT"].contains("skipped-unknown: ")
         }),
-        "{calls:?}"
+        "{failed:?}"
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|environment| environment["TURNOVER_UNIT"].contains("mystery-watch.service")),
+        "{failed:?}"
     );
 }
 
@@ -4281,5 +4325,200 @@ fn turnover_by_default_skips_a_unit_that_needs_a_reload_and_moves_the_rest() {
             && refreshed.contains(&"bridge.service".to_owned()),
         "{refreshed:?}\n{}",
         report.text
+    );
+}
+
+/// Notify environments for one phase, as maps (#3010).
+fn turnover_notifies(world: &World, phase: &str) -> Vec<BTreeMap<String, String>> {
+    world
+        .fake
+        .notify_calls
+        .borrow()
+        .iter()
+        .map(|(_, environment)| environment.iter().cloned().collect())
+        .filter(|environment: &BTreeMap<String, String>| {
+            environment.get("TURNOVER_PHASE").map(String::as_str) == Some(phase)
+        })
+        .collect()
+}
+
+/// Refreshed units beside a needs-daemon-reload skip and an inactive
+/// skip, with notify on (#3010). Generic fixture names only.
+fn turnover_skip_mix() -> (World, TurnoverOptions, String, String) {
+    let world = world();
+    add_headless_unit_file(&world);
+    world.fake.add_unit_file(
+        "inactive-watch.service",
+        &format!(
+            "[Service]\nExecStart=/state/bin/agentctl-old --registry {} watch-agents --state-dir /state/inactive-watch\nWorkingDirectory=/tmp\n",
+            world.registry.display()
+        ),
+    );
+    {
+        let mut units = world.fake.units.borrow_mut();
+        let inactive = units.get_mut("inactive-watch.service").unwrap();
+        inactive.active = "inactive".into();
+        inactive.pid = None;
+    }
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    fabricate_candidate(&world, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    let mut options = turnover_options(&world, checkout);
+    options.report_only = false;
+    options.notify = Some(vec!["/bin/notify".to_owned()]);
+    (world, options, old, new)
+}
+
+fn turnover_refresh_entry<'a>(
+    report: &'a super::turnover::TurnoverReport,
+    unit: &str,
+) -> &'a Value {
+    report.document["refreshes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|document| document["services"].as_array().into_iter().flatten())
+        .find(|row| row["unit"] == unit)
+        .unwrap_or_else(|| panic!("no refresh entry for {unit}: {}", report.text))
+}
+
+#[test]
+fn turnover_skips_and_inactive_units_do_not_fail_an_otherwise_successful_run() {
+    // #3010: a needs-daemon-reload skip and an inactive skip are named
+    // with their reasons and do not change the exit status, as the
+    // services guide says.
+    let (world, options, _old, _new) = turnover_skip_mix();
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert!(
+        report.document["refreshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|document| document["exit_code"] == 0),
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        turnover_refresh_entry(&report, "bridge.service")["action"],
+        "refreshed"
+    );
+    let headless = turnover_refresh_entry(&report, "headless.service");
+    assert_eq!(headless["action"], "skipped", "{}", report.text);
+    assert!(
+        headless["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("needs-daemon-reload: "),
+        "{headless}"
+    );
+    let inactive = turnover_refresh_entry(&report, "inactive-watch.service");
+    assert_eq!(inactive["action"], "skipped", "{}", report.text);
+    assert_eq!(inactive["reason"], "the unit is inactive, not active");
+    assert!(
+        turnover_notifies(&world, "run-failed").is_empty(),
+        "{:?}",
+        world.fake.notify_calls.borrow()
+    );
+    let done = turnover_notifies(&world, "unit-done");
+    let verdict = |unit: &str| {
+        done.iter()
+            .find(|environment| environment["TURNOVER_UNIT"] == unit)
+            .unwrap_or_else(|| panic!("no unit-done for {unit}: {done:?}"))["TURNOVER_VERDICT"]
+            .clone()
+    };
+    assert!(
+        verdict("headless.service").starts_with("skipped: needs-daemon-reload: "),
+        "{done:?}"
+    );
+    assert_eq!(
+        verdict("inactive-watch.service"),
+        "skipped: the unit is inactive, not active"
+    );
+}
+
+#[test]
+fn turnover_global_failure_after_clean_refreshes_names_the_global_binary() {
+    // #3010: every refresh report can exit 0 and the run still exit 1
+    // when the global binary move fails after them. The alert must name
+    // that binary and its reason, never a blank unit, and must not blame
+    // the skipped units.
+    let (world, mut options, old, _new) = turnover_skip_mix();
+    let global = world._temporary.0.join("global-bin/agentctl");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    fs::write(&global, "old global\n").unwrap();
+    // The fake keeps reporting the old commit for this path, so the
+    // post-move verification fails and the move rolls back.
+    world.fake.commits.borrow_mut().insert(global.clone(), old);
+    options.global_binary = Some(global.clone());
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.document["refreshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|document| document["exit_code"] == 0),
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        turnover_refresh_entry(&report, "bridge.service")["action"],
+        "refreshed"
+    );
+    assert_eq!(
+        turnover_refresh_entry(&report, "headless.service")["action"],
+        "skipped"
+    );
+    assert_eq!(
+        turnover_refresh_entry(&report, "inactive-watch.service")["action"],
+        "skipped"
+    );
+    let failed = turnover_notifies(&world, "run-failed");
+    assert!(!failed.is_empty(), "{}", report.text);
+    for environment in &failed {
+        assert_eq!(
+            environment["TURNOVER_UNIT"],
+            global.display().to_string(),
+            "{failed:?}"
+        );
+        let verdict = &environment["TURNOVER_VERDICT"];
+        assert!(verdict.starts_with("exit-1: "), "{verdict}");
+        assert!(
+            verdict.contains("global binary move failed and was rolled back"),
+            "{verdict}"
+        );
+        assert!(!verdict.contains("headless.service"), "{verdict}");
+        assert!(!verdict.contains("inactive-watch.service"), "{verdict}");
+    }
+    assert!(
+        report
+            .text
+            .contains("global binary move failed and was rolled back"),
+        "{}",
+        report.text
+    );
+}
+
+#[test]
+fn turnover_interrupted_refresh_names_the_unit_it_did_not_attempt() {
+    // #3010: an interrupt is a named cause, not a blank-unit exit 1.
+    let (world, mut options, _old, _new) = turnover_skip_mix();
+    options.interrupted = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        true,
+    )));
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    let failed = turnover_notifies(&world, "run-failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["TURNOVER_UNIT"], "other-team.service");
+    assert!(
+        failed[0]["TURNOVER_VERDICT"]
+            .contains("exit-1: other-team.service: not-attempted: the refresh was interrupted"),
+        "{failed:?}"
     );
 }

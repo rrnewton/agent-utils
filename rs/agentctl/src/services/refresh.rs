@@ -558,6 +558,10 @@ fn check_unit_name(unit: &str) -> String {
 /// The prefix of every refusal reason for a move that needs a daemon-reload (#2441).
 pub const NEEDS_RELOAD: &str = "needs-daemon-reload";
 
+/// Why the first unit after an interrupt was not attempted (#3010): the
+/// one not-attempted entry that is itself a cause of the run's failure.
+pub const INTERRUPTED: &str = "the refresh was interrupted";
+
 /// The form the service is in before its move, for the report (#2441): `transient`, `link`
 /// (a unit file that runs through its services link), or `drop-in` (any other unit file; its
 /// move writes the link-form drop-in, which takes one daemon-reload).
@@ -1268,10 +1272,10 @@ pub fn refresh(
             entry["action"] = json!("not-attempted");
             if interrupted && !stopped {
                 exit_code = exit_code.max(1);
-                text.push_str(&format!(
-                    "{label}: not attempted: the refresh was interrupted\n"
-                ));
+                entry["reason"] = json!(INTERRUPTED);
+                text.push_str(&format!("{label}: not attempted: {INTERRUPTED}\n"));
             } else {
+                entry["reason"] = json!("not attempted after the failure above");
                 text.push_str(&format!("{label}: not attempted after the failure above\n"));
             }
             stopped = true;
