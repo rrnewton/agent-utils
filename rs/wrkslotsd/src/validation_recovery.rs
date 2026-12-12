@@ -84,10 +84,10 @@ fn managed_worktrees_root(cfg: &Cfg) -> PathBuf {
     }
 }
 
-/// Python `_validate_slots_directory`: `worktrees/validate` in
-/// every layout (#1183).
+/// Python `_validate_slots_directory` (#2698): the configured root
+/// when set, else `worktrees/validate` in every layout (#1183).
 pub(crate) fn validate_slots_directory(cfg: &Cfg) -> PathBuf {
-    managed_worktrees_root(cfg).join("validate")
+    crate::storage_state::validate_slots_directory_pub(cfg)
 }
 
 /// Python `_frozen_validation_directory`.
@@ -136,15 +136,98 @@ pub(crate) fn validation_recovery_target(
         }
         let target = PathBuf::from(&canonical);
         let frozen_root = frozen_validation_directory(cfg);
-        let allowed = target.parent() == Some(frozen_root.as_path())
+        let scratch_frozen = cfg.validate_root.as_ref().is_some_and(|root| {
+            target.file_name().is_some_and(|name| name == "checkout")
+                && target.parent().and_then(|slot| slot.parent()) == Some(root.as_path())
+        });
+        let allowed = (target.parent() == Some(frozen_root.as_path())
             && target
                 .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("validate-fresh-"));
+                .is_some_and(|name| name.to_string_lossy().starts_with("validate-fresh-")))
+            || scratch_frozen;
         if !allowed {
+            let scratch_hint = match &cfg.validate_root {
+                Some(root) => format!(" or {}/<slot>/checkout", root.display()),
+                None => String::new(),
+            };
             return Err(format!(
-                "frozen checkout path is outside the exact sibling validation directory: {}; preserve it or move it under {}/validate-fresh-* before retrying",
+                "frozen checkout path is outside both frozen validation roots: {}; preserve it or move it under {}/validate-fresh-*{scratch_hint} before retrying",
                 target.display(),
                 frozen_root.display()
+            ));
+        }
+        if scratch_frozen {
+            let slot = target
+                .parent()
+                .and_then(|slot| slot.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            validate_name(&slot, "validation recovery path name")?;
+            if let Some(root) = &cfg.validate_root {
+                ensure_no_symlink_components(root, &target, "frozen validation recovery path")?;
+            }
+        } else {
+            let name = target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            validate_name(&name, "validation recovery path name")?;
+            if let Some(parent) = cfg.root.parent() {
+                ensure_no_symlink_components(parent, &target, "frozen validation recovery path")?;
+            }
+        }
+        return Ok((canonical, target, None));
+    }
+    if Path::new(raw).is_absolute() {
+        // Scratch checkout/cargo forms (#2698), mirroring Python.
+        if raw != normpath(raw) || raw.split('/').any(|part| part == "..") {
+            return Err(format!(
+                "validation recovery path must be a canonical absolute path: {raw:?}"
+            ));
+        }
+        let target = PathBuf::from(raw);
+        let legacy_root = crate::storage_state::legacy_validate_slots_directory(cfg);
+        let mut slot: Option<(String, String)> = None;
+        let mut allowed = false;
+        if let Some(root) = &cfg.validate_root {
+            let name = target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if target.parent().and_then(|slot_dir| slot_dir.parent()) == Some(root.as_path()) {
+                let slot_name = target
+                    .parent()
+                    .and_then(|slot_dir| slot_dir.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if (target_kind == "checkout" && name == "checkout")
+                    || (target_kind == "cargo-home" && name == "cargo-home")
+                {
+                    allowed = true;
+                    slot = Some(("validate".to_string(), slot_name));
+                }
+            } else if target.parent() == Some(root.as_path())
+                && (target_kind == "checkout"
+                    || (target_kind == "cargo-home" && name.starts_with("validate-cargo-")))
+            {
+                allowed = true;
+                slot = Some(("validate".to_string(), name.clone()));
+            }
+        }
+        if !matches!(target_kind, "checkout" | "cargo-home") {
+            return Err(format!(
+                "unknown validation recovery target kind '{target_kind}'"
+            ));
+        }
+        if !allowed {
+            return Err(format!(
+                "{target_kind} path is outside both validation roots ({} and {}): {}",
+                legacy_root.display(),
+                cfg.validate_root
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "unset".to_string()),
+                target.display()
             ));
         }
         let name = target
@@ -152,10 +235,13 @@ pub(crate) fn validation_recovery_target(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         validate_name(&name, "validation recovery path name")?;
-        if let Some(parent) = cfg.root.parent() {
-            ensure_no_symlink_components(parent, &target, "frozen validation recovery path")?;
+        if let Some((_, slot_name)) = &slot {
+            validate_name(slot_name, "validation recovery path name")?;
         }
-        return Ok((canonical, target, None));
+        if let Some(root) = &cfg.validate_root {
+            ensure_no_symlink_components(root, &target, "validation recovery path")?;
+        }
+        return Ok((raw.to_string(), target, slot));
     }
     let (relative, target) = relative_inside(&cfg.root, raw, "validation recovery path")?;
     let validate_root = validate_slots_directory(cfg);
@@ -2761,12 +2847,22 @@ pub(crate) fn ownerless_validation_paths(
             return Err("fenced frozen validation path must be absolute".to_string());
         }
         let normalized = PathBuf::from(normpath(&raw_fenced));
-        if normalized.parent() != Some(frozen_validation_directory(cfg).as_path()) {
+        // Scratch frozen (#2698): the generic parent/prefix proof
+        // below binds the fence to its scratch slot directory.
+        let scratch = cfg.validate_root.as_ref().filter(|root| {
+            target.file_name().is_some_and(|name| name == "checkout")
+                && target.parent().and_then(Path::parent) == Some(root.as_path())
+        });
+        if let Some(root) = scratch {
+            ensure_no_symlink_components(root, &normalized, "fenced frozen validation path")?;
+        } else if normalized.parent() != Some(frozen_validation_directory(cfg).as_path()) {
             return Err("fenced frozen validation path has the wrong parent".to_string());
         }
         normalized
     } else {
-        relative_inside(&cfg.root, &raw_fenced, "fenced path")?.1
+        // Python `_stored_path` (#2698): absolute under the validate
+        // root, so a scratch journal decodes in both editions.
+        crate::finish_write::stored_path(cfg, &raw_fenced, "fenced path")?
     };
     let prefix = format!(
         ".{}.ownerless-validate.",

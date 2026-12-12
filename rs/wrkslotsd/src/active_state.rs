@@ -34,6 +34,7 @@ const HISTORICAL_STATUSES: [&str; 4] = [
 const TASK_NOT_RECORDED: &str = "no task recorded in worktree-state.json";
 const PURPOSE_NOT_RECORDED: &str = "no purpose recorded in worktree-state.json";
 
+#[derive(Clone)]
 pub(crate) struct Cfg {
     pub(crate) root: PathBuf,
     pub(crate) worktrees: PathBuf,
@@ -50,6 +51,9 @@ pub(crate) struct Cfg {
     pub(crate) eden_mount_root: Option<PathBuf>,
     /// Mount Eden checkouts inside the worktrees image (#2975).
     pub(crate) eden_in_image_mounts: bool,
+    /// Configured validation root (#2698); None means the legacy
+    /// `<managed worktrees root>/validate`.
+    pub(crate) validate_root: Option<PathBuf>,
     /// In-image Eden backing root `<mount>/.eden-backing` (#2102), when
     /// the worktrees-image configuration names backing repositories.
     pub(crate) eden_backing_root: Option<PathBuf>,
@@ -951,6 +955,33 @@ pub(crate) fn record_from_obj(value: &Value, label: &str) -> Result<RecordRec> {
     let raw = as_mapping(value, label)?;
     let mut unknown_fields =
         tolerant_keys(raw, ACTIVE_RECORD_REQUIRED, ACTIVE_RECORD_OPTIONAL, label)?;
+    if let Some(value) = raw.get("validate_root") {
+        if !matches!(value, Value::Null) {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{label}.validate_root must be a string"))?;
+            if raw
+                .get("slot_type")
+                .and_then(Value::as_str)
+                .unwrap_or("agent")
+                != "validate"
+            {
+                return Err(format!(
+                    "{label}.validate_root belongs only on a validate row"
+                ));
+            }
+            let candidate = PathBuf::from(text);
+            if !candidate.is_absolute()
+                || text != text.replace('\\', "/")
+                || text.split('/').any(|part| part == "..")
+                || candidate.file_name().is_none()
+            {
+                return Err(format!(
+                    "{label}.validate_root must be a canonical absolute path: {text:?}"
+                ));
+            }
+        }
+    }
     if let Some(value) = raw.get("harness_checkout_reason") {
         if !matches!(value, Value::Null) {
             let reason = as_str(value, &format!("{label}.harness_checkout_reason"))?;
@@ -1115,11 +1146,30 @@ pub(crate) fn slot_directory(cfg: &Cfg, slot: &str, slot_type: &str) -> Result<P
         return Err("slot type must be one of agent, validate".to_owned());
     }
     let base = if slot_type == "validate" {
-        managed_worktrees_root(cfg).join("validate")
+        crate::storage_state::validate_slots_directory_pub(cfg)
     } else {
         cfg.worktrees.clone()
     };
     Ok(base.join(slot))
+}
+
+/// The slot directory one record names (#2698), mirroring Python
+/// `_record_slot_directory`: recorded root, else legacy for validate.
+pub(crate) fn record_slot_directory(
+    cfg: &Cfg,
+    slot: &str,
+    slot_type: &str,
+    recorded_root: Option<&Path>,
+) -> Result<PathBuf> {
+    if slot_type == "validate" {
+        validate_name(slot, "slot")?;
+        let base = match recorded_root {
+            Some(root) => root.to_path_buf(),
+            None => crate::storage_state::legacy_validate_slots_directory(cfg),
+        };
+        return Ok(base.join(slot));
+    }
+    slot_directory(cfg, slot, slot_type)
 }
 
 pub(crate) fn landed_ref_for_remote(cfg: &Cfg, remote: &str) -> Result<String> {
@@ -1128,17 +1178,6 @@ pub(crate) fn landed_ref_for_remote(cfg: &Cfg, remote: &str) -> Result<String> {
         return Err(format!("configured landed ref must be under {prefix}"));
     };
     Ok(format!("refs/remotes/{remote}/{rest}"))
-}
-
-pub(crate) fn posix_relative(root: &Path, path: &Path) -> Result<String> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| format!("slot path escapes the project root: {}", path.display()))?;
-    Ok(relative
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/"))
 }
 
 /// Where Eden checkouts mount on this host (#1730), mirroring the
@@ -1168,22 +1207,62 @@ pub(crate) fn eden_mount_path(cfg: &Cfg, slot: &str, slot_type: &str) -> PathBuf
     eden_mount_root(cfg).join(slot_type).join(slot)
 }
 
+/// The spelling a stored path carries (#2698): project-relative
+/// inside the project, absolute under an outside root.
+pub(crate) fn stored_spelling(cfg: &Cfg, absolute: &Path) -> Result<String> {
+    match absolute.strip_prefix(&cfg.root) {
+        Ok(relative) => Ok(relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")),
+        Err(_) => match &cfg.validate_root {
+            Some(root) if absolute.starts_with(root) => Ok(absolute.to_string_lossy().into_owned()),
+            _ => Err(format!(
+                "managed path is outside the project and the validation root: {}",
+                absolute.display()
+            )),
+        },
+    }
+}
+
+pub(crate) fn absolute_stored_root(cfg: &Cfg, candidate: &Path) -> Option<PathBuf> {
+    let mount_root = eden_mount_root(cfg);
+    if candidate.starts_with(&mount_root) {
+        return Some(mount_root);
+    }
+    if let Some(root) = &cfg.validate_root {
+        if candidate.starts_with(root) {
+            return Some(root.clone());
+        }
+    }
+    None
+}
+
 pub(crate) fn stored_path_reference(cfg: &Cfg, raw: &str, label: &str) -> Result<PathBuf> {
     if raw.starts_with('/') {
-        // An Eden mount outside the project (#1730): the only stored
-        // checkout path allowed to be absolute, under the mount root.
+        // An Eden mount (#1730) or a validation checkout under a
+        // configured root (#2698): the only stored checkout paths
+        // allowed to be absolute, each under its own root.
         let candidate = PathBuf::from(raw);
         if raw != normpath_absolute(raw) || raw.split('/').any(|part| part == "..") {
             return Err(format!(
                 "{label} must be a canonical absolute path: {raw:?}"
             ));
         }
-        let mount_root = eden_mount_root(cfg);
-        if !candidate.starts_with(&mount_root) {
-            return Err(format!(
-                "{label} is outside the Eden mount root {}: {raw:?}",
-                mount_root.display()
-            ));
+        if absolute_stored_root(cfg, &candidate).is_none() {
+            let mount_root = eden_mount_root(cfg);
+            return match &cfg.validate_root {
+                Some(validate_root) => Err(format!(
+                    "{label} is outside the Eden mount root {} and the validation root {}: {raw:?}",
+                    mount_root.display(),
+                    validate_root.display()
+                )),
+                None => Err(format!(
+                    "{label} is outside the Eden mount root {}: {raw:?}",
+                    mount_root.display()
+                )),
+            };
         }
         return Ok(candidate);
     }
@@ -1332,7 +1411,40 @@ fn stored_repository_reference(cfg: &Cfg, raw: &str) -> Result<()> {
     stored_repository_parts(cfg, raw).map(|_| ())
 }
 
+/// The validation root one row references (#2698), mirroring
+/// Python `_record_validate_root`.
+pub(crate) fn record_validate_root(_cfg: &Cfg, record: &RecordRec) -> Option<PathBuf> {
+    if record.slot_type != "validate" {
+        return None;
+    }
+    match record.normalized.get("validate_root") {
+        Some(Value::Null) | None => None,
+        Some(value) => value.as_str().map(PathBuf::from),
+    }
+}
+
 fn assert_record_paths(cfg: &Cfg, record: &RecordRec) -> Result<()> {
+    // Resolve under the row's own root, whatever the configuration
+    // now says (#2698); the unset/change refusal lives in the
+    // Python edition's global-state validation.
+    let owned;
+    let cfg = if record.slot_type == "validate" {
+        // The row's own root resolves it (#2698): the recorded root,
+        // or the legacy root for a row written without the field.
+        let effective = record_validate_root(cfg, record);
+        if effective != cfg.validate_root {
+            owned = {
+                let mut cloned = cfg.clone();
+                cloned.validate_root = effective;
+                cloned
+            };
+            &owned
+        } else {
+            cfg
+        }
+    } else {
+        cfg
+    };
     let expected_slot = slot_directory(cfg, &record.slot, &record.slot_type)?;
     let layout = record.layout.as_deref().unwrap_or(&cfg.layout);
     if layout == "flat" && record.checkouts.len() != 1 {
@@ -1384,14 +1496,14 @@ fn assert_record_paths(cfg: &Cfg, record: &RecordRec) -> Result<()> {
         };
         let legacy_relative = legacy_absolute
             .as_ref()
-            .map(|path| posix_relative(&cfg.root, path))
+            .map(|path| stored_spelling(cfg, path))
             .transpose()?;
         let expected_absolute = if Some(checkout.path.as_str()) == legacy_relative.as_deref() {
             legacy_absolute.unwrap_or(expected_absolute)
         } else {
             expected_absolute
         };
-        let expected_relative = posix_relative(&cfg.root, &expected_absolute)?;
+        let expected_relative = stored_spelling(cfg, &expected_absolute)?;
         if checkout.path != expected_relative {
             return Err(format!(
                 "slot {} checkout {} path does not match its slot: {:?} != {:?}",
@@ -1514,6 +1626,51 @@ pub(crate) fn normalize_active_value(
     Ok(active_from_obj(cfg, value, selected, label)?.0)
 }
 
+/// One row's #2698 root-change refusal, shared by the normalising
+/// loader and raw-document readers (slot-blockers).
+fn refuse_validate_root_change(cfg: &Cfg, slot: &str, recorded: &Path) -> Result<()> {
+    if cfg.validate_root.as_deref() != Some(recorded) {
+        let current = match &cfg.validate_root {
+            Some(root) => root.display().to_string(),
+            None => "unset".to_string(),
+        };
+        return Err(format!(
+            "configuration.validate_root is {current} but slot '{slot}' references validation root {}; restore validate_root to {} before continuing (unsetting or changing it while a row references it is refused)",
+            recorded.display(),
+            recorded.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Python `_assert_validate_root_config_matches_rows` for a raw active
+/// document: the derived splice in `active_document` never
+/// re-normalises spliced records, so slot-blockers asks explicitly
+/// rather than reporting blockers under an incoherent config (#2698).
+pub(crate) fn assert_validate_root_config_matches_rows(cfg: &Cfg, active: &Value) -> Result<()> {
+    for record in active
+        .get("slots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if record.get("slot_type").and_then(Value::as_str) != Some("validate") {
+            continue;
+        }
+        if let Some(root) = record.get("validate_root").and_then(Value::as_str) {
+            refuse_validate_root_change(
+                cfg,
+                record
+                    .get("slot")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                Path::new(root),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn active_from_obj(
     cfg: &Cfg,
     value: &Value,
@@ -1565,6 +1722,20 @@ fn active_from_obj(
         return Err(format!(
             "one agent owns more than one active slot in {label}"
         ));
+    }
+    // Refuse unset/change while an active row references another
+    // root (#2698), mirroring the Python global-state guard.
+    for record in &records {
+        if record.slot_type != "validate" {
+            continue;
+        }
+        if let Some(recorded) = record
+            .normalized
+            .get("validate_root")
+            .and_then(Value::as_str)
+        {
+            refuse_validate_root_change(cfg, &record.slot, Path::new(recorded))?;
+        }
     }
     for record in &records {
         if record.machine != selected {
@@ -1717,6 +1888,10 @@ pub(crate) fn load_cfg(
             .get("eden_in_image_mounts")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        validate_root: config
+            .get("validate_root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
         eden_backing_root,
         eden_backing_paths,
         worktrees_image,
@@ -1785,6 +1960,7 @@ mod eden_mount_tests {
             build_cache_root: None,
             eden_mount_root: mount_root,
             eden_in_image_mounts: false,
+            validate_root: None,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
             validation_exclusion_roots: Vec::new(),
@@ -1832,6 +2008,92 @@ mod eden_mount_tests {
         assert_eq!(eden_mount_path(&config, "eden-a", "agent"), mount);
         assert_record_paths(&config, &eden_record(mount.to_string_lossy().into_owned()))
             .expect("outside mount record");
+    }
+
+    #[test]
+    fn validate_root_record_uses_absolute_scratch_spelling() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        let scratch = PathBuf::from("/tmp/wrkslots-test/scratch");
+        let mut config = cfg(root.clone(), None);
+        config.validate_root = Some(scratch.clone());
+        assert_eq!(
+            slot_directory(&config, "v1", "validate").expect("validate slot"),
+            scratch.join("v1")
+        );
+        assert_eq!(
+            slot_directory(&config, "a1", "agent").expect("agent slot"),
+            root.join("worktrees").join("a1")
+        );
+        let raw = scratch.join("v1").join("checkout");
+        assert_eq!(
+            stored_path_reference(&config, &raw.to_string_lossy(), "checkout path")
+                .expect("scratch checkout"),
+            raw
+        );
+        assert!(stored_path_reference(&config, "/elsewhere/checkout", "checkout path").is_err());
+    }
+
+    #[test]
+    fn validate_root_unset_or_changed_refuses_by_name() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        let scratch = PathBuf::from("/tmp/wrkslots-test/scratch");
+        let checkout_path = scratch.join("slot-a").join("checkout");
+        let mut record = json!({
+            "slot": "slot-a",
+            "agent": "agent-a",
+            "task": "task",
+            "purpose": "testing",
+            "slot_type": "validate",
+            "machine": "node-a",
+            "generation": 1,
+            "created_at": "2026-11-07T00:00:00Z",
+            "heartbeat_at": "2026-11-07T00:00:00Z",
+            "heartbeat_ttl_seconds": 60,
+            "owner": null,
+            "coordinator_lease": {
+                "pid": 1, "start_ticks": 1, "boot_id": "boot",
+                "host_id": "host", "cgroup_path": "/"
+            },
+            "coordinator_recovery_note": null,
+            "handoff": null,
+            "validate_root": scratch.to_string_lossy(),
+            "checkouts": [{
+                "name": "checkout",
+                "path": checkout_path.to_string_lossy(),
+                "repository": "../upstream",
+                "branch": "main",
+                "start_point": "a".repeat(40),
+                "remote": "origin",
+                "remote_url_sha256": "b".repeat(64),
+                "landed_ref": "refs/remotes/origin/main",
+                "head": "a".repeat(40),
+                "containing_remote_refs": ["refs/remotes/origin/main"],
+                "vcs": "git"
+            }]
+        });
+        record["checkouts"][0]["start_point"] = json!("a".repeat(40));
+        record["checkouts"][0]["head"] = json!("a".repeat(40));
+        record["checkouts"][0]["remote_url_sha256"] = json!("b".repeat(64));
+        let state = json!({
+            "schema": 2, "machine": "node-a", "revision": 1, "slots": [record]
+        });
+        let mut matching = cfg(root.clone(), None);
+        matching.validate_root = Some(scratch.clone());
+        assert!(
+            active_from_obj(&matching, &state, "node-a", "active").is_ok(),
+            "matching root loads"
+        );
+        let unset = cfg(root.clone(), None);
+        let err = active_from_obj(&unset, &state, "node-a", "active")
+            .err()
+            .expect("unset refuses");
+        assert!(err.contains("references validation root"), "{err}");
+        let mut changed = cfg(root, None);
+        changed.validate_root = Some(PathBuf::from("/tmp/wrkslots-test/other"));
+        let err = active_from_obj(&changed, &state, "node-a", "active")
+            .err()
+            .expect("changed refuses");
+        assert!(err.contains("references validation root"), "{err}");
     }
 
     #[test]

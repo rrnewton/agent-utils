@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::active_state::{load_cfg, slot_directory, Cfg};
+use crate::active_state::{load_cfg, Cfg};
 use crate::canonical::canonical_sha256;
 use crate::config_validate::validate_name;
 use crate::ensure_states::{refuse_partial_state, require_fixture};
@@ -375,7 +375,12 @@ pub(crate) fn recover_absent_agent_row(
     // Physical-storage proof (the census/salvage proof that follows
     // in Python refuses explicitly below once storage is absent).
     assert_record_paths(&cfg, &record)?;
-    let slot_path = slot_directory(&cfg, slot, slot_type)?;
+    let recorded = record
+        .get("validate_root")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
+    let slot_path =
+        crate::active_state::record_slot_directory(&cfg, slot, slot_type, recorded.as_deref())?;
     let mut paths: Vec<PathBuf> = vec![slot_path.clone()];
     for checkout in record
         .get("checkouts")

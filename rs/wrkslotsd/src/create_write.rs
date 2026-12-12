@@ -1748,6 +1748,18 @@ fn create_slot_inner(
             object.insert("task_scope".to_string(), scope.clone());
         }
     }
+    // A validate row records its configured root (#2698), exactly as
+    // Python: validate + configured only, else the key stays absent.
+    if slot_type == "validate" {
+        if let Some(root) = &cfg.validate_root {
+            if let Some(object) = record.as_object_mut() {
+                object.insert(
+                    "validate_root".to_string(),
+                    Value::String(root.to_string_lossy().into_owned()),
+                );
+            }
+        }
+    }
     if let Some(reason) = harness_checkout_reason {
         if let Some(object) = record.as_object_mut() {
             object.insert(

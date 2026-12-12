@@ -666,6 +666,14 @@ pub(crate) fn register_slot(
     record_object.insert("coordinator_recovery_note".to_string(), Value::Null);
     record_object.insert("handoff".to_string(), Value::Null);
     record_object.insert("checkouts".to_string(), json!(checkout_values));
+    if slot_type == "validate" {
+        if let Some(root) = &cfg.validate_root {
+            record_object.insert(
+                "validate_root".to_string(),
+                Value::String(root.to_string_lossy().into_owned()),
+            );
+        }
+    }
     if let Some(scope) = &task_scope {
         record_object.insert("task_scope".to_string(), scope.clone());
     }

@@ -1277,7 +1277,13 @@ fn cache_roots(
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    if let Ok(slot_root) = crate::active_state::slot_directory(cfg, slot, slot_type) {
+    let recorded = record
+        .get("validate_root")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
+    if let Ok(slot_root) =
+        crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded.as_deref())
+    {
         if slot_root.is_dir() && !slot_root.is_symlink() {
             for target in nested_cargo_targets(&slot_root) {
                 roots.push(planned_cache_root(
@@ -1583,14 +1589,16 @@ fn journal_cache_checkouts(cfg: &Cfg, journal: &ValidatedJournal) -> Result<Vec<
         } else {
             slot_path.join(&name)
         };
-        ensure_no_symlink_components(&cfg.root, &destination, "checkout")?;
-        let relative = destination
-            .strip_prefix(&cfg.root)
-            .unwrap_or(&destination)
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+        if slot_type == "validate" {
+            if let Some(root) = &cfg.validate_root {
+                ensure_no_symlink_components(root, &destination, "checkout")?;
+            } else {
+                ensure_no_symlink_components(&cfg.root, &destination, "checkout")?;
+            }
+        } else {
+            ensure_no_symlink_components(&cfg.root, &destination, "checkout")?;
+        }
+        let relative = crate::active_state::stored_spelling(cfg, &destination)?;
         if path != relative {
             return Err(format!(
                 "cache recovery journal checkout {name} escapes slot {slot}"
@@ -6253,7 +6261,13 @@ pub(crate) fn validation_row_paths(cfg: &Cfg, record: &Value) -> Vec<PathBuf> {
         .get("slot")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Ok(slot_path) = slot_directory(cfg, slot, "validate") else {
+    let recorded = record
+        .get("validate_root")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
+    let Ok(slot_path) =
+        crate::active_state::record_slot_directory(cfg, slot, "validate", recorded.as_deref())
+    else {
         return Vec::new();
     };
     let mut paths = vec![slot_path.clone()];
@@ -7113,7 +7127,9 @@ fn cleanup_target(cfg: &Cfg, value: &Value, label: &str) -> Result<(String, i64,
         as_str(&raw["path"], &format!("{label}.path"))?,
         &format!("{label}.path"),
     )?;
-    if path != slot_directory(cfg, &slot, "validate")? {
+    let expected = slot_directory(cfg, &slot, "validate")?;
+    let legacy = crate::storage_state::legacy_validate_slots_directory(cfg).join(&slot);
+    if path != expected && path != legacy {
         return Err(format!(
             "{label}.path does not match validation slot {slot}"
         ));
@@ -7529,7 +7545,7 @@ pub(crate) fn parse_audit(
         }
     }
     // On-disk slot directories.
-    let validate_root = crate::storage_state::managed_root(&cfg).join("validate");
+    let validate_root = crate::storage_state::validate_slots_directory_pub(&cfg);
     let mut on_disk: BTreeSet<(String, String)> = BTreeSet::new();
     // Directories no slot can be (#1113): listed once, not as slots.
     let mut non_slot_entries: Vec<(String, PathBuf)> = Vec::new();

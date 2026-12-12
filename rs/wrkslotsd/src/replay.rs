@@ -327,6 +327,8 @@ pub(crate) fn snapshot_config_digest(
         "default_landed_ref": cfg.default_landed_ref,
         "layout": cfg.layout,
         "eden_mount_root": crate::active_state::eden_mount_root(cfg).to_string_lossy(),
+        // #2698: as Python; existing snapshots replay once, safely.
+        "validate_root": cfg.validate_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "worktrees_image": image,
         "worktrees_image_state": cfg.worktrees_image_state,
     }))

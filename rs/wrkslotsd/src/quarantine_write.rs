@@ -154,8 +154,13 @@ fn field(value: &Value, key: &str) -> String {
 }
 
 fn stored_path(cfg: &Cfg, raw: &str, label: &str) -> Result<PathBuf> {
+    if raw.starts_with('/') {
+        // Absolute scratch/Eden spelling (#2698); full validation
+        // lives in the shared stored-path check.
+        return crate::active_state::stored_path_reference(cfg, raw, label);
+    }
     let parts: Vec<&str> = raw.split('/').collect();
-    if raw.starts_with('/') || raw.is_empty() || parts.contains(&"..") {
+    if raw.is_empty() || parts.contains(&"..") {
         return Err(format!(
             "{label} must be a relative path inside {}: {raw:?}",
             cfg.root.display()

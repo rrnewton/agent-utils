@@ -22,7 +22,9 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.10.0";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.11.0";
+/// First version that understands `validate_root` (#2698).
+pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 const REQUIRED: [&str; 6] = [
     "schema",
     "worktrees_dir",
@@ -31,7 +33,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 39] = [
+const OPTIONAL: [&str; 40] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -45,6 +47,7 @@ const OPTIONAL: [&str; 39] = [
     "kache",
     "kache_store",
     "kache_daemon_unit",
+    "validate_root",
     "layout",
     "cache_globs",
     "repo_cache_globs",
@@ -1657,6 +1660,70 @@ pub(crate) fn validate_validation_exclusion_root(value: &str) -> Result<String> 
     Ok(value.to_owned())
 }
 
+/// The configured validation root (#2698): canonical absolute, outside the project.
+#[allow(dead_code)]
+pub(crate) fn validate_validate_root(value: &Value, root: &Path) -> Result<String> {
+    validate_validate_root_guarded(value, root, &[], None)
+}
+
+pub(crate) fn validate_validate_root_guarded(
+    value: &Value,
+    root: &Path,
+    guarded: &[PathBuf],
+    eden_root: Option<&Path>,
+) -> Result<String> {
+    let raw = as_str(value, "configuration.validate_root")?;
+    let candidate = PathBuf::from(raw);
+    let parts: Vec<&str> = raw.split('/').collect();
+    if !candidate.is_absolute()
+        || raw != normpath_absolute(raw)
+        || parts.contains(&"..")
+        || candidate.file_name().is_none()
+    {
+        return Err(format!(
+            "configuration.validate_root must be a canonical absolute path: {raw:?}"
+        ));
+    }
+    // No symlink in any existing prefix may redirect the root.
+    let mut prefix = PathBuf::from("/");
+    for part in candidate.components().skip(1) {
+        prefix.push(part.as_os_str());
+        if let Ok(metadata) = std::fs::symlink_metadata(&prefix) {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "configuration.validate_root must not resolve through a symlink: {raw:?}"
+                ));
+            }
+        }
+    }
+    if candidate == root || candidate.starts_with(root) {
+        return Err(format!(
+            "configuration.validate_root must live outside the project checkout ({}), so validation storage stays on its own filesystem: {raw:?}",
+            root.display()
+        ));
+    }
+    for other in std::iter::once(root).chain(guarded.iter().map(PathBuf::as_path)) {
+        if candidate.as_path() == other || other.starts_with(&candidate) {
+            return Err(format!(
+                "configuration.validate_root must not contain {}: {raw:?}",
+                other.display()
+            ));
+        }
+    }
+    if let Some(eden) = eden_root {
+        if candidate.as_path() == eden
+            || candidate.starts_with(eden)
+            || eden.starts_with(&candidate)
+        {
+            return Err(format!(
+                "configuration.validate_root must not overlap the Eden mount root {}: {raw:?}",
+                eden.display()
+            ));
+        }
+    }
+    Ok(raw.to_owned())
+}
+
 /// The configured Eden mount root (#1730): canonical absolute, outside
 /// the project unless in-image mounts place it in the image (#2975).
 pub(crate) fn validate_eden_mount_root(
@@ -1742,6 +1809,9 @@ fn validate_cache_path(value: &Value, key: &str, root: &Path) -> Result<String> 
     Ok(resolved.to_string_lossy().into_owned())
 }
 
+/// Deliberately no slot-root ancestor guard (#2698 decision, both
+/// editions): only `<base>/<project>/<slot>` is ever used or bound,
+/// unlike the whole kache store. Mirrors Python `_parse_build_cache_root`.
 pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<String> {
     validate_cache_path(value, "build_cache_root", root)
 }
@@ -1750,7 +1820,8 @@ pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<St
 /// `"none"` is no store. An active store is bound writable into every
 /// slot box, so refuse a store that would hand the box more than a
 /// cache: empty, `/`, the home directory, the project root, or any
-/// ancestor of the project, control or slot (worktrees) roots --
+/// ancestor of the project, control, slot (worktrees) or configured
+/// validation (#2698) roots --
 /// compared lexically after normalisation, so `stores/../..` and `~`
 /// are caught too. A store *inside* one of those roots stays allowed:
 /// it exposes only itself. Mirrors Python `_parse_kache_store`.
@@ -1759,6 +1830,7 @@ pub(crate) fn validate_kache_store(
     root: &Path,
     control: &Path,
     worktrees: &Path,
+    validate_root: Option<&Path>,
 ) -> Result<String> {
     if value.as_str() == Some("") {
         return Err("configuration.kache_store must not be empty".to_owned());
@@ -1776,6 +1848,9 @@ pub(crate) fn validate_kache_store(
     ];
     if !home.is_empty() {
         targets.push(home);
+    }
+    if let Some(validate_root) = validate_root {
+        targets.push(validate_root.to_string_lossy().into_owned());
     }
     for target in &targets {
         let guarded = normpath_absolute(target);
@@ -1992,14 +2067,6 @@ pub(crate) fn load_config_with_sha(
     } else {
         None
     };
-    let eden_mount_root = match raw.get("eden_mount_root") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(json!(validate_eden_mount_root(
-            value,
-            &root,
-            in_image_root.as_deref(),
-        )?)),
-    };
     let eden_mount_protocol = match raw.get("eden_mount_protocol") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -2027,12 +2094,6 @@ pub(crate) fn load_config_with_sha(
     let kache = match raw.get("kache") {
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(validate_kache(value)?)),
-    };
-    let kache_store = match raw.get("kache_store") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(json!(validate_kache_store(
-            value, &root, &control, &worktrees
-        )?)),
     };
     let kache_daemon_unit = match raw.get("kache_daemon_unit") {
         None | Some(Value::Null) => None,
@@ -2171,6 +2232,95 @@ pub(crate) fn load_config_with_sha(
             )
         }
     };
+    if raw.get("validate_root").is_some() && wt_value.is_object() {
+        return Err(
+            "configuration.validate_root cannot combine with configuration.worktrees_image; no composition is defined: remove one of them"
+                .to_owned(),
+        );
+    }
+    let eden_mount_root = match raw.get("eden_mount_root") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_eden_mount_root(
+            value,
+            &root,
+            in_image_root.as_deref(),
+        )?)),
+    };
+    // Resolve Eden only for validate_root's overlap check (#2698/#2975),
+    // in the same order as Python: the worktrees-image combination
+    // refuses first, then the Eden root (configured, or its
+    // in-image/default derivation), then
+    // validate_root (eden_mount_root validated just above, in-image
+    // aware). Without validate_root an in-image Eden root loads
+    // exactly as main. kache_store follows, so its ancestor guard can
+    // name the configured validation root.
+    let validate_root = match raw.get("validate_root") {
+        None => None,
+        Some(value) => {
+            let eden_resolved =
+                if let Some(configured) = eden_mount_root.as_ref().and_then(Value::as_str) {
+                    configured.to_owned()
+                } else if let Some(in_image) = &in_image_root {
+                    in_image.join("eden-mounts").to_string_lossy().into_owned()
+                } else {
+                    use sha2::{Digest, Sha256};
+                    let digest = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
+                    let home = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_default();
+                    home.join("local")
+                        .join("wrkslots-eden-mounts")
+                        .join(format!("{machine}-{}", &digest[..12]))
+                        .to_string_lossy()
+                        .into_owned()
+                };
+            Some(json!(validate_validate_root_guarded(
+                value,
+                &root,
+                &[
+                    worktrees.clone(),
+                    control.clone(),
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_default()
+                ],
+                Some(Path::new(&eden_resolved)),
+            )?))
+        }
+    };
+    if validate_root.is_some() {
+        let required = match raw.get("min_wrkslots_version") {
+            Some(value) => Some(as_str(value, "configuration.min_wrkslots_version")?),
+            None => None,
+        };
+        let required_tuple = match required {
+            Some(text) => Some(version_tuple(text, "configuration.min_wrkslots_version")?),
+            None => None,
+        };
+        let ok = required_tuple.is_some_and(|tuple| {
+            tuple
+                >= version_tuple(VALIDATE_ROOT_MIN_VERSION, "validate_root version")
+                    .unwrap_or((0, 0, 0))
+        });
+        if !ok {
+            return Err(format!(
+                "configuration.validate_root requires min_wrkslots_version {VALIDATE_ROOT_MIN_VERSION} or later, so every older reader sharing the registry refuses by version before it loads a scratch row; set min_wrkslots_version and upgrade every reader before setting validate_root"
+            ));
+        }
+    }
+    let kache_store = match raw.get("kache_store") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_kache_store(
+            value,
+            &root,
+            &control,
+            &worktrees,
+            validate_root
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(Path::new)
+        )?)),
+    };
     // #1279: when the worktrees image applies but is not mounted,
     // warn once per project root per process, on stderr only, as
     // the Python loader does after its mount attempt. The Rust
@@ -2306,6 +2456,12 @@ pub(crate) fn load_config_with_sha(
             .as_object_mut()
             .expect("config payload object")
             .insert("kache_daemon_unit".to_owned(), value);
+    }
+    if let Some(value) = validate_root {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("validate_root".to_owned(), value);
     }
     Ok((payload, config_sha256))
 }
@@ -2452,6 +2608,20 @@ mod tests {
         let shared = settings["home_shared"].as_array().expect("list");
         assert!(shared.iter().any(|v| v == ".gemini/antigravity-cli"));
         assert!(!shared.iter().any(|v| v == ".gemini"));
+    }
+
+    #[test]
+    fn validate_root_must_be_absolute_and_outside_the_project() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        assert_eq!(
+            validate_validate_root(&json!("/tmp/wrkslots-test/scratch"), &root)
+                .expect("outside validation root"),
+            "/tmp/wrkslots-test/scratch"
+        );
+        assert!(validate_validate_root(&json!("scratch"), &root).is_err());
+        assert!(
+            validate_validate_root(&json!("/tmp/wrkslots-test/project/scratch"), &root).is_err()
+        );
     }
 
     #[test]

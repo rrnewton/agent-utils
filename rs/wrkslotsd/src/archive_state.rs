@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::active_state::{
     as_int, as_list, as_mapping, as_str, checkout_from_obj, exact_keys,
     historical_task_and_purpose, import_from_obj, landed_ref_for_remote, load_cfg, parse_timestamp,
-    posix_relative, slot_directory, Cfg,
+    slot_directory, Cfg,
 };
 use crate::config_validate::{refuse_symlink, validate_layout, validate_name};
 
@@ -85,7 +85,7 @@ fn archive_from_obj(
                 "continuation",
                 "checkouts",
             ],
-            &["slot_type", "salvage", "layout", "import_source"],
+            crate::schema::ARCHIVE_RECORD_OPTIONAL,
             &label,
         )?;
         let archive_id = as_str(&mapping["archive_id"], &format!("{label}.archive_id"))?;
@@ -242,24 +242,62 @@ fn archive_from_obj(
                 return Err(format!("{label} differs from its historical source row"));
             }
         }
+        // Decode a validate entry under its recorded root (#2698),
+        // like Python: the current root cannot spell its paths after
+        // an unset or change, and the refusal belongs to global load.
+        let recorded_root: Option<PathBuf> = match mapping.get("validate_root") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                Some(PathBuf::from(value.as_str().ok_or_else(|| {
+                    format!("{label}.validate_root must be a string")
+                })?))
+            }
+        };
+        let owned_cfg;
+        let cfg = if slot_type == "validate" {
+            if let Some(root) = &recorded_root {
+                owned_cfg = {
+                    let mut cloned = cfg.clone();
+                    cloned.validate_root = Some(root.clone());
+                    cloned
+                };
+                &owned_cfg
+            } else {
+                cfg
+            }
+        } else {
+            cfg
+        };
         for checkout in &checkouts {
             // Archived rows keep their creation path (#1183): validate may
             // name worktrees/validate or slots/validate; identity checks stay.
             let slot_path = slot_directory(cfg, &slot, &slot_type)?;
             let alt_slot_path = cfg.worktrees.join("validate").join(&slot);
+            let legacy_slot_path =
+                crate::storage_state::legacy_validate_slots_directory(cfg).join(&slot);
+            let mut candidates = vec![slot_path.clone(), alt_slot_path.clone()];
+            if !candidates.contains(&legacy_slot_path) {
+                candidates.push(legacy_slot_path);
+            }
+            if let Some(recorded) = &recorded_root {
+                candidates.insert(0, recorded.join(&slot));
+            }
             let mut expecteds = Vec::new();
-            for candidate in [slot_path.clone(), alt_slot_path.clone()] {
+            for candidate in &candidates {
                 // Eden mounts live at <slot>/checkout; pre-fix rows
                 // recorded the legacy form too, and both stay valid.
                 if checkout.vcs == "eden" {
-                    expecteds.push(posix_relative(&cfg.root, &candidate.join("checkout"))?);
+                    expecteds.push(crate::active_state::stored_spelling(
+                        cfg,
+                        &candidate.join("checkout"),
+                    )?);
                 }
                 let destination = if record_layout == "flat" {
-                    candidate
+                    candidate.clone()
                 } else {
                     candidate.join(&checkout.name)
                 };
-                expecteds.push(posix_relative(&cfg.root, &destination)?);
+                expecteds.push(crate::active_state::stored_spelling(cfg, &destination)?);
             }
             // Outside Eden mounts (#1730) keep their absolute path.
             if checkout.vcs == "eden" {
@@ -270,13 +308,11 @@ fn archive_from_obj(
                 );
             }
             if !expecteds.iter().any(|expected| &checkout.path == expected) {
-                let contained =
-                    [slot_path.clone(), alt_slot_path.clone()]
-                        .iter()
-                        .any(|candidate| {
-                            let rel = posix_relative(&cfg.root, candidate).unwrap_or_default();
-                            checkout.path == rel || checkout.path.starts_with(&format!("{rel}/"))
-                        });
+                let contained = candidates.iter().any(|candidate| {
+                    let rel =
+                        crate::active_state::stored_spelling(cfg, candidate).unwrap_or_default();
+                    checkout.path == rel || checkout.path.starts_with(&format!("{rel}/"))
+                });
                 if checkout.vcs != "git" && contained {
                     quarantined.push(json!({
                         "slot": slot,

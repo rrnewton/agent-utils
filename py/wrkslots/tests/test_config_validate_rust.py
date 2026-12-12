@@ -605,3 +605,180 @@ def test_validate_config_in_image_mounts_match_python(tmp_path: Path) -> None:
     assert "requires worktrees_image" in refused.stderr
     with pytest.raises(wrkslots_cli.StateError, match="requires worktrees_image"):
         wrkslots_cli._load_config(str(no_image), None)
+
+
+# #2698 wrkslots-configurable-validate-root: configured root, refusal
+# precedence (combination, then Eden, then validate_root, then kache),
+# and the cache guards. The in-image Eden root without validate_root is
+# already covered by test_validate_config_in_image_mounts_match_python.
+
+
+def _refused_by_both(root: Path, fragment: str, absent: str = "") -> None:
+    with pytest.raises(wrkslots_cli.StateError) as caught:
+        wrkslots_cli._load_config(str(root), None)
+    assert fragment in str(caught.value), str(caught.value)
+    if absent:
+        assert absent not in str(caught.value), str(caught.value)
+    result = _rust(root)
+    assert result.returncode != 0, result.stdout
+    assert fragment in result.stderr, result.stderr
+    if absent:
+        assert absent not in result.stderr, result.stderr
+
+
+def _validate_root_extra(scratch: Path, eden: Path) -> str:
+    # Eden is always explicit: the default lives under the real home
+    # directory, which a temporary fixture must neither depend on nor
+    # accidentally overlap.
+    return (
+        f"validate_root: {scratch}\n"
+        f"min_wrkslots_version: {wrkslots_cli.VALIDATE_ROOT_MIN_VERSION}\n"
+        f"eden_mount_root: {eden}\n"
+    )
+
+
+def test_validate_config_validate_root_matches_python(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()  # the root must not resolve through a symlink
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    root = _root(tmp_path, _validate_root_extra(scratch, tmp_path / "eden-mounts"))
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["validate_root"] == str(scratch)
+    assert wrkslots_cli._load_config(str(root), None).validate_root == scratch
+
+    # Without the version floor an older reader would load the scratch
+    # rows this key creates, so both editions refuse by name.
+    unfloored = tmp_path / "unfloored"
+    root = _root(
+        unfloored,
+        f"validate_root: {scratch}\neden_mount_root: {tmp_path / 'eden-mounts'}\n",
+    )
+    _refused_by_both(
+        root,
+        "configuration.validate_root requires min_wrkslots_version "
+        f"{wrkslots_cli.VALIDATE_ROOT_MIN_VERSION} or later",
+    )
+
+
+def test_validate_config_validate_root_refusal_precedence(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    floor = f"min_wrkslots_version: {wrkslots_cli.VALIDATE_ROOT_MIN_VERSION}\n"
+
+    # The worktrees-image combination refuses first: a malformed
+    # (relative) Eden root must not hide it behind an Eden error.
+    root = _root(
+        tmp_path / "combination",
+        f"validate_root: {scratch}\n"
+        + floor
+        + "worktrees_image: {path: wt.img, size_bytes: 2147483648}\n"
+        + "eden_mount_root: relative/mounts\n",
+    )
+    _refused_by_both(
+        root,
+        "configuration.validate_root cannot combine with "
+        "configuration.worktrees_image",
+        absent="configuration.eden_mount_root must be",
+    )
+
+    # Without an image the Eden root is resolved before validate_root,
+    # so its malformation wins over a relative validate_root.
+    root = _root(
+        tmp_path / "eden-first",
+        "validate_root: relative/scratch\n" + floor + "eden_mount_root: relative/mounts\n",
+    )
+    _refused_by_both(
+        root,
+        "configuration.eden_mount_root must be a canonical absolute path",
+        absent="configuration.validate_root must be",
+    )
+
+    # And validate_root precedes kache_store, whose ancestor guard
+    # needs the validated root: a relative root wins over a store
+    # that would itself refuse.
+    root = _root(
+        tmp_path / "validate-before-kache",
+        "validate_root: relative/scratch\n"
+        + floor
+        + f"eden_mount_root: {tmp_path / 'eden-mounts'}\n"
+        + 'kache_store: "/"\n',
+    )
+    _refused_by_both(
+        root,
+        "configuration.validate_root must be a canonical absolute path",
+        absent="configuration.kache_store",
+    )
+
+
+def test_validate_config_validate_root_eden_overlap_refused_by_both(
+    tmp_path: Path,
+) -> None:
+    tmp_path = tmp_path.resolve()
+    for name, scratch, eden in (
+        # Eden mounts inside the validation root, and the validation
+        # root inside the Eden mounts: overlap either way.
+        ("eden-inside", tmp_path / "eden-inside/shared", tmp_path / "eden-inside/shared/mounts"),
+        ("scratch-inside", tmp_path / "scratch-inside/shared/scratch", tmp_path / "scratch-inside/shared"),
+    ):
+        scratch.mkdir(parents=True)
+        root = _root(tmp_path / name, _validate_root_extra(scratch, eden))
+        _refused_by_both(
+            root, "configuration.validate_root must not overlap the Eden mount root"
+        )
+
+
+def test_validate_config_kache_store_guards_validate_root(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
+    # The store parent holds only the scratch root -- never the project
+    # or the home directory -- so the ancestor case can refuse only for
+    # validate_root.
+    for name, store in (
+        ("equal", "scratch-parent/scratch-root"),
+        ("ancestor", "scratch-parent"),
+    ):
+        base = tmp_path / name
+        scratch = base / "scratch-parent" / "scratch-root"
+        scratch.mkdir(parents=True)
+        root = _root(
+            base,
+            _validate_root_extra(scratch, base / "eden-mounts")
+            + f"kache_store: {base / store}\n",
+        )
+        _refused_by_both(
+            root,
+            "configuration.kache_store must not be /, the home directory",
+        )
+
+    # A store inside the validation root exposes only itself.
+    base = tmp_path / "inside"
+    scratch = base / "scratch-parent" / "scratch-root"
+    scratch.mkdir(parents=True)
+    root = _root(
+        base,
+        _validate_root_extra(scratch, base / "eden-mounts")
+        + f"kache_store: {scratch / 'kache-store'}\n",
+    )
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["kache_store"] == str(scratch / "kache-store")
+    assert wrkslots_cli._load_config(str(root), None).kache_store == scratch / "kache-store"
+
+    # Decision (#2698): build_cache_root gets no such guard, because
+    # only <base>/<project>/<slot> is ever used or bound, so a base
+    # above the validation root hands a box no sibling slots.
+    base = tmp_path / "cache-ancestor"
+    scratch = base / "scratch-parent" / "scratch-root"
+    scratch.mkdir(parents=True)
+    root = _root(
+        base,
+        _validate_root_extra(scratch, base / "eden-mounts")
+        + f"build_cache_root: {base / 'scratch-parent'}\n",
+    )
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["build_cache_root"] == str(base / "scratch-parent")
+    assert wrkslots_cli._load_config(str(root), None).build_cache_root == (
+        base / "scratch-parent"
+    )

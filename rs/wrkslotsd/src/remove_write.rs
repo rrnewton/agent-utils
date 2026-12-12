@@ -6519,6 +6519,13 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
             object.insert("import_source".to_string(), source);
         }
     }
+    if let Some(root) = current.get("validate_root").cloned() {
+        if !root.is_null() {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("validate_root".to_string(), root);
+            }
+        }
+    }
     let archive_records = archives_before
         .get("records")
         .and_then(Value::as_array)
@@ -6866,6 +6873,7 @@ mod private_history_tests {
             build_cache_root: None,
             eden_mount_root: None,
             eden_in_image_mounts: false,
+            validate_root: None,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
             validation_exclusion_roots: Vec::new(),
@@ -6912,6 +6920,7 @@ mod private_history_tests {
             build_cache_root: None,
             eden_mount_root: None,
             eden_in_image_mounts: false,
+            validate_root: None,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
             validation_exclusion_roots: Vec::new(),
@@ -8165,6 +8174,9 @@ pub(crate) fn slot_blockers(
         })
         .cloned()
         .ok_or_else(|| format!("slot {slot} is not an active slot on {selected}"))?;
+    // #2698: same named refusal as Python/other loaders (after the
+    // unknown-slot error), including derived-splice records.
+    crate::active_state::assert_validate_root_config_matches_rows(&cfg, &active)?;
     let generation = record
         .get("generation")
         .and_then(Value::as_i64)

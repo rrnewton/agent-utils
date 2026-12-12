@@ -491,8 +491,7 @@ fn ownerless_cargo_home_journal_is_unrelated(
             return Err("not a cargo home".to_string());
         }
         let raw_fenced = field(&Value::Object(raw.clone()), "fenced");
-        let fenced =
-            crate::config_validate::relative_inside(&cfg.root, &raw_fenced, "fenced path")?.1;
+        let fenced = crate::finish_write::stored_path(cfg, &raw_fenced, "fenced path")?;
         Ok((target, fenced))
     })()
     .unwrap_or_default();

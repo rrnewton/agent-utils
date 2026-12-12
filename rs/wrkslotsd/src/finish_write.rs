@@ -268,15 +268,41 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 fn common_is_foreign(cfg: &Cfg, record: &Value, common: &Path) -> bool {
+    // Mirrors Python `_common_is_foreign` (#2948/#2698): judged under
+    // agent, legacy-validate, configured-validate and recorded roots,
+    // with the own slot resolved from the record, never hardcoded.
     let resolved = canonical(common);
-    let worktrees = canonical(&cfg.worktrees);
     let slot = record
         .get("slot")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let own_slot =
-        canonical(&slot_directory(cfg, slot, "agent").unwrap_or_else(|_| cfg.worktrees.join(slot)));
-    if resolved.starts_with(&worktrees) && !resolved.starts_with(&own_slot) {
+    let slot_type = record
+        .get("slot_type")
+        .and_then(Value::as_str)
+        .unwrap_or("agent");
+    let recorded = if slot_type == "validate" {
+        record
+            .get("validate_root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+    let own_slot = canonical(
+        &crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded.as_deref())
+            .unwrap_or_else(|_| cfg.worktrees.join(slot)),
+    );
+    let mut roots = vec![
+        cfg.worktrees.clone(),
+        crate::storage_state::legacy_validate_slots_directory(cfg),
+        crate::storage_state::validate_slots_directory_pub(cfg),
+    ];
+    roots.extend(recorded);
+    if roots
+        .iter()
+        .any(|root| resolved.starts_with(canonical(root)))
+        && !resolved.starts_with(&own_slot)
+    {
         return true;
     }
     let own_checkouts: Vec<PathBuf> = record
@@ -676,6 +702,13 @@ fn relative_inside(root: &Path, raw: &str, label: &str) -> Result<(String, PathB
 }
 
 pub(crate) fn stored_path(cfg: &Cfg, raw: &str, label: &str) -> Result<PathBuf> {
+    if raw.starts_with('/') {
+        let absolute = crate::active_state::stored_path_reference(cfg, raw, label)?;
+        let allowed = crate::active_state::absolute_stored_root(cfg, &absolute)
+            .ok_or_else(|| format!("{label} is outside its allowed roots: {raw:?}"))?;
+        ensure_no_symlink_components(&allowed, &absolute, label)?;
+        return Ok(absolute);
+    }
     let (_lexical, absolute) = relative_inside(&cfg.root, raw, label)?;
     ensure_no_symlink_components(&cfg.root, &absolute, label)?;
     Ok(absolute)
@@ -3381,8 +3414,30 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let slot_dir = slot_directory(cfg, slot, slot_type)?;
-    ensure_no_symlink_components(&cfg.root, &slot_dir, "slot")?;
+    let recorded_root: Option<PathBuf> = if slot_type == "validate" {
+        record
+            .get("validate_root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+    let slot_dir = match &recorded_root {
+        Some(root) if slot_type == "validate" => root.join(slot),
+        None if slot_type == "validate" => {
+            crate::storage_state::legacy_validate_slots_directory(cfg).join(slot)
+        }
+        _ => slot_directory(cfg, slot, slot_type)?,
+    };
+    if slot_type == "validate" {
+        if let Some(root) = recorded_root.as_ref().or(cfg.validate_root.as_ref()) {
+            ensure_no_symlink_components(root, &slot_dir, "slot")?;
+        } else {
+            ensure_no_symlink_components(&cfg.root, &slot_dir, "slot")?;
+        }
+    } else {
+        ensure_no_symlink_components(&cfg.root, &slot_dir, "slot")?;
+    }
     let layout = record_layout(cfg, record)?;
     let checkouts = record
         .get("checkouts")
@@ -3415,11 +3470,21 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
         } else {
             slot_dir.join(name)
         };
-        ensure_no_symlink_components(&cfg.root, &expected_abs, "checkout")?;
-        let expected_relative = expected_abs
-            .strip_prefix(&cfg.root)
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+        if slot_type == "validate" {
+            if let Some(root) = recorded_root.as_ref().or(cfg.validate_root.as_ref()) {
+                ensure_no_symlink_components(root, &expected_abs, "checkout")?;
+            } else {
+                ensure_no_symlink_components(&cfg.root, &expected_abs, "checkout")?;
+            }
+        } else {
+            ensure_no_symlink_components(&cfg.root, &expected_abs, "checkout")?;
+        }
+        let expected_relative = match &recorded_root {
+            Some(root) if expected_abs.starts_with(root) => {
+                expected_abs.to_string_lossy().into_owned()
+            }
+            _ => crate::active_state::stored_spelling(cfg, &expected_abs)?,
+        };
         let recorded_path = checkout
             .get("path")
             .and_then(Value::as_str)
@@ -3453,7 +3518,12 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let slot_dir = slot_directory(cfg, slot, slot_type)?;
+    let recorded = record
+        .get("validate_root")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let slot_dir =
+        crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded.as_deref())?;
     let metadata = std::fs::symlink_metadata(&slot_dir);
     let unsafe_dir = match &metadata {
         Ok(found) => !found.is_dir() || found.file_type().is_symlink(),
@@ -3511,6 +3581,9 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
     let mut allowed: Vec<String> = expected_names.clone();
     if slot_type == "agent" {
         allowed.push("HANDOFF.md".to_string());
+    }
+    if slot_type == "validate" && cfg.validate_root.is_some() {
+        allowed.push("cargo-home".to_string());
     }
     let entries = std::fs::read_dir(&slot_dir).map_err(|error| {
         format!(
@@ -4919,6 +4992,135 @@ mod tests {
             "{refused}"
         );
         assert_eq!(rev(&shallow_victim, "refs/remotes/origin/main"), old_main);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod foreign_common_tests {
+    use super::*;
+
+    #[test]
+    fn common_is_foreign_judges_every_slot_root() {
+        // #2698: the own slot comes from the record, never a hardcoded
+        // agent directory, and a common under the agent, legacy,
+        // configured or recorded validation root is foreign outside
+        // it. worktrees ends in slots/, so the legacy validation root
+        // is its sibling and cannot pass through the agent root.
+        let base =
+            std::env::temp_dir().join(format!("wrkslotsd-foreign-common-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let scratch = base.join("scratch-root");
+        let recorded = base.join("recorded-root");
+        let legacy = project.join("worktrees/validate");
+        // Only the .git directories themselves: a .git in any ancestor
+        // would let the parent-chain tail answer instead of the roots.
+        for common in [
+            scratch.join("val/repo/.git"),
+            scratch.join("other/repo/.git"),
+            recorded.join("val/repo/.git"),
+            recorded.join("other/repo/.git"),
+            legacy.join("val/repo/.git"),
+            legacy.join("other/repo/.git"),
+            project.join("worktrees/slots/agent-a/repo/.git"),
+            base.join("upstream/.git"),
+        ] {
+            std::fs::create_dir_all(&common).unwrap();
+        }
+        let cfg = Cfg {
+            root: project.clone(),
+            worktrees: project.join("worktrees/slots"),
+            control: project.join("worktrees"),
+            layout: "nested".to_owned(),
+            default_remote: "origin".to_owned(),
+            default_landed_ref: "refs/remotes/origin/main".to_owned(),
+            machine: "node-a".to_owned(),
+            harness_repo: None,
+            build_cache_root: None,
+            eden_mount_root: None,
+            eden_in_image_mounts: false,
+            validate_root: Some(scratch.clone()),
+            eden_backing_root: None,
+            eden_backing_paths: Vec::new(),
+            validation_exclusion_roots: Vec::new(),
+            remote_ssh_commands: Vec::new(),
+            config_sha256: String::new(),
+            worktrees_image: None,
+            worktrees_image_state: "disabled".to_owned(),
+        };
+        let scratch_row = json!({
+            "slot": "val",
+            "slot_type": "validate",
+            "validate_root": scratch.to_string_lossy(),
+            "checkouts": [{"path": scratch.join("val/repo").to_string_lossy()}],
+        });
+        assert!(common_is_foreign(
+            &cfg,
+            &scratch_row,
+            &scratch.join("other/repo/.git")
+        ));
+        assert!(!common_is_foreign(
+            &cfg,
+            &scratch_row,
+            &scratch.join("val/repo/.git")
+        ));
+        // A recorded root the configuration no longer names still
+        // judges its own row: registration can run before the
+        // root-change guard refuses the registry.
+        let recorded_row = json!({
+            "slot": "val",
+            "slot_type": "validate",
+            "validate_root": recorded.to_string_lossy(),
+            "checkouts": [{"path": recorded.join("val/repo").to_string_lossy()}],
+        });
+        assert!(common_is_foreign(
+            &cfg,
+            &recorded_row,
+            &recorded.join("other/repo/.git")
+        ));
+        assert!(!common_is_foreign(
+            &cfg,
+            &recorded_row,
+            &recorded.join("val/repo/.git")
+        ));
+        // No recorded root is a legacy row, even with one configured:
+        // its own slot stays under the legacy sibling.
+        let legacy_row = json!({
+            "slot": "val",
+            "slot_type": "validate",
+            "checkouts": [{"path": "worktrees/validate/val/repo"}],
+        });
+        assert!(common_is_foreign(
+            &cfg,
+            &legacy_row,
+            &legacy.join("other/repo/.git")
+        ));
+        assert!(!common_is_foreign(
+            &cfg,
+            &legacy_row,
+            &legacy.join("val/repo/.git")
+        ));
+        let agent_row = json!({
+            "slot": "agent-a",
+            "slot_type": "agent",
+            "checkouts": [{"path": "worktrees/slots/agent-a/repo"}],
+        });
+        assert!(common_is_foreign(
+            &cfg,
+            &agent_row,
+            &scratch.join("val/repo/.git")
+        ));
+        assert!(!common_is_foreign(
+            &cfg,
+            &agent_row,
+            &project.join("worktrees/slots/agent-a/repo/.git")
+        ));
+        assert!(!common_is_foreign(
+            &cfg,
+            &scratch_row,
+            &base.join("upstream/.git")
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

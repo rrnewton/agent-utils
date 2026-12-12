@@ -177,6 +177,7 @@ fn cfg_matches(reloaded: &Cfg, reloaded_selected: &str, cfg: &Cfg, selected: &st
         && reloaded.machine == cfg.machine
         && reloaded.harness_repo == cfg.harness_repo
         && reloaded.eden_mount_root == cfg.eden_mount_root
+        && reloaded.validate_root == cfg.validate_root
         && reloaded.validation_exclusion_roots == cfg.validation_exclusion_roots
         && reloaded.remote_ssh_commands == cfg.remote_ssh_commands
         && (cfg.config_sha256.is_empty() || reloaded.config_sha256 == cfg.config_sha256)
@@ -292,7 +293,13 @@ pub(crate) fn foreign_checkouts(
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let Ok(slot_directory) = crate::active_state::slot_directory(cfg, slot, slot_type) else {
+    let recorded = record
+        .get("validate_root")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
+    let Ok(slot_directory) =
+        crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded.as_deref())
+    else {
         return Vec::new();
     };
     let mut foreign: BTreeMap<String, String> = BTreeMap::new();
@@ -993,7 +1000,13 @@ pub(crate) fn storage_absent(cfg: &Cfg, record: &Value) -> bool {
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let Ok(slot_dir) = crate::active_state::slot_directory(cfg, slot, slot_type) else {
+    let recorded = record
+        .get("validate_root")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
+    let Ok(slot_dir) =
+        crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded.as_deref())
+    else {
         return false;
     };
     let mut all = vec![slot_dir];

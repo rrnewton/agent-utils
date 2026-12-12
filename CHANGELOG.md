@@ -26,6 +26,7 @@ Older changes are in the git history. If your team went down, start with the
 - agentctl 0.2.0: agents and Herdr tabs order by the owner policy — lead coordinator and liaison seats, then coordinators (agents with direct reports) by transitive report count, then workers pinned to a live chat thread, then other workers (#2950 agentctl-tab-ordering-policy).
 
 **wrkslots**
+- wrkslots 0.11.0: `validate_root` puts new validation slots at `<validate_root>/<slot>/checkout` outside the project in both editions, with recorded roots (legacy rows keep the legacy root, archives never pin the config), named refusals for an unset/changed root, a worktrees-image combination, Eden overlap and a kache store above it, a required `min_wrkslots_version: 0.11.0` floor, and one safe full event replay because snapshots now digest the root (#2698 wrkslots-configurable-validate-root).
 - Provisioning a slot image warns by name when `auto` falls back to fuse without passwordless sudo, and probes a fresh fuse image for `O_TRUNC`, refusing a truncate-ignoring fuse2fs before any checkout exists; existing slots keep mounting unprobed (#1599 image-fuse-otrunc).
 - `wrkslots ttl-report --format json` rows carry the slot `generation`, so `ttl-teardown --expected-generation` can be pinned without reading a status row (#2725 wrkslots-ttl-report-generation).
 

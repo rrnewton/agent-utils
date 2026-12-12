@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::active_state::{load_cfg, slot_directory, Cfg};
+use crate::active_state::{load_cfg, Cfg};
 use crate::canonical::canonical_sha256;
 use crate::config_validate::validate_name;
 use crate::ensure_states::{
@@ -698,6 +698,11 @@ fn absent_validate_archive_entry(record: &Value, row: &Row, finished_at: &str) -
             entry["import_source"] = source.clone();
         }
     }
+    if let Some(root) = record.get("validate_root") {
+        if !root.is_null() {
+            entry["validate_root"] = root.clone();
+        }
+    }
     entry
 }
 
@@ -1041,7 +1046,19 @@ fn classify_rows(
                 ));
             }
             classed(assert_record_paths(cfg, &record), "operator")?;
-            let slot_path = classed(slot_directory(cfg, &row.slot, slot_type), "operator")?;
+            let recorded = record
+                .get("validate_root")
+                .and_then(Value::as_str)
+                .map(std::path::PathBuf::from);
+            let slot_path = classed(
+                crate::active_state::record_slot_directory(
+                    cfg,
+                    &row.slot,
+                    slot_type,
+                    recorded.as_deref(),
+                ),
+                "operator",
+            )?;
             let mut paths: Vec<PathBuf> = vec![slot_path];
             for checkout in record
                 .get("checkouts")
@@ -1661,6 +1678,7 @@ mod tests {
             build_cache_root: None,
             eden_mount_root: None,
             eden_in_image_mounts: false,
+            validate_root: None,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
             validation_exclusion_roots: Vec::new(),

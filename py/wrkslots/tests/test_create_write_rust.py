@@ -796,3 +796,77 @@ def test_create_hook_slot_types_select_by_type_in_both_editions(tmp_path: Path) 
         assert (validate_checkout / "validate-only").read_text() == "ran"
         assert not (validate_checkout / "agent-only").exists()
         assert (validate_checkout / "everywhere-hooks").read_text() == "x"
+
+
+def test_create_validate_root_stamps_record_in_both_editions(tmp_path: Path) -> None:
+    """#2698: a validate row records its configured root, an agent row never does.
+
+    Placement alone is not the record: without the stamp a later reader
+    resolves the row as legacy, so the ACTIVE document and the
+    ``slot-created`` event record must both carry it in both editions.
+    """
+
+    tmp_path = tmp_path.resolve()  # the root must not resolve through a symlink
+    roots: dict[str, Path] = {}
+    scratches: dict[str, Path] = {}
+    for edition in ("rust", "python"):
+        base = tmp_path / edition
+        root = _empty_fixture(base)
+        scratch = base / "scratch-root"
+        scratch.mkdir()
+        config = root / ".wrkslots.yml"
+        config.write_text(
+            config.read_text()
+            + f"validate_root: {scratch}\n"
+            + f"min_wrkslots_version: {wrkslots_cli.VALIDATE_ROOT_MIN_VERSION}\n"
+            # Explicit, so the fixture never depends on the real home
+            # directory's default Eden root.
+            + f"eden_mount_root: {base / 'eden-mounts'}\n"
+        )
+        roots[edition] = root
+        scratches[edition] = scratch
+        for slot, branch, agent, slot_type in (
+            ("slot-b", "suite/new", "agent-new", "agent"),
+            ("slot-c", "suite/new-validate", "agent-validate", "validate"),
+        ):
+            if edition == "python":
+                assert _python_create(
+                    root, slot=slot, branch=branch, agent=agent, slot_type=slot_type
+                ) == 0
+            else:
+                result = _rust_create(
+                    root, slot=slot, branch=branch, agent=agent, slot_type=slot_type
+                )
+                assert result.returncode == 0, result.stderr
+
+    def normalised(edition: str) -> dict[str, object]:
+        # The editions' scratch roots differ; everything else must not.
+        text = json.dumps(_active_doc(roots[edition]), sort_keys=True)
+        return cast(
+            dict[str, object],
+            json.loads(text.replace(str(scratches[edition]), "<scratch-root>")),
+        )
+
+    assert normalised("rust") == normalised("python")
+    assert _kinds(roots["rust"]) == _kinds(roots["python"])
+    for edition, root in roots.items():
+        scratch = scratches[edition]
+        rows = {
+            str(row["slot"]): row
+            for row in cast(list[dict[str, object]], _active_doc(root)["slots"])
+        }
+        assert "validate_root" not in rows["slot-b"], edition
+        assert rows["slot-c"]["validate_root"] == str(scratch), edition
+        checkouts = cast(list[dict[str, object]], rows["slot-c"]["checkouts"])
+        assert checkouts[0]["path"] == str(scratch / "slot-c" / "repo"), edition
+        assert (scratch / "slot-c" / "repo" / "file.txt").read_text() == "one\n"
+        created = {
+            str(payload["slot"]): cast(dict[str, object], payload["record"])
+            for event in _events(root)
+            if event["kind"] == "active-state-recorded"
+            for payload in [cast(dict[str, object], event["payload"])]
+            if payload.get("action") == "slot-created"
+        }
+        assert set(created) == {"slot-b", "slot-c"}, edition
+        assert "validate_root" not in created["slot-b"], edition
+        assert created["slot-c"]["validate_root"] == str(scratch), edition

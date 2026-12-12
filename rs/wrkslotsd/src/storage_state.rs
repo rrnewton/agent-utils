@@ -84,9 +84,23 @@ pub(crate) fn managed_root(cfg: &Cfg) -> PathBuf {
     }
 }
 
+/// Python `_validate_slots_directory` (#2698): the configured root
+/// when set, else `<managed worktrees root>/validate`.
+pub(crate) fn validate_slots_directory_pub(cfg: &Cfg) -> PathBuf {
+    if let Some(root) = &cfg.validate_root {
+        return root.clone();
+    }
+    managed_root(cfg).join("validate")
+}
+
+/// Python `_legacy_validate_slots_directory` (#2698).
+pub(crate) fn legacy_validate_slots_directory(cfg: &Cfg) -> PathBuf {
+    managed_root(cfg).join("validate")
+}
+
 pub(crate) fn slot_root(cfg: &Cfg, slot_type: &str) -> PathBuf {
     if slot_type == "validate" {
-        managed_root(cfg).join("validate")
+        validate_slots_directory_pub(cfg)
     } else {
         cfg.worktrees.clone()
     }
@@ -1169,7 +1183,13 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
                 slots.insert(slot.clone());
             }
         }
-        let slot_path = slot_root(&cfg, slot_type).join(slot);
+        let recorded = stored
+            .get("validate_root")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from);
+        let slot_path =
+            crate::active_state::record_slot_directory(&cfg, slot, slot_type, recorded.as_deref())
+                .unwrap_or_else(|_| slot_root(&cfg, slot_type).join(slot));
         let present = slot_path.symlink_metadata().is_ok();
         let safe = slot_path.is_dir()
             && !slot_path
@@ -1299,6 +1319,9 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
                     let mut allowed = wanted.clone();
                     if slot_type == "agent" {
                         allowed.insert("HANDOFF.md".to_string());
+                    }
+                    if slot_type == "validate" && cfg.validate_root.is_some() {
+                        allowed.insert("cargo-home".to_string());
                     }
                     if has_eden {
                         allowed.insert(".eden-state".to_string());

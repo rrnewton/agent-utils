@@ -244,6 +244,40 @@ attempted at load, slot creation uses the ordinary representation, and `doctor` 
 was skipped and why. On a listed host nothing changes. A malformed `machines` list refuses on
 every host, so a typo cannot silently widen or narrow the scope.
 
+### A validation root outside the project
+
+`validate_root` (wrkslots 0.11.0, #2698 wrkslots-configurable-validate-root) puts every new
+validation slot at `<validate_root>/<slot>/checkout`, on whatever filesystem validation storage
+belongs on, instead of `<managed worktrees root>/validate`. Only slot storage moves: the registry,
+control state and create journals stay under the project, agent slots are untouched, and with the
+key absent every path is exactly as before.
+
+```yaml
+min_wrkslots_version: 0.11.0
+validate_root: /scratch/me/project-validate
+```
+
+Upgrade every reader sharing the registry **before** setting the key. Setting it requires
+`min_wrkslots_version` 0.11.0 or later, so an older reader refuses by version at load instead of
+bricking on the first absolute scratch row. The root must be a canonical absolute path outside the
+project, must not resolve through a symlink, contain the project, its state or the home directory,
+or overlap the Eden mount root, and it cannot combine with an applicable `worktrees_image` (that
+combination refuses first, before any Eden diagnosis; in-image Eden mounts without `validate_root`
+are unchanged). A `kache_store` may not be the validation root or an ancestor of it, because the
+whole store is bound writable into every box; `build_cache_root` keeps its unguarded meaning,
+because only one slot's own subdirectory is ever used.
+
+Each validate row records its root. A row created before the key was set carries no field and keeps
+resolving under the legacy root, so the key can be set while legacy validations still run; archives
+likewise decode under their recorded root and never pin the configuration. Unsetting or changing
+`validate_root` while an active row references another root refuses by name in both editions,
+including `slot-blockers` — restore the named root, or retire those rows first. Create accepts a
+pre-created slot root only when it is an empty, caller-owned, tight-mode directory on the root's own
+filesystem, and a consumer-owned `cargo-home` child is never a storage finding and never blocks
+removal; ownerless cargo-home recovery judges the scratch home by the ordinary rules (a trusted
+sticky parent first, else a caller-owned exactly-0700 home with non-shared ancestors), so a private
+slot root alone does not make a non-private cargo home removable.
+
 ## Coordinator assignment and creation
 
 An agent name must be one the session tooling can register: a lowercase letter, then lowercase
@@ -1140,7 +1174,7 @@ and `KACHE_*` variables are never forwarded into a box, so a dirty parent enviro
 a build or point it at a stale store; `sandbox.env` is applied last and may set one deliberately.
 `kache_store` expands a leading `~` and `$USER` or `$HOME`, resolves a relative path against the
 project root, and accepts `"none"` for no store. It must not be empty, `/`, the home directory,
-the project root, or an ancestor of the project, control or slot roots (an active store is bound
+the project root, or an ancestor of the project, control, slot or configured validation roots (an active store is bound
 writable into every slot box), and while the daemon is active it must already exist as a
 directory: the daemon's custody setup creates it, and wrkslots refuses rather than creating or
 binding a missing store. List `kache`, `kache_store` and `kache_daemon_unit` in `ignorable_keys`

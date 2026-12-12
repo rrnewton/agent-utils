@@ -1740,6 +1740,50 @@ print(w._snapshot_config_digest(config, 'node-a'))
 }
 
 #[test]
+fn snapshot_config_digest_matches_python_with_a_validate_root() {
+    // #2698: a configured validation root cannot combine with a
+    // worktrees image, so the image digest cases above never carry
+    // one. The baseline keeps the same explicit Eden root and version
+    // floor, leaving validate_root the only difference, so the digest
+    // changing proves the key is load-bearing rather than incidental.
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    one_event_log(&events);
+    // The root must not resolve through a symlink, and the temporary
+    // directory itself may be one.
+    let base = fs::canonicalize(&scratch.0).expect("canonical scratch");
+    let validate_root = base.join("scratch-root");
+    fs::create_dir_all(&validate_root).expect("scratch root");
+    let common = format!(
+        "eden_mount_root: {}\nmin_wrkslots_version: 0.11.0\n",
+        base.join("eden-mounts").display()
+    );
+    let unconfigured = write_snapshot_project(&events, &common);
+    let digest = write_snapshot_project(
+        &events,
+        &format!("{common}validate_root: {}\n", validate_root.display()),
+    );
+    assert_ne!(digest, unconfigured, "validate_root must enter the digest");
+    let output = python_event_oracle(
+        &events,
+        r#"
+config = w._load_config(str(root), 'node-a', mount_images=False, establish_binds=False)
+print(w._snapshot_config_digest(config, 'node-a'))
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "Python digest oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        digest,
+        "digest mismatch with a validate_root"
+    );
+}
+
+#[test]
 fn python_written_snapshot_serves_the_rust_summary() {
     let scratch = Scratch::new();
     let events = scratch.events();
@@ -7822,6 +7866,7 @@ fn flat_cfg(scratch: &Scratch) -> crate::active_state::Cfg {
         build_cache_root: None,
         eden_mount_root: None,
         eden_in_image_mounts: false,
+        validate_root: None,
         eden_backing_root: None,
         eden_backing_paths: Vec::new(),
         validation_exclusion_roots: Vec::new(),

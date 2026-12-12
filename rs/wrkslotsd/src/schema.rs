@@ -36,6 +36,8 @@ pub(crate) const ACTIVE_RECORD_OPTIONAL: &[&str] = &[
     "task_scope",
     // Recorded by create for harness-checkout slots (#1299).
     "harness_checkout_reason",
+    // Recorded validation root of a validate row (#2698).
+    "validate_root",
 ];
 pub(crate) const ARCHIVE_RECORD_REQUIRED: &[&str] = &[
     "archive_id",
@@ -55,8 +57,13 @@ pub(crate) const ARCHIVE_RECORD_REQUIRED: &[&str] = &[
     "continuation",
     "checkouts",
 ];
-pub(crate) const ARCHIVE_RECORD_OPTIONAL: &[&str] =
-    &["slot_type", "salvage", "layout", "import_source"];
+pub(crate) const ARCHIVE_RECORD_OPTIONAL: &[&str] = &[
+    "slot_type",
+    "salvage",
+    "layout",
+    "import_source",
+    "validate_root",
+];
 pub(crate) const IDENTITY_REQUIRED: &[&str] =
     &["pid", "start_ticks", "boot_id", "host_id", "cgroup_path"];
 pub(crate) const IDENTITY_OPTIONAL: &[&str] = &["namespace_pid", "pidns_inode"];

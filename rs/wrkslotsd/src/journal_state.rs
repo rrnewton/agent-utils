@@ -721,21 +721,6 @@ pub(crate) fn validation_authorization(value: &Value) -> Result<(String, String)
     Ok((target_kind, path))
 }
 
-fn managed_worktrees_root(cfg: &Cfg) -> PathBuf {
-    if cfg
-        .worktrees
-        .file_name()
-        .is_some_and(|name| name == "slots")
-    {
-        return cfg
-            .worktrees
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-    }
-    cfg.worktrees.clone()
-}
-
 fn normpath_absolute(raw: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for part in raw.split('/') {
@@ -789,25 +774,100 @@ pub(crate) fn recovery_target(cfg: &Cfg, raw_path: &str, target_kind: &str) -> R
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if target.parent() != Some(frozen_root.as_path()) || !name.starts_with("validate-fresh-") {
+        let scratch_frozen = cfg.validate_root.as_ref().is_some_and(|root| {
+            name == "checkout"
+                && target.parent().and_then(|slot| slot.parent()) == Some(root.as_path())
+        });
+        if !scratch_frozen
+            && (target.parent() != Some(frozen_root.as_path())
+                || !name.starts_with("validate-fresh-"))
+        {
+            let scratch_hint = match &cfg.validate_root {
+                Some(root) => format!(" or {}/<slot>/checkout", root.display()),
+                None => String::new(),
+            };
             return Err(format!(
-                "frozen checkout path is outside the exact sibling validation directory: {}; preserve it or move it under {}/validate-fresh-* before retrying",
+                "frozen checkout path is outside both frozen validation roots: {}; preserve it or move it under {}/validate-fresh-*{scratch_hint} before retrying",
                 target.display(),
                 frozen_root.display()
             ));
         }
+        if scratch_frozen {
+            let slot = target
+                .parent()
+                .and_then(|slot| slot.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            validate_name(&slot, "validation recovery path name")?;
+            if let Some(root) = &cfg.validate_root {
+                crate::config_validate::ensure_no_symlink_components(
+                    root,
+                    &target,
+                    "frozen validation recovery path",
+                )?;
+            }
+        } else {
+            validate_name(&name, "validation recovery path name")?;
+            let allowed_root = cfg.root.parent().map(Path::to_path_buf).unwrap_or_default();
+            crate::config_validate::ensure_no_symlink_components(
+                &allowed_root,
+                &target,
+                "frozen validation recovery path",
+            )?;
+        }
+        return Ok(target);
+    }
+    if Path::new(raw_path).is_absolute() {
+        if raw_path != normpath_absolute(raw_path) || raw_path.split('/').any(|part| part == "..") {
+            return Err(format!(
+                "validation recovery path must be a canonical absolute path: {raw_path:?}"
+            ));
+        }
+        let target = PathBuf::from(raw_path);
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut allowed = false;
+        if let Some(root) = &cfg.validate_root {
+            if target.parent().and_then(|slot_dir| slot_dir.parent()) == Some(root.as_path()) {
+                allowed = (target_kind == "checkout" && name == "checkout")
+                    || (target_kind == "cargo-home" && name == "cargo-home");
+            } else if target.parent() == Some(root.as_path()) {
+                allowed = target_kind == "checkout"
+                    || (target_kind == "cargo-home" && name.starts_with("validate-cargo-"));
+            }
+        }
+        if !matches!(target_kind, "checkout" | "cargo-home") {
+            return Err(format!(
+                "unknown validation recovery target kind {target_kind:?}"
+            ));
+        }
+        if !allowed {
+            let legacy_root = crate::storage_state::legacy_validate_slots_directory(cfg);
+            return Err(format!(
+                "{target_kind} path is outside both validation roots ({} and {}): {}",
+                legacy_root.display(),
+                cfg.validate_root
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "unset".to_string()),
+                target.display()
+            ));
+        }
         validate_name(&name, "validation recovery path name")?;
-        let allowed_root = cfg.root.parent().map(Path::to_path_buf).unwrap_or_default();
-        crate::config_validate::ensure_no_symlink_components(
-            &allowed_root,
-            &target,
-            "frozen validation recovery path",
-        )?;
+        if let Some(root) = &cfg.validate_root {
+            crate::config_validate::ensure_no_symlink_components(
+                root,
+                &target,
+                "validation recovery path",
+            )?;
+        }
         return Ok(target);
     }
     let (_relative, target) =
         crate::config_validate::relative_inside(&cfg.root, raw_path, "validation recovery path")?;
-    let validate_root = managed_worktrees_root(cfg).join("validate");
+    let validate_root = crate::storage_state::validate_slots_directory_pub(cfg);
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -2544,6 +2604,11 @@ fn absent_validate_shape(raw: &Map<String, Value>, journal_machine: &str) -> Res
         if let Some(source) = normalized.get("import_source") {
             expected["import_source"] = source.clone();
         }
+        if let Some(root) = normalized.get("validate_root") {
+            if !root.is_null() {
+                expected["validate_root"] = root.clone();
+            }
+        }
         let expected_canonical =
             crate::canonical::canonical_json(&expected).map_err(|error| error.to_string())?;
         let actual_canonical =
@@ -2618,10 +2683,18 @@ fn ownerless_validate_shape(
                 return Err("fenced frozen validation path must be absolute".to_owned());
             }
             let fenced = PathBuf::from(normpath_absolute(raw_fenced));
-            if fenced.parent() != Some(frozen_directory(cfg).as_path()) {
-                return Err("fenced frozen validation path has the wrong parent".to_owned());
-            }
-            let allowed_root = cfg.root.parent().map(Path::to_path_buf).unwrap_or_default();
+            let scratch = cfg.validate_root.as_ref().filter(|root| {
+                target.file_name().is_some_and(|name| name == "checkout")
+                    && target.parent().and_then(Path::parent) == Some(root.as_path())
+            });
+            let allowed_root = if let Some(root) = scratch {
+                root.clone()
+            } else {
+                if fenced.parent() != Some(frozen_directory(cfg).as_path()) {
+                    return Err("fenced frozen validation path has the wrong parent".to_owned());
+                }
+                cfg.root.parent().map(Path::to_path_buf).unwrap_or_default()
+            };
             crate::config_validate::ensure_no_symlink_components(
                 &allowed_root,
                 &fenced,
@@ -2629,7 +2702,7 @@ fn ownerless_validate_shape(
             )?;
             fenced
         } else {
-            crate::config_validate::relative_inside(&cfg.root, raw_fenced, "fenced path")?.1
+            crate::finish_write::stored_path(cfg, raw_fenced, "fenced path")?
         };
         let prefix = format!(".{target_name}.ownerless-validate.");
         let fenced_name = fenced

@@ -185,9 +185,11 @@ fn normalize_relative(raw: &str) -> Vec<String> {
 }
 
 fn stored_path_reference(cfg: &Cfg, raw: &str) -> Result<PathBuf> {
-    let is_absolute = raw.starts_with('/');
+    if raw.starts_with('/') {
+        return crate::active_state::stored_path_reference(cfg, raw, "checkout path");
+    }
     let raw_parts: Vec<&str> = raw.split('/').filter(|part| !part.is_empty()).collect();
-    if is_absolute || raw_parts.is_empty() || raw_parts.contains(&"..") {
+    if raw_parts.is_empty() || raw_parts.contains(&"..") {
         return Err(format!(
             "checkout path must be a relative path inside {}: {}",
             cfg.root.display(),
