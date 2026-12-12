@@ -597,13 +597,16 @@ def test_snapshot_written_past_the_event_memo_cap(
 def test_busy_snapshot_stays_inside_the_schema_one_older_reader_domain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A pinned post-#2567 reader resumes this; it is not ignored (#2705).
+    """The busy snapshot keeps the schema-1 shape (#2705, #2698).
 
-    Only pre-#2567 readers never look at the file. The schema-1 loader
-    and deserializer predate the writer relaxations, so the busy-host
+    Only pre-#2567 readers never look at the file. The busy-host
     snapshot (pending operation, outstanding journal, young tail)
-    must stay inside their domain: same schema, same exact key sets,
-    a pending map they already parse, and event bytes untouched.
+    keeps the same schema, same exact key sets, a pending map the
+    schema-1 deserializer parses, and event bytes untouched. A
+    pre-#2698 reader still does not resume it: the #2698 config
+    digest always carries ``validate_root``, so it falls back to a
+    full replay at the config check, exactly as this reader does
+    with a pre-#2698 snapshot.
     """
 
     frozen_ns = time.time_ns()
@@ -696,3 +699,176 @@ def test_verified_snapshot_parsed_once_per_scope_until_append_or_stale(
         with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
             assert cli._load_event_snapshot(config, config.machine) is None
             assert len(snapshot_parses) == 2
+
+
+def _path_check_record(slot: str, validate_root: str | None) -> cli.ActiveRecord:
+    identity = cli.ProcessIdentity(
+        pid=123,
+        start_ticks=456,
+        boot_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        host_id="testhost",
+        cgroup_path="/user.slice/test.scope",
+    )
+    return cli.ActiveRecord(
+        slot=slot,
+        agent="worker",
+        task="task",
+        purpose="test snapshot path check",
+        slot_type="validate",
+        machine="testhost",
+        generation=1,
+        created_at="2026-09-22T00:00:00+00:00",
+        heartbeat_at="2026-09-22T00:00:00+00:00",
+        heartbeat_ttl_seconds=600,
+        owner=identity,
+        coordinator_lease=identity,
+        coordinator_recovery_note=None,
+        handoff=None,
+        checkouts=(
+            cli.Checkout(
+                name="checkout",
+                path=f"worktrees/validate/{slot}/checkout",
+                repository="repo",
+                branch="topic",
+                start_point="1" * 40,
+                remote="origin",
+                remote_url_sha256="2" * 64,
+                landed_ref="refs/remotes/origin/main",
+                head="3" * 40,
+            ),
+        ),
+        validate_root=validate_root,
+    )
+
+
+def test_snapshot_path_check_keys_round_trip_the_validate_root() -> None:
+    """Set and unset roots survive the five-element key (#2698).
+
+    The key gained ``validate_root`` before the checkouts; a
+    serializer still iterating element three raised TypeError on a
+    legacy row's None and would have shredded a set root's string
+    into characters, so no snapshot with a path check was written.
+    """
+
+    records = (
+        _path_check_record("leg01", None),
+        _path_check_record("val01", "/scratch-root"),
+    )
+    fold = cli._ReplayFold(
+        path_checks={cli._record_path_check_key(record): record for record in records}
+    )
+    encoded = json.loads(json.dumps(cli._snapshot_fold_obj(fold, {})))
+    assert [key for key, _record in encoded["path_checks"]] == [
+        [
+            record.slot,
+            "validate",
+            None,
+            record.validate_root,
+            [[
+                "checkout",
+                f"worktrees/validate/{record.slot}/checkout",
+                "repo",
+                "origin",
+                "refs/remotes/origin/main",
+                "git",
+            ]],
+        ]
+        for record in records
+    ]
+    restored, _companions = cli._snapshot_fold_from_obj(encoded)
+    assert restored.path_checks == fold.path_checks
+    # A key that disagrees with its own record is corrupt, not a
+    # licence to skip that record's path check on the tail.
+    encoded["path_checks"][1][0][3] = None
+    with pytest.raises(cli.StateError, match="does not match its record"):
+        cli._snapshot_fold_from_obj(encoded)
+
+
+def test_pre_validate_root_snapshot_falls_back_at_the_config_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A pre-#2698 snapshot replays in full, never crashes (#2698).
+
+    Its path-check keys have four elements and its config digest has
+    no ``validate_root`` at all. The digest is checked before the
+    fold is parsed, so the warning names the config, not corruption;
+    the same four-element key re-signed under the current digest is
+    corrupt instead. Either way the answer is the full replay's.
+    """
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch, count=6)
+    path = _snapshot_path(config)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    record = _path_check_record("leg01", None)
+    key = cli._record_path_check_key(record)
+    payload["fold"]["path_checks"] = [
+        [
+            [
+                key[0],
+                key[1],
+                key[2],
+                [[
+                    "checkout",
+                    "worktrees/validate/leg01/checkout",
+                    "repo",
+                    "origin",
+                    "refs/remotes/origin/main",
+                    "git",
+                ]],
+            ],
+            cli._record_to_obj(record),
+        ]
+    ]
+    current = payload["config"]
+    assert config.worktrees_image is None and config.validate_root is None
+    # The pre-#2698 digest: every current field except validate_root.
+    payload["config"] = cli._event_digest(
+        {
+            "root": str(config.root),
+            "worktrees": str(config.worktrees),
+            "control": str(config.control),
+            "machine": config.machine,
+            "default_remote": config.default_remote,
+            "default_landed_ref": config.default_landed_ref,
+            "layout": config.layout,
+            "eden_mount_root": str(cli._eden_mount_root(config)),
+            "worktrees_image": None,
+            "worktrees_image_state": config.worktrees_image_state,
+        }
+    )
+    assert payload["config"] != current
+
+    def resign() -> None:
+        payload.pop("sha256", None)
+        payload["sha256"] = cli._event_digest(payload)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    resign()
+    with cli._event_memo_scope():
+        assert cli._load_event_snapshot(config, config.machine) is None
+        result = cli._states_from_events(config, config.machine)
+    assert "event snapshot unusable (config)" in capsys.readouterr().err
+    payload["config"] = current
+    resign()
+    with cli._event_memo_scope():
+        assert cli._load_event_snapshot(config, config.machine) is None
+    assert "event snapshot unusable (corrupt)" in capsys.readouterr().err
+    assert result == _cold_fold(config)
+
+
+def test_snapshot_writer_programming_error_warns_instead_of_vanishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Advisory is not silent for a bug in the writer itself (#2698)."""
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path, count=6)
+
+    def broken(fold: object, companions: object) -> dict[str, object]:
+        raise TypeError("'NoneType' object is not iterable")
+
+    monkeypatch.setattr(cli, "_snapshot_fold_obj", broken)
+    result = _locked_fold(config)
+    assert result is not None
+    assert not _snapshot_path(config).exists()
+    assert "event snapshot not written (TypeError:" in capsys.readouterr().err

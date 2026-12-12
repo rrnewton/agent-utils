@@ -13311,6 +13311,12 @@ def _event_index_path(directory: Path, machine: str) -> Path:
     return directory.parent / f"EVENT-INDEX.{machine}.json"
 
 
+# Schema 1 still, after #2698 widened the path-check key to five
+# elements: the config digest always carries ``validate_root`` (None
+# included), so no pre-#2698 snapshot can pass the config check that
+# precedes the fold parse in either edition, and no #2698 snapshot
+# passes a pre-#2698 reader's. The deserializer still refuses any
+# other key arity, so a re-signed four-element key falls back too.
 _SNAPSHOT_SCHEMA = 1
 _SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
 _SNAPSHOT_MIN_TAIL = 1024
@@ -13355,11 +13361,12 @@ def _snapshot_path(config: Config, machine: str) -> Path:
 
     Like EVENT-INDEX it lives at the control top level, never inside
     ``EVENTS.<machine>/``, and the event log itself is unchanged. Only
-    pre-#2567 readers never look at it: a pinned post-#2567 reader does,
-    and its schema-1 deserializer already accepts the pending map and
-    young-tail identities #2705 now writes, so it may resume rather
-    than replay in full. It is not a trust boundary: the self-hash
-    catches corruption, not forgery by a local writer who re-signs it;
+    pre-#2567 readers never look at it. A pinned post-#2567, pre-#2698
+    reader does, but the #2698 config digest (``validate_root`` always
+    present) never matches its own, so it falls back to a full replay
+    at the config check, before the five-element path-check keys. It is
+    not a trust boundary: the self-hash catches corruption, not forgery
+    by a local writer who re-signs it;
     the identity sweep plus tip digest make a stale snapshot fall back.
     """
 
@@ -13375,6 +13382,18 @@ def _warn_snapshot_unusable(machine: str, reason: str) -> None:
         warned.add(machine)
     print(
         f"wrkslots: event snapshot unusable ({reason}); full replay",
+        file=sys.stderr,
+    )
+
+
+def _warn_snapshot_not_written(machine: str, reason: str) -> None:
+    if _event_memo() is not None:
+        warned = _active_event_memo().snapshot_warnings
+        if machine in warned:
+            return
+        warned.add(machine)
+    print(
+        f"wrkslots: event snapshot not written ({reason}); full replay",
         file=sys.stderr,
     )
 
@@ -13408,9 +13427,12 @@ def _snapshot_fold_obj(
                     key[0],
                     key[1],
                     key[2],
+                    # #2698: _record_path_check_key's validate_root
+                    # (a string or None), before the checkouts.
+                    key[3],
                     [
                         list(item)
-                        for item in cast("Sequence[Sequence[object]]", key[3])
+                        for item in cast("Sequence[Sequence[object]]", key[4])
                     ],
                 ],
                 _record_to_obj(record),
@@ -13460,15 +13482,29 @@ def _snapshot_fold_from_obj(
     for pair in _as_list(raw["path_checks"], "event snapshot path_checks"):
         pair_items = _as_list(pair, "event snapshot path check")
         key_raw = _as_list(pair_items[0], "event snapshot path check key")
+        if len(key_raw) != 5:
+            # A pre-#2698 four-element key never reaches here through
+            # the loader (its config digest mismatches first); a
+            # re-signed one is corrupt, never guessed at.
+            raise StateError("event snapshot path check key is not five elements")
         record_value = pair_items[1]
         checkouts = tuple(
             tuple(_as_list(item, "event snapshot path check checkout"))
-            for item in _as_list(key_raw[3], "event snapshot path check checkouts")
+            for item in _as_list(key_raw[4], "event snapshot path check checkouts")
         )
-        key = (key_raw[0], key_raw[1], key_raw[2], checkouts)
-        path_checks[key] = _record_from_obj(
-            record_value, "event snapshot path check record"
+        key = (
+            key_raw[0],
+            key_raw[1],
+            key_raw[2],
+            None
+            if key_raw[3] is None
+            else _as_str(key_raw[3], "event snapshot path check validate_root"),
+            checkouts,
         )
+        record = _record_from_obj(record_value, "event snapshot path check record")
+        if key != _record_path_check_key(record):
+            raise StateError("event snapshot path check key does not match its record")
+        path_checks[key] = record
     fold = _ReplayFold(
         active_revision=_as_int(raw["active_revision"], "snapshot active_revision")
         if raw["active_revision"] is not None
@@ -13758,7 +13794,10 @@ def _maybe_write_event_snapshot(
     files on disk are discovered fresh by every reader, so neither a
     pending operation nor an outstanding journal file makes a complete
     fold unsafe to freeze. Advisory: any failure leaves the old
-    snapshot or none.
+    snapshot or none, but a programming error is named, never
+    swallowed silently (#2698: a widened path-check key made the
+    serializer raise TypeError and the snapshot simply never
+    appeared).
     """
 
     if machine != config.machine or not _holds_registry_lock(config.control):
@@ -13767,7 +13806,9 @@ def _maybe_write_event_snapshot(
         _write_event_snapshot(
             config, machine, count, tip, fold, identities, companions, events
         )
-    except (OSError, Refusal, StateError, TypeError, ValueError):
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        _warn_snapshot_not_written(machine, f"{type(error).__name__}: {error}")
+    except (OSError, Refusal):
         return
 
 
@@ -13849,18 +13890,10 @@ def _write_event_snapshot(
         if len(encoded) > _SNAPSHOT_MAX_BYTES:
             # Silent here was the original symptom (#2705 review): the
             # snapshot simply never appeared. Name it, once per command.
-            if _event_memo() is not None:
-                warned = _active_event_memo().snapshot_warnings
-                if machine in warned:
-                    return
-                warned.add(machine)
-            print(
-                "wrkslots: event snapshot not written (oversize); full replay",
-                file=sys.stderr,
-            )
+            _warn_snapshot_not_written(machine, "oversize")
             return
         _atomic_write_bytes(path, encoded)
-    except (OSError, Refusal, StateError, TypeError, ValueError):
+    except (OSError, Refusal):
         return
 
 
