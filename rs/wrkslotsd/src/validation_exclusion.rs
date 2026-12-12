@@ -997,11 +997,10 @@ pub(crate) fn remove_same_user_home(removal: &SameUserHome) -> Result<()> {
 pub(crate) fn doctor_details(cfg: &Cfg) -> Vec<String> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let anchors = [
-        crate::validation_recovery::validate_slots_directory(cfg),
-        cfg.root.join("ignored/validate/cargo-homes"),
-        crate::validation_recovery::frozen_validation_directory(cfg),
-    ];
+    // Both validation bases (#2698), legacy then configured.
+    let mut anchors = crate::active_state::validate_bases(cfg);
+    anchors.push(cfg.root.join("ignored/validate/cargo-homes"));
+    anchors.push(crate::validation_recovery::frozen_validation_directory(cfg));
     let Ok(records) = mount_records() else {
         return Vec::new();
     };

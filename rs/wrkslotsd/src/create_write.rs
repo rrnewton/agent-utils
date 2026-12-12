@@ -1014,6 +1014,16 @@ fn create_slot_inner(
         .unwrap_or("worktree");
     let resolved =
         crate::image_record::resolve_representation(representation, config_representation)?;
+    // No per-slot image under a validation root (#2698), before
+    // the generic Python-provisioning refusal and any mutation.
+    if resolved == "image" && slot_type == "validate" {
+        if let Some(root) = config.get("validate_root").and_then(Value::as_str) {
+            return Err(crate::image_record::validate_root_image_refusal(
+                slot,
+                Path::new(root),
+            ));
+        }
+    }
     if let Some(refusal) = crate::image_record::provision_decision(resolved) {
         return Err(refusal.to_string());
     }
@@ -1178,8 +1188,7 @@ fn create_slot_inner(
     if let (Some(advisory_floor), Some(emergency_floor), Some(provisioning_floor)) =
         (advisory, emergency, provisioning)
     {
-        let managed = crate::storage_state::managed_root(&cfg);
-        let free = free_bytes(&managed)?;
+        let free = free_bytes(&create_disk_anchor(&cfg, slot_type))?;
         if free < advisory_floor {
             eprintln!(
                 "WARNING: free space {:.1} GiB is below the advisory floor {:.1} GiB",
@@ -1211,7 +1220,8 @@ fn create_slot_inner(
         }
     }
     let slot_path = slot_directory(&cfg, slot, slot_type)?;
-    if slot_path.exists() || slot_path.is_symlink() {
+    let precreated_validate_slot = precreated_validate_slot(&cfg, &slot_path, slot_type);
+    if (slot_path.exists() || slot_path.is_symlink()) && !precreated_validate_slot {
         return Err(format!("slot path already exists: {}", slot_path.display()));
     }
     // Plan.
@@ -1366,10 +1376,7 @@ fn create_slot_inner(
         } else {
             slot_dir.join(name)
         };
-        let destination_relative = destination_abs
-            .strip_prefix(&cfg.root)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| destination_abs.to_string_lossy().into_owned());
+        let destination_relative = crate::active_state::stored_spelling(&cfg, &destination_abs)?;
         let destination = cfg.root.join(&destination_relative);
         if destination.exists() || destination.is_symlink() {
             return Err(format!(
@@ -1410,7 +1417,16 @@ fn create_slot_inner(
         assert_author_supported(&repositories)?;
     }
     let retained = if collect_text {
-        let findings = retained_findings(root)?;
+        let mut findings = retained_findings(root)?;
+        if precreated_validate_slot {
+            // The consumer's pre-created root is this create's own
+            // target, not a directory without a row (#2698).
+            findings.retain(|item| {
+                !(item.get("kind").and_then(Value::as_str) == Some("directory-without-row")
+                    && item.get("slot").and_then(Value::as_str) == Some(slot)
+                    && item.get("slot_type").and_then(Value::as_str) == Some(slot_type))
+            });
+        }
         warn_retained(&findings);
         findings
     } else {
@@ -1842,7 +1858,57 @@ fn create_slot_inner(
     Ok(result)
 }
 
+/// Whether an existing slot directory is the consumer's empty
+/// root (#2698), mirroring Python `_precreated_validate_slot`:
+/// only a validate slot under a configured root, a real directory
+/// this user owns, not group/world-writable, on its parent's
+/// device, with no entries at all. Anything else keeps the
+/// ordinary "slot path already exists" refusal; a flat checkout
+/// destination still refuses in the plan, as in Python.
+fn precreated_validate_slot(cfg: &Cfg, slot_path: &Path, slot_type: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if slot_type != "validate" || cfg.validate_root.is_none() {
+        return false;
+    }
+    let Ok(metadata) = slot_path.symlink_metadata() else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return false;
+    }
+    let Some(parent) = slot_path.parent() else {
+        return false;
+    };
+    let Ok(parent_metadata) = parent.symlink_metadata() else {
+        return false;
+    };
+    metadata.uid() == rustix::process::getuid().as_raw()
+        && metadata.mode() & 0o022 == 0
+        && metadata.dev() == parent_metadata.dev()
+        && std::fs::read_dir(slot_path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Whose filesystem the create disk floors judge (#2698): the
+/// slot being created -- the configured validation root for a
+/// validate slot, else the managed project root. One floor set,
+/// applied to that filesystem alone; the audit disk report keeps
+/// naming the project.
+fn create_disk_anchor(cfg: &Cfg, slot_type: &str) -> PathBuf {
+    if slot_type == "validate" {
+        if let Some(root) = &cfg.validate_root {
+            return root.clone();
+        }
+    }
+    crate::storage_state::managed_root(cfg)
+}
+
 fn free_bytes(path: &Path) -> Result<i64> {
+    // A configured root may not exist yet; its nearest existing
+    // ancestor is on the filesystem the slot will be created on.
+    let path = path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .unwrap_or(path);
     let mut command = Command::new("df");
     command.args(["-B1", "--output=avail"]).arg(path);
     let output = command
@@ -1853,4 +1919,50 @@ fn free_bytes(path: &Path) -> Result<i64> {
         .nth(1)
         .and_then(|line| line.trim().parse().ok())
         .ok_or_else(|| format!("cannot measure free space at {}", path.display()))
+}
+
+#[cfg(test)]
+mod validate_root_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn precreated_validate_slot_adoption_and_disk_anchor() {
+        let base =
+            std::env::temp_dir().join(format!("wrkslotsd-precreated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let scratch = base.join("scratch");
+        let slot = scratch.join("v1");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::create_dir_all(project.join("worktrees")).unwrap();
+        let mut cfg = crate::active_state::test_cfg(project.clone());
+        cfg.validate_root = Some(scratch.clone());
+        assert!(precreated_validate_slot(&cfg, &slot, "validate"));
+        assert!(!precreated_validate_slot(&cfg, &slot, "agent"));
+        assert_eq!(create_disk_anchor(&cfg, "validate"), scratch);
+        assert_eq!(create_disk_anchor(&cfg, "agent"), project.join("worktrees"));
+        // Group/world-writable, non-empty, a symlink, and the key
+        // unset all keep the ordinary refusal. (Owner and device
+        // cannot be faked unprivileged; both are checked above.)
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!precreated_validate_slot(&cfg, &slot, "validate"));
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(slot.join("x"), "x").unwrap();
+        assert!(!precreated_validate_slot(&cfg, &slot, "validate"));
+        std::fs::remove_file(slot.join("x")).unwrap();
+        std::os::unix::fs::symlink(&slot, scratch.join("v2")).unwrap();
+        assert!(!precreated_validate_slot(
+            &cfg,
+            &scratch.join("v2"),
+            "validate"
+        ));
+        cfg.validate_root = None;
+        assert!(!precreated_validate_slot(&cfg, &slot, "validate"));
+        assert_eq!(
+            create_disk_anchor(&cfg, "validate"),
+            project.join("worktrees")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

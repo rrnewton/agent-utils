@@ -236,7 +236,7 @@ fn render_status_json_ordered(
 /// status never invokes it.
 pub(crate) fn image_status(
     control: &Path,
-    slot_path: &dyn Fn(&str, &str) -> PathBuf,
+    slot_path: &dyn Fn(&str, &str) -> Vec<PathBuf>,
     new_slot_representation: &str,
     format: &str,
     _entries: &[MountEntry],
@@ -260,7 +260,7 @@ pub(crate) fn image_status(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn image_status_wt(
     control: &Path,
-    slot_path: &dyn Fn(&str, &str) -> PathBuf,
+    slot_path: &dyn Fn(&str, &str) -> Vec<PathBuf>,
     new_slot_representation: &str,
     format: &str,
     _entries: &[MountEntry],
@@ -333,7 +333,7 @@ pub(crate) fn image_status_wt(
 /// Python `_load_image`: a bad record or a non-image slot refuses.
 fn load_image(
     control: &Path,
-    slot_path: &dyn Fn(&str, &str) -> PathBuf,
+    slot_path: &dyn Fn(&str, &str) -> Vec<PathBuf>,
     slot_type: &str,
     slot: &str,
 ) -> Result<ImageRecord, HandlerOutcome> {
@@ -470,7 +470,7 @@ fn fuse_linger_message(servers: &[u32], image_file: &Path, action: &str) -> Stri
 /// Shared handler inputs for the mount family.
 pub(crate) struct MountCtx<'a> {
     pub(crate) control: &'a Path,
-    pub(crate) slot_path: &'a dyn Fn(&str, &str) -> PathBuf,
+    pub(crate) slot_path: &'a dyn Fn(&str, &str) -> Vec<PathBuf>,
     pub(crate) tools: &'a crate::image_ops::ToolPaths,
     /// fuse2fs PIDs serving an image ([`fuse_servers`] in
     /// production); injected so tests never need a real server.
@@ -1324,7 +1324,7 @@ mod tests {
         let facts = |_: &Path, _: &Path| (None, None);
         let human = image_status(
             &control,
-            &|_type, slot| root.join("slots").join(slot),
+            &|_type, slot| vec![root.join("slots").join(slot)],
             "image",
             "human",
             &[],
@@ -1343,7 +1343,7 @@ mod tests {
 
         let json = image_status(
             &control,
-            &|_type, slot| root.join("slots").join(slot),
+            &|_type, slot| vec![root.join("slots").join(slot)],
             "image",
             "json",
             &[],
@@ -1364,7 +1364,7 @@ mod tests {
         std::fs::create_dir_all(&empty_control).expect("empty control");
         let empty = image_status(
             &empty_control,
-            &|_type, slot| root.join("slots").join(slot),
+            &|_type, slot| vec![root.join("slots").join(slot)],
             "worktree",
             "human",
             &[],
@@ -1374,7 +1374,7 @@ mod tests {
         assert_eq!(empty.stdout, "new slots: worktree\nno image-backed slots\n");
         let empty_json = image_status(
             &empty_control,
-            &|_type, slot| root.join("slots").join(slot),
+            &|_type, slot| vec![root.join("slots").join(slot)],
             "worktree",
             "json",
             &[],
@@ -1509,7 +1509,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             .and_then(|p| p.parent())
             .expect("repo root")
             .to_path_buf();
-        let slot_path = |_t: &str, slot: &str| control.join(slot);
+        let slot_path = |_t: &str, slot: &str| vec![control.join(slot)];
 
         let run_python = |case: &str, fmt: &str| -> (i32, String, String) {
             let output = std::process::Command::new("python3")
@@ -1612,7 +1612,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
         let facts = |_: &Path, _: &Path| (None, None);
         let human = image_status_wt(
             &control,
-            &|_t, slot| root.join(slot),
+            &|_t, slot| vec![root.join(slot)],
             "worktree",
             "human",
             &[],
@@ -1629,7 +1629,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
         );
         let json = image_status_wt(
             &control,
-            &|_t, slot| root.join(slot),
+            &|_t, slot| vec![root.join(slot)],
             "worktree",
             "json",
             &[],
@@ -1719,7 +1719,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             .expect("state")
             .set_len(1_073_741_824)
             .expect("size");
-        let slot_path = |_t: &str, slot: &str| root.join("slots").join(slot);
+        let slot_path = |_t: &str, slot: &str| vec![root.join("slots").join(slot)];
         let no_facts = |_: &Path, _: &Path| (None, None);
 
         // trim with nothing mounted prints nothing and runs nothing.
@@ -1763,10 +1763,14 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             std::fs::metadata(record.image_file()).expect("meta").len(),
             4 * 1_073_741_824
         );
-        let loaded =
-            crate::image_record::load_slot_image(&control, "agent", "slot-a", &record.location)
-                .expect("load")
-                .expect("some");
+        let loaded = crate::image_record::load_slot_image(
+            &control,
+            "agent",
+            "slot-a",
+            std::slice::from_ref(&record.location),
+        )
+        .expect("load")
+        .expect("some");
         assert_eq!(loaded.ceiling_bytes, 4 * 1_073_741_824);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -1825,7 +1829,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             .expect("state")
             .set_len(1_073_741_824)
             .expect("size");
-        let slot_path = |_t: &str, slot: &str| root.join("slots").join(slot);
+        let slot_path = |_t: &str, slot: &str| vec![root.join("slots").join(slot)];
         let ctx = MountCtx {
             control: &control,
             slot_path: &slot_path,
@@ -2041,7 +2045,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             }
         };
         let slot_root = root.clone();
-        let slot_path = move |_: &str, slot: &str| slot_root.join("slots").join(slot);
+        let slot_path = move |_: &str, slot: &str| vec![slot_root.join("slots").join(slot)];
         let ctx = MountCtx {
             control: &control,
             slot_path: &slot_path,

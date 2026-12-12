@@ -238,9 +238,12 @@ fn artifacts(
             "repository": repository_raw,
         }));
     }
-    if let Ok(Some(image)) =
-        crate::image_record::load_slot_image(&cfg.control, slot_type, slot, &slot_path)
-    {
+    if let Ok(Some(image)) = crate::image_record::load_slot_image(
+        &cfg.control,
+        slot_type,
+        slot,
+        &crate::active_state::image_slot_candidates(cfg, slot_type, slot).unwrap_or_default(),
+    ) {
         out.push(json!({
             "kind": "image",
             "path": image.image_file().to_string_lossy(),

@@ -547,7 +547,7 @@ pub(crate) fn liveness_answer(cfg: &Cfg, config: &Value, record: &Value) -> Resu
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let slot_path = crate::active_state::slot_directory(cfg, slot, slot_type)
+    let slot_path = crate::active_state::record_value_slot_directory(cfg, slot, slot_type, record)
         .unwrap_or_else(|_| cfg.root.join(slot));
     let owner = record.get("owner").cloned().unwrap_or(Value::Null);
     let owner_field = |key: &str| -> String {
@@ -4891,7 +4891,7 @@ fn retire_handoff_sidecar(
     cfg: &Cfg,
     selected: &str,
     slot: &str,
-    slot_type: &str,
+    slot_path: &Path,
     generation: i64,
     recorded_digest: Option<&str>,
 ) -> Result<()> {
@@ -4969,7 +4969,7 @@ fn retire_handoff_sidecar(
             ));
         }
         let artifact = validate_sidecar(
-            cfg, selected, slot, slot_type, generation, &sidecar, &contents, identity,
+            cfg, selected, slot, slot_path, generation, &sidecar, &contents, identity,
         )?;
         if recorded_digest != artifact.value.get("sha256").and_then(Value::as_str) {
             return Err(format!(
@@ -4978,7 +4978,7 @@ fn retire_handoff_sidecar(
         }
         return Ok(());
     }
-    let Some(artifact) = load_sidecar_artifact(cfg, selected, slot, slot_type, generation)? else {
+    let Some(artifact) = load_sidecar_artifact(cfg, selected, slot, slot_path, generation)? else {
         return Ok(());
     };
     let artifact_sha = artifact
@@ -5027,7 +5027,7 @@ fn retire_handoff_sidecar(
         cfg,
         selected,
         slot,
-        slot_type,
+        slot_path,
         generation,
         &sidecar,
         &contents,
@@ -5501,7 +5501,7 @@ fn refuse_undeclared_nested_linked_worktree(
     slot: &str,
     slot_type: &str,
 ) -> Result<()> {
-    let slot_dir = slot_directory(cfg, slot, slot_type)?;
+    let slot_dir = crate::active_state::record_value_slot_directory(cfg, slot, slot_type, record)?;
     let mut declared: BTreeSet<PathBuf> = BTreeSet::new();
     let mut eden: BTreeSet<PathBuf> = BTreeSet::new();
     if let Some(checkouts) = record.get("checkouts").and_then(Value::as_array) {
@@ -5676,7 +5676,8 @@ fn prepare_remove(
                     answer.state, answer.detail
                 ));
             }
-            let pane_slot_path = slot_directory(cfg, slot, &slot_type)?;
+            let pane_slot_path =
+                crate::active_state::record_value_slot_directory(cfg, slot, &slot_type, &record)?;
             if let Some((pid, kind, token)) = process_naming_slot(&pane_slot_path) {
                 return Err(format!(
                     "the unattributed pane may be using slot {slot}: live process {pid} names the slot in its {kind}: {token}; stop it and retry"
@@ -5694,9 +5695,10 @@ fn prepare_remove(
             ));
         }
     }
-    let slot_path = slot_directory(cfg, slot, &slot_type)?;
+    let slot_path =
+        crate::active_state::record_value_slot_directory(cfg, slot, &slot_type, &record)?;
     assert_slot_contents(cfg, &record)?;
-    let sidecar = load_sidecar_artifact(cfg, selected, slot, &slot_type, generation)?;
+    let sidecar = load_sidecar_artifact(cfg, selected, slot, &slot_path, generation)?;
     let legacy_handoff = slot_path.join("HANDOFF.md");
     if legacy_handoff.exists() || legacy_handoff.is_symlink() {
         return Err(
@@ -6616,7 +6618,7 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
         &cfg,
         &selected,
         slot,
-        &slot_type,
+        &slot_path,
         generation,
         latest_read
             .as_ref()

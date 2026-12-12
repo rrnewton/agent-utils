@@ -15,8 +15,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::active_state::{
-    as_int, as_mapping, as_str, exact_keys, load_cfg, parse_state, parse_timestamp, slot_directory,
-    Cfg,
+    as_int, as_mapping, as_str, exact_keys, load_cfg, parse_state, parse_timestamp, Cfg,
 };
 use crate::config_validate::validate_name;
 
@@ -327,7 +326,9 @@ pub(crate) fn parse_handoff(
         .and_then(Value::as_str)
         .unwrap_or("agent")
         .to_owned();
-    match load_sidecar_artifact(&cfg, &selected, slot, &slot_type, generation)? {
+    let slot_dir =
+        crate::active_state::record_value_slot_directory(&cfg, slot, &slot_type, record)?;
+    match load_sidecar_artifact(&cfg, &selected, slot, &slot_dir, generation)? {
         Some(artifact) => Ok(artifact.value),
         None => Ok(Value::Null),
     }
@@ -346,7 +347,7 @@ pub(crate) fn load_sidecar_artifact(
     cfg: &Cfg,
     selected: &str,
     slot: &str,
-    slot_type: &str,
+    slot_dir: &Path,
     generation: i64,
 ) -> Result<Option<SidecarArtifact>> {
     let path = sidecar_path(&cfg.control, selected, slot, generation);
@@ -359,7 +360,7 @@ pub(crate) fn load_sidecar_artifact(
         cfg,
         selected,
         slot,
-        slot_type,
+        slot_dir,
         generation,
         &path,
         &contents,
@@ -372,10 +373,10 @@ pub(crate) fn load_sidecar_artifact(
 /// path, or its retired-storage successor) against one slot generation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_sidecar(
-    cfg: &Cfg,
+    _cfg: &Cfg,
     selected: &str,
     slot: &str,
-    slot_type: &str,
+    slot_dir: &Path,
     generation: i64,
     path: &Path,
     contents: &[u8],
@@ -423,7 +424,7 @@ pub(crate) fn validate_sidecar(
     if !matches!(source, "write-handoff" | "legacy-slot-file") {
         return Err(format!("{label}.source is invalid"));
     }
-    let expected_legacy = resolve_loose(&slot_directory(cfg, slot, slot_type)?.join("HANDOFF.md"));
+    let expected_legacy = resolve_loose(&slot_dir.join("HANDOFF.md"));
     let source_path: Option<PathBuf> = if schema == LEGACY_SCHEMA {
         if source == "legacy-slot-file" {
             Some(expected_legacy.clone())

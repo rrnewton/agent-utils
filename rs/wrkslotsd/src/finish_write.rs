@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::active_state::{landed_ref_for_remote, load_cfg, slot_directory, Cfg};
+use crate::active_state::{landed_ref_for_remote, load_cfg, Cfg};
 use crate::canonical::canonical_sha256;
 use crate::config_validate::{load_config, normalize_repository_url, validate_name};
 use crate::ensure_states::{
@@ -714,26 +714,6 @@ pub(crate) fn stored_path(cfg: &Cfg, raw: &str, label: &str) -> Result<PathBuf> 
     Ok(absolute)
 }
 
-fn managed_worktrees_root(cfg: &Cfg) -> PathBuf {
-    if cfg
-        .worktrees
-        .file_name()
-        .map(|name| name == "slots")
-        .unwrap_or(false)
-    {
-        cfg.worktrees
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| cfg.worktrees.clone())
-    } else {
-        cfg.worktrees.clone()
-    }
-}
-
-fn path_is_within(path: &Path, root: &Path) -> bool {
-    path == root || path.starts_with(root)
-}
-
 pub(crate) fn stored_repository_path(cfg: &Cfg, raw: &str) -> Result<(String, PathBuf)> {
     let candidate = Path::new(raw);
     let parts: Vec<String> = candidate
@@ -825,7 +805,7 @@ pub(crate) fn stored_repository_path(cfg: &Cfg, raw: &str) -> Result<(String, Pa
         }
     };
     ensure_no_symlink_components(&allowed_root, &unresolved, "repository")?;
-    if !is_eden_backing && path_is_within(&unresolved, &managed_worktrees_root(cfg)) {
+    if !is_eden_backing && crate::active_state::within_managed_worktrees(cfg, &unresolved) {
         return Err(format!(
             "source repository must be outside the managed worktrees directory: {}",
             unresolved.display()
@@ -844,7 +824,7 @@ pub(crate) fn stored_repository_path(cfg: &Cfg, raw: &str) -> Result<(String, Pa
             absolute.display()
         ));
     }
-    if !is_eden_backing && path_is_within(&absolute, &managed_worktrees_root(cfg)) {
+    if !is_eden_backing && crate::active_state::within_managed_worktrees(cfg, &absolute) {
         return Err(format!(
             "source repository must be outside the managed worktrees directory: {}",
             absolute.display()
@@ -3415,10 +3395,11 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
         .and_then(Value::as_str)
         .unwrap_or("agent");
     let recorded_root: Option<PathBuf> = if slot_type == "validate" {
-        record
-            .get("validate_root")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
+        crate::active_state::decode_recorded_validate_root(
+            record.get("validate_root"),
+            "record",
+            slot_type,
+        )?
     } else {
         None
     };
@@ -3435,13 +3416,8 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
     } else {
         cfg
     };
-    let slot_dir = match &recorded_root {
-        Some(root) if slot_type == "validate" => root.join(slot),
-        None if slot_type == "validate" => {
-            crate::storage_state::legacy_validate_slots_directory(cfg).join(slot)
-        }
-        _ => slot_directory(cfg, slot, slot_type)?,
-    };
+    let slot_dir =
+        crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded_root.as_deref())?;
     if slot_type == "validate" {
         if let Some(root) = recorded_root.as_ref().or(cfg.validate_root.as_ref()) {
             ensure_no_symlink_components(root, &slot_dir, "slot")?;
@@ -3531,10 +3507,15 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let recorded = record
-        .get("validate_root")
-        .and_then(Value::as_str)
-        .map(PathBuf::from);
+    let recorded = if slot_type == "validate" {
+        crate::active_state::decode_recorded_validate_root(
+            record.get("validate_root"),
+            "record",
+            slot_type,
+        )?
+    } else {
+        None
+    };
     let slot_dir =
         crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded.as_deref())?;
     let metadata = std::fs::symlink_metadata(&slot_dir);
@@ -3571,11 +3552,36 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
                 "slot {slot} does not have exactly one checkout under flat layout"
             ));
         }
-        let expected_relative = slot_dir
-            .strip_prefix(&cfg.root)
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        if checkouts[0].get("path").and_then(Value::as_str) != Some(expected_relative.as_str()) {
+        // The row's own spelling (#2698), as Python: a scratch flat
+        // slot is absolute, a legacy one project-relative, and an
+        // Eden checkout names its outside mount or an in-slot form.
+        let checkout = &checkouts[0];
+        let mut expected = Vec::new();
+        if checkout.get("vcs").and_then(Value::as_str) == Some("eden") {
+            expected.push(
+                crate::active_state::eden_mount_path(cfg, slot, slot_type)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            for form in [slot_dir.join("checkout"), slot_dir.clone()] {
+                expected.push(crate::active_state::record_stored_spelling(
+                    cfg,
+                    &form,
+                    recorded.as_deref(),
+                )?);
+            }
+        } else {
+            expected.push(crate::active_state::record_stored_spelling(
+                cfg,
+                &slot_dir,
+                recorded.as_deref(),
+            )?);
+        }
+        if !checkout
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| expected.iter().any(|form| form == path))
+        {
             return Err(format!(
                 "slot {slot} checkout path does not equal the flat slot root"
             ));
@@ -3595,7 +3601,7 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
     if slot_type == "agent" {
         allowed.push("HANDOFF.md".to_string());
     }
-    if slot_type == "validate" && cfg.validate_root.is_some() {
+    if slot_type == "validate" {
         allowed.push("cargo-home".to_string());
     }
     let entries = std::fs::read_dir(&slot_dir).map_err(|error| {
@@ -5134,6 +5140,67 @@ mod foreign_common_tests {
             &scratch_row,
             &base.join("upstream/.git")
         ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod validate_root_contents_tests {
+    use super::*;
+
+    #[test]
+    fn flat_and_cargo_home_contents_use_the_records_root() {
+        let base = std::env::temp_dir().join(format!(
+            "wrkslotsd-validate-contents-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let scratch = base.join("scratch");
+        let mut cfg = crate::active_state::test_cfg(project.clone());
+        cfg.validate_root = Some(scratch.clone());
+        cfg.layout = "flat".to_owned();
+        std::fs::create_dir_all(scratch.join("v1")).unwrap();
+        let flat = json!({
+            "slot": "v1", "slot_type": "validate", "layout": "flat",
+            "validate_root": scratch.to_string_lossy(),
+            "checkouts": [{"name": "repo", "vcs": "git",
+                           "path": scratch.join("v1").to_string_lossy()}],
+        });
+        assert_eq!(
+            assert_slot_contents(&cfg, &flat).expect("flat scratch"),
+            scratch.join("v1")
+        );
+        // A legacy flat row under a configured root keeps its
+        // project-relative spelling.
+        std::fs::create_dir_all(project.join("worktrees/validate/v2")).unwrap();
+        let legacy = json!({
+            "slot": "v2", "slot_type": "validate", "layout": "flat",
+            "checkouts": [{"name": "repo", "vcs": "git", "path": "worktrees/validate/v2"}],
+        });
+        assert!(assert_slot_contents(&cfg, &legacy).is_ok());
+        // cargo-home with the key unset, as Python allows every
+        // validate row; an agent row still refuses it.
+        cfg.validate_root = None;
+        cfg.layout = "nested".to_owned();
+        for dir in [
+            "worktrees/validate/v3/repo",
+            "worktrees/validate/v3/cargo-home",
+            "worktrees/a1/repo",
+            "worktrees/a1/cargo-home",
+        ] {
+            std::fs::create_dir_all(project.join(dir)).unwrap();
+        }
+        let nested = json!({
+            "slot": "v3", "slot_type": "validate",
+            "checkouts": [{"name": "repo", "path": "worktrees/validate/v3/repo"}],
+        });
+        assert!(assert_slot_contents(&cfg, &nested).is_ok());
+        let agent = json!({
+            "slot": "a1", "slot_type": "agent",
+            "checkouts": [{"name": "repo", "path": "worktrees/a1/repo"}],
+        });
+        assert!(assert_slot_contents(&cfg, &agent).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

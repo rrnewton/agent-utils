@@ -822,7 +822,8 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "state and create journals stay under the project's worktrees/ control "
         "directory; only slot storage moves. Absent means validation slots live at "
         "<managed worktrees root>/validate, exactly as before. It cannot combine "
-        "with worktrees_image. Setting it requires min_wrkslots_version at or above "
+        "with worktrees_image or a per-slot image for a validate slot under it. "
+        "Setting it requires min_wrkslots_version at or above "
         "the first build that understands it, so an older reader refuses by version "
         "before it loads the registry. Upgrade every reader sharing the registry "
         "before setting it."
@@ -5019,6 +5020,20 @@ def _path_is_within(candidate: Path, parent: Path) -> bool:
     return base == "/" or child == base or child.startswith(base + "/")
 
 
+def _within_managed_trees(config: Config, candidate: Path) -> bool:
+    """Whether ``candidate`` lies in the project or the validation root (#2698).
+
+    The configured root is managed storage outside the project, so a
+    guard that keeps operator state out of the managed tree must name
+    both; unset, this is exactly the project root.
+    """
+
+    return _path_is_within(candidate, config.root) or (
+        config.validate_root is not None
+        and _path_is_within(candidate, config.validate_root)
+    )
+
+
 def _fd_mount_id(fd: int, label: str) -> int:
     path = Path("/proc/self/fdinfo") / str(fd)
     try:
@@ -5796,6 +5811,21 @@ def _validate_eden_probe_slice(raw: object) -> str:
 VALIDATE_ROOT_MIN_VERSION = "0.11.0"
 
 
+def _home_directory() -> Path:
+    """The caller's home, for guards that must not be bypassed (#2698).
+
+    An absolute ``HOME`` stands; unset, empty or relative, the
+    password database decides -- ``Path.home()`` alone would answer
+    ``/`` for an empty ``HOME``, which contains nothing a guard
+    checks and so lets a validation root contain the real home.
+    """
+
+    raw = os.environ.get("HOME")
+    if raw and Path(raw).is_absolute():
+        return Path(raw)
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 def _canonical_validate_root(value: str, label: str) -> Path:
     """One validation root spelling: canonical and absolute (#2698).
 
@@ -6277,7 +6307,7 @@ def _config_from_raw(
             if "eden_mount_root" in raw
             else in_image_mount_root / "eden-mounts"
             if in_image_mount_root is not None
-            else Path.home()
+            else _home_directory()
             / "local"
             / "wrkslots-eden-mounts"
             / f"{machine}-{hashlib.sha256(str(root).encode('utf-8')).hexdigest()[:12]}"
@@ -6285,7 +6315,7 @@ def _config_from_raw(
         validate_root = _validate_validate_root(
             raw["validate_root"],
             root,
-            (worktrees, control, Path.home()),
+            (worktrees, control, _home_directory()),
             eden_root=eden_resolved,
         )
     if validate_root is not None:
@@ -6768,7 +6798,7 @@ def _parse_kache_store(
     if store is None:
         return None
     candidate = _lexical_absolute(store)
-    targets = [root, control, worktrees, Path.home()]
+    targets = [root, control, worktrees, _home_directory()]
     if validate_root is not None:
         targets.append(validate_root)
     for target in targets:
@@ -7183,8 +7213,15 @@ def _checkout_deletion_unproven(
             return f"its per-slot image record names {image.slot_image}, which is gone; refusing rather than proving"
     settings = config.worktrees_image
     if settings is None:
-        # Exit 4: plain directories (SHOULD-3).
-        return _plain_absence_unproven(config, fenced_slot, canonical, relative)
+        # Exit 4: plain directories (SHOULD-3), anchored at the
+        # record's own validation root when it has one (#2698).
+        return _plain_absence_unproven(
+            config,
+            fenced_slot,
+            canonical,
+            relative,
+            anchor=_record_validate_root(config, record),
+        )
     image_entry, not_mounted = _configured_image_mount(config, settings)
     if image_entry is None:
         return f"{not_mounted}, so its slot subvolume cannot be seen"
@@ -7262,7 +7299,9 @@ def _absent_beneath(
         os.close(fd)
 
 
-def _missing_on_mount(control: Path, path: Path, expected: int) -> str | None:
+def _missing_on_mount(
+    control: Path, path: Path, expected: int, label: str = "the control directory"
+) -> str | None:
     """None when ``path`` is provably absent on the control directory's own mount.
 
     Walks up from ``path`` to its nearest existing ancestor at or below
@@ -7275,7 +7314,7 @@ def _missing_on_mount(control: Path, path: Path, expected: int) -> str | None:
     control_abs = Path(os.path.abspath(control))
     missing = Path(os.path.abspath(path))
     if missing != control_abs and control_abs not in missing.parents:
-        return f"{path} is not inside the control directory {control}, so its absence cannot be checked on its mount"
+        return f"{path} is not inside {label} {control}, so its absence cannot be checked on its mount"
     while missing != control_abs:
         ancestor = missing.parent
         try:
@@ -7289,7 +7328,7 @@ def _missing_on_mount(control: Path, path: Path, expected: int) -> str | None:
             reached = _fd_mount_id(fd, str(ancestor))
             if reached != expected:
                 return (
-                    f"{ancestor} reaches mount {reached}, not the control directory's mount {expected}: "
+                    f"{ancestor} reaches mount {reached}, not {label}'s mount {expected}: "
                     f"another mount covers it or one of its parents, so {path} missing proves nothing"
                 )
             try:
@@ -7298,16 +7337,20 @@ def _missing_on_mount(control: Path, path: Path, expected: int) -> str | None:
                 return None
             except OSError as exc:
                 return f"{missing} cannot be checked ({exc})"
-            return f"{missing} exists through the control directory's mount but could not be opened"
+            return f"{missing} exists through {label}'s mount but could not be opened"
         except Refusal as exc:
             return str(exc)
         finally:
             os.close(fd)
-    return f"the control directory {control} itself is missing"
+    return f"{label} {control} itself is missing"
 
 
 def _plain_absence_unproven(
-    config: Config, fenced_slot: Path, canonical: Path, relative: str
+    config: Config,
+    fenced_slot: Path,
+    canonical: Path,
+    relative: str,
+    anchor: Path | None = None,
 ) -> str | None:
     """Exit 4: a plain-directory slot's checkout is proven gone only through its own mount.
 
@@ -7319,14 +7362,25 @@ def _plain_absence_unproven(
     it and must be on that mount too (nothing mounted on it); and the
     checkout is looked up through that descriptor. A checkout found at
     either path refuses.
+
+    A validate slot recorded under a configured root (#2698) passes
+    that root as ``anchor``: the root is meant to be another
+    filesystem, so the control mount can never prove its slots gone.
+    The proof is then the root's own mount -- a mount on the slot
+    still refuses, and a missing root proves nothing -- which rests
+    on the root as mounted here, the same limit the stray-absence
+    proof names for paths outside the project; no recorded
+    filesystem identity exists to tell a covering mount from it.
     """
 
+    label = "the control directory" if anchor is None else "the validation root"
+    anchor_path = config.control if anchor is None else anchor
     try:
-        control_fd = os.open(config.control, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        control_fd = os.open(anchor_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError as exc:
-        return f"the control directory {config.control} cannot be opened ({exc})"
+        return f"{label} {anchor_path} cannot be opened ({exc})"
     try:
-        expected = _fd_mount_id(control_fd, str(config.control))
+        expected = _fd_mount_id(control_fd, str(anchor_path))
     except Refusal as exc:
         return str(exc)
     finally:
@@ -7338,7 +7392,7 @@ def _plain_absence_unproven(
         except FileNotFoundError:
             # A missing parent proves nothing by itself: a mount over a higher
             # directory hides it just the same (follow-up 5 cold check MUST-1).
-            missing = _missing_on_mount(config.control, parent, expected)
+            missing = _missing_on_mount(anchor_path, parent, expected, label)
             if missing is not None:
                 return missing
             continue
@@ -7348,7 +7402,7 @@ def _plain_absence_unproven(
             reached = _fd_mount_id(parent_fd, str(parent))
             if reached != expected:
                 return (
-                    f"{parent} reaches mount {reached}, not the control directory's mount {expected}: "
+                    f"{parent} reaches mount {reached}, not {label}'s mount {expected}: "
                     "another mount covers it or one of its parents"
                 )
             try:
@@ -7782,6 +7836,26 @@ def _remove_slot_directory(config: Config, path: Path) -> None:
         _refresh_owned_mounts(config)
 
 
+def _refuse_validate_root_per_slot_image(slot: str, root: Path | None) -> None:
+    """Refuse a per-slot image for a validate slot under a root (#2698).
+
+    Image state stays in the project control directory while the root
+    is meant to be another filesystem, so conversion would rename
+    across filesystems -- in one direction after discarding the image.
+    No composition is defined, so create and convert refuse by name
+    before any journal or mutation. ``root`` is the configured root
+    for a new slot and the recorded root for an existing row, so a
+    legacy validate row (no recorded root) and agent slots keep their
+    images whatever the configuration now says.
+    """
+
+    if root is not None:
+        raise Refusal(
+            "validate_root cannot combine with a per-slot image; no "
+            f"composition is defined: validate slot {slot!r} under {root}"
+        )
+
+
 def _provision_slot_image(
     config: Config,
     slot: str,
@@ -7791,6 +7865,12 @@ def _provision_slot_image(
 ) -> slotimage.SlotImage:
     """Provision one slot's images with ``settings`` (default: the configured image settings)."""
 
+    if (
+        slot_type == "validate"
+        and config.validate_root is not None
+        and _path_is_within(slot_path, config.validate_root)
+    ):
+        _refuse_validate_root_per_slot_image(slot, config.validate_root)
     try:
         image = slotimage.provision(
             config.control,
@@ -19953,19 +20033,29 @@ def _journal_disjoint_from_create(
     if not isinstance(slot, str) or slot == requested_slot:
         return False
     slot_type = record_map.get("slot_type", raw.get("slot_type", "agent"))
+    if not isinstance(slot_type, str) or slot_type not in SLOT_TYPES:
+        return False
     try:
         requested_path = _slot_directory(
             config, requested_slot, requested_slot_type
         )
+        # The journal is untrusted (#2698): a traversal slot name or a
+        # non-canonical recorded root proves no disjointness, so both
+        # are validated exactly as a row's are, and anything else
+        # fails closed below.
+        _validate_name(slot, "slot")
         recorded = record_map.get("validate_root")
         if slot_type == "validate" and isinstance(recorded, str):
-            other_path = Path(recorded) / slot
+            other_path = (
+                _canonical_validate_root(recorded, "finish journal.validate_root")
+                / slot
+            )
         elif slot_type == "validate" and recorded is None:
             other_path = _legacy_validate_slots_directory(config) / slot
+        elif slot_type == "validate":
+            return False
         else:
-            other_path = _slot_directory(
-                config, slot, slot_type if isinstance(slot_type, str) else "agent"
-            )
+            other_path = _slot_directory(config, slot, slot_type)
     except (Refusal, StateError, KeyError, TypeError, ValueError):
         return False
     if _path_is_within(other_path, requested_path) or _path_is_within(
@@ -32146,7 +32236,13 @@ def _resolved_repository_path(
         ) from exc
     if not absolute.is_dir():
         raise Refusal(f"repository does not exist or is unsafe: {absolute}")
-    if not allow_managed and _path_is_within(absolute, _managed_worktrees_root(config)):
+    if not allow_managed and (
+        _path_is_within(absolute, _managed_worktrees_root(config))
+        or (
+            config.validate_root is not None
+            and _path_is_within(absolute, config.validate_root)
+        )
+    ):
         raise Refusal(
             f"source repository must be outside the managed worktrees directory: {absolute}"
         )
@@ -32289,8 +32385,12 @@ def _stored_repository_reference(
             unresolved = config.root / normalized
             allowed_root = config.root
     _ensure_no_symlink_components(allowed_root, unresolved, "repository")
-    if not is_eden_backing and _path_is_within(
-        unresolved, _managed_worktrees_root(config)
+    if not is_eden_backing and (
+        _path_is_within(unresolved, _managed_worktrees_root(config))
+        or (
+            config.validate_root is not None
+            and _path_is_within(unresolved, config.validate_root)
+        )
     ):
         raise Refusal(
             f"source repository must be outside the managed worktrees directory: {unresolved}"
@@ -41435,7 +41535,12 @@ def _local_salvage_archive_root(config: Config, raw: str | None) -> Path | None:
             "--salvage-archive-root must be owned by the current user and not group/world writable"
         )
     if root != config.control and (
-        _path_is_within(root, config.root) or _path_is_within(config.root, root)
+        _within_managed_trees(config, root)
+        or _path_is_within(config.root, root)
+        or (
+            config.validate_root is not None
+            and _path_is_within(config.validate_root, root)
+        )
     ):
         raise Refusal(
             "--salvage-archive-root must be separate from the managed project tree"
@@ -54210,8 +54315,8 @@ def _free_bytes(path: Path) -> int:
     return filesystem.f_bavail * filesystem.f_frsize
 
 
-def _disk_status(config: Config) -> dict[str, object]:
-    free = _free_bytes(_managed_worktrees_root(config))
+def _disk_status(config: Config, path: Path | None = None) -> dict[str, object]:
+    free = _free_bytes(_managed_worktrees_root(config) if path is None else path)
     advisory = config.disk_advisory_bytes
     provisioning = config.disk_provisioning_floor_bytes
     emergency = config.disk_emergency_bytes
@@ -54238,8 +54343,20 @@ def _format_gib(value: int) -> str:
     return f"{value / GIB:.1f} GiB"
 
 
-def _assert_create_disk_space(config: Config, override: bool) -> None:
-    status = _disk_status(config)
+def _assert_create_disk_space(
+    config: Config, override: bool, slot_type: str = "agent"
+) -> None:
+    # The filesystem the new slot will live on (#2698): a validate
+    # create under a configured root is judged there, never by the
+    # project's free space, and every other create exactly as before.
+    # The root may not exist yet (create makes it), so its nearest
+    # existing ancestor names the filesystem it will be made on.
+    path: Path | None = None
+    if slot_type == "validate" and config.validate_root is not None:
+        path = config.validate_root
+        while not path.exists() and path.parent != path:
+            path = path.parent
+    status = _disk_status(config, path)
     state = _as_str(status["state"], "disk state")
     free = _as_int(status["free_bytes"], "disk free bytes")
     remedy = "run 'wrkslots audit' and 'wrkslots clean-caches', then retry"
@@ -58313,6 +58430,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 "provisioning contacts its backing host by design"
             )
     _refuse_eden_image_combination(config, args)
+    if args.slot_type == "validate" and _requested_representation(config, args) == "image":
+        # Before the journal and any mutation (#2698), whether the
+        # image came from --representation or the configured default.
+        _refuse_validate_root_per_slot_image(args.slot, config.validate_root)
     image_settings = _create_image_settings(config, args)
     owner = (
         _capture_registration_owner(args.owner_pid)
@@ -58456,7 +58577,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             state = local.active
         if locked_classification:
             _assert_agent_and_slot_free(config, args.slot, args.agent, args.slot_type)
-        _assert_create_disk_space(config, args.override_disk_floor)
+        _assert_create_disk_space(config, args.override_disk_floor, args.slot_type)
         slot_path = _slot_directory(config, args.slot, args.slot_type)
         precreated_validate_slot = _precreated_validate_slot(
             config, slot_path, args.slot_type
@@ -67694,7 +67815,7 @@ def _audit_cache_state_path(config: Config, explicit: str | None) -> Path:
         ).expanduser()
         if not cache_home.is_absolute():
             raise Refusal("XDG_CACHE_HOME must be absolute for audit cache state")
-        if _path_is_within(cache_home, config.root):
+        if _within_managed_trees(config, cache_home):
             raise Refusal("audit cache home must be outside the managed project tree")
         try:
             parent_fd = _open_or_create_absolute_directory_nofollow(
@@ -67726,7 +67847,7 @@ def _audit_cache_state_path(config: Config, explicit: str | None) -> Path:
             os.close(parent_fd)
         project = hashlib.sha256(str(config.root).encode("utf-8")).hexdigest()
         candidate = cache_parent / f"{project}.json"
-    if not candidate.is_absolute() or _path_is_within(candidate, config.root):
+    if not candidate.is_absolute() or _within_managed_trees(config, candidate):
         raise Refusal("audit cache census state must be outside the managed project tree")
     try:
         resolved_parent = candidate.parent.resolve(strict=True)
@@ -67734,8 +67855,8 @@ def _audit_cache_state_path(config: Config, explicit: str | None) -> Path:
         raise Refusal(
             f"audit cache census state parent must already exist: {candidate.parent}: {exc}"
         ) from exc
-    if resolved_parent != candidate.parent or _path_is_within(
-        resolved_parent, config.root
+    if resolved_parent != candidate.parent or _within_managed_trees(
+        config, resolved_parent
     ):
         raise Refusal(
             "audit cache census state parent must be symlink-free and outside the "
@@ -67755,7 +67876,7 @@ def _open_audit_cache_state_parent(config: Config, path: Path) -> int:
         metadata = os.fstat(fd)
         if not stat.S_ISDIR(metadata.st_mode):
             raise Refusal("audit cache census state parent is not a directory")
-        if _path_is_within(path.parent, config.root):
+        if _within_managed_trees(config, path.parent):
             raise Refusal(
                 "audit cache census state parent entered the managed project tree"
             )
@@ -95007,6 +95128,22 @@ def _frozen_validation_directory(config: Config) -> Path:
     return config.root.parent / f".{config.root.name}-frozen-validate"
 
 
+def _frozen_parent(config: Config, path: Path) -> Path:
+    """The directory managing one frozen checkout or its fence (#2698).
+
+    A scratch frozen checkout lives at ``<validate_root>/<slot>/checkout``
+    and its fence beside it, so its parent slot directory manages it;
+    every other frozen checkout is managed by the sibling directory.
+    """
+
+    if (
+        config.validate_root is not None
+        and path.parent.parent == config.validate_root
+    ):
+        return path.parent
+    return _frozen_validation_directory(config)
+
+
 def _validation_recovery_target(
     config: Config, raw: str, target_kind: str
 ) -> tuple[str, Path, tuple[str, str] | None]:
@@ -96896,7 +97033,7 @@ def _frozen_release_classify(
         )
         identity = _private_cleanup_path_identity(
             config, target, allowed_modes={0o700},
-            managed_root=_frozen_validation_directory(config),
+            managed_root=_frozen_parent(config, target),
         )
     budget = _ReadOnlyCommandBudget.start(
         timeout_seconds=_VALIDATE_REMOVE_BATCH_CENSUS_SECONDS,
@@ -98147,7 +98284,7 @@ def _ownerless_validation_inputs(
                 config,
                 active,
                 allowed_modes={0o700},
-                managed_root=_frozen_validation_directory(config),
+                managed_root=_frozen_parent(config, active),
             )
             if observed_stable != authorization.stable_identity:
                 raise Refusal(
@@ -98156,7 +98293,7 @@ def _ownerless_validation_inputs(
                 )
         if authorization.proof_private_identity is not None:
             managed_root = (
-                _frozen_validation_directory(config)
+                _frozen_parent(config, active)
                 if authorization.target_kind == "frozen-checkout"
                 else None
             )
@@ -98205,7 +98342,7 @@ def _ownerless_validation_inputs(
         if (
             authorization.target_kind == "frozen-checkout"
             and _open_directory_identity(
-                _frozen_validation_directory(config),
+                _frozen_parent(config, target),
                 "frozen validation checkout parent",
             )
             != authorization.parent_identity
@@ -100097,7 +100234,7 @@ def _recover_ownerless_validation(
             raise
         if authorization.removal_proof is not None:
             managed_root = (
-                _frozen_validation_directory(config)
+                _frozen_parent(config, target)
                 if authorization.target_kind == "frozen-checkout"
                 else None
             )
@@ -102647,7 +102784,10 @@ def _assert_ownerless_clone_not_an_alternate(config: Config, target: Path) -> No
     """
 
     real_target = target.resolve()
-    roots = {*_slot_roots(config).values(), config.root}
+    # Both validation bases (#2698), deduped when unset: a legacy
+    # borrower's submodule alternates sit too deep for the project
+    # root's patterns, so the legacy root must be a base of its own.
+    roots = {config.worktrees, *_validate_bases(config), config.root}
     patterns = (
         "objects/info/alternates",
         ".git/objects/info/alternates",
@@ -117357,7 +117497,7 @@ def _cmd_recover_ownerless_validate_batch(args: argparse.Namespace) -> int:
                     target,
                     allowed_modes={0o700},
                     managed_root=(
-                        _frozen_validation_directory(config) if frozen else None
+                        _frozen_parent(config, target) if frozen else None
                     ),
                 )
             except (Refusal, StateError) as exc:
@@ -117661,7 +117801,7 @@ def _cmd_classify_ownerless_validate_batch(args: argparse.Namespace) -> int:
                 target,
                 allowed_modes={0o700},
                 managed_root=(
-                    _frozen_validation_directory(config) if frozen else None
+                    _frozen_parent(config, target) if frozen else None
                 ),
             )
         except (Refusal, StateError) as exc:
@@ -120341,7 +120481,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "how this slot is stored: worktree (plain directories on the host), image (the "
             "slot directory is the mount point of one sparse ext4 disk image under "
             "<control>/slot-images/), or config (the configured slot_representation; "
-            "default). The choice is recorded per slot and never changes lifecycle policy"
+            "default). A validate slot under a configured validate_root refuses the "
+            "image representation by name. The choice is recorded per slot and never "
+            "changes lifecycle policy"
         ),
     )
     create.add_argument(

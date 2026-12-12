@@ -2255,3 +2255,46 @@ fn classify_create_journals_inner(
     ));
     Ok(out)
 }
+
+#[cfg(test)]
+mod validate_root_tests {
+    use super::*;
+
+    #[test]
+    fn finish_journal_disjointness_refuses_traversal() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        let scratch = PathBuf::from("/tmp/wrkslots-test/scratch");
+        let mut cfg = crate::active_state::test_cfg(root);
+        cfg.validate_root = Some(scratch.clone());
+        let disjoint = |record: Value| {
+            let raw = json!({"kind": "finish", "record": record});
+            journal_disjoint_from_create(
+                &cfg,
+                raw.as_object().expect("object"),
+                "wanted",
+                "validate",
+            )
+        };
+        // The probe spellings from the cold review, a traversal
+        // recorded root aiming inside the requested slot, and a
+        // non-string root are all not disjoint.
+        for record in [
+            json!({"slot": "x/../../scratch/wanted", "slot_type": "validate",
+                   "validate_root": scratch.to_string_lossy()}),
+            json!({"slot": "../scratch/wanted", "slot_type": "validate"}),
+            json!({"slot": "other", "slot_type": "validate",
+                   "validate_root": "/tmp/wrkslots-test/scratch/x/../wanted"}),
+            json!({"slot": "other", "slot_type": "validate", "validate_root": 5}),
+            json!({"slot": "other", "slot_type": "validate",
+                   "validate_root": "relative/scratch"}),
+        ] {
+            assert!(!disjoint(record));
+        }
+        assert!(disjoint(json!({"slot": "other", "slot_type": "validate"})));
+        assert!(disjoint(json!({
+            "slot": "other", "slot_type": "validate",
+            "validate_root": scratch.to_string_lossy(),
+        })));
+        assert!(disjoint(json!({"slot": "other", "slot_type": "agent"})));
+    }
+}

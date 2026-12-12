@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::active_state::{load_cfg, parse_state_ordered, Cfg};
 use crate::global_state::discover_machines;
-use crate::storage_state::{managed_root, py_repr, slot_census_roots, slot_root, storage_sort_key};
+use crate::storage_state::{py_repr, slot_census_roots, slot_root, storage_sort_key};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -224,8 +224,7 @@ fn stored_repository_path(cfg: &Cfg, raw: &str) -> Result<PathBuf> {
             absolute.display()
         ));
     }
-    let managed = managed_root(cfg);
-    if absolute == managed || absolute.starts_with(&managed) {
+    if crate::active_state::within_managed_worktrees(cfg, &absolute) {
         return Err(format!(
             "source repository must be outside the managed worktrees directory: {}",
             absolute.display()

@@ -20,7 +20,7 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use crate::active_state::{load_cfg, parse_state_ordered, slot_directory};
+use crate::active_state::{load_cfg, parse_state_ordered};
 use crate::global_state::{event_log_status, EventLogStatus};
 
 type Result<T> = std::result::Result<T, String>;
@@ -165,6 +165,24 @@ fn active_slots(
         .unwrap_or_default())
 }
 
+/// Where the pane lands (#2698): the record's own directory, its
+/// type and recorded root, never the requested type under the
+/// current configuration.
+fn record_slot_path(cfg: &crate::active_state::Cfg, record: &Value) -> Result<PathBuf> {
+    crate::active_state::record_value_slot_directory(
+        cfg,
+        record
+            .get("slot")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        record
+            .get("slot_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent"),
+        record,
+    )
+}
+
 /// The Python `shell-command` output: one exec line, or its JSON form.
 ///
 /// `command` is the boxed program after the literal `--`; empty means
@@ -202,6 +220,7 @@ pub(crate) fn shell_command_cli(
     }
     let (cfg, selected) = load_cfg(root, machine_override)?;
     let mut effective_command: Vec<String> = command.to_vec();
+    let mut active_record: Option<Value> = None;
     let box_cwd: Option<PathBuf> = if box_mode {
         if let Some(slot) = slot {
             // With --box there is no SLOT: the parser hands the first
@@ -241,10 +260,11 @@ pub(crate) fn shell_command_cli(
                 }
             }
         }
-        if !slots
+        active_record = slots
             .iter()
-            .any(|record| record.get("slot").and_then(Value::as_str) == Some(slot))
-        {
+            .find(|record| record.get("slot").and_then(Value::as_str) == Some(slot))
+            .cloned();
+        if active_record.is_none() {
             return Err(format!("slot '{slot}' is not active on machine {selected}"));
         }
         None
@@ -333,7 +353,7 @@ pub(crate) fn shell_command_cli(
             "box": name,
         })
     } else {
-        let slot_path = slot_directory(&cfg, slot.unwrap_or_default(), slot_type)?;
+        let slot_path = record_slot_path(&cfg, active_record.as_ref().unwrap_or(&Value::Null))?;
         json!({
             "command": line,
             "slot_path": slot_path.to_string_lossy(),
@@ -344,4 +364,30 @@ pub(crate) fn shell_command_cli(
         "{}\n",
         serde_json::to_string(&payload).unwrap_or_default()
     ))
+}
+
+#[cfg(test)]
+mod validate_root_tests {
+    use super::*;
+
+    #[test]
+    fn json_slot_path_uses_the_records_own_root() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        let scratch = PathBuf::from("/tmp/wrkslots-test/scratch");
+        let mut cfg = crate::active_state::test_cfg(root.clone());
+        cfg.validate_root = Some(scratch.clone());
+        let legacy = json!({"slot": "v1", "slot_type": "validate"});
+        assert_eq!(
+            record_slot_path(&cfg, &legacy).expect("legacy"),
+            root.join("worktrees/validate/v1")
+        );
+        let scratch_row = json!({
+            "slot": "v2", "slot_type": "validate",
+            "validate_root": scratch.to_string_lossy(),
+        });
+        assert_eq!(
+            record_slot_path(&cfg, &scratch_row).expect("scratch"),
+            scratch.join("v2")
+        );
+    }
 }

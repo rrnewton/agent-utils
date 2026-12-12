@@ -195,7 +195,9 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
             "Copy a slot's content into a new image (or out of its image into plain "
             "directories), prove the copy matches file by file, swap it in at the same path, "
             "and re-verify every checkout's Git identity. Refuses while any process uses the "
-            "slot. The slot path, branches, and registry record are unchanged."
+            "slot. A validate slot recorded under a validate_root refuses in either "
+            "direction, as does a conversion whose slot parent and image tree are on "
+            "different filesystems. The slot path, branches, and registry record are unchanged."
         ),
         epilog=(
             "Converting to worktree discards the state image's private HOME directories "
@@ -2191,12 +2193,20 @@ def _cmd_image_convert(args: argparse.Namespace) -> int:
         if record.slot_type != args.slot_type:
             raise _refuse(f"slot {args.slot!r} is a {record.slot_type} slot, not {args.slot_type}")
         slot_path = cli._record_slot_directory(config, record)
+        # Both directions, before any mutation (#2698): a row recorded
+        # under a validation root has no per-slot-image composition,
+        # even one an older build left image-backed. A legacy row
+        # records no root and converts exactly as before.
+        cli._refuse_validate_root_per_slot_image(
+            record.slot, cli._record_validate_root(config, record)
+        )
         current = cli._slot_representation_of(config, args.slot, args.slot_type)
         if current == args.target:
             print(f"{args.slot_type}/{args.slot} is already {args.target}-backed")
             return 0
         if not slot_path.is_dir() or slot_path.is_symlink():
             raise _refuse(f"slot directory is missing or unsafe: {slot_path}")
+        _assert_convert_rename_same_filesystem(config, record, slot_path)
         # Path use, not owner liveness: an idle agent may stay registered and
         # alive; what must not happen is copying files out from under a process
         # that has them open or is working inside the slot.
@@ -2210,6 +2220,49 @@ def _cmd_image_convert(args: argparse.Namespace) -> int:
         _verify_checkouts(config, record)
     print(f"converted {args.slot_type}/{args.slot} to {args.target} at {slot_path}")
     return 0
+
+
+def _assert_convert_rename_same_filesystem(
+    config: "cli.Config", record: "cli.ActiveRecord", slot_path: Path
+) -> None:
+    """Refuse a conversion whose closing rename would cross filesystems.
+
+    Both directions rename between the slot's parent and the control
+    directory's image tree, and one direction discards the image
+    first, so an uncaught ``EXDEV`` there would leave no slot and no
+    image. The parents are judged, never the slot itself: an
+    image-backed slot is its own mount. A not-yet-created image tree
+    is judged by its nearest existing ancestor, where it will be made.
+    """
+
+    from wrkslots import cli
+
+    images = slotimage.image_directory(config.control, record.slot_type, record.slot).parent
+    while not images.exists() and images.parent != images:
+        images = images.parent
+
+    def mount_identity(path: Path) -> tuple[int, int]:
+        # Device and mount: a rename crosses neither, and a bind of
+        # one filesystem is a second mount with the same device.
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            return os.fstat(fd).st_dev, cli._fd_mount_id(fd, str(path))
+        finally:
+            os.close(fd)
+
+    try:
+        same = mount_identity(slot_path.parent) == mount_identity(images)
+    except OSError as exc:
+        raise _refuse(
+            f"image convert cannot inspect the filesystems of {slot_path.parent} "
+            f"and {images}: {exc}; the slot is unchanged"
+        ) from exc
+    if not same:
+        raise _refuse(
+            f"image convert cannot rename between filesystems: the slot parent "
+            f"{slot_path.parent} and the image tree {images} are on different "
+            "filesystems; the slot is unchanged"
+        )
 
 
 def _convert_to_image(
@@ -2506,7 +2559,12 @@ def box_view(config: "cli.Config", name: str, scope: str) -> sandbox.SlotView:
     roots = (config.worktrees, *cli._validate_bases(config))
     if scope == "project":
         primary = config.root
-        writable = [config.root]
+        # The configured validation root lives outside the project
+        # (#2698): the wider scope must write at least what slots can.
+        # The legacy root is already covered by the project root.
+        writable = [config.root] + (
+            [config.validate_root] if config.validate_root is not None else []
+        )
     else:
         primary = managed
         writable = [managed, config.control, *roots]

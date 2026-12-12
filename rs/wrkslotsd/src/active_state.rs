@@ -1184,7 +1184,16 @@ pub(crate) fn record_slot_directory(
     if slot_type == "validate" {
         validate_name(slot, "slot")?;
         let base = match recorded_root {
-            Some(root) => root.to_path_buf(),
+            // A raw journal row may not have passed the record
+            // decoder, so a recorded root is canonical here too:
+            // a traversal spelling must never aim a caller (or a
+            // disjointness proof) at another slot (#2698).
+            Some(root) => decode_recorded_validate_root(
+                Some(&Value::String(root.to_string_lossy().into_owned())),
+                "record",
+                slot_type,
+            )?
+            .unwrap_or_else(|| root.to_path_buf()),
             None => crate::storage_state::legacy_validate_slots_directory(cfg),
         };
         return Ok(base.join(slot));
@@ -1199,11 +1208,35 @@ pub(crate) fn record_value_slot_directory(
     slot_type: &str,
     record: &Value,
 ) -> Result<PathBuf> {
-    let recorded = record
-        .get("validate_root")
-        .and_then(Value::as_str)
-        .map(PathBuf::from);
+    // A validate row's field decodes strictly (a non-string is not
+    // a legacy row); other rows ignore it, as Python's
+    // `_record_validate_root` does.
+    let recorded = if slot_type == "validate" {
+        decode_recorded_validate_root(record.get("validate_root"), "record", slot_type)?
+    } else {
+        None
+    };
     record_slot_directory(cfg, slot, slot_type, recorded.as_deref())
+}
+
+/// Every directory a per-slot image record may name (#2698),
+/// mirroring the layout Python registers with `slotimage`: both
+/// validation bases, legacy then configured, else the one slot
+/// directory. An image record carries no row, so no single root
+/// can be picked for it.
+pub(crate) fn image_slot_candidates(
+    cfg: &Cfg,
+    slot_type: &str,
+    slot: &str,
+) -> Result<Vec<PathBuf>> {
+    if slot_type == "validate" {
+        validate_name(slot, "slot")?;
+        return Ok(validate_bases(cfg)
+            .into_iter()
+            .map(|base| base.join(slot))
+            .collect());
+    }
+    Ok(vec![slot_directory(cfg, slot, slot_type)?])
 }
 
 /// Validation bases a journal may name, legacy then configured
@@ -1346,9 +1379,7 @@ pub(crate) fn eden_mount_root(cfg: &Cfg) -> PathBuf {
         "{:x}",
         Sha256::digest(cfg.root.to_string_lossy().as_bytes())
     );
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = crate::config_validate::user_home().unwrap_or_default();
     home.join("local")
         .join("wrkslots-eden-mounts")
         .join(format!("{}-{}", cfg.machine, &digest[..12]))
@@ -1375,6 +1406,22 @@ pub(crate) fn stored_spelling(cfg: &Cfg, absolute: &Path) -> Result<String> {
             )),
         },
     }
+}
+
+/// `stored_spelling` for one row (#2698): its recorded root spells
+/// absolute too, so an archive (or a row judged before the
+/// root-change refusal) still reads after the key moved or went.
+pub(crate) fn record_stored_spelling(
+    cfg: &Cfg,
+    absolute: &Path,
+    recorded_root: Option<&Path>,
+) -> Result<String> {
+    if !absolute.starts_with(&cfg.root)
+        && recorded_root.is_some_and(|root| absolute.starts_with(root))
+    {
+        return Ok(absolute.to_string_lossy().into_owned());
+    }
+    stored_spelling(cfg, absolute)
 }
 
 pub(crate) fn absolute_stored_root(cfg: &Cfg, candidate: &Path) -> Option<PathBuf> {
@@ -1447,6 +1494,26 @@ fn normpath_absolute(raw: &str) -> String {
 
 fn path_is_within(candidate: &Path, parent: &Path) -> bool {
     candidate == parent || candidate.starts_with(parent)
+}
+
+/// Whether a path lies in the project or the configured validation
+/// root (#2698), mirroring Python `_within_managed_trees`.
+pub(crate) fn within_managed_trees(cfg: &Cfg, candidate: &Path) -> bool {
+    path_is_within(candidate, &cfg.root)
+        || cfg
+            .validate_root
+            .as_ref()
+            .is_some_and(|root| path_is_within(candidate, root))
+}
+
+/// Whether a path lies in managed slot storage (#2698): the
+/// managed worktrees root or the configured validation root.
+pub(crate) fn within_managed_worktrees(cfg: &Cfg, candidate: &Path) -> bool {
+    path_is_within(candidate, &managed_worktrees_root(cfg))
+        || cfg
+            .validate_root
+            .as_ref()
+            .is_some_and(|root| path_is_within(candidate, root))
 }
 
 /// The backing root holding `candidate`, when it is a configured
@@ -1549,7 +1616,7 @@ pub(crate) fn stored_repository_parts(cfg: &Cfg, raw: &str) -> Result<(String, P
         }
     };
     ensure_no_symlink_components(&allowed_root, &unresolved, "repository")?;
-    if !is_eden_backing && path_is_within(&unresolved, &managed_worktrees_root(cfg)) {
+    if !is_eden_backing && within_managed_worktrees(cfg, &unresolved) {
         return Err(format!(
             "source repository must be outside the managed worktrees directory: {}",
             unresolved.display()
@@ -1795,32 +1862,52 @@ fn refuse_validate_root_change(cfg: &Cfg, slot: &str, recorded: &Path) -> Result
     Ok(())
 }
 
+/// The #2698 root-change refusal over every referenced root, in
+/// Python's identity order: roots sorted, the first slot naming
+/// each root, whatever order the rows arrived in.
+fn refuse_validate_root_changes(
+    cfg: &Cfg,
+    referenced: impl IntoIterator<Item = (PathBuf, String)>,
+) -> Result<()> {
+    let mut first: std::collections::BTreeMap<PathBuf, String> = std::collections::BTreeMap::new();
+    for (root, slot) in referenced {
+        first.entry(root).or_insert(slot);
+    }
+    for (root, slot) in &first {
+        refuse_validate_root_change(cfg, slot, root)?;
+    }
+    Ok(())
+}
+
 /// Python `_assert_validate_root_config_matches_rows` for a raw active
 /// document: the derived splice in `active_document` never
 /// re-normalises spliced records, so slot-blockers asks explicitly
 /// rather than reporting blockers under an incoherent config (#2698).
 pub(crate) fn assert_validate_root_config_matches_rows(cfg: &Cfg, active: &Value) -> Result<()> {
-    for record in active
-        .get("slots")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if record.get("slot_type").and_then(Value::as_str) != Some("validate") {
-            continue;
-        }
-        if let Some(root) = record.get("validate_root").and_then(Value::as_str) {
-            refuse_validate_root_change(
-                cfg,
+    refuse_validate_root_changes(
+        cfg,
+        active
+            .get("slots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|record| record.get("slot_type").and_then(Value::as_str) == Some("validate"))
+            .filter_map(|record| {
                 record
-                    .get("slot")
+                    .get("validate_root")
                     .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                Path::new(root),
-            )?;
-        }
-    }
-    Ok(())
+                    .map(|root| {
+                        (
+                            PathBuf::from(root),
+                            record
+                                .get("slot")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                        )
+                    })
+            }),
+    )
 }
 
 fn active_from_obj(
@@ -1875,20 +1962,6 @@ fn active_from_obj(
             "one agent owns more than one active slot in {label}"
         ));
     }
-    // Refuse unset/change while an active row references another
-    // root (#2698), mirroring the Python global-state guard.
-    for record in &records {
-        if record.slot_type != "validate" {
-            continue;
-        }
-        if let Some(recorded) = record
-            .normalized
-            .get("validate_root")
-            .and_then(Value::as_str)
-        {
-            refuse_validate_root_change(cfg, &record.slot, Path::new(recorded))?;
-        }
-    }
     for record in &records {
         if record.machine != selected {
             return Err(format!(
@@ -1899,6 +1972,23 @@ fn active_from_obj(
         assert_record_paths(cfg, record)?;
     }
     let revision = as_int(&raw["revision"], "active state.revision", 0)?;
+    // Refuse unset/change while an active row references another
+    // root (#2698), after this shard's own checks as Python's
+    // global-state guard runs after loading. Cross-shard identity
+    // still differs: this loader judges one shard at a time.
+    refuse_validate_root_changes(
+        cfg,
+        records
+            .iter()
+            .filter(|record| record.slot_type == "validate")
+            .filter_map(|record| {
+                record
+                    .normalized
+                    .get("validate_root")
+                    .and_then(Value::as_str)
+                    .map(|root| (PathBuf::from(root), record.slot.clone()))
+            }),
+    )?;
     let order: Vec<RecordOrder> = records
         .iter()
         .map(|item| RecordOrder {
@@ -2094,6 +2184,32 @@ pub(crate) fn parse_state_ordered(
     let value: Value = serde_json::from_str(&text)
         .map_err(|error| format!("active state is malformed JSON: {error}"))?;
     active_from_obj(&cfg, &value, &selected, &path.to_string_lossy())
+}
+
+/// A nested-layout fixture configuration for unit tests.
+#[cfg(test)]
+pub(crate) fn test_cfg(root: PathBuf) -> Cfg {
+    Cfg {
+        worktrees: root.join("worktrees"),
+        control: root.join("worktrees"),
+        layout: "nested".to_owned(),
+        default_remote: "origin".to_owned(),
+        default_landed_ref: "refs/remotes/origin/main".to_owned(),
+        machine: "node-a".to_owned(),
+        harness_repo: None,
+        build_cache_root: None,
+        eden_mount_root: None,
+        eden_in_image_mounts: false,
+        validate_root: None,
+        eden_backing_root: None,
+        eden_backing_paths: Vec::new(),
+        validation_exclusion_roots: Vec::new(),
+        remote_ssh_commands: Vec::new(),
+        config_sha256: String::new(),
+        worktrees_image: None,
+        worktrees_image_state: "disabled".to_owned(),
+        root,
+    }
 }
 
 #[cfg(test)]
@@ -2426,5 +2542,29 @@ mod eden_mount_tests {
                 .expect("gone root"),
             Some(PathBuf::from("/gone/scratch"))
         );
+    }
+    #[test]
+    fn root_change_names_the_sorted_first_root() {
+        let config = cfg(PathBuf::from("/tmp/wrkslots-test/project"), None);
+        let active = json!({"slots": [
+            {"slot": "z1", "slot_type": "validate", "validate_root": "/z-scratch"},
+            {"slot": "a1", "slot_type": "validate", "validate_root": "/a-scratch"},
+            {"slot": "a2", "slot_type": "validate", "validate_root": "/a-scratch"},
+            {"slot": "legacy", "slot_type": "validate"},
+        ]});
+        let error = assert_validate_root_config_matches_rows(&config, &active).expect_err("unset");
+        assert!(
+            error.contains("slot 'a1' references validation root /a-scratch"),
+            "{error}"
+        );
+        // A raw row's traversal root or name never resolves.
+        for record in [
+            json!({"slot": "v1", "slot_type": "validate", "validate_root": "/s/x/../y"}),
+            json!({"slot": "../v1", "slot_type": "validate", "validate_root": "/s"}),
+            json!({"slot": "v1", "slot_type": "validate", "validate_root": 5}),
+        ] {
+            let slot = record["slot"].as_str().unwrap().to_string();
+            assert!(record_value_slot_directory(&config, &slot, "validate", &record).is_err());
+        }
     }
 }

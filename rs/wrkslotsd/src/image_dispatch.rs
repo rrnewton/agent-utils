@@ -599,13 +599,28 @@ pub(crate) fn limits_show_cli(memory_fraction: f64, cpu_fraction: f64) -> (i32, 
 fn mount_ctx(
     root: Option<&Path>,
     machine: Option<&str>,
-) -> Result<(PathBuf, PathBuf, crate::image_ops::ToolPaths)> {
+) -> Result<(
+    PathBuf,
+    crate::active_state::Cfg,
+    String,
+    crate::image_ops::ToolPaths,
+)> {
     let config = crate::config_validate::load_config(root, machine)?;
+    let (cfg, selected) = crate::active_state::load_cfg(root, machine)?;
     Ok((
         config_path(&config, "control"),
-        config_path(&config, "worktrees"),
+        cfg,
+        selected,
         tool_paths()?,
     ))
+}
+
+/// The candidate directories an image record may name (#2698); an
+/// undecodable slot name names none, so its record refuses.
+fn image_candidates(cfg: &crate::active_state::Cfg) -> impl Fn(&str, &str) -> Vec<PathBuf> + '_ {
+    |slot_type: &str, slot: &str| {
+        crate::active_state::image_slot_candidates(cfg, slot_type, slot).unwrap_or_default()
+    }
 }
 
 /// `wrkslots image trim`: no registry mutation; the plan runs
@@ -616,8 +631,8 @@ pub(crate) fn image_trim_cli(
     slot_type: &str,
     slot: &str,
 ) -> Result<HandlerOutcome> {
-    let (control, worktrees, tools) = mount_ctx(root, machine)?;
-    let slot_path = |_: &str, slot: &str| worktrees.join(slot);
+    let (control, cfg, _selected, tools) = mount_ctx(root, machine)?;
+    let slot_path = image_candidates(&cfg);
     let ctx = crate::imagecmd::MountCtx {
         control: &control,
         slot_path: &slot_path,
@@ -797,12 +812,11 @@ pub(crate) fn image_mount_cli(
     coordinator_authorized: bool,
 ) -> Result<HandlerOutcome> {
     crate::ensure_states::require_fixture()?;
-    let (control, worktrees, tools) = mount_ctx(root, machine)?;
-    let (cfg, selected) = crate::active_state::load_cfg(root, machine)?;
+    let (control, cfg, selected, tools) = mount_ctx(root, machine)?;
     // Keeps the configuration locks while queueing (#2000): the image operation is provisioned from the configuration's layout and image policy.
     let _locks = crate::hold_write::acquire_mutation_locks(root, machine, &cfg, &selected)?;
     let kind = box_kind(&self_mount_entries());
-    let slot_path = |_: &str, slot: &str| worktrees.join(slot);
+    let slot_path = image_candidates(&cfg);
     let ctx = crate::imagecmd::MountCtx {
         control: &control,
         slot_path: &slot_path,
@@ -831,21 +845,27 @@ pub(crate) fn image_unmount_cli(
     slot: &str,
 ) -> Result<HandlerOutcome> {
     crate::ensure_states::require_fixture()?;
-    let (control, worktrees, tools) = mount_ctx(root, machine)?;
-    let (cfg, selected) = crate::active_state::load_cfg(root, machine)?;
+    let (control, cfg, selected, tools) = mount_ctx(root, machine)?;
     // Keeps the configuration locks while queueing (#2000): the image operation is provisioned from the configuration's layout and image policy.
     let _locks = crate::hold_write::acquire_mutation_locks(root, machine, &cfg, &selected)?;
     // Python loads the image first (a non-image slot refuses in
     // the handler) and asserts use of its location, which may not
     // exist as a directory for a slot that was never mounted.
-    if worktrees.join(slot).is_dir() {
-        crate::remove_write::assert_slot_unused(
-            &worktrees.join(slot),
-            i64::from(std::process::id()),
-            false,
-        )?;
+    if let Ok(Some(image)) = crate::image_record::load_slot_image(
+        &control,
+        slot_type,
+        slot,
+        &image_candidates(&cfg)(slot_type, slot),
+    ) {
+        if image.location.is_dir() {
+            crate::remove_write::assert_slot_unused(
+                &image.location,
+                i64::from(std::process::id()),
+                false,
+            )?;
+        }
     }
-    let slot_path = |_: &str, slot: &str| worktrees.join(slot);
+    let slot_path = image_candidates(&cfg);
     let ctx = crate::imagecmd::MountCtx {
         control: &control,
         slot_path: &slot_path,
@@ -874,11 +894,10 @@ pub(crate) fn image_grow_cli(
     ceiling_gib: i64,
 ) -> Result<HandlerOutcome> {
     crate::ensure_states::require_fixture()?;
-    let (control, worktrees, tools) = mount_ctx(root, machine)?;
-    let (cfg, selected) = crate::active_state::load_cfg(root, machine)?;
+    let (control, cfg, selected, tools) = mount_ctx(root, machine)?;
     // Keeps the configuration locks while queueing (#2000): the image operation is provisioned from the configuration's layout and image policy.
     let _locks = crate::hold_write::acquire_mutation_locks(root, machine, &cfg, &selected)?;
-    let slot_path = |_: &str, slot: &str| worktrees.join(slot);
+    let slot_path = image_candidates(&cfg);
     let ctx = crate::imagecmd::MountCtx {
         control: &control,
         slot_path: &slot_path,
@@ -949,11 +968,26 @@ pub(crate) fn image_convert_cli(
             "slot '{slot}' is a {record_type} slot, not {slot_type}"
         )));
     }
+    // No conversion, either direction or already-target, for a
+    // slot under a recorded validation root (#2698): the image
+    // state lives in the control directory and no cross-filesystem
+    // composition is defined. Legacy and agent slots are unchanged.
+    if slot_type == "validate" {
+        if let Some(recorded) = record.get("validate_root").and_then(Value::as_str) {
+            return Ok(image_refusal(
+                &crate::image_record::validate_root_image_refusal(slot, Path::new(recorded)),
+            ));
+        }
+    }
     let control = config_path(&config, "control");
-    let worktrees = config_path(&config, "worktrees");
-    let slot_path = worktrees.join(slot);
-    let current = match crate::image_record::load_slot_image(&control, slot_type, slot, &slot_path)
-    {
+    let slot_path =
+        crate::active_state::record_value_slot_directory(&cfg, slot, slot_type, record)?;
+    let current = match crate::image_record::load_slot_image(
+        &control,
+        slot_type,
+        slot,
+        &image_candidates(&cfg)(slot_type, slot),
+    ) {
         Ok(Some(_)) => "image",
         Ok(None) => "worktree",
         Err(message) => return Ok(image_refusal(&message)),
@@ -1088,6 +1122,7 @@ fn wt_lock_missing(
 ) -> (Vec<String>, Option<String>) {
     let run = || -> Result<Vec<String>> {
         let state = crate::active_state::parse_state(root, machine)?;
+        let (cfg, _selected) = crate::active_state::load_cfg(root, machine)?;
         let project_root = config_path(config, "root");
         let control = config_path(config, "control");
         let worktrees = config_path(config, "worktrees");
@@ -1122,7 +1157,8 @@ fn wt_lock_missing(
                 .get("slot_type")
                 .and_then(Value::as_str)
                 .unwrap_or("agent");
-            let slot_path = worktrees.join(slot);
+            let slot_path =
+                crate::active_state::record_value_slot_directory(&cfg, slot, slot_type, record)?;
             let in_image = if settings.direct() {
                 use std::os::unix::fs::MetadataExt as _;
                 std::fs::metadata(&slot_path)
@@ -1430,7 +1466,6 @@ pub(crate) fn wt_migrate_cli(
         let (exists, empty) = dir_facts(&mount_dir);
         classify_mount(&mount_dir, &inputs.entries, exists, empty)
     };
-    let slot_path = inputs.worktrees.join(slot);
     if state_text != MOUNTED {
         return Ok(migrate_refusal(&format!(
             "worktrees image is {state_text}; run 'wrkslots worktrees-image mount' first"
@@ -1440,6 +1475,12 @@ pub(crate) fn wt_migrate_cli(
     let (cfg, selected) = crate::active_state::load_cfg(root, machine)?;
     // Keeps the configuration locks while queueing (#2000): the image operation is provisioned from the configuration's layout and image policy.
     let _locks = crate::hold_write::acquire_mutation_locks(root, machine, &cfg, &selected)?;
+    // A worktrees image cannot combine with validate_root, so the
+    // current directory is the legacy validate root when relevant.
+    let slot_path = match crate::active_state::slot_directory(&cfg, slot, slot_type) {
+        Ok(path) => path,
+        Err(message) => return Ok(migrate_refusal(&message)),
+    };
     if !slot_path.is_dir() {
         return Ok(migrate_refusal(&format!(
             "slot directory is missing: {}",
@@ -1635,8 +1676,8 @@ pub(crate) fn image_status_cli(
     format: &str,
 ) -> Result<HandlerOutcome> {
     let config = crate::config_validate::load_config(root, machine)?;
+    let (cfg, _selected) = crate::active_state::load_cfg(root, machine)?;
     let control = config_path(&config, "control");
-    let worktrees = config_path(&config, "worktrees");
     let representation = config
         .get("slot_representation")
         .and_then(Value::as_str)
@@ -1646,9 +1687,10 @@ pub(crate) fn image_status_cli(
     let runner = SubprocessRunner;
     let report = wt_report(&config, &entries, &runner)?;
     let facts = mount_fact;
+    let candidates = image_candidates(&cfg);
     Ok(crate::imagecmd::image_status_wt(
         &control,
-        &|_slot_type: &str, slot: &str| worktrees.join(slot),
+        &candidates,
         &representation,
         format,
         &entries,

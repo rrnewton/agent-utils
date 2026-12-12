@@ -446,9 +446,7 @@ pub(crate) fn classify_ownerless_validate_batch(
                 return Err("validation path overlaps an interrupted create".to_string());
             }
             let managed = if frozen {
-                Some(crate::validation_recovery::frozen_validation_directory(
-                    &cfg,
-                ))
+                Some(crate::validation_recovery::frozen_parent(&cfg, &target))
             } else {
                 None
             };

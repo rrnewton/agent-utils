@@ -16,7 +16,7 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use crate::active_state::{eden_mount_path, load_cfg, slot_directory};
+use crate::active_state::load_cfg;
 use crate::adopt_write::validate_agent_name;
 use sha2::{Digest, Sha256};
 
@@ -230,16 +230,9 @@ fn assert_eden_clean_for_rebind(
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let slot_path = if path == eden_mount_path(cfg, slot, slot_type) {
-        slot_directory(cfg, slot, slot_type)?
-    } else {
-        path.parent().map(Path::to_path_buf).ok_or_else(|| {
-            format!(
-                "checkout {name} Eden mount has no parent: {}",
-                path.display()
-            )
-        })?
-    };
+    // The record's own directory (#2698): an outside mount, a
+    // legacy row, and a flat in-slot mount alike.
+    let slot_path = crate::active_state::record_value_slot_directory(cfg, slot, slot_type, record)?;
     let config_dir = slot_path.join(".eden-state");
     let info = run_checked(
         "eden",

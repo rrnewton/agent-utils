@@ -308,7 +308,16 @@ fn release_void_reason(
         .get("machine")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let artifact = match load_sidecar_artifact(cfg, machine, slot, slot_type, generation) {
+    let slot_dir =
+        match crate::active_state::record_value_slot_directory(cfg, slot, slot_type, record) {
+            Ok(path) => path,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "the released handoff sidecar cannot be read: {error}"
+                )));
+            }
+        };
+    let artifact = match load_sidecar_artifact(cfg, machine, slot, &slot_dir, generation) {
         Ok(value) => value,
         Err(error) => {
             return Ok(Some(format!(
@@ -397,15 +406,11 @@ fn handoff_read_reason(
         .get("generation")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let slot_type = record
-        .get("slot_type")
-        .and_then(Value::as_str)
-        .unwrap_or("agent");
     let machine = record
         .get("machine")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let sidecar = load_sidecar_artifact(cfg, machine, slot, slot_type, generation);
+    let sidecar = load_sidecar_artifact(cfg, machine, slot, slot_path, generation);
     let latest = match precomputed_read {
         Some(read) => read,
         None => latest_handoff_read(events, record),
@@ -2806,11 +2811,6 @@ mod nested_git_tests {
     }
 }
 
-/// Whether `path` equals or lies inside `root` (lexically).
-fn path_within(path: &Path, root: &Path) -> bool {
-    path == root || path.starts_with(root)
-}
-
 /// Resolve the census state path like `_audit_cache_state_path`.
 /// Explicit-path violations are whole-audit refusals; default-home
 /// failures only make the accounting unavailable.
@@ -2828,7 +2828,7 @@ fn census_state_path(cfg: &Cfg, explicit: Option<&str>) -> Result<PathBuf> {
                 "--cache-census-state must be a canonical absolute path without '..'".to_string(),
             );
         }
-        if path_within(&candidate, &cfg.root) {
+        if crate::active_state::within_managed_trees(cfg, &candidate) {
             return Err(
                 "audit cache census state must be outside the managed project tree".to_string(),
             );
@@ -2840,7 +2840,7 @@ fn census_state_path(cfg: &Cfg, explicit: Option<&str>) -> Result<PathBuf> {
                 parent.display()
             )
         })?;
-        if resolved != parent || path_within(&resolved, &cfg.root) {
+        if resolved != parent || crate::active_state::within_managed_trees(cfg, &resolved) {
             return Err(
                 "audit cache census state parent must be symlink-free and outside the managed project tree".to_string(),
             );
@@ -2909,7 +2909,7 @@ fn default_census_state_path(cfg: &Cfg) -> Result<PathBuf> {
             }
         }
     }
-    if path_within(&cache_home, &cfg.root) {
+    if crate::active_state::within_managed_trees(cfg, &cache_home) {
         return Err("audit cache home must be outside the managed project tree".to_string());
     }
     let mut parent = cache_home.clone();
@@ -4491,8 +4491,9 @@ fn cache_census(
         },
     };
     let parent = state_path.parent().unwrap_or(Path::new("/"));
-    let parent_ok = std::fs::canonicalize(parent)
-        .is_ok_and(|resolved| resolved == parent && !path_within(&resolved, &cfg.root));
+    let parent_ok = std::fs::canonicalize(parent).is_ok_and(|resolved| {
+        resolved == parent && !crate::active_state::within_managed_trees(cfg, &resolved)
+    });
     if !parent_ok {
         return Ok(unavailable(
             "cannot establish authenticated audit cache census state: audit cache census state parent is unsafe"

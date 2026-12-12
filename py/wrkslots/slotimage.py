@@ -1901,6 +1901,10 @@ def provision(
     directory = image_directory(control, slot_type, slot)
     if directory.exists() or directory.is_symlink():
         raise ImageError(f"slot image directory already exists: {directory}")
+    if location.exists() or location.is_symlink():
+        # Before the record and image files (#2698): a pre-created
+        # slot root must not leave a provisioning journal behind.
+        raise ImageError(f"slot image location already exists: {location}")
     backend, fallback = _resolve_backend(settings.backend)
     if fallback is not None:
         print(f"wrkslots: warning: {fallback}", file=sys.stderr)

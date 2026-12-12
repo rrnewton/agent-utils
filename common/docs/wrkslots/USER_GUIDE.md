@@ -280,6 +280,20 @@ removal; ownerless cargo-home recovery judges the scratch home by the ordinary r
 sticky parent first, else a caller-owned exactly-0700 home with non-shared ancestors), so a private
 slot root alone does not make a non-private cargo home removable.
 
+A per-slot disk image has no composition with the root: image state stays in the project control
+directory, while the root is meant to be another filesystem, so `create` of a validate slot with
+the image representation (flagged or configured) and `image convert` in either direction for a row
+recorded under the root refuse by name — `validate_root cannot combine with a per-slot image; no
+composition is defined` — before any journal or mutation. A legacy validate row, which records no
+root, and agent slots keep their images; any other conversion whose slot parent and image tree are
+on different filesystems or mounts likewise refuses before mutating, rather than failing its closing
+rename. The disk floors judge the filesystem a new slot will live on, so a validate create under the
+root is refused or admitted by that filesystem's free space, not the project's (audit's disk row
+still reports the project), and a project-scope coordinator box can write the root as well as the
+project. Keep `min_wrkslots_version` in place for as long as any scratch row or archive entry
+exists, even after dropping `validate_root`: dropping both re-exposes older readers to the recorded
+`validate_root` field in permanent archive and event rows.
+
 ## Coordinator assignment and creation
 
 An agent name must be one the session tooling can register: a lowercase letter, then lowercase

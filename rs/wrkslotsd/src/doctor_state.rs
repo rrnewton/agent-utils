@@ -1192,8 +1192,9 @@ fn identity_drift_findings(
             let Some(raw) = checkout.get("path").and_then(Value::as_str) else {
                 continue;
             };
-            let Ok((_relative, path)) =
-                crate::config_validate::relative_inside(&cfg.root, raw, "identity checkout path")
+            // Absolute scratch/Eden spellings too (#2698), as
+            // Python's `_stored_path`.
+            let Ok(path) = crate::finish_write::stored_path(cfg, raw, "identity checkout path")
             else {
                 continue;
             };

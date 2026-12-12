@@ -67,29 +67,6 @@ pub(crate) fn strict_json_object_pub(
     strict_json_object(contents, label)
 }
 
-/// The managed worktrees root (slots surface), mirroring
-/// `_managed_worktrees_root` as the journal module computes it.
-fn managed_worktrees_root(cfg: &Cfg) -> PathBuf {
-    if cfg
-        .worktrees
-        .file_name()
-        .is_some_and(|name| name == "slots")
-    {
-        cfg.worktrees
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| cfg.worktrees.clone())
-    } else {
-        cfg.worktrees.clone()
-    }
-}
-
-/// Python `_validate_slots_directory` (#2698): the configured root
-/// when set, else `worktrees/validate` in every layout (#1183).
-pub(crate) fn validate_slots_directory(cfg: &Cfg) -> PathBuf {
-    crate::storage_state::validate_slots_directory_pub(cfg)
-}
-
 /// Python `_frozen_validation_directory`.
 pub(crate) fn frozen_validation_directory(cfg: &Cfg) -> PathBuf {
     let name = cfg
@@ -101,6 +78,18 @@ pub(crate) fn frozen_validation_directory(cfg: &Cfg) -> PathBuf {
         .parent()
         .map(|parent| parent.join(format!(".{name}-frozen-validate")))
         .unwrap_or_default()
+}
+
+/// Python `_frozen_parent`: a scratch frozen checkout
+/// (`<validate_root>/<slot>/checkout`, fence beside it) is managed
+/// by its slot directory; every other one by the sibling directory.
+pub(crate) fn frozen_parent(cfg: &Cfg, path: &Path) -> PathBuf {
+    if let (Some(root), Some(parent)) = (&cfg.validate_root, path.parent()) {
+        if parent.parent() == Some(root.as_path()) {
+            return parent.to_path_buf();
+        }
+    }
+    frozen_validation_directory(cfg)
 }
 
 /// (relative, target, validate slot identity when the
@@ -341,7 +330,7 @@ fn resolved_repository_path(
             absolute.display()
         ));
     }
-    if !allow_managed && path_is_within(&absolute, &managed_worktrees_root(cfg)) {
+    if !allow_managed && crate::active_state::within_managed_worktrees(cfg, &absolute) {
         return Err(format!(
             "source repository must be outside the managed worktrees directory: {}",
             absolute.display()
@@ -488,8 +477,16 @@ pub(crate) fn private_cleanup_identity(path: &Path) -> Result<(u64, u64, i64, St
 
 /// Python `_assert_cleanup_fence_root_trusted`.
 fn assert_fence_root_trusted(cfg: &Cfg, fenced: &Path, managed_root: Option<&Path>) -> Result<()> {
-    let root = managed_root.unwrap_or(&cfg.root);
     let parent = fenced.parent().unwrap_or(fenced);
+    // A validation fence under a configured root (#2698) is managed
+    // by that root, not the project root, as in Python.
+    let root = match managed_root {
+        Some(root) => root,
+        None if parent.strip_prefix(&cfg.root).is_err() => {
+            cfg.validate_root.as_deref().unwrap_or(&cfg.root)
+        }
+        None => &cfg.root,
+    };
     let relative = parent.strip_prefix(root).map_err(|_| {
         format!(
             "cleanup fence escapes its managed root: {}",
@@ -2651,7 +2648,7 @@ pub(crate) fn ownerless_validation_journal_with_release(
     } else {
         let repository = repository.as_deref().expect("repository");
         if target_kind == "frozen-checkout" {
-            let frozen_root = frozen_validation_directory(cfg);
+            let frozen_root = frozen_parent(cfg, &target);
             let stable = private_cleanup_path_identity(cfg, &target, &[0o700], Some(&frozen_root))?;
             let parent =
                 open_directory_identity(&frozen_root, "frozen validation checkout parent")?;
@@ -3187,7 +3184,7 @@ pub(crate) fn ownerless_validation_inputs(
                 cfg,
                 active_path,
                 &[0o700],
-                Some(&frozen_validation_directory(cfg)),
+                Some(&frozen_parent(cfg, active_path)),
             )?;
             if &observed != stable {
                 return Err(
@@ -3199,7 +3196,7 @@ pub(crate) fn ownerless_validation_inputs(
     }
     if authorization.target_kind == "frozen-checkout" {
         let parent = open_directory_identity(
-            &frozen_validation_directory(cfg),
+            &frozen_parent(cfg, &target),
             "frozen validation checkout parent",
         )?;
         if Some(parent) != authorization.parent_identity {
@@ -3341,7 +3338,7 @@ pub(crate) fn frozen_release_dry_run(
     let (_relative, target, _allowed) =
         validation_recovery_target(cfg, checkout_raw, "frozen-checkout")?;
     let (_stored, repository) = repository_path(cfg, repository_raw, true)?;
-    let frozen_root = frozen_validation_directory(cfg);
+    let frozen_root = frozen_parent(cfg, &target);
     let identity = private_cleanup_path_identity(cfg, &target, &[0o700], Some(&frozen_root))?;
     let snapshot = crate::remove_write::capture_process_snapshot(
         i64::from(std::process::id()),
@@ -4457,6 +4454,22 @@ print(json.dumps(out, sort_keys=True))
         )
         .expect_err("registered legacy");
         assert_eq!(error, "validation path belongs to registered slot leg01");
+        // A scratch frozen checkout and its fence are managed by the
+        // slot directory, never the sibling directory (#2698).
+        let scratch = cfg.validate_root.clone().expect("scratch");
+        for name in ["checkout", ".checkout.ownerless-validate.abc"] {
+            assert_eq!(
+                frozen_parent(&cfg, &scratch.join("val01").join(name)),
+                scratch.join("val01")
+            );
+        }
+        assert_eq!(
+            frozen_parent(
+                &cfg,
+                &frozen_validation_directory(&cfg).join("validate-fresh-a")
+            ),
+            frozen_validation_directory(&cfg)
+        );
         if let Some(scratch) = &cfg.validate_root {
             let _ = std::fs::remove_dir_all(scratch);
         }

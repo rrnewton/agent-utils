@@ -15,7 +15,7 @@ use std::process::Command;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::active_state::{load_cfg, slot_directory, stored_repository_parts};
+use crate::active_state::{load_cfg, slot_directory, stored_repository_parts, Cfg};
 use crate::adopt_write::{validate_agent_name, verify_task_scope};
 use crate::canonical::canonical_sha256;
 use crate::config_validate::{load_config, validate_name, validate_remote};
@@ -30,6 +30,34 @@ use crate::journals_state::parse_journals;
 use crate::status_state::{read_process_identity, Identity};
 
 type Result<T> = std::result::Result<T, String>;
+
+/// One checkout's destination and stored spelling (#2698):
+/// absolute under a configured validation root, never the empty
+/// path a failed project-relative strip used to leave.
+fn checkout_destination(
+    cfg: &Cfg,
+    slot: &str,
+    slot_type: &str,
+    name: &str,
+) -> Result<(PathBuf, String)> {
+    let slot_dir = slot_directory(cfg, slot, slot_type)?;
+    let destination = if cfg.layout == "flat" {
+        slot_dir
+    } else {
+        slot_dir.join(name)
+    };
+    let spelling = crate::active_state::stored_spelling(cfg, &destination)?;
+    Ok((destination, spelling))
+}
+
+/// Whether a nested slot entry is named by the record or allowed
+/// beside it: an agent handoff, or the consumer-owned cargo home
+/// of every validate row (#2698).
+fn slot_entry_allowed(slot_type: &str, name: &str, expected: &[&str]) -> bool {
+    expected.contains(&name)
+        || (slot_type == "agent" && name == "HANDOFF.md")
+        || (slot_type == "validate" && name == "cargo-home")
+}
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
@@ -462,16 +490,8 @@ pub(crate) fn register_slot(
         let (repository_relative, unresolved, _allowed) =
             stored_repository_parts(&cfg, raw_repository)?;
         let repository_path = std::fs::canonicalize(&unresolved).unwrap_or(unresolved.clone());
-        let slot_dir = slot_directory(&cfg, slot, &slot_type)?;
-        let destination = if cfg.layout == "flat" {
-            slot_dir.clone()
-        } else {
-            slot_dir.join(name)
-        };
-        let destination_relative = destination
-            .strip_prefix(&cfg.root)
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+        let (destination, destination_relative) =
+            checkout_destination(&cfg, slot, &slot_type, name)?;
         let metadata = destination.symlink_metadata();
         if metadata
             .map(|meta| !meta.is_dir() || meta.file_type().is_symlink())
@@ -559,9 +579,7 @@ pub(crate) fn register_slot(
         let mut extras: Vec<&str> = actual
             .iter()
             .map(String::as_str)
-            .filter(|name| {
-                !expected.contains(name) && !(slot_type == "agent" && *name == "HANDOFF.md")
-            })
+            .filter(|name| !slot_entry_allowed(&slot_type, name, &expected))
             .collect();
         let mut missing: Vec<&str> = expected
             .iter()
@@ -723,4 +741,46 @@ pub(crate) fn register_slot(
     Ok(format!(
         "registered slot={slot} agent={agent} generation=1 checkouts={checkout_count}\n"
     ))
+}
+
+#[cfg(test)]
+mod validate_root_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_register_destination_is_absolute_and_cargo_home_allowed() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        let scratch = PathBuf::from("/tmp/wrkslots-test/scratch");
+        let mut cfg = crate::active_state::test_cfg(root.clone());
+        cfg.validate_root = Some(scratch.clone());
+        let (destination, spelling) =
+            checkout_destination(&cfg, "v1", "validate", "repo").expect("scratch");
+        assert_eq!(destination, scratch.join("v1/repo"));
+        assert_eq!(spelling, scratch.join("v1/repo").to_string_lossy());
+        cfg.layout = "flat".to_owned();
+        assert_eq!(
+            checkout_destination(&cfg, "v1", "validate", "repo")
+                .expect("flat scratch")
+                .1,
+            scratch.join("v1").to_string_lossy()
+        );
+        cfg.validate_root = None;
+        cfg.layout = "nested".to_owned();
+        assert_eq!(
+            checkout_destination(&cfg, "v1", "validate", "repo")
+                .expect("legacy")
+                .1,
+            "worktrees/validate/v1/repo"
+        );
+        assert_eq!(
+            checkout_destination(&cfg, "a1", "agent", "repo")
+                .expect("agent")
+                .1,
+            "worktrees/a1/repo"
+        );
+        assert!(slot_entry_allowed("validate", "cargo-home", &["repo"]));
+        assert!(!slot_entry_allowed("agent", "cargo-home", &["repo"]));
+        assert!(!slot_entry_allowed("validate", "HANDOFF.md", &["repo"]));
+        let _ = root;
+    }
 }

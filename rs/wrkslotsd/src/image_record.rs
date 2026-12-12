@@ -149,15 +149,73 @@ fn sync_file(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot sync slot image record {path:?}: {error}"))
 }
 
+/// Whether an image location is one wrkslots would have chosen
+/// (#2698), mirroring Python `slotimage._check_location`: a
+/// candidate directory (both validation bases for a validate
+/// slot), a `.{slot}.<suffix>` fence sibling of any candidate, or
+/// the conversion staging directory under `images/<type>/`.
+pub(crate) fn image_location_allowed(
+    location: &Path,
+    slot: &str,
+    candidates: &[PathBuf],
+    staging_parent: Option<&Path>,
+) -> bool {
+    if candidates.iter().any(|candidate| candidate == location) {
+        return true;
+    }
+    let name = location
+        .file_name()
+        .map(|item| item.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let fence = name
+        .strip_prefix(&format!(".{slot}."))
+        .map(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        })
+        .unwrap_or(false)
+        && candidates
+            .iter()
+            .any(|candidate| location.parent() == candidate.parent());
+    let staging_prefix = format!(".{slot}.convert-");
+    let staging = name.starts_with(&staging_prefix)
+        && name[staging_prefix.len()..].len() == 8
+        && name[staging_prefix.len()..]
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        && location.parent() == staging_parent;
+    fence || staging
+}
+
+/// The candidates as Python's refusal spells them: `a or b`.
+pub(crate) fn image_candidates_text(candidates: &[PathBuf]) -> String {
+    candidates
+        .iter()
+        .map(|candidate| candidate.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+/// The shared #2698 refusal for a per-slot image under a
+/// validation root, in both editions.
+pub(crate) fn validate_root_image_refusal(slot: &str, root: &Path) -> String {
+    format!(
+        "validate_root cannot combine with a per-slot image; no composition is defined: validate slot '{slot}' under {}",
+        root.display()
+    )
+}
+
 /// Validate one `IMAGE.json` the way Python `slotimage.read_record`
 /// does, with the shared core's differential-proven messages (first
-/// ported in `storage_state::load_image_record`). `slot_path` is the
-/// slot's canonical directory from the caller's layout.
+/// ported in `storage_state::load_image_record`). `candidates` are
+/// the slot's canonical directories from the caller's layout.
 pub(crate) fn load_image_record(
     record_path: &Path,
     slot: &str,
     slot_type: &str,
-    slot_path: &Path,
+    candidates: &[PathBuf],
 ) -> Result<ImageRecord, String> {
     let text = std::fs::read_to_string(record_path)
         .map_err(|error| format!("cannot read slot image record {record_path:?}: {error}"))?;
@@ -228,35 +286,17 @@ pub(crate) fn load_image_record(
         ));
     }
     let location_path = PathBuf::from(&location);
-    if location_path != slot_path {
-        let name = location_path
-            .file_name()
-            .map(|item| item.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let fence_suffix = name.strip_prefix(&format!(".{slot}."));
-        let fence = fence_suffix
-            .map(|suffix| {
-                !suffix.is_empty()
-                    && suffix
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-            })
-            .unwrap_or(false)
-            && location_path.parent() == slot_path.parent();
-        let staging_prefix = format!(".{slot}.convert-");
-        let staging = name.starts_with(&staging_prefix)
-            && name[staging_prefix.len()..].len() == 8
-            && name[staging_prefix.len()..]
-                .chars()
-                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
-            && location_path.parent() == record_path.parent().and_then(Path::parent);
-        if !fence && !staging {
-            return Err(format!(
-                "slot image record {} places slot {slot_type}/{slot} at {location}, not at {}; refusing to mount or remove anything there",
-                record_path.display(),
-                slot_path.display()
-            ));
-        }
+    if !image_location_allowed(
+        &location_path,
+        slot,
+        candidates,
+        record_path.parent().and_then(Path::parent),
+    ) {
+        return Err(format!(
+            "slot image record {} places slot {slot_type}/{slot} at {location}, not at {}; refusing to mount or remove anything there",
+            record_path.display(),
+            image_candidates_text(candidates)
+        ));
     }
     let directory = record_path
         .parent()
@@ -281,21 +321,21 @@ pub(crate) fn load_slot_image(
     control: &Path,
     slot_type: &str,
     slot: &str,
-    slot_path: &Path,
+    candidates: &[PathBuf],
 ) -> Result<Option<ImageRecord>, String> {
     let record_path = image_directory(control, slot_type, slot).join(RECORD_NAME);
     if record_path.symlink_metadata().is_err() {
         return Ok(None);
     }
-    load_image_record(&record_path, slot, slot_type, slot_path).map(Some)
+    load_image_record(&record_path, slot, slot_type, candidates).map(Some)
 }
 
 /// Every image record under the control directory, mirroring Python
-/// `slotimage.all_images`. `slot_path` resolves a slot's canonical
-/// directory from its type and name.
+/// `slotimage.all_images`. `slot_path` resolves a slot's candidate
+/// directories from its type and name.
 pub(crate) fn all_images(
     control: &Path,
-    slot_path: impl Fn(&str, &str) -> PathBuf,
+    slot_path: impl Fn(&str, &str) -> Vec<PathBuf>,
 ) -> Result<Vec<ImageRecord>, String> {
     let root = images_root(control);
     let mut found = Vec::new();
@@ -448,9 +488,14 @@ mod tests {
                 < text.find("\"ceiling_bytes\"").expect("ceiling"),
             "{text}"
         );
-        let loaded = load_slot_image(&control, "agent", "slot-a", &slot_path)
-            .expect("load")
-            .expect("some");
+        let loaded = load_slot_image(
+            &control,
+            "agent",
+            "slot-a",
+            std::slice::from_ref(&slot_path),
+        )
+        .expect("load")
+        .expect("some");
         assert_eq!(loaded, record);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -461,14 +506,25 @@ mod tests {
         let control = root.join("control");
         let slot_path = root.join("slots").join("slot-a");
         assert_eq!(
-            load_slot_image(&control, "agent", "slot-a", &slot_path).expect("load"),
+            load_slot_image(
+                &control,
+                "agent",
+                "slot-a",
+                std::slice::from_ref(&slot_path)
+            )
+            .expect("load"),
             None
         );
         let record = fixture_record(&control, &slot_path);
         std::fs::create_dir_all(&record.directory).expect("image dir");
         std::fs::write(record.record_path(), "{\"schema\": \"other/v9\"}\n").expect("write");
-        let error = load_slot_image(&control, "agent", "slot-a", &slot_path)
-            .expect_err("bad schema must refuse");
+        let error = load_slot_image(
+            &control,
+            "agent",
+            "slot-a",
+            std::slice::from_ref(&slot_path),
+        )
+        .expect_err("bad schema must refuse");
         assert!(
             error.contains("has unsupported schema 'other/v9'"),
             "{error}"
@@ -500,5 +556,34 @@ mod tests {
         );
         assert_eq!(provision_decision("worktree"), None);
         assert_eq!(teardown_decision(None), TeardownDecision::Proceed);
+    }
+    #[test]
+    fn validate_root_image_refusal_and_both_candidates() {
+        assert_eq!(
+            validate_root_image_refusal("v1", Path::new("/scratch")),
+            "validate_root cannot combine with a per-slot image; no composition is defined: validate slot 'v1' under /scratch"
+        );
+        let candidates = vec![
+            PathBuf::from("/p/worktrees/validate/v1"),
+            PathBuf::from("/s/v1"),
+        ];
+        for ok in ["/p/worktrees/validate/v1", "/s/v1", "/s/.v1.fenced.1"] {
+            assert!(
+                image_location_allowed(Path::new(ok), "v1", &candidates, None),
+                "{ok}"
+            );
+        }
+        assert!(!image_location_allowed(
+            Path::new("/s/v2"),
+            "v1",
+            &candidates,
+            None
+        ));
+        assert!(!image_location_allowed(
+            Path::new("/elsewhere/.v1.fenced.1"),
+            "v1",
+            &candidates,
+            None
+        ));
     }
 }

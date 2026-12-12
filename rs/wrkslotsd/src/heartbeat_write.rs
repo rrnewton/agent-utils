@@ -111,7 +111,7 @@ pub(crate) fn refuse_seal_overlap_action(cfg: &Cfg, record: &Value, action: &str
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let requested = crate::active_state::slot_directory(cfg, slot, slot_type)?;
+    let requested = crate::active_state::record_value_slot_directory(cfg, slot, slot_type, record)?;
     for path in seal_paths(cfg) {
         let text = std::fs::read_to_string(&path).map_err(|error| {
             format!(

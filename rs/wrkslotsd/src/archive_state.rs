@@ -290,9 +290,10 @@ fn archive_from_obj(
                 // Eden mounts live at <slot>/checkout; pre-fix rows
                 // recorded the legacy form too, and both stay valid.
                 if checkout.vcs == "eden" {
-                    expecteds.push(crate::active_state::stored_spelling(
+                    expecteds.push(crate::active_state::record_stored_spelling(
                         cfg,
                         &candidate.join("checkout"),
+                        recorded_root.as_deref(),
                     )?);
                 }
                 let destination = if record_layout == "flat" {
@@ -300,7 +301,11 @@ fn archive_from_obj(
                 } else {
                     candidate.join(&checkout.name)
                 };
-                expecteds.push(crate::active_state::stored_spelling(cfg, &destination)?);
+                expecteds.push(crate::active_state::record_stored_spelling(
+                    cfg,
+                    &destination,
+                    recorded_root.as_deref(),
+                )?);
             }
             // Outside Eden mounts (#1730) keep their absolute path.
             if checkout.vcs == "eden" {
@@ -312,8 +317,12 @@ fn archive_from_obj(
             }
             if !expecteds.iter().any(|expected| &checkout.path == expected) {
                 let contained = candidates.iter().any(|candidate| {
-                    let rel =
-                        crate::active_state::stored_spelling(cfg, candidate).unwrap_or_default();
+                    let rel = crate::active_state::record_stored_spelling(
+                        cfg,
+                        candidate,
+                        recorded_root.as_deref(),
+                    )
+                    .unwrap_or_default();
                     checkout.path == rel || checkout.path.starts_with(&format!("{rel}/"))
                 });
                 if checkout.vcs != "git" && contained {

@@ -298,6 +298,56 @@ pub(crate) fn refuse_symlink(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// The home a `passwd` text names for one uid, if any.
+fn passwd_home(text: &str, uid: u32) -> Option<PathBuf> {
+    text.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.get(2).and_then(|value| value.parse::<u32>().ok()) == Some(uid))
+            .then(|| {
+                fields
+                    .get(5)
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+            })
+            .flatten()
+    })
+}
+
+/// Python `_home_directory` from its two sources: an absolute
+/// `HOME` stands; unset, empty or relative, the password database
+/// decides. Split out so those cases are testable without mutating
+/// the environment.
+fn home_from(env: Option<std::ffi::OsString>, database: Option<PathBuf>) -> Option<PathBuf> {
+    match env {
+        Some(home) if Path::new(&home).is_absolute() => Some(PathBuf::from(home)),
+        _ => database,
+    }
+}
+
+/// Python `_home_directory` (#2698): an unset `HOME` must not turn a
+/// guarded root into the empty path, which contains nothing and
+/// is contained by nothing. The database read goes through
+/// `getent` (NSS, as Python's `pwd` does), then `/etc/passwd`.
+pub(crate) fn user_home() -> Option<PathBuf> {
+    let env = std::env::var_os("HOME");
+    if let Some(home) = home_from(env.clone(), None) {
+        return Some(home);
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let database = std::process::Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| passwd_home(&String::from_utf8_lossy(&output.stdout), uid))
+        .or_else(|| {
+            std::fs::read_to_string("/etc/passwd")
+                .ok()
+                .and_then(|text| passwd_home(&text, uid))
+        });
+    home_from(env, database)
+}
+
 pub(crate) fn ensure_no_symlink_components(root: &Path, path: &Path, label: &str) -> Result<()> {
     let relative = path
         .strip_prefix(root)
@@ -1844,7 +1894,9 @@ pub(crate) fn validate_kache_store(
         return Ok(store);
     }
     let candidate = normpath_absolute(&store);
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = user_home()
+        .map(|home| home.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut targets = vec![
         root.to_string_lossy().into_owned(),
         control.to_string_lossy().into_owned(),
@@ -2261,6 +2313,7 @@ pub(crate) fn load_config_with_sha(
     let validate_root = match raw.get("validate_root") {
         None => None,
         Some(value) => {
+            let home = user_home().ok_or("Could not determine home directory.")?;
             let eden_resolved =
                 if let Some(configured) = eden_mount_root.as_ref().and_then(Value::as_str) {
                     configured.to_owned()
@@ -2269,9 +2322,6 @@ pub(crate) fn load_config_with_sha(
                 } else {
                     use sha2::{Digest, Sha256};
                     let digest = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
-                    let home = std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_default();
                     home.join("local")
                         .join("wrkslots-eden-mounts")
                         .join(format!("{machine}-{}", &digest[..12]))
@@ -2281,13 +2331,7 @@ pub(crate) fn load_config_with_sha(
             Some(json!(validate_validate_root_guarded(
                 value,
                 &root,
-                &[
-                    worktrees.clone(),
-                    control.clone(),
-                    std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_default()
-                ],
+                &[worktrees.clone(), control.clone(), home],
                 Some(Path::new(&eden_resolved)),
             )?))
         }
@@ -2845,5 +2889,40 @@ mod tests {
         let error = post_provision_hook_entries(&invalid, "configuration.post_provision_hooks")
             .expect_err("unknown type");
         assert!(error.contains("unknown slot type 'agnet'"), "{error}");
+    }
+    #[test]
+    fn home_falls_back_to_the_password_database_when_unset() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nnewton:x:1000:1000::/home/newton:/bin/bash\n";
+        assert_eq!(
+            passwd_home(passwd, 1000),
+            Some(PathBuf::from("/home/newton"))
+        );
+        assert_eq!(passwd_home(passwd, 4242), None);
+        assert_eq!(
+            home_from(None, passwd_home(passwd, 1000)),
+            Some(PathBuf::from("/home/newton"))
+        );
+        assert_eq!(
+            home_from(Some("/elsewhere".into()), passwd_home(passwd, 1000)),
+            Some(PathBuf::from("/elsewhere"))
+        );
+        assert_eq!(
+            home_from(Some("".into()), passwd_home(passwd, 1000)),
+            Some(PathBuf::from("/home/newton"))
+        );
+        assert_eq!(
+            home_from(Some("relative".into()), passwd_home(passwd, 1000)),
+            Some(PathBuf::from("/home/newton"))
+        );
+        // The guard the empty path used to bypass: a root containing
+        // the real home refuses.
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        assert!(validate_validate_root_guarded(
+            &json!("/home"),
+            &root,
+            &[PathBuf::from("/home/newton")],
+            None,
+        )
+        .is_err());
     }
 }

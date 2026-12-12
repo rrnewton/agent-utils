@@ -153,7 +153,7 @@ pub(crate) fn unmounted_image_detail(
     if record_path.symlink_metadata().is_err() {
         return None;
     }
-    let (phase, location) = match load_image_record(&record_path, slot, slot_type, slot_path) {
+    let (phase, location) = match load_image_record(cfg, &record_path, slot, slot_type) {
         Ok(record) => record,
         Err(message) => {
             return Some(format!(
@@ -195,10 +195,10 @@ pub(crate) fn unmounted_image_detail(
 /// Validate one IMAGE.json the way `slotimage.read_record` does,
 /// returning (phase, location) or the oracle's refusal text.
 fn load_image_record(
+    cfg: &Cfg,
     record_path: &Path,
     slot: &str,
     slot_type: &str,
-    slot_path: &Path,
 ) -> std::result::Result<(String, String), String> {
     let text = std::fs::read_to_string(record_path)
         .map_err(|error| format!("cannot read slot image record {record_path:?}: {error}"))?;
@@ -269,37 +269,21 @@ fn load_image_record(
             record_path.display()
         ));
     }
-    // Allowed placements besides the slot's canonical directory: a
-    // `.{slot}.<suffix>` fence sibling, or the conversion staging dir.
-    let location_path = Path::new(&location);
-    if location_path != slot_path {
-        let name = location_path
-            .file_name()
-            .map(|item| item.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let fence_suffix = name.strip_prefix(&format!(".{slot}."));
-        let fence = fence_suffix
-            .map(|suffix| {
-                !suffix.is_empty()
-                    && suffix
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-            })
-            .unwrap_or(false)
-            && location_path.parent() == slot_path.parent();
-        let staging = name.starts_with(&format!(".{slot}.convert-"))
-            && name[".".len() + slot.len() + ".convert-".len()..]
-                .chars()
-                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
-            && name.len() == ".".len() + slot.len() + ".convert-".len() + 8
-            && location_path.parent() == record_path.parent().and_then(Path::parent);
-        if !fence && !staging {
-            return Err(format!(
-                "slot image record {} places slot {slot_type}/{slot} at {location}, not at {}; refusing to mount or remove anything there",
-                record_path.display(),
-                slot_path.display()
-            ));
-        }
+    // Both validation bases (#2698), as Python's registered layout:
+    // an image at the other root loads, then the caller compares it
+    // with the row's own slot path.
+    let candidates = crate::active_state::image_slot_candidates(cfg, slot_type, slot)?;
+    if !crate::image_record::image_location_allowed(
+        Path::new(&location),
+        slot,
+        &candidates,
+        record_path.parent().and_then(Path::parent),
+    ) {
+        return Err(format!(
+            "slot image record {} places slot {slot_type}/{slot} at {location}, not at {}; refusing to mount or remove anything there",
+            record_path.display(),
+            crate::image_record::image_candidates_text(&candidates)
+        ));
     }
     Ok((field_str("phase")?, location))
 }
@@ -887,32 +871,17 @@ fn read_doctor_image(directory: &Path, cfg: &Cfg) -> std::result::Result<DoctorI
             "slot image record {shown} has a non-canonical location {location_text}"
         ));
     }
-    let expected = slot_root(cfg, &slot_type).join(&slot);
-    if location != expected {
-        let name = location
-            .file_name()
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let parent = location.parent().map(Path::to_path_buf);
-        let sibling = name.starts_with(&format!(".{slot}."))
-            && name[slot.len() + 2..]
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-            && !name[slot.len() + 2..].is_empty()
-            && parent.as_deref() == expected.parent();
-        let staging_name = format!(".{slot}.convert-");
-        let staging = name.starts_with(&staging_name)
-            && name[staging_name.len()..].len() == 8
-            && name[staging_name.len()..]
-                .chars()
-                .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
-            && parent.as_deref() == directory.parent();
-        if !sibling && !staging {
-            return Err(format!(
-                "slot image record {shown} places slot {slot_type}/{slot} at {location_text}, not at {}; refusing to mount or remove anything there",
-                expected.display()
-            ));
-        }
+    let candidates = crate::active_state::image_slot_candidates(cfg, &slot_type, &slot)?;
+    if !crate::image_record::image_location_allowed(
+        &location,
+        &slot,
+        &candidates,
+        directory.parent(),
+    ) {
+        return Err(format!(
+            "slot image record {shown} places slot {slot_type}/{slot} at {location_text}, not at {}; refusing to mount or remove anything there",
+            crate::image_record::image_candidates_text(&candidates)
+        ));
     }
     let _ = int_field("ceiling_bytes")?;
     let _ = int_field("state_ceiling_bytes")?;
@@ -1349,7 +1318,7 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
                     if slot_type == "agent" {
                         allowed.insert("HANDOFF.md".to_string());
                     }
-                    if slot_type == "validate" && cfg.validate_root.is_some() {
+                    if slot_type == "validate" {
                         allowed.insert("cargo-home".to_string());
                     }
                     if has_eden {
@@ -1606,5 +1575,59 @@ mod tests {
             "dead FUSE entry at /srv/slots/slot-b/repo, owning slot unknown"
         );
         assert!(dead_mount_remedy(point).contains("/srv/slots/slot-b/repo"));
+    }
+    #[test]
+    fn doctor_verifies_a_legacy_validate_image_under_a_configured_root() {
+        let base =
+            std::env::temp_dir().join(format!("wrkslotsd-doctor-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let scratch = base.join("scratch");
+        let mut cfg = crate::active_state::test_cfg(project.clone());
+        cfg.validate_root = Some(scratch.clone());
+        let directory = cfg.control.join("slot-images/validate/v1");
+        std::fs::create_dir_all(&directory).unwrap();
+        let write = |location: &Path| {
+            std::fs::write(
+                directory.join("IMAGE.json"),
+                json!({
+                    "schema": "wrkslots-slot-image/v1", "slot": "v1",
+                    "slot_type": "validate",
+                    "location": location.to_string_lossy(),
+                    "ceiling_bytes": 1, "state_ceiling_bytes": 1,
+                    "backend": "fuse", "created_at": "2026-12-12T00:00:00Z",
+                    "phase": "ready",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        for location in [
+            project.join("worktrees/validate/v1"),
+            scratch.join("v1"),
+            project.join("worktrees/validate/.v1.fenced.1"),
+            directory.parent().unwrap().join(".v1.convert-0123abcd"),
+        ] {
+            write(&location);
+            assert_eq!(
+                read_doctor_image(&directory, &cfg)
+                    .expect("candidate")
+                    .location,
+                location
+            );
+        }
+        write(&base.join("elsewhere/v1"));
+        let error = read_doctor_image(&directory, &cfg)
+            .err()
+            .expect("misplaced");
+        assert!(
+            error.contains(&format!(
+                "not at {} or {};",
+                project.join("worktrees/validate/v1").display(),
+                scratch.join("v1").display()
+            )),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

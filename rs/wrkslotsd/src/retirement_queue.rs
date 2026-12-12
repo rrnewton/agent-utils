@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::active_state::{load_cfg, slot_directory, Cfg};
+use crate::active_state::{load_cfg, Cfg};
 use crate::config_validate::load_config;
 use crate::ensure_states::refuse_partial_state_allow_seals;
 use crate::global_state::load_event_chain;
@@ -167,9 +167,9 @@ fn resolve_artifact(
         .get("generation")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let slot_path = slot_directory(cfg, slot, slot_type)?;
+    let slot_path = crate::active_state::record_value_slot_directory(cfg, slot, slot_type, record)?;
     let sidecar =
-        load_sidecar_artifact(cfg, selected, slot, slot_type, generation)?.map(|artifact| {
+        load_sidecar_artifact(cfg, selected, slot, &slot_path, generation)?.map(|artifact| {
             let value = artifact.value;
             Artifact {
                 path: sidecar_path(&cfg.control, selected, slot, generation)

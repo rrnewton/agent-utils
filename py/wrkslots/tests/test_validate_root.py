@@ -1,9 +1,12 @@
 """Configurable validation root (#2698 wrkslots-configurable-validate-root).
 
 A fixture project sets ``validate_root`` to a temp directory outside
-the project root; every acceptance item of the issue is exercised
-against the real CLI and the in-process loaders. With the key absent
-the legacy paths stay byte-identical.
+the project root. Most acceptance items run against a real CLI (a
+subprocess, or ``main`` in-process where a fixture must double the
+host censuses or record parser); items a temp directory cannot
+observe -- a second filesystem, a mount, disk pressure, journal
+traversal -- are pinned in-process at the deciding function and say
+so. With the key absent the legacy paths stay byte-identical.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -30,12 +33,17 @@ from wrkslots.tests.test_lifecycle import (
     control_directory,
     create,
     create_journal_path,
+    git,
     make_project,
     prepare_absent_validate_row,
+    prepare_dead_validate_slots,
+    prepare_result_recorded_frozen_checkout,
     prepare_terminal_validation_record,
     raw_command,
     raw_command_with_census_authority_stub,
     run_absent_validate_recovery,
+    run_frozen_validation_batch,
+    stub_validate_batch_censuses,
     validation_exclusion_command_arguments,
     write_absent_validate_input,
 )
@@ -695,6 +703,8 @@ def test_rust_parses_python_scratch_archive_entry(tmp_path: Path) -> None:
         timeout=900,
     )
     assert changed.returncode == 0, changed.stderr
+    assert json.loads(changed.stdout) == json.loads(result.stdout)
+    assert changed.stderr == ""
     config_path = project / ".wrkslots.yml"
     document = dict(wrkslots._read_config(config_path))
     del document["validate_root"]
@@ -707,6 +717,13 @@ def test_rust_parses_python_scratch_archive_entry(tmp_path: Path) -> None:
         timeout=900,
     )
     assert unset.returncode == 0, unset.stderr
+    assert json.loads(unset.stdout) == json.loads(result.stdout)
+    assert unset.stderr == ""
+    # Reads under B and unset mutated neither archive nor registry.
+    assert json.loads(
+        (project / "worktrees" / "ARCHIVED.testhost.json").read_text()
+    ) == archive
+    assert active_slots(project) == []
     expected_records = expected["records"]
     assert isinstance(expected_records, list)
     first = expected_records[0]
@@ -1411,7 +1428,17 @@ def test_legacy_eden_paths_and_journal_after_the_key(tmp_path: Path) -> None:
                 checkout, repository=str(legacy.parent / "backing")
             ),),
         ),)),),
-    )
+    ) == [{
+        "kind": "eden-backing", "scope": "operational", "slot": "leg01",
+        "slot_type": None, "machine": "testhost", "checkout": "main",
+        "detail": (
+            f"Eden backing repository {legacy.parent / 'backing'} lives "
+            "inside slot storage; backings belong outside slots (host "
+            "store or the in-image .eden-backing root)"
+        ),
+        "remedy": "inspect the named condition; diagnosis alone "
+        "authorizes no mutation",
+    }]
 
     def payload(path: Path) -> dict[str, object]:
         config_dir = str(path / ".eden-state")
@@ -1462,11 +1489,6 @@ def test_legacy_cache_dead_anchor_and_image_helpers(tmp_path: Path) -> None:
     config = wrkslots._load_config(str(project), "testhost")
     record = wrkslots._find_record(wrkslots._load_active(config), "leg01")
 
-    cache = wrkslots.CacheSlot(
-        "leg01", "testhost", record.checkouts,
-        slot_path=wrkslots._record_slot_directory(config, record),
-    )
-    assert wrkslots._cache_slot_root(config, cache) == legacy / "leg01"
     finish = wrkslots._cache_slot_for_validated_journal(
         config,
         wrkslots._ValidatedCacheJournal(
@@ -1477,6 +1499,8 @@ def test_legacy_cache_dead_anchor_and_image_helpers(tmp_path: Path) -> None:
         ),
     )
     assert finish.slot_path == legacy / "leg01"
+    # Root of the journal-derived slot, not a hand-supplied path.
+    assert wrkslots._cache_slot_root(config, finish) == legacy / "leg01"
     assert [item.name for item in finish.checkouts] == ["product"]
     assert wrkslots._dead_mount_owner(config, (), legacy / "leg01" / "product") == "leg01"
     assert wrkslots._cleanup_fs_anchor(
@@ -1973,3 +1997,645 @@ def test_reap_stray_reads_fenced_siblings_from_the_records_root(
     rust_refused = _rust_ok(project, "reap-stray-worktrees", "--format", "json")
     assert rust_refused.returncode != 0
     assert "references validation root" in rust_refused.stderr
+
+
+_IMAGE_REFUSAL = (
+    "validate_root cannot combine with a per-slot image; "
+    "no composition is defined"
+)
+
+
+def _create_args(slot: str, *extra: str) -> tuple[str, ...]:
+    return (
+        "create", slot, "--slot-type", "validate",
+        "--coordinator-authorized", "--agent", f"agent-{slot}",
+        "--task", "t", "--purpose", "p", "--owner-pid", str(os.getpid()),
+        "--coordinator-pid", str(os.getpid()), "--repo", "checkout=repo",
+        *extra,
+    )
+
+
+@pytest.mark.ordinary_environment
+def test_scratch_frozen_checkout_classifies_and_fences(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Acceptance 4, frozen: a real scratch clone, to the fence (#2698).
+
+    ``main`` in-process, as in test_lifecycle, because the frozen
+    record parser and host censuses are fixture doubles. Full removal
+    crosses the root-owned exclusion guard, which tests may not sudo
+    to (#2685), so this pins the closest real path: exact classify,
+    then the batch interrupted after fencing -- journal creation,
+    parent-identity recheck and fence all under the scratch slot.
+    (That exposed every frozen caller still naming the sibling
+    directory; ``_frozen_parent`` is the fix.) The lifecycle fixture
+    clones to the legacy sibling directory, so the checkout is moved
+    under the root and its two evidence files repointed first.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    _set_validate_root(project, scratch)
+    legacy_checkout, record, frozen, _sha = (
+        prepare_result_recorded_frozen_checkout(
+            project, repository, monkeypatch=monkeypatch
+        )
+    )
+    checkout = scratch / "val01" / "checkout"
+    checkout.parent.mkdir()
+    legacy_checkout.rename(checkout)
+    value = json.loads(record.read_text(encoding="utf-8"))
+    value["checkout"] = str(checkout)
+    record.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    row = json.loads(frozen.read_text(encoding="utf-8"))
+    row["cwd"] = str(checkout)
+    frozen.write_text(json.dumps(row, sort_keys=True) + "\n")
+
+    # Outside both roots refuses by name, before any journal.
+    elsewhere = tmp_path / "elsewhere" / "checkout"
+    elsewhere.mkdir(parents=True)
+    refused = wrkslots.main([
+        "--project-root", str(project), "recover",
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--frozen-validate-checkout", str(elsewhere),
+        "--completed-record", record.relative_to(project).as_posix(),
+        "--repository", repository.relative_to(project).as_posix(),
+    ])
+    assert refused == 3
+    assert "outside both frozen validation roots" in capsys.readouterr().err
+    assert checkout.is_dir() and elsewhere.is_dir()
+
+    assert wrkslots.main([
+        "--project-root", str(project), "classify-ownerless-validate-batch",
+        "--frozen-validate-checkout", str(checkout),
+        "--completed-record", record.relative_to(project).as_posix(),
+        "--repository", repository.relative_to(project).as_posix(),
+        "--format", "json",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["classifications"] == [{
+        "blocks_entry": False,
+        "checkout": str(checkout),
+        "reason": "terminal validation is exact and unused; read-only "
+        "classification left it retained",
+        "state": "terminal-retained",
+    }], report
+
+    class Interrupted(RuntimeError):
+        pass
+
+    def interrupt(point: str) -> None:
+        if point == "after-ownerless-validate-path-fence":
+            raise Interrupted
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+    with pytest.raises(Interrupted):
+        run_frozen_validation_batch(project, repository, checkout, record)
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+    config = wrkslots._load_config(str(project), "testhost")
+    journal = json.loads(
+        wrkslots._journal_path(config).read_text(encoding="utf-8")
+    )
+    assert journal["phase"] == "fenced"
+    assert journal["authorization"]["path"] == str(checkout)
+    fenced = Path(journal["fenced"])
+    assert fenced.parent == checkout.parent
+    assert fenced.is_dir() and not checkout.exists()
+    # The journal reader rechecks the scratch parent, not the sibling.
+    _auth, target, decoded, phase = wrkslots._ownerless_validation_paths(
+        config, journal
+    )
+    assert (target, decoded, phase) == (checkout, fenced, "fenced")
+
+
+def test_scratch_ownerless_checkout_cli_and_outside_refusal(
+    tmp_path: Path,
+) -> None:
+    """Acceptance 4, ownerless checkout: real CLI (#2698).
+
+    Linked ownerless recovery is disabled product-wide, so success
+    here is reaching that named refusal with a clean terminal scratch
+    worktree -- the path was accepted and judged, not rejected as
+    outside a root. A target outside both roots refuses by name.
+    There is no ownerless checkout/cargo batch flag to pin; cargo
+    homes are covered by the journal tests above.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    _set_validate_root(project, scratch)
+    target = scratch / "val01" / "checkout"
+    target.parent.mkdir(parents=True)
+    git(repository, "worktree", "add", "--detach", str(target), "origin/main")
+    record = prepare_terminal_validation_record(
+        project, target, field="checkout"
+    )
+
+    def recover(path: Path) -> subprocess.CompletedProcess[str]:
+        return command(
+            project, "recover", "--coordinator-pid", str(os.getpid()),
+            "--ownerless-validate-checkout", str(path),
+            "--completed-record", record.relative_to(project).as_posix(),
+            "--repository", repository.relative_to(project).as_posix(),
+        )
+
+    elsewhere = tmp_path / "elsewhere" / "checkout"
+    elsewhere.mkdir(parents=True)
+    refused = recover(elsewhere)
+    assert refused.returncode == 3, refused.stderr
+    assert "outside both validation roots" in refused.stderr
+    assert str(scratch) in refused.stderr
+
+    refused = recover(target)
+    assert refused.returncode == 3, refused.stderr
+    assert "ownerless linked validation checkout recovery is disabled" in (
+        refused.stderr
+    )
+    assert target.is_dir()
+    assert not (control_directory(project) / "ACTIVE.testhost.journal").exists()
+
+
+def test_create_result_spelling_precreated_and_image_refusals(
+    tmp_path: Path,
+) -> None:
+    """Acceptance 1 + image blocker, both editions (#2698).
+
+    The create *result* names the absolute checkout (the consumer
+    bind-failure class), a pre-created directory is adopted only when
+    own/empty/private/real, and a per-slot image refuses by name on
+    create (flagged and configured) and convert (both directions),
+    before any journal or image state.
+    """
+
+    project, scratch = _scratch_project(tmp_path)
+    (scratch / "nonempty").mkdir()
+    (scratch / "nonempty" / "x").write_text("x\n", encoding="utf-8")
+    (scratch / "badmode").mkdir()
+    (scratch / "badmode").chmod(0o777)
+    (scratch / "linkslot").symlink_to(tmp_path)
+    for slot in ("nonempty", "badmode", "linkslot"):
+        refused = command(project, *_create_args(slot))
+        assert refused.returncode == 3, (slot, refused.stderr)
+        assert f"slot path already exists: {scratch / slot}" in refused.stderr
+        assert not create_journal_path(project, slot).exists()
+    refused = _rust_ok(project, *_create_args("nonempty"), "--machine", "testhost")
+    assert refused.returncode != 0
+    assert f"slot path already exists: {scratch / 'nonempty'}" in refused.stderr
+    assert (scratch / "nonempty" / "x").is_file()
+
+    slot_dir = scratch / "slot01"
+    slot_dir.mkdir(mode=0o700)
+    for extra in (("--representation", "image"), ()):
+        if not extra:  # configured default, not the flag
+            path = project / ".wrkslots.yml"
+            document = dict(wrkslots._read_config(path))
+            document["slot_representation"] = "image"
+            wrkslots._write_config(path, document)
+        refused = command(project, *_create_args("slot01", *extra))
+        assert refused.returncode == 3, refused.stderr
+        assert (
+            f"{_IMAGE_REFUSAL}: validate slot 'slot01' under {scratch}"
+            in refused.stderr
+        )
+        assert not list(slot_dir.iterdir())
+        assert not create_journal_path(project, "slot01").exists()
+        assert not (control_directory(project) / "slot-images").exists()
+    path = project / ".wrkslots.yml"
+    document = dict(wrkslots._read_config(path))
+    del document["slot_representation"]
+    wrkslots._write_config(path, document)
+    refused = _rust_ok(
+        project, *_create_args("slot01", "--representation", "image"),
+        "--machine", "testhost",
+    )
+    assert refused.returncode != 0
+    assert f"{_IMAGE_REFUSAL}: validate slot 'slot01' under {scratch}" in (
+        refused.stderr
+    )
+    assert not list(slot_dir.iterdir())
+
+    made = create(
+        project, slot_type="validate", branch=None, checkout_name="checkout"
+    )
+    assert made.returncode == 0, made.stderr
+    rows = {row["slot"]: row for row in active_slots(project)
+            if isinstance(row, dict)}
+    head = rows["slot01"]["checkouts"][0]["head"]
+    assert (
+        f"checkout=checkout path={scratch / 'slot01' / 'checkout'} "
+        f"head={head}\n" in made.stdout
+    ), made.stdout
+
+    # Rust create, also into a consumer pre-created empty directory.
+    (scratch / "val08").mkdir(mode=0o700)
+    made = _rust_ok(project, *_create_args("val08"), "--machine", "testhost")
+    assert made.returncode == 0, made.stderr
+    payload = json.loads(made.stdout)
+    rows = {row["slot"]: row for row in active_slots(project)
+            if isinstance(row, dict)}
+    assert rows["val08"]["validate_root"] == str(scratch)
+    assert payload["checkouts"][0]["path"] == str(
+        scratch / "val08" / "checkout"
+    )
+    assert (scratch / "val08" / "checkout" / "seed.txt").is_file()
+
+    for target in ("image", "worktree"):
+        for refused in (
+            command(project, "image", "convert", "slot01",
+                    "--slot-type", "validate", "--to", target),
+            _rust_ok(project, "image-convert", "slot01",
+                     "--slot-type", "validate", "--to", target),
+        ):
+            assert refused.returncode != 0, (target, refused.stdout)
+            assert (
+                f"{_IMAGE_REFUSAL}: validate slot 'slot01' under {scratch}"
+                in refused.stderr
+            ), refused.stderr
+        assert (slot_dir / "checkout" / "seed.txt").is_file()
+        assert not (control_directory(project) / "slot-images").exists()
+
+
+def test_register_scratch_stamps_root_in_both_editions(tmp_path: Path) -> None:
+    """Register stamping (#2698): absolute path, root, cargo home.
+
+    Rust once stored ``path=""`` and rejected ``cargo-home``; Python
+    and Rust each register a nested scratch slot carrying one, and
+    Rust a flat scratch slot (whose checkout is the slot itself).
+    """
+
+    for edition, layout in (("py", None), ("rust", None), ("rust-flat", "flat")):
+        base = tmp_path / edition
+        base.mkdir()
+        project, repository, _remote = make_project(base, layout=layout)
+        scratch = base / "scratch-root"
+        scratch.mkdir()
+        _set_validate_root(project, scratch)
+        target = scratch / "val01" if layout else scratch / "val01" / "checkout"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        git(repository, "worktree", "add", "-b", "suite/val01", str(target))
+        if not layout:
+            (scratch / "val01" / "cargo-home").mkdir()
+        args = (
+            "register", "val01", "--slot-type", "validate",
+            "--coordinator-authorized", "--agent", "codex-1", "--task", "t",
+            "--purpose", "p", "--owner-pid", str(os.getpid()),
+            "--coordinator-pid", str(os.getpid()), "--verified-live",
+            "--repo", "checkout=repo",
+        )
+        result = (
+            command(project, *args) if edition == "py"
+            else _rust_ok(project, *args, "--machine", "testhost")
+        )
+        assert result.returncode == 0, (edition, result.stderr)
+        rows = active_slots(project)
+        assert len(rows) == 1 and isinstance(rows[0], dict), edition
+        assert rows[0]["validate_root"] == str(scratch), edition
+        assert rows[0]["checkouts"][0]["path"] == str(target), edition
+
+
+def test_classify_scratch_and_legacy_same_run_like_rust(
+    tmp_path: Path,
+) -> None:
+    """Interrupted creates in both roots, one exact answer (#2698)."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    _interrupt_validate(project, "leg01", "after-create-worktree")
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    _set_validate_root(project, scratch)
+    interrupted = create(
+        project, slot="val02", slot_type="validate", branch=None,
+        checkout_name="checkout",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-create-worktree"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    args = (
+        "classify-create-journals", "val03", "--slot-type", "validate",
+        "--agent", "validate-3", "--format", "json",
+    )
+    classified = raw_command(project, *args)
+    assert classified.returncode == 0, classified.stderr
+    result = _rust_ok(project, *args, "--machine", "testhost")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == json.loads(classified.stdout)
+    payload = json.loads(classified.stdout)
+    assert payload["requested"]["slot_path"] == str(scratch / "val03")
+    assert {
+        item["slot"]: (
+            item["slot_path"],
+            tuple(co["path"] for co in item["checkouts"]),
+        )
+        for item in payload["journals"]
+    } == {
+        "leg01": (
+            str(project / "worktrees" / "validate" / "leg01"),
+            ("worktrees/validate/leg01/product",),
+        ),
+        "val02": (
+            str(scratch / "val02"),
+            (str(scratch / "val02" / "checkout"),),
+        ),
+    }
+
+
+def test_mixed_root_validate_batch_seal_and_removal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mixed-root ``remove-validate-batch`` + scratch seal (#2698).
+
+    ``main`` in-process with the lifecycle census doubles; slots,
+    seal, fence and removal are real. Killed after the grouped
+    census, both editions must read a seal whose scratch target is
+    absolute and whose legacy target is project-relative (the Rust
+    scratch-seal fix had no fixture), then recover removes both.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    prepare_dead_validate_slots(project, ("leg01",))
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    _set_validate_root(project, scratch)
+    prepare_dead_validate_slots(project, ("val02",))
+    legacy = project / "worktrees" / "validate" / "leg01"
+    stub_validate_batch_censuses(monkeypatch)
+
+    class Interrupted(RuntimeError):
+        pass
+
+    def interrupt(point: str) -> None:
+        if point == "after-validate-batch-grouped-census":
+            raise Interrupted
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+    arguments = [
+        "--project-root", str(project), "remove-validate-batch",
+        "--coordinator-pid", str(os.getpid()),
+        "--slot", "leg01=1", "--slot", "val02=1", "--format", "json",
+    ]
+    with pytest.raises(Interrupted):
+        wrkslots.main(arguments)
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+    capsys.readouterr()
+    config = wrkslots._load_config(str(project), "testhost")
+    seal = wrkslots._validate_batch_seal_journal_path(config)
+    assert seal.is_file()
+    assert {
+        item["slot"]: item["path"]
+        for item in json.loads(seal.read_text(encoding="utf-8"))["targets"]
+    } == {
+        "leg01": "worktrees/validate/leg01",
+        "val02": str(scratch / "val02"),
+    }
+    # Rust reads the same seal (not "does not match validation slot").
+    result = _rust_ok(
+        project, "classify-create-journals", "--all-kinds",
+        "--machine", "testhost", "--format", "json",
+    )
+    assert "does not match validation slot" not in result.stderr, result.stderr
+    assert "val02" in result.stdout + result.stderr, (
+        result.stdout, result.stderr
+    )
+
+    assert wrkslots.main([
+        "--project-root", str(project), "recover",
+        "--coordinator-pid", str(os.getpid()),
+    ]) == 0, capsys.readouterr().err
+    assert not legacy.exists()
+    assert not (scratch / "val02").exists()
+    assert not seal.exists()
+    assert active_slots(project) == []
+    capsys.readouterr()
+
+    # And one uninterrupted mixed batch, start to finish.
+    _unset_validate_root(project)
+    prepare_dead_validate_slots(project, ("leg03",))
+    _set_validate_root(project, scratch)
+    prepare_dead_validate_slots(project, ("val04",))
+    assert wrkslots.main([
+        "--project-root", str(project), "remove-validate-batch",
+        "--coordinator-pid", str(os.getpid()),
+        "--slot", "leg03=1", "--slot", "val04=1", "--format", "json",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert {row["slot"] for row in report["removed"]} == {"leg03", "val04"}
+    assert report["retained"] == [], report
+    assert not (project / "worktrees" / "validate" / "leg03").exists()
+    assert not (scratch / "val04").exists()
+    assert active_slots(project) == []
+
+
+def test_flat_scratch_contents_and_cargo_home_without_the_key(
+    tmp_path: Path,
+) -> None:
+    """Flat scratch contents in Rust; cargo home unset (#2698).
+
+    Flat once failed every Rust contents reader (``strip_prefix``
+    to ``""``): slot-blockers and storage must judge the slot, with
+    no contents finding. With the key absent a ``cargo-home`` is
+    allowed in both editions, exactly as Python always allowed it.
+    """
+
+    flat = tmp_path / "flat"
+    flat.mkdir()
+    project, _repository, _remote = make_project(flat, layout="flat")
+    scratch = flat / "scratch-root"
+    scratch.mkdir()
+    _set_validate_root(project, scratch)
+    made = create(
+        project, slot="val01", slot_type="validate", branch=None,
+        checkout_name="checkout",
+    )
+    assert made.returncode == 0, made.stderr
+    assert (scratch / "val01" / "seed.txt").is_file()
+    result = _rust_ok(project, "slot-blockers", "val01", "--json")
+    assert result.returncode == 0, result.stderr
+    assert [item["kind"] for item in json.loads(result.stdout)["blockers"]] == [
+        "no-handoff"
+    ]
+    result = _rust_ok(project, "parse-storage")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["findings"] == []
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    project, _repository, _remote = make_project(plain)
+    made = create(project, slot="leg01", slot_type="validate", branch=None)
+    assert made.returncode == 0, made.stderr
+    (project / "worktrees" / "validate" / "leg01" / "cargo-home").mkdir()
+    config = wrkslots._load_config(str(project), "testhost")
+    assert config.validate_root is None
+    states, _archives = wrkslots._validate_global_state(config)
+    assert wrkslots._registry_storage_inconsistencies(config, states) == ()
+    result = _rust_ok(project, "parse-storage")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["findings"] == []
+    result = _rust_ok(project, "slot-blockers", "leg01", "--json")
+    assert result.returncode == 0, result.stderr
+    assert "cargo-home" not in result.stdout
+
+
+def test_legacy_image_storage_shell_and_convert_after_the_key(
+    tmp_path: Path,
+) -> None:
+    """Legacy per-slot image + shell path, both editions (#2698).
+
+    An image record at the legacy directory (unmounted: no mount is
+    available here) must load and be judged there in both editions,
+    not refused as misplaced; without it the legacy row converts
+    past the image guard, and shell-command JSON lands in the legacy
+    directory where the host allows shell-command at all.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    made = create(project, slot="leg01", slot_type="validate", branch=None)
+    assert made.returncode == 0, made.stderr
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    _set_validate_root(project, scratch)
+    legacy = project / "worktrees" / "validate" / "leg01"
+
+    for result in (
+        command(project, "image", "convert", "leg01",
+                "--slot-type", "validate", "--to", "worktree"),
+        _rust_ok(project, "image-convert", "leg01",
+                 "--slot-type", "validate", "--to", "worktree"),
+    ):
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "validate/leg01 is already worktree-backed\n"
+
+    shell = command(
+        project, "shell-command", "leg01", "--slot-type", "validate",
+        "--format", "json",
+    )
+    rust_shell = _rust_ok(
+        project, "shell-command", "leg01", "--slot-type", "validate",
+        "--format", "json",
+    )
+    if shell.returncode == 0:  # host D-Bus, as in the shell differential
+        assert rust_shell.returncode == 0, rust_shell.stderr
+        assert json.loads(shell.stdout)["slot_path"] == str(legacy)
+        assert json.loads(rust_shell.stdout)["slot_path"] == str(legacy)
+    else:
+        assert rust_shell.returncode != 0
+
+    config = wrkslots._load_config(str(project), "testhost")
+    directory = slotimage.image_directory(config.control, "validate", "leg01")
+    directory.mkdir(parents=True)
+    (directory / slotimage.RECORD_NAME).write_text(json.dumps({
+        "schema": slotimage.SCHEMA, "slot": "leg01",
+        "slot_type": "validate", "location": str(legacy),
+        "ceiling_bytes": 1 << 30, "state_ceiling_bytes": 1 << 28,
+        "backend": "fuse", "created_at": "2026-01-01T00:00:00Z",
+        "phase": "ready",
+    }), encoding="utf-8")
+    states, _archives = wrkslots._validate_global_state(config)
+    expected = [
+        item.to_obj()
+        for item in wrkslots._registry_storage_inconsistencies(config, states)
+    ]
+    assert [item["kind"] for item in expected] == ["image-not-mounted"]
+    assert f"not mounted at {legacy}" in str(expected[0]["detail"])
+    result = _rust_ok(project, "parse-storage")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["findings"] == expected
+
+
+def test_journal_traversal_alternates_disk_floors_and_box(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deciding functions a temp tree cannot reach by CLI (#2698).
+
+    In-process, not e2e: a hand-written journal is the traversal
+    input itself, disk pressure is a ``_free_bytes`` double (both
+    directions, plus the missing-root ancestor), and no box runs.
+    Rust pins traversal and its disk floor in its own units.
+    """
+
+    project, scratch = _scratch_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+
+    def disjoint(record: Mapping[str, object]) -> bool:
+        return wrkslots._journal_disjoint_from_create(
+            config, {"kind": "finish", "record": dict(record)},
+            requested_slot="wanted", requested_slot_type="validate",
+        )
+
+    for record in (
+        {"slot": "x/../../val/wanted", "slot_type": "validate",
+         "validate_root": str(scratch)},
+        {"slot": "../val/wanted", "slot_type": "validate"},
+        {"slot": "other", "slot_type": "validate",
+         "validate_root": f"{scratch}/../scratch-root"},
+        {"slot": "other", "slot_type": "validate",
+         "validate_root": "scratch"},
+        {"slot": "other", "slot_type": "validate",
+         "validate_root": f"/{scratch}"},
+        {"slot": "other", "slot_type": "validate", "validate_root": 3},
+        {"slot": "other", "slot_type": "bogus"},
+        {"slot": "wanted", "slot_type": "validate",
+         "validate_root": str(scratch)},
+    ):
+        assert disjoint(record) is False, record
+    assert disjoint({"slot": "other", "slot_type": "validate",
+                     "validate_root": str(scratch)}) is True
+    assert disjoint({"slot": "other", "slot_type": "validate"}) is True
+
+    # A legacy submodule alternates file still lends objects.
+    lender = project / "worktrees" / "clone1"
+    (lender / ".git" / "objects").mkdir(parents=True)
+    alternates = (
+        project / "worktrees" / "validate" / "old" / "co" / ".git"
+        / "modules" / "sub" / "objects" / "info" / "alternates"
+    )
+    alternates.parent.mkdir(parents=True)
+    alternates.write_text(f"{lender / '.git' / 'objects'}\n", encoding="utf-8")
+    with pytest.raises(wrkslots.Refusal) as caught:
+        wrkslots._assert_ownerless_clone_not_an_alternate(config, lender)
+    assert str(alternates) in str(caught.value)
+
+    view = imagecmd.box_view(config, "coord", "project")
+    assert scratch in view.writable and scratch in view.propagate
+    with pytest.raises(wrkslots.Refusal, match="separate from the managed"):
+        wrkslots._local_salvage_archive_root(config, str(scratch))
+
+    floored = dataclasses.replace(
+        config, disk_advisory_bytes=300,
+        disk_provisioning_floor_bytes=200, disk_emergency_bytes=100,
+    )
+    seen: list[Path] = []
+
+    def free(full: Path) -> Callable[[Path], int]:
+        def measure(path: Path) -> int:
+            seen.append(path)
+            return 50 if path == full else 10**9
+
+        return measure
+
+    monkeypatch.setattr(wrkslots, "_free_bytes", free(scratch))
+    with pytest.raises(wrkslots.Refusal, match="emergency floor"):
+        wrkslots._assert_create_disk_space(floored, False, "validate")
+    assert seen[-1] == scratch
+    wrkslots._assert_create_disk_space(floored, False, "agent")
+    assert seen[-1] == wrkslots._managed_worktrees_root(config)
+    # Project full, scratch healthy: the validate create is admitted.
+    monkeypatch.setattr(
+        wrkslots, "_free_bytes",
+        free(wrkslots._managed_worktrees_root(config)),
+    )
+    wrkslots._assert_create_disk_space(floored, False, "validate")
+    deep = dataclasses.replace(
+        floored, validate_root=scratch / "missing" / "deep"
+    )
+    wrkslots._assert_create_disk_space(deep, False, "validate")
+    assert seen[-1] == scratch  # nearest existing ancestor
+    monkeypatch.setattr(wrkslots, "_free_bytes", free(tmp_path / "nowhere"))
+    wrkslots._assert_create_disk_space(
+        dataclasses.replace(floored, validate_root=None), False, "validate"
+    )
+    assert seen[-1] == wrkslots._managed_worktrees_root(config)

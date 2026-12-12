@@ -13,7 +13,7 @@ use std::process::Command;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::active_state::{load_cfg, slot_directory};
+use crate::active_state::{load_cfg, record_value_slot_directory};
 use crate::config_validate::validate_name;
 use crate::ensure_states::{
     append_event, atomic_write_json, ensure_event_log, refuse_partial_state, require_fixture,
@@ -787,7 +787,9 @@ pub(crate) fn write_handoff(
     } else {
         None
     };
-    let slot_dir = slot_directory(&cfg, slot, slot_type)?;
+    // The record's own root, not the configured one (#2698): a
+    // legacy validate row keeps its HANDOFF.md under the legacy root.
+    let slot_dir = record_value_slot_directory(&cfg, slot, slot_type, &record)?;
     let legacy_path = slot_dir.join("HANDOFF.md");
     if legacy_path.exists() || legacy_path.is_symlink() {
         let (legacy_contents, _) =
