@@ -1,6 +1,6 @@
 ---
 title: 'gate-known-red-aware-verdict: gate rows mark steps that are on the known-red list'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 labels:
@@ -24,3 +24,5 @@ A known-red list (with tracking issues) read by gate.py; the ledger row records 
 # Notes
 
 Follow-up from the #2105 follow-through report; filed by the coordinator.
+
+[spacecraft-preview] Closed after verification. The versioned known-red list labels only matched unexpired failures, and only-known-red rows are labelled. Focused known-red tests passed in the 28-test gate set.

@@ -1,6 +1,6 @@
 ---
 title: 'gate-step-logs-kept: keep each gate step''s log and record its path in the ledger'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -25,3 +25,5 @@ Give every gate a log directory outside the worktree (per gate id, bounded reten
 # Notes
 
 Filed by the coordinator so the issue link resolves on main; the owning lane refines this file as it works.
+
+[spacecraft-preview] Closed after verification. Every gate gets a log directory outside the worktree, recorded as log_path, with bounded retention. Kept-log and retention tests passed.
