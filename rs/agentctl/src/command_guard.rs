@@ -23,8 +23,9 @@
 //! a pipe (`cmd | echo $(head -0)`), and tools other than
 //! Bash/Read/Write/Edit are residuals; in the other direction, a
 //! compound's own stdin redirection after its close is not tracked, so
-//! `cmd | (head -0) <file` still refuses. Refusals name a rule and a
-//! remedy only; they never echo the command or a path from it.
+//! `cmd | (head -0) <file` still refuses. Nesting, bracket lookahead
+//! and wrapper chains are bounded and fail closed past the bound.
+//! Refusals name a rule and a remedy only; they never echo the command or a path from it.
 
 use std::path::{Path, PathBuf};
 
@@ -36,8 +37,13 @@ use crate::lean::{shell_quote, Decision};
 const HOOK_TIMEOUT_SECONDS: u64 = 10;
 /// Directory under the registry holding guard-only rendered settings.
 const SETTINGS_DIRECTORY: &str = "command-guard-settings";
-/// How deeply substitutions and nested shells are scanned.
+/// How deeply substitutions, nested shells and wrapper chains are
+/// scanned. Past it the guard refuses rather than passing what it did
+/// not inspect, or recursing until the hook's stack overflows.
 const MAX_DEPTH: usize = 16;
+/// Bracket/quote lookahead recursion bound, likewise fail-closed:
+/// alternating `${$(...` recurses once per opener in `matching`.
+const MAX_BRACKETS: usize = 64;
 
 /// Where guard-only rendered settings live. A launch that is also
 /// coordinator-lean keeps the lean file and puts both hooks in it.
@@ -77,6 +83,7 @@ enum Rule {
     DevicePath,
     FillerHead,
     DeviceFile,
+    TooDeep,
 }
 
 impl Rule {
@@ -104,6 +111,11 @@ impl Rule {
                 "Read, Write and Edit under /dev/ are refused",
                 "Use an ordinary absolute file in your lane's own folder; redirect stderr to \
                  such a file rather than discarding it",
+            ),
+            Self::TooDeep => (
+                "a command nested too deeply for the guard to inspect is refused",
+                "Split it into plainer steps, with intermediate output in an absolute file \
+                 in your lane's own folder",
             ),
         };
         let report = match coordinator {
@@ -238,6 +250,11 @@ enum Token {
     Word(Word),
     Pipe,
     Separator,
+    /// `;;`, `;&` or `;;&`: ends a `case` arm, so a pattern follows.
+    CaseTerminator,
+    /// A redirection operator, even one with no word (`>&2`, a heredoc):
+    /// a redirect-only pipeline component is still a component.
+    Redirect,
     Open,
     Close,
 }
@@ -262,6 +279,7 @@ struct Scanner {
     /// bracket only a few times, and once it is spent a bracket reads as
     /// unterminated, which consumes the tail once rather than per token.
     lookahead: usize,
+    brackets: usize,
 }
 
 impl Scanner {
@@ -274,6 +292,7 @@ impl Scanner {
             depth,
             rule: None,
             lookahead,
+            brackets: 0,
         }
     }
 
@@ -296,7 +315,7 @@ fn scan(command: &str, depth: usize) -> Option<Rule> {
 /// same filler as a direct one (#2994).
 fn scan_piped(command: &str, depth: usize, piped: bool) -> Option<Rule> {
     if depth > MAX_DEPTH {
-        return None;
+        return Some(Rule::TooDeep);
     }
     let mut scanner = Scanner::new(command, depth);
     let tokens = scanner.tokenize();
@@ -310,7 +329,7 @@ fn scan_piped(command: &str, depth: usize, piped: bool) -> Option<Rule> {
 /// the surrounding text is data or arithmetic rather than commands.
 fn scan_substitutions(text: &str, depth: usize) -> Option<Rule> {
     if depth > MAX_DEPTH {
-        return None;
+        return Some(Rule::TooDeep);
     }
     let mut scanner = Scanner::new(text, depth);
     while scanner.position < scanner.chars.len() && scanner.rule.is_none() {
@@ -341,6 +360,22 @@ impl Scanner {
     /// for quotes, escapes, backticks and nested expansions. An
     /// unterminated bracket runs to the end.
     fn matching(&mut self, start: usize, open: char, close: char) -> usize {
+        self.bounded(|scanner| scanner.matching_inner(start, open, close))
+    }
+
+    /// Run one recursive lookahead step under [`MAX_BRACKETS`].
+    fn bounded(&mut self, step: impl FnOnce(&mut Self) -> usize) -> usize {
+        if self.brackets >= MAX_BRACKETS {
+            self.note(Some(Rule::TooDeep));
+            return self.chars.len();
+        }
+        self.brackets += 1;
+        let end = step(self);
+        self.brackets -= 1;
+        end
+    }
+
+    fn matching_inner(&mut self, start: usize, open: char, close: char) -> usize {
         let mut depth = 0usize;
         let mut index = start;
         while index < self.chars.len() && self.charge() {
@@ -393,6 +428,10 @@ impl Scanner {
     }
 
     fn skip_double(&mut self, start: usize) -> usize {
+        self.bounded(|scanner| scanner.skip_double_inner(start))
+    }
+
+    fn skip_double_inner(&mut self, start: usize) -> usize {
         let mut index = start + 1;
         while index < self.chars.len() && self.charge() {
             match self.chars[index] {
@@ -820,6 +859,7 @@ impl Scanner {
                 '&' => {
                     if self.peek(1) == Some('>') {
                         self.position += if self.peek(2) == Some('>') { 3 } else { 2 };
+                        tokens.push(Token::Redirect);
                         redirect = Some(false);
                     } else {
                         redirect = None;
@@ -831,10 +871,16 @@ impl Scanner {
                 ';' => {
                     redirect = None;
                     at_command!();
+                    let start = self.position;
                     while matches!(self.peek(0), Some(';' | '&')) {
                         self.position += 1;
                     }
-                    tokens.push(Token::Separator);
+                    // `;;`, `;&`, `;;&` (not a lone `;`) end a case arm.
+                    tokens.push(if self.position - start > 1 {
+                        Token::CaseTerminator
+                    } else {
+                        Token::Separator
+                    });
                 }
                 '(' => {
                     let arithmetic = ((command_position || arithmetic_ok)
@@ -878,6 +924,7 @@ impl Scanner {
                         self.rule = Some(Rule::ProcessSubstitution);
                         break;
                     }
+                    tokens.push(Token::Redirect);
                     redirect = self.redirection(c, &mut heredocs);
                 }
                 _ => {
@@ -926,7 +973,15 @@ impl Scanner {
                                 }
                                 _ => {}
                             }
-                        } else if !word.quoted && was_arithmetic && word.text == "do" {
+                        } else if !word.quoted
+                            && was_arithmetic
+                            && matches!(word.text.as_str(), "do" | "{")
+                        {
+                            // `for ((...)) do ...` and the brace body
+                            // `for ((...)){ ((a<(b))); }` (real Bash: only
+                            // a `for` takes `{` here, and a `{` after any
+                            // other arithmetic command is a syntax error
+                            // that runs nothing, so this cannot hide one).
                             command_position = true;
                         }
                     }
@@ -1027,6 +1082,7 @@ enum Compound {
     If,
     Loop,
     Case,
+    Test,
 }
 
 /// The compound an unquoted keyword opens, when it opens one.
@@ -1273,10 +1329,137 @@ fn skip_options(
     index.min(arguments.len())
 }
 
+/// Split an `env -S` string by GNU env's own rules (#2994, checked
+/// against the real env), never as Bash: `|`, `;`, `<(...)`, `>file`
+/// and backticks are ordinary argument characters there, so scanning
+/// it as a shell refused literals. Whitespace separates, single
+/// quotes are literal, double quotes and bare text take env's escapes
+/// (`\f\n\r\t\v`, `\_` a space, `\\\'\"\#\$`, `\c` ends the string)
+/// and `${VAR}` (a placeholder here), and a `#` starting a word
+/// comments out the rest. `None` is a string env itself rejects
+/// (an unterminated quote, an unknown escape, a `$` that is not
+/// `${VAR}` such as `$(...)`): nothing runs, so nothing is refused.
+fn env_split(string: &str) -> Option<Vec<Word>> {
+    let chars: Vec<char> = string.chars().collect();
+    let mut words = Vec::new();
+    let mut index = 0;
+    'outer: while index < chars.len() {
+        while chars.get(index).is_some_and(|c| c.is_whitespace()) {
+            index += 1;
+        }
+        if index >= chars.len() || chars[index] == '#' {
+            break;
+        }
+        let mut word = Word {
+            text: String::new(),
+            unquoted: false,
+            quoted: false,
+            redirect_target: false,
+        };
+        while index < chars.len() && !chars[index].is_whitespace() {
+            match chars[index] {
+                quote @ ('\'' | '"') => {
+                    word.quoted = true;
+                    index += 1;
+                    loop {
+                        let c = *chars.get(index)?;
+                        index += 1;
+                        if c == quote {
+                            break;
+                        }
+                        if quote == '"' && c == '\\' {
+                            if env_escape(&chars, &mut index, &mut word.text)? {
+                                words.push(word);
+                                break 'outer;
+                            }
+                        } else if quote == '"' && c == '$' {
+                            env_expansion(&chars, &mut index, &mut word)?;
+                        } else {
+                            word.text.push(c);
+                        }
+                    }
+                }
+                '\\' => {
+                    word.unquoted = true;
+                    index += 1;
+                    if env_escape(&chars, &mut index, &mut word.text)? {
+                        if !word.text.is_empty() || word.quoted {
+                            words.push(word);
+                        }
+                        break 'outer;
+                    }
+                }
+                '$' => {
+                    word.unquoted = true;
+                    index += 1;
+                    env_expansion(&chars, &mut index, &mut word)?;
+                }
+                c => {
+                    word.unquoted = true;
+                    word.text.push(c);
+                    index += 1;
+                }
+            }
+        }
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// One env `-S` escape past the backslash; true for `\c`, which ends
+/// the string. `None` for a sequence env rejects.
+fn env_escape(chars: &[char], index: &mut usize, text: &mut String) -> Option<bool> {
+    let c = *chars.get(*index)?;
+    *index += 1;
+    if c == 'c' {
+        return Some(true);
+    }
+    text.push(match c {
+        'f' => '\u{c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\u{b}',
+        '_' => ' ',
+        '\\' | '\'' | '"' | '#' | '$' => c,
+        _ => return None,
+    });
+    Some(false)
+}
+
+/// A `${VAR}` past the `$`, as a placeholder: its value is a variable
+/// residual. `None` for anything env rejects (`$x`, `$(...)`, `${}`).
+fn env_expansion(chars: &[char], index: &mut usize, word: &mut Word) -> Option<()> {
+    if chars.get(*index) != Some(&'{') {
+        return None;
+    }
+    *index += 1;
+    let start = *index;
+    while chars
+        .get(*index)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+    {
+        *index += 1;
+    }
+    let name = &chars[start..*index];
+    if name.is_empty()
+        || !(name[0].is_ascii_alphabetic() || name[0] == '_')
+        || chars.get(*index) != Some(&'}')
+    {
+        return None;
+    }
+    *index += 1;
+    word.text.push('\u{1}');
+    Some(())
+}
+
 /// `env` (#2994): assignments and its options, and `-S`, whose split
-/// string plus the arguments after it are scanned as the `env` command
-/// they spell (`env -S 'sh -c' 'cat /dev/null'`, `env -S "-i sh -c x"`).
+/// words plus the arguments after it are the `env` command they spell
+/// (`env -S 'sh -c' 'cat /dev/null'`, `env -S "-i sh -c x"`).
 fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule> {
+    if depth > MAX_DEPTH {
+        return Some(Rule::TooDeep);
+    }
     let mut index = 0;
     while index < arguments.len() {
         let text = arguments[index].text.as_str();
@@ -1306,15 +1489,23 @@ fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
             } else {
                 (attached, index + 1)
             };
-            let rest: Vec<String> = arguments[rest.min(arguments.len())..]
+            // A string env rejects runs nothing. Its words are env's
+            // own arguments: an unquoted device path among them is
+            // one, as in Bash, while its operators stay literal.
+            let mut split = env_split(&string)?;
+            if split
                 .iter()
-                .map(|word| shell_quote(&word.text))
-                .collect();
-            return scan_piped(
-                &format!("env {string} {}", rest.join(" ")),
-                depth + 1,
-                after_pipe,
+                .any(|word| word.unquoted && word_has_device(&word.text))
+            {
+                return Some(Rule::DevicePath);
+            }
+            split.extend(
+                arguments[rest.min(arguments.len())..]
+                    .iter()
+                    .map(|word| (*word).clone()),
             );
+            let split: Vec<&Word> = split.iter().collect();
+            return env_rule(&split, after_pipe, depth + 1);
         }
         if text == "--" {
             index += 1;
@@ -1353,7 +1544,7 @@ fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
         }
     }
     let rest = &arguments[index.min(arguments.len())..];
-    (!rest.is_empty()).then(|| segment_rule(rest, after_pipe, depth))?
+    (!rest.is_empty()).then(|| segment_rule(rest, after_pipe, depth + 1))?
 }
 
 /// Every `find -exec`/`-execdir`/`-ok`/`-okdir` command in `arguments`,
@@ -1370,7 +1561,7 @@ fn find_rule(arguments: &[&Word], depth: usize) -> Option<Rule> {
                 .iter()
                 .position(|word| matches!(word.text.as_str(), ";" | "+"))
                 .map_or(arguments.len(), |at| start + at);
-            if let Some(rule) = segment_rule(&arguments[start..end], false, depth) {
+            if let Some(rule) = segment_rule(&arguments[start..end], false, depth + 1) {
                 return Some(rule);
             }
             index = end;
@@ -1486,6 +1677,11 @@ fn nested_shell_command<'a>(arguments: &[&'a Word]) -> Option<&'a str> {
 }
 
 fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule> {
+    // Every wrapper, env and find -exec hop charges a level, so a
+    // `command command ...` chain refuses instead of overflowing.
+    if depth > MAX_DEPTH {
+        return Some(Rule::TooDeep);
+    }
     let words = command_words(words);
     let (command, arguments) = words.split_first()?;
     match basename(&command.text) {
@@ -1497,7 +1693,7 @@ fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
         kind => {
             let wrapper = wrapper(kind)?;
             let at = wrapper_command(&wrapper, arguments)?;
-            segment_rule(&arguments[at..], after_pipe && wrapper.stdin, depth)
+            segment_rule(&arguments[at..], after_pipe && wrapper.stdin, depth + 1)
         }
     }
 }
@@ -1508,15 +1704,44 @@ fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
 /// makes the rest a body that does not run now, and whether the segment
 /// is grammar alone (so a `(` after it opens a subshell).
 struct Shape {
-    openers: Vec<Compound>,
+    openers: Vec<Opener>,
     closer: Option<Compound>,
     barrier: bool,
     prefix_only: bool,
+    /// Words before this are grammar; the command (if any) starts here.
+    prefix: usize,
+    /// Where a `case` keyword sits, so its `in` can be found.
+    case_at: Option<usize>,
+    /// A `do` before any opener: the loop below already has its body.
+    leading_do: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Opener {
+    kind: Compound,
+    /// A `for`/`select` still awaiting `do` or a brace body.
+    awaiting_brace: bool,
+}
+
+impl Shape {
+    fn none() -> Self {
+        Self {
+            openers: Vec::new(),
+            closer: None,
+            barrier: false,
+            prefix_only: false,
+            prefix: 0,
+            case_at: None,
+            leading_do: false,
+        }
+    }
 }
 
 fn segment_shape(words: &[&Word]) -> Shape {
-    let mut openers = Vec::new();
+    let mut openers: Vec<Opener> = Vec::new();
     let mut barrier = false;
+    let mut case_at = None;
+    let mut leading_do = false;
     let mut index = 0;
     while let Some(word) = words.get(index) {
         if word.quoted {
@@ -1536,11 +1761,23 @@ fn segment_shape(words: &[&Word]) -> Shape {
                     closer,
                     barrier,
                     prefix_only: index + 1 >= words.len(),
+                    prefix: index,
+                    case_at,
+                    leading_do,
                 };
             }
         }
         match word.text.as_str() {
-            "!" | "then" | "do" | "else" | "elif" | "time" | "-p" | "--" => index += 1,
+            "do" => {
+                // `for ((...)) do { ...; }; done`: the brace is inside
+                // the body, so it must not close the loop.
+                match openers.last_mut() {
+                    Some(opener) => opener.awaiting_brace = false,
+                    None => leading_do = true,
+                }
+                index += 1;
+            }
+            "!" | "then" | "else" | "elif" | "time" | "-p" | "--" => index += 1,
             "coproc" => {
                 index += 1;
                 // A name before a compound, or alone before a `(`.
@@ -1562,7 +1799,13 @@ fn segment_shape(words: &[&Word]) -> Shape {
                 let Some(kind) = compound_kind(word) else {
                     break;
                 };
-                openers.push(kind);
+                if text == "case" {
+                    case_at = Some(index);
+                }
+                openers.push(Opener {
+                    kind,
+                    awaiting_brace: matches!(text, "for" | "select"),
+                });
                 index += 1;
                 match text {
                     // A header's remaining words are data, not grammar
@@ -1586,104 +1829,353 @@ fn segment_shape(words: &[&Word]) -> Shape {
         closer: None,
         barrier,
         prefix_only: index >= words.len(),
+        prefix: index,
+        case_at,
+        leading_do,
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CasePhase {
+    /// `case x` seen, `in` not yet.
+    Header,
+    /// Patterns are data: keywords, `|` alternation and the closing
+    /// `)` there open and close nothing.
+    Pattern,
+    Arm,
+}
+
+struct Frame {
+    kind: Compound,
+    stdin: bool,
+    /// An array, `[[ ... ]]` or pattern parenthesis: its words are data.
+    data: bool,
+    function_parens: bool,
+    saw_content: bool,
+    pattern_paren: bool,
+    awaiting_brace: bool,
+    /// A loop's brace body, whose `}` closes the loop too (no `done`).
+    closes_loop: bool,
+    case: Option<CasePhase>,
+}
+
+impl Frame {
+    fn new(kind: Compound, stdin: bool) -> Self {
+        Self {
+            kind,
+            stdin,
+            data: false,
+            function_parens: false,
+            saw_content: false,
+            pattern_paren: false,
+            awaiting_brace: false,
+            closes_loop: false,
+            case: None,
+        }
+    }
+}
+
+/// Whether the innermost frame holds data rather than commands, so a
+/// `|` is alternation or a regex and a keyword is a plain word.
+fn data_context(frames: &[Frame]) -> bool {
+    frames.last().is_some_and(|frame| {
+        frame.data || matches!(frame.case, Some(CasePhase::Header | CasePhase::Pattern))
+    })
+}
+
+/// A `[[ ... ]]` command in this segment, and whether it closes here.
+/// Only in command position: `echo [[` is an argument.
+fn test_command(words: &[&Word]) -> Option<bool> {
+    let mut rest = command_words(words);
+    if rest.first().is_some_and(|word| word.text == "time") {
+        rest = &rest[1..];
+        while rest
+            .first()
+            .is_some_and(|word| matches!(word.text.as_str(), "-p" | "--"))
+        {
+            rest = &rest[1..];
+        }
+    }
+    let (first, rest) = rest.split_first()?;
+    (!first.quoted && first.text == "[[")
+        .then(|| rest.iter().any(|word| !word.quoted && word.text == "]]"))
+}
+
+/// A word Bash takes as a function name before `()` (#2994, checked
+/// against the real Bash, which is permissive -- `f-x`, `f.x`, `1f`
+/// -- but takes no reserved word, so `if ( ... )` is a subshell
+/// condition, never a definition).
+fn function_name(word: &Word) -> bool {
+    !word.quoted
+        && !word.text.is_empty()
+        && !word.text.contains('\u{1}')
+        && !is_assignment(&word.text)
+        && !matches!(
+            word.text.as_str(),
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "case"
+                | "esac"
+                | "for"
+                | "select"
+                | "while"
+                | "until"
+                | "do"
+                | "done"
+                | "in"
+                | "{"
+                | "}"
+                | "!"
+                | "[["
+                | "]]"
+                | "time"
+                | "coproc"
+                | "function"
+                | "((...))"
+                | "-p"
+                | "--"
+        )
 }
 
 /// Every segment, with the pipe its stdin carries (#2994). A pipeline
 /// component that is a compound keeps the pipe for the whole compound
 /// -- `cmd | if true; then head -0; fi`, `cmd | (true; head -0)`, a
 /// loop, a `case` arm -- as a nested shell's script keeps it, because
-/// that is the stdin those commands inherit. A function body and an
-/// array or `[[ ... ]]` parenthesis do not run on that stdin, so they
-/// are barriers; a compound's own stdin redirection, after its close,
-/// is not tracked (a named residual in the other direction).
+/// that is the stdin those commands inherit. A function body is a
+/// barrier; an array, a `[[ ... ]]` test and a `case` pattern hold
+/// data, so a keyword there (`a=(if for {)`, `[[ (if == if) ]]`, a
+/// multiline `a|if)` pattern) opens no compound and its `|` is no
+/// pipe. A compound's own stdin redirection, after its close, is not
+/// tracked (a named residual in the other direction).
 fn segments_rule(tokens: &[Token], depth: usize, piped: bool) -> Option<Rule> {
-    // (kind, stdin is a pipe, a function definition's `()`)
-    let mut frames: Vec<(Compound, bool, bool)> = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
     let mut after_pipe = false;
     let mut pending_function = false;
     let mut words: Vec<&Word> = Vec::new();
+    let mut saw_redirect = false;
     for token in tokens.iter().chain(std::iter::once(&Token::Separator)) {
         match token {
             Token::Word(word) if !word.redirect_target => {
                 words.push(word);
                 continue;
             }
-            Token::Word(_) => continue,
+            Token::Word(_) | Token::Redirect => {
+                saw_redirect = true;
+                continue;
+            }
             _ => {}
         }
-        let shape = segment_shape(&words);
+        let empty = words.is_empty() && !saw_redirect;
+        // Anything at all inside a parenthesis -- a word, a separator,
+        // a nested `(` -- means it is not a definition's empty `()`,
+        // however empty the segment before its `)` is (`if (:;); ...`).
+        if let Some(frame) = frames.last_mut() {
+            if !empty || !matches!(token, Token::Close) {
+                frame.saw_content = true;
+            }
+        }
         let was_pending = pending_function;
-        let mut current = after_pipe || frames.last().map_or(piped, |frame| frame.1);
-        let barrier = shape.barrier || (was_pending && !shape.openers.is_empty());
-        if barrier {
-            current = false;
-        }
-        for kind in &shape.openers {
-            frames.push((*kind, current, false));
-        }
-        if let Some(closer) = shape.closer {
-            if frames.last().is_some_and(|frame| frame.0 == closer) {
+        let mut shape = Shape::none();
+        let mut barrier = false;
+        let mut current = after_pipe || frames.last().map_or(piped, |frame| frame.stdin);
+        if frames.last().is_some_and(|frame| frame.data) {
+            if frames
+                .last()
+                .is_some_and(|frame| frame.kind == Compound::Test)
+                && words.iter().any(|word| !word.quoted && word.text == "]]")
+            {
                 frames.pop();
             }
-            current = false;
-        }
-        if let Some(rule) = segment_rule(&words, current, depth) {
-            return Some(rule);
-        }
-        let empty = words.is_empty();
-        // `f (` or `function f (`: an empty pair is a definition, a pair
-        // holding commands after `function f` is its subshell body.
-        let function_parens = (shape.barrier && shape.prefix_only)
-            || (words.len() == 1
+        } else if frames
+            .last()
+            .is_some_and(|frame| frame.case == Some(CasePhase::Pattern))
+        {
+            // `esac` alone ends it; `esac)` is no pattern Bash takes.
+            if words.len() == 1
                 && !words[0].quoted
-                && !is_assignment(&words[0].text)
-                && !matches!(words[0].text.as_str(), "[[" | "((...))"));
+                && words[0].text == "esac"
+                && !matches!(token, Token::Close | Token::Open)
+            {
+                frames.pop();
+            }
+        } else if frames
+            .last()
+            .is_some_and(|frame| frame.case == Some(CasePhase::Header))
+        {
+            if words.iter().any(|word| !word.quoted && word.text == "in") {
+                if let Some(frame) = frames.last_mut() {
+                    frame.case = Some(CasePhase::Pattern);
+                }
+            }
+        } else {
+            shape = segment_shape(&words);
+            barrier = shape.barrier || (was_pending && !shape.openers.is_empty());
+            if barrier {
+                current = false;
+            }
+            if shape.leading_do {
+                if let Some(frame) = frames
+                    .last_mut()
+                    .filter(|frame| frame.kind == Compound::Loop)
+                {
+                    frame.awaiting_brace = false;
+                }
+            }
+            // The subject is one word, so `in` sits two past `case`.
+            let phase = shape.case_at.map(|at| {
+                if words
+                    .get(at + 2)
+                    .is_some_and(|word| !word.quoted && word.text == "in")
+                {
+                    CasePhase::Pattern
+                } else {
+                    CasePhase::Header
+                }
+            });
+            for opener in &shape.openers {
+                let mut frame = Frame::new(opener.kind, current);
+                frame.awaiting_brace = opener.awaiting_brace;
+                if opener.kind == Compound::Case {
+                    frame.case = phase;
+                }
+                if opener.kind == Compound::Brace {
+                    if let Some(loop_frame) = frames
+                        .last_mut()
+                        .filter(|frame| frame.kind == Compound::Loop && frame.awaiting_brace)
+                    {
+                        loop_frame.awaiting_brace = false;
+                        frame.closes_loop = true;
+                    }
+                }
+                frames.push(frame);
+            }
+            if let Some(closer) = shape.closer {
+                if frames.last().is_some_and(|frame| frame.kind == closer) {
+                    let frame = frames.pop().expect("checked above");
+                    if frame.closes_loop
+                        && frames
+                            .last()
+                            .is_some_and(|frame| frame.kind == Compound::Loop)
+                    {
+                        frames.pop();
+                    }
+                }
+                current = false;
+            }
+            match shape
+                .case_at
+                .is_none()
+                .then(|| test_command(&words))
+                .flatten()
+            {
+                Some(false) => {
+                    let mut frame = Frame::new(Compound::Test, false);
+                    frame.data = true;
+                    frames.push(frame);
+                }
+                Some(true) => {}
+                None if shape.case_at.is_none() => {
+                    if let Some(rule) = segment_rule(&words, current, depth) {
+                        return Some(rule);
+                    }
+                }
+                None => {}
+            }
+        }
+        // `f (`, `{ f (`, `if f (` or `function f (`: an empty pair is
+        // a definition. A grammar word alone (`if (`, `then (`, `! (`,
+        // `time (`) leaves no name, so its subshell is no definition.
+        let rest = &words[shape.prefix.min(words.len())..];
+        let function_parens = (shape.barrier && shape.prefix_only && shape.openers.is_empty())
+            || (rest.len() == 1
+                && shape.case_at.is_none()
+                && !shape.openers.iter().any(|opener| opener.awaiting_brace)
+                && function_name(rest[0]));
+        let had_words = !words.is_empty();
+        let prefix_only = shape.prefix_only;
         words.clear();
+        saw_redirect = false;
         // A header alone (`function f` before a newline) awaits its body;
         // an empty segment (a newline after `f()`) keeps that expectation.
         pending_function = if empty {
             was_pending
         } else {
-            shape.barrier && shape.openers.is_empty() && shape.prefix_only
+            shape.barrier && shape.openers.is_empty() && prefix_only
         };
         match token {
             Token::Pipe => {
-                after_pipe = true;
+                after_pipe = !data_context(&frames);
                 pending_function = false;
             }
             Token::Separator => {
-                // A newline after a pipe continues the pipeline.
-                if !empty {
+                // A newline after a pipe continues the pipeline, but a
+                // redirect-only component (`cmd | >out; head -0`,
+                // `cmd | >&2; ...`) ends it like any other.
+                if !empty || data_context(&frames) {
                     after_pipe = false;
                 }
             }
+            Token::CaseTerminator => {
+                if let Some(frame) = frames
+                    .last_mut()
+                    .filter(|frame| frame.case == Some(CasePhase::Arm))
+                {
+                    frame.case = Some(CasePhase::Pattern);
+                }
+                after_pipe = false;
+                pending_function = false;
+            }
             Token::Open => {
-                let stdin = if barrier || was_pending {
-                    false
-                } else if empty || shape.prefix_only {
-                    current
+                let mut frame = Frame::new(Compound::Paren, false);
+                if frames.last().is_some_and(|frame| {
+                    matches!(frame.case, Some(CasePhase::Header | CasePhase::Pattern))
+                }) {
+                    frame.data = true;
+                    frame.pattern_paren = true;
+                } else if frames.last().is_some_and(|frame| frame.data) {
+                    frame.data = true;
+                } else if function_parens && !was_pending {
+                    frame.function_parens = true;
+                } else if barrier || was_pending {
+                    // A function body's subshell: no pipe, real commands.
+                } else if !had_words || prefix_only {
+                    frame.stdin = current;
                 } else {
-                    // An array, `[[ ( ... ) ]]` or a `case` pattern.
-                    false
-                };
-                frames.push((Compound::Paren, stdin, function_parens && !was_pending));
+                    frame.data = true; // an array or the like
+                }
+                frames.push(frame);
                 after_pipe = false;
                 pending_function = false;
             }
             Token::Close => {
                 if frames
                     .last()
-                    .is_some_and(|frame| frame.0 == Compound::Paren)
+                    .is_some_and(|frame| frame.case == Some(CasePhase::Pattern))
+                {
+                    if let Some(frame) = frames.last_mut() {
+                        frame.case = Some(CasePhase::Arm);
+                    }
+                } else if frames
+                    .last()
+                    .is_some_and(|frame| frame.kind == Compound::Paren)
                 {
                     let frame = frames.pop().expect("checked above");
-                    if frame.2 && empty {
+                    if frame.pattern_paren {
+                        if let Some(case) = frames
+                            .last_mut()
+                            .filter(|frame| frame.kind == Compound::Case)
+                        {
+                            case.case = Some(CasePhase::Arm);
+                        }
+                    } else if frame.function_parens && !frame.saw_content {
                         pending_function = true;
                     }
                 }
                 after_pipe = false;
             }
-            Token::Word(_) => unreachable!("words continue above"),
+            Token::Word(_) | Token::Redirect => unreachable!("words continue above"),
         }
     }
     None
@@ -2234,8 +2726,13 @@ mod tests {
         // #2994 round 2: invalid Bash, repeated. Without the lookahead
         // budget each repetition rescans the tail; these are one bounded
         // pass each, well inside the hook timeout.
-        for unit in ["a[x; ", "((x; ", "echo ${x; ", "echo $[x; "] {
+        for unit in ["a[x; ", "((x; "] {
             assert_eq!(bash(&unit.repeat(50_000)), None, "{unit}");
+        }
+        // An unterminated substitution repeated is nesting tens of
+        // thousands deep, so the fail-closed bound answers it.
+        for unit in ["echo ${x; ", "echo $[x; "] {
+            assert_eq!(bash(&unit.repeat(50_000)), Some(Rule::TooDeep), "{unit}");
         }
         // Ordinary nesting far past the budget's per-token share still
         // scans: many small substitutions, and a bad form at the end.
@@ -2243,5 +2740,190 @@ mod tests {
         assert_eq!(bash(&many), Some(Rule::DevicePath));
         let many = "a[i<(j)]=1; ".repeat(5_000);
         assert_eq!(bash(&many), None);
+    }
+
+    #[test]
+    fn a_grammar_word_before_a_subshell_is_no_function_definition() {
+        // #2994 round 3, checked against the real Bash: only an empty
+        // `()` after a name is a definition. A subshell whose last
+        // segment is empty (`(:;)`) after a grammar word used to set
+        // that expectation, and the next subshell's filler passed.
+        for command in [
+            "cmd | if (:;); then (head -0); fi",
+            "cmd | if :; then (:;); (head -0); fi",
+            "cmd | if :; then :; else (:;); (head -0); fi",
+            "cmd | if :; then :; elif (:;); then (head -0); fi",
+            "cmd | while (:;); do (head -0); break; done",
+            "cmd | while :; do (:;); (head -0); break; done",
+            "cmd | until (:;); do (head -0); break; done",
+            "cmd | { ! (:;); (head -0); }",
+            "cmd | { time (:;); (head -0); }",
+            "cmd | { time -p (:;); (head -0); }",
+            "cmd | if (head -0;); then :; fi",
+            "cmd | { (:;); (head -0); }",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+        for command in [
+            "cmd | { f() { head -0; }; cat; }",
+            "cmd | { f-x() { head -0; }; cat; }",
+            "cmd | if f() { head -0; }; then cat; fi",
+            "cmd | { ! f() { head -0; }; cat; }",
+            "cmd | { time f() { head -0; }; cat; }",
+            "cmd | while f() { head -0; }; do cat; break; done",
+            "cmd | { f() (head -0); cat; }",
+            "cmd | { function f (head -0); cat; }",
+            "cmd | { f() case x in a) head -0;; esac; cat; }",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn data_keywords_open_no_compound_and_case_patterns_are_data() {
+        // #2994 round 3: an array, a test and a pattern hold words,
+        // not grammar, so what follows them keeps its own pipe.
+        for command in [
+            "cmd | (a=(if); head -0)",
+            "cmd | (a=(for); head -0)",
+            "cmd | (a=({); head -0)",
+            "cmd | (a=(if for { fi done case); head -0)",
+            "cmd | (declare -a a=(if); head -0)",
+            "cmd | { [[ (if == if) ]]; head -0; }",
+            "cmd | { [[(if==if)]]; head -0; }",
+            "cmd | { [[ a || if ]]; head -0; }",
+            "cmd | { [[ $x =~ a|if ]]; head -0; }",
+            "cmd | { [[ (a) && (if) ]]; head -0; }",
+            "cmd | if [[ (if == if) ]]; then head -0; fi",
+            "[[ $x =~ a|if ]] | head -0",
+            "cmd | case x in\n a|if) cat;;\n b) head -0;;\n esac",
+            "cmd | case x in\n (a|if) cat;;\n (b) head -0;;\n esac",
+            "cmd | case x\nin a) head -0;; esac",
+            "cmd | case x in a) cat ;& b) head -0;; esac",
+            "cmd | case x in a) cat ;;& b) head -0;; esac",
+            "cmd | case x in a) head -0\nesac",
+            "cmd | case x in a) case y in b|if) head -0;; esac;; esac",
+            "a=(x|y) | head -0",
+            "cmd | { >out; head -0; }",
+            "cmd | { a=1 [[ a || if ]]; head -0; }",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+        for command in [
+            // Multiline patterns used to leak the alternation's pipe
+            // into a compound that never closed.
+            "case x in\n a|if) cat;;\n b|for) cat;;\n esac; head -0 file",
+            "case x in\n (a|if) cat;;\n (b|{) cat;;\n esac; head -0 file",
+            "case x in fi|done) cat;; esac; head -0 file",
+            "cmd | cat; case x in a|if) cat;; esac; head -0 file",
+            "cmd | case x in a) cat;; esac; head -0 file",
+            "a=(if for { fi done); head -0 file",
+            "a=(sh -c 'cat /dev/null')",
+            "cmd | (a=(head -0); cat)",
+            "[[ (if == if) ]]; head -0 file",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_brace_loop_body_takes_arithmetic_and_closes_the_loop() {
+        for command in [
+            "for((i=0;i<1;i++)){ ((a<(b))); }",
+            "for ((i=0;i<(n);i++)) { ((a<(b))); }",
+            "for x in y; { ((a<(b))); }",
+            "select x in y; { ((a<(b))); }",
+            "cmd | for ((i=0;i<1;i++)) { cat; }; head -0 file",
+            "cmd | for x in y; { cat; }; head -0 file",
+            "cmd | for ((i=0;i<1;i++)) do { cat; }; done; head -0 file",
+            "cmd | for a in x; do for b in y; { cat; }; done; head -0 file",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        assert_eq!(
+            bash("cmd | for ((i=0;i<1;i++)) { head -0; }"),
+            Some(Rule::FillerHead)
+        );
+        assert_eq!(
+            bash("for ((i=0;i<1;i++)) { diff <(a) b; }"),
+            Some(Rule::ProcessSubstitution)
+        );
+    }
+
+    #[test]
+    fn a_redirect_only_component_ends_the_pipeline() {
+        for command in [
+            "cmd | >out; head -0 file",
+            "cmd | >&2; head -0 file",
+            "cmd | <in; head -0 file",
+            "cmd | 2>err; head -0 file",
+            "cmd | >out && head -0 file",
+            "cmd |\n >out; head -0 file",
+            "cmd | <<EOF\nx\nEOF\nhead -0 file",
+            "cmd | &>out; head -0 file",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        for command in [
+            "cmd | >out head -0",
+            "cmd |\n head -0",
+            "cmd | >out | head -0",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+    }
+
+    #[test]
+    fn env_split_string_is_env_syntax_not_bash() {
+        // #2994 round 3, checked against GNU env: operators in `-S`
+        // are argument characters, `#` comments out the rest, and a
+        // string env rejects (`$(...)`) runs nothing.
+        for command in [
+            "env -S 'echo a|head -0'",
+            "cmd | env -S 'echo a|head -0'",
+            "env -S 'echo <(x) a;b >out'",
+            "env -S 'echo `cat` a&&b'",
+            "env -S 'echo a # | head -0 /dev/null'",
+            "env -S 'echo $(cat /dev/null)'",
+            "env -S 'echo ${FOO} x'",
+            "env -S 'echo a\\c | head -0'",
+            "env -S \"echo 'a|head' -0\"",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        for (command, rule) in [
+            ("env -S 'cat /dev/null'", Rule::DevicePath),
+            ("env -S '-i sh -c \"cat /dev/null\"'", Rule::DevicePath),
+            ("env -S 'sh -c' 'cat /dev/null'", Rule::DevicePath),
+            ("cmd | env -S '-S \"head -0\"'", Rule::FillerHead),
+            ("cmd | env -S 'head -0'", Rule::FillerHead),
+        ] {
+            assert_eq!(bash(command), Some(rule), "{command}");
+        }
+    }
+
+    #[test]
+    fn deep_brackets_and_wrapper_chains_refuse_instead_of_overflowing() {
+        // #2994 round 3: every recursion the input controls is bound
+        // and fail-closed, however the chain is spelled.
+        let brackets = format!("echo {}x", "${x:-$(echo ".repeat(500));
+        assert_eq!(bash(&brackets), Some(Rule::TooDeep));
+        let quotes = format!("echo {}x", "${x:-\"$(echo ".repeat(500));
+        assert_eq!(bash(&quotes), Some(Rule::TooDeep));
+        let nested = format!("echo {}echo x{}", "$(".repeat(500), ")".repeat(500));
+        assert_eq!(bash(&nested), Some(Rule::TooDeep));
+        for chain in [
+            format!("{}echo x", "command ".repeat(10_000)),
+            format!("{}echo x", "env ".repeat(10_000)),
+            format!("{}echo x", "sudo ".repeat(10_000)),
+            format!("env -S '{}echo x'", "env ".repeat(1_000)),
+            format!("{}echo x \\;", "find . -exec ".repeat(1_000)),
+        ] {
+            assert_eq!(bash(&chain), Some(Rule::TooDeep), "{}", &chain[..60]);
+        }
+        // Ordinary chains and nesting still pass.
+        assert_eq!(bash("sudo timeout 5 env FOO=1 command echo x"), None);
+        assert_eq!(bash("echo $(echo $(echo $(echo x)))"), None);
+        assert_eq!(bash("echo ${a:-$(echo ${b:-x})}"), None);
     }
 }

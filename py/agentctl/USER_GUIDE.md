@@ -4321,7 +4321,8 @@ and escaped text, comments, heredoc bodies, grep patterns and arithmetic
 substitution, a double-quoted `$(...)` and a nested `bash` or `sh -c` are
 scanned, behind shell grammar and the common wrappers (`env` including
 `-S`, `time`, `timeout`, `xargs`, `find -exec`, `sudo`, `nohup`,
-`setsid`, `stdbuf`, `nice`). A refusal names the
+`setsid`, `stdbuf`, `nice`); a command nested too deeply to inspect
+is refused rather than passed. A refusal names the
 rule, the remedy (stderr to an absolute file in the lane's own folder) and
 the lane coordinator to report a false positive to; it never echoes the
 command. The operator's settings are read from the current profile at

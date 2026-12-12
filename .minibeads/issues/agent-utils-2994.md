@@ -64,8 +64,14 @@ The hook refuses:
   wrappers, a `{fd}>err.log` prefix, and the whole compound
   (`cmd | if true; then head -0; fi`, a subshell, loop or `case` arm),
   while a function body, array or `xargs` (which eats the pipe) is no
-  filler. Repeated unterminated text is bounded by a lookahead budget,
-  so invalid Bash cannot make the scan quadratic against the timeout;
+  filler (an array, a `[[ ... ]]` test and a `case` pattern hold data,
+  so a keyword or an alternation `|` there opens nothing; a
+  redirect-only component ends a pipeline; only an empty `()` after a
+  name is a definition). Repeated unterminated text is bounded by a
+  lookahead budget, so invalid Bash cannot make the scan quadratic
+  against the timeout, and nesting, bracket lookahead and wrapper
+  chains refuse past their bound rather than overflowing or passing
+  uninspected;
 - Read, Write and Edit whose `file_path` is lexically under `/dev/`
   after normalising `.`, `..` and repeated separators, resolving a
   relative path against the hook input's cwd (no cwd blocks).
@@ -85,7 +91,8 @@ closing parens as Bash resolves it, so `$((cat /dev/null); echo x)`
 is a subshell and `$((a<(b)))` arithmetic), backticks, a
 double-quoted `$(...)` and a nested `bash` or `sh -c` are scanned
 recursively, behind `if`/`elif`/`while`/`until`/`time -p` and the
-common wrappers (`env` including `-S`, `command`, `exec`, `timeout`,
+common wrappers (`env` including `-S`, split by env's own syntax so
+its literal operators pass, `command`, `exec`, `timeout`,
 `xargs`, `find -exec`, `sudo`, `nohup`, `setsid`, `stdbuf`, `nice`). A refusal names the rule and the remedy — stderr to an
 absolute file in the lane's own folder — and the lane coordinator by
 name, from the recorded manager or designated coordinator, for a
@@ -103,7 +110,7 @@ another wrapper (`ssh`, `su`/`runuser`/`doas`, `flock -c`, `watch`,
 does not know), a filler inside a command substitution on a pipe,
 symlinks (file paths are normalised lexically, never resolved),
 dynamically built words, a heredoc inside a command substitution,
-nesting past the scan depth, tools other than Bash/Read/Write/Edit,
+tools other than Bash/Read/Write/Edit,
 and byte-count filler such as `| head -c 0`. A compound's own stdin
 redirection after its close is not tracked, so `cmd | (head -0) <file`
 still refuses.
