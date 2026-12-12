@@ -5407,18 +5407,18 @@ pub(crate) enum CoordinatorStopError {
     Agent(AgentError),
 }
 
-/// #721/#3000: the designated-coordinator guard every Rust stop surface
-/// runs -- `agentctl stop` and the legacy `herdr-agent stop` alike, so the
-/// legacy CLI cannot stop (kept slot or not) a coordinator the main CLI
-/// refuses. Stopping the designated coordinator without a handover strands
-/// every agent-teams declaration delivering through this registry; refuse
-/// unless the designation moves first. Retiring a dead record (the
-/// --retire-dead-* and --recover-legacy-adoption paths, `dead_path`) or a
-/// coordinator whose harness is positively gone loses nothing more, so
-/// those go ahead with a warning, as does an explicit force. The name is
-/// judged through a rename alias, so an old name cannot slip past the
-/// designation that followed the agent. Answers whether the designation
-/// was handed over.
+// #721/#3000: the designated-coordinator guard every Rust stop surface
+// runs -- `agentctl stop` and the legacy `herdr-agent stop` alike, so the
+// legacy CLI cannot stop (kept slot or not) a coordinator the main CLI
+// refuses. Stopping the designated coordinator without a handover strands
+// every agent-teams declaration delivering through this registry; refuse
+// unless the designation moves first. Retiring a dead record (the
+// --retire-dead-* and --recover-legacy-adoption paths, `dead_path`) or a
+// coordinator whose harness is positively gone loses nothing more, so
+// those go ahead with a warning, as does an explicit force. The name is
+// judged through a rename alias, so an old name cannot slip past the
+// designation that followed the agent. Answers whether the designation
+// was handed over.
 pub(crate) fn guard_designated_coordinator_stop<A: crate::subagents::ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     name: &str,

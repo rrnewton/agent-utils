@@ -613,12 +613,12 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
     Ok(0)
 }
 
-/// The legacy stop, behind the same designated-coordinator guard as
-/// `agentctl stop` (#721/#3000): this CLI used to call the manager
-/// directly, so a live designated coordinator -- kept slot or not --
-/// could be stopped here with no handover, stranding team delivery the
-/// main CLI protects. Handover, force, and the dead-record paths mean
-/// exactly what they mean there.
+// The legacy stop, behind the same designated-coordinator guard as
+// `agentctl stop` (#721/#3000): this CLI used to call the manager
+// directly, so a live designated coordinator -- kept slot or not --
+// could be stopped here with no handover, stranding team delivery the
+// main CLI protects. Handover, force, and the dead-record paths mean
+// exactly what they mean there.
 fn stop_managed<A: crate::subagents::ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     name: &str,
@@ -1067,8 +1067,8 @@ mod tests {
         values.iter().map(OsString::from).collect()
     }
 
-    /// #3000: the legacy stop was the one Rust surface with no
-    /// designated-coordinator guard, kept slot or not.
+    // #3000: the legacy stop was the one Rust surface with no
+    // designated-coordinator guard, kept slot or not.
     #[test]
     fn legacy_stop_refuses_the_live_designated_coordinator() {
         let fixture = crate::subagents::tests::Fixture::new();
@@ -1164,8 +1164,8 @@ mod tests {
             .exists());
     }
 
-    /// A legacy handover moves the designation first and keeps it on the
-    /// new coordinator when the stop then fails.
+    // A legacy handover moves the designation first and keeps it on the
+    // new coordinator when the stop then fails.
     #[test]
     fn legacy_handover_stays_on_the_new_coordinator_after_a_failed_stop() {
         use std::os::unix::fs::DirBuilderExt;
