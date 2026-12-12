@@ -1139,7 +1139,9 @@ JSON rows list each kept directory and its reason under `skipped`.
 
 Beyond the globs, `clean-caches` (and the audit cache census) also finds cargo target directories
 anywhere below a slot root, down to depth 6: a directory holding a `CACHEDIR.TAG` together with a
-`.fingerprint` subdirectory, or a profile subdirectory (`debug`, `release`, ...) holding one. The
+cargo fingerprint, or a profile subdirectory (`debug`, `release`, ...) holding one. A fingerprint
+is the old layout's `.fingerprint` subdirectory or cargo 1.100's
+`build/<package>/<16hex>/fingerprint`; an `out` directory alone never counts. The
 search never follows symlinks and never crosses onto another filesystem, so nested targets such as
 `<slot>/<repo>/target`, `<slot>/temp/<x>/target` and `<slot>/<repo>/temp/cargo-target` are reported
 per path and deleted like glob-selected ones; the configured globs still govern non-cargo caches.

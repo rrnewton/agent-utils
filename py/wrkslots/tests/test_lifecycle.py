@@ -36652,19 +36652,62 @@ def test_clean_caches_lists_proc_once_per_run(
             entry.wait()
 
 
-def cargo_target(path: Path, *, profile_only: bool = False) -> Path:
+def cargo_target(
+    path: Path, *, profile_only: bool = False, new_layout: bool = False
+) -> Path:
     """Make ``path`` a cargo-shaped target directory holding one artifact."""
 
+    fingerprint = (
+        Path("build/tick-hub/0123456789abcdef/fingerprint")
+        if new_layout
+        else Path(".fingerprint")
+    )
     if profile_only:
-        (path / "debug" / ".fingerprint").mkdir(parents=True)
+        (path / "debug" / fingerprint).mkdir(parents=True)
         (path / "debug" / "artifact").write_bytes(b"p" * 1024)
     else:
-        (path / ".fingerprint").mkdir(parents=True)
+        (path / fingerprint).mkdir(parents=True)
         (path / "CACHEDIR.TAG").write_bytes(
             wrkslots._CACHEDIR_TAG_SIGNATURE + b"\n"
         )
         (path / "artifact").write_bytes(b"c" * 1024)
     return path
+
+
+def test_cargo_target_signature_reads_both_layouts_and_no_weaker_shape(
+    tmp_path: Path,
+) -> None:
+    """#3001 cargo-build-dir-layout: a fingerprint in either layout counts;
+    an out/ alone, a malformed hash, and a symlinked layout directory never
+    authorise deleting a cache. The Rust mirrors assert the same shapes."""
+
+    cargo_target(tmp_path / "old", profile_only=True)
+    cargo_target(tmp_path / "new", profile_only=True, new_layout=True)
+    cargo_target(tmp_path / "direct", new_layout=True)
+    (tmp_path / "out-only/debug/build/tick-hub/0123456789abcdef/out").mkdir(
+        parents=True
+    )
+    (tmp_path / "short/debug/build/tick-hub/0123456789abcde/fingerprint").mkdir(
+        parents=True
+    )
+    (tmp_path / "upper/debug/build/tick-hub/0123456789ABCDEF/fingerprint").mkdir(
+        parents=True
+    )
+    (tmp_path / "stray/debug/build").mkdir(parents=True)
+    outside = tmp_path / "outside/0123456789abcdef"
+    (outside / "fingerprint").mkdir(parents=True)
+    (tmp_path / "linked/debug/build/tick-hub").mkdir(parents=True)
+    (tmp_path / "linked/debug/build/tick-hub/0123456789abcdef").symlink_to(
+        outside, target_is_directory=True
+    )
+    (tmp_path / "linked-old/debug").mkdir(parents=True)
+    (tmp_path / "linked-old/debug/.fingerprint").symlink_to(
+        tmp_path / "old/debug/.fingerprint", target_is_directory=True
+    )
+    for name in ("old", "new", "direct"):
+        assert wrkslots._is_cargo_target_dir(tmp_path / name), name
+    for name in ("out-only", "short", "upper", "stray", "linked", "linked-old"):
+        assert not wrkslots._is_cargo_target_dir(tmp_path / name), name
 
 
 def test_clean_caches_finds_nested_cargo_targets(tmp_path: Path) -> None:
@@ -36678,6 +36721,9 @@ def test_clean_caches_finds_nested_cargo_targets(tmp_path: Path) -> None:
     in_checkout = cargo_target(tree / "sub" / "target")
     in_temp = cargo_target(slot_root / "temp" / "x" / "target", profile_only=True)
     in_repo_temp = cargo_target(tree / "temp" / "cargo-target")
+    in_new = cargo_target(
+        slot_root / "temp" / "y" / "target", profile_only=True, new_layout=True
+    )
     outside = cargo_target(tmp_path / "outside-target")
     (slot_root / "linked").symlink_to(outside, target_is_directory=True)
     deep = cargo_target(slot_root / "a" / "b" / "c" / "d" / "e" / "f" / "g" / "target")
@@ -36691,6 +36737,7 @@ def test_clean_caches_finds_nested_cargo_targets(tmp_path: Path) -> None:
     assert str(in_checkout) in paths
     assert str(in_temp) in paths
     assert str(in_repo_temp) in paths
+    assert str(in_new) in paths
     assert str(outside) not in paths
     assert str(deep) not in paths
     assert row["cache_bytes"] >= 3072
@@ -36701,6 +36748,7 @@ def test_clean_caches_finds_nested_cargo_targets(tmp_path: Path) -> None:
     assert not in_checkout.exists()
     assert not in_temp.exists()
     assert not in_repo_temp.exists()
+    assert not in_new.exists()
     assert outside.is_dir()
     assert deep.is_dir()
 

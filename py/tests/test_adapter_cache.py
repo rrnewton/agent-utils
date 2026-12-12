@@ -478,3 +478,19 @@ def test_a_cache_failure_falls_back_to_building(
     build = FakeBuild(repo)
     assert _fetch(repo, tmp_path / "cache", build)["b"].is_file()
     assert build.count == 1 and "no key" in adapter_cache.EVENTS[-1]
+
+
+def test_build_script_env_is_learned_in_both_cargo_layouts(tmp_path: Path) -> None:
+    """#3001 cargo-build-dir-layout: rerun-if-env-changed comes from the old
+    build/<pkg>-<hash>/output and cargo 1.100's build/<pkg>/<16hex>/run/stdout;
+    a malformed hash is no unit."""
+    target = tmp_path / "target"
+    for relative, name in [
+        ("release/build/b-0123456789abcdef/output", "OLD_FLAG"),
+        ("release/build/b/0123456789abcdef/run/stdout", "NEW_FLAG"),
+        ("release/build/b/0123/run/stdout", "STRAY_FLAG"),
+    ]:
+        output = target / relative
+        output.parent.mkdir(parents=True)
+        output.write_text(f"cargo::rerun-if-env-changed={name}\n")
+    assert adapter_cache.learn({}, target, tmp_path, []) == ([], ["NEW_FLAG", "OLD_FLAG"])

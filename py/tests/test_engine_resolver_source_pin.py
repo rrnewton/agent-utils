@@ -739,7 +739,12 @@ def test_missing_cache_clean_accepts_absent_untagged_or_tagged_target_root(
 def test_untaggable_target_root_removes_package_artifacts_instead_of_refusing(
     tmp_path: Path,
 ) -> None:
-    """A linked, untagged target root is never tagged, yet a stale package still rebuilds."""
+    """A linked, untagged target root is never tagged, yet a stale package still rebuilds.
+
+    #3001 cargo-build-dir-layout: whichever layout this cargo wrote, stale
+    units of the other layout are planted too, so the removal is judged on
+    both; another package's new-layout unit stays.
+    """
     root = _build_sandbox(tmp_path)
     shared = tmp_path / "shared-target"
     shared.mkdir()
@@ -750,6 +755,15 @@ def test_untaggable_target_root_removes_package_artifacts_instead_of_refusing(
     assert first.stdout == "v1\n"
     assert "without cargo clean" in first.stderr
     assert not (shared / "CACHEDIR.TAG").exists()
+    (release,) = shared.glob("*/release")
+    stale = [
+        release / "build/tick-hub/0123456789abcdef/fingerprint/stale",
+        release / ".fingerprint/tick-hub-0123456789abcdef/stale",
+    ]
+    kept = release / "build/agentctl/0123456789abcdef/fingerprint/kept"
+    for path in [*stale, kept]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("unit\n")
 
     library = root / "rs" / "tick-hub" / "src" / "lib.rs"
     original_stat = library.stat()
@@ -760,6 +774,8 @@ def test_untaggable_target_root_removes_package_artifacts_instead_of_refusing(
     assert changed.stdout == "v2\n"
     assert "without cargo clean" in changed.stderr
     assert not (shared / "CACHEDIR.TAG").exists()
+    assert not any(path.exists() for path in stale)
+    assert kept.is_file()
 
 
 def test_cargo_clean_failure_prints_cargo_reason(tmp_path: Path) -> None:

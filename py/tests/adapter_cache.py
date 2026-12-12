@@ -59,6 +59,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -430,7 +431,13 @@ def learn(
             if not any(text == crate or text.startswith(crate + "/") for crate in crates):
                 extras.add(text)
     env: set[str] = set()
-    for output in target.glob("*/build/*/output"):
+    # A build script's captured output, in either layout (#3001
+    # cargo-build-dir-layout): build/<pkg>-<hash>/output, or cargo 1.100's
+    # build/<pkg>/<16hex>/run/stdout.
+    outputs = [*target.glob("*/build/*/output"),
+               *(path for path in target.glob("*/build/*/*/run/stdout")
+                 if re.fullmatch(r"[0-9a-f]{16}", path.parents[1].name))]
+    for output in outputs:
         try:
             lines = output.read_text(errors="replace").splitlines()
         except OSError:

@@ -68955,21 +68955,57 @@ _CARGO_TARGET_DEPTH = 6
 """How far below a slot root ``clean-caches`` searches for nested cargo targets."""
 
 
+_CARGO_UNIT_HASH = re.compile(r"[0-9a-f]{16}")
+
+
+def _has_cargo_fingerprint(path: Path) -> bool:
+    """Whether ``path`` holds a cargo fingerprint, in either layout.
+
+    The old layout's ``.fingerprint`` subdirectory, or cargo 1.100's
+    ``build/<package>/<16hex>/fingerprint`` (#3001 cargo-build-dir-layout).
+    A fingerprint is required either way: this signature authorises deleting
+    a directory as a cache, so an ``out`` alone, a malformed hash, or a
+    symlinked layout directory never counts.
+    """
+
+    def real_dir(candidate: Path) -> bool:
+        return candidate.is_dir() and not candidate.is_symlink()
+
+    def children(candidate: Path) -> list[Path]:
+        try:
+            return list(candidate.iterdir())
+        except OSError:
+            return []
+
+    if real_dir(path / ".fingerprint"):
+        return True
+    build = path / "build"
+    if not real_dir(build):
+        return False
+    return any(
+        _CARGO_UNIT_HASH.fullmatch(unit.name)
+        and real_dir(unit)
+        and real_dir(unit / "fingerprint")
+        for package in children(build)
+        if real_dir(package)
+        for unit in children(package)
+    )
+
+
 def _is_cargo_target_dir(path: Path) -> bool:
     """Whether ``path`` carries cargo's build-directory signature (#1042).
 
-    Either it holds a ``CACHEDIR.TAG`` together with a ``.fingerprint``
-    subdirectory, or one of its profile subdirectories (``debug``,
-    ``release``, ...) holds a ``.fingerprint``.
+    Either it holds a ``CACHEDIR.TAG`` together with a cargo fingerprint
+    (``_has_cargo_fingerprint``), or one of its profile subdirectories
+    (``debug``, ``release``, ...) holds one.
     """
 
     try:
-        if (path / "CACHEDIR.TAG").is_file() and (path / ".fingerprint").is_dir():
+        if (path / "CACHEDIR.TAG").is_file() and _has_cargo_fingerprint(path):
             return True
         profiles = {"debug", "release", "dev", "test", "bench", "check", "doc"}
         return any(
-            child.name in profiles
-            and (child / ".fingerprint").is_dir()
+            child.name in profiles and _has_cargo_fingerprint(child)
             for child in path.iterdir()
             if child.is_dir() and not child.is_symlink()
         )

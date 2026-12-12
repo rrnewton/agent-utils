@@ -20,7 +20,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -52,14 +52,41 @@ fn sanitised(pane_id: &str) -> String {
         .collect()
 }
 
+/// Whether `exe` is a cargo test binary's path, in either layout:
+/// under `deps/`, or under cargo 1.100's strict
+/// `build/<package>/<16hex>/out/` shape (#3001
+/// cargo-build-dir-layout). `cfg!(test)` alone would miss an
+/// integration-test binary linking this library.
+fn is_test_binary_path(exe: &Path) -> bool {
+    if exe.to_string_lossy().contains("/deps/") {
+        return true;
+    }
+    let parts: Vec<&str> = exe
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str().unwrap_or(""),
+            _ => "",
+        })
+        .collect();
+    parts.windows(5).any(|window| {
+        window[0] == "build"
+            && !window[1].is_empty()
+            && window[2].len() == 16
+            && window[2]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && window[3] == "out"
+    })
+}
+
 /// Directory holding one pane's lock, pace stamp and audit log.
 pub fn pane_dir(pane_id: &str) -> PathBuf {
     if let Some(dir) = std::env::var_os("AGENTCTL_PANE_ADMISSION_DIR") {
         return PathBuf::from(dir).join(sanitised(pane_id));
     }
     // Tests must never write the real per-user state directory: test
-    // binaries (unit and integration) live under a `deps` directory.
-    if std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains("/deps/")) {
+    // binaries (unit and integration) live in cargo's unit directories.
+    if std::env::current_exe().is_ok_and(|exe| is_test_binary_path(&exe)) {
         return std::env::temp_dir()
             .join(format!(
                 "agentctl-test-panes-{}-{:?}",
@@ -212,6 +239,30 @@ pub fn admit<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_binary_is_recognised_in_both_cargo_layouts() {
+        // #3001 cargo-build-dir-layout: the new unit directory counts,
+        // the uplifted binary and weaker shapes do not.
+        for path in [
+            "/w/rs/target/debug/deps/agentctl-0123456789abcdef",
+            "/w/rs/target/debug/build/agentctl/0123456789abcdef/out/agentctl-0123456789abcdef",
+            "/w/rs/target/x86_64-unknown-linux-gnu/release/build/tick-hub/0123456789abcdef/out/t",
+        ] {
+            assert!(is_test_binary_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/w/rs/target/debug/agentctl",
+            "/w/rs/target/debug/examples/agentctl",
+            "/w/rs/target/debug/build/agentctl/0123456789abcde/out/agentctl",
+            "/w/rs/target/debug/build/agentctl/0123456789ABCDEF/out/agentctl",
+            "/w/rs/target/debug/build/agentctl/0123456789abcdef/fingerprint/agentctl",
+            "/w/rs/target/debug/build/agentctl/0123456789abcdef/out",
+            "/w/build/agentctl/../0123456789abcdef/out/agentctl",
+        ] {
+            assert!(!is_test_binary_path(Path::new(path)), "{path}");
+        }
+    }
 
     #[test]
     fn pace_wait_enforces_the_interval() {

@@ -303,12 +303,20 @@ def _check(root: Path, tmp_path: Path) -> dict[str, object]:
     return actual
 
 
-def test_audit_nested_cargo_target_matches_python(tmp_path: Path) -> None:
-    """#1042: a cargo target nested below the checkout is counted by both."""
+@pytest.mark.parametrize(
+    "fingerprint",
+    [".fingerprint", "debug/build/tick-hub/0123456789abcdef/fingerprint"],
+    ids=["old", "new"],
+)
+def test_audit_nested_cargo_target_matches_python(
+    tmp_path: Path, fingerprint: str
+) -> None:
+    """#1042, #3001 cargo-build-dir-layout: a cargo target nested below the
+    checkout is counted by both editions, in either build-directory layout."""
 
     root = _fixture(tmp_path)
     target = root / "worktrees" / "slot-a" / "repo" / "temp" / "cargo-target"
-    (target / ".fingerprint").mkdir(parents=True)
+    (target / fingerprint).mkdir(parents=True)
     (target / "CACHEDIR.TAG").write_bytes(
         wrkslots_cli._CACHEDIR_TAG_SIGNATURE + b"\n"
     )

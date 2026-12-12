@@ -2089,10 +2089,24 @@ def _cargo(ws: Path, target: Path, *args: str) -> list[dict[str, object]]:
 
 def _age(target: Path, seconds: float) -> None:
     """Make everything built so far look *seconds* old (fingerprints and
-    incremental caches are what the prune reads)."""
+    incremental caches are what the prune reads). Both layouts (#3001
+    cargo-build-dir-layout): the unit directories themselves too, which is
+    all a record-less unit has."""
     old = time.time() - seconds
-    for path in [*target.rglob(".fingerprint/*/*"), *target.rglob("incremental/*")]:
+    for path in [*target.rglob(".fingerprint/*"), *target.rglob(".fingerprint/*/*"),
+                 *target.rglob("build/*/*"), *target.rglob("build/*/*/fingerprint/*"),
+                 *target.rglob("incremental/*")]:
         os.utime(path, (old, old))
+
+
+def _package_units(target: Path, package: str) -> set[str]:
+    """A package's debug units as ``<package>-<hash>``, whichever layout cargo wrote."""
+    profile = target / "debug"
+    names = {path.name for path in (profile / ".fingerprint").glob(f"{package}-*")}
+    new = profile / "build" / package
+    if new.is_dir():
+        names |= {f"{package}-{path.name}" for path in new.iterdir() if path.is_dir()}
+    return names
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
@@ -2118,7 +2132,8 @@ def test_prune_drops_superseded_builds_and_a_rerun_rebuilds_nothing(tmp_path: Pa
     target = tmp_path / "target"
     _cargo(ws, target, "build")
     _cargo(ws, target, "test", "--no-run")
-    old_dep = {p.name for p in (target / "debug/.fingerprint").glob("dep-*")}
+    old_dep = _package_units(target, "dep")
+    assert old_dep
     _age(target, 3 * 86400)
     _write(ws / "dep/Cargo.toml", dep_manifest.format(v="0.2.0"))
     _cargo(ws, target, "build")
@@ -2130,14 +2145,149 @@ def test_prune_drops_superseded_builds_and_a_rerun_rebuilds_nothing(tmp_path: Pa
     result = gate.prune_target_root(root, profiles, now=time.time() + 2 * 3600)
     assert result.skipped is None and result.units > 0 and result.freed > 0
 
-    left = {p.name for p in (target / "debug/.fingerprint").glob("dep-*")}
+    left = _package_units(target, "dep")
     assert left and not (left & old_dep)
-    assert not [p for p in (target / "debug/deps").iterdir() if any(h.rsplit("-", 1)[1] in p.name for h in old_dep)]
-    assert list((target / "debug/.fingerprint").glob("base-*"))
+    deps = target / "debug/deps"
+    assert not deps.is_dir() or not [
+        p for p in deps.iterdir() if any(h.rsplit("-", 1)[1] in p.name for h in old_dep)]
+    assert not [(target / "debug/build/dep" / h.rsplit("-", 1)[1]) for h in old_dep
+                if (target / "debug/build/dep" / h.rsplit("-", 1)[1]).exists()]
+    assert _package_units(target, "base")
     assert len(list((target / "debug/incremental").glob("dep-*"))) < incremental_before
     for command in (["build"], ["test", "--no-run"]):
         stale = [m["target"] for m in _cargo(ws, target, *command) if not m.get("fresh")]
         assert stale == [], (command, stale)
+
+
+def _synthetic_unit(profile: Path, layout: str, package: str, unit_hash: str, stem: str, *,
+                    mtime: float, fingerprint: int, deps: tuple[int, ...] = (),
+                    rustc: int = 1) -> Path:
+    """One unit as cargo leaves it, in either layout, with one artifact.
+
+    The record is what the prune reads: the same configuration for every
+    unit, so two roots with one stem differ only in compiler, age and what
+    they were linked against.
+    """
+    if layout == "new":
+        unit = profile / "build" / package / unit_hash
+        fingerprint_dir = unit / "fingerprint"
+        _write(unit / "out/artifact", "x" * 9000)
+    else:
+        unit = profile / ".fingerprint" / f"{package}-{unit_hash}"
+        fingerprint_dir = unit
+        _write(profile / f"deps/lib{package}-{unit_hash}.rlib", "x" * 9000)
+    record = {"rustc": rustc, "features": "[]", "target": 1, "profile": 2,
+              "deps": [[0, "dep", False, value] for value in deps],
+              "rustflags": [], "config": 3, "compile_kind": 0}
+    _write(fingerprint_dir / f"{stem}.json", json.dumps(record))
+    _write(fingerprint_dir / stem, fingerprint.to_bytes(8, "little").hex())
+    os.utime(fingerprint_dir / f"{stem}.json", (mtime, mtime))
+    return unit
+
+
+def test_prune_discovers_a_new_layout_profile_and_a_triple(tmp_path: Path) -> None:
+    """#3001 cargo-build-dir-layout: a profile is a build/<pkg>/<16hex> unit
+    too, fingerprint or bare doctest out/ alike, in a triple directory as
+    well; a stray, empty or old-layout build/ makes no profile."""
+    gate = _gate_module()
+    target = tmp_path / "target"
+    _write(target / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    now = time.time()
+    _synthetic_unit(target / "debug", "new", "app", "a" * 16, "bin-app",
+                    mtime=now, fingerprint=11, rustc=2)
+    triple = target / "x86_64-unknown-linux-gnu"
+    _write(triple / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    (triple / "release/build/app" / ("b" * 16) / "out").mkdir(parents=True)
+    (tmp_path / "empty/build").mkdir(parents=True)
+    (tmp_path / "bare/build/app" / ("c" * 16)).mkdir(parents=True)
+    (tmp_path / "short/build/app/0123/out").mkdir(parents=True)
+    (tmp_path / "old-build/build" / f"app-{'d' * 16}" / "out").mkdir(parents=True)
+    # Cargo tags the triple directory too, so it is a target root of its own.
+    assert gate.target_dirs(tmp_path) == {
+        target: [target / "debug"], triple: [triple / "release"]}
+
+
+def test_prune_takes_dead_units_from_both_layouts_in_one_pass(tmp_path: Path) -> None:
+    """#3001 cargo-build-dir-layout: a mixed target is one fingerprint graph.
+
+    The newest root is new-layout, so the dead new root, the dead old root
+    (another compiler), the libraries only they used and a record-less
+    doctest unit all go, each by its own layout's removal; the library the
+    live root still uses, the uplifted binary, malformed shapes and
+    symlinked layout directories stay.
+    """
+    gate = _gate_module()
+    target = tmp_path / "target"
+    profile = target / "debug"
+    _write(target / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+    now = time.time()
+    day = 86400.0
+    live = _synthetic_unit(profile, "new", "app", "a" * 16, "bin-app",
+                           mtime=now - 7200, fingerprint=10, deps=(11,), rustc=2)
+    live_lib = _synthetic_unit(profile, "new", "dep", "b" * 16, "lib-dep",
+                               mtime=now - 10 * day, fingerprint=11, rustc=2)
+    dead_new = _synthetic_unit(profile, "new", "app", "c" * 16, "bin-app",
+                               mtime=now - 3 * day, fingerprint=20, deps=(22,), rustc=2)
+    dead_new_lib = _synthetic_unit(profile, "new", "dep", "d" * 16, "lib-dep",
+                                   mtime=now - 3 * day, fingerprint=22, rustc=2)
+    dead_old = _synthetic_unit(profile, "old", "app", "e" * 16, "bin-app",
+                               mtime=now - 4 * day, fingerprint=30, deps=(33,))
+    dead_old_lib = _synthetic_unit(profile, "old", "dep", "f" * 16, "lib-dep",
+                                   mtime=now - 4 * day, fingerprint=33)
+    _write(profile / "build" / f"app-{'e' * 16}" / "out/gen", "x")
+    _write(profile / "examples" / f"ex-{'e' * 16}", "x")
+    doctest = profile / "build/app/0123456789abcdef"
+    (doctest / "out").mkdir(parents=True)
+    os.utime(doctest, (now - 3 * day, now - 3 * day))
+    _write(profile / "app", "uplifted")
+    _write(profile / "build/stray/0123/out/kept", "x")
+    _write(profile / "build/stray/0123456789ABCDEF/out/kept", "x")
+    outside = tmp_path / "outside" / ("9" * 16)
+    _write(outside / "fingerprint/kept", "x")
+    (profile / "build/linked").mkdir(parents=True)
+    (profile / "build/linked" / ("9" * 16)).symlink_to(outside, target_is_directory=True)
+    (profile / ".fingerprint" / f"gone-{'8' * 16}").symlink_to(
+        outside / "fingerprint", target_is_directory=True)
+
+    (root, profiles), = gate.target_dirs(target).items()
+    result = gate.prune_target_root(root, profiles, now=now)
+    assert result.skipped is None and result.units == 5 and result.freed > 0
+    assert live.is_dir() and live_lib.is_dir()
+    assert not any(path.exists() for path in
+                   (dead_new, dead_new_lib, dead_old, dead_old_lib, doctest,
+                    profile / f"deps/libapp-{'e' * 16}.rlib",
+                    profile / f"deps/libdep-{'f' * 16}.rlib",
+                    profile / "build" / f"app-{'e' * 16}",
+                    profile / "examples" / f"ex-{'e' * 16}"))
+    assert (profile / "app").read_text() == "uplifted"
+    assert (profile / "build/stray/0123/out/kept").is_file()
+    assert (profile / "build/stray/0123456789ABCDEF/out/kept").is_file()
+    assert (outside / "fingerprint/kept").is_file()
+    assert (profile / "build/linked" / ("9" * 16)).is_symlink()
+    assert (profile / ".fingerprint" / f"gone-{'8' * 16}").is_symlink()
+
+
+def test_prune_skips_a_locked_or_unreadable_new_layout_target(tmp_path: Path) -> None:
+    """#3001 cargo-build-dir-layout: cargo's lock and an unreadable new
+    fingerprint refuse the whole target, as in the old layout."""
+    gate = _gate_module()
+    profile = tmp_path / "target/debug"
+    doctest = profile / "build/app/0123456789abcdef"
+    (doctest / "out").mkdir(parents=True)
+    old = time.time() - 7200
+    os.utime(doctest, (old, old))
+    _write(tmp_path / "target/CACHEDIR.TAG",
+           "Signature: 8a477f597d28d172789f06886806bc55\n")
+    lock = profile / ".cargo-build-lock"
+    lock.touch()
+    with lock.open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        result = gate.prune_target_root(tmp_path / "target", [profile], now=time.time())
+    assert result.skipped == "cargo is using it" and doctest.is_dir()
+    _write(profile / "build/odd/0123456789abcdee/fingerprint/lib-odd.json", "{not json")
+    result = gate.prune_target_root(tmp_path / "target", [profile], now=time.time())
+    assert result.skipped and result.skipped.startswith("unreadable fingerprint")
+    assert doctest.is_dir()
 
 
 def test_prune_skips_a_target_dir_cargo_is_using(tmp_path: Path) -> None:

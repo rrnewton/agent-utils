@@ -430,6 +430,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -5653,11 +5654,14 @@ def show_stats(args: argparse.Namespace) -> int:
 # The slot filesystems are mounted noatime, so a read leaves no trace, and cargo
 # rewrites nothing for a fresh unit: a file's age says when it was BUILT, not
 # whether it is still used. So the unit, not the file, is the grain, and use is
-# read off cargo's fingerprint graph. Each unit has .fingerprint/<pkg>-<hash>/
-# holding its fingerprint (16 hex digits, the u64 little-endian) and a JSON
-# record whose "deps" name each dependency's fingerprint, which links the units
-# into a graph. A unit nothing depends on is a root (a test binary, a binary, an
-# example, a lone library). Roots that are the same target in the same
+# read off cargo's fingerprint graph. Each built unit has a fingerprint directory
+# (.fingerprint/<pkg>-<hash>/ in the old layout, build/<pkg>/<hash>/fingerprint/
+# in cargo 1.100's per-unit layout; a target built by both holds both, #3001
+# cargo-build-dir-layout) holding its fingerprint (16 hex digits, the u64
+# little-endian) and a JSON record whose "deps" name each dependency's
+# fingerprint, which links the units into one graph either way. A unit nothing
+# depends on is a root (a test binary, a binary, an example, a lone library).
+# Roots that are the same target in the same
 # configuration (target, profile and mode, features, compile kind, flags) and
 # differ only in what they were linked against are builds of one target at
 # different times, or alternatives two cargo commands need (one package seen
@@ -5666,8 +5670,10 @@ def show_stats(args: argparse.Namespace) -> int:
 # two commands that both still run rebuild their variants within minutes of each
 # other. Every unit a kept root reaches is kept, so a dependency built once and
 # never touched since lives as long as something uses it, however old its files.
-# Everything else goes: its deps/, build/, examples/ and .fingerprint/ entries.
-# Units built in the last hour are always kept, whatever the graph says.
+# Everything else goes: a new-layout unit's own build/<pkg>/<hash>/ directory,
+# an old unit's deps/, build/, examples/ and .fingerprint/ entries. Uplifted
+# files stay either way. Units built in the last hour are always kept, whatever
+# the graph says.
 #
 # Incremental caches never decide freshness (cargo does not consult them), so
 # dropping one costs at most a slower next compile of that crate, never a
@@ -5686,6 +5692,7 @@ PRUNE_KEEP_HOURS = 24.0
 PRUNE_RECENT_SECONDS = 3600.0
 _CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 _UNIT_ENTRY = re.compile(r"-([0-9a-f]{16})(?:\.|$)")
+_UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 _UNIT_DIRS = ("deps", "build", "examples", ".fingerprint")
 
 
@@ -5693,17 +5700,55 @@ def _is_target_root(path: Path) -> bool:
     return (path / ".rustc_info.json").is_file() or (path / "CACHEDIR.TAG").is_file()
 
 
+def _real_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _layout_children(path: Path) -> list[Path]:
+    try:
+        return sorted(path.iterdir())
+    except OSError:
+        return []
+
+
+def _new_unit_dirs(profile: Path) -> Iterator[tuple[str, Path]]:
+    """Cargo 1.100's units in *profile*, as ``(<pkg>-<hash>, build/<pkg>/<hash>)``.
+
+    A depth-bounded two-level scan of ``build/``: the hash is exactly sixteen
+    lowercase hex digits and the unit holds a real ``fingerprint/`` or
+    ``out/``, so a stray or empty ``build/`` (and the old layout's
+    ``build/<pkg>-<hash>/out``, where ``out`` is no hash) yields nothing.
+    Symlinked layout directories are never followed: what this scan names is
+    what a prune may delete.
+    """
+
+    build = profile / "build"
+    if not _real_dir(build):
+        return
+    for package in _layout_children(build):
+        if not _real_dir(package):
+            continue
+        for unit in _layout_children(package):
+            if not _UNIT_HASH.fullmatch(unit.name) or not _real_dir(unit):
+                continue
+            if (unit / "fingerprint").is_symlink() or (unit / "out").is_symlink():
+                continue
+            if _real_dir(unit / "fingerprint") or _real_dir(unit / "out"):
+                yield f"{package.name}-{unit.name}", unit
+
+
 def target_dirs(top: Path) -> dict[Path, list[Path]]:
     """Cargo target dirs at or below *top* (rs/target holds nested ones such as
     rs/target/validation-tests), each with its profile dirs. A profile dir holds
-    .fingerprint and sits in its target dir, or one level down in a --target
-    triple dir."""
+    .fingerprint or a build/<pkg>/<hash> unit, and sits in its target dir, or
+    one level down in a --target triple dir."""
 
     found: dict[Path, list[Path]] = {}
     top_depth = len(top.parts)
     for dirpath, dirs, _files in os.walk(top):
         here = Path(dirpath)
-        if ".fingerprint" in dirs:
+        if (".fingerprint" in dirs and _real_dir(here / ".fingerprint")) or (
+                "build" in dirs and next(_new_unit_dirs(here), None) is not None):
             parent = here.parent
             root = parent if _is_target_root(parent) or parent == top else parent.parent
             found.setdefault(root, []).append(here)
@@ -5758,6 +5803,10 @@ class _Unit:
     profile: Path
     name: str
     mtime: float
+    fingerprint_dir: Path
+    #: A new-layout unit's exact directory; empty for an old unit, whose
+    #: entries are found by hash across the old unit directories.
+    removal_paths: tuple[Path, ...] = ()
     record: dict[str, object] | None = None
     stems: tuple[str, ...] = ()
     fingerprints: frozenset[int] = frozenset()
@@ -5767,12 +5816,15 @@ class _UnreadableFingerprint(Exception):
     pass
 
 
-def _load_unit(profile: Path, unit_dir: Path) -> _Unit:
-    records = sorted(unit_dir.glob("*.json"))
+def _load_unit(profile: Path, name: str, unit_dir: Path, fingerprint_dir: Path,
+               removal_paths: tuple[Path, ...] = ()) -> _Unit:
+    records = sorted(fingerprint_dir.glob("*.json")) if _real_dir(fingerprint_dir) else []
     if not records:
         # Cargo empties a unit's fingerprint when it starts rebuilding it, so an
         # empty one is a build that failed or was killed: cargo rebuilds it anyway.
-        return _Unit(profile, unit_dir.name, unit_dir.stat().st_mtime)
+        # The new layout also pre-creates a doctest unit as an empty out/ with no
+        # fingerprint/ at all, which is the same record-less unit.
+        return _Unit(profile, name, unit_dir.stat().st_mtime, fingerprint_dir, removal_paths)
     try:
         record = json.loads(records[0].read_text())
     except (OSError, ValueError) as exc:
@@ -5785,8 +5837,21 @@ def _load_unit(profile: Path, unit_dir: Path) -> _Unit:
             fingerprints.add(int.from_bytes(bytes.fromhex(path.with_suffix("").read_text().strip()), "little"))
         except (OSError, ValueError):
             pass
-    return _Unit(profile, unit_dir.name, max(p.stat().st_mtime for p in records), record,
-                 tuple(p.stem for p in records), frozenset(fingerprints))
+    return _Unit(profile, name, max(p.stat().st_mtime for p in records), fingerprint_dir,
+                 removal_paths, record, tuple(p.stem for p in records), frozenset(fingerprints))
+
+
+def _profile_units(profile: Path) -> list[_Unit]:
+    """Every unit in *profile*, both layouts in one pass (#3001 cargo-build-dir-layout)."""
+
+    units: list[_Unit] = []
+    old = profile / ".fingerprint"
+    if _real_dir(old):
+        units += [_load_unit(profile, d.name, d, d)
+                  for d in _layout_children(old) if _real_dir(d)]
+    units += [_load_unit(profile, name, d, d / "fingerprint", (d,))
+              for name, d in _new_unit_dirs(profile)]
+    return units
 
 
 def _dep_fingerprints(unit: _Unit) -> list[int]:
@@ -5796,7 +5861,7 @@ def _dep_fingerprints(unit: _Unit) -> list[int]:
     try:
         return [int(dep[3]) for dep in deps]
     except (TypeError, ValueError, IndexError) as exc:
-        raise _UnreadableFingerprint(f"{unit.profile / '.fingerprint' / unit.name}: deps {exc}") from exc
+        raise _UnreadableFingerprint(f"{unit.fingerprint_dir}: deps {exc}") from exc
 
 
 def _dead_units(units: list[_Unit], now: float, keep_s: float) -> list[_Unit]:
@@ -5844,7 +5909,7 @@ def _stale_incremental(profiles: list[Path], now: float, keep_s: float) -> list[
     for profile in profiles:
         crates: dict[str, list[tuple[float, Path]]] = {}
         incremental = profile / "incremental"
-        if not incremental.is_dir():
+        if not _real_dir(incremental):
             continue
         for path in incremental.iterdir():
             if path.is_dir() and not path.is_symlink():
@@ -5884,22 +5949,27 @@ def prune_target_root(root: Path, profiles: list[Path], *, now: float | None = N
         return result
     try:
         try:
-            units = [_load_unit(p, d) for p in profiles for d in (p / ".fingerprint").iterdir() if d.is_dir()]
+            units = [unit for profile in profiles for unit in _profile_units(profile)]
             dead = _dead_units(units, now, keep_s)
         except _UnreadableFingerprint as exc:
             result.skipped = f"unreadable fingerprint {exc}"
             return result
-        doomed: list[Path] = []
+        # A new-layout unit is self-contained, so it deletes exactly its own
+        # directory; only an old unit is gathered by hash. A new package
+        # directory is never an old unit's entry, whatever its name ends in.
+        doomed: list[Path] = [path for unit in dead for path in unit.removal_paths]
+        new_packages = {path.parent for unit in units for path in unit.removal_paths}
         for profile in profiles:
-            hashes = {u.name.rsplit("-", 1)[-1] for u in dead if u.profile == profile}
+            hashes = {u.name.rsplit("-", 1)[-1] for u in dead
+                      if u.profile == profile and not u.removal_paths}
             if not hashes:
                 continue
             for sub in _UNIT_DIRS:
                 folder = profile / sub
-                if folder.is_dir():
-                    for entry in folder.iterdir():
+                if _real_dir(folder):
+                    for entry in _layout_children(folder):
                         match = _UNIT_ENTRY.search(entry.name)
-                        if match and match.group(1) in hashes:
+                        if match and match.group(1) in hashes and entry not in new_packages:
                             doomed.append(entry)
         incremental = _stale_incremental(profiles, now, keep_s)
         result.units, result.incremental = len(dead), len(incremental)

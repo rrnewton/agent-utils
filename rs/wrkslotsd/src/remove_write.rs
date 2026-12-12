@@ -1979,9 +1979,49 @@ pub(crate) struct IgnoredContext<'a> {
 
 pub(crate) const IGNORED_ARCHIVE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Whether `path` holds a cargo fingerprint, in either layout: the
+/// old `.fingerprint`, or cargo 1.100's
+/// `build/<package>/<16hex>/fingerprint` (#3001
+/// cargo-build-dir-layout), mirroring `_has_cargo_fingerprint`. A
+/// fingerprint is required either way: this signature authorises
+/// deleting a directory as a cache, so an `out` alone, a malformed
+/// hash, or a symlinked layout directory never counts.
+fn has_cargo_fingerprint(path: &Path) -> bool {
+    let real_dir = |candidate: &Path| candidate.is_dir() && !candidate.is_symlink();
+    if real_dir(&path.join(".fingerprint")) {
+        return true;
+    }
+    let build = path.join("build");
+    if !real_dir(&build) {
+        return false;
+    }
+    let Ok(packages) = std::fs::read_dir(&build) else {
+        return false;
+    };
+    packages.flatten().any(|package| {
+        let package = package.path();
+        real_dir(&package)
+            && std::fs::read_dir(&package).is_ok_and(|units| {
+                units.flatten().any(|unit| {
+                    let unit = unit.path();
+                    unit.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.len() == 16
+                                && name.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                        })
+                        && real_dir(&unit)
+                        && real_dir(&unit.join("fingerprint"))
+                })
+            })
+    })
+}
+
 fn is_cargo_target_dir(path: &Path) -> bool {
     // The Python edition's `_is_cargo_target_dir` (#1042).
-    if path.join("CACHEDIR.TAG").is_file() && path.join(".fingerprint").is_dir() {
+    if path.join("CACHEDIR.TAG").is_file() && has_cargo_fingerprint(path) {
         return true;
     }
     let profiles = ["debug", "release", "dev", "test", "bench", "check", "doc"];
@@ -1993,8 +2033,63 @@ fn is_cargo_target_dir(path: &Path) -> bool {
         profiles.contains(&entry.file_name().to_string_lossy().as_ref())
             && child.is_dir()
             && !child.is_symlink()
-            && child.join(".fingerprint").is_dir()
+            && has_cargo_fingerprint(&child)
     })
+}
+
+#[cfg(test)]
+mod cargo_layout_tests {
+    use super::*;
+
+    #[test]
+    fn cargo_target_signature_reads_both_layouts_and_no_weaker_shape() {
+        // #3001 cargo-build-dir-layout: a fingerprint in either layout
+        // counts; an out/ alone, a malformed hash, and a symlinked
+        // layout directory never authorise deleting a cache.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslots-cargo-layout-remove-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let make = |relative: &str| {
+            std::fs::create_dir_all(base.join(relative)).unwrap();
+        };
+        make("old/debug/.fingerprint");
+        make("new/debug/build/tick-hub/0123456789abcdef/fingerprint");
+        make("direct/build/tick-hub/0123456789abcdef/fingerprint");
+        std::fs::write(base.join("direct/CACHEDIR.TAG"), "tag\n").unwrap();
+        make("out-only/debug/build/tick-hub/0123456789abcdef/out");
+        make("short/debug/build/tick-hub/0123456789abcde/fingerprint");
+        make("upper/debug/build/tick-hub/0123456789ABCDEF/fingerprint");
+        make("stray/debug/build");
+        make("outside/0123456789abcdef/fingerprint");
+        make("linked/debug/build/tick-hub");
+        std::os::unix::fs::symlink(
+            base.join("outside/0123456789abcdef"),
+            base.join("linked/debug/build/tick-hub/0123456789abcdef"),
+        )
+        .unwrap();
+        make("linked-old/debug");
+        std::os::unix::fs::symlink(
+            base.join("old/debug/.fingerprint"),
+            base.join("linked-old/debug/.fingerprint"),
+        )
+        .unwrap();
+        for name in ["old", "new", "direct"] {
+            assert!(is_cargo_target_dir(&base.join(name)), "{name}");
+        }
+        for name in [
+            "out-only",
+            "short",
+            "upper",
+            "stray",
+            "linked",
+            "linked-old",
+        ] {
+            assert!(!is_cargo_target_dir(&base.join(name)), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 fn ignored_path_is_cache(

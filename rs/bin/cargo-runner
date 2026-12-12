@@ -689,16 +689,27 @@ remove_package_release_artifacts() {
   # What `cargo clean --release --package` would remove, for a target root Cargo will not clean.
   # Deleting the fingerprints is what forces the rebuild. A name prefix can also match a different
   # package (agentctl-* matches agentctl-slack-plugin-*), which only costs that package a rebuild.
+  # Cargo 1.100's per-unit layout (#3001 cargo-build-dir-layout) keeps every unit of a package,
+  # fingerprints included, under the exact build/<package> directory, which no <name>-* glob
+  # matches: leaving it would let an mtime-preserved edit re-uplift the stale binary. The exact
+  # directory is the package alone, never a tool name, and the globs stay for older and mixed
+  # targets. $PACKAGE comes from the fixed tool table above; refuse anything but a plain package
+  # name anyway, so no slash or .. can reach the removal.
   local name dir
   local -a names=("$PACKAGE" "${PACKAGE//-/_}")
   for name in "${PACKAGE_TOOLS[@]}"; do
     names+=("$name" "${name//-/_}")
   done
+  if [[ ! "$PACKAGE" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "[$TOOL] refusing to remove release artifacts for package '$PACKAGE'" >&2
+    exit 3
+  fi
   [[ -d "$TARGET_RELEASE" ]] || return 0
   # The launcher lock covers only this checkout, and a linked target root can be shared. Like
   # `cargo clean`, wait on Cargo's build-directory lock, which every running build holds shared.
   (
     flock 8
+    rm -rf -- "$TARGET_RELEASE/build/$PACKAGE"
     for dir in .fingerprint build deps incremental; do
       for name in "${names[@]}"; do
         rm -rf -- "$TARGET_RELEASE/$dir/$name"-* "$TARGET_RELEASE/$dir/lib$name"-*
