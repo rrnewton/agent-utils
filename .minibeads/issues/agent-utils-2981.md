@@ -73,6 +73,12 @@ Code shape today:
 - Python edition mirrors the transfer (bind path parity);
   differentials cover transfer and cross-seat refusal.
 
-Verified on main: transfer landed in b434f501b plus review fixes; archived tests pass both editions.
+[spacecraft-preview] Verified on main: transfer landed in b434f501b
+plus review fixes in both editions. The adoption differential now
+also covers the cross-seat case (different canonical cwd refuses
+rc 75 with the registered-owner error, archived, successor, and
+lineage bytes intact). Focused adoption shard: 61 paired checks
+agree.
 
-Review: Cross-seat differential remains missing. This issue stays open.
+This issue stays open. Pending-claim refusal and restart after
+transfer have generic coverage, but not dedicated chain tests.

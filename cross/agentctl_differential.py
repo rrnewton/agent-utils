@@ -4018,6 +4018,68 @@ def _adoption(harness: Harness, report: Report) -> None:
         "archived owner was not cleared with lineage in both editions",
     )
 
+    # #2981 cross-seat: the same live-pane evidence under a different
+    # canonical cwd is not a same-seat transfer. Both editions refuse
+    # with the registered-owner error and leave every record untouched.
+    cross_seat = harness.case("primary-adoption-cross-seat")
+    _pair(harness, report, cross_seat, "primary/adopt/cross-seat/register", (
+        "adopt", "foreign", "--pane", "w1:p1", "--workspace", "project",
+        "--cwd", "<ROOT>", "--harness", "codex", "--session", "session-1", *common,
+    ))
+    _pair(harness, report, cross_seat, "primary/adopt/cross-seat/unregister",
+          ("stop", "foreign", *common))
+    for root in (cross_seat.python_root, cross_seat.rust_root):
+        elsewhere = root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        path = next((root / "registry/archive").glob("*/agent.json"))
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["cwd"] = str(elsewhere)
+        path.write_text(json.dumps(document), encoding="utf-8")
+    _change(cross_seat, {"sessionless": True})
+    _pair(harness, report, cross_seat, "primary/adopt/cross-seat/successor", (
+        "start", "successor", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness", "codex", *common,
+    ))
+    _change(cross_seat, {"sessionless": False})
+    before = {
+        root: (
+            next((root / "registry/archive").glob("*/agent.json")).read_bytes(),
+            (root / "registry/agents/successor/agent.json").read_bytes(),
+            (lineage.read_bytes() if (lineage := root
+             / "registry/.lineage/foreign/entries.jsonl").exists() else None),
+        )
+        for root in (cross_seat.python_root, cross_seat.rust_root)
+    }
+    outcomes = _pair(harness, report, cross_seat, "primary/adopt/cross-seat/refuse",
+                     ("bind-session", "successor", "session-1", *common), 75)
+    report.require(
+        "primary/adopt/cross-seat/registered-owner",
+        all("native session is already registered as" in outcome.stderr
+            and "foreign" in outcome.stderr for outcome in outcomes),
+        f"cross-seat bind did not name the registered owner: {outcomes!r}",
+    )
+    report.require(
+        "primary/adopt/cross-seat/intact",
+        all(
+            next((root / "registry/archive").glob("*/agent.json")).read_bytes()
+            == archived_before
+            and (root / "registry/agents/successor/agent.json").read_bytes()
+            == successor_before
+            and ((root / "registry/.lineage/foreign/entries.jsonl").read_bytes()
+                 if (root / "registry/.lineage/foreign/entries.jsonl").exists()
+                 else None) == lineage_before
+            and (lambda saved: saved.get("cwd") == str(root / "elsewhere")
+                 and saved.get("session_agent") == "codex"
+                 and saved.get("session_value") == "session-1"
+                 and isinstance(saved.get("native_session"), dict)
+                 and saved["native_session"].get("value") == "session-1")(
+                     json.loads(archived_before))
+            for root, (archived_before, successor_before, lineage_before)
+            in before.items()
+        ),
+        "cross-seat refusal transferred or mutated a record in an edition",
+    )
+
     retirement_cases: tuple[tuple[str, Mapping[str, object], int], ...] = (
         ("absent-idle", {"empty_shell": True}, 0),
         (
