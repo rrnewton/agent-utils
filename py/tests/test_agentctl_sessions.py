@@ -2080,3 +2080,24 @@ def test_command_guard_profile_is_refused_at_launch_by_the_python_edition(tmp_pa
         _write_profiles(root, {"bad": profile})
         with pytest.raises(AgentDeliveryError, match=match):
             load_profiles(root)
+
+
+def test_command_guard_legacy_record_without_a_launch_spec_is_refused(tmp_path: Path) -> None:
+    # #2994: a legacy profile record never reaches the profile refresh,
+    # so the Rust-only check must run on its own relaunch path too.
+    from agentctl import revive
+    from agentctl.subagents import ManagedAgents
+    _write_profiles(tmp_path, {
+        "guarded": {"harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+                    "argv": ["--dangerously-skip-permissions"], "command_guard": True},
+    })
+    record = AgentRecord(
+        name="worker", token="t", harness="claude", cwd=str(tmp_path.resolve()),
+        created_at=0.0, lifecycle="running", profile="guarded",
+        reasoning_effort="high",
+        arguments=["--effort", "high", "--dangerously-skip-permissions"],
+    )
+    assert record.launch_spec is None
+    manager = ManagedAgents(cast(HerdrClient, FakeManagedClient()), tmp_path / "registry")
+    with pytest.raises(AgentDeliveryError, match="command_guard"):
+        revive._policy(manager, record)

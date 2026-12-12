@@ -3562,9 +3562,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(refreshed) = refreshed.as_ref() {
             effectives.insert(0, refreshed);
         }
-        // A lean or guarded candidate carries the agentctl-rendered settings
-        // (and, when lean, no-MCP) arguments (#2322/#2994), which no recorded
-        // or refreshed spec need hold; they are compared without them.
+        // A lean or guarded candidate carries the rendered settings (and,
+        // when lean, no-MCP) arguments (#2322/#2994): a refreshed spec
+        // holds the operator's --settings the rendering merged, a recorded
+        // one either form, so the settings unit is compared separately
+        // below and the rest without it.
         let profile = self.profile_for_record(old);
         let lean = profile
             .as_ref()
@@ -3575,10 +3577,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let comparable = |arguments: &[String]| -> Vec<String> {
             if lean || guard {
                 // Guard-only keeps its MCP arguments in the comparison.
-                crate::lean::without_rendered_settings(arguments, &self.registry, &old.name, lean)
+                crate::lean::without_settings(arguments, &self.registry, lean)
             } else {
                 arguments.to_vec()
             }
+        };
+        // The candidate's settings unit is a file agentctl rendered for
+        // this agent, or exactly the generation's own (#2994): stripping
+        // the unit above never accepts an arbitrary settings file, and a
+        // candidate that lost the operator's settings entirely fails.
+        let settings_match = |candidate: &[String], expected: &[String]| -> bool {
+            if !(lean || guard) {
+                return true;
+            }
+            let candidate = crate::lean::settings_values(candidate);
+            candidate == crate::lean::settings_values(expected)
+                || (candidate.len() == 1
+                    && crate::lean::is_rendered_settings(&candidate[0], &self.registry, &old.name))
         };
         for effective in effectives {
             // An unrebuildable recorded generation is no match, not
@@ -3603,6 +3618,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 && record.model == effective.model
                 && record.reasoning_effort == effective.reasoning_effort
                 && comparable(&record.arguments) == comparable(&expected_arguments)
+                && settings_match(&record.arguments, &expected_arguments)
                 && record.environment_names == effective.environment_names
                 && record.slot == old.slot
                 && self.slot_project_matches(record, old)

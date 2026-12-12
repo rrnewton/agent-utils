@@ -381,14 +381,88 @@ fn rendered_paths(registry: &Path, agent: &str) -> [PathBuf; 2] {
     ]
 }
 
+/// The rest of the arguments, every settings value, and the first unit's place.
+type SplitSettings = (Vec<String>, Vec<String>, Option<usize>);
+
+/// Split `--settings` units out of `arguments`: the rest, every settings
+/// value in order, and where the first unit sat in the rest.
+fn split_settings(arguments: &[String]) -> Result<SplitSettings, String> {
+    let mut kept = Vec::with_capacity(arguments.len());
+    let mut values = Vec::new();
+    let mut position = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        if let Some(value) = argument.strip_prefix("--settings=") {
+            position.get_or_insert(kept.len());
+            values.push(value.to_owned());
+            index += 1;
+        } else if argument == "--settings" {
+            let value = arguments
+                .get(index + 1)
+                .cloned()
+                .ok_or_else(|| "--settings in the launch arguments has no value".to_owned())?;
+            position.get_or_insert(kept.len());
+            values.push(value);
+            index += 2;
+        } else {
+            kept.push(argument.clone());
+            index += 1;
+        }
+    }
+    Ok((kept, values, position))
+}
+
+/// Every `--settings` value in `arguments` (empty when a unit has no value).
+pub(crate) fn settings_values(arguments: &[String]) -> Vec<String> {
+    split_settings(arguments).map_or_else(|_| Vec::new(), |(_, values, _)| values)
+}
+
+/// Whether `value` names either settings file agentctl renders for `agent`.
+pub(crate) fn is_rendered_settings(value: &str, registry: &Path, agent: &str) -> bool {
+    rendered_paths(registry, agent)
+        .iter()
+        .any(|path| path.display().to_string() == value)
+}
+
+/// The one operator `--settings` in `source`, rendered files aside.
+fn operator_settings(
+    source: &[String],
+    registry: &Path,
+    agent: &str,
+    label: &str,
+) -> Result<Option<String>, String> {
+    let mut operator: Vec<String> = split_settings(source)?
+        .1
+        .into_iter()
+        .filter(|value| !is_rendered_settings(value, registry, agent))
+        .collect();
+    if operator.len() > 1 {
+        return Err(format!(
+            "the launch arguments carry more than one --settings; a {label} launch \
+             merges exactly one"
+        ));
+    }
+    Ok(operator.pop())
+}
+
 /// Render agentctl-owned Claude settings: write `ours` (the operator's own
-/// `--settings`, if the arguments carry one, merged with each of
-/// `additions` in order) and return the arguments with that one
-/// `--settings` in place of the operator's. Idempotent: arguments that
-/// already name either rendered file of this agent are rendered again from
-/// scratch, in the same place.
+/// `--settings` merged with each of `additions` in order) and return the
+/// arguments with that one `--settings`.
+///
+/// `operator_source` is where the operator's settings are read from when a
+/// relaunch has one (#2994): the current profile argv, or the `agentctl set`
+/// override replacing it. A recorded vector cannot be that source, since a
+/// rendered launch replaced the operator's `--settings` with `ours` --
+/// reading it back would render from empty and lose the operator's settings
+/// on every same-pane restart and headless relaunch, and would keep a stale
+/// value after the profile changed it. `None` (a first start) reads the
+/// arguments themselves. Either rendered file in the arguments is
+/// re-rendered in the same place, never merged into itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_rendered_settings(
     arguments: &[String],
+    operator_source: Option<&[String]>,
     registry: &Path,
     agent: &str,
     ours: &Path,
@@ -396,46 +470,15 @@ pub(crate) fn apply_rendered_settings(
     additions: &[Value],
 ) -> Result<Vec<String>, String> {
     let ours_text = ours.display().to_string();
-    let rendered: Vec<String> = rendered_paths(registry, agent)
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
-    let mut kept = Vec::with_capacity(arguments.len() + 2);
-    let mut operator: Option<String> = None;
-    let mut position: Option<usize> = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        let argument = &arguments[index];
-        let value = if let Some(value) = argument.strip_prefix("--settings=") {
-            index += 1;
-            Some(value.to_owned())
-        } else if argument == "--settings" {
-            let value = arguments
-                .get(index + 1)
-                .cloned()
-                .ok_or_else(|| "--settings in the launch arguments has no value".to_owned())?;
-            index += 2;
-            Some(value)
-        } else {
-            kept.push(argument.clone());
-            index += 1;
-            None
-        };
-        if let Some(value) = value {
-            if rendered.contains(&value) {
-                // Re-rendered in the same place, so a relaunch keeps its argument order.
-                position.get_or_insert(kept.len());
-                continue;
-            }
-            if operator.is_some() {
-                return Err(format!(
-                    "the launch arguments carry more than one --settings; a {label} launch \
-                     merges exactly one"
-                ));
-            }
-            operator = Some(value);
-        }
-    }
+    let (mut kept, values, position) = split_settings(arguments)?;
+    // Only a rendered unit pins the place; an operator unit is replaced at
+    // the end, as a first start has always rendered it.
+    let position = position.filter(|_| {
+        values
+            .iter()
+            .any(|value| is_rendered_settings(value, registry, agent))
+    });
+    let operator = operator_settings(operator_source.unwrap_or(arguments), registry, agent, label)?;
     let mut merged = match operator.as_deref() {
         Some(value) => read_operator_settings(value)?,
         None => Value::Object(Map::new()),
@@ -454,6 +497,31 @@ pub(crate) fn apply_rendered_settings(
     Ok(kept)
 }
 
+/// `arguments` with a stale rendered `--settings` replaced by the operator's
+/// current one from `source`, or dropped when there is none (#2994): a
+/// profile that lost lean and the guard must not relaunch with the old
+/// rendered hooks, nor lose the operator's settings with them. A vector
+/// naming no rendered file is ordinary replay and is left alone.
+pub(crate) fn restore_operator_settings(
+    arguments: &[String],
+    source: &[String],
+    registry: &Path,
+    agent: &str,
+) -> Result<Vec<String>, String> {
+    if !settings_values(arguments)
+        .iter()
+        .any(|value| is_rendered_settings(value, registry, agent))
+    {
+        return Ok(arguments.to_vec());
+    }
+    let (mut kept, _, position) = split_settings(arguments)?;
+    if let Some(operator) = operator_settings(source, registry, agent, "relaunch")? {
+        let at = position.unwrap_or(kept.len());
+        kept.splice(at..at, ["--settings".to_owned(), operator]);
+    }
+    Ok(kept)
+}
+
 /// Render a lean launch (#2322), through [`apply_rendered_settings`].
 #[cfg(test)]
 pub(crate) fn apply_launch(
@@ -462,6 +530,7 @@ pub(crate) fn apply_launch(
 ) -> Result<Vec<String>, String> {
     apply_rendered_settings(
         arguments,
+        None,
         launch.registry,
         launch.agent,
         &settings_path(launch.registry, launch.agent),
@@ -470,50 +539,41 @@ pub(crate) fn apply_launch(
     )
 }
 
-/// `arguments` without what a lean launch of `agent` renders: its
-/// `--settings` (either rendered file, #2994) and the agentctl-owned
-/// strict-MCP arguments. A relaunch verification compares the rest, since a
-/// recorded or refreshed launch spec need not hold them.
-#[cfg(test)]
-pub(crate) fn without_rendered(arguments: &[String], registry: &Path, agent: &str) -> Vec<String> {
-    without_rendered_settings(arguments, registry, agent, true)
-}
-
-/// As [`without_rendered`], keeping the MCP arguments when `lean_mcp` is
-/// false: a guard-only launch renders no MCP configuration, so a strict-MCP
-/// pin beside it is the profile's and must still compare.
-pub(crate) fn without_rendered_settings(
+/// `arguments` without any `--settings` unit, and without the agentctl-owned
+/// strict-MCP arguments when `lean_mcp` (#2322/#2994).
+///
+/// A relaunch verification compares the rest. The settings unit itself can
+/// never compare across generations: a refreshed spec carries the
+/// operator's `--settings`, the candidate launched from it carries the
+/// rendered file that merged them, and a recorded spec may carry either.
+/// The caller checks the unit separately (the candidate's is a rendered
+/// file, or exactly the expected one), so stripping it here does not accept
+/// an arbitrary settings file. Guard-only keeps its MCP arguments: the guard
+/// renders no MCP configuration, so a strict-MCP pin beside it is the
+/// profile's and must still compare.
+pub(crate) fn without_settings(
     arguments: &[String],
     registry: &Path,
-    agent: &str,
     lean_mcp: bool,
 ) -> Vec<String> {
-    let rendered: Vec<String> = rendered_paths(registry, agent)
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
+    let (arguments, _, _) =
+        split_settings(arguments).unwrap_or_else(|_| (arguments.to_vec(), Vec::new(), None));
+    if !lean_mcp {
+        return arguments;
+    }
     let empty_mcp = registry.join("mcp-empty.json").display().to_string();
     let mut kept = Vec::with_capacity(arguments.len());
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
-        let pair_value = arguments.get(index + 1);
-        if (argument == "--settings" && pair_value.is_some_and(|value| rendered.contains(value)))
-            || (lean_mcp && argument == "--mcp-config" && pair_value == Some(&empty_mcp))
-        {
+        if argument == "--mcp-config" && arguments.get(index + 1) == Some(&empty_mcp) {
             index += 2;
-            continue;
-        }
-        if (lean_mcp && argument == "--strict-mcp-config")
-            || argument
-                .strip_prefix("--settings=")
-                .is_some_and(|value| rendered.iter().any(|ours| ours == value))
-        {
+        } else if argument == "--strict-mcp-config" {
             index += 1;
-            continue;
+        } else {
+            kept.push(argument.clone());
+            index += 1;
         }
-        kept.push(argument.clone());
-        index += 1;
     }
     kept
 }
@@ -1961,12 +2021,17 @@ mod tests {
         .map(|argument| (*argument).to_owned())
         .collect();
         assert_eq!(
-            without_rendered(&recorded, &registry, "lead"),
+            without_settings(&recorded, &registry, true),
             vec!["--resume", "s", "--model", "m"]
         );
-        // Another agent's settings and another MCP config are kept.
+        // The operator's settings go too (#2994): a refreshed spec carries
+        // them where its candidate carries the rendered merge, so the unit
+        // is checked separately and never compared here.
         let other = vec!["--settings".to_owned(), "/x.json".to_owned()];
-        assert_eq!(without_rendered(&other, &registry, "lead"), other);
+        assert!(without_settings(&other, &registry, true).is_empty());
+        assert_eq!(settings_values(&other), vec!["/x.json".to_owned()]);
+        assert!(is_rendered_settings(&ours, &registry, "lead"));
+        assert!(!is_rendered_settings("/x.json", &registry, "lead"));
         let rendered = apply_launch(&recorded, &launch).unwrap();
         assert_eq!(rendered, recorded, "re-rendering keeps the argument order");
         fs::remove_dir_all(&registry).unwrap();

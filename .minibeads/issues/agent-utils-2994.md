@@ -27,35 +27,50 @@ PreToolUse hook at every launch, through the same rendered-settings
 machinery as `coordinator_lean` (#2322): the operator's own
 `--settings` is merged, the hook command ends in `|| exit 2` so a
 hook that cannot run blocks the call, and a profile with both keys
-keeps one settings file holding both hooks. Re-rendering recognises
-either rendered file, so a relaunch is idempotent, gaining or losing
-one policy never keeps the other's hook, and the revive candidate
-comparison strips the rendered settings (guard-only keeps its MCP
-arguments in that comparison, since the guard renders no MCP
+keeps one settings file holding both hooks. A real launch reads the
+operator's settings from the current profile argv (or the `agentctl
+set` override replacing it), never the recorded vector a rendered
+launch already rewrote, so a same-pane restart, revive and headless
+relaunch keep them current beside the hooks, for lean as well as the
+guard; losing both policies restores the operator's `--settings`
+without the stale rendered hooks. The revive candidate comparison
+compares the rest without the settings unit -- a refreshed spec holds
+the operator's, its candidate the rendered merge -- and accepts the
+unit only as a rendered file or exactly the generation's own
+(guard-only keeps its MCP arguments, since the guard renders no MCP
 configuration). Headless Claude is covered: the wrapper launch uses
-the same renderer. A takeover's interactive session is the owner's
+the same renderer, and a profile that cannot be read refuses it. A takeover's interactive session is the owner's
 own and is not guarded, as it is not lean.
 
 The hook refuses:
 
 - Bash process substitution, `<(...)` and `>(...)`;
 - Bash `/dev/` device paths, including `2>/dev/null`, `</dev/null`,
-  quoted redirection targets, repeated separators and `..` forms,
-  and a path after `=` such as `--output=/dev/null`;
+  quoted redirection targets, repeated separators and `..` forms, a
+  path after `=` such as `--output=/dev/null`, and an attached option
+  such as `curl -so/dev/null` (the suffix scan is linear, so a long
+  candidate-filled word cannot run out the hook timeout);
 - a filler pipe keeping zero lines. The asked form is `| head -0`;
-  the implementation widens it, by name, to `-n 0`, `-n0`, combined
-  short forms, `--lines 0` and `--lines=0`, after a pipe only;
+  the implementation widens it, by name, to `-n 0`, `-n0`, `-n +0`,
+  combined short forms, `--lines 0`, `--lines=0` and abbreviations,
+  after a pipe only, by GNU head's last-count-wins rule (`-n5 -n0`
+  refuses, `-n0 -n5` and `-n0 -c5` pass);
 - Read, Write and Edit whose `file_path` is lexically under `/dev/`
   after normalising `.`, `..` and repeated separators, resolving a
-  relative path against the hook input's cwd.
+  relative path against the hook input's cwd (no cwd blocks).
 
 Merging stderr with `2>&1` is the mandated form and is never
 refused. The Bash scan is shell-aware: quoted and escaped text,
 comments, grep patterns and heredoc bodies pass (an unquoted heredoc
 body's substitutions are scanned, since those run; a here-string's
-word is literal), while command substitution, backticks, a
+word is literal) and arithmetic passes (`for ((i=0;i<(n-1);i++))`,
+`((a<(b)))`, an assignment subscript `a[i<(j)]=1`; their substitutions
+are scanned, and a subshell or an ordinary argument still refuses a
+process substitution), while command substitution, backticks, a
 double-quoted `$(...)` and a nested `bash` or `sh -c` are scanned
-recursively. A refusal names the rule and the remedy — stderr to an
+recursively, behind `if`/`elif`/`while`/`until`/`time -p` and the
+common wrappers (`env` including `-S`, `command`, `exec`, `timeout`,
+`xargs`, `find -exec`, `sudo`, `nohup`, `setsid`, `stdbuf`, `nice`). A refusal names the rule and the remedy — stderr to an
 absolute file in the lane's own folder — and the lane coordinator by
 name, from the recorded manager or designated coordinator, for a
 false-positive report; it says never to bypass the guard, and never
@@ -72,7 +87,8 @@ other than Bash/Read/Write/Edit, and byte-count filler such as
 `| head -c 0`.
 
 The Python edition parses and reports the key and refuses to launch
-or relaunch it, like `coordinator_lean`.
+or relaunch it, like `coordinator_lean`, a legacy record with no
+launch spec included.
 
 ## Muse and Codex, scoped rather than waved at
 

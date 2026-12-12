@@ -1553,6 +1553,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         arguments: Vec<String>,
         _agent_name: &str,
     ) -> Result<Vec<String>> {
+        // Fail closed (#2994): the wrapper record carries the operator's
+        // arguments, so a profile that cannot be read would drop a lean
+        // or command-guard hook silently instead of refusing the launch.
+        if let Some(name) = record.profile.as_deref() {
+            if self.profile_for_record(record).is_none() {
+                let root = crate::profiles::configuration_root(
+                    Path::new(&record.cwd),
+                    &self.registry,
+                    false,
+                )?;
+                let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
+                if !profiles.contains_key(name) {
+                    return Err(fail(format!(
+                        "recorded launch profile {name:?} is no longer defined; refusing to launch {:?} without the policy it may carry",
+                        record.name
+                    )));
+                }
+            }
+        }
         self.render_relaunch_arguments(record, arguments, true)
     }
 

@@ -3932,6 +3932,11 @@ fn revive_all_snapshots_tokens_and_continues_independent_blocked_records() {
 }
 
 fn profile_fixture() -> (Fixture, AgentRecord, PathBuf) {
+    profile_fixture_with(&[], json!({}))
+}
+
+/// `profile_fixture` with extra profile argv and profile keys (#2994).
+fn profile_fixture_with(extra_argv: &[&str], extra: Value) -> (Fixture, AgentRecord, PathBuf) {
     let fixture = Fixture::new();
     fixture
         .client
@@ -3947,10 +3952,25 @@ fn profile_fixture() -> (Fixture, AgentRecord, PathBuf) {
     let directory = fixture.root.join(".agentctl");
     agent::create_private_directory(&directory, "test profile config", false, false).unwrap();
     let path = directory.join("profiles.json");
-    agent::atomic_json(&path, &json!({"schema":"agentctl-profiles/v1","profiles":{
-        "claude-recovery": {"harness":"claude","mode":"interactive","model":"opus","reasoning_effort":"high",
-            "argv":["--allowedTools","Read","--dangerously-skip-permissions"], "env":{"RECOVERY_MODE":"profile-private-value"}}
-    }})).unwrap();
+    let argv: Vec<String> = ["--allowedTools", "Read", "--dangerously-skip-permissions"]
+        .iter()
+        .chain(extra_argv)
+        .map(|item| (*item).to_owned())
+        .collect();
+    let mut profile = json!({"harness":"claude","mode":"interactive","model":"opus","reasoning_effort":"high",
+        "argv": argv.clone(), "env":{"RECOVERY_MODE":"profile-private-value"}});
+    for (key, value) in extra.as_object().unwrap() {
+        profile[key] = value.clone();
+    }
+    let no_mcp_servers = profile.get("coordinator_lean").is_some();
+    agent::atomic_json(
+        &path,
+        &json!({"schema":"agentctl-profiles/v1","profiles":{
+            "claude-recovery": profile
+        }}),
+    )
+    .unwrap();
+    let harness_args = argv;
     fixture
         .manager()
         .start_with_reasoning_effort(
@@ -3961,11 +3981,8 @@ fn profile_fixture() -> (Fixture, AgentRecord, PathBuf) {
                 harness: "claude".to_owned(),
                 profile: Some("claude-recovery".to_owned()),
                 model: Some("opus".to_owned()),
-                harness_args: vec![
-                    "--allowedTools".to_owned(),
-                    "Read".to_owned(),
-                    "--dangerously-skip-permissions".to_owned(),
-                ],
+                harness_args,
+                no_mcp_servers,
                 environment: vec!["RECOVERY_MODE=profile-private-value".to_owned()],
                 ..StartOptions::default()
             },
@@ -6566,4 +6583,60 @@ fn revive_renders_the_command_guard_a_profile_gained_after_launch() {
         .as_str()
         .unwrap()
         .contains("'command-guard-hook'"));
+}
+
+#[test]
+fn revive_keeps_the_operators_settings_beside_the_rendered_hooks() {
+    // #2994: a profile with its own --settings and the guard (or lean, or
+    // both) revives. The refreshed spec carries the operator's settings,
+    // the candidate the rendered merge, and the recorded spec the rendered
+    // file; the candidate verification must not call that a generation
+    // with no independently pinned runtime, and the merge must keep the
+    // operator's settings.
+    for (extra, lean, hooks) in [
+        (json!({"command_guard": true}), false, 1),
+        (
+            json!({"coordinator_lean": {"lanes": ["worker-hands"]}}),
+            true,
+            1,
+        ),
+        (
+            json!({"coordinator_lean": {"lanes": ["worker-hands"]}, "command_guard": true}),
+            true,
+            2,
+        ),
+    ] {
+        let (fixture, old, _path) =
+            profile_fixture_with(&["--settings", "{\"env\":{\"KEEP\":\"1\"}}"], extra);
+        let manager = fixture.manager();
+        let settings = if lean {
+            crate::lean::settings_path(&manager.registry, "worker")
+        } else {
+            crate::command_guard::settings_path(&manager.registry, "worker")
+        };
+        assert!(
+            old.arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--settings" && pair[1] == settings.display().to_string()),
+            "start: {:?}",
+            old.arguments
+        );
+        manager.revive("worker", false, None, TIMEOUT).unwrap();
+        let new = manager.load("worker").unwrap();
+        assert!(
+            new.arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--settings" && pair[1] == settings.display().to_string()),
+            "revive: {:?}",
+            new.arguments
+        );
+        let rendered: Value =
+            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(rendered["env"]["KEEP"], "1", "{rendered}");
+        assert_eq!(
+            rendered["hooks"]["PreToolUse"].as_array().unwrap().len(),
+            hooks,
+            "{rendered}"
+        );
+    }
 }

@@ -9970,12 +9970,24 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// native conversation when Herdr does not report one, for example a Claude agent anchoring
     /// itself with `$CLAUDE_CODE_SESSION_ID`.
     pub fn anchor(&self, agent_name: &str, replace: bool, session: Option<&str>) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        self.anchor_locked(agent_name, replace, session)
+    }
+
+    /// [`Self::anchor`] with the agent's lifecycle lock already held
+    /// (#2994): the same-pane restart re-anchors under its own lock, and
+    /// taking that flock again from this process deadlocked it forever.
+    fn anchor_locked(
+        &self,
+        agent_name: &str,
+        replace: bool,
+        session: Option<&str>,
+    ) -> Result<Value> {
         if session.is_some_and(|value| value.is_empty() || value.contains('\0')) {
             return Err(fail(
                 "native session id must be nonempty and contain no NUL",
             ));
         }
-        let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
         let mut record = self.load(agent_name)?;
         // Anchors live only in flat schema-1 records, so a nested row is rewritten in that form.
@@ -12205,10 +12217,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         // Coordinator-lean (#2322) and command-guard (#2994) rendering, from
         // the named profile's settings, in one settings file.
-        let (lean, guard) = self.settings_policy(options.profile.as_deref(), &cwd);
+        let (lean, guard) = self.settings_policy(options.profile.as_deref(), &cwd)?;
         if lean.is_some() || guard {
             structured_arguments = self.rendered_settings_arguments(
                 &structured_arguments,
+                None,
                 lean.as_ref(),
                 guard,
                 agent_name,
@@ -14085,13 +14098,32 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
             arguments = crate::profiles::with_strict_mcp(&arguments, &path);
         }
-        if lean_policy.is_some() || guard {
-            arguments = self.rendered_settings_arguments(
-                &arguments,
-                lean_policy.as_ref(),
-                guard,
-                &record.name,
-            )?;
+        if include_settings {
+            // The operator's settings come from the current profile (or
+            // the set override replacing its argv), never the recorded
+            // vector, which a rendered launch already rewrote (#2994).
+            if let Some(profile) = &profile {
+                let source = record.args_override.as_deref().unwrap_or(&profile.argv);
+                arguments = if lean_policy.is_some() || guard {
+                    self.rendered_settings_arguments(
+                        &arguments,
+                        Some(source),
+                        lean_policy.as_ref(),
+                        guard,
+                        &record.name,
+                    )?
+                } else {
+                    // Both policies lost: the stale rendered hooks go, the
+                    // operator's current settings stay.
+                    crate::lean::restore_operator_settings(
+                        &arguments,
+                        source,
+                        &self.registry,
+                        &record.name,
+                    )
+                    .map_err(|error| fail(format!("relaunch of {:?}: {error}", record.name)))?
+                };
+            }
         }
         // The launch's session-only folder trust, as at start; a no-op when already present.
         if let Some(adapter) = crate::harness::adapter(&record.harness) {
@@ -14127,18 +14159,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         &self,
         profile: Option<&str>,
         cwd: &Path,
-    ) -> (Option<crate::lean::LeanPolicy>, bool) {
-        let Some(root) = crate::profiles::configuration_root(cwd, &self.registry, false).ok()
-        else {
-            return (None, false);
+    ) -> Result<(Option<crate::lean::LeanPolicy>, bool)> {
+        // Fail closed (#2994): an unreadable profiles file must not
+        // silently launch a lean or guarded lane without its hooks. A
+        // profile the file does not name stays the caller's own check,
+        // as the strict-MCP rendering above it does.
+        let Some(name) = profile else {
+            return Ok((None, false));
         };
-        let Some((_, profiles)) = crate::profiles::load_profiles(&root, false).ok() else {
-            return (None, false);
-        };
-        match profile.and_then(|name| profiles.get(name)) {
+        let root = crate::profiles::configuration_root(cwd, &self.registry, false)?;
+        let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
+        Ok(match profiles.get(name) {
             Some(profile) => (profile.coordinator_lean.clone(), profile.command_guard),
             None => (None, false),
-        }
+        })
     }
 
     /// Render the agentctl-owned Claude settings of `agent_name`: the lean
@@ -14148,6 +14182,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     fn rendered_settings_arguments(
         &self,
         arguments: &[String],
+        operator_source: Option<&[String]>,
         lean: Option<&crate::lean::LeanPolicy>,
         guard: bool,
         agent_name: &str,
@@ -14191,6 +14226,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         };
         crate::lean::apply_rendered_settings(
             arguments,
+            operator_source,
             &self.registry,
             agent_name,
             &ours,
@@ -16487,7 +16523,7 @@ its drain would also type, so it was not queued",
         self.save(&relaunched)?;
         // Re-anchor here, then in every sibling registry pinning this pane.
         let mut anchored = vec![self.registry.display().to_string()];
-        self.anchor(agent_name, true, session.as_deref())?;
+        self.anchor_locked(agent_name, true, session.as_deref())?;
         if let Some(parent) = self.registry.parent() {
             if let Ok(entries) = std::fs::read_dir(parent) {
                 for entry in entries.flatten() {

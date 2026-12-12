@@ -227,7 +227,152 @@ fn guard_only_comparison_keeps_the_strict_mcp_pin() {
         "/pins/servers.json".to_owned(),
     ];
     assert_eq!(
-        crate::lean::without_rendered_settings(&arguments, registry, "worker", false),
+        crate::lean::without_settings(&arguments, registry, false),
         arguments[2..]
+    );
+}
+
+#[test]
+fn operator_settings_survive_relaunch_restart_and_losing_the_policy() {
+    // #2994: the recorded vector names the rendered file, so a relaunch
+    // reads the operator's --settings from the current profile -- never
+    // from empty (the same-pane restart lost them) and never stale.
+    let fixture = Fixture::new();
+    let profiles = |keep: &str, guard: bool| {
+        json!({"guarded": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions", "--settings",
+                     format!("{{\"env\":{{\"KEEP\":\"{keep}\"}}}}")],
+            "command_guard": guard,
+        }})
+    };
+    write_profiles(&fixture, &profiles("1", true));
+    start(
+        &fixture,
+        "guarded",
+        &[
+            "--dangerously-skip-permissions",
+            "--settings",
+            "{\"env\":{\"KEEP\":\"1\"}}",
+        ],
+    );
+    let manager = fixture.manager();
+    let record = manager.load("worker").unwrap();
+    let settings = crate::command_guard::settings_path(&manager.registry, "worker");
+    let rendered = |path: &Path| -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    };
+    assert_eq!(rendered(&settings)["env"]["KEEP"], "1");
+    // The profile's operator settings move on; a relaunch of the recorded
+    // (rendered) vector merges the current ones, with the hook.
+    write_profiles(&fixture, &profiles("2", true));
+    let again = manager
+        .render_relaunch_arguments(&record, record.arguments.clone(), true)
+        .unwrap();
+    assert_eq!(
+        settings_arguments(&again),
+        vec![&settings.display().to_string()]
+    );
+    assert_eq!(rendered(&settings)["env"]["KEEP"], "2");
+    assert_eq!(hooks(&settings).len(), 1);
+    // The same-pane restart renders through that path before ending
+    // anything; the file it leaves carries the operator's settings.
+    *fixture.client.session_override.lock().unwrap() = Some((
+        Some("claude".to_owned()),
+        record
+            .native_session
+            .as_ref()
+            .map(|native| native.value.clone()),
+    ));
+    manager.anchor("worker", false, None).unwrap();
+    // The fake harness process's command line, for the re-anchor's spec.
+    let pid = manager
+        .load("worker")
+        .unwrap()
+        .harness_identity
+        .unwrap()
+        .pid;
+    let mut line = vec!["/usr/local/bin/claude".to_owned()];
+    line.extend(record.arguments.iter().cloned());
+    fixture
+        .client
+        .command_lines
+        .lock()
+        .unwrap()
+        .insert(pid, line);
+    fs::write(&settings, "{}\n").unwrap();
+    manager.restart_with_resume("worker").unwrap();
+    assert_eq!(rendered(&settings)["env"]["KEEP"], "2");
+    let pane = record.pane_id.clone().unwrap();
+    let launches = fixture.client.launches.lock().unwrap();
+    assert!(
+        launches[&pane]
+            .1
+            .windows(2)
+            .any(|pair| pair[0] == "--settings" && pair[1] == settings.display().to_string()),
+        "the restart launched with the rendered settings: {:?}",
+        launches[&pane].1
+    );
+    drop(launches);
+    assert_eq!(hooks(&settings).len(), 1);
+    // Losing the guard drops the stale rendered hooks and restores the
+    // operator's current --settings.
+    write_profiles(&fixture, &profiles("3", false));
+    let plain = manager
+        .render_relaunch_arguments(&record, record.arguments.clone(), true)
+        .unwrap();
+    assert_eq!(
+        settings_arguments(&plain),
+        vec![&"{\"env\":{\"KEEP\":\"3\"}}".to_owned()],
+        "{plain:?}"
+    );
+}
+
+#[test]
+fn a_headless_profile_that_cannot_be_read_refuses_the_launch() {
+    // #2994: the wrapper record carries the operator's arguments, so a
+    // missing profile must not quietly drop the guard. The profile is
+    // interactive, as a --mode headless start switches one (#1879).
+    let fixture = Fixture::new();
+    let path = write_profiles(
+        &fixture,
+        &json!({"guarded": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions", "--settings", "{\"env\":{\"KEEP\":\"1\"}}"],
+            "command_guard": true,
+        }}),
+    );
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "worker",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec![
+                    "--dangerously-skip-permissions".to_owned(),
+                    "--settings".to_owned(),
+                    "{\"env\":{\"KEEP\":\"1\"}}".to_owned(),
+                ],
+                launch: false,
+                profile: Some("guarded".to_owned()),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    // The wrapper launch rendering keeps the operator's settings.
+    let record = manager.load("worker").unwrap();
+    manager
+        .render_relaunch_arguments(&record, record.arguments.clone(), true)
+        .unwrap();
+    let settings = crate::command_guard::settings_path(&manager.registry, "worker");
+    let rendered: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(rendered["env"]["KEEP"], "1");
+    assert_eq!(hooks(&settings).len(), 1);
+    fs::remove_file(&path).unwrap();
+    let error = manager.relaunch_headless("worker").unwrap_err().to_string();
+    assert!(
+        error.contains("guarded") || error.contains("profiles"),
+        "{error}"
     );
 }

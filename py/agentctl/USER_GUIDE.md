@@ -4311,17 +4311,28 @@ headless wrapper) agentctl renders a PreToolUse hook into the agent's one
 `--settings` file, merging the profile's own settings; a profile that is
 also `coordinator_lean` keeps the lean file with both hooks in it. The
 hook refuses process substitution (`<(...)`, `>(...)`), `/dev/` device
-paths (including discarding stderr to a device), a filler pipe that keeps
-zero lines (`| head -0`, and the `-n 0` and `--lines=0` forms), and Read,
-Write or Edit under `/dev/`. Merging stderr with `2>&1` is never refused.
-The Bash scan is shell-aware: quoted and escaped text, comments, heredoc
-bodies and grep patterns pass, while command substitution, a double-quoted
-`$(...)` and a nested `bash` or `sh -c` are scanned. A refusal names the
+paths (including discarding stderr to a device and an attached option
+such as `curl -so/dev/null`), a filler pipe whose last `head` count keeps
+zero lines (`| head -0`, and the `-n 0` and `--lines=0` forms; `-n0 -c5`
+keeps output and passes), and Read, Write or Edit under `/dev/`. Merging
+stderr with `2>&1` is never refused. The Bash scan is shell-aware: quoted
+and escaped text, comments, heredoc bodies, grep patterns and arithmetic
+(`for ((i=0;i<(n-1);i++))`, `a[i<(j)]=1`) pass, while command
+substitution, a double-quoted `$(...)` and a nested `bash` or `sh -c` are
+scanned, behind shell grammar and the common wrappers (`env` including
+`-S`, `time`, `timeout`, `xargs`, `find -exec`, `sudo`, `nohup`,
+`setsid`, `stdbuf`, `nice`). A refusal names the
 rule, the remedy (stderr to an absolute file in the lane's own folder) and
 the lane coordinator to report a false positive to; it never echoes the
-command. This is an accident guard, not a security boundary: variables and
-expansions, `eval`, scripts and other interpreters, a fully quoted device
-path as an ordinary argument, and symlinks can pass. `agentctl status
+command. The operator's settings are read from the current profile at
+every real launch, so a same-pane restart, revive or headless relaunch
+keeps them beside the hook, and losing the key restores them without the
+rendered hooks; a headless profile that cannot be read refuses the launch.
+This is an accident guard, not a security boundary: variables and
+expansions, `eval`, scripts and other interpreters, a fully quoted or
+relative (`dev/null` after a `cd`, `./dev/null`) device path, another
+wrapper (`ssh`, `su`, `flock -c`, `watch`, a container tool), and
+symlinks can pass. `agentctl status
 NAME` shows `command_guard` for a guarded agent. The harness support
 matrix records what a Muse plugin route would cost and what Codex lacks.
 

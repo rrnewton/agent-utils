@@ -362,6 +362,27 @@ class _ProfileRefresh:
     flags: list[str]
 
 
+def _refuse_rust_only_launch(record: AgentRecord, selected: LaunchProfile) -> None:
+    """Rust-only rendering refuses by name on every relaunch path (#2994),
+    a legacy record with no launch spec included: it never reaches the
+    profile refresh, so checking only there launched it unguarded."""
+    if selected.strict_mcp_config is not None:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares strict_mcp_config, "
+            "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
+        )
+    if selected.command_guard:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares command_guard, "
+            "which only the Rust edition of agentctl enforces; relaunch it with the Rust agentctl"
+        )
+    if selected.no_mcp_servers or selected.coordinator_lean:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares no-MCP or coordinator-lean rendering, "
+            "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
+        )
+
+
 def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRefresh | None:
     """Rebuild ``record``'s launch from its profile as it stands now (#1928).
 
@@ -393,21 +414,7 @@ def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRef
     # #2558: arguments set with `agentctl set` replace the profile's argv
     # on this relaunch, as in the Rust edition; the strict pin is refused
     # by name here (only the Rust edition renders it).
-    if selected.strict_mcp_config is not None:
-        raise AgentDeliveryError(
-            f"recorded launch profile {record.profile!r} declares strict_mcp_config, "
-            "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
-        )
-    if selected.command_guard:
-        raise AgentDeliveryError(
-            f"recorded launch profile {record.profile!r} declares command_guard, "
-            "which only the Rust edition of agentctl enforces; relaunch it with the Rust agentctl"
-        )
-    if selected.no_mcp_servers or selected.coordinator_lean:
-        raise AgentDeliveryError(
-            f"recorded launch profile {record.profile!r} declares no-MCP or coordinator-lean rendering, "
-            "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
-        )
+    _refuse_rust_only_launch(record, selected)
     if record.args_override is not None:
         # As the Rust renderer: the allow-list against the profile's argv,
         # and no effort form (set stores effort in reasoning_effort).
@@ -536,6 +543,7 @@ def _policy(manager: ManagedAgents, record: AgentRecord) -> _LaunchPolicy:
             selected = profiles.get(record.profile)
             if selected is None:
                 raise AgentDeliveryError("recorded launch profile is missing")
+            _refuse_rust_only_launch(record, selected)
             if (selected.harness != record.harness or selected.mode != record.mode
                     or selected.model != record.model or selected.reasoning_effort != record.reasoning_effort
                     or selected.argv != extra):

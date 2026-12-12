@@ -1279,14 +1279,18 @@ An opt-in Claude launch-profile key (`command_guard: true` in
 ending in `|| exit 2`) refusing process substitution, `/dev/` device
 paths, a filler `| head -0` (with its `-n 0` / `--lines=0` forms), and
 Read/Write/Edit under `/dev/`. `2>&1` is never refused. The scan is
-shell-aware for quotes, comments, escapes, heredocs, substitutions and
-nested `bash`/`sh -c`; variables, `eval`, scripts, symlinks and the rest
-of the module's named residuals make it an accident guard, not a security
-boundary. A guard-only launch renders `REGISTRY/command-guard-settings/NAME.json`;
-with `coordinator_lean` both hooks share the lean file, and re-rendering
-recognises either rendered file, so a relaunch is idempotent and the
-revive candidate comparison strips it (guard-only keeps its MCP
-arguments in that comparison).
+shell-aware for quotes, comments, escapes, heredocs, substitutions,
+arithmetic and a nested `bash`/`sh -c` behind shell grammar and the
+common wrappers; variables, `eval`, scripts, a relative device path,
+another wrapper, symlinks and the rest of the module's named residuals
+make it an accident guard, not a security boundary. A guard-only launch
+renders `REGISTRY/command-guard-settings/NAME.json`; with
+`coordinator_lean` both hooks share the lean file. A real launch reads
+the operator's `--settings` from the current profile, so restart, revive
+and the headless wrapper keep them beside the hooks (a headless profile
+that cannot be read refuses), and the revive candidate comparison checks
+the settings unit separately from the rest (guard-only keeps its MCP
+arguments).
 
 - **Claude Code**: supported, at `start` and every relaunch through the
   one renderer. Interactive and headless (below). A takeover's

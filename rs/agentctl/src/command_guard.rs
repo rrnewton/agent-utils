@@ -8,12 +8,19 @@
 //!
 //! This is an accident guard, not a security boundary. The Bash scan is
 //! shell-aware for quotes, comments, escapes, heredocs, command
-//! substitution, double-quoted `$(...)`, and nested `bash`/`sh -c`, but a
-//! determined or indirect command can pass: variables and parameter or
-//! brace expansion, `eval`, scripts and other interpreters, aliases and
-//! functions defined elsewhere, a fully quoted device path passed as an
-//! ordinary argument, symlinks, dynamically built words, and tools other
-//! than Bash/Read/Write/Edit are residuals. Refusals name a rule and a
+//! substitution, double-quoted `$(...)`, arithmetic, and a nested
+//! `bash`/`sh -c` behind the common wrappers (`env` including `-S`,
+//! `command`, `exec`, `time`, `timeout`, `xargs`, `find -exec`, `sudo`,
+//! `nohup`, `setsid`, `stdbuf`, `nice`), but a determined or indirect
+//! command can pass: variables and parameter or brace expansion, `eval`,
+//! scripts and other interpreters, aliases and functions defined
+//! elsewhere, a fully quoted device path passed as an ordinary argument,
+//! a relative device path (`dev/null` after a `cd`, `./dev/null`,
+//! `../dev/null` -- the scan knows no cwd), symlinks, dynamically built
+//! words, another wrapper (`ssh`, `su`/`runuser`/`doas`, `flock -c`,
+//! `watch`, `parallel`, a container or namespace tool, a wrapper option
+//! this scan does not know), and tools other than Bash/Read/Write/Edit
+//! are residuals. Refusals name a rule and a
 //! remedy only; they never echo the command or a path from it.
 
 use std::path::{Path, PathBuf};
@@ -131,7 +138,9 @@ pub(crate) fn decide(input: &Value, coordinator: Option<&str>) -> Result<Decisio
             } else if let Some(cwd) = input["cwd"].as_str().filter(|cwd| cwd.starts_with('/')) {
                 format!("{cwd}/{path}")
             } else {
-                return Ok(Decision::Pass);
+                // No cwd to resolve against: block (the settings' exit 2)
+                // rather than pass a path that may be a device.
+                return Err("the relative file call has no cwd".to_owned());
             };
             under_dev(&absolute).then_some(Rule::DeviceFile)
         }
@@ -159,10 +168,27 @@ fn under_dev(path: &str) -> bool {
     parts.len() >= 2 && parts[0] == "dev"
 }
 
-/// Whether a word carries an absolute `/dev/` path, at its start or after
-/// a separator such as `=` (for example `--output=/dev/null`).
+/// Whether a word carries an absolute `/dev/` path, at its start, after
+/// a separator such as `=` (for example `--output=/dev/null`), or attached
+/// to an option cluster (`curl -so/dev/null`, `wget -qO/dev/null`,
+/// `gcc -o/dev/null`). A relative `a/dev/null` is not one.
+///
+/// Linear in the word (#2994): a candidate's suffix stops at every
+/// separator another candidate could follow, so suffixes never overlap
+/// and a long `+/a+/a...` word cannot make the hook quadratic against
+/// its timeout. A device path spelled with such a separator before a
+/// `..` that resolves back under `/dev/` is a residual of that bound.
 fn word_has_device(word: &str) -> bool {
     let chars: Vec<char> = word.chars().collect();
+    // Where a leading option cluster ends, computed once.
+    let cluster = if chars.first() == Some(&'-') {
+        1 + chars[1..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == '-')
+            .count()
+    } else {
+        0
+    };
     chars.iter().enumerate().any(|(index, character)| {
         if *character != '/' {
             return false;
@@ -171,7 +197,9 @@ fn word_has_device(word: &str) -> bool {
             || matches!(
                 chars[index - 1],
                 '=' | ',' | ':' | '{' | '(' | '[' | '+' | '@'
-            );
+            )
+            // An option cluster and nothing else before the slash.
+            || (cluster > 0 && index == cluster);
         if !before_ok {
             return false;
         }
@@ -181,7 +209,12 @@ fn word_has_device(word: &str) -> bool {
         }
         let suffix: String = chars[index..]
             .iter()
-            .take_while(|c| !matches!(c, '=' | ',' | ':' | '}' | ']' | '\u{1}'))
+            .take_while(|c| {
+                !matches!(
+                    c,
+                    '=' | ',' | ':' | '}' | ']' | ')' | '+' | '@' | '{' | '(' | '[' | '\u{1}'
+                )
+            })
             .collect();
         under_dev(&suffix)
     })
@@ -444,13 +477,100 @@ impl Scanner {
         }
     }
 
-    fn word(&mut self) -> Word {
+    /// Consume `name[arithmetic]=` at the cursor, scanning only the
+    /// subscript's substitutions (#2994): `a[i<(j)]=1` is an arithmetic
+    /// comparison, where the same text as an ordinary argument
+    /// (`echo a[i<(j)]=1`) really is a process substitution, so the
+    /// caller offers this only in command position.
+    fn assignment_subscript(&mut self, word: &mut Word) -> bool {
+        let start = self.position;
+        let mut index = start;
+        while self
+            .chars
+            .get(index)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+        {
+            index += 1;
+        }
+        let name = &self.chars[start..index];
+        if name.is_empty()
+            || !(name[0].is_ascii_alphabetic() || name[0] == '_')
+            || self.chars.get(index) != Some(&'[')
+        {
+            return false;
+        }
+        let end = self.matching(index, '[', ']');
+        if end == 0 || self.chars.get(end - 1) != Some(&']') {
+            return false;
+        }
+        let suffix = match (self.chars.get(end), self.chars.get(end + 1)) {
+            (Some('='), _) => 1,
+            (Some('+'), Some('=')) => 2,
+            _ => return false,
+        };
+        let inner = self.text(index + 1, end - 1);
+        word.unquoted = true;
+        word.text = format!(
+            "{}[\u{1}]{}",
+            self.text(start, index),
+            self.text(end, end + suffix)
+        );
+        self.position = end + suffix;
+        self.note(scan_substitutions(&inner, self.depth + 1));
+        true
+    }
+
+    /// The end of a `((...))` arithmetic command at the cursor, when it
+    /// is one (#2994). Bash decides the same way: the paren that brings
+    /// the depth back to one must be followed at once by the closing
+    /// paren, so `((a<(b)))` and `for ((i=0;i<(n);i++))` are arithmetic
+    /// while `((echo hi); (echo bye))` and `((a) )` are subshells whose
+    /// commands the ordinary scan must still see.
+    fn arithmetic_end(&self) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut index = self.position;
+        while index < self.chars.len() {
+            match self.chars[index] {
+                '\\' => index += 2,
+                '\'' => index = self.skip_single(index),
+                '"' => index = self.skip_double(index),
+                '`' => index = self.skip_backtick(index),
+                '$' if self.chars.get(index + 1) == Some(&'(') => {
+                    index = self.matching(index + 1, '(', ')');
+                }
+                '$' if self.chars.get(index + 1) == Some(&'{') => {
+                    index = self.matching(index + 1, '{', '}');
+                }
+                '(' => {
+                    depth += 1;
+                    index += 1;
+                }
+                ')' => {
+                    depth -= 1;
+                    index += 1;
+                    if depth == 1 {
+                        return (self.chars.get(index) == Some(&')')).then_some(index + 1);
+                    }
+                    if depth == 0 {
+                        return None;
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        None
+    }
+
+    fn word(&mut self, assignment_ok: bool) -> Word {
         let mut word = Word {
             text: String::new(),
             unquoted: false,
             quoted: false,
             redirect_target: false,
         };
+        if assignment_ok {
+            self.assignment_subscript(&mut word);
+        }
         while let Some(c) = self.peek(0) {
             if c.is_whitespace() || "|&;<>()".contains(c) {
                 break;
@@ -554,6 +674,9 @@ impl Scanner {
         // Some(literal): the next word is a redirection target; a
         // here-string's word is literal input, not a path.
         let mut redirect: Option<bool> = None;
+        // Whether the next word starts a command (#2994): only there is
+        // `((...))` arithmetic and `a[i<(j)]=1` an assignment subscript.
+        let mut command_position = true;
         while let Some(c) = self.peek(0) {
             if self.rule.is_some() {
                 break;
@@ -563,6 +686,7 @@ impl Scanner {
                 '\n' => {
                     self.position += 1;
                     redirect = None;
+                    command_position = true;
                     tokens.push(Token::Separator);
                     self.heredoc_bodies(&mut heredocs);
                 }
@@ -573,6 +697,7 @@ impl Scanner {
                 }
                 '|' => {
                     redirect = None;
+                    command_position = true;
                     if self.peek(1) == Some('|') {
                         self.position += 2;
                         tokens.push(Token::Separator);
@@ -587,19 +712,39 @@ impl Scanner {
                         redirect = Some(false);
                     } else {
                         redirect = None;
+                        command_position = true;
                         self.position += if self.peek(1) == Some('&') { 2 } else { 1 };
                         tokens.push(Token::Separator);
                     }
                 }
                 ';' => {
                     redirect = None;
+                    command_position = true;
                     while matches!(self.peek(0), Some(';' | '&')) {
                         self.position += 1;
                     }
                     tokens.push(Token::Separator);
                 }
+                '(' if command_position
+                    && redirect.is_none()
+                    && self.peek(1) == Some('(')
+                    && self.arithmetic_end().is_some() =>
+                {
+                    let end = self.arithmetic_end().expect("checked above");
+                    let inner = self.text(self.position + 2, end - 2);
+                    self.position = end;
+                    self.note(scan_substitutions(&inner, self.depth + 1));
+                    command_position = false;
+                    tokens.push(Token::Word(Word {
+                        text: "((...))".to_owned(),
+                        unquoted: true,
+                        quoted: false,
+                        redirect_target: false,
+                    }));
+                }
                 '(' | ')' => {
                     redirect = None;
+                    command_position = true;
                     self.position += 1;
                     tokens.push(Token::Separator);
                 }
@@ -611,9 +756,29 @@ impl Scanner {
                     redirect = self.redirection(c, &mut heredocs);
                 }
                 _ => {
-                    let mut word = self.word();
+                    let mut word = self.word(command_position && redirect.is_none());
                     if word.text.is_empty() && !word.quoted {
                         continue; // a lone line continuation
+                    }
+                    if redirect.is_none() {
+                        command_position = matches!(
+                            word.text.as_str(),
+                            "if" | "elif"
+                                | "while"
+                                | "until"
+                                | "then"
+                                | "do"
+                                | "else"
+                                | "!"
+                                | "{"
+                                | "time"
+                                | "coproc"
+                                | "for"
+                        ) || (command_position
+                            && (is_assignment(&word.text)
+                                || matches!(word.text.as_str(), "-p" | "--")
+                                || (!word.text.is_empty()
+                                    && word.text.chars().all(|c| c.is_ascii_digit()))));
                     }
                     match redirect.take() {
                         Some(literal) => {
@@ -650,7 +815,7 @@ impl Scanner {
             while matches!(self.peek(0), Some(' ' | '\t')) {
                 self.position += 1;
             }
-            let delimiter = self.word();
+            let delimiter = self.word(false);
             if !delimiter.text.is_empty() {
                 heredocs.push(Heredoc {
                     delimiter: delimiter.text,
@@ -705,41 +870,41 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// The words of a segment from its command name on: leading assignments,
-/// descriptor numbers and plain prefixes (`env`, `command`, `exec`, `time`,
-/// `!`, braces) skipped with their simple options.
+/// descriptor numbers and shell grammar skipped (#2994). A condition is a
+/// command (`if`, `elif`, `while`, `until`), as is what follows `then`,
+/// `do`, `else`, `!`, a brace, `coproc` (with its optional name before a
+/// brace or arithmetic command), and `for` with its arithmetic header.
 fn command_words<'a, 'b>(words: &'a [&'b Word]) -> &'a [&'b Word] {
     let mut index = 0;
     while index < words.len() {
         let text = words[index].text.as_str();
+        if text == "coproc"
+            && words
+                .get(index + 2)
+                .is_some_and(|next| matches!(next.text.as_str(), "{" | "((...))"))
+        {
+            index += 2; // coproc NAME { ...; }
+            continue;
+        }
         if is_assignment(text)
             || (!text.is_empty() && text.chars().all(|c| c.is_ascii_digit()))
             || matches!(
                 text,
-                "!" | "{" | "}" | "time" | "coproc" | "then" | "do" | "else"
+                "!" | "{"
+                    | "}"
+                    | "coproc"
+                    | "for"
+                    | "((...))"
+                    | "if"
+                    | "elif"
+                    | "while"
+                    | "until"
+                    | "then"
+                    | "do"
+                    | "else"
             )
         {
             index += 1;
-            continue;
-        }
-        if matches!(basename(text), "env" | "command" | "exec") {
-            let kind = basename(text).to_owned();
-            index += 1;
-            while index < words.len() {
-                let option = words[index].text.as_str();
-                if option == "--" {
-                    index += 1;
-                    break;
-                }
-                if kind == "env" && is_assignment(option) {
-                    index += 1;
-                } else if matches!(option, "-u" | "-C" | "-a" | "--unset" | "--chdir") {
-                    index += 2;
-                } else if option.starts_with('-') && option.len() > 1 {
-                    index += 1;
-                } else {
-                    break;
-                }
-            }
             continue;
         }
         break;
@@ -747,14 +912,282 @@ fn command_words<'a, 'b>(words: &'a [&'b Word]) -> &'a [&'b Word] {
     &words[index.min(words.len())..]
 }
 
-fn zero_count(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| c == '0')
+/// How a common wrapper's own arguments are skipped (#2994): short options
+/// taking a value (attached or separate), short options whose value is
+/// optional and so only ever attached, long options taking a value (a GNU
+/// abbreviation counts), plain operands before the command (`timeout`'s
+/// duration), whether assignments may precede it, and whether the command
+/// inherits the pipe (`xargs` eats it itself, so its `head -0` is no
+/// filler). An option this does not know is read as a flag, a residual.
+struct Wrapper {
+    short_value: &'static str,
+    short_optional: &'static str,
+    long_value: &'static [&'static str],
+    operands: usize,
+    assignments: bool,
+    stdin: bool,
 }
 
-/// `head` keeping zero lines: `-0`, `-n 0`, `-n0`, combined short forms,
-/// `--lines 0` and `--lines=0` (the widening past plain `-0` is named in
-/// #2994). A negative count keeps all but a tail and is not filler.
+fn wrapper(kind: &str) -> Option<Wrapper> {
+    let plain = |short_value, long_value| Wrapper {
+        short_value,
+        short_optional: "",
+        long_value,
+        operands: 0,
+        assignments: false,
+        stdin: true,
+    };
+    Some(match kind {
+        // The bash keyword takes -p; an external time also -o FILE -f FMT.
+        "time" => plain("of", &["output", "format"]),
+        "command" | "builtin" => plain("", &[]),
+        "exec" => plain("a", &[]),
+        "nohup" | "setsid" => plain("", &[]),
+        "stdbuf" => plain("ioe", &["input", "output", "error"]),
+        "nice" => plain("n", &["adjustment"]),
+        "timeout" => Wrapper {
+            operands: 1,
+            ..plain("ks", &["kill-after", "signal"])
+        },
+        "sudo" => Wrapper {
+            assignments: true,
+            ..plain(
+                "CDghpRrtTuU",
+                &[
+                    "close-from",
+                    "chdir",
+                    "group",
+                    "host",
+                    "prompt",
+                    "chroot",
+                    "role",
+                    "type",
+                    "command-timeout",
+                    "user",
+                    "other-user",
+                ],
+            )
+        },
+        "xargs" => Wrapper {
+            short_optional: "eil",
+            stdin: false,
+            ..plain(
+                "adEILnPs",
+                &[
+                    "arg-file",
+                    "delimiter",
+                    "max-lines",
+                    "max-args",
+                    "max-procs",
+                    "process-slot-var",
+                    "max-chars",
+                ],
+            )
+        },
+        _ => return None,
+    })
+}
+
+/// Where `wrapper`'s command starts in `arguments`, or `None` when it
+/// names none.
+fn wrapper_command(wrapper: &Wrapper, arguments: &[&Word]) -> Option<usize> {
+    let mut index = skip_options(
+        arguments,
+        wrapper.short_value,
+        wrapper.short_optional,
+        wrapper.long_value,
+        wrapper.assignments,
+    );
+    index += wrapper.operands;
+    // Assignments may also follow the operands (sudo VAR=value command
+    // has none, but the shape costs nothing).
+    while wrapper.assignments
+        && arguments
+            .get(index)
+            .is_some_and(|word| is_assignment(&word.text))
+    {
+        index += 1;
+    }
+    (index < arguments.len()).then_some(index)
+}
+
+/// The first argument that is not an option (or, with `assignments`, an
+/// assignment), honouring `--`.
+fn skip_options(
+    arguments: &[&Word],
+    short_value: &str,
+    short_optional: &str,
+    long_value: &[&str],
+    assignments: bool,
+) -> usize {
+    let mut index = 0;
+    while index < arguments.len() {
+        let text = arguments[index].text.as_str();
+        if text == "--" {
+            return index + 1;
+        }
+        if assignments && is_assignment(text) {
+            index += 1;
+            continue;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            index += 1;
+            if !attached
+                && !name.is_empty()
+                && long_value.iter().any(|option| option.starts_with(name))
+            {
+                index += 1;
+            }
+            continue;
+        }
+        let Some(short) = text.strip_prefix('-').filter(|short| !short.is_empty()) else {
+            break;
+        };
+        index += 1;
+        // A cluster: a value option takes the rest of the cluster, or the
+        // next argument; an optional value takes only the rest.
+        for (at, option) in short.char_indices() {
+            if short_optional.contains(option) || option.is_ascii_digit() {
+                break; // -i{}, nice -5, xargs -0
+            }
+            if short_value.contains(option) {
+                if at + option.len_utf8() == short.len() {
+                    index += 1;
+                }
+                break;
+            }
+        }
+    }
+    index.min(arguments.len())
+}
+
+/// `env` (#2994): assignments and its options, and `-S`, whose split
+/// string plus the arguments after it are scanned as the `env` command
+/// they spell (`env -S 'sh -c' 'cat /dev/null'`, `env -S "-i sh -c x"`).
+fn env_rule(arguments: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule> {
+    let mut index = 0;
+    while index < arguments.len() {
+        let text = arguments[index].text.as_str();
+        // -S, -iS, --split-string and its abbreviations, attached or not.
+        let split = text
+            .strip_prefix("--")
+            .and_then(|long| {
+                let (name, attached) = match long.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (long, None),
+                };
+                (!name.is_empty() && "split-string".starts_with(name))
+                    .then(|| attached.unwrap_or_default().to_owned())
+            })
+            .or_else(|| {
+                let short = text.strip_prefix('-')?;
+                let at = short.find('S')?;
+                // Only flags before the S: -uS unsets a name.
+                short[..at]
+                    .chars()
+                    .all(|c| matches!(c, 'i' | '0' | 'v'))
+                    .then(|| short[at + 1..].to_owned())
+            });
+        if let Some(attached) = split {
+            let (string, rest) = if attached.is_empty() {
+                (arguments.get(index + 1)?.text.clone(), index + 2)
+            } else {
+                (attached, index + 1)
+            };
+            let rest: Vec<String> = arguments[rest.min(arguments.len())..]
+                .iter()
+                .map(|word| shell_quote(&word.text))
+                .collect();
+            return scan(&format!("env {string} {}", rest.join(" ")), depth + 1);
+        }
+        if text == "--" {
+            index += 1;
+            break;
+        }
+        if text == "-" || is_assignment(text) {
+            index += 1;
+            continue;
+        }
+        // One option at a time, so a -S after another option is seen.
+        if let Some(long) = text.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            index += 1;
+            if !attached
+                && ["unset", "chdir"]
+                    .iter()
+                    .any(|option| !name.is_empty() && option.starts_with(name))
+            {
+                index += 1;
+            }
+        } else if let Some(short) = text.strip_prefix('-').filter(|s| !s.is_empty()) {
+            index += 1;
+            for (at, option) in short.char_indices() {
+                if matches!(option, 'u' | 'C') {
+                    if at + 1 == short.len() {
+                        index += 1;
+                    }
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    let rest = &arguments[index.min(arguments.len())..];
+    (!rest.is_empty()).then(|| segment_rule(rest, after_pipe, depth))?
+}
+
+/// Every `find -exec`/`-execdir`/`-ok`/`-okdir` command in `arguments`,
+/// each ending at its `;` or `+` (#2994). The pipe is find's, not theirs.
+fn find_rule(arguments: &[&Word], depth: usize) -> Option<Rule> {
+    let mut index = 0;
+    while index < arguments.len() {
+        if matches!(
+            arguments[index].text.as_str(),
+            "-exec" | "-execdir" | "-ok" | "-okdir"
+        ) {
+            let start = index + 1;
+            let end = arguments[start..]
+                .iter()
+                .position(|word| matches!(word.text.as_str(), ";" | "+"))
+                .map_or(arguments.len(), |at| start + at);
+            if let Some(rule) = segment_rule(&arguments[start..end], false, depth) {
+                return Some(rule);
+            }
+            index = end;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// A count that is zero: `0`, `00`, `+0`, `0K`. A negative count keeps
+/// all but a tail and is not zero here.
+fn zero_count(text: &str) -> bool {
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    digits > 0
+        && text[..digits].chars().all(|c| c == '0')
+        && text[digits..].chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// `head` keeping zero lines, by GNU head's own rule (#2994, checked
+/// against the real head): the last count specified wins, lines or bytes,
+/// so `-n5 -n0` and `-c5 -n0` keep nothing while `-n0 -n5` and `-n0 -c5`
+/// keep output. Only a last count of zero *lines* is filler (`-c 0` stays
+/// the named byte-count residual). Forms: `-0`, `-n 0`, `-n +0`, `-n0`,
+/// combined short forms, `--lines 0`, `--lines=0` and a GNU abbreviation
+/// such as `--line=0`; options after a file still count, `--` ends them.
 fn filler_head(arguments: &[&Word]) -> bool {
+    // Some(zero lines) for a lines count, None-reset for a bytes count.
+    let mut last: Option<bool> = None;
     let mut index = 0;
     while index < arguments.len() {
         let text = arguments[index].text.as_str();
@@ -762,38 +1195,55 @@ fn filler_head(arguments: &[&Word]) -> bool {
         if text == "--" {
             break;
         }
-        if let Some(count) = text.strip_prefix("--lines=") {
-            return zero_count(count);
-        }
-        if text == "--lines" {
-            return arguments
-                .get(index)
-                .is_some_and(|next| zero_count(&next.text));
-        }
-        if text.starts_with("--") {
+        if let Some(long) = text.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let lines = !name.is_empty() && "lines".starts_with(name);
+            if lines || (!name.is_empty() && "bytes".starts_with(name)) {
+                let value = match attached {
+                    Some(value) => value.to_owned(),
+                    None => {
+                        let value = arguments
+                            .get(index)
+                            .map_or_else(String::new, |word| word.text.clone());
+                        index += 1;
+                        value
+                    }
+                };
+                last = lines.then(|| zero_count(&value));
+            }
             continue;
         }
         let Some(short) = text.strip_prefix('-').filter(|short| !short.is_empty()) else {
-            continue;
+            continue; // a file; GNU head permutes options after it
         };
-        if zero_count(short) {
-            return true;
-        }
-        if let Some(at) = short.find('n') {
-            // Only flags before the n: `-cn` takes the n as a byte count.
-            if short[..at].chars().all(|c| matches!(c, 'q' | 'v' | 'z')) {
-                let rest = &short[at + 1..];
-                return if rest.is_empty() {
-                    arguments
-                        .get(index)
-                        .is_some_and(|next| zero_count(&next.text))
-                } else {
-                    zero_count(rest)
-                };
+        for (at, option) in short.char_indices() {
+            let rest = &short[at + option.len_utf8()..];
+            match option {
+                'q' | 'v' | 'z' => continue,
+                'n' | 'c' => {
+                    let value = if rest.is_empty() {
+                        let value = arguments
+                            .get(index)
+                            .map_or_else(String::new, |word| word.text.clone());
+                        index += 1;
+                        value
+                    } else {
+                        rest.to_owned()
+                    };
+                    last = (option == 'n').then(|| zero_count(&value));
+                }
+                c if c.is_ascii_digit() => {
+                    last = Some(zero_count(&short[at..]));
+                }
+                _ => {}
             }
+            break;
         }
     }
-    false
+    last == Some(true)
 }
 
 /// The command a `bash`/`sh -c` runs, when the segment is one. A script
@@ -829,7 +1279,13 @@ fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize) -> Option<Rule>
     match basename(&command.text) {
         "head" if after_pipe && filler_head(arguments) => Some(Rule::FillerHead),
         "bash" | "sh" => nested_shell_command(arguments).and_then(|inner| scan(inner, depth + 1)),
-        _ => None,
+        "env" => env_rule(arguments, after_pipe, depth),
+        "find" => find_rule(arguments, depth),
+        kind => {
+            let wrapper = wrapper(kind)?;
+            let at = wrapper_command(&wrapper, arguments)?;
+            segment_rule(&arguments[at..], after_pipe && wrapper.stdin, depth)
+        }
     }
 }
 
@@ -995,6 +1451,168 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_passes_and_process_substitution_still_refuses() {
+        for command in [
+            "for ((i=0;i<(n-1);i++)); do echo $i; done",
+            "for((i=0;i<(n-1);i++)); do echo $i; done",
+            "((a<(b)))",
+            "a[i<(j)]=1",
+            "a[i<(j)]+=1",
+            "x=1 a[i<(j)]=1",
+            "((a[0<(1)]=5))",
+            "if ((a<(b))); then echo y; fi",
+            "while ((i<(n))); do ((i++)); done",
+            "time -p ((a<(b)))",
+            "! ((a<(b)))",
+            "((a=$(echo 1)))",
+            "a[$(echo 0)]=z",
+            "cmd | ((a<(b)))",
+            "for ((i=0;i<2;i++)) do bash -c 'echo ok'; done",
+            "((a & b | c))",
+            "((a<<2))",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        for command in [
+            "diff <(a) b",
+            // An ordinary argument, not an assignment: bash really runs a
+            // process substitution here.
+            "echo a[i<(j)]=1",
+            "((echo hi); diff <(a) b)",
+            "((echo hi); (diff <(a) b))",
+            "for ((i=0;i<2;i++)); do diff <(a) b; done",
+        ] {
+            assert_eq!(bash(command), Some(Rule::ProcessSubstitution), "{command}");
+        }
+        for command in [
+            "((a=$(cat /dev/null)))",
+            "a[$(cat /dev/null)]=1",
+            "a[i<(j)]=$(cat /dev/null)",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+    }
+
+    #[test]
+    fn attached_option_device_paths_are_refused() {
+        for command in [
+            "curl -so/dev/null https://example.test",
+            "wget -qO/dev/null https://example.test",
+            "gcc -o/dev/null x.c",
+            "curl -o//dev/null x",
+            "cmd --output=/dev/null",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+        for command in [
+            "cat a/dev/null",
+            "gcc -I/usr/include -o out x.c",
+            "ls -la /",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        // Linear, not quadratic, on a word full of candidates (#2994):
+        // suffixes stop at the next separator, so this is one pass.
+        let long = format!(
+            "cmd x{} y{} z{}",
+            "+/a".repeat(50_000),
+            "=/x".repeat(50_000),
+            "-".repeat(50_000)
+        );
+        assert_eq!(bash(&long), None);
+        let long = format!("cmd x{}+/dev/null", "+/a".repeat(50_000));
+        assert_eq!(bash(&long), Some(Rule::DevicePath));
+    }
+
+    #[test]
+    fn filler_head_is_the_last_count_wins() {
+        // Checked against GNU head: the last count, lines or bytes, wins.
+        for command in [
+            "cmd | head -n5 -n0",
+            "cmd | head -c5 -n0",
+            "cmd | head --line=0",
+            "cmd | head --l 0",
+            "cmd | head -n +0",
+            "cmd | head -n+0",
+            "cmd | head --lines=+0",
+            "cmd | head file -n0",
+            "cmd | head -n0K",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+        for command in [
+            "cmd | head -n0 -n5",
+            "cmd | head -n0 -c5",
+            "cmd | head -0 -n5",
+            "cmd | head -n0 --bytes=5",
+            "cmd | head -n +5",
+            "cmd | head -n -0",
+            "cmd | head -c 0",
+            "cmd | head -n5 -- -n0",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn nested_shells_behind_grammar_and_wrappers_are_scanned() {
+        let bad = "sh -c 'cat /dev/null'";
+        let commands = [
+            format!("if {bad}; then echo y; fi"),
+            format!("if x; then echo a; elif {bad}; then echo b; fi"),
+            format!("while {bad}; do break; done"),
+            format!("until {bad}; do break; done"),
+            format!("time -p {bad}"),
+            format!("time {bad}"),
+            format!("! {bad}"),
+            format!("timeout 5 {bad}"),
+            format!("timeout -k 2 -s TERM 5s {bad}"),
+            format!("timeout --kill-after=2 --foreground 5 {bad}"),
+            format!("echo x | xargs -r {bad}"),
+            format!("xargs -0 -n1 -I {{}} {bad} _"),
+            format!("xargs -r -a list.txt {bad}"),
+            format!("find . -name x -exec {bad} \\;"),
+            format!("find . -exec {bad} {{}} +"),
+            format!("find . -execdir {bad} \\; -print"),
+            format!("sudo {bad}"),
+            format!("sudo -n -u root {bad}"),
+            format!("sudo -uroot FOO=1 {bad}"),
+            format!("nohup {bad}"),
+            format!("setsid -w {bad}"),
+            format!("stdbuf -oL -e0 {bad}"),
+            format!("stdbuf --output=L {bad}"),
+            format!("nice -n 5 {bad}"),
+            format!("command {bad}"),
+            format!("exec {bad}"),
+            format!("env -i FOO=1 {bad}"),
+            format!("env -u HOME {bad}"),
+            format!("sudo timeout 5 env FOO=1 {bad}"),
+            "env -S 'sh -c \"cat /dev/null\"'".to_owned(),
+            "env -S 'sh -c' 'cat /dev/null'".to_owned(),
+            "env --split-string='sh -c' 'cat /dev/null'".to_owned(),
+            "env -S \"-i sh -c 'cat /dev/null'\"".to_owned(),
+            "cmd | timeout 5 head -n0".to_owned(),
+            "cmd | sudo head -0".to_owned(),
+            "cmd | if head -0; then echo y; fi".to_owned(),
+        ];
+        for command in &commands {
+            assert!(bash(command).is_some(), "{command}");
+        }
+        for command in [
+            "timeout 5 sh -c 'echo ok'",
+            "find . -name '*.rs' -exec grep -n pattern {} +",
+            "echo x | xargs -r echo",
+            // xargs eats the pipe itself; its head is no filler.
+            "cmd | xargs head -0",
+            "sudo -u sh echo ok",
+            "env -S 'sh -c' 'echo ok'",
+            "if grep -q x file; then echo y; fi",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+    }
+
+    #[test]
     fn file_tools_are_normalized_and_other_tools_pass() {
         for (tool, path) in [
             ("Read", "/dev/null"),
@@ -1017,6 +1635,12 @@ mod tests {
             assert_eq!(decide(&input, Some("lead")).unwrap(), Decision::Pass);
         }
         assert!(decide(&json!({"tool_name": "Bash", "tool_input": {}}), None).is_err());
+        // A relative path with no cwd blocks rather than passing (#2994).
+        assert!(decide(
+            &json!({"tool_name": "Read", "tool_input": {"file_path": "../dev/null"}}),
+            None
+        )
+        .is_err());
     }
 
     #[test]
