@@ -75,4 +75,4 @@ composer exists.
 
 Verified on main: dialog evidence landed in 7d74b41e6; trust tests Rust 25 Python 25 pass.
 
-Review: Bare do-you-trust form remains. This issue stays open.
+Review gap fixed separately: trust questions must name a workspace or folder.
