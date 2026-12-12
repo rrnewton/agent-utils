@@ -1,6 +1,6 @@
 ---
 title: 'chat-bind-slack-mention-collision: a bind whose name starts with a workspace username is eaten by Slack mention rendering'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -181,3 +181,5 @@ Both editions apply the same parsing rule where both parse binds.
 - A labelled no-candidate reply names the exact labelled
   reconstruction (`label-suffix`) as the unmatched name instead of
   framing the refusal around the suffix.
+
+Verified on main: mention tests 30 pass.
