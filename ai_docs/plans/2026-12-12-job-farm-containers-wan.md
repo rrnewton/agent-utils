@@ -135,7 +135,13 @@ Preflight before every container spawn, bounded: binary present,
 rootless (Docker's exact `name=rootless`, not a substring), cgroup v2
 carrying the cpu/memory/pids controllers where reported, image present
 by exact digest with no declared `VOLUME`s (a third writable mount),
-image architecture and OS matching. Any failure is could-not-run naming
+image architecture and OS matching, and a local runtime endpoint: an
+inherited non-unix `DOCKER_HOST`/`CONTAINER_HOST` or a named
+`DOCKER_CONTEXT`/`CONTAINER_CONNECTION` is `runtime-remote-refused`
+(custody included — a remote "no such container" proves nothing), a
+local unix socket is kept, and an ambient
+`CONTAINERS_CONF`/`CONTAINERS_CONF_OVERRIDE` never reaches Podman.
+Any failure is could-not-run naming
 the check, never a pull, a fallback to host, or a tag. Doctor exits
 nonzero when any report cannot run jobs.
 
@@ -161,7 +167,10 @@ retains its records and slot. A worker that dies mid-attempt leaves the
 atomically recorded runtime and ID in the attempt directory, and the
 next worker on that state directory removes exactly those recorded IDs
 before claiming, refusing to start over any it cannot prove removed —
-never a sweep. Disk is the honest gap: rootless
+never a sweep. Proven records drop `container.json` before the cidfile,
+so the only crash residue is an orphan cidfile no successor keys on.
+Bare doctor reports host plus only the runtimes executable on `PATH`.
+Disk is the honest gap: rootless
 overlay quotas are not portable, so declared disk is admission
 arithmetic and artifact caps, not an enforced workspace quota; a job
 that fills the disk is a worker-retention problem, named, not solved.

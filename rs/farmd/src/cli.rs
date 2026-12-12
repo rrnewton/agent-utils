@@ -34,6 +34,16 @@ Client options on submit/status/queue/cancel/wait/collect/worker:
   --server-key HEX    pinned server public key (required; farmd identity)
 ";
 
+/// An executable file of this name on `PATH` (an empty entry is the
+/// current directory, as exec would have it).
+fn on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| {
+        std::fs::metadata(d.join(name))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
 fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\n  Prints a 256-bit token once; only its SHA-256 is stored under DIR/tokens/.\n  Save it mode 600:  (umask 077; farmd token mint ... > w1.token)\n",
@@ -245,8 +255,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     .into_iter()
                     .map(|(n, p)| (format!("profile {n}"), p.executor))
                     .collect(),
-                None => ["host", "podman", "docker"]
-                    .into_iter()
+                // Host plus the runtimes actually on PATH, as the help
+                // says: probing an absent runtime made a healthy
+                // Podman-only box's bare doctor exit nonzero forever.
+                // A configured profile above still names its absent
+                // binary, because that profile cannot run jobs.
+                None => std::iter::once("host")
+                    .chain(["podman", "docker"].into_iter().filter(|k| on_path(k)))
                     .map(|k| {
                         (
                             k.into(),

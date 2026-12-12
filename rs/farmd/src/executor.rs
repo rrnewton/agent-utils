@@ -142,14 +142,66 @@ impl Executor {
             _ => vec![],
         }
     }
+    /// Inherited environment that could move this runtime off the box.
+    /// Mount sources, the cidfile, and the recorded ID are local paths
+    /// and local custody: a `tcp://`/`ssh://` daemon would interpret
+    /// the mounts on another machine (or mount nothing farmd wrote),
+    /// and "no such container" from that daemon would falsely prove a
+    /// local container removed. So a non-unix host, and a named
+    /// context/connection whose endpoint farmd cannot see, refuse by
+    /// name rather than being quietly scrubbed into a different daemon
+    /// than the one that may have made the container. A local unix
+    /// socket — how rootless Docker is usually reached — is kept.
+    fn ambient_error(&self) -> Option<String> {
+        let (host, selector) = match self.kind.as_str() {
+            "docker" => ("DOCKER_HOST", "DOCKER_CONTEXT"),
+            "podman" => ("CONTAINER_HOST", "CONTAINER_CONNECTION"),
+            _ => return None,
+        };
+        if let Some(v) = std::env::var_os(host) {
+            let local = match v.to_str() {
+                Some("") => true,
+                Some(s) => {
+                    s == "unix://"
+                        || s.strip_prefix("unix://")
+                            .is_some_and(|p| p.starts_with('/'))
+                }
+                None => false,
+            };
+            if !local {
+                return Some(format!(
+                    "runtime-remote-refused: {host} does not name a local unix socket (unix:///path); farmd mounts and container custody are local"
+                ));
+            }
+        }
+        if let Some(v) = std::env::var_os(selector) {
+            // Docker's `default` context is the local socket by
+            // definition; any other name may resolve remotely.
+            if !matches!(v.to_str(), Some(""))
+                && !(self.kind == "docker" && v.to_str() == Some("default"))
+            {
+                return Some(format!(
+                    "runtime-remote-refused: {selector} names a runtime endpoint farmd cannot prove local; unset it or point {host} at a local unix socket"
+                ));
+            }
+        }
+        None
+    }
     fn command(&self, args: &[String]) -> Command {
         let mut c = Command::new(self.binary());
         c.args(self.base_args()).args(args);
-        if self.storage_root.is_some() {
-            // An inherited store config would contradict the isolated
-            // root this profile configured.
-            c.env_remove("CONTAINERS_STORAGE_CONF")
+        if self.kind == "podman" {
+            // An inherited containers.conf can add default volumes (a
+            // third mount farmd never declared) or a remote
+            // service behind the profile's back; the operator's settled
+            // config files still apply, the ambient override does not.
+            c.env_remove("CONTAINERS_CONF")
                 .env_remove("CONTAINERS_CONF_OVERRIDE");
+            if self.storage_root.is_some() {
+                // An inherited store config would contradict the
+                // isolated root this profile configured.
+                c.env_remove("CONTAINERS_STORAGE_CONF");
+            }
         }
         c
     }
@@ -162,6 +214,11 @@ impl Executor {
     /// cannot panic a stop into an unwind.
     fn call(&self, args: &[String]) -> Result<(bool, String), String> {
         use std::os::unix::io::AsRawFd;
+        // Before any call, custody included: a remote daemon's
+        // "no such container" proves nothing about the local one.
+        if let Some(e) = self.ambient_error() {
+            return Err(e);
+        }
         let mut cmd = self.command(args);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -579,12 +636,22 @@ impl Container {
         (id.len() >= 12 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
     }
     /// Forget the custody records: only once removal is proven, or the
-    /// container provably never spawned.
+    /// container provably never spawned. `container.json` goes first:
+    /// it is what a successor keys on, so a crash (or a failed unlink)
+    /// between the two leaves either both records — reapable again by
+    /// the recorded ID — or an orphan cidfile no successor reads.
+    /// Cidfile first could leave a container.json with no ID, which
+    /// reaping rightly refuses forever over a proven-removed box.
     pub fn discard_records(&self) {
-        let _ = std::fs::remove_file(&self.cidfile);
         if let Some(dir) = self.cidfile.parent() {
-            let _ = std::fs::remove_file(dir.join("container.json"));
+            match std::fs::remove_file(dir.join("container.json")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // The record survives, so its ID must too.
+                Err(_) => return,
+            }
         }
+        let _ = std::fs::remove_file(&self.cidfile);
     }
     /// `Ok(true)` gone, `Ok(false)` present, `Err` the runtime could
     /// not answer — which is not gone.
@@ -789,6 +856,9 @@ pub fn plan(
         ));
     }
     ex.preflight()?;
+    if let Some(e) = ex.ambient_error() {
+        return Err(e);
+    }
     // Absolute, resolved paths: the runtime is spawned in the work
     // directory, and a mount source not starting with `/` is a named
     // volume (a relative state_dir is the quickstart shape).
@@ -895,5 +965,42 @@ mod tests {
         ] {
             assert!(!digest_pinned(&bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn discard_removes_the_record_before_the_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-discard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let attempt = dir.join("attempts/a-g1");
+        std::fs::create_dir_all(&attempt).unwrap();
+        let c = Container {
+            ex: Executor {
+                kind: "docker".into(),
+                ..Default::default()
+            },
+            cidfile: attempt.join("container.id"),
+        };
+        std::fs::write(&c.cidfile, "c".repeat(64)).unwrap();
+        // An unlink of container.json that fails (here it is a
+        // directory; a crash between the unlinks is the same residue
+        // in the other order) must keep the ID: a record with no ID
+        // bricks every successor over a proven-removed container.
+        std::fs::create_dir(attempt.join("container.json")).unwrap();
+        c.discard_records();
+        assert!(c.cidfile.exists(), "ID deleted while its record survived");
+        std::fs::remove_dir(attempt.join("container.json")).unwrap();
+        // The residue the new order can leave — cidfile, no record —
+        // is one no successor keys on.
+        reap_recorded(&dir).unwrap();
+        std::fs::write(attempt.join("container.json"), "{}").unwrap();
+        c.discard_records();
+        assert!(!attempt.join("container.json").exists() && !c.cidfile.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

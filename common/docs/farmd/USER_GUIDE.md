@@ -127,7 +127,13 @@ so work stays worker-owned (Podman keep-id; rootless Docker container
 root, capabilities dropped). Preflight refuses by name
 (`runtime-absent`, `runtime-rootful`, `runtime-cgroup-unsupported`,
 `runtime-controllers-missing`, `image-absent`, `image-arch-mismatch`,
-`image-volumes` — an image `VOLUME` would be a third writable mount) as
+`image-volumes` — an image `VOLUME` would be a third writable mount,
+`runtime-remote-refused` — an inherited `DOCKER_HOST`/`CONTAINER_HOST`
+that is not a local `unix://` socket, or a named `DOCKER_CONTEXT` /
+`CONTAINER_CONNECTION`, since mounts and custody are local paths and a
+remote daemon's "no such container" would prove nothing; an ambient
+`CONTAINERS_CONF`/`CONTAINERS_CONF_OVERRIDE`, whose default volumes
+would be a third mount, never reaches Podman) as
 could-not-run, never a pull, a tag, or a host fallback: farmd never pulls
 or prunes, so registry credentials stay in the runtime's auth store and
 the store is the operator's. A locally built Docker image has no
@@ -138,7 +144,9 @@ container" proves removal. A down daemon, absent binary, or timeout is
 `container-custody-unproven`: the attempt fails rather than succeeds,
 its records and slot are retained, and a successor on the same state
 directory refuses to claim until it can prove every recorded container
-removed. Disk is not an enforced
+removed. Proven records drop `container.json` before the cidfile, so a
+crash between the unlinks cannot brick a successor with an ID-less
+record. Disk is not an enforced
 quota, advertisements do not yet carry runtime health, and one worker
 owns a state directory.
 

@@ -151,6 +151,8 @@ impl Farm {
         if let Some(d) = cwd {
             c.current_dir(d);
         }
+        // Ambient runtime env is a test's explicit subject or absent.
+        clean_env(&mut c);
         c.spawn().unwrap()
     }
     fn submit(&self, key: &str, profile: &str, timeout: u64) -> String {
@@ -176,10 +178,7 @@ fn profile(argv: Vec<String>, executor: Value) -> Value {
     json!({"argv": argv, "classes": ["ci"], "executor": executor})
 }
 fn run(cmd: &mut Command) -> std::process::Output {
-    cmd.env_remove("CONTAINERS_STORAGE_CONF")
-        .env_remove("CONTAINERS_CONF_OVERRIDE")
-        .output()
-        .unwrap()
+    clean_env(cmd).output().unwrap()
 }
 
 const GUEST: &str = r#"
@@ -433,15 +432,18 @@ fn fake_cli(dir: &Path, name: &str, mode: &str, image: &str) -> (PathBuf, PathBu
     let log = dir.join(format!("{name}.log"));
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, subprocess, sys
+import json, os, subprocess, sys
 a, mode = sys.argv[1:], {mode:?}
 open({log:?}, "a").write(json.dumps(a) + "\n")
+open({log:?} + ".env", "a").write(json.dumps({{k: os.environ.get(k) for k in (
+    "DOCKER_HOST", "DOCKER_CONTEXT", "CONTAINER_HOST", "CONTAINER_CONNECTION",
+    "CONTAINERS_CONF", "CONTAINERS_CONF_OVERRIDE", "CONTAINERS_STORAGE_CONF")}}) + "\n")
 if mode == "daemon-down" and a[:1] in (["rm"], ["container"], ["stop"], ["kill"]):
     print("Cannot connect to the Docker daemon", file=sys.stderr); sys.exit(1)
-if a[:1] == ["info"] and mode == "podman-no-pids":
+if a[:1] == ["info"] and mode.startswith("podman"):
     print(json.dumps({{"version": {{"Version": "0-fake"}},
         "host": {{"arch": "amd64", "cgroupVersion": "v2",
-                 "cgroupControllers": ["cpu", "memory"],
+                 "cgroupControllers": ["cpu", "memory"] + ([] if mode == "podman-no-pids" else ["pids"]),
                  "security": {{"rootless": True}}}},
         "store": {{"graphRoot": "/fake", "graphDriverName": "overlay"}}}}))
 elif a[:1] == ["info"]:
@@ -504,11 +506,9 @@ fn docker_fake_cli_contract_and_doctor() {
     });
     // Doctor before any worker: discovery, named gaps, no container.
     let cfg = farm.config(profiles.clone());
-    let out = Command::new(BIN)
-        .args(["doctor", "--config"])
-        .arg(&cfg)
-        .output()
-        .unwrap();
+    let mut c = Command::new(BIN);
+    c.args(["doctor", "--config"]).arg(&cfg);
+    let out = clean_env(&mut c).output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     // A rootful profile in the report means jobs cannot all run.
     assert!(!out.status.success(), "{text}");
@@ -847,4 +847,207 @@ fn reap_retains_unparsable_idless_and_absent_runtime_records() {
         assert!(dir.join("container.json").exists(), "{name}: record deleted");
         assert_eq!(dir.join("container.id").exists(), cid.is_some(), "{name}");
     }
+}
+
+const RUNTIME_ENV: [&str; 7] = [
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "CONTAINERS_CONF",
+    "CONTAINERS_CONF_OVERRIDE",
+    "CONTAINERS_STORAGE_CONF",
+];
+fn clean_env(c: &mut Command) -> &mut Command {
+    for k in RUNTIME_ENV {
+        c.env_remove(k);
+    }
+    c
+}
+fn text_of(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn remote_runtime_env_refuses_local_unix_and_conf_scrub() {
+    if !amd64() {
+        return;
+    }
+    let farm = Farm::new("ambient");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let doctor = |cfg: &Path, envs: &[(&str, &str)]| {
+        let mut c = Command::new(BIN);
+        c.args(["doctor", "--config"]).arg(cfg);
+        clean_env(&mut c);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        (out.status.success(), text_of(&out))
+    };
+    let last_env = |log: &Path| -> Value {
+        serde_json::from_str(
+            std::fs::read_to_string(format!("{}.env", log.display()))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    // Docker: a remote daemon or a named context refuses before the
+    // CLI is ever spawned; a local rootless unix socket is kept.
+    let (bin, log) = fake_cli(&farm.dir, "docker", "ok", &image);
+    let cfg = farm.config(json!({"boxed": profile(vec!["/guest".into()],
+        json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy()}))}));
+    for (k, v) in [
+        ("DOCKER_HOST", "tcp://192.0.2.1:2376"),
+        ("DOCKER_HOST", "ssh://other-box"),
+        ("DOCKER_HOST", "unix://other-box/run/docker.sock"),
+        ("DOCKER_CONTEXT", "remote-box"),
+    ] {
+        let (ok, text) = doctor(&cfg, &[(k, v)]);
+        assert!(
+            !ok && text.contains("runtime-remote-refused") && text.contains(k),
+            "{k}={v}: {text}"
+        );
+        assert!(calls(&log).is_empty(), "{k}={v}: runtime was called");
+    }
+    let (ok, text) = doctor(
+        &cfg,
+        &[
+            ("DOCKER_HOST", "unix:///run/user/1000/docker.sock"),
+            ("DOCKER_CONTEXT", "default"),
+        ],
+    );
+    assert!(ok, "{text}");
+    assert_eq!(
+        last_env(&log)["DOCKER_HOST"],
+        "unix:///run/user/1000/docker.sock"
+    );
+
+    // Custody rides the same refusal: a remote daemon that would
+    // answer "no such container" (the fake inspect does) proves
+    // nothing, so the successor refuses and keeps both records.
+    let attempt = farm.dir.join("w1-state/attempts/dead-g1");
+    std::fs::create_dir_all(&attempt).unwrap();
+    std::fs::set_permissions(
+        farm.dir.join("w1-state"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(
+        attempt.join("container.json"),
+        json!({"executor": {"kind": "docker", "image": image,
+            "binary": bin.to_string_lossy()}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(attempt.join("container.id"), "c".repeat(64)).unwrap();
+    let called = calls(&log).len();
+    let mut c = Command::new(BIN);
+    c.args(["worker", "--config"])
+        .arg(&cfg)
+        .args([
+            "--server",
+            &farm.addr,
+            "--server-key",
+            &farm.key,
+            "--token-file",
+        ])
+        .arg(farm.dir.join("w1.token"));
+    clean_env(&mut c).env("DOCKER_HOST", "tcp://192.0.2.1:2376");
+    let out = c.output().unwrap();
+    let text = text_of(&out);
+    assert!(
+        !out.status.success() && text.contains("container-custody-unproven"),
+        "{text}"
+    );
+    assert!(text.contains("runtime-remote-refused"), "{text}");
+    assert!(attempt.join("container.json").exists() && attempt.join("container.id").exists());
+    assert_eq!(calls(&log).len(), called, "remote daemon was consulted");
+
+    // Podman: same for CONTAINER_HOST / a named connection, and an
+    // inherited containers.conf (default volumes would be a third
+    // mount) never reaches the CLI, storage_root or not.
+    let (bin, log) = fake_cli(&farm.dir, "podman", "podman-ok", &image);
+    let cfg = farm.config(json!({"boxed": profile(vec!["/guest".into()],
+        json!({"kind": "podman", "image": image, "binary": bin.to_string_lossy()}))}));
+    for (k, v) in [
+        ("CONTAINER_HOST", "ssh://other-box/run/podman.sock"),
+        ("CONTAINER_HOST", "tcp://192.0.2.1:8080"),
+        ("CONTAINER_CONNECTION", "prod"),
+    ] {
+        let (ok, text) = doctor(&cfg, &[(k, v)]);
+        assert!(
+            !ok && text.contains("runtime-remote-refused") && text.contains(k),
+            "{k}={v}: {text}"
+        );
+        assert!(calls(&log).is_empty(), "{k}={v}: runtime was called");
+    }
+    let (ok, text) = doctor(
+        &cfg,
+        &[
+            ("CONTAINER_HOST", "unix:///run/user/1000/podman/podman.sock"),
+            ("CONTAINERS_CONF", "/ambient/containers.conf"),
+            ("CONTAINERS_CONF_OVERRIDE", "/ambient/override.conf"),
+            ("CONTAINERS_STORAGE_CONF", "/operator/storage.conf"),
+        ],
+    );
+    assert!(ok, "{text}");
+    let env = last_env(&log);
+    assert_eq!(
+        env["CONTAINER_HOST"],
+        "unix:///run/user/1000/podman/podman.sock"
+    );
+    assert!(
+        env["CONTAINERS_CONF"].is_null(),
+        "ambient conf reached CLI: {env}"
+    );
+    assert!(env["CONTAINERS_CONF_OVERRIDE"].is_null(), "{env}");
+    // No storage_root configured, so the operator's store still applies.
+    assert_eq!(env["CONTAINERS_STORAGE_CONF"], "/operator/storage.conf");
+}
+
+#[test]
+fn bare_doctor_reports_only_runtimes_on_path() {
+    let farm = Farm::new("bare-doctor");
+    let bin = farm.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A healthy Podman, plus a non-executable docker that is not on
+    // PATH in any sense exec would recognise.
+    std::fs::write(
+        bin.join("podman"),
+        "#!/bin/sh\necho '{\"version\":{\"Version\":\"0-fake\"},\"host\":{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[\"cpu\",\"memory\",\"pids\"],\"security\":{\"rootless\":true}},\"store\":{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("podman"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("docker"), "#!/bin/sh\nexit 1\n").unwrap();
+    let bare = || {
+        let mut c = Command::new(BIN);
+        c.arg("doctor").env("PATH", &bin);
+        clean_env(&mut c);
+        let out = c.output().unwrap();
+        (out.status.success(), text_of(&out))
+    };
+    let (ok, text) = bare();
+    assert!(ok, "Podman-only box's bare doctor failed:\n{text}");
+    assert!(
+        text.contains("executor host") && text.contains("executor podman"),
+        "{text}"
+    );
+    assert!(!text.contains("docker"), "absent runtime reported:\n{text}");
+
+    std::fs::remove_file(bin.join("podman")).unwrap();
+    let (ok, text) = bare();
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("executor host") && !text.contains("podman"),
+        "{text}"
+    );
 }
