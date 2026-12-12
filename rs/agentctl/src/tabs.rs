@@ -3718,7 +3718,9 @@ mod tests {
         // #2733 review: the coordinator's seat tab is stale and its
         // live pane is in no listing, but the census fate (`pane get`)
         // places it in a tab holding a graced idle sibling. That
-        // sibling is kept; unprotected, the same shape closes it.
+        // sibling is kept, protected or not: a live fate names its
+        // tab for every seat. A `Gone` or absent fate, which
+        // names no live tab, lets the same shape close it.
         let panes = vec![
             pane("w1:p2", "w1:t1", "w1", "scratch", true, false),
             pane("w1:p3", "w1:t3", "w1", "scratch", true, false),
@@ -3755,9 +3757,25 @@ mod tests {
             ),
             "{actions:?}"
         );
+        // Unprotected, the live fate alone still keeps the sibling;
+        // only the verdict differs.
         evidence.protected_coordinators.clear();
-        let (_, actions) = plan_it(&evidence);
-        assert_eq!(actions.len(), 2, "{actions:?}");
+        let (rows, actions) = plan_it(&evidence);
+        assert_eq!(rows[0].verdict, "keep (a record names this tab)");
+        assert!(
+            matches!(
+                actions[..],
+                [TabAction::ClosePane { ref pane_id, .. }] if pane_id == "w1:p3"
+            ),
+            "{actions:?}"
+        );
+        // The contrast: with no live tab in the fate, nothing else
+        // in the same shape keeps it, so both idle panes close.
+        for fate in [Some(PaneFate::Gone), None] {
+            evidence.seats[0].fate = fate;
+            let (_, actions) = plan_it(&evidence);
+            assert_eq!(actions.len(), 2, "{actions:?}");
+        }
     }
 
     #[test]

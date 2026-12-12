@@ -3579,8 +3579,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// The wrapper's periodic ensure (#2733): automatic, so a protected
     /// coordinator's stale tail is kept as found by the ensure path's
     /// own locked proof (no earlier proof to miss it) and no protected
-    /// tab is ever closed to replace it; a missing or proven-dead
-    /// viewer still heals. An unreadable `restore.json` leaves the
+    /// tab is ever closed to replace it. On Herdr, whose tab report
+    /// can corroborate the listing, a missing or proven-dead viewer
+    /// still heals; tmux has no tab report, so a protected tail
+    /// there stays permanently unproven to automatic paths and
+    /// needs a deliberate repair. An unreadable `restore.json` leaves the
     /// protected set unproven, so this errors and the wrapper backs
     /// off instead of healing by the ordinary rules. A deliberate
     /// start or `repair` keeps the ordinary path.
