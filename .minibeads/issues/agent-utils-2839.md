@@ -82,3 +82,9 @@ harness ancestor in both editions, and any `AGENTCLOUD_SESSION_ID` fails the own
 when either is busy, so one bridge's admission batch cannot stop delivery, replies, or
 health in the others. Binds and renames still wait for the serialisation they need, and a
 deferral is logged once per episode.
+
+[spacecraft-preview] Log-bound fix, superseding the episode sentence above: a sweep
+deferral logs at most once per 600-second repeat, however its reason flips among the
+registry lock, the bridge state lock, and a rename journal and however many short busy
+batches a success separates. The reminder names every reason the standing episode showed,
+so a journal behind busy locks is not masked while it stands.

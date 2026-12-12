@@ -6589,6 +6589,9 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
     let mut health = health;
     // Kept across passes, so a restarted pass does not sweep again at once (#2338).
     let mut windows = reply_windows::ReplyWindowWatch::default();
+    // Kept across passes too, so a pass restarted after a transient failure or for a
+    // repoint neither relogs a standing sweep deferral nor resets its repeat.
+    let mut sweep_deferral = SweepDeferralLog::default();
     let mut backoff = ProviderBackoff::new();
     // The state of the agent the bridge serves now: a repoint replaces it between passes.
     let mut state = state.clone();
@@ -6632,6 +6635,7 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
                 &mut owner_alarm,
                 &mut windows,
                 &mut health,
+                &mut sweep_deferral,
             ),
             Ok(false) => owner_loop_pass(
                 state,
@@ -6651,6 +6655,7 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
                 &mut reminders,
                 &mut windows,
                 &mut health,
+                &mut sweep_deferral,
             ),
         };
         // One short-refs rewrite per pass, however many aliases the pass
@@ -7140,6 +7145,7 @@ fn owner_loop<A: ManagedApi + ?Sized>(
     let mut reminders = reminders;
     let mut health = ServiceHealth::new(manager.registry());
     let mut windows = reply_windows::ReplyWindowWatch::default();
+    let mut sweep_deferral = SweepDeferralLog::default();
     owner_loop_pass(
         state,
         client,
@@ -7158,6 +7164,7 @@ fn owner_loop<A: ManagedApi + ?Sized>(
         &mut reminders,
         &mut windows,
         &mut health,
+        &mut sweep_deferral,
     )
 }
 
@@ -7209,6 +7216,49 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
     }
 }
 
+/// The dead-binding sweep deferrals one `chat run` has logged. A round can turn
+/// every few hundred milliseconds, and a deferral's reason can flip among the registry
+/// lock, this bridge's state lock, and a standing rename journal as the locks come and
+/// go, with no successful sweep in between, so neither the reason nor a success decides
+/// the rate: at most one line per [`DELIVERY_STALL_REPEAT`], the repeat the stall log
+/// uses, however the reason flips and however many short busy batches a success
+/// separates. The distinct reasons a standing episode shows since the last line ride
+/// the next one, so a journal that keeps yielding the round to a busy lock is named
+/// by the reminder rather than masked for as long as it stands; a deferral still standing when the
+/// repeat comes due is logged even when it began inside the quiet window.
+#[derive(Default)]
+struct SweepDeferralLog {
+    // When the last line was logged, kept across successes.
+    logged_at: Option<Instant>,
+    // The distinct reasons the standing episode has shown since that line.
+    reasons: BTreeSet<String>,
+}
+
+impl SweepDeferralLog {
+    /// The line to log for a sweep deferred at `now` for `reason`, when one is due.
+    fn deferred(&mut self, reason: &str, now: Instant) -> Option<String> {
+        self.reasons.insert(reason.to_owned());
+        if self
+            .logged_at
+            .is_some_and(|at| now.saturating_duration_since(at) < DELIVERY_STALL_REPEAT)
+        {
+            return None;
+        }
+        self.logged_at = Some(now);
+        let reasons = std::mem::take(&mut self.reasons);
+        Some(format!(
+            "agentctl: chat bang: auto-unbind deferred: {}",
+            reasons.into_iter().collect::<Vec<_>>().join("; ")
+        ))
+    }
+
+    /// A sweep ran: its reasons are settled, but the clock stands, so the next short
+    /// busy batch does not earn a line of its own.
+    fn succeeded(&mut self) {
+        self.reasons.clear();
+    }
+}
+
 /// End bindings whose agent has stopped, been replaced, or vanished (#917 auto-unbind),
 /// following a rename by token. One notice is queued into each ended thread.
 ///
@@ -7223,10 +7273,23 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
 fn end_dead_bindings<A: ManagedApi + ?Sized>(
     state: &BridgeState,
     manager: &ManagedAgents<'_, A>,
-    logged_deferral: &mut Option<String>,
+    logged_deferral: &mut SweepDeferralLog,
+) {
+    end_dead_bindings_at(state, manager, logged_deferral, Instant::now(), &|line| {
+        service_log(line)
+    });
+}
+
+/// [`end_dead_bindings`] at `now`, logging through `log`.
+fn end_dead_bindings_at<A: ManagedApi + ?Sized>(
+    state: &BridgeState,
+    manager: &ManagedAgents<'_, A>,
+    logged_deferral: &mut SweepDeferralLog,
+    now: Instant,
+    log: &dyn Fn(fmt::Arguments<'_>),
 ) {
     if let Err(error) = state.flush_bang_posts() {
-        service_log(format_args!(
+        log(format_args!(
             "agentctl: chat bang: answer post failed, will retry: {error}"
         ));
     }
@@ -7237,28 +7300,22 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(
     let sweep = match state.end_dead_bindings(manager.registry()) {
         Ok(sweep) => sweep,
         Err(error) => {
-            service_log(format_args!(
+            log(format_args!(
                 "agentctl: chat bang: auto-unbind failed: {error}"
             ));
             return;
         }
     };
     if let Some(deferred) = &sweep.deferred {
-        // Once per episode: a round can turn every few hundred
-        // milliseconds, and a batch or a journal can stand for far
-        // longer than that.
-        if logged_deferral.as_deref() != Some(deferred.as_str()) {
-            service_log(format_args!(
-                "agentctl: chat bang: auto-unbind deferred: {deferred}"
-            ));
-            *logged_deferral = Some(deferred.clone());
+        if let Some(line) = logged_deferral.deferred(deferred, now) {
+            log(format_args!("{line}"));
         }
         return;
     }
-    *logged_deferral = None;
+    logged_deferral.succeeded();
     let queued_notice = !sweep.ended.is_empty();
     for binding in &sweep.ended {
-        service_log(format_args!(
+        log(format_args!(
             "agentctl: chat bang: unbound thread {} ({} stopped)",
             binding.thread_id, binding.agent_name
         ));
@@ -7267,7 +7324,7 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(
     // none queued, the flush at the top already retried every older pending post.
     if queued_notice {
         if let Err(error) = state.flush_bang_posts() {
-            service_log(format_args!(
+            log(format_args!(
                 "agentctl: chat bang: unbind notice post failed, will retry: {error}"
             ));
         }
@@ -7295,6 +7352,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
     reminders: &mut Option<ReplyReminders>,
     windows: &mut reply_windows::ReplyWindowWatch,
     health: &mut ServiceHealth,
+    sweep_deferral: &mut SweepDeferralLog,
 ) -> Result<(), ChatServiceError> {
     let owner_runtime = StopRuntime::new(stop);
     // A reply reminder an earlier run left in the coordinator's queue is taken back out before
@@ -7311,7 +7369,6 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
     };
     let mut direct_keys = DirectKeyQueue::default();
     let mut notes = NoteLog::default();
-    let mut sweep_deferral: Option<String> = None;
     let mut alias_problem = state.reply_alias_problem();
     if let Some(problem) = &alias_problem {
         service_log(format_args!("agentctl: {problem}"));
@@ -7445,7 +7502,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             take_reply_wakes(state, reply_wakes, &mut direct_keys, overflowed);
         }
         send_parent_notices(state, manager);
-        end_dead_bindings(state, manager, &mut sweep_deferral);
+        end_dead_bindings(state, manager, sweep_deferral);
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         // A rescan tries every prompt waiting to be typed, so a due scan retries none of its own
         // when one runs. Nor does it while the status the loop last learned from Herdr is other
@@ -8558,6 +8615,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
     owner_alarm: &mut Option<owner_alarm::OwnerAlarm>,
     windows: &mut reply_windows::ReplyWindowWatch,
     health: &mut ServiceHealth,
+    sweep_deferral: &mut SweepDeferralLog,
 ) -> Result<(), ChatServiceError> {
     let mut routes = RouteCache::from_entries(state.reply_route_entries()?);
     let mut control = PassControl {
@@ -8567,7 +8625,6 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
     let mut next_reminder_check = Instant::now() + HEADLESS_REMINDER_CHECK_INTERVAL;
     let mut direct_keys = DirectKeyQueue::default();
     let mut notes = NoteLog::default();
-    let mut sweep_deferral: Option<String> = None;
     let mut starts = StartWatch::default();
     let receipts = stop.ack_queue.as_ref();
     let mut approvals = ApprovalRelay::new(state, manager, outbound(control.transport));
@@ -8640,7 +8697,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         // a crash after a batch's commit but before its first flush,
         // with no redelivery coming, must not strand the stored
         // answers until the next provider batch (#2953).
-        end_dead_bindings(state, manager, &mut sweep_deferral);
+        end_dead_bindings(state, manager, sweep_deferral);
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         let retry = watch.due() && {
             headless_scan(
@@ -16115,7 +16172,7 @@ arrive after it; chat provider worker panicked"
             let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
                 .expect("construct client");
             let manager = ManagedAgents::new(&client, &fixture.registry).expect("manager");
-            end_dead_bindings(&fixture.state, &manager, &mut None);
+            end_dead_bindings(&fixture.state, &manager, &mut SweepDeferralLog::default());
         };
         sweep(&fixture);
         let operation_id = chat_runtime::relay_receipt_operation_id(
@@ -16158,7 +16215,7 @@ arrive after it; chat provider worker panicked"
             let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
                 .expect("construct client");
             let manager = ManagedAgents::new(&client, &fixture.registry).expect("manager");
-            end_dead_bindings(&fixture.state, &manager, &mut None);
+            end_dead_bindings(&fixture.state, &manager, &mut SweepDeferralLog::default());
         };
         // Help-only: no bindings exist.
         let fixture = bang_flush_fixture("sweep-help");
@@ -16245,6 +16302,138 @@ arrive after it; chat provider worker panicked"
             fixture.state.thread_bindings().expect("bindings")[0].state,
             "ended"
         );
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn a_deferred_sweep_logs_once_per_repeat_however_its_reason_flips() {
+        // #2839/#2818: the journal stands while the locks come and go,
+        // so real rounds flip among registry-busy, state-busy, and the
+        // journal with no successful sweep in between. That earns the
+        // first line and, one 600-second repeat later, a reminder
+        // naming every reason, although the due round itself meets
+        // only the busy registry lock. Successes between short busy
+        // batches afterwards do not reset the clock either, and a
+        // batch still standing when the repeat comes due is logged.
+        let fixture = bang_flush_fixture("sweep-deferral-log");
+        fixture
+            .state
+            .save_thread_bindings(&[chat_runtime::bang::ThreadBinding {
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/bang1".to_owned(),
+                agent_name: "worker".to_owned(),
+                agent_token: "t-w".to_owned(),
+                root_message_id: "spaces/example/messages/bang1".to_owned(),
+                opened_at_millis: 1,
+                state: "active".to_owned(),
+                ended_reason: None,
+                parent_notice_id: chat_runtime::bang::parent_notice_id(
+                    "spaces/example/threads/bang1",
+                ),
+                parent_notified: true,
+                replaced_by: None,
+                replaced_notice_body: None,
+                opened_by: None,
+                pending_notice: None,
+            }])
+            .expect("save binding");
+        crate::chat_runtime::tests::write_rename_journal_fixture(&fixture.registry);
+        let lines = RefCell::new(Vec::new());
+        let mut logged = Some(SweepDeferralLog::default());
+        // One round from another thread, as an owner loop makes it: the locks are
+        // reentrant for the thread holding them, so this thread's own sweep would
+        // walk through a lock it holds instead of deferring on it. The deferral log
+        // rides in and back, as one run keeps it across rounds.
+        let mut sweep = |now| {
+            let state = fixture.state.clone();
+            let registry = fixture.registry.clone();
+            let mut deferral = logged.take().expect("deferral log");
+            let (deferral, swept) = thread::spawn(move || {
+                let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+                    .expect("construct client");
+                let manager = ManagedAgents::new(&client, &registry).expect("manager");
+                let swept = RefCell::new(Vec::new());
+                end_dead_bindings_at(&state, &manager, &mut deferral, now, &|line| {
+                    swept.borrow_mut().push(line.to_string())
+                });
+                (deferral, swept.into_inner())
+            })
+            .join()
+            .expect("sweep thread");
+            logged = Some(deferral);
+            lines.borrow_mut().extend(swept);
+        };
+        let base = Instant::now();
+        let repeat = Duration::from_secs(600);
+        let at = |seconds| base + Duration::from_secs(seconds);
+        {
+            let _lock =
+                crate::subagents::chat_binding_lock(&fixture.registry).expect("registry lock");
+            sweep(base);
+        }
+        for step in 0..3 {
+            {
+                let _lock = fixture.state.lock_state().expect("state lock");
+                sweep(at(step * 10 + 1));
+            }
+            sweep(at(step * 10 + 2));
+            {
+                let _lock =
+                    crate::subagents::chat_binding_lock(&fixture.registry).expect("registry lock");
+                sweep(at(step * 10 + 3));
+            }
+            sweep(at(step * 10 + 4));
+        }
+        sweep(base + repeat - Duration::from_secs(1));
+        assert_eq!(
+            *lines.borrow(),
+            ["agentctl: chat bang: auto-unbind deferred: \
+              the registry chat-binding lock is busy"],
+            "flipping reasons earn no second line inside the repeat"
+        );
+        {
+            let _lock =
+                crate::subagents::chat_binding_lock(&fixture.registry).expect("registry lock");
+            sweep(base + repeat);
+        }
+        assert_eq!(
+            lines.borrow()[1],
+            "agentctl: chat bang: auto-unbind deferred: \
+             rename of 'worker' to 'reviewer' is incomplete; \
+             the registry chat-binding lock is busy; \
+             this bridge's state lock is busy",
+            "the reminder names the journal behind the busy locks"
+        );
+        fs::remove_dir_all(fixture.registry.join(".renames")).expect("journal rerun");
+        sweep(base + repeat + Duration::from_secs(1));
+        for step in 0..3 {
+            {
+                let _lock =
+                    crate::subagents::chat_binding_lock(&fixture.registry).expect("registry lock");
+                sweep(base + repeat + Duration::from_secs(step * 10 + 10));
+            }
+            sweep(base + repeat + Duration::from_secs(step * 10 + 11));
+        }
+        assert_eq!(
+            lines.borrow().len(),
+            2,
+            "a success between short batches earns each batch no line"
+        );
+        {
+            let _lock =
+                crate::subagents::chat_binding_lock(&fixture.registry).expect("registry lock");
+            sweep(base + repeat * 2 - Duration::from_secs(1));
+            assert_eq!(lines.borrow().len(), 2);
+            sweep(base + repeat * 2);
+        }
+        assert_eq!(
+            lines.borrow()[2],
+            "agentctl: chat bang: auto-unbind deferred: \
+             the registry chat-binding lock is busy",
+            "a deferral begun in the quiet window logs when the repeat is due"
+        );
+        assert_eq!(lines.borrow().len(), 3);
+        assert!(fixture.state.thread_bindings().expect("bindings")[0].is_active());
         fs::remove_dir_all(fixture.fixture).expect("cleanup");
     }
 
