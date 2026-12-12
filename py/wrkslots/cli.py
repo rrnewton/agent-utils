@@ -128,6 +128,8 @@ _SHARED_SALVAGE_DIRECTORY = "_by-commit"
 _SHARED_SALVAGE_METADATA_SCHEMA = 1
 #: Control-directory entry holding the host-wide proof mirrors (#1692).
 _PROOF_MIRROR_DIRECTORY = "proof-mirrors"
+#: Control-directory entry holding the writer-warming permit locks (#2835).
+_WRITER_WARMING_PERMIT_DIRECTORY = "warming-permits"
 #: Most gitignored bytes one removal archives with --archive-ignored (#1302).
 #: Above this, archiving refuses and names the total, so an evidence
 #: directory stays a deliberate, visible decision rather than a silent
@@ -6757,16 +6759,20 @@ def _stale_mount_note(line: str) -> str | None:
     return None
 
 
-#: Control-directory entries that hold slot storage rather than being slots:
-#: the disk images, the box's per-slot private state, the default local
-#: salvage bundles, and the removal proof mirrors (#2449). In the nested
-#: layout they sit beside the slot directories.
+#: Control-directory entries that hold wrkslots storage or locks rather
+#: than being slots: the disk images, the box's per-slot private state,
+#: the default local salvage bundles, the removal proof mirrors (#2449),
+#: and the writer-warming permits (#2835). In the nested layout the
+#: control directory is the worktrees directory, so they sit beside the
+#: slot directories and every slot-root scan must skip them -- and no
+#: slot may take one of these names.
 _REPRESENTATION_DIRECTORIES = (
     slotimage.IMAGES_DIRECTORY,
     "slot-state",
     "box-state",
     _LOCAL_SALVAGE_DIRECTORY,
     _PROOF_MIRROR_DIRECTORY,
+    _WRITER_WARMING_PERMIT_DIRECTORY,
 )
 
 
@@ -17167,7 +17173,6 @@ def _prewarm_registry_read(read: Callable[[], object]) -> None:
 # below the heavy floor, tiny registries included. Permits are per
 # control directory, so two registries on one host budget separately;
 # the reserve and the cap are what keep that from being the herd again.
-_WRITER_WARMING_PERMIT_DIRECTORY = "warming-permits"
 _WRITER_WARMING_PERMIT_CAP = 16
 _WRITER_WARMING_HOST_RESERVE_PERCENT = 75
 #: The #2062 contract's defaults and paths (scripts/memory_floor.py is
@@ -17487,11 +17492,11 @@ def _acquire_warming_permit(
 
     The permits are empty flock files in their own subdirectory of the
     control directory -- a growing collection never mixes with the
-    registry's fixed files, no registry identity or older reader
-    inventories the directory, and only the flock on an open descriptor
-    counts, so a writer that dies leaves nothing to clean up. A free
-    permit is taken without blocking; otherwise one helper thread
-    blocks in the kernel on each permit, so the waiter wakes on the
+    registry's fixed files, no registry identity inventories it, the
+    slot-root scans skip it as wrkslots storage, and only the flock on
+    an open descriptor counts, so a writer that dies leaves nothing to
+    clean up. A free permit is taken without blocking; otherwise one
+    helper thread blocks in the kernel on each permit, so the waiter wakes on the
     first release of any of them and nothing polls. Ownership is
     decided once under a lock, as in ``_flock_blocking``: a helper
     whose wait was cancelled (another permit won, or the bound

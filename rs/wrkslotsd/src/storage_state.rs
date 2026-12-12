@@ -364,17 +364,19 @@ pub(crate) fn dead_mount_point(
         .max_by_key(|point| point.components().count())
 }
 
-/// Control-directory entries that hold slot storage rather than being slots
-/// (Python's `_REPRESENTATION_DIRECTORIES`): the disk images, the box's
-/// per-slot private state, the default local salvage bundles, and the
-/// removal proof mirrors (#2449). In the nested layout they sit beside the
-/// slot directories.
-const REPRESENTATION_DIRECTORIES: [&str; 5] = [
+/// Control-directory entries that hold wrkslots storage or locks rather
+/// than being slots (Python's `_REPRESENTATION_DIRECTORIES`): the disk
+/// images, the box's per-slot private state, the default local salvage
+/// bundles, the removal proof mirrors (#2449), and the writer-warming
+/// permits (#2835). In the nested layout they sit beside the slot
+/// directories, so every slot-root scan must skip them.
+pub(crate) const REPRESENTATION_DIRECTORIES: [&str; 6] = [
     "slot-images",
     "slot-state",
     "box-state",
     "wrkslots-salvage",
     "proof-mirrors",
+    "warming-permits",
 ];
 
 /// Bound on one dead-mount probe. A live mount answers at once; a

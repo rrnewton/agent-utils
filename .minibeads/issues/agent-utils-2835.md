@@ -133,7 +133,11 @@ disposable-copy measurement overturns the synthetic one.
 [muse] The bounded warming wait ships with this change. A
 write-handoff or release takes one empty flock file in
 `<control>/warming-permits/` (its own subdirectory; no registry
-identity or older reader inventories it, and only the flock on an
+identity inventories it, the slot-root scans in both editions skip
+it as wrkslots storage -- in the nested layout the control directory
+is the worktrees directory, so without that exclusion every
+unscoped `recover` refused it as a directory without a row and
+scoped commands warned about it -- and only the flock on an
 open descriptor counts) before warming, and keeps it in the event
 memo until the memo is dropped -- releasing it at the end of warming
 would let the herd warm in turns and then queue warmed, bounding

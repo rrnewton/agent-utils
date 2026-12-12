@@ -7554,6 +7554,13 @@ pub(crate) fn parse_audit(
             if name.starts_with("EVENTS.") {
                 continue;
             }
+            // Wrkslots storage/locks beside the slots in the nested
+            // layout (Python's `_is_representation_directory`).
+            if root_path == cfg.control
+                && crate::storage_state::REPRESENTATION_DIRECTORIES.contains(&name.as_str())
+            {
+                continue;
+            }
             // The validate-slots directory itself is not an agent slot.
             if slot_type == "agent" && path == validate_root {
                 continue;
@@ -8171,6 +8178,13 @@ pub(crate) fn parse_audit(
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with("EVENTS.") {
+                continue;
+            }
+            // Wrkslots storage/locks beside the slots in the nested
+            // layout (Python's `_is_representation_directory`).
+            if root_path == cfg.control
+                && crate::storage_state::REPRESENTATION_DIRECTORIES.contains(&name.as_str())
+            {
                 continue;
             }
             if slot_type == "agent" && path == validate_root {

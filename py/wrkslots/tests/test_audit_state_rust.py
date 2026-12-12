@@ -2214,6 +2214,10 @@ def test_audit_non_slot_entries_match_python(tmp_path: Path) -> None:
     (worktrees / "_scratch").mkdir()
     (worktrees / "_scratch" / "notes.txt").write_text("x" * 5000)
     (worktrees / "stray").mkdir()
+    # #2835: warming-permit locks sit beside the slots in the nested
+    # layout; neither edition may audit them as a slot or a non-slot entry.
+    (worktrees / "warming-permits").mkdir()
+    (worktrees / "warming-permits" / "permit-00.lock").write_text("")
     payload = _check(root, tmp_path)
     rows = {str(row["slot"]): row for row in _rows(payload)}
     assert set(rows) == {"slot-a", "stray"}
