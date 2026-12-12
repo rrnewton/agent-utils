@@ -49,13 +49,15 @@ Run `farmd help <command>` for each command's exact options.
   `--log-cap-bytes 8388608` (8 MiB), `--artifact-cap-bytes 67108864`
   (64 MiB), repeatable `--class-credit class=ms` (ci 7200000, benchmark
   3600000, batch 600000, backfill 0), `--connection-deadline-ms 30000`
-  (overall per transfer, pool wait,
-  transaction-lock wait, and response write; the proof-and-header phase
-  gets a lease-sized slice of it and the post-response drain at most
-  250 ms), `--worker-stale-ms 60000`, quotas
+  (overall per phase for ordinary verbs — transfer, pool wait,
+  transaction-lock wait, response write; claim/renew/report instead
+  share one lease-sized slice across pool wait, body, and lock wait,
+  with a lease-sized response, proof-and-header get that slice too,
+  and the post-response drain at most 250 ms), `--worker-stale-ms 60000`, quotas
   `--max-queued-jobs 1000`, `--max-active-per-submitter 500`,
   `--max-state-bytes 68719476736` (committed blobs+logs, truncation
-  markers included; GC of orphans and crash temps runs before each quota
+  markers included; GC of orphan blobs and logs, log bytes past their
+  record, and crash temps runs before each quota
   decision, records are bounded by counts rather than these bytes, and
   in-flight staging is bounded by the connection pools and per-verb caps
   instead), `--retain-terminal-jobs
@@ -75,9 +77,13 @@ Run `farmd help <command>` for each command's exact options.
   `{work}`, `{job_id}` only. The worker polls and advertises itself even
   when vetoed or full — so `queue --explain` can say so — but claims only
   with a free slot, no exclusive job running, and no veto file — and veto
-  and slots are re-decided locally, atomically with the worker's own
-  accounting, for every job a server hands it, so a buggy or relayed
-  endpoint gets a could-not-run report and no spawn.
+  and every local rule — duplicate job id, veto, slots, profile,
+  submitter, labels, resources, exclusivity — is re-decided locally,
+  atomically with the worker's own accounting, for every job a server
+  hands it. A duplicate of a running job is dropped silently; any other
+  refusal is one synchronous could-not-run report with no lease, log,
+  directory, or spawn, and the poll then sleeps, so a buggy or relayed
+  endpoint can neither erase live accounting nor spin refusals.
 - `submit` needs `--idempotency-key` and `--profile`; `--class` defaults to
   `ci` (also `benchmark`, `batch`, `backfill`), `--cpus 1`,
   `--memory-bytes 0`, `--disk-bytes 0`, `--timeout-secs 3600`,
@@ -108,15 +114,18 @@ authenticated and capped per verb from the header before any body or blob,
 then each verb is one locked transaction under a file lock `handle` itself
 takes (mint too), re-authenticating under it, over records reloaded from
 disk. Pools are separate: 128 pre-auth connections on a short deadline
-(excess shed at once), then 32 lease verbs (renew/report), 32 other
-small verbs, and 2 bulk
-connections — downloads included, permits held through the response — so
-an authenticated renewal does not queue behind a transfer. That is not a
+(excess shed at once), then lease verbs (renew/report), other small
+verbs, and bulk connections — downloads included, permits held through
+the response — bounded in holders plus waiters (32+32, 32+32, and 2+6;
+excess shed as `busy`, and thread-spawn failure sheds one socket, never
+the accept loop), so an authenticated renewal does not queue behind a
+transfer and no class parks unbounded threads. That is not a
 denial-of-service proof: a persistent local flooder can still refill the
 pre-auth pool, and record reloads, GC/quota directory scans, and log
 chunks of at most 1 MiB still happen inside the transaction. Bundle and
 artifact bytes are staged and fsynced outside the lock and published by
-rename; downloads are authorised inside it and read after it. Clients
+rename; downloads are authorised and opened inside it and read after
+it, so a reclaim unlink cannot lose them. Clients
 carry one overall deadline per request (lease-sized for worker renewals
 and reports, the setup bound for a bundle fetch) and per-verb response
 caps, and refuse any non-loopback or DNS `--server`.

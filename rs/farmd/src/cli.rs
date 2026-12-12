@@ -268,16 +268,55 @@ fn run(args: &[String]) -> Result<(), String> {
                 {
                     return Err("queue page made no progress".into());
                 }
+                // Rows and cursors must strictly advance: a relayed
+                // endpoint repeating a page is refused, not looped on.
+                // The one unchanged cursor a genuine server sends is the
+                // worker cursor when job rows took the whole byte budget
+                // (no worker rows, but job rows arrived).
+                let sequences: Vec<u64> = page_jobs
+                    .iter()
+                    .filter_map(|j| j["job"]["sequence"].as_u64())
+                    .collect();
+                let ids: Vec<&str> = page_workers
+                    .iter()
+                    .filter_map(|w| w["id"].as_str())
+                    .collect();
+                if (jobs_done && !page_jobs.is_empty())
+                    || (workers_done && !page_workers.is_empty())
+                    || sequences.len() != page_jobs.len()
+                    || ids.len() != page_workers.len()
+                    || sequences.iter().any(|n| *n <= after)
+                    || sequences.windows(2).any(|w| w[1] <= w[0])
+                    || ids.iter().any(|id| *id <= after_worker.as_str())
+                    || ids.windows(2).any(|w| w[1] <= w[0])
+                {
+                    return Err("queue page made no progress: repeated rows".into());
+                }
+                let (no_workers, had_jobs) = (page_workers.is_empty(), !page_jobs.is_empty());
+                let (last_seq, last_id) = (
+                    sequences.last().copied(),
+                    ids.last().map(|id| id.to_string()),
+                );
                 jobs.extend(page_jobs);
                 workers.extend(page_workers);
                 match page["next_after_sequence"].as_u64() {
-                    Some(n) if n > after && !jobs_done => after = n,
+                    Some(n) if n > after && last_seq.is_none_or(|l| n >= l) && !jobs_done => {
+                        after = n
+                    }
+                    Some(_) if !jobs_done => {
+                        return Err("queue page made no progress: job cursor".into())
+                    }
                     _ => jobs_done = true,
                 }
                 match page["next_after_worker"].as_str() {
-                    // Unchanged means the job rows took the byte budget;
-                    // the job cursor still progressed this page.
-                    Some(w) => after_worker = w.to_string(),
+                    Some(w)
+                        if w > after_worker.as_str()
+                            && last_id.as_deref().is_none_or(|l| w >= l) =>
+                    {
+                        after_worker = w.to_string()
+                    }
+                    Some(w) if w == after_worker && no_workers && had_jobs => {}
+                    Some(_) => return Err("queue page made no progress: worker cursor".into()),
                     None => workers_done = true,
                 }
             }

@@ -325,9 +325,11 @@ fn bulk_bytes(state: &Path) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-/// Under the transaction lock only: unreferenced blobs, crash-left
-/// record/blob/log temps (lock holders are their only writers), and
-/// staging old enough to be no live connection's.
+/// Under the transaction lock only: unreferenced blobs and logs, log
+/// bytes past the record (a crash between log fsync and record save, or
+/// retention deleting record and log in separate steps, leaves no
+/// permanent quota), crash-left temps (lock holders are their only
+/// writers), and staging old enough to be no live connection's.
 fn gc_state(state: &Path, all: &[Job]) {
     let keep: std::collections::BTreeSet<&str> = all
         .iter()
@@ -350,7 +352,21 @@ fn gc_state(state: &Path, all: &[Job]) {
                 && e.metadata()
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(3600)));
-            if name.starts_with(".tmp-") && d != "staging"
+            if d == "logs" && !name.starts_with(".tmp-") {
+                match all.iter().find(|j| name == format!("{}.log", j.id)) {
+                    None => {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                    Some(j) if e.metadata().is_ok_and(|m| m.len() > j.log_bytes) => {
+                        // The record is the truth; bytes past it were
+                        // never acknowledged.
+                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(e.path()) {
+                            let _ = f.set_len(j.log_bytes);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            } else if name.starts_with(".tmp-") && d != "staging"
                 || stale_stage
                 || (d == "blobs" && sha256_id(&name) && !keep.contains(name.as_str()))
             {
@@ -729,12 +745,12 @@ fn stage_blob(state: &Path, bytes: Vec<u8>, sha: String) -> Result<Incoming, Str
 }
 
 /// A response blob. Downloads are authorised inside the transaction and
-/// read after it: a blob by path (content-addressed), a log through the
-/// file opened under the lock, for exactly the record's bytes, so a
-/// reclaim cannot substitute a new attempt's log.
+/// read after it, both through files opened under the lock: a reclaim
+/// or GC unlinking the path cannot lose an authorised download, and a
+/// log is exactly the record's bytes, so no new attempt is substituted.
 enum Outgoing {
     Bytes(Vec<u8>),
-    Blob(PathBuf, String),
+    Blob(std::fs::File, String),
     Log(std::fs::File, u64),
 }
 fn no_blob() -> Outgoing {
@@ -745,10 +761,10 @@ impl Outgoing {
         use std::io::Read as _;
         match self {
             Outgoing::Bytes(b) => Ok(b),
-            Outgoing::Blob(path, sha) => {
+            Outgoing::Blob(f, sha) => {
                 let mut b = Vec::new();
-                std::fs::File::open(&path)
-                    .and_then(|f| f.take(BLOB_CAP + 1).read_to_end(&mut b))
+                f.take(BLOB_CAP + 1)
+                    .read_to_end(&mut b)
                     .map_err(|e| format!("blob-missing: {sha}: {e}"))?;
                 if b.len() as u64 > BLOB_CAP {
                     return Err(format!("blob-too-large: {sha} over cap {BLOB_CAP}"));
@@ -768,11 +784,13 @@ impl Outgoing {
 
 /// One locked transaction (caller re-authenticated inside): sweep
 /// expired leases, then run the verb.
-fn handle(cfg: &ServerConfig, req: Request, blob: Incoming) -> Result<(Value, Outgoing), String> {
-    let _lock = txn_lock_wait(
-        &cfg.state,
-        Duration::from_millis(cfg.connection_deadline_ms),
-    )?;
+fn handle(
+    cfg: &ServerConfig,
+    req: Request,
+    blob: Incoming,
+    lock_wait: Duration,
+) -> Result<(Value, Outgoing), String> {
+    let _lock = txn_lock_wait(&cfg.state, lock_wait)?;
     // Re-authenticated under the lock: a token revoked while its blob
     // was arriving or staging does not transact.
     let who = authenticate(&cfg.state, &req.token)?;
@@ -837,16 +855,17 @@ fn handle(cfg: &ServerConfig, req: Request, blob: Incoming) -> Result<(Value, Ou
                     spec.profile, spec.class, r.cpus, r.memory_bytes, r.disk_bytes, spec.requirements
                 ));
             }
-            if let Some(sha) = &spec.input.blob_sha256 {
-                blob.publish(state, sha)?;
-            }
             let sequence = all
                 .iter()
                 .map(|j| j.sequence)
                 .max()
                 .unwrap_or(0)
                 .checked_add(1)
+                .filter(|n| *n < u64::MAX - 1)
                 .ok_or("corrupt-record: sequence overflow")?;
+            if let Some(sha) = &spec.input.blob_sha256 {
+                blob.publish(state, sha)?;
+            }
             let job = Job {
                 schema: JOB_SCHEMA.into(),
                 id: format!("job-{sequence:06}"),
@@ -1001,6 +1020,9 @@ fn handle(cfg: &ServerConfig, req: Request, blob: Incoming) -> Result<(Value, Ou
             j.artifacts.clear();
             j.missing_outputs.clear();
             j.progress = None;
+            // Refuse an unusable planted boundary (generation or attempt
+            // count) before blanking the log it would lose.
+            validate_job(j)?;
             atomic_write(&state.join("logs").join(format!("{}.log", j.id)), b"")?;
             save_job(state, j)?;
             let out = json!({"job": j, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap});
@@ -1355,11 +1377,12 @@ fn handle_read(
                     return Err("blob-not-yours: job does not reference it".into());
                 }
             }
-            // Served as stored, read after the lock: the worker verifies
-            // against the record hash, so a tampered blob is caught where
-            // it would be executed.
-            let path = state.join("blobs").join(&b.sha256);
-            Ok((json!({"sha256": b.sha256}), Outgoing::Blob(path, b.sha256)))
+            // Served as stored, opened under the lock and read after it:
+            // the worker verifies against the record hash, so a tampered
+            // blob is caught where it would be executed.
+            let f = std::fs::File::open(state.join("blobs").join(&b.sha256))
+                .map_err(|e| format!("blob-missing: {}: {e}", b.sha256))?;
+            Ok((json!({"sha256": b.sha256}), Outgoing::Blob(f, b.sha256)))
         }
         v => Err(format!("unknown-verb: {v}")),
     }
@@ -1378,45 +1401,73 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
     })
 }
 
-type Sem = Arc<(Mutex<usize>, Condvar)>;
+/// Holders and waiters, counted together under one lock so the total
+/// threads a class can park is bounded, not just its holders.
+#[derive(Default)]
+struct Counts {
+    held: usize,
+    waiting: usize,
+}
+type Sem = Arc<(Mutex<Counts>, Condvar)>;
 /// A pool slot, returned on drop — a panicking connection leaks none.
 struct Permit(Option<Sem>);
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(sem) = &self.0 {
-            *sem.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            sem.0.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
             sem.1.notify_one();
         }
     }
 }
 fn try_acquire(sem: &Sem, max: usize) -> Option<Permit> {
     let mut n = sem.0.lock().unwrap_or_else(|e| e.into_inner());
-    (*n < max).then(|| {
-        *n += 1;
+    (n.held < max).then(|| {
+        n.held += 1;
         Permit(Some(sem.clone()))
     })
 }
-fn acquire_until(sem: &Sem, max: usize, deadline: Instant) -> Result<Permit, String> {
+/// At most `max` holders and `total` holders plus waiters; past the
+/// total the connection is shed with `busy` at once, never parked.
+fn acquire_until(sem: &Sem, max: usize, total: usize, deadline: Instant) -> Result<Permit, String> {
     let mut n = sem.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n >= max {
-        let left = deadline
+    if n.held < max && n.waiting == 0 {
+        n.held += 1;
+        return Ok(Permit(Some(sem.clone())));
+    }
+    if n.held + n.waiting >= total {
+        return Err(format!(
+            "busy: connection pool full ({total} holders and waiters)"
+        ));
+    }
+    n.waiting += 1;
+    loop {
+        if n.held < max {
+            n.waiting -= 1;
+            n.held += 1;
+            // Another slot may also be free for the next waiter.
+            sem.1.notify_one();
+            return Ok(Permit(Some(sem.clone())));
+        }
+        let Some(left) = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or("busy: connection pool not free within the connection deadline")?;
+        else {
+            n.waiting -= 1;
+            return Err("busy: connection pool not free within its deadline".into());
+        };
         n = sem
             .1
             .wait_timeout(n, left)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    *n += 1;
-    Ok(Permit(Some(sem.clone())))
 }
 
 /// Connection pools. Pre-auth connections (128, short deadline, shed
 /// past that rather than queued in the backlog) never consume the
-/// authenticated pools: 32 lease verbs (renew/report, worker tokens
-/// only), 32 other small verbs, 2 bulk — downloads included.
+/// authenticated pools, each bounded in holders plus waiters (excess
+/// shed with `busy`): 32+32 lease verbs (renew/report, worker tokens
+/// only), 32+32 other small verbs, 2+6 bulk — downloads included.
 /// A persistent local flooder can still fill the pre-auth pool; bounded
 /// concurrency names that denial, it does not abolish it.
 struct Pools {
@@ -1442,6 +1493,8 @@ fn connection(
     });
     let mut preauth = Some(preauth);
     let mut permit: Option<Permit> = None;
+    let mut response_ms = cfg.connection_deadline_ms;
+    let started = Instant::now();
     let result = (|| -> Result<(Value, Vec<u8>), String> {
         // Prove the pinned identity before the client sends anything else.
         let c: Challenge = serde_json::from_str(read_header_line(&mut r)?.trim())
@@ -1495,15 +1548,32 @@ fn connection(
         // small verbs have their own reserved pool.
         drop(preauth.take());
         let bulk = h.blob_len > 1 << 20 || matches!(h.verb.as_str(), "get-blob" | "get-log");
-        let wait = Instant::now() + Duration::from_millis(cfg.connection_deadline_ms);
-        permit = Some(if bulk {
-            acquire_until(&pools.bulk, 2, wait)?
-        } else if matches!(h.verb.as_str(), "renew" | "report") {
-            acquire_until(&pools.lease, 32, wait)?
-        } else {
-            acquire_until(&pools.small, 32, wait)?
+        // Claim/renew/report get one lease-sized slice covering pool
+        // wait, body, and transaction-lock wait together — well inside
+        // the worker's own claim and lease deadlines (disk inside the
+        // transaction itself stays unbounded), and holders
+        // withholding tiny bodies free the lease pool in that slice,
+        // not the bulk transfer bound. Other verbs keep per-phase
+        // connection deadlines.
+        let lease_verb = matches!(h.verb.as_str(), "claim" | "renew" | "report");
+        let verb_deadline = lease_verb.then(|| {
+            response_ms = preauth_ms;
+            // Anchored at the connection too, so a dripped proof cannot
+            // stack two full slices past the worker's 10s claim bound.
+            (Instant::now() + Duration::from_millis(preauth_ms))
+                .min(started + Duration::from_secs(8))
         });
-        r.get_mut().deadline = Instant::now() + Duration::from_millis(cfg.connection_deadline_ms);
+        let wait = verb_deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(cfg.connection_deadline_ms));
+        permit = Some(if bulk {
+            acquire_until(&pools.bulk, 2, 8, wait)?
+        } else if matches!(h.verb.as_str(), "renew" | "report") {
+            acquire_until(&pools.lease, 32, 64, wait)?
+        } else {
+            acquire_until(&pools.small, 32, 64, wait)?
+        });
+        r.get_mut().deadline = verb_deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(cfg.connection_deadline_ms));
         let body: Value = serde_json::from_slice(&read_exact_chunked(&mut r, h.body_len)?)
             .map_err(|e| format!("malformed-body: {e}"))?;
         let bytes = read_blob_cap(&mut r, h.blob_len, &h.blob_sha256, blob_cap)?;
@@ -1521,7 +1591,14 @@ fn connection(
             blob_len: h.blob_len,
             blob_sha256: h.blob_sha256,
         };
-        let (body, out) = handle(cfg, req, blob)?;
+        let lock_wait = match verb_deadline {
+            Some(d) => d
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or("busy: lease-verb deadline spent before the transaction")?,
+            None => Duration::from_millis(cfg.connection_deadline_ms),
+        };
+        let (body, out) = handle(cfg, req, blob, lock_wait)?;
         Ok((body, out.materialize()?))
     })();
     let (ok, error, body, blob) = match result {
@@ -1538,7 +1615,7 @@ fn connection(
         blob_sha256: (!blob.is_empty()).then(|| sha256_hex(&blob)),
     };
     let mut conn = r.into_inner();
-    conn.deadline = Instant::now() + Duration::from_millis(cfg.connection_deadline_ms);
+    conn.deadline = Instant::now() + Duration::from_millis(response_ms);
     let _ = conn.write_all(serde_json::to_string(&resp).unwrap().as_bytes());
     let _ = conn.write_all(b"\n");
     let _ = conn.write_all(&body);
@@ -1606,7 +1683,7 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
     // pre-auth connections are shed at once, not queued in the backlog
     // where they would hold legitimate clients behind them.
     let cfg = Arc::new(cfg);
-    let sem = || Arc::new((Mutex::new(0usize), Condvar::new()));
+    let sem = || Arc::new((Mutex::new(Counts::default()), Condvar::new()));
     let preauth: Sem = sem();
     let pools = Arc::new(Pools {
         bulk: sem(),
@@ -1619,7 +1696,13 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
             continue; // shed: dropping the socket is the refusal
         };
         let (cfg, key, pools) = (cfg.clone(), key.clone(), pools.clone());
-        std::thread::spawn(move || connection(&cfg, &key, &pools, stream, permit));
+        // Fallible: thread exhaustion sheds one socket (its permit drops
+        // with it), never the accept loop.
+        if let Err(e) = std::thread::Builder::new()
+            .spawn(move || connection(&cfg, &key, &pools, stream, permit))
+        {
+            eprintln!("farmd serve: shedding connection, cannot spawn thread: {e}");
+        }
     }
     Ok(())
 }

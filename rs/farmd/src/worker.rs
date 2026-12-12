@@ -215,6 +215,99 @@ fn prune_attempts(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) {
     }
 }
 
+/// A lease-sized overall deadline for renewals and reports.
+fn lease_deadline(lease_ms: u64) -> Duration {
+    Duration::from_millis((lease_ms * 2 / 3).clamp(250, 10_000))
+}
+
+enum Admission {
+    Admitted(Profile),
+    /// This job id is already running here: drop the copy silently. A
+    /// report against it could finish the legitimate attempt server-side.
+    Duplicate,
+    Refused(String),
+}
+
+/// Every local admission rule decided atomically under the accounting
+/// lock, inserting the accounting only on admission: duplicate job id
+/// (any generation), veto, slots, profile/class, submitter, labels,
+/// CPU/memory/disk against all running work, and exclusivity. A refused
+/// or duplicate copy therefore has no accounting to erase, no attempt
+/// directory, and no lease thread.
+fn admit(cfg: &WorkerConfig, running: &mut Running, job: &Job, generation: u64) -> Admission {
+    if running.iter().any(|((id, _), _)| *id == job.id) {
+        return Admission::Duplicate;
+    }
+    let r = &job.spec.resources;
+    let profile = cfg
+        .profiles
+        .get(&job.spec.profile)
+        .filter(|p| p.classes.contains(&job.spec.class));
+    let over = |f: fn(&Resources) -> u64, cap: u64| {
+        f(r).saturating_add(
+            running
+                .iter()
+                .fold(0u64, |n, (_, o)| n.saturating_add(f(o))),
+        ) > cap
+    };
+    let refusal = if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
+        Some("vetoed here: the local veto stands".to_string())
+    } else if running.len() as u64 >= cfg.slots {
+        Some(format!(
+            "no free slot here: {} of {} running",
+            running.len(),
+            cfg.slots
+        ))
+    } else if profile.is_none() {
+        Some(format!(
+            "profile {} not configured for class {}",
+            job.spec.profile, job.spec.class
+        ))
+    } else if !(cfg.allowed_submitters.is_empty()
+        || cfg.allowed_submitters.contains(&job.submitter))
+    {
+        Some(format!("submitter {} not allowed here", job.submitter))
+    } else if !job.spec.requirements.iter().all(|l| cfg.labels.contains(l)) {
+        Some(format!(
+            "labels {:?} not carried here",
+            job.spec.requirements
+        ))
+    } else if over(|x| x.cpus, cfg.cpus)
+        || over(|x| x.memory_bytes, cfg.memory_bytes)
+        || over(|x| x.disk_bytes, cfg.disk_bytes)
+    {
+        Some("resources over this worker's free capacity".into())
+    } else if (r.exclusive && !running.is_empty()) || running.iter().any(|(_, o)| o.exclusive) {
+        Some("exclusive attempt would not be alone".into())
+    } else {
+        None
+    };
+    match refusal {
+        Some(e) => Admission::Refused(e),
+        None => {
+            running.push(((job.id.clone(), generation), r.clone()));
+            Admission::Admitted(profile.unwrap().clone())
+        }
+    }
+}
+
+/// One synchronous, lease-bounded could-not-run report for a refusal: no
+/// lease thread, no log push, no directory. If it is lost the server
+/// lease simply expires; the poll loop then sleeps, so a relay granting
+/// jobs to a vetoed or full worker gets at most one refusal per poll.
+fn report_refusal(ctx: &Ctx, job: &Job, grant: Grant, reason: &str) {
+    if let Err(e) = ctx.call_deadline(
+        "report",
+        json!({"job_id": job.id, "generation": grant.generation, "outcome": "could_not_run",
+               "reason": truncate_str(&clean_text(reason), 4000), "exit_code": None::<i64>,
+               "missing_outputs": Vec::<String>::new()}),
+        &[],
+        lease_deadline(grant.lease_ms),
+    ) {
+        eprintln!("farmd worker: refusal report {}: {e}", job.id);
+    }
+}
+
 /// Poll, claim, and run forever. A server that is down starts nothing new;
 /// the next poll rejoins.
 pub fn run(
@@ -261,42 +354,52 @@ pub fn run(
                 match claimed {
                     Ok((job, grant)) => {
                         // Admission is decided here, atomically with the
-                        // accounting: a buggy or relayed server that hands
-                        // a vetoed or full worker a job anyway gets a
-                        // could-not-run report and no spawn. No farm lease
-                        // overrides the veto or the slot count.
-                        let refusal = {
-                            let mut r = running.lock().unwrap();
-                            if ctx.cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
-                                Some("vetoed here: the local veto stands".to_string())
-                            } else if r.len() as u64 >= ctx.cfg.slots {
-                                Some(format!(
-                                    "no free slot here: {} of {} running",
-                                    r.len(),
-                                    ctx.cfg.slots
-                                ))
-                            } else {
-                                r.push((
-                                    (job.id.clone(), grant.generation),
-                                    job.spec.resources.clone(),
-                                ));
-                                None
+                        // accounting (see `admit`). Only an admitted job
+                        // gets a thread, a lease, and a directory, and only
+                        // that thread removes the accounting it inserted.
+                        // Duplicates are dropped and refusals reported
+                        // synchronously, then the loop sleeps its poll:
+                        // refusal threads and claim rate stay bounded.
+                        match admit(
+                            &ctx.cfg,
+                            &mut running.lock().unwrap(),
+                            &job,
+                            grant.generation,
+                        ) {
+                            Admission::Duplicate => eprintln!(
+                                "farmd worker: dropping duplicate claim for running {}",
+                                job.id
+                            ),
+                            Admission::Refused(e) => report_refusal(&ctx, &job, grant, &e),
+                            Admission::Admitted(profile) => {
+                                let (c, r) = (ctx.clone(), running.clone());
+                                let key = (job.id.clone(), grant.generation);
+                                let (job2, key2) = (job.clone(), key.clone());
+                                match std::thread::Builder::new().spawn(move || {
+                                    // A panicking attempt still frees its slot.
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || execute(&c, &job2, grant, &profile),
+                                    ));
+                                    let snapshot = {
+                                        let mut r = r.lock().unwrap();
+                                        r.retain(|(x, _)| x != &key2);
+                                        r.clone()
+                                    };
+                                    prune_attempts(&c.cfg, &snapshot);
+                                }) {
+                                    Ok(_) => continue, // fill other free slots
+                                    Err(e) => {
+                                        running.lock().unwrap().retain(|(x, _)| x != &key);
+                                        report_refusal(
+                                            &ctx,
+                                            &job,
+                                            grant,
+                                            &format!("cannot spawn attempt thread: {e}"),
+                                        );
+                                    }
+                                }
                             }
-                        };
-                        let (c, r) = (ctx.clone(), running.clone());
-                        std::thread::spawn(move || {
-                            let key = (job.id.clone(), grant.generation);
-                            execute(&c, &job, grant, &r, refusal);
-                            // By job and generation: a reclaimed attempt of
-                            // the same job keeps its own accounting.
-                            let snapshot = {
-                                let mut r = r.lock().unwrap();
-                                r.retain(|(x, _)| x != &key);
-                                r.clone()
-                            };
-                            prune_attempts(&c.cfg, &snapshot);
-                        });
-                        continue; // fill other free slots before sleeping
+                        }
                     }
                     Err(e) => eprintln!("farmd worker: refusing claim: {e}"),
                 }
@@ -583,7 +686,7 @@ impl Lease {
 
     /// A lease-sized overall deadline for renewals and reports.
     fn deadline(&self) -> Duration {
-        Duration::from_millis((self.lease_ms * 2 / 3).clamp(250, 10_000))
+        lease_deadline(self.lease_ms)
     }
 
     /// One renewal, updating cancellation/fencing. Returns cancellation.
@@ -734,13 +837,7 @@ fn stop_group(child: &mut Child, pid: i32) -> String {
     format!("signalled own process group {pid} SIGTERM then SIGKILL; group gone: {gone}")
 }
 
-fn execute(
-    ctx: &Ctx,
-    job: &Job,
-    grant: Grant,
-    running: &Arc<Mutex<Running>>,
-    refusal: Option<String>,
-) {
+fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
     let generation = grant.generation;
     let lease = Lease::start(ctx.clone(), job.id.clone(), grant);
     let attempt = ctx
@@ -775,68 +872,8 @@ fn execute(
         let _ = log.push(ctx, job, generation, Duration::from_secs(30));
         report(ctx, &lease, "could_not_run", &e, None, vec![]);
     };
-    if let Some(e) = refusal {
-        return fail_setup(&mut log, e);
-    }
-    // Recheck everything local, not just profile: the farm's placement
-    // never overrides this box's submitters, labels, or capacity.
-    let others: Vec<Resources> = running
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(k, _)| k != &(job.id.clone(), generation))
-        .map(|(_, r)| r.clone())
-        .collect();
-    let r = &job.spec.resources;
-    let profile = ctx
-        .cfg
-        .profiles
-        .get(&job.spec.profile)
-        .filter(|p| p.classes.contains(&job.spec.class));
-    let local_err = if profile.is_none() {
-        Some(format!(
-            "profile {} not configured for class {}",
-            job.spec.profile, job.spec.class
-        ))
-    } else if !(ctx.cfg.allowed_submitters.is_empty()
-        || ctx.cfg.allowed_submitters.contains(&job.submitter))
-    {
-        Some(format!("submitter {} not allowed here", job.submitter))
-    } else if !job
-        .spec
-        .requirements
-        .iter()
-        .all(|l| ctx.cfg.labels.contains(l))
-    {
-        Some(format!(
-            "labels {:?} not carried here",
-            job.spec.requirements
-        ))
-    } else if r
-        .cpus
-        .saturating_add(others.iter().fold(0u64, |n, o| n.saturating_add(o.cpus)))
-        > ctx.cfg.cpus
-        || r.memory_bytes.saturating_add(
-            others
-                .iter()
-                .fold(0u64, |n, o| n.saturating_add(o.memory_bytes)),
-        ) > ctx.cfg.memory_bytes
-        || r.disk_bytes.saturating_add(
-            others
-                .iter()
-                .fold(0u64, |n, o| n.saturating_add(o.disk_bytes)),
-        ) > ctx.cfg.disk_bytes
-    {
-        Some("resources over this worker's free capacity".into())
-    } else if (r.exclusive && !others.is_empty()) || others.iter().any(|o| o.exclusive) {
-        Some("exclusive attempt would not be alone".into())
-    } else {
-        None
-    };
-    if let Some(e) = local_err {
-        return fail_setup(&mut log, e);
-    }
-    let profile = profile.unwrap();
+    // Admission (profile, submitter, labels, resources, exclusivity)
+    // was decided atomically with the accounting before this thread.
     let deadline = Instant::now() + Duration::from_secs(ctx.cfg.setup_timeout_secs);
     if let Err(e) = prepare(ctx, job, generation, &attempt, &checkout, deadline) {
         if lease.stale.load(Ordering::SeqCst) {

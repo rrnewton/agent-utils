@@ -2158,8 +2158,9 @@ fn bulk_bytes_move_outside_the_transaction_lock() {
         .clone();
     assert_eq!(staged, 4 << 20, "bundle not staged outside the lock");
 
-    // A download stuck opening its blob (a FIFO with no writer yet)
-    // holds no lock: the queue answers, then the writer completes it.
+    // A download opens its blob under the lock but reads after it: a
+    // FIFO reader stuck in the read holds no lock, and unlinking the
+    // path (reclaim/GC) cannot lose the authorised bytes.
     let sha = job["spec"]["input"]["blob_sha256"]
         .as_str()
         .unwrap()
@@ -2172,6 +2173,16 @@ fn bulk_bytes_move_outside_the_transaction_lock() {
         .status()
         .unwrap()
         .success());
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let fifo = path.clone();
+    std::thread::spawn(move || {
+        // Blocks until the server opens the reader under the lock.
+        let mut w = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        let _ = opened_tx.send(());
+        let _ = go_rx.recv();
+        let _ = w.write_all(b"fifo-bytes");
+    });
     let (tx, rx) = std::sync::mpsc::channel();
     let (addr, key, token) = (f.addr.clone(), f.key.clone(), f.tokens["me"].clone());
     std::thread::spawn(move || {
@@ -2184,11 +2195,14 @@ fn bulk_bytes_move_outside_the_transaction_lock() {
             &[],
         ));
     });
-    std::thread::sleep(Duration::from_millis(400));
+    opened_rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("server opened the blob");
     let start = Instant::now();
     let queued = f.call("me", "queue", json!({}), &[]);
     let elapsed = start.elapsed();
-    std::fs::write(&path, b"fifo-bytes").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let _ = go_tx.send(());
     let got = rx.recv_timeout(Duration::from_secs(10)).expect("download");
     assert!(
         queued.is_ok() && elapsed < Duration::from_secs(3),
@@ -2456,5 +2470,260 @@ fn client_overall_deadline_report_retry_log_failure_and_retention() {
             .unwrap()
             .contains("final log push failed"),
         "{done}"
+    );
+}
+
+#[test]
+fn duplicate_claim_and_refusals_touch_no_live_attempt_and_back_off() {
+    // A relayed endpoint returns the running job again, then a job that
+    // only fits if the duplicate erased the live accounting.
+    let mut f = Farm::new("dupclaim", &[]);
+    let sentinel = f.dir.join("extra-ran");
+    let marker = f.dir.join("stub-state/attempts/job-a-g1/work/started");
+    let long = f.script(
+        "long.sh",
+        "echo started > \"$2/started\"; sleep 5; printf ok > \"$2/out.txt\"",
+    );
+    let extra = f.script(
+        "extra.sh",
+        &format!("touch {}; printf ok > \"$2/out.txt\"", sentinel.display()),
+    );
+    let (mut claims, seen_marker) = (0, marker.clone());
+    let st = stub(Box::new(move |verb, body, blob| {
+        if let Some(r) = stub_verb(verb, body, blob) {
+            return r;
+        }
+        claims += 1;
+        let big = |id: &str, profile: &str| {
+            let mut j = running_job(id, profile);
+            j["spec"]["resources"]["cpus"] = json!(5);
+            grant(j)
+        };
+        Ok((
+            match claims {
+                1 => big("job-a", "long"),
+                2 => {
+                    // Only once the live attempt provably exists.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !seen_marker.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    big("job-a", "long")
+                }
+                3 => big("job-b", "extra"),
+                _ => json!({"job": null, "why": "none"}),
+            },
+            vec![],
+        ))
+    }));
+    stub_worker(
+        &mut f,
+        &st,
+        2,
+        false,
+        vec![("long", argv(&long, "w1")), ("extra", argv(&extra, "w1"))],
+    );
+    let report = wait_until("resources refusal", || {
+        st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(v, b)| v == "report" && b["job_id"] == "job-b")
+            .map(|(_, b)| b.clone())
+    });
+    assert_eq!(report["outcome"], "could_not_run", "{report}");
+    assert!(
+        report["reason"].as_str().unwrap().contains("resources"),
+        "{report}"
+    );
+    assert!(marker.exists(), "duplicate claim deleted the live attempt");
+    assert!(
+        !st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(v, b)| v == "report" && b["job_id"] == "job-a"),
+        "duplicate claim reported against the live attempt"
+    );
+    assert!(!sentinel.exists(), "job past free capacity ran");
+    assert!(
+        !f.dir.join("stub-state/attempts/job-b-g1").exists(),
+        "refusal created an attempt directory"
+    );
+    f.kill_worker("stub");
+
+    // A vetoed worker granted a job on every poll: synchronous refusals
+    // with no lease, log, or directory, at most one per poll interval.
+    let mut g = Farm::new("refusalrate", &[]);
+    let sentinel = g.dir.join("ran");
+    let script = g.script(
+        "run.sh",
+        &format!("touch {}; printf ok > \"$2/out.txt\"", sentinel.display()),
+    );
+    let st = stub(Box::new(move |verb, body, blob| {
+        if let Some(r) = stub_verb(verb, body, blob) {
+            return r;
+        }
+        Ok((grant(running_job("job-veto", "check")), vec![]))
+    }));
+    stub_worker(&mut g, &st, 1, true, vec![("check", argv(&script, "w1"))]);
+    wait_until("two refusals", || {
+        (st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(v, _)| v == "report")
+            .count()
+            >= 2)
+            .then_some(())
+    });
+    let count = |verb: &str| {
+        st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(v, _)| v == verb)
+            .count()
+    };
+    let before = count("claim");
+    std::thread::sleep(Duration::from_millis(550));
+    let delta = count("claim") - before;
+    assert!(
+        delta <= 16,
+        "{delta} claims in 550ms at a 50ms poll: no backpressure"
+    );
+    assert_eq!(
+        count("renew") + count("append-log"),
+        0,
+        "refusal started a lease or log"
+    );
+    assert!(!g.dir.join("stub-state/attempts/job-veto-g1").exists());
+    assert!(!sentinel.exists());
+    g.kill_worker("stub");
+}
+
+#[test]
+fn authenticated_waiters_bounded_and_lease_verbs_are_lease_sized() {
+    let f = Farm::new(
+        "waiters",
+        &["--lease-ms", "30000", "--connection-deadline-ms", "10000"],
+    );
+    f.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = f.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    // Both bulk holders (withholding bodies) and all six waiters.
+    let body = json!({"job_id": id, "sha256": "0".repeat(64)});
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let (mut s, _r) = raw_proven(&f.addr);
+        raw_header(&mut s, &f.tokens["me"], "get-blob", &body, &[]);
+        held.push(s);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    let e = f.call("me", "get-blob", body.clone(), &[]).unwrap_err();
+    assert!(
+        e.starts_with("busy:") && start.elapsed() < Duration::from_secs(3),
+        "ninth bulk connection parked instead of shed: {e} after {:?}",
+        start.elapsed()
+    );
+    let start = Instant::now();
+    f.call("w1", "renew", json!({"job_id": id, "generation": gen}), &[])
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "renewal queued behind bulk"
+    );
+    drop(held);
+
+    // Claim pool/body/lock waits share a lease-sized slice, not the
+    // connection bound: with the transaction lock held, a claim refuses
+    // promptly and claims nothing after the client has given up.
+    let g = Farm::new(
+        "claimdl",
+        &["--lease-ms", "600", "--connection-deadline-ms", "10000"],
+    );
+    g.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = g.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(g.dir.join("state/transaction.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let start = Instant::now();
+    let e = g.call("w1", "claim", raw_ad(), &[]).unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    assert!(
+        elapsed < Duration::from_secs(5) && (e.contains("timeout") || e.starts_with("busy:")),
+        "{e} after {elapsed:?}"
+    );
+    assert_eq!(
+        g.status(&id)["job"]["state"],
+        "queued",
+        "claimed after disconnect"
+    );
+}
+
+#[test]
+fn crash_left_logs_reconciled_and_queue_cursor_must_progress() {
+    let f = Farm::new(
+        "loggc",
+        &["--lease-ms", "30000", "--max-state-bytes", "2000"],
+    );
+    f.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = f.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    // Crash after a 1000-byte log fsync but before its record save, plus
+    // a retention-crash log whose record is already gone.
+    std::fs::write(f.dir.join(format!("state/logs/{id}.log")), vec![b'x'; 1000]).unwrap();
+    let ghost = f.dir.join("state/logs/job-ghost.log");
+    std::fs::write(&ghost, vec![b'g'; 1500]).unwrap();
+    let done = f
+        .call(
+            "w1",
+            "append-log",
+            json!({"job_id": id, "generation": gen, "offset": 0}),
+            &vec![b'y'; 2000],
+        )
+        .unwrap()
+        .0;
+    assert_eq!(done["log_bytes"], 2000, "exact retry refused: {done}");
+    assert!(!ghost.exists(), "unreferenced log kept its quota");
+
+    // A relayed endpoint repeating a worker page is refused, not looped.
+    let st = stub(Box::new(|verb, _, _| match verb {
+        "queue" => Ok((
+            json!({"jobs": [], "workers": [{"id": "w1"}],
+                   "next_after_sequence": null, "next_after_worker": "w1"}),
+            vec![],
+        )),
+        _ => Ok((json!({}), vec![])),
+    }));
+    let o = f.cli(&[
+        "queue",
+        "--server",
+        &st.addr,
+        "--server-key",
+        &st.key,
+        "--token-file",
+        f.dir.join("me.token").to_str().unwrap(),
+    ]);
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("no progress"),
+        "{o:?}"
     );
 }
