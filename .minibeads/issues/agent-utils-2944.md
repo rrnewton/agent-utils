@@ -1,6 +1,6 @@
 ---
 title: 'tick-hub-plan-due: list due reminder headers without running gates or writing state'
-status: open
+status: closed
 priority: 2
 issue_type: task
 created_at: 2026-12-08T19:18:19+00:00
@@ -43,3 +43,5 @@ required flags.
   and a gate command that would create a marker does not create it.
 - `--flush` is refused for plan, as are the other tick-only options.
 - The embedded guide and quickstart describe the command.
+
+Verified on main: code landed in d999ac1b5; Rust tick-hub 109 tests, Python engine 53 and probes 10 pass.

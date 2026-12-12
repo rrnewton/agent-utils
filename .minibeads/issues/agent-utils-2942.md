@@ -1,6 +1,6 @@
 ---
 title: 'tick-hub-partial-line-model: partial records use the capture line model so a separator in gate stdout cannot forge a clean line'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-12-08T18:36:08+00:00
@@ -18,3 +18,5 @@ The runner drains must agree as well. A bare carriage return inside the complete
 # Acceptance Criteria
 
 In both editions, a complete record containing U+2028 and a planted clean-looking fragment emits only the records the capture line model yields, as partial actions, and no line of the output re-split by that model starts with `CLEAN:`. Whitespace runs in partial keys and values are collapsed. `a=1\rb=2\n` yields two partial records and a trailing bare carriage return or truncated tail yields no extra record. Real timeout drains, including a pipe held by an escaped descendant where the edition has that path, keep the same complete prefix. No `CLEAN:` or cadence credit follows an incomplete gate, and normal capture tests still pass.
+
+Verified on main: code landed in 08fbf8fc9; Rust tick-hub 109 tests, Python engine 53 and probes 10 pass.

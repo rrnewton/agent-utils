@@ -1,6 +1,6 @@
 ---
 title: 'tick-hub-python-suite-in-dag: run the edited Python tick-hub tests in a DAG node'
-status: open
+status: closed
 priority: 2
 issue_type: task
 created_at: 2026-12-08T18:40:08+00:00
@@ -18,3 +18,5 @@ Either run the Python tick-hub tests for the edited surface in a DAG node, or st
 - A DAG step runs the Python tick-hub engine and probes tests at least, and selection picks it up when the Python edition changes.
 - A planted failure in a Python tick-hub test makes the step fail.
 - The frozen-edition inventory and editions record say what now runs, instead of claiming the suite goes nowhere.
+
+Verified on main: code landed in f3472e6cb; Rust tick-hub 109 tests, Python engine 53 and probes 10 pass.

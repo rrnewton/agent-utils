@@ -1,6 +1,6 @@
 ---
 title: 'tick-hub-timeout-partial-evidence: a timed-out capture gate keeps its complete records and loses only the truncated tail'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-12-08T14:05:00+00:00
@@ -20,3 +20,5 @@ This v1 uses the existing typed reporting only: no new wire protocol or schema. 
 # Acceptance Criteria
 
 In both editions, a fake incomplete capture result with stdout `finding=alpha\nfinding=beta\nfinding=gamma-truncated` (no trailing newline) emits partial actions for alpha and beta in order, no gamma, then `ERROR:` and `NO-SIGNAL`, no `CLEAN:`, and no cadence stamp. Static literal configured fields are preserved and placeholder-bearing fields are not faked. A real runner producer that prints complete records plus a truncated no-newline tail and then sleeps returns only the complete stdout with `ok=False` at a one-second timeout. Capture-disabled and truncated-only controls emit no partial record, and a quiet dependent does not read clean. Focused Python and Rust tests pass.
+
+Verified on main: code landed in c56ad2931; Rust tick-hub 109 tests, Python engine 53 and probes 10 pass.
