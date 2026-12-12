@@ -1338,7 +1338,10 @@ pub(crate) fn transfer_owner(
         refuse_partial_state(&cfg.control)?;
     }
     validate_global(root, &cfg)?;
-    let nested = refuse_target_storage_except_nested(root, slot)?;
+    let nested: Vec<String> = refuse_target_storage_except_nested(root, slot)?
+        .into_iter()
+        .map(|(detail, _path)| detail)
+        .collect();
     crate::hold_write::report_dead_findings(root, slot)?;
     let prepared_active = active_document(root, &cfg, &selected)?;
     let prepared_record = find_slot_record(&prepared_active, slot, &selected)?;

@@ -6342,6 +6342,7 @@ pub(crate) fn validation_liveness(
         Ok(value) => value,
         Err(error) => {
             return Ok(Liveness {
+                bound_rc1: false,
                 state: "unverifiable".to_string(),
                 detail: liveness_diagnostic(&format!(
                     "validation-run evidence is unverifiable: {error}"
@@ -6351,6 +6352,7 @@ pub(crate) fn validation_liveness(
     };
     if machine != selected {
         return Ok(Liveness {
+            bound_rc1: false,
             state: "unverifiable".to_string(),
             detail: format!(
                 "validation row is registered on machine {machine}, and run, process and user-systemd evidence is local to {selected}"
@@ -6402,6 +6404,7 @@ pub(crate) fn validation_liveness(
     };
     if let Some(error) = local_error {
         return Ok(Liveness {
+            bound_rc1: false,
             state: "unverifiable".to_string(),
             detail: format!(
                 "{error}, and run, process and user-systemd evidence is local to this host"
@@ -6411,6 +6414,7 @@ pub(crate) fn validation_liveness(
     let row_paths = validation_row_paths(cfg, record);
     let unverifiable = |error: String| -> Liveness {
         Liveness {
+            bound_rc1: false,
             state: "unverifiable".to_string(),
             detail: liveness_diagnostic(&format!(
                 "validation-run evidence is unverifiable: {error}"
@@ -6419,6 +6423,7 @@ pub(crate) fn validation_liveness(
     };
     let alive = |message: String| -> Liveness {
         Liveness {
+            bound_rc1: false,
             state: "alive".to_string(),
             detail: liveness_diagnostic(&format!(
                 "validation run may still use the row: {message}"
@@ -6617,6 +6622,7 @@ pub(crate) fn validation_liveness(
         )));
     }
     Ok(Liveness {
+            bound_rc1: false,
         state: "dead".to_string(),
         detail: format!(
             "{} retained run handle(s) name this row, each with an inactive, unqueued unit with no live process and any recorded process generation dead since before the host evidence was read; no active or queued user-systemd unit names its paths",

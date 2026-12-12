@@ -454,8 +454,9 @@ def test_one_record_nested_registrations_match_the_scan_for_that_slot(
     derived = cli._target_git_registrations(config, state, record)
 
     assert derived == scanned.target_git_registrations
-    assert len(derived) == 1 and "nested-a" in derived[0]
-    assert not any("nested-b" in detail for detail in derived)
+    assert len(derived) == 1 and "nested-a" in derived[0].detail
+    assert derived[0].path is not None and derived[0].path.name == "nested-a"
+    assert not any("nested-b" in item.detail for item in derived)
 
 
 def test_transfer_owner_with_an_outstanding_journal_takes_the_locked_body(

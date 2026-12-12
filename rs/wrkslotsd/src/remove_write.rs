@@ -438,6 +438,9 @@ fn heartbeat_expired(record: &Value) -> Result<(bool, bool, i64)> {
 pub(crate) struct Liveness {
     pub(crate) state: String,
     pub(crate) detail: String,
+    /// True only when the registered command itself answered the one
+    /// bound rc-1 line (#2790): not re-anchor, batch or validation.
+    pub(crate) bound_rc1: bool,
 }
 
 /// The Python edition's liveness detail line: standard error when it is not
@@ -511,12 +514,14 @@ pub(crate) fn liveness_answer(cfg: &Cfg, config: &Value, record: &Value) -> Resu
         .is_some_and(|value| !value.is_null())
     {
         return Ok(Liveness {
+            bound_rc1: false,
             state: "unverifiable".to_string(),
             detail: "batch liveness authority stays with the Python edition for now".to_string(),
         });
     }
     let Some(raw) = config.get("liveness_command").and_then(Value::as_str) else {
         return Ok(Liveness {
+            bound_rc1: false,
             state: "unverifiable".to_string(),
             detail: "config has no liveness command".to_string(),
         });
@@ -603,6 +608,7 @@ pub(crate) fn liveness_answer(cfg: &Cfg, config: &Value, record: &Value) -> Resu
         Ok(output) => output,
         Err(error) => {
             return Ok(Liveness {
+                bound_rc1: false,
                 state: "unverifiable".to_string(),
                 detail: format!("registered liveness command could not run: {error}"),
             });
@@ -682,6 +688,9 @@ pub(crate) fn liveness_answer(cfg: &Cfg, config: &Value, record: &Value) -> Resu
         }
     }
     Ok(Liveness {
+        // `alive` here is only the bound rc-1 branch; re-anchor returns
+        // its own answer above.
+        bound_rc1: state == "alive",
         state: state.to_string(),
         detail,
     })
@@ -735,6 +744,7 @@ fn reanchor_liveness(record: &Value) -> Option<Liveness> {
     let pid = current.get("pid").and_then(Value::as_i64)?;
     crate::status_state::read_process_identity(pid).ok()?;
     Some(Liveness {
+            bound_rc1: false,
         state: "alive".to_string(),
         detail: format!(
             "re-registered: agent re-anchored to pane {} pid {} at {} ({}); bound to the re-anchored process",
@@ -6058,6 +6068,7 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
         None
     };
     let answer = Liveness {
+        bound_rc1: false,
         state: prepared.answer_state,
         detail: prepared.answer_detail,
     };

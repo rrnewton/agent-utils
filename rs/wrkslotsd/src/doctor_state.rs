@@ -600,7 +600,8 @@ fn doctor_cli_once(
         .get("max_active_slots")
         .cloned()
         .unwrap_or(Value::Null);
-    let (all_machine_names, records_all) = status_records(root, true)?;
+    let (all_machine_names, records_all, live) =
+        crate::status_state::status_records_with_live_owned(root, true)?;
     // The Python doctor validates the global state first (active and
     // archived overlap, duplicate slots or agents refuse), as
     // `status-text` does.
@@ -661,7 +662,6 @@ fn doctor_cli_once(
     // Findings, in the Python doctor's composition order. #2790: a
     // live-owned slot's nested worktrees are rows, not findings (output
     // only; the census is unchanged).
-    let live = crate::status_state::live_owned_slots(&records_all);
     let (mut findings, nested_rows) = crate::status_state::present_nested_registrations(
         crate::status_state::storage_inconsistencies(root, &records_all)?,
         &live,

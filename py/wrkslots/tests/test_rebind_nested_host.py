@@ -30,6 +30,7 @@ from wrkslots import cli as wrkslots_cli
 from wrkslots.tests.test_lifecycle import (
     command,
     create,
+    expire_heartbeat,
     git,
     make_project,
     mark_recorded_owner_dead,
@@ -297,10 +298,10 @@ def _slot_checkout(project: Path) -> Path:
     return config.root / record.checkouts[0].path
 
 
-def _live_host(tmp_path: Path) -> tuple[Path, Path, dict[str, Path]]:
+def _live_host(tmp_path: Path, *, liveness_batch: bool = False) -> tuple[Path, Path, dict[str, Path]]:
     """slot01 (live owner, liveness alive) whose checkout hosts nested worktrees."""
 
-    project, repository, _remote = make_project(tmp_path)
+    project, repository, _remote = make_project(tmp_path, liveness_batch=liveness_batch)
     made = create(project)
     assert made.returncode == 0, made.stderr
     checkout = _slot_checkout(project)
@@ -405,31 +406,47 @@ def test_hold_tolerates_absent_nested_registrations_and_counts(tmp_path: Path) -
     assert row["held"] is True
 
 
-def _admin_snapshot(repository: Path) -> dict[str, tuple[bytes, int | None]]:
-    """Every file under the repository's worktree administration, with index mtimes."""
+def _admin_snapshot(repository: Path) -> dict[str, tuple[str, bytes, int, int]]:
+    """Every admin entry: type, bytes or link target, mtime and mode (#2790 AC3)."""
 
-    snapshot: dict[str, tuple[bytes, int | None]] = {}
+    snapshot: dict[str, tuple[str, bytes, int, int]] = {}
     for base in (repository / ".git" / "worktrees", repository / ".git" / "wrkslots-retired-worktrees"):
-        if not base.exists():
-            snapshot[str(base)] = (b"<absent>", None)
+        if not base.exists() and not base.is_symlink():
+            snapshot[str(base)] = ("absent", b"", 0, 0)
             continue
-        for path in sorted(base.rglob("*")):
-            if path.is_file() and not path.is_symlink():
-                mtime = path.stat().st_mtime_ns if path.name == "index" else None
-                snapshot[str(path.relative_to(repository))] = (path.read_bytes(), mtime)
+        for path in [base, *sorted(base.rglob("*"))]:
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                kind, data = "symlink", os.fsencode(os.readlink(path))
+            elif stat.S_ISDIR(info.st_mode):
+                kind, data = "directory", b""
+            elif stat.S_ISREG(info.st_mode):
+                kind, data = "file", path.read_bytes()
+            else:
+                kind, data = "other", b""
+            snapshot[str(path.relative_to(repository))] = (
+                kind, data, info.st_mtime_ns, stat.S_IMODE(info.st_mode)
+            )
     return snapshot
 
+
+def _stat_dirty(checkout: Path, trees: dict[str, Path]) -> None:
+    """A stat-changed, content-clean entry in the slot and every present tree."""
+
+    for tree in (checkout, trees["x"], trees["y"], trees["z"]):
+        tracked = tree / "seed.txt"
+        moved = tracked.stat().st_mtime_ns + 7_000_000_000
+        os.utime(tracked, ns=(moved, moved))
 
 def test_no_command_writes_an_admin_dir(tmp_path: Path) -> None:
     """AC3: status, doctor, hold, heartbeat and the rename leave every admin dir untouched."""
 
     project, repository, trees = _live_host(tmp_path)
     checkout = _slot_checkout(project)
-    # A stat-dirty, content-clean entry in the slot checkout's index: any
-    # status allowed optional locks would refresh and rewrite that index.
-    tracked = checkout / "seed.txt"
-    moved = tracked.stat().st_mtime_ns + 7_000_000_000
-    os.utime(tracked, ns=(moved, moved))
+    # Stat-dirty, content-clean entries in the slot and every present
+    # nested tree: any status allowed optional locks would refresh and
+    # rewrite that tree's index.
+    _stat_dirty(checkout, trees)
     listing = git(repository, "worktree", "list", "--porcelain").stdout
     before = _admin_snapshot(repository)
     assert command(project, "status", "--format", "json").returncode == 0
@@ -521,3 +538,198 @@ def test_every_guard_git_call_takes_no_optional_locks(
     assert all(env.get("GIT_OPTIONAL_LOCKS") == "0" for _args, env in calls), calls
     subjects = {args[0] for args, _env in calls if args}
     assert {"status", "cherry", "worktree", "rev-parse", "symbolic-ref", "rev-list"} <= subjects
+
+
+def _status_rows_and_kinds(
+    project: Path, env: dict[str, str] | None = None
+) -> tuple[list[dict[str, object]], list[str], dict[str, object]]:
+    status = _json(command(project, "status", "--format", "json", env=env))
+    (row,) = [item for item in _items(status, "active") if item["slot"] == "slot01"]
+    kinds = sorted(
+        str(item["kind"])
+        for item in _items(status, "registry_storage_inconsistencies")
+        if item["slot"] == "slot01"
+    )
+    return cast(list[dict[str, object]], row["nested_worktrees"]), kinds, row
+
+
+def test_nested_path_is_structural_not_prose(tmp_path: Path) -> None:
+    """A root holding ' inside' and ' registers ' truncates nothing (#2790)."""
+
+    awkward = tmp_path / "x inside y registers z"
+    awkward.mkdir()
+    project, _repository, trees = _live_host(awkward)
+    rows, kinds, _row = _status_rows_and_kinds(project)
+    assert [item["path"] for item in rows] == [str(trees["x"]), str(trees["y"]), str(trees["z"])]
+    assert kinds == ["nested-registration-absent"]
+    held = command(project, "hold", "slot01", "--reason", "shared host")
+    assert held.returncode == 0, held.stderr
+    assert "hold: 4 nested registrations (3 present, 1 absent)" in held.stderr
+
+
+def _add_not_directories(repository: Path, trees: dict[str, Path]) -> None:
+    base = trees["x"].parent
+    replacements = {}
+    for name in ("as-file", "as-link", "as-broken-link"):
+        path = base / name
+        git(repository, "worktree", "add", "-q", "--detach", str(path), "HEAD")
+        shutil.rmtree(path)
+        replacements[name] = path
+    replacements["as-file"].write_text("not a tree\n", encoding="utf-8")
+    replacements["as-link"].symlink_to(trees["x"])
+    replacements["as-broken-link"].symlink_to(base / "no-such-tree")
+
+
+def test_a_registration_that_is_not_a_directory_is_neither_row_nor_absent(
+    tmp_path: Path,
+) -> None:
+    """lstat decides (#2790): file, symlink and broken symlink keep the finding."""
+
+    project, repository, trees = _live_host(tmp_path)
+    _add_not_directories(repository, trees)
+    rows, kinds, _row = _status_rows_and_kinds(project)
+    assert [item["path"] for item in rows] == [str(trees["x"]), str(trees["y"]), str(trees["z"])]
+    assert kinds == ["git-registration-without-row"] * 3 + ["nested-registration-absent"]
+    held = command(project, "hold", "slot01", "--reason", "shared host")
+    assert held.returncode == 0, held.stderr
+    assert "hold: 7 nested registrations (3 present, 1 absent, 3 not a directory)" in held.stderr
+    assert held.stderr.count("whose path is not a directory here") == 3
+
+
+def test_nested_rows_need_the_bound_rc1_exactly(tmp_path: Path) -> None:
+    """D2's condition (#2790): live recorded owner and the command's bound rc 1."""
+
+    project, _repository, _trees = _live_host(tmp_path)
+    expire_heartbeat(project)
+    rows, _kinds, row = _status_rows_and_kinds(project)
+    assert len(rows) == 3 and row["heartbeat_expired"] is True
+    for state in ("dead", "unverifiable", "broken"):
+        (project / "liveness-result").write_text(state + "\n", encoding="utf-8")
+        rows, kinds, _row = _status_rows_and_kinds(project)
+        assert rows == [], state
+        assert kinds == ["git-registration-without-row"] * 4, state
+    # An unbound rc 1 is not an answer.
+    script = project / "liveness.py"
+    original = script.read_text(encoding="utf-8")
+    script.write_text("import sys\nprint('alive, trust me')\nraise SystemExit(1)\n", encoding="utf-8")
+    try:
+        rows, _kinds, _row = _status_rows_and_kinds(project)
+        assert rows == []
+    finally:
+        script.write_text(original, encoding="utf-8")
+    # Re-anchor evidence makes the authority alive; it is not rc 1.
+    (project / "liveness-result").write_text("unverifiable\n", encoding="utf-8")
+    agents = tmp_path / "agents"
+    (agents / "codex-1").mkdir(parents=True)
+    (agents / "codex-1" / "agent.json").write_text(
+        json.dumps({"reanchors": [{
+            "slot": "slot01", "slot_generation": 1, "at": 1, "reason": "test",
+            "current": {"pid": os.getpid(), "pane_id": "pane-1"},
+        }]}),
+        encoding="utf-8",
+    )
+    rows, _kinds, row = _status_rows_and_kinds(
+        project, env={"WRKSLOTS_AGENTCTL_AGENTS_DIR": str(agents)}
+    )
+    assert row["liveness_state"] == "alive"
+    assert rows == []
+    # A dead recorded owner is unchanged, whatever the command answers.
+    (project / "liveness-result").write_text("alive\n", encoding="utf-8")
+    mark_recorded_owner_dead(project, "slot01")
+    rows, kinds, _row = _status_rows_and_kinds(project)
+    assert rows == []
+    assert kinds == ["git-registration-without-row"] * 4
+
+
+def test_a_batch_liveness_authority_makes_no_nested_rows(tmp_path: Path) -> None:
+    """The batch protocol is not the liveness command answering rc 1 (#2790)."""
+
+    project, _repository, _trees = _live_host(tmp_path, liveness_batch=True)
+    rows, kinds, row = _status_rows_and_kinds(project)
+    assert row["liveness_state"] == "alive"
+    assert rows == []
+    assert kinds == ["git-registration-without-row"] * 4
+
+
+def test_rust_no_command_writes_an_admin_dir(tmp_path: Path) -> None:
+    """AC3 in the Rust edition (#2790), refusing heartbeat included."""
+
+    from wrkslots.tests.rust_binary import rust_wrkslotsd
+
+    project, repository, trees = _live_host(tmp_path)
+    checkout = _slot_checkout(project)
+    _stat_dirty(checkout, trees)
+    listing = git(repository, "worktree", "list", "--porcelain").stdout
+    before = _admin_snapshot(repository)
+    env = {**os.environ, "WRKSLOTSD_FIXTURE_WRITER": "1"}
+
+    def rust(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(rust_wrkslotsd()), *args],
+            capture_output=True, text=True, check=False, timeout=900, env=env,
+        )
+
+    for args in (
+        ("status-text", "--root", str(project), "--format", "json"),
+        ("doctor-text", "--root", str(project), "--format", "json"),
+        ("hold", "slot01", "--reason", "shared host", "--root", str(project)),
+    ):
+        result = rust(*args)
+        assert result.returncode == 0, (args, result.stderr)
+    beat = rust(
+        "heartbeat", "slot01", "--agent", "codex-1", "--owner-pid", str(os.getpid()),
+        "--expected-generation", "1", "--root", str(project),
+    )
+    assert beat.returncode != 0
+    assert str(trees["gone"]) in beat.stderr
+    mark_recorded_owner_dead(project, "slot01")
+    renamed = rust(
+        "transfer-owner", "slot01", "--agent", "codex-1", "--owner-pid", str(os.getpid()),
+        "--expected-generation", "1", "--root", str(project), "--to-agent", "coord-host",
+    )
+    assert renamed.returncode == 0, renamed.stderr
+    assert _admin_snapshot(repository) == before
+    assert git(repository, "worktree", "list", "--porcelain").stdout == listing
+
+
+def test_rust_nested_rows_are_structural_and_classified(tmp_path: Path) -> None:
+    """#2790 review in Rust: awkward root, lstat classes, bound rc 1 only."""
+
+    from wrkslots.tests.rust_binary import rust_wrkslotsd
+
+    awkward = tmp_path / "x inside y registers z"
+    awkward.mkdir()
+    project, repository, trees = _live_host(awkward)
+    _add_not_directories(repository, trees)
+    env = {**os.environ, "WRKSLOTSD_FIXTURE_WRITER": "1"}
+
+    def rust_status() -> tuple[list[dict[str, object]], list[str]]:
+        result = subprocess.run(
+            [str(rust_wrkslotsd()), "status-text", "--root", str(project), "--format", "json"],
+            capture_output=True, text=True, check=False, timeout=900, env=env,
+        )
+        assert result.returncode == 0, result.stderr
+        status = cast(dict[str, object], json.loads(result.stdout))
+        (row,) = [item for item in _items(status, "active") if item["slot"] == "slot01"]
+        kinds = sorted(
+            str(item["kind"])
+            for item in _items(status, "registry_storage_inconsistencies")
+            if item["slot"] == "slot01"
+        )
+        return cast(list[dict[str, object]], row["nested_worktrees"]), kinds
+
+    rows, kinds = rust_status()
+    assert [item["path"] for item in rows] == [str(trees["x"]), str(trees["y"]), str(trees["z"])]
+    assert kinds == ["git-registration-without-row"] * 3 + ["nested-registration-absent"]
+    for state in ("dead", "unverifiable", "broken"):
+        (project / "liveness-result").write_text(state + "\n", encoding="utf-8")
+        rows, _kinds = rust_status()
+        assert rows == [], state
+    (project / "liveness-result").write_text("alive\n", encoding="utf-8")
+    held = subprocess.run(
+        [str(rust_wrkslotsd()), "hold", "slot01", "--reason", "shared host",
+         "--root", str(project)],
+        capture_output=True, text=True, check=False, timeout=900, env=env,
+    )
+    assert held.returncode == 0, held.stderr
+    assert "hold: 7 nested registrations (3 present, 1 absent, 3 not a directory)" in held.stderr

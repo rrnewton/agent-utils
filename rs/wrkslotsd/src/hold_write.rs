@@ -482,7 +482,7 @@ pub(crate) fn refuse_target_storage_tolerating_foreign(
 pub(crate) fn refuse_target_storage_except_nested(
     root: Option<&Path>,
     slot: &str,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, Option<PathBuf>)>> {
     refuse_target_storage_except_nested_census(root, slot, false)
 }
 
@@ -496,7 +496,7 @@ pub(crate) fn refuse_target_storage_except_nested(
 pub(crate) fn refuse_target_storage_except_nested_tolerant(
     root: Option<&Path>,
     slot: &str,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, Option<PathBuf>)>> {
     refuse_target_storage_except_nested_census(root, slot, true)
 }
 
@@ -504,29 +504,40 @@ fn refuse_target_storage_except_nested_census(
     root: Option<&Path>,
     slot: &str,
     tolerate_unavailable: bool,
-) -> Result<Vec<String>> {
-    let mut warnings: Vec<String> = Vec::new();
-    let git = if tolerate_unavailable {
-        crate::git_storage_state::parse_storage_git_tolerant(root)?
-    } else {
-        parse_storage_git(root)?
-    };
-    for value in [parse_storage(root)?, git] {
-        if let Some(findings) = value.get("findings").and_then(Value::as_array) {
-            for finding in findings {
-                if finding.get("slot").and_then(Value::as_str) == Some(slot) {
-                    let detail = finding
-                        .get("detail")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if finding.get("kind").and_then(Value::as_str)
-                        == Some("git-registration-without-row")
-                    {
-                        warnings.push(detail.to_string());
-                    } else {
-                        return Err(detail.to_string());
-                    }
-                }
+) -> Result<Vec<(String, Option<PathBuf>)>> {
+    // Each tolerated registration carries the census's own path
+    // (#2790), never a path re-parsed from its detail prose.
+    let mut warnings: Vec<(String, Option<PathBuf>)> = Vec::new();
+    let mut findings: Vec<crate::git_storage_state::CensusFinding> = Vec::new();
+    if let Some(items) = parse_storage(root)?
+        .get("findings")
+        .and_then(Value::as_array)
+    {
+        findings.extend(
+            items
+                .iter()
+                .cloned()
+                .map(crate::git_storage_state::CensusFinding::plain),
+        );
+    }
+    findings.extend(crate::git_storage_state::parse_storage_git_findings(
+        root,
+        tolerate_unavailable,
+    )?);
+    for finding in findings {
+        if finding.value.get("slot").and_then(Value::as_str) == Some(slot) {
+            let detail = finding
+                .value
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if finding.value.get("kind").and_then(Value::as_str)
+                == Some("git-registration-without-row")
+            {
+                warnings.push((detail, finding.registered_path));
+            } else {
+                return Err(detail);
             }
         }
     }
@@ -925,26 +936,41 @@ pub(crate) fn hold_slot(
     let nested_warnings = refuse_target_storage_except_nested(root, slot)?;
     let mut present_count = 0usize;
     let mut absent_count = 0usize;
-    for detail in &nested_warnings {
-        let absent = crate::status_state::registered_path_of(detail)
-            .is_some_and(|registered| !registered.exists());
-        if absent {
-            absent_count += 1;
-            eprintln!(
-                "WARNING: slot {slot} has a nested registration whose directory is absent here: {detail}. state: hold recorded anyway; {}",
-                crate::status_state::NESTED_REGISTRATION_ABSENT_REMEDY
-            );
-            continue;
+    let mut other_count = 0usize;
+    for (detail, registered) in &nested_warnings {
+        match crate::status_state::registration_path_state(registered.as_deref()) {
+            "absent" => {
+                absent_count += 1;
+                eprintln!(
+                    "WARNING: slot {slot} has a nested registration whose directory is absent here: {detail}. state: hold recorded anyway; {}",
+                    crate::status_state::NESTED_REGISTRATION_ABSENT_REMEDY
+                );
+            }
+            "other" => {
+                // A symlink, file or unreadable path is not a present
+                // worktree, but a hold still must not refuse over it.
+                other_count += 1;
+                eprintln!(
+                    "WARNING: slot {slot} has a nested registration whose path is not a directory here: {detail}. state: hold recorded anyway; it is retained and not inspected, and is not counted as a present worktree"
+                );
+            }
+            _ => {
+                present_count += 1;
+                eprintln!(
+                    "WARNING: slot {slot} has a nested worktree Git registers without a checkout row: {detail}. state: hold recorded anyway; the nested worktree is retained and not inspected"
+                );
+            }
         }
-        present_count += 1;
-        eprintln!(
-            "WARNING: slot {slot} has a nested worktree Git registers without a checkout row: {detail}. state: hold recorded anyway; the nested worktree is retained and not inspected"
-        );
     }
-    if present_count + absent_count > 0 {
+    if present_count + absent_count + other_count > 0 {
         eprintln!(
-            "hold: {} nested registrations ({present_count} present, {absent_count} absent)",
-            present_count + absent_count
+            "hold: {} nested registrations ({present_count} present, {absent_count} absent{})",
+            present_count + absent_count + other_count,
+            if other_count > 0 {
+                format!(", {other_count} not a directory")
+            } else {
+                String::new()
+            }
         );
     }
     report_dead_findings(root, slot)?;

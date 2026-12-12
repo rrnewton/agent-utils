@@ -2357,11 +2357,19 @@ class StorageInconsistency:
     checkout: str | None
     detail: str
     remedy: str
+    #: The registered path itself, for ``git-registration-without-row``
+    #: (#2790): internal only, never serialized, so a path holding
+    #: " registers " or " inside" is never parsed back out of prose.
+    registered_path: Path | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
 
     def to_obj(self) -> dict[str, object]:
         """Return the stable JSON representation shared by status and doctor."""
 
-        return dataclasses.asdict(self)
+        result = dataclasses.asdict(self)
+        result.pop("registered_path")
+        return result
 
 
 @dataclasses.dataclass(frozen=True)
@@ -18467,6 +18475,7 @@ def _registry_storage_inconsistencies(
         slot_type: str | None = None,
         machine: str | None = None,
         checkout: str | None = None,
+        registered_path: Path | None = None,
     ) -> None:
         findings.append(
             StorageInconsistency(
@@ -18478,6 +18487,7 @@ def _registry_storage_inconsistencies(
                 checkout=checkout,
                 detail=detail,
                 remedy=remedy,
+                registered_path=registered_path,
             )
         )
 
@@ -18831,6 +18841,7 @@ def _registry_storage_inconsistencies(
                 slot=slot,
                 slot_type=slot_type,
                 machine=None if matched_record is None else matched_record.machine,
+                registered_path=registered_path,
             )
 
     for slot_type, root, expected in census_roots:
@@ -22709,6 +22720,14 @@ def _assert_no_cross_repository_target_registrations(
 
 
 @dataclasses.dataclass(frozen=True)
+class _GitRegistration:
+    """One tolerated registration: its detail and the census's own path (#2790)."""
+
+    detail: str
+    path: Path | None
+
+
+@dataclasses.dataclass(frozen=True)
 class RegistryStorageFindings:
     """Registry and disk disagreements, separated by whose problem they are.
 
@@ -22726,9 +22745,10 @@ class RegistryStorageFindings:
     #: ``slot_type:slot`` for a Git-registered path inside the managed root with
     #: no active row, excluding the slot the command named -- that one raises.
     registrations: tuple[str, ...] = ()
-    #: Details of ``git-registration-without-row`` findings for the target slot
-    #: that a caller explicitly tolerated (transfer-owner: nested worktrees).
-    target_git_registrations: tuple[str, ...] = ()
+    #: ``git-registration-without-row`` findings for the target slot that a
+    #: caller explicitly tolerated (transfer-owner: nested worktrees), each
+    #: with the path the census registered, never re-parsed from its detail.
+    target_git_registrations: tuple[_GitRegistration, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -23036,7 +23056,7 @@ def _assert_registry_storage_consistent(
     # an unattributable finding cannot be proven unrelated. Everything else is
     # collected and reported BY NAME by the caller.
     retained_registrations: list[str] = []
-    target_git_registrations: list[str] = []
+    target_git_registrations: list[_GitRegistration] = []
     for finding in registration_findings:
         key = (
             f"{finding.slot_type}:{finding.slot}"
@@ -23058,7 +23078,9 @@ def _assert_registry_storage_consistent(
             and finding.slot is not None
             and finding.slot == target_slot
         ):
-            target_git_registrations.append(finding.detail)
+            target_git_registrations.append(
+                _GitRegistration(finding.detail, finding.registered_path)
+            )
             continue
         if (
             scope_to_target
@@ -23539,7 +23561,7 @@ def _assert_own_record_paths(config: Config, record: ActiveRecord) -> None:
 
 def _target_git_registrations(
     config: Config, state: ActiveState, record: ActiveRecord
-) -> tuple[str, ...]:
+) -> tuple[_GitRegistration, ...]:
     """Git registrations inside one record's slot that no row names (#2174).
 
     These are the registry storage scan's ``git-registration-without-row``
@@ -23558,7 +23580,7 @@ def _target_git_registrations(
         verify_row_identity=False,
     )
     return tuple(
-        finding.detail
+        _GitRegistration(finding.detail, finding.registered_path)
         for finding in findings
         if finding.kind == "git-registration-without-row"
         and finding.slot == record.slot
@@ -54684,16 +54706,24 @@ NESTED_REGISTRATION_ABSENT_REMEDY = (
 )
 
 
-def _registered_path_of(detail: str) -> Path | None:
-    """The path a ``git-registration-without-row`` detail names, or None."""
+def _registration_path_state(path: Path | None) -> str:
+    """``present``, ``absent`` or ``other`` for a registered path (#2790).
 
-    marker = " registers "
-    start = detail.find(marker)
-    end = detail.find(" inside", start) if start >= 0 else -1
-    if start < 0 or end <= start:
-        return None
-    return Path(detail[start + len(marker) : end])
+    ``lstat`` decides: a real directory is present, ``ENOENT`` is absent
+    from this view, and a symlink, a file, anything else or any other
+    error is neither -- it keeps the original inconsistency in status
+    and doctor, and hold counts it as not a directory.
+    """
 
+    if path is None:
+        return "other"
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "other"
+    return "present" if stat.S_ISDIR(mode) else "other"
 
 def _nested_worktree_head(path: Path) -> tuple[str | None, str | None]:
     """(branch, detached HEAD) of a nested worktree, read from its links, or (None, None).
@@ -54732,26 +54762,28 @@ def _present_nested_registrations(
 
     Output only: the storage census and every command that acts on
     ``git-registration-without-row`` are unchanged. For a slot in
-    ``live`` (its recorded owner process is live and its liveness
-    command answers alive), a registration whose directory is present
-    becomes a nested row (path, branch or detached HEAD, depth among the
-    slot's nested worktrees) and leaves the inconsistency list; one whose
-    directory is absent here is reported as ``nested-registration-absent``.
-    Every other finding, and every finding of any other slot, is unchanged.
+    ``live`` (its recorded owner is alive and its liveness command
+    answers the bound rc 1), a registration whose path is a real
+    directory becomes a nested row (path, branch or detached HEAD, depth
+    among the slot's nested worktrees) and leaves the inconsistency list;
+    an ``ENOENT`` one is ``nested-registration-absent``; a symlink, file
+    or error keeps ``git-registration-without-row``. Every other finding,
+    and every finding of any other slot, is unchanged.
     """
 
     kept: list[StorageInconsistency] = []
     present: list[tuple[StorageInconsistency, Path]] = []
     for item in items:
         registered = (
-            _registered_path_of(item.detail)
+            item.registered_path
             if item.kind == "git-registration-without-row"
             and (item.machine, item.slot) in live
             else None
         )
-        if registered is None:
+        state = _registration_path_state(registered)
+        if registered is None or state == "other":
             kept.append(item)
-        elif registered.exists():
+        elif state == "present":
             present.append((item, registered))
         else:
             kept.append(
@@ -54787,17 +54819,33 @@ def _present_nested_registrations(
 def _live_owned_slots(
     cache: "_PhasedReadCache", config: Config, states: Sequence[ActiveState]
 ) -> set[tuple[str | None, str | None]]:
-    """Slots whose recorded owner process is live and whose liveness answers alive (#2790)."""
+    """Agent slots D2 names exactly (#2790): recorded owner alive, bound rc 1.
 
-    records = [record for state in states for record in state.slots]
+    The cached authority answer is only a prefilter. A validation run is
+    not an agent slot, a batch authority is a different protocol (the
+    Rust edition reports it unverifiable), and re-anchor evidence is not
+    the liveness command answering: each candidate is confirmed with the
+    raw registered command, whose ``alive`` is exactly the one bound
+    rc-1 line. Heartbeat expiry is diagnosis only and changes nothing.
+    """
+
+    if config.liveness_batch_command is not None:
+        return set()
+    records = [
+        record
+        for state in states
+        for record in state.slots
+        if record.slot_type != "validate" and _process_state(record.owner)[0] == "live"
+    ]
+    if not records:
+        return set()
     liveness = cache.owner_liveness(config, records)
     return {
         (record.machine, record.slot)
         for record in records
-        if _process_state(record.owner)[0] == "live"
-        and liveness[(record.machine, record.slot, record.generation)][0] == "alive"
+        if liveness[(record.machine, record.slot, record.generation)][0] == "alive"
+        and _registered_liveness_answer_raw(config, record).state == "alive"
     }
-
 
 def _format_nested_row(row: Mapping[str, object]) -> str:
     where = (
@@ -61712,7 +61760,7 @@ def _cmd_transfer_owner(args: argparse.Namespace) -> int:
         findings = _assert_command_registry_storage(
             config, states, args, tolerate_target_git_registrations=True
         )
-        nested = findings.target_git_registrations
+        nested = tuple(item.detail for item in findings.target_git_registrations)
         state = next(
             (item for item in states if item.machine == config.machine), None
         )
@@ -61786,7 +61834,9 @@ def _cmd_transfer_owner(args: argparse.Namespace) -> int:
         nested = (
             prepared.nested
             if prepared is not None
-            else _target_git_registrations(config, state, record)
+            else tuple(
+                item.detail for item in _target_git_registrations(config, state, record)
+            )
         )
         _report_dead_for_record(config, [state], record)
         events = _load_events(config, record.machine)
@@ -62540,7 +62590,7 @@ class _HeartbeatPrevalidated:
 
 
 def _heartbeat_nested_warnings(
-    record: ActiveRecord, details: Sequence[str]
+    record: ActiveRecord, registrations: Sequence[_GitRegistration]
 ) -> tuple[str, ...]:
     """The #1492 warnings for nested worktrees Git registers in the slot.
 
@@ -62551,15 +62601,9 @@ def _heartbeat_nested_warnings(
     """
 
     warnings: list[str] = []
-    for detail in details:
-        marker = " registers "
-        start = detail.find(marker)
-        end = detail.find(" inside", start) if start >= 0 else -1
-        registered = (
-            Path(detail[start + len(marker):end])
-            if start >= 0 and end > start
-            else None
-        )
+    for registration in registrations:
+        detail = registration.detail
+        registered = registration.path
         if registered is not None and not registered.exists():
             raise Refusal(detail)
         warnings.append(
@@ -63742,14 +63786,28 @@ def _cmd_hold(args: argparse.Namespace) -> int:
         )
         present_count = 0
         absent_count = 0
-        for detail in findings.target_git_registrations:
-            registered = _registered_path_of(detail)
-            if registered is not None and not registered.exists():
+        other_count = 0
+        for registration in findings.target_git_registrations:
+            detail = registration.detail
+            state = _registration_path_state(registration.path)
+            if state == "absent":
                 absent_count += 1
                 print(
                     f"WARNING: slot {args.slot} has a nested registration whose "
                     f"directory is absent here: {detail}. state: hold recorded "
                     f"anyway; {NESTED_REGISTRATION_ABSENT_REMEDY}",
+                    file=sys.stderr,
+                )
+                continue
+            if state == "other":
+                # A symlink, file or unreadable path is not a present
+                # worktree, but a hold still must not refuse over it.
+                other_count += 1
+                print(
+                    f"WARNING: slot {args.slot} has a nested registration whose "
+                    f"path is not a directory here: {detail}. state: hold "
+                    "recorded anyway; it is retained and not inspected, and "
+                    "is not counted as a present worktree",
                     file=sys.stderr,
                 )
                 continue
@@ -63761,10 +63819,12 @@ def _cmd_hold(args: argparse.Namespace) -> int:
                 "retained and not inspected",
                 file=sys.stderr,
             )
-        if present_count or absent_count:
+        if present_count or absent_count or other_count:
             print(
-                f"hold: {present_count + absent_count} nested registrations "
-                f"({present_count} present, {absent_count} absent)",
+                f"hold: {present_count + absent_count + other_count} nested "
+                f"registrations ({present_count} present, {absent_count} absent"
+                + (f", {other_count} not a directory" if other_count else "")
+                + ")",
                 file=sys.stderr,
             )
         record = _find_record(_load_active(config), args.slot)

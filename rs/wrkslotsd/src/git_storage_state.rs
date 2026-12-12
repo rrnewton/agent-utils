@@ -20,6 +20,23 @@ use crate::storage_state::{py_repr, slot_census_roots, slot_root, storage_sort_k
 
 type Result<T> = std::result::Result<T, String>;
 
+/// One census finding plus, for `git-registration-without-row`, the
+/// registered path itself (#2790): internal only, never serialized, so
+/// a path holding " registers " or " inside" is never parsed from prose.
+pub(crate) struct CensusFinding {
+    pub(crate) value: Value,
+    pub(crate) registered_path: Option<PathBuf>,
+}
+
+impl CensusFinding {
+    pub(crate) fn plain(value: Value) -> Self {
+        Self {
+            value,
+            registered_path: None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn note(
     kind: &str,
@@ -30,8 +47,8 @@ fn note(
     checkout: Option<&str>,
     detail: String,
     remedy: String,
-) -> Value {
-    json!({
+) -> CensusFinding {
+    CensusFinding::plain(json!({
         "kind": kind,
         "scope": scope,
         "slot": slot,
@@ -40,7 +57,7 @@ fn note(
         "checkout": checkout,
         "detail": detail,
         "remedy": remedy,
-    })
+    }))
 }
 
 pub(crate) fn git_run(repository: &Path, args: &[&str]) -> Result<String> {
@@ -236,7 +253,23 @@ fn stored_repository_path(cfg: &Cfg, raw: &str) -> Result<PathBuf> {
 /// Diagnose Git drift between the active rows and worktree
 /// registrations, printing the sorted findings.
 pub(crate) fn parse_storage_git(root: Option<&Path>) -> Result<Value> {
-    parse_storage_git_inner(root, false)
+    storage_git_document(root, false)
+}
+
+fn storage_git_document(root: Option<&Path>, tolerate_unavailable: bool) -> Result<Value> {
+    let (machines, findings) = parse_storage_git_inner(root, tolerate_unavailable)?;
+    Ok(json!({
+        "machines": machines,
+        "findings": findings.into_iter().map(|finding| finding.value).collect::<Vec<_>>(),
+    }))
+}
+
+/// The Git census findings with their registered paths (#2790).
+pub(crate) fn parse_storage_git_findings(
+    root: Option<&Path>,
+    tolerate_unavailable: bool,
+) -> Result<Vec<CensusFinding>> {
+    Ok(parse_storage_git_inner(root, tolerate_unavailable)?.1)
 }
 
 /// Like [`parse_storage_git`], but an unavailable source repository
@@ -244,13 +277,16 @@ pub(crate) fn parse_storage_git(root: Option<&Path>) -> Result<Value> {
 /// and the census continues, as the Python status and doctor tolerate
 /// it.  Other resolution failures still refuse.
 pub(crate) fn parse_storage_git_tolerant(root: Option<&Path>) -> Result<Value> {
-    parse_storage_git_inner(root, true)
+    storage_git_document(root, true)
 }
 
-fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> Result<Value> {
+fn parse_storage_git_inner(
+    root: Option<&Path>,
+    tolerate_unavailable: bool,
+) -> Result<(Vec<String>, Vec<CensusFinding>)> {
     let (cfg, _selected) = load_cfg(root, None)?;
     let machines = discover_machines(&cfg.control)?;
-    let mut findings: Vec<Value> = Vec::new();
+    let mut findings: Vec<CensusFinding> = Vec::new();
     let mut records: Vec<(String, String, String, Value)> = Vec::new();
     let mut actives: Vec<Value> = Vec::new();
     for machine in &machines {
@@ -362,7 +398,7 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
                     if tolerate_unavailable
                         && error.contains("does not exist or cannot be resolved") =>
                 {
-                    findings.push(json!({
+                    findings.push(CensusFinding::plain(json!({
                         "kind": "repository-evidence-unavailable",
                         "scope": "row",
                         "slot": slot,
@@ -373,7 +409,7 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
                             "cannot inspect repository for checkout {name}: {error}"
                         ),
                         "remedy": "restore the recorded source repository, or record where it moved with 'wrkslots relocate-repository', then rerun 'wrkslots status'; no mutation may rely on unavailable Git evidence",
-                    }));
+                    })));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -548,7 +584,7 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
                     source.display()
                 )
             };
-            findings.push(note(
+            let mut finding = note(
                 "git-registration-without-row",
                 scope,
                 slot.as_deref(),
@@ -562,12 +598,11 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
                     registered_path.display()
                 ),
                 remedy,
-            ));
+            );
+            finding.registered_path = Some(registered_path.clone());
+            findings.push(finding);
         }
     }
-    findings.sort_by_key(storage_sort_key);
-    Ok(json!({
-        "machines": machines,
-        "findings": findings,
-    }))
+    findings.sort_by_key(|finding| storage_sort_key(&finding.value));
+    Ok((machines, findings))
 }

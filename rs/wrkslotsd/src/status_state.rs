@@ -791,11 +791,30 @@ pub(crate) fn status_records(
     root: Option<&Path>,
     tolerate_hold_error: bool,
 ) -> Result<(Vec<String>, Vec<Value>)> {
+    let (machines, records, _live) = status_records_with_live_owned(root, tolerate_hold_error)?;
+    Ok((machines, records))
+}
+
+/// [`status_records`] plus the slots D2 names exactly (#2790, Python
+/// `_live_owned_slots`): agent slots whose recorded owner is live and
+/// whose liveness command itself answered the bound rc 1 -- never a
+/// validation run, re-anchor evidence or a batch authority, and
+/// heartbeat expiry changes nothing. Internal only: no record field.
+pub(crate) fn status_records_with_live_owned(
+    root: Option<&Path>,
+    tolerate_hold_error: bool,
+) -> Result<(
+    Vec<String>,
+    Vec<Value>,
+    std::collections::HashSet<(String, String)>,
+)> {
     let (cfg, _selected) = load_cfg(root, None)?;
     let config = crate::config_validate::load_config(root, None)?;
     let machines = discover_machines(&cfg.control)?;
     let (_hold_machines, hold_entries) = load_record_holds(root)?;
     let mut records: Vec<Value> = Vec::new();
+    let mut live_owned: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     for machine in &machines {
         // Event-log-derived machines read their active document from
         // the chain fold, like the Python status; snapshot machines
@@ -879,6 +898,9 @@ pub(crate) fn status_records(
             } else {
                 crate::remove_write::liveness_answer(&cfg, &config, &value)?
             };
+            if slot_type != "validate" && state == "live" && liveness.bound_rc1 {
+                live_owned.insert((machine.clone(), record_order.slot.clone()));
+            }
             let heartbeat_at = value
                 .get("heartbeat_at")
                 .and_then(Value::as_str)
@@ -975,7 +997,7 @@ pub(crate) fn status_records(
             records.push(value);
         }
     }
-    Ok((machines, records))
+    Ok((machines, records, live_owned))
 }
 
 /// Diagnose every active record across all machines, printing one
@@ -994,22 +1016,26 @@ pub(crate) fn parse_status(root: Option<&Path>) -> Result<Value> {
 pub(crate) fn storage_inconsistencies(
     root: Option<&Path>,
     _records_all: &[Value],
-) -> Result<Vec<Value>> {
-    let mut inconsistencies: Vec<Value> = Vec::new();
+) -> Result<Vec<crate::git_storage_state::CensusFinding>> {
+    let mut inconsistencies: Vec<crate::git_storage_state::CensusFinding> = Vec::new();
     if let Some(findings) = crate::storage_state::parse_storage(root)?
         .get("findings")
         .and_then(Value::as_array)
     {
-        inconsistencies.extend(findings.iter().cloned());
+        inconsistencies.extend(
+            findings
+                .iter()
+                .cloned()
+                .map(crate::git_storage_state::CensusFinding::plain),
+        );
     }
     // The Python status tolerates an unavailable source repository as
     // a per-checkout finding instead of refusing the whole command;
     // the tolerant Git census emits those findings and continues.
-    let census = crate::git_storage_state::parse_storage_git_tolerant(root)?;
-    if let Some(findings) = census.get("findings").and_then(Value::as_array) {
-        inconsistencies.extend(findings.iter().cloned());
-    }
-    inconsistencies.sort_by_key(crate::storage_state::storage_sort_key);
+    inconsistencies.extend(crate::git_storage_state::parse_storage_git_findings(
+        root, true,
+    )?);
+    inconsistencies.sort_by_key(|finding| crate::storage_state::storage_sort_key(&finding.value));
     Ok(inconsistencies)
 }
 
@@ -1022,16 +1048,19 @@ pub(crate) const NESTED_REGISTRATION_ABSENT: &str = "nested-registration-absent"
 pub(crate) const NESTED_REGISTRATION_ABSENT_REMEDY: &str =
     "not proven gone outside this view: do not remove; see #2803";
 
-/// The path a `git-registration-without-row` detail names (Python
-/// `_registered_path_of`).
-pub(crate) fn registered_path_of(detail: &str) -> Option<std::path::PathBuf> {
-    let start = detail.find(" registers ")?;
-    let rest = &detail[start + " registers ".len()..];
-    let end = rest.find(" inside")?;
-    if end == 0 {
-        return None;
+/// `present`, `absent` or `other` for a registered path (#2790, Python
+/// `_registration_path_state`): `lstat` decides, so a symlink, file or
+/// error is neither a present worktree nor proven absent.
+pub(crate) fn registration_path_state(path: Option<&Path>) -> &'static str {
+    match path {
+        None => "other",
+        Some(path) => match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => "present",
+            Ok(_) => "other",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
+            Err(_) => "other",
+        },
     }
-    Some(std::path::PathBuf::from(&rest[..end]))
 }
 
 /// (branch, detached HEAD) of a nested worktree read from its links as
@@ -1078,35 +1107,18 @@ fn nested_worktree_head(path: &Path) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-/// Slots whose recorded owner process is live and whose liveness answers
-/// alive (#2790, Python `_live_owned_slots`).
-pub(crate) fn live_owned_slots(records: &[Value]) -> std::collections::HashSet<(String, String)> {
-    records
-        .iter()
-        .filter(|record| {
-            record.get("owner_state").and_then(Value::as_str) == Some("live")
-                && record.get("liveness_state").and_then(Value::as_str) == Some("alive")
-        })
-        .filter_map(|record| {
-            Some((
-                record.get("machine")?.as_str()?.to_string(),
-                record.get("slot")?.as_str()?.to_string(),
-            ))
-        })
-        .collect()
-}
-
 /// Show a live-owned slot's nested worktrees as rows, not
 /// inconsistencies (#2790, Python `_present_nested_registrations`).
 /// Output only: the census and every command acting on
 /// `git-registration-without-row` are unchanged.
 pub(crate) fn present_nested_registrations(
-    items: Vec<Value>,
+    items: Vec<crate::git_storage_state::CensusFinding>,
     live: &std::collections::HashSet<(String, String)>,
 ) -> (Vec<Value>, Vec<Value>) {
     let mut kept: Vec<Value> = Vec::new();
     let mut present: Vec<(String, String, std::path::PathBuf)> = Vec::new();
-    for mut item in items {
+    for finding in items {
+        let mut item = finding.value;
         let machine = item
             .get("machine")
             .and_then(Value::as_str)
@@ -1118,15 +1130,14 @@ pub(crate) fn present_nested_registrations(
                     == Some("git-registration-without-row")
                     && live.contains(&(machine.clone(), slot.clone())) =>
             {
-                item.get("detail")
-                    .and_then(Value::as_str)
-                    .and_then(registered_path_of)
+                finding.registered_path
             }
             _ => None,
         };
         match registered {
             None => kept.push(item),
-            Some(path) if path.exists() => {
+            Some(path) if registration_path_state(Some(&path)) == "other" => kept.push(item),
+            Some(path) if registration_path_state(Some(&path)) == "present" => {
                 present.push((machine.unwrap_or_default(), slot.unwrap_or_default(), path));
             }
             Some(_) => {
@@ -1257,7 +1268,7 @@ fn status_cli_once(
             ));
         }
     }
-    let (all_machine_names, records_all) = status_records(root, false)?;
+    let (all_machine_names, records_all, live) = status_records_with_live_owned(root, false)?;
     let machines: Vec<String> = if all_machines {
         all_machine_names.clone()
     } else {
@@ -1298,7 +1309,6 @@ fn status_cli_once(
     // storage sort key, exactly as the Python status merges them.
     // #2790: a live-owned slot's nested worktrees are rows, not
     // inconsistencies (output only; the census is unchanged).
-    let live = live_owned_slots(&records_all);
     let (inconsistencies, nested_rows) =
         present_nested_registrations(storage_inconsistencies(root, &records_all)?, &live);
     let mut records: Vec<Value> = Vec::new();
