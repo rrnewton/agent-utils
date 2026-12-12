@@ -19,7 +19,7 @@ import agentctl.agent as agent_api
 from agentctl.agent import Target, drain, enqueue, read, send, status
 from agentctl.agent import QueueResult
 import agentctl.legacy_cli as agent_cli
-from agentctl.client import AgentPaneInfo, HerdrClient, Pane
+from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane
 from agentctl.submission import SubmissionReceipt
 from agentctl.errors import AgentDeliveryError, AgentPending, AgentPossiblySubmitted, HerdrUnavailable
 
@@ -97,7 +97,13 @@ class FakeAgentHerdr:
         self.waits: list[tuple[str, str, int]] = []
         self.workspace = "acme"
         self.cwd = "/work/mtg"
-        self.session = "session-1"
+        self.agent: str | None = "codex"
+        self.session_agent: str | None = "codex"
+        self.session: str | None = "session-1"
+        #: Claim-time recipient pin fields (#1596 readback-composer-raw-clients);
+        #: no process by default, so ordinary cases anchor on the session.
+        self.terminal: str | None = None
+        self.harness_pid: int | None = None
         self.read_text = "agent transcript\n"
         self.run_entered = threading.Event()
         self.run_release: threading.Event | None = None
@@ -112,7 +118,21 @@ class FakeAgentHerdr:
         assert pane_id == "w1:p1"
         state = self.states[min(self.index, len(self.states) - 1)]
         self.index += 1
-        return AgentPaneInfo(pane_id, "w1", self.cwd, "codex", state, "codex", self.session)
+        return AgentPaneInfo(pane_id, "w1", self.cwd, self.agent, state,
+                             self.session_agent, self.session, terminal_id=self.terminal)
+
+    def harness_identity(self, pane_id: str, kind: str) -> CustomProcessIdentity | None:
+        assert pane_id == "w1:p1"
+        if self.harness_pid is None:
+            return None
+        return CustomProcessIdentity(
+            version=1, boot_id="00000000-0000-0000-0000-000000000000",
+            pid=self.harness_pid, starttime_ticks=self.harness_pid,
+            executable_device=5, executable_inode=6)
+
+    def verify_harness_identity(self, pane_id: str, expected: CustomProcessIdentity) -> bool:
+        assert pane_id == "w1:p1"
+        return self.harness_pid == expected.pid
 
     def workspace_label(self, workspace_id: str) -> str:
         assert workspace_id == "w1"
@@ -175,6 +195,192 @@ def test_drain_stamps_only_a_proved_submission(tmp_path: Path, proof: str) -> No
         assert "verified_submission" not in document
     else:
         assert document["verified_submission"] is True
+
+
+@pytest.mark.parametrize("proof", ["printed", "unconfirmed"])
+def test_plain_drain_process_swap_during_the_write_is_quarantined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proof: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: a replacement keeps the pane,
+    # terminal, and session, and changes only the harness process. A
+    # printed receipt and a passing working wait cannot credit it.
+    fake = FakeAgentHerdr()
+    fake.terminal, fake.harness_pid = "term-1", 300
+
+    def swap_then_write(pane_id: str, text: str) -> SubmissionReceipt | None:
+        assert pane_id == "w1:p1"
+        fake.harness_pid = 999
+        fake.runs.append(text)
+        if proof == "printed":
+            return SubmissionReceipt(
+                "Enter", 1, 0.1, "prompt text appeared above the composer")
+        return None
+
+    monkeypatch.setattr(fake, "prompt_agent", swap_then_write)
+    enqueue(str(tmp_path), "for the original program", message_id="swapped")
+    result = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert fake.runs == ["for the original program"]
+    if proof == "unconfirmed":
+        assert fake.waits  # the working wait itself succeeded
+    assert result.delivered == () and result.quarantined == ("swapped",)
+    document = json.loads((tmp_path / "failed/swapped.json").read_text())
+    assert document["possibly_submitted"] is True
+    assert not list((tmp_path / "processed").glob("*.json"))
+
+
+@pytest.mark.parametrize("changed", ["session", "terminal"])
+def test_plain_drain_recipient_change_during_the_write_is_quarantined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: without a process the reported
+    # session anchors the pin, and a pinned terminal must hold either way.
+    fake = FakeAgentHerdr()
+    fake.terminal = "term-1"
+    fake.harness_pid = 300 if changed == "terminal" else None
+
+    def change_then_write(pane_id: str, text: str) -> SubmissionReceipt:
+        if changed == "session":
+            fake.session = "session-2"
+        else:
+            fake.terminal = "term-2"
+        fake.runs.append(text)
+        return SubmissionReceipt(
+            "Enter", 1, 0.1, "prompt text appeared above the composer")
+
+    monkeypatch.setattr(fake, "prompt_agent", change_then_write)
+    enqueue(str(tmp_path), "for the original program", message_id="changed")
+    result = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert fake.runs == ["for the original program"]
+    assert result.delivered == () and result.quarantined == ("changed",)
+
+
+def test_plain_drain_process_anchor_allows_a_session_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1596 readback-composer-raw-clients: a slash clear may change the
+    # session in the same pinned process.
+    fake = FakeAgentHerdr()
+    fake.terminal, fake.harness_pid = "term-1", 300
+
+    def clear_then_write(pane_id: str, text: str) -> SubmissionReceipt:
+        fake.session = "session-2"
+        fake.runs.append(text)
+        return SubmissionReceipt(
+            "Enter", 1, 0.1, "prompt text appeared above the composer")
+
+    monkeypatch.setattr(fake, "prompt_agent", clear_then_write)
+    enqueue(str(tmp_path), "/clear", message_id="cleared")
+    result = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert result.delivered == ("cleared",) and fake.runs == ["/clear"]
+
+
+def test_plain_drain_swap_before_the_write_stays_pending_untyped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1596 readback-composer-raw-clients: the pre-write recheck catches a
+    # swap after the claim-time pin, so nothing is typed.
+    fake = FakeAgentHerdr()
+    fake.terminal, fake.harness_pid = "term-1", 300
+    real_identity = fake.harness_identity
+
+    def pin_then_swap(pane_id: str, kind: str) -> CustomProcessIdentity | None:
+        identity = real_identity(pane_id, kind)
+        fake.harness_pid = 999
+        return identity
+
+    monkeypatch.setattr(fake, "harness_identity", pin_then_swap)
+    enqueue(str(tmp_path), "never typed", message_id="pre-swap")
+    result = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert fake.runs == [] and result.pending == ("pre-swap",)
+    assert result.outcome == "pending" and (tmp_path / "inbox/pre-swap.json").is_file()
+
+
+@pytest.mark.parametrize("changed", ["harness", "session"])
+def test_plain_drain_swap_between_readiness_and_capture_stays_pending_untyped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: harness_identity ignores the
+    # kind it is handed, so a swap after readiness captures the
+    # replacement process itself. The pre-typing check must therefore
+    # still match the readiness harness and session, even with a
+    # process anchor; only after typing may the process stand alone.
+    fake = FakeAgentHerdr()
+    fake.terminal, fake.harness_pid = "term-1", 300
+    real_identity = fake.harness_identity
+
+    def swap_then_capture(pane_id: str, kind: str) -> CustomProcessIdentity | None:
+        fake.harness_pid = 999  # the process this capture pins
+        if changed == "harness":
+            fake.agent = "claude"
+        else:
+            fake.session = "session-2"
+        return real_identity(pane_id, kind)
+
+    monkeypatch.setattr(fake, "harness_identity", swap_then_capture)
+    enqueue(str(tmp_path), "never typed", message_id="capture-swap")
+    result = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert fake.runs == [] and result.pending == ("capture-swap",)
+    assert "recipient check failed before typing" in (result.blocked or "")
+    assert (tmp_path / "inbox/capture-swap.json").is_file()
+
+
+def test_recipient_changed_filing_is_not_verified_by_the_replacement_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1596 readback-composer-raw-clients: the recipient change is
+    # durable, so the next drain's reclassification cannot credit the
+    # copy the replacement shows above its composer. It is not a
+    # probable misroute either: the swap may have followed the
+    # original taking the prompt, so non-arrival is not proved and a
+    # same-id resend is never invited to duplicate it.
+    fake = FakeAgentHerdr()
+    fake.terminal, fake.harness_pid = "term-1", 300
+    screen = ["»\n\n  GPT default · /work/project\n"]
+
+    def read(pane_id: str, *, source: str, lines: int) -> str:
+        assert pane_id == "w1:p1"
+        return screen[0]
+
+    def swap_then_write(pane_id: str, text: str) -> SubmissionReceipt:
+        fake.harness_pid = 999
+        fake.runs.append(text)
+        screen[0] = f"› {text}\n\n»\n\n  GPT default · /work/project\n"
+        return SubmissionReceipt(
+            "Enter", 1, 0.1, "prompt text appeared above the composer")
+
+    monkeypatch.setattr(fake, "read", read)
+    monkeypatch.setattr(fake, "prompt_agent", swap_then_write)
+    enqueue(str(tmp_path), "for the original program", message_id="swapped")
+    first = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert first.quarantined == ("swapped",)
+    document = json.loads((tmp_path / "failed/swapped.json").read_text())
+    assert document["recipient_changed"] is True
+    assert "probable_misroute" not in document
+    assert document["reached_target"] == "unproven"
+    assert document["reached_pane"] == "yes"  # no blind resend for old readers
+    second = drain(client(fake), target(), str(tmp_path), ready_timeout=0)
+    assert second.delivered == () and fake.runs == ["for the original program"]
+    assert (tmp_path / "failed/swapped.json").is_file()
+    assert not list((tmp_path / "processed").glob("*.json"))
+    # Its absence later proves no non-arrival either: a same-id resend
+    # stays unproven instead of requeueing a possible duplicate.
+    screen[0] = "»\n\n  GPT default · /work/project\n"
+    with pytest.raises(AgentPossiblySubmitted, match="unproven"):
+        send(client(fake), target(), str(tmp_path), "for the original program",
+             message_id="swapped")
+    assert fake.runs == ["for the original program"]
+    assert (tmp_path / "failed/swapped.json").is_file()
+
+
+def test_plain_drain_without_an_anchor_refuses_before_typing(tmp_path: Path) -> None:
+    # #1596 readback-composer-raw-clients: no process and no reported
+    # session, as a managed unanchored record, means no input.
+    fake = FakeAgentHerdr()
+    fake.session = None
+    enqueue(str(tmp_path), "never typed", message_id="unanchored")
+    result = drain(client(fake), Target(pane_id="w1:p1"), str(tmp_path), ready_timeout=0)
+    assert fake.runs == [] and result.pending == ("unanchored",)
+    assert "no harness process or reported session" in (result.blocked or "")
 
 
 def test_enqueue_artifact_limit_counts_serialized_bytes_before_temporary_write(

@@ -447,12 +447,19 @@ impl CodexReplacement {
         })
     }
 
+    /// Whether this question offers `objective`, whatever is highlighted:
+    /// proof Codex took that goal command, never authority to answer it.
+    #[must_use]
+    pub fn offers(&self, objective: &str) -> bool {
+        codex_shows(&self.new, self.new_cut, objective)
+    }
+
     /// What a `/goal OBJECTIVE` command should do with this question: confirm
     /// only when the offered objective is the one sent and `Replace current
     /// goal` is selected. Anything else is never auto-answered.
     #[must_use]
     pub fn choice(&self, objective: &str) -> ReplacementChoice {
-        if !codex_shows(&self.new, self.new_cut, objective) {
+        if !self.offers(objective) {
             return ReplacementChoice::Cancel(
                 "Codex asked about replacing the goal, but the new objective it showed is not \
                  the one sent"

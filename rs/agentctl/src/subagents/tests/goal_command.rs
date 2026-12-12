@@ -218,6 +218,81 @@ fn a_registered_goal_never_types_over_an_open_picker() {
 }
 
 #[test]
+fn a_registered_codex_goal_is_proved_by_its_picker_or_answer() {
+    // #1596 readback-composer-raw-clients: Codex echoes no /goal as a
+    // user turn (`print_after` never, here). It opens the Replace-goal
+    // picker (no composer under it) or prints a Goal active row, so
+    // transcript-only read-back alone quarantined every registered
+    // goal it took. That picker or a new answer proves this exact
+    // inflight goal; staged composer text, another goal's picker, and
+    // an answer already showing before typing prove nothing.
+    let answer = "• Goal active Objective: finish this task\n› Ask Codex to do anything\n  \
+                  GPT · /work   Pursuing goal (3s)\n";
+    let idle = "› Ask Codex to do anything\n  GPT · /work\n";
+    let cases = [
+        (
+            "picker",
+            idle.to_owned(),
+            codex_picker("finish this task"),
+            true,
+        ),
+        ("answer", idle.to_owned(), answer.to_owned(), true),
+        (
+            "staged",
+            idle.to_owned(),
+            "» /goal finish this task\n\n  GPT default · /work/project\n".to_owned(),
+            false,
+        ),
+        (
+            "wrong-picker",
+            idle.to_owned(),
+            codex_picker("a different task"),
+            false,
+        ),
+        ("old-answer", answer.to_owned(), answer.to_owned(), false),
+    ];
+    for (case, before, after, delivered) in cases {
+        TEST_READBACK.with(|limit| limit.set(Some(Duration::ZERO)));
+        let fixture = Fixture::new();
+        fixture.use_pane(&format!("owned-1596-goal-{case}"));
+        fixture.start(None);
+        *fixture.client.print_after.lock().unwrap() = Some(Duration::MAX);
+        *fixture.client.screen.lock().unwrap() = Some(before);
+        *fixture.client.screen_after_run.lock().unwrap() = Some(after);
+        *fixture.client.screen_after_enter.lock().unwrap() = Some(answer.to_owned());
+        fixture
+            .client
+            .fail_first_wait
+            .store(case == "picker", Ordering::SeqCst);
+        let outcome = fixture
+            .manager()
+            .goal("worker", Some("finish this task"), quick(), None);
+        if delivered {
+            let result = outcome.unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(result["delivery"], "delivered", "{case}: {result}");
+            let expected: Vec<String> = if case == "picker" {
+                vec!["Enter".to_owned()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(keys(&fixture), expected, "{case}");
+        } else {
+            let error = outcome.expect_err("unproven");
+            assert!(
+                error.to_string().contains("delivery is unproven"),
+                "{case}: {error}"
+            );
+            assert!(keys(&fixture).is_empty(), "{case}");
+        }
+        assert_eq!(
+            *fixture.client.runs.lock().unwrap(),
+            ["/goal finish this task"],
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn the_registered_run_path_also_refuses_over_an_open_picker() {
     // #1939 (a): the non-runtime registered path (`run`, as opposed
     // to `run_with_runtime` above) refuses the same way, not staged.

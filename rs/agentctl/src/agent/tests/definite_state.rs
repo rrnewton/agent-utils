@@ -164,6 +164,7 @@ fn reach(composer: Option<&str>, written: &[&str], typing_began: bool, misroute:
         },
         "cannot invoke Herdr: control command was cancelled",
         misroute,
+        false,
     )
 }
 
@@ -232,6 +233,7 @@ fn a_repeat_of_text_already_above_the_composer_is_not_proved_taken() {
             baseline: Some(&baseline),
         },
         "transport lost after write",
+        false,
         false,
     );
     assert_eq!(
@@ -413,6 +415,7 @@ fn reader_skew_new_fields_round_trip_through_the_shared_item_schema() {
         "sender_agent": "coordinator",
         "blocked_reason": "foreign_draft", "blocked_passes": 3,
         "blocked_screen": "abc", "requeues": 1, "requeued_at": 5.0,
+        "recipient_changed": true,
     });
     let item: agent_queue::schema::QueueItem = serde_json::from_value(failed.clone()).unwrap();
     assert_eq!(item.extra["reached_pane"], "yes");
@@ -538,6 +541,7 @@ fn an_unreadable_composer_leaves_reach_unproven_not_no() {
             baseline: None,
         },
         "cannot invoke Herdr: control command was cancelled",
+        false,
         false,
     );
     assert_eq!(

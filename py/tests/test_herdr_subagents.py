@@ -400,9 +400,25 @@ class FakeManagedClient:
 
     def read_scrollback(self, pane_id: str) -> str:
         assert pane_id in self.infos
-        # A harness draws typed input as a user turn after its input marker.
-        return "\n".join("❯ " + entry.replace("\n", "\n  ")
-                         for entry in self.transcripts.get(pane_id, []))
+        # A harness draws typed input as a user turn after its input marker,
+        # above a real composer frame holding any staged text (#1596
+        # readback-composer-raw-clients): read-back must tell the two apart.
+        harness = self.infos[pane_id].agent
+        if harness not in ("claude", "codex", "muse"):
+            return "\n".join("❯ " + entry.replace("\n", "\n  ")
+                             for entry in self.transcripts.get(pane_id, []))
+        marker = "›" if harness == "codex" else "❯"
+        turns = "\n".join(f"{marker} " + entry.replace("\n", "\n  ")
+                          for entry in self.transcripts.get(pane_id, []))
+        staged = self.staged.get(pane_id, "").replace("\n", "\n  ")
+        if harness in ("claude", "muse"):
+            composer = f"❯ {staged}" if staged else "❯"
+            footer = "kiki · xhigh · /work/project · YOLO" if harness == "muse" else "footer"
+            return ((turns + "\n" if turns else "")
+                    + f"────────────────\n{composer}\n────────────────\n{footer}\n")
+        composer = f"» {staged}" if staged else "»"
+        return ((turns + "\n\n" if turns else "")
+                + f"{composer}\n\n  GPT default · /work/project\n")
 
     def close_tab(self, tab_id: str) -> None:
         self.closed.append(tab_id)

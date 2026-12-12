@@ -511,6 +511,10 @@ def test_goal_confirmation_misroutes_are_translated_durably() -> None:
     from agentctl.errors import MisrouteRecovered, ProbableMisroute
 
     class Client:
+        # A workspace client: its own recipient guard raises these (#1596
+        # readback-composer-raw-clients).
+        recipient_guarded = True
+
         def __init__(self, error: Exception) -> None:
             self.error = error
 
@@ -870,6 +874,248 @@ def test_prompt_the_target_never_shows_is_quarantined_as_unproven(
     assert '"result": "not-seen"' in readback
 
 
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_prompt_only_in_the_target_composer_is_not_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: a dropped Enter (or a bounce
+    # back) leaves the prompt staged in the composer. That sighting is
+    # not delivery evidence, even when the working wait would pass.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness=harness)
+    pane = manager.get("worker").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    text = "a long enough instruction left staged in the composer"
+
+    def staged_only(pane_id: str, command: str, *, expect_terminal: str | None = None) -> None:
+        del expect_terminal
+        fake.submitted.append(command)
+        fake.staged[pane_id] = command
+
+    monkeypatch.setattr(fake, "agent_prompt", staged_only)
+    with pytest.raises(AgentPossiblySubmitted, match="delivery is unproven"):
+        manager.send("worker", text)
+    assert fake.submitted == [text] and fake.staged[pane] == text
+    assert _failed_documents(manager, "worker")[0]["possibly_submitted"] is True
+    assert not list((Path(manager._queue("worker")) / "processed").glob("*.json"))
+
+
+@pytest.mark.parametrize(
+    "case", ["picker", "answer", "staged", "wrong-picker", "old-answer"])
+def test_registered_codex_goal_is_proved_by_its_picker_or_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: Codex echoes no /goal as a
+    # user turn. It opens the Replace-goal picker (no composer under
+    # it) or prints a Goal active row, so transcript-only read-back
+    # alone quarantined every registered goal it took. That picker or
+    # a new answer proves this exact inflight goal; staged composer
+    # text, another goal's picker, and an answer already showing
+    # before typing prove nothing.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    picker = ("Replace goal?\nNew objective: {objective}\n"
+              "› 1. Replace current goal  Set the new objective and start it now\n"
+              "2. Cancel  Keep the current goal\n"
+              "Press enter to confirm or esc to go back")
+    answer = ("• Goal active Objective: finish this task\n"
+              "› Ask Codex to do anything\n  GPT · /work   Pursuing goal (3s)\n")
+    before = answer if case == "old-answer" else "› Ask Codex to do anything\n  GPT · /work\n"
+    after = {
+        "picker": picker.format(objective="finish this task"),
+        "answer": answer,
+        "staged": "» /goal finish this task\n\n  GPT default · /work/project\n",
+        "wrong-picker": picker.format(objective="a different task"),
+        "old-answer": answer,
+    }[case]
+
+    def screen(*_args: object, **_kwargs: object) -> str:
+        if not fake.submitted:
+            return before
+        return answer if fake.keys_sent else after
+
+    def wait(_pane: str, _status: str, _timeout: int) -> None:
+        if case == "picker" and not fake.keys_sent:
+            raise HerdrUnavailable("working transition not observed")
+
+    monkeypatch.setattr(fake, "read", screen)
+    monkeypatch.setattr(fake, "read_scrollback", lambda _pane: screen())
+    monkeypatch.setattr(fake, "wait_agent_status", wait)
+    if case in ("picker", "answer"):
+        assert manager.goal("worker", "finish this task")["delivery"] == "delivered"
+        assert [key for _pane, key in fake.keys_sent] == (["Enter"] if case == "picker" else [])
+    else:
+        with pytest.raises(AgentPossiblySubmitted, match="delivery is unproven"):
+            manager.goal("worker", "finish this task")
+        assert fake.keys_sent == []
+    assert fake.submitted == ["/goal finish this task"]
+
+
+def test_prompt_staged_in_a_peer_composer_is_still_a_misroute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1596 readback-composer-raw-clients: only the target composer is
+    # stripped. A prompt staged in a peer is valid misroute evidence.
+    monkeypatch.delenv(subagents.COUNTERMAND_ENV, raising=False)
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    manager.start("bystander", cwd=str(tmp_path), harness="claude")
+    other = manager.get("bystander").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+
+    def staged_in_peer(pane_id: str, command: str, *, expect_terminal: str | None = None) -> None:
+        del pane_id, expect_terminal
+        fake.submitted.append(command)
+        fake.staged[other] = command
+
+    monkeypatch.setattr(fake, "agent_prompt", staged_in_peer)
+    with pytest.raises(AgentPossiblySubmitted, match=f"probably reached pane {other}"):
+        manager.send("worker", "a long enough instruction for the worker only")
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_old_text_from_an_unrecognisable_baseline_is_not_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: an unrecognisable post-send
+    # screen counts nothing fresh, but an unrecognisable baseline stays
+    # whole. Counting it as nothing would make its old copy fresh when a
+    # recognisable frame returns around that same copy.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness=harness)
+    pane = manager.get("worker").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    text = "a long enough instruction already shown before this send"
+    fake.transcripts[pane] = [text]
+    real = fake.read_scrollback
+    written = False
+    marker = "❯" if harness == "claude" else "›"
+
+    def read_scrollback(pane_id: str) -> str:
+        if pane_id == pane and not written:
+            return f"{marker} {text}\n"  # no recognisable composer
+        return real(pane_id)
+
+    def dropped(pane_id: str, command: str, *, expect_terminal: str | None = None) -> None:
+        nonlocal written
+        del pane_id, expect_terminal
+        written = True  # the frame returns, but this paste adds no copy
+        fake.submitted.append(command)
+
+    monkeypatch.setattr(fake, "read_scrollback", read_scrollback)
+    monkeypatch.setattr(fake, "agent_prompt", dropped)
+    with pytest.raises(AgentPossiblySubmitted, match="delivery is unproven"):
+        manager.send("worker", text)
+    assert fake.submitted == [text] and fake.transcripts[pane] == [text]
+    assert _failed_documents(manager, "worker")[0]["possibly_submitted"] is True
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_countermand_note_only_in_the_composer_is_not_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: the countermand note counts
+    # only above the wrong pane's composer. A note still staged there
+    # confirms no recovery, so the misroute is quarantined, not retried.
+    monkeypatch.setenv(subagents.COUNTERMAND_ENV, "1")  # opt-in countermand
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness=harness)
+    pane = manager.get("worker").pane_id or ""
+    manager.start("bystander", cwd=str(tmp_path), harness=harness)
+    other = manager.get("bystander").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    fake.redirect_once[pane] = other  # Herdr writes this one prompt to the wrong pane
+    real = fake.agent_prompt
+
+    def note_staged_only(
+        pane_id: str, command: str, *, expect_terminal: str | None = None,
+    ) -> None:
+        if command == subagents.MISROUTE_NOTE:
+            fake.submitted.append(command)
+            fake.staged[pane_id] = command
+            return
+        real(pane_id, command, expect_terminal=expect_terminal)
+
+    monkeypatch.setattr(fake, "agent_prompt", note_staged_only)
+    text = "a long enough instruction for the worker only"
+    with pytest.raises(AgentPossiblySubmitted, match="not proven countermanded"):
+        manager.send("worker", text)
+    [entry] = _misroutes(manager, "worker")
+    assert entry["interrupted"] is True and entry["note_sent"] is True
+    assert entry["note_confirmed"] is False
+    assert fake.staged[other] == subagents.MISROUTE_NOTE
+    assert text not in fake.transcripts.get(pane, [])
+    assert _failed_documents(manager, "worker")[0]["probable_misroute"] is True
+
+
+@pytest.mark.parametrize("note", ["staged", "taken", "unrecognisable-baseline"])
+def test_muse_countermand_note_counts_only_as_a_transcript_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, note: str,
+) -> None:
+    # #1596 readback-composer-raw-clients: managed Muse delivery has
+    # its own editor proof, but a Muse wrong pane is not that target.
+    # Its countermand note counts only as an exact transcript turn
+    # above the editor, never from the whole screen; a baseline with
+    # no recognisable editor can confirm nothing, because a frame
+    # returning around an old copy would look fresh.
+    monkeypatch.setenv(subagents.COUNTERMAND_ENV, "1")  # opt-in countermand
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    pane = manager.get("worker").pane_id or ""
+    manager.start("bystander", cwd=str(tmp_path), harness="muse")
+    other = manager.get("bystander").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    fake.redirect_once[pane] = other  # Herdr writes this one prompt to the wrong pane
+    text = "a long enough instruction for the worker only"
+    broken = [False]
+    if note == "unrecognisable-baseline":
+        real_keys, real_scrollback = fake.send_keys, fake.read_scrollback
+
+        def interrupt_then_lose_the_frame(
+            pane_id: str, keys: str, *, expect_terminal: str | None = None,
+        ) -> None:
+            real_keys(pane_id, keys, expect_terminal=expect_terminal)
+            broken[0] = keys == "esc"
+
+        def scrollback(pane_id: str) -> str:
+            return f"❯ {text}\n" if pane_id == other and broken[0] else real_scrollback(pane_id)
+
+        monkeypatch.setattr(fake, "send_keys", interrupt_then_lose_the_frame)
+        monkeypatch.setattr(fake, "read_scrollback", scrollback)
+    real = fake.agent_prompt
+
+    def send_the_note(
+        pane_id: str, command: str, *, expect_terminal: str | None = None,
+    ) -> None:
+        if command == subagents.MISROUTE_NOTE:
+            broken[0] = False  # the frame is back by the time the note is read
+            if note == "staged":
+                fake.submitted.append(command)
+                fake.staged[pane_id] = command
+                return
+        real(pane_id, command, expect_terminal=expect_terminal)
+
+    monkeypatch.setattr(fake, "agent_prompt", send_the_note)
+    if note == "taken":
+        assert manager.send("worker", text).delivered
+        [entry] = _misroutes(manager, "worker")
+        assert entry["note_confirmed"] is True
+        assert fake.transcripts[other][-1] == subagents.MISROUTE_NOTE
+        assert fake.transcripts[pane][-1] == text
+        return
+    with pytest.raises(AgentPossiblySubmitted, match="not proven countermanded"):
+        manager.send("worker", text)
+    [entry] = _misroutes(manager, "worker")
+    assert entry["interrupted"] is True and entry["note_sent"] is True
+    assert entry["note_confirmed"] is False
+    assert text not in fake.transcripts.get(pane, [])
+    assert _failed_documents(manager, "worker")[0]["probable_misroute"] is True
+    if note == "staged":
+        assert fake.staged[other] == subagents.MISROUTE_NOTE
+    else:
+        assert fake.transcripts[other][-1] == subagents.MISROUTE_NOTE
+
+
 def test_session_provider_change_refuses_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1087,6 +1333,11 @@ def test_prompt_new_in_target_and_peer_is_attributed_to_the_target(
     assert fake.keys_sent == [] and subagents.MISROUTE_NOTE not in fake.submitted
 
 
+def _claude_transcript(text: str) -> str:
+    """One Claude screen: ``text`` above an empty composer frame."""
+    return f"{text}\n────────────────\n❯\n────────────────\nfooter\n"
+
+
 #: Two long briefs by one sender to one target, redacted from the queue records of
 #: #1427 agentctl-misroute-false-positive: the same sender header, the same closing
 #: boilerplate, different work in between.
@@ -1153,7 +1404,7 @@ def test_long_brief_the_target_shows_outside_typed_input_outweighs_an_uncertain_
 
     def target_shows_brief(pane_id: str) -> str:
         if pane_id == pane and shown:
-            return _BRIEF_NEW
+            return _claude_transcript(_BRIEF_NEW)
         return real(pane_id)
 
     def note_effect(effect_pane: str) -> None:
@@ -1187,7 +1438,7 @@ def test_long_brief_rendering_while_the_target_screen_keeps_changing_is_attribut
             return real(pane_id)
         reads.append(1)
         if len(reads) > 6:
-            return _BRIEF_NEW
+            return _claude_transcript(_BRIEF_NEW)
         return f"rendering {len(reads)}"
 
     monkeypatch.setattr(fake, "read_scrollback", rendering_target)
@@ -1370,10 +1621,16 @@ def _harness_prints_late(
         submit(pane_id, text, expect_terminal=expect_terminal)
         printed_at[text] = math.inf if after is None else clock.now + after
 
+    real_scrollback = fake.read_scrollback
+
     def read_scrollback(pane_id: str) -> str:
-        assert pane_id in fake.infos
-        return "\n".join(shown(text) for text in fake.transcripts.get(pane_id, [])
-                         if printed_at.get(text, -math.inf) <= clock.now)
+        saved = fake.transcripts.get(pane_id, [])
+        fake.transcripts[pane_id] = [shown(text) for text in saved
+                                     if printed_at.get(text, -math.inf) <= clock.now]
+        try:
+            return real_scrollback(pane_id)
+        finally:
+            fake.transcripts[pane_id] = saved
 
     real_screen = fake.read_screen
 
@@ -1738,7 +1995,7 @@ def test_unreadable_peer_downgrades_a_weak_sighting_to_unproven_not_a_misroute(
         if pane_id == other and written:
             raise HerdrUnavailable("scrollback read failed")
         if pane_id == pane and written:
-            return f"● Bash(herdr pane read w1:p2)\n  ⎿  {text}\n"
+            return _claude_transcript(f"● Bash(herdr pane read w1:p2)\n  ⎿  {text}")
         return real(pane_id)
 
     def note_effect(effect_pane: str) -> None:

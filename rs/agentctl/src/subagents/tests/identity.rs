@@ -1464,6 +1464,120 @@ fn a_note_that_never_shows_in_the_wrong_pane_is_not_a_recovery() {
 }
 
 #[test]
+fn a_countermand_note_staged_in_a_muse_editor_is_not_a_recovery() {
+    // #1596 review: Muse has no Claude/Codex composer recogniser in the
+    // target read-back, so the whole screen counted a note still staged in
+    // its editor as freshly shown and reported the misroute recovered. The
+    // note counts only by Muse's own editor proofs: a new exact user turn
+    // above the editor, or its queued input, never the editor itself.
+    let divider = "─".repeat(100);
+    let muse_screen = |above: &[String], editor: &str| {
+        let mut screen = above.to_vec();
+        screen.extend([
+            divider.clone(),
+            if editor.is_empty() {
+                "❯".to_owned()
+            } else {
+                format!("❯ {editor}")
+            },
+            divider.clone(),
+            "model · xhigh · /work/project · YOLO".to_owned(),
+        ]);
+        screen
+    };
+    let cases = [
+        (
+            "staged",
+            muse_screen(&[typed(LONG), "◆ Working".to_owned()], MISROUTE_NOTE),
+            false,
+        ),
+        (
+            "turn",
+            muse_screen(
+                &[
+                    typed(LONG),
+                    "◆ Interrupted".to_owned(),
+                    typed(MISROUTE_NOTE),
+                    "◆ Working".to_owned(),
+                ],
+                "",
+            ),
+            true,
+        ),
+        (
+            "queued",
+            muse_screen(
+                &[
+                    typed(LONG),
+                    "◆ Queued input · ↑ to edit".to_owned(),
+                    format!("└ {MISROUTE_NOTE}"),
+                ],
+                "",
+            ),
+            true,
+        ),
+    ];
+    for (label, screen, recovered) in cases {
+        TEST_COUNTERMAND.with(|enabled| enabled.set(Some(true)));
+        TEST_READBACK.with(|limit| limit.set(Some(Duration::ZERO)));
+        let owned = format!("owned-1596-muse-note-{label}");
+        let peer = format!("peer-1596-muse-note-{label}");
+        let fixture = Fixture::new();
+        fixture.use_pane(&owned);
+        fixture.start(None);
+        fixture.client.panes.lock().unwrap().push(Fake::pane(&peer));
+        let mut other = record(&fixture, "worker");
+        other["name"] = json!("bystander");
+        other["token"] = json!("bystander-generation");
+        other["pane_id"] = json!(peer);
+        other["terminal_id"] = json!(format!("term-{peer}"));
+        write_record(&fixture, "bystander", &other);
+        fixture
+            .client
+            .launches
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), ("muse".to_owned(), Vec::new()));
+        fixture
+            .client
+            .redirect_once
+            .lock()
+            .unwrap()
+            .insert(owned, peer);
+        *fixture.client.note_scrollback.lock().unwrap() = Some(screen);
+        let outcome = send(&fixture, "worker", LONG);
+        let entries = misroutes(&fixture, "worker");
+        assert_eq!(entries.len(), 1, "{label}: {entries:?}");
+        assert_eq!(entries[0]["note_sent"], true, "{label}");
+        assert_eq!(entries[0]["note_confirmed"], recovered, "{label}");
+        let prompts = runs(&fixture)
+            .iter()
+            .filter(|text| text.as_str() == LONG)
+            .count();
+        if recovered {
+            outcome.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert!(failed_documents(&fixture, "worker").is_empty(), "{label}");
+            assert_eq!(prompts, 2, "{label}: the recovered prompt is retried once");
+        } else {
+            let error = outcome.expect_err("quarantined");
+            assert_eq!(
+                error.outcome(),
+                Some(agent::QueueOutcome::PossiblySubmitted),
+                "{label}: {error}"
+            );
+            assert!(
+                error.to_string().contains("recipient is unproven"),
+                "{label}: {error}"
+            );
+            assert_eq!(prompts, 1, "{label}: never retried on a staged note");
+            let failed = failed_documents(&fixture, "worker");
+            assert_eq!(failed.len(), 1, "{label}");
+            assert_eq!(failed[0]["probable_misroute"], true, "{label}");
+        }
+    }
+}
+
+#[test]
 fn a_countermand_needs_the_wrong_panes_input_lock() {
     TEST_COUNTERMAND.with(|enabled| enabled.set(Some(true)));
     TEST_COUNTERMAND_LOCK.with(|limit| limit.set(Some(Duration::from_millis(50))));
@@ -2287,15 +2401,32 @@ const COLLAPSED: &str = "[from lane-a via agentctl · reply: agentctl send lane-
 
 /// An idle Claude Code screen whose transcript shows `rows` above an empty composer.
 fn claude_screen_showing(rows: &[&str]) -> Vec<String> {
+    claude_screen(rows, "")
+}
+
+/// [`claude_screen_showing`] with `composer` still staged in the composer.
+fn claude_screen(rows: &[&str], composer: &str) -> Vec<String> {
     let rule = "─".repeat(60);
     let mut screen: Vec<String> = vec!["● Earlier answer.".to_owned(), String::new()];
     screen.extend(rows.iter().map(|row| (*row).to_owned()));
     screen.extend([
         String::new(),
         rule.clone(),
-        "❯ ".to_owned(),
+        format!("❯ {composer}"),
         rule,
         "  ⏵⏵ bypass permissions on".to_owned(),
+    ]);
+    screen
+}
+
+/// An idle Codex screen whose transcript shows `rows`, with `composer` staged below.
+fn codex_screen(rows: &[&str], composer: &str) -> Vec<String> {
+    let mut screen: Vec<String> = vec!["• Earlier answer.".to_owned(), String::new()];
+    screen.extend(rows.iter().map(|row| (*row).to_owned()));
+    screen.extend([
+        String::new(),
+        format!("» {composer}"),
+        "  ? for shortcuts".to_owned(),
     ]);
     screen
 }
@@ -2304,6 +2435,17 @@ fn claude_screen_showing(rows: &[&str]) -> Vec<String> {
 /// never the prompt's words, and whose submissions prove only that the prompt left an idle
 /// composer.
 fn collapsing_worker(before: &[&str], after: &[&str]) -> Fixture {
+    framed_worker(
+        "claude",
+        claude_screen_showing(before),
+        claude_screen_showing(after),
+    )
+}
+
+/// A started worker of `harness` whose pane shows `before` until the send and `after`
+/// once it, and whose submissions prove only that the prompt left an idle composer:
+/// a settled receipt with no printed copy, so read-back decides.
+fn framed_worker(harness: &str, before: Vec<String>, after: Vec<String>) -> Fixture {
     TEST_READBACK.with(|limit| limit.set(Some(Duration::from_millis(100))));
     let fixture = Fixture::new();
     fixture
@@ -2313,7 +2455,7 @@ fn collapsing_worker(before: &[&str], after: &[&str]) -> Fixture {
             &fixture.root,
             StartOptions {
                 workspace_id: Some("workspace".to_owned()),
-                harness: "claude".to_owned(),
+                harness: harness.to_owned(),
                 ..StartOptions::default()
             },
         )
@@ -2323,9 +2465,8 @@ fn collapsing_worker(before: &[&str], after: &[&str]) -> Fixture {
         .scrollback
         .lock()
         .unwrap()
-        .insert("owned".to_owned(), claude_screen_showing(before));
-    *fixture.client.scrollback_on_effect.lock().unwrap() =
-        Some(("owned".to_owned(), claude_screen_showing(after)));
+        .insert("owned".to_owned(), before);
+    *fixture.client.scrollback_on_effect.lock().unwrap() = Some(("owned".to_owned(), after));
     *fixture.client.print_after.lock().unwrap() = Some(Duration::MAX);
     *fixture.client.receipt.lock().unwrap() = Some(crate::submission::SubmissionReceipt {
         queued: false,
@@ -2377,6 +2518,105 @@ fn a_placeholder_that_cannot_be_this_paste_leaves_the_prompt_unproven() {
         let rows = readback_rows(&fixture, "worker");
         assert_eq!(rows.last().unwrap()["result"], "not-seen", "{label}");
     }
+}
+
+// #1596 readback-composer-raw-clients, Gap 1: staged composer text is not delivery
+// evidence. A settled receipt that printed nothing still needs the read-back, and
+// the read-back counts Claude Code and Codex transcripts alone.
+
+#[test]
+fn a_prompt_only_in_the_targets_composer_is_quarantined_unproven() {
+    for (harness, before, after) in [
+        ("claude", claude_screen(&[], ""), claude_screen(&[], LONG)),
+        ("codex", codex_screen(&[], ""), codex_screen(&[], LONG)),
+    ] {
+        let fixture = framed_worker(harness, before, after);
+        let error = send(&fixture, "worker", LONG).expect_err(harness);
+        assert_eq!(
+            error.outcome(),
+            Some(agent::QueueOutcome::PossiblySubmitted),
+            "{harness}: {error}"
+        );
+        assert!(
+            error.to_string().contains("delivery is unproven"),
+            "{harness}: {error}"
+        );
+        assert_eq!(runs(&fixture), [LONG], "{harness}");
+        let failed = failed_documents(&fixture, "worker");
+        assert_eq!(failed.len(), 1, "{harness}");
+        assert_eq!(failed[0]["possibly_submitted"], true, "{harness}");
+        let rows = readback_rows(&fixture, "worker");
+        assert_eq!(rows.last().unwrap()["result"], "not-seen", "{harness}");
+    }
+}
+
+#[test]
+fn a_composer_copy_before_the_send_does_not_hide_the_transcript_copy() {
+    // Baseline and sighting are stripped together: the same words staged before the
+    // send are no old transcript copy, so the copy the harness took is fresh.
+    let claude_turn = typed(LONG);
+    let codex_turn = format!("› {LONG}");
+    for (harness, before, after) in [
+        (
+            "claude",
+            claude_screen(&[], LONG),
+            claude_screen(&[claude_turn.as_str()], ""),
+        ),
+        (
+            "codex",
+            codex_screen(&[], LONG),
+            codex_screen(&[codex_turn.as_str()], ""),
+        ),
+    ] {
+        let fixture = framed_worker(harness, before, after);
+        send(&fixture, "worker", LONG).expect(harness);
+        assert!(failed_documents(&fixture, "worker").is_empty(), "{harness}");
+    }
+}
+
+#[test]
+fn a_prompt_staged_in_a_peers_composer_is_still_a_misroute() {
+    // Peers are never stripped: a prompt staged in another pane is valid misroute
+    // evidence, unlike one staged in the target.
+    TEST_COUNTERMAND.with(|enabled| enabled.set(Some(false)));
+    let fixture = framed_worker("codex", codex_screen(&[], ""), codex_screen(&[], ""));
+    add_bystander(&fixture);
+    *fixture.client.scrollback_on_effect.lock().unwrap() =
+        Some(("peer".to_owned(), codex_screen(&[], LONG)));
+    let error = send(&fixture, "worker", LONG).expect_err("quarantined");
+    assert_eq!(
+        error.outcome(),
+        Some(agent::QueueOutcome::PossiblySubmitted),
+        "{error}"
+    );
+    let failed = failed_documents(&fixture, "worker");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["probable_misroute"], true, "{}", failed[0]);
+}
+
+#[test]
+fn an_unrecognisable_target_screen_counts_nothing_fresh() {
+    let fixture = framed_worker(
+        "codex",
+        vec!["• Earlier answer.".to_owned()],
+        vec![format!("› {LONG}")],
+    );
+    fixture
+        .client
+        .unframed_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    let error = send(&fixture, "worker", LONG).expect_err("unproven");
+    assert_eq!(
+        error.outcome(),
+        Some(agent::QueueOutcome::PossiblySubmitted),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("delivery is unproven"),
+        "{error}"
+    );
 }
 
 #[test]

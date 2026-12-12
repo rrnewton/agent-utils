@@ -1802,24 +1802,6 @@ pub trait ManagedApi: AgentApi {
     fn snapshots_reads(&self) -> bool {
         false
     }
-    /// Pin the pane's foreground process-group leader; `None` when it cannot be pinned.
-    fn harness_identity(
-        &self,
-        _pane: &str,
-        _kind: &str,
-    ) -> crate::error::Result<Option<CustomProcessIdentity>> {
-        Ok(None)
-    }
-    /// Is the pinned harness process still the pane's foreground process-group leader?
-    fn verify_harness_identity(
-        &self,
-        _pane: &str,
-        _expected: &CustomProcessIdentity,
-    ) -> crate::error::Result<bool> {
-        Err(AdapterError::unavailable(
-            "harness process verification is unavailable",
-        ))
-    }
     /// Does a foreground process of the pane run an executable replaced on disk since it
     /// started? `false` when unknown.
     fn harness_binary_replaced(&self, _pane: &str) -> bool {
@@ -2335,22 +2317,8 @@ impl ManagedApi for HerdrClient {
     fn snapshots_reads(&self) -> bool {
         HerdrClient::snapshots_reads(self)
     }
-    fn harness_identity(
-        &self,
-        pane: &str,
-        kind: &str,
-    ) -> crate::error::Result<Option<CustomProcessIdentity>> {
-        HerdrClient::harness_identity(self, pane, kind)
-    }
     fn harness_binary_replaced(&self, pane: &str) -> bool {
         HerdrClient::harness_binary_replaced(self, pane)
-    }
-    fn verify_harness_identity(
-        &self,
-        pane: &str,
-        expected: &CustomProcessIdentity,
-    ) -> crate::error::Result<bool> {
-        HerdrClient::verify_harness_identity(self, pane, expected)
     }
     fn process_command_line(&self, expected: &CustomProcessIdentity) -> Option<Vec<String>> {
         HerdrClient::process_command_line(self, expected)
@@ -3155,10 +3123,19 @@ impl EnterRetry {
     }
 }
 
+/// The registered goal one delivery is typing: its objective, and the
+/// picker-free visible screen just before typing, which its picker or
+/// answer is proved against (#1596 readback-composer-raw-clients).
+#[derive(Clone, Debug)]
+struct RegisteredGoal {
+    objective: String,
+    before: Option<String>,
+}
+
 struct WorkspaceClient<'a, A: ManagedApi + ?Sized> {
     client: &'a A,
     record: &'a AgentRecord,
-    goal_objective: Mutex<Option<String>>,
+    goal_objective: Mutex<Option<RegisteredGoal>>,
     custom_submission: Mutex<Option<CustomPaneSubmission>>,
     queue: Option<&'a Path>,
     /// The registry holding the agent, for checks that read the other agents' records.
@@ -5152,6 +5129,57 @@ fn shows_outside_tool_output(screen: &str, text: &str) -> bool {
         .collect();
     fingerprint_shows(&kept.join("\n"), text)
 }
+
+/// The part of a target's `screen` a delivery sighting may count (#1596
+/// readback-composer-raw-clients): for Claude Code and Codex, only the transcript
+/// above the composer their recognisers split off, so a prompt still staged in the
+/// composer is never delivery evidence; `None` when no composer is recognisable, so
+/// that observation counts nothing fresh. Other harnesses have no such recogniser
+/// here and keep the whole screen: an idle Muse is proved by its own editor, queue,
+/// or journal wait after read-back, and a generic pane by its printed receipt, so
+/// failing their read-back closed would quarantine them before that proof can run.
+/// Peer panes are never stripped this way: a prompt staged in a peer is valid
+/// misroute evidence.
+fn target_transcript(harness: &str, screen: &str) -> Option<String> {
+    if matches!(harness, "claude" | "codex") {
+        crate::submission::composer_view(harness, screen).map(|view| view.transcript)
+    } else {
+        Some(screen.to_owned())
+    }
+}
+
+/// [`target_transcript`] for a pre-send baseline. A Claude Code or Codex screen with
+/// no recognisable composer keeps its whole text as the baseline, an upper bound on
+/// what it held: a later transcript copy counts fresh only beyond every copy that
+/// screen showed anywhere, so an old copy cannot become fresh when a frame returns.
+fn target_baseline(harness: &str, screen: &str) -> String {
+    target_transcript(harness, screen).unwrap_or_else(|| screen.to_owned())
+}
+
+/// How often a countermand note shows as taken in the wrong pane's
+/// `screen`, or `None` when no editor proof can be read (#1596). Claude
+/// Code and Codex count their transcript above the composer alone. Muse
+/// counts its own proofs — an exact user turn above its ruled editor, or
+/// an item of its queued input — never the whole screen, where a note
+/// still staged in the editor would confirm a recovery that never
+/// happened; the countermand pinned the pane's occupant process, which
+/// is what the verified-process variants require. A screen with no
+/// recognisable editor, and any other harness, prove nothing.
+fn countermand_note_count(harness: &str, screen: &str, text: &str) -> Option<usize> {
+    match harness {
+        "claude" | "codex" => {
+            target_transcript(harness, screen).map(|transcript| occurrences(&transcript, text))
+        }
+        "muse" => {
+            muse_verified_process_editor_rows(screen)?;
+            Some(
+                muse_verified_process_prompt_transcript_count(screen, text)
+                    + muse_verified_process_prompt_queued_count(screen, text),
+            )
+        }
+        _ => None,
+    }
+}
 /// Longest wait for another pane's input lock before a countermand gives up.
 const COUNTERMAND_LOCK: Duration = Duration::from_secs(2);
 /// Lines of scrollback each read-back reads; a read this long may have lost old lines.
@@ -5332,6 +5360,15 @@ fn state_of(count: usize, pane: &str, before: &BTreeMap<String, usize>) -> &'sta
     }
 }
 
+/// What read-back newly saw in the target: the prompt in its transcript,
+/// or a registered goal's picker or answer
+/// (#1596 readback-composer-raw-clients).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetSighting {
+    Transcript,
+    Goal,
+}
+
 impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
     /// Before sending: how often the prompt shows in the target and, for a prompt long enough
     /// to attribute, in every other registered agent's pane. Only occurrences beyond these are
@@ -5347,29 +5384,27 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         let reads = self.client.read_scrollbacks(&panes);
         let mut windows = BTreeMap::new();
         for (pane, read) in panes.into_iter().zip(reads) {
-            // Another agent's pane counts the prompt only where typed input lands in it. The
-            // target is counted both ways: anywhere, and where typed input lands, which
+            // Another agent's pane counts the prompt only where typed input lands in it,
+            // its composer included: a prompt staged there is misroute evidence. The
+            // target is counted both ways over its transcript alone (see
+            // [`target_baseline`]): anywhere in it, and where typed input lands, which
             // decides attribution when another pane shows the same text (#704
-            // misroute-shared-text).
+            // misroute-shared-text). Its paste placeholders come from that same
+            // transcript, as the collapsed-paste sighting reads them.
             let count = |screen: String| {
                 if pane == pane_id {
+                    let screen = target_baseline(&self.record.harness, &screen);
                     (
+                        crate::submission::placeholder_labels(&screen),
                         occurrences(&screen, text),
                         Some(input_occurrences(&screen, text)),
                     )
                 } else {
-                    (input_occurrences(&screen, text), None)
+                    (Vec::new(), input_occurrences(&screen, text), None)
                 }
             };
-            let placeholders = |screen: &str| {
-                if pane == pane_id {
-                    crate::submission::placeholder_labels(screen)
-                } else {
-                    Vec::new()
-                }
-            };
-            match read.map(|screen| (placeholders(&screen), count(screen))) {
-                Ok((labels, (window, target_input))) => {
+            match read.map(count) {
+                Ok((labels, window, target_input)) => {
                     if let Some(target_input) = target_input {
                         windows.insert(TARGET_INPUT.to_owned(), target_input);
                     }
@@ -5400,9 +5435,19 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         Ok(windows)
     }
 
-    /// How often the text shows in the pane's scrollback.
-    fn window(&self, pane: &str, text: &str) -> crate::error::Result<usize> {
-        Ok(occurrences(&self.client.read_scrollback(pane)?, text))
+    /// A countermand note's pre-send count (see [`countermand_note_count`]).
+    /// A screen with no recognisable editor keeps its whole text as the
+    /// baseline, an upper bound on what it held, so an old copy cannot
+    /// become fresh when a frame returns.
+    fn baseline_window(
+        &self,
+        pane: &str,
+        harness: &str,
+        text: &str,
+    ) -> crate::error::Result<usize> {
+        let screen = self.client.read_scrollback(pane)?;
+        Ok(countermand_note_count(harness, &screen, text)
+            .unwrap_or_else(|| occurrences(&screen, text)))
     }
 
     /// How long the target has to show a sent prompt.
@@ -5410,20 +5455,92 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         readback_limit().max(self.readback.unwrap_or_default())
     }
 
-    /// `fresh` when the text shows more often than before. When it does not, a pane that
+    /// `fresh` when a countermand note shows as taken more often than before
+    /// (see [`countermand_note_count`]). When it does not, a pane that
     /// already showed it is `uncertain`: an old occurrence may have scrolled or redrawn out as
     /// a new one came in, which equal counts cannot tell apart, whatever the window's length
-    /// and even when the bytes read are unchanged. Otherwise `absent`.
+    /// and even when the bytes read are unchanged. Otherwise `absent`. A note
+    /// Muse's editor still holds counts nothing, however the rows above it
+    /// read: a steer it refuses comes back to the editor as the whole draft.
     fn observe(
         &self,
         pane: &str,
+        harness: &str,
         text: &str,
         before: &BTreeMap<String, usize>,
     ) -> crate::error::Result<&'static str> {
-        Ok(state_of(self.window(pane, text)?, pane, before))
+        let screen = self.client.read_scrollback(pane)?;
+        let count = if harness == "muse" && muse_verified_process_paste_in_composer(&screen, text) {
+            0
+        } else {
+            countermand_note_count(harness, &screen, text).unwrap_or(0)
+        };
+        Ok(state_of(count, pane, before))
     }
 
-    /// Wait for the prompt to appear newly in the target pane. The read-back limit is the
+    /// Whether Codex now shows this registered goal taken (#1596
+    /// readback-composer-raw-clients). Only the exact inflight goal this
+    /// delivery registered, against the picker-free screen read just
+    /// before typing: the strict Replace-goal picker offering that
+    /// objective (no composer stands under it, so transcript read-back
+    /// can never see it), or a new goal answer row
+    /// ([`crate::goal_command::taken`]; Codex echoes no goal command as
+    /// a user turn). Neither is staged composer text, and an
+    /// unregistered or ordinary prompt gets no such proof. The picker
+    /// itself is still confirmed only by the working wait, with
+    /// `Replace current goal` highlighted.
+    fn goal_taken(&self, pane_id: &str, text: &str, runtime: &dyn agent::AgentRuntime) -> bool {
+        let Some(goal) = self
+            .goal_objective
+            .lock()
+            .expect("goal operation lock poisoned")
+            .clone()
+        else {
+            return false;
+        };
+        let Some(before) = goal.before else {
+            return false;
+        };
+        if self.record.harness != "codex" || text != format!("/goal {}", goal.objective) {
+            return false;
+        }
+        let Ok(screen) = self
+            .client
+            .read_with_runtime(pane_id, "visible", Some(200), runtime)
+        else {
+            return false;
+        };
+        let screen = crate::harness_tui::plain(&screen);
+        crate::goal_command::CodexReplacement::read(&screen)
+            .is_some_and(|question| question.offers(&goal.objective))
+            || crate::goal_command::taken(&before, &screen, &goal.objective).is_some()
+    }
+
+    /// Record the picker-free screen a registered goal is about to be
+    /// typed over, when this delivery registered one.
+    fn note_goal_before(&self, screen: &str) {
+        if let Some(goal) = self
+            .goal_objective
+            .lock()
+            .expect("goal operation lock poisoned")
+            .as_mut()
+        {
+            goal.before = Some(crate::harness_tui::plain(screen));
+        }
+    }
+
+    /// Whether this delivery registered a goal, however long its
+    /// objective: the raw command's length limit never gates one.
+    fn goal_registered(&self) -> bool {
+        self.goal_objective
+            .lock()
+            .expect("goal operation lock poisoned")
+            .is_some()
+    }
+
+    /// Wait for the prompt to appear newly in the target transcript, or
+    /// for a registered goal to show taken (see [`Self::goal_taken`]).
+    /// The read-back limit is the
     /// earliest a verdict may be reached, never the verdict itself: past it, the wait ends
     /// only when the prompt shows, when the caller cancels, or when the target screen has
     /// settled (two successive reads alike), because a paste on a hot machine may not have
@@ -5436,20 +5553,27 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         text: &str,
         before: &BTreeMap<String, usize>,
         runtime: &dyn agent::AgentRuntime,
-    ) -> crate::error::Result<bool> {
+    ) -> crate::error::Result<Option<TargetSighting>> {
         let deadline = runtime.monotonic() + self.readback_limit();
         let mut previous: Option<String> = None;
         loop {
             let screen = self.client.read_scrollback(pane_id)?;
-            if state_of(occurrences(&screen, text), pane_id, before) == "fresh" {
-                return Ok(true);
+            // Only the transcript counts: the prompt staged in the composer, or a
+            // screen with no recognisable composer, is never a fresh sighting.
+            let count = target_transcript(&self.record.harness, &screen)
+                .map_or(0, |transcript| occurrences(&transcript, text));
+            if state_of(count, pane_id, before) == "fresh" {
+                return Ok(Some(TargetSighting::Transcript));
+            }
+            if self.goal_taken(pane_id, text, runtime) {
+                return Ok(Some(TargetSighting::Goal));
             }
             let now = runtime.monotonic();
             if now >= deadline && previous.as_deref() == Some(screen.as_str()) {
-                return Ok(false);
+                return Ok(None);
             }
             if runtime.cancelled() {
-                return Ok(false);
+                return Ok(None);
             }
             previous = Some(screen);
             let wait = Duration::from_millis(250);
@@ -5576,7 +5700,9 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         detail: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<()> {
-        let in_target = self.seen_in_target(pane_id, text, before, runtime)?;
+        let in_target = self
+            .seen_in_target(pane_id, text, before, runtime)?
+            .is_some();
         let states = self.peer_states(pane_id, text, before, runtime);
         let fresh: Vec<&String> = states
             .iter()
@@ -5597,8 +5723,9 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
 
     /// Prove the prompt reached this record's pane, or countermand where it went.
     ///
-    /// Evidence for the target: a receipt that saw the prompt printed there, or the prompt
-    /// newly in its scrollback, waited for as [`Self::seen_in_target`] describes ([`READBACK`],
+    /// Evidence for the target: a receipt that saw the prompt printed there, the prompt
+    /// newly in its transcript, or a registered goal's picker or answer
+    /// ([`Self::goal_taken`]), waited for as [`Self::seen_in_target`] describes ([`READBACK`],
     /// or the working timeout for a start brief). Every other registered agent's pane is
     /// inspected as well. The prompt newly in exactly one of them, and not in the target, is
     /// countermanded there. A target that printed the prompt, or newly shows it where typed
@@ -5647,7 +5774,12 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             submission,
             Submission::Verified(receipt) if receipt.printed || (receipt.queued && receipt.settled)
         );
-        let in_target = receipt_in_target || self.seen_in_target(pane_id, text, before, runtime)?;
+        let sighting = if receipt_in_target {
+            None
+        } else {
+            self.seen_in_target(pane_id, text, before, runtime)?
+        };
+        let in_target = receipt_in_target || sighting.is_some();
         let collapsed = if in_target {
             None
         } else {
@@ -5657,17 +5789,24 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         recipient_holds()?;
         // Typed-in-target proof is judged before any peer is read (#2875): one paste lands
         // in one pane, so a target that printed the prompt, or newly shows it where typed
-        // input lands, received it whatever another pane shows or fails to show — the same
-        // words sent there too, or a peer that vanished or cannot be read, are no evidence
-        // against that, and quarantining a delivered prompt invites a duplicate on retry
-        // (#704 misroute-shared-text). Peers are still read for the record, but their
-        // states cannot downgrade this proof.
+        // input lands in its transcript, received it whatever another pane shows or fails
+        // to show — the same words sent there too, or a peer that vanished or cannot be
+        // read, are no evidence against that, and quarantining a delivered prompt invites
+        // a duplicate on retry (#704 misroute-shared-text). A copy still in the composer
+        // is no such proof. Peers are still read for the record, but their states cannot
+        // downgrade this proof.
+        // A goal picker or answer in the target is typed-in-target
+        // proof likewise: one command lands in one pane, and no peer
+        // holding the same words before the send downgrades it.
         let typed_in_target = receipt_in_target
+            || sighting == Some(TargetSighting::Goal)
             || collapsed.is_some()
             || (in_target
                 && self.client.read_scrollback(pane_id).is_ok_and(|screen| {
-                    input_occurrences(&screen, text)
-                        > before.get(TARGET_INPUT).copied().unwrap_or(0)
+                    target_transcript(&self.record.harness, &screen).is_some_and(|transcript| {
+                        input_occurrences(&transcript, text)
+                            > before.get(TARGET_INPUT).copied().unwrap_or(0)
+                    })
                 }));
         let states = self.peer_states(pane_id, text, before, runtime);
         if typed_in_target {
@@ -5729,10 +5868,10 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 .values()
                 .any(|state| matches!(*state, "uncertain" | "unreadable"))
         {
-            let shows = self
-                .client
-                .read_scrollback(pane_id)
-                .is_ok_and(|screen| shows_outside_tool_output(&screen, text));
+            let shows = self.client.read_scrollback(pane_id).is_ok_and(|screen| {
+                target_transcript(&self.record.harness, &screen)
+                    .is_some_and(|transcript| shows_outside_tool_output(&transcript, text))
+            });
             if shows {
                 self.log_readback(
                     pane_id,
@@ -5991,8 +6130,11 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             } else {
                 interrupted = true;
                 runtime.sleep(Duration::from_millis(500));
+                // The note counts only above the wrong pane's composer too: a note
+                // still staged there confirms no recovery.
+                let note_harness = observed_agent.as_deref().unwrap_or_default();
                 let note_before = self
-                    .window(wrong_pane, MISROUTE_NOTE)
+                    .baseline_window(wrong_pane, note_harness, MISROUTE_NOTE)
                     .map(|window| BTreeMap::from([(wrong_pane.to_owned(), window)]));
                 match note_before {
                     Err(error) => skipped = Some(format!("recovery read failed: {error}")),
@@ -6012,7 +6154,12 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                             let deadline = runtime.monotonic() + readback_limit();
                             loop {
                                 note_confirmed = matches!(
-                                    self.observe(wrong_pane, MISROUTE_NOTE, &note_before),
+                                    self.observe(
+                                        wrong_pane,
+                                        note_harness,
+                                        MISROUTE_NOTE,
+                                        &note_before,
+                                    ),
                                     Ok("fresh")
                                 ) && same_occupant();
                                 let now = runtime.monotonic();
@@ -6645,6 +6792,12 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         text: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<Submission> {
+        // One delivery's registered goal never proves or confirms the
+        // next: only the run below may register this text's own.
+        *self
+            .goal_objective
+            .lock()
+            .expect("goal operation lock poisoned") = None;
         // A valid raw-slash marker decides the whole delivery (#2838), before the generic
         // rules or any stored-slash path below: answer-row proof, or a refusal with nothing
         // typed. An unmarked slash keeps every path below exactly as it was.
@@ -6836,6 +6989,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             .expect("goal operation lock poisoned")
             .clone()
             .filter(|_| status == "working")
+            .map(|goal| goal.objective)
         else {
             return self.client.wait_agent_status(pane_id, status, timeout_ms);
         };
@@ -6944,6 +7098,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             .expect("goal operation lock poisoned")
             .clone()
             .filter(|_| status == "working")
+            .map(|goal| goal.objective)
         else {
             return self
                 .client
@@ -6975,6 +7130,13 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
 }
 
 impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
+    fn guards_delivery_recipient(&self) -> bool {
+        // Every managed input effect is checked against the record's pane, terminal,
+        // and process or session anchor, relay and Muse paths included; the shared
+        // drain's plain claim-time pin would only be a second, weaker check.
+        true
+    }
+
     fn withdraw_staged_prompt(
         &self,
         pane_id: &str,
@@ -7217,7 +7379,10 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
                         *self
                             .goal_objective
                             .lock()
-                            .expect("goal operation lock poisoned") = Some(objective.clone());
+                            .expect("goal operation lock poisoned") = Some(RegisteredGoal {
+                            objective: objective.clone(),
+                            before: None,
+                        });
                         break;
                     }
                 }
@@ -7228,7 +7393,9 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         // Any delivery whose text parses as a goal command refuses,
         // registered or not; ordinary non-goal text is refused by
         // the verified-submission baseline instead.
-        if self.record.harness == "codex" && crate::goal_command::argument(text).is_some() {
+        if self.record.harness == "codex"
+            && (crate::goal_command::argument(text).is_some() || self.goal_registered())
+        {
             let screen = self.client.read(pane_id, "visible", Some(200))?;
             if crate::goal_command::CodexReplacement::read(&crate::harness_tui::plain(&screen))
                 .is_some()
@@ -7245,6 +7412,7 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
                      it with `agentctl answer` or in the pane, then resend the goal",
                 ));
             }
+            self.note_goal_before(&screen);
         }
         if self.record.adapter == "herdr-relay" {
             return self.relay_refuses_raw_input(text);
@@ -7471,7 +7639,10 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
                         *self
                             .goal_objective
                             .lock()
-                            .expect("goal operation lock poisoned") = Some(objective.clone());
+                            .expect("goal operation lock poisoned") = Some(RegisteredGoal {
+                            objective: objective.clone(),
+                            before: None,
+                        });
                         break;
                     }
                 }
@@ -7482,7 +7653,9 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         // Any delivery whose text parses as a goal command refuses,
         // registered or not; ordinary non-goal text is refused by
         // the verified-submission baseline instead.
-        if self.record.harness == "codex" && crate::goal_command::argument(text).is_some() {
+        if self.record.harness == "codex"
+            && (crate::goal_command::argument(text).is_some() || self.goal_registered())
+        {
             let screen = self
                 .client
                 .read_with_runtime(pane_id, "visible", Some(200), runtime)?;
@@ -7501,6 +7674,7 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
                      it with `agentctl answer` or in the pane, then resend the goal",
                 ));
             }
+            self.note_goal_before(&screen);
         }
         if self.record.adapter == "herdr-relay" {
             return self.relay_refuses_raw_input(text);
@@ -22617,6 +22791,7 @@ pub(crate) mod tests {
                     herdr_names: Mutex::new(BTreeMap::new()),
                     expect_supported: AtomicBool::new(false),
                     scrollback: Mutex::new(BTreeMap::new()),
+                    unframed_panes: Mutex::new(BTreeSet::new()),
                     redirect_once: Mutex::new(BTreeMap::new()),
                     keys_sent: Mutex::new(Vec::new()),
                     muse_journal_path: Mutex::new(None),
@@ -22626,6 +22801,7 @@ pub(crate) mod tests {
                     replace_harness_after_esc: AtomicBool::new(false),
                     replace_harness_on_wait: AtomicBool::new(false),
                     drop_note: AtomicBool::new(false),
+                    note_scrollback: Mutex::new(None),
                     scrollback_on_effect: Mutex::new(None),
                     fail_scrollback: Mutex::new(None),
                     fail_scrollback_after_effect: Mutex::new(None),
@@ -23221,6 +23397,8 @@ pub(crate) mod tests {
         expect_supported: AtomicBool,
         /// Text each pane has shown in its scrollback.
         pub(crate) scrollback: Mutex<BTreeMap<String, Vec<String>>>,
+        /// Panes whose scrollback draws no recognisable composer (#1596 test).
+        pub(crate) unframed_panes: Mutex<BTreeSet<String>>,
         /// One-shot: a prompt addressed to the key pane is written to the value pane.
         pub(crate) redirect_once: Mutex<BTreeMap<String, String>>,
         /// Every key sent outside the guarded input path, with its pane.
@@ -23240,6 +23418,9 @@ pub(crate) mod tests {
         pub(crate) replace_harness_on_wait: AtomicBool,
         /// Whether a countermand note never shows in any pane.
         pub(crate) drop_note: AtomicBool,
+        /// The screen the wrong pane draws once a countermand note is written to it,
+        /// in place of the note printed as a user turn (#1596 test).
+        pub(crate) note_scrollback: Mutex<Option<Vec<String>>>,
         /// One-shot: replace a pane's scrollback as the next input effect reaches its target.
         pub(crate) scrollback_on_effect: Mutex<Option<(String, Vec<String>)>>,
         /// A pane whose scrollback cannot be read.
@@ -23361,6 +23542,51 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| format!("term-{pane}"))
         }
 
+        /// The harness this fake reports in `pane`: its launch's, or the defaults
+        /// `pane_info` has always used.
+        fn kind(&self, pane: &str) -> String {
+            self.launches
+                .lock()
+                .unwrap()
+                .get(pane)
+                .map(|(kind, _)| kind.clone())
+                .unwrap_or_else(|| {
+                    if self.custom_reported.load(Ordering::Relaxed) {
+                        "muse".to_owned()
+                    } else if pane == "claude" {
+                        "claude".to_owned()
+                    } else {
+                        "codex".to_owned()
+                    }
+                })
+        }
+
+        /// A pane's scrollback as a real Claude Code or Codex pane draws it (#1596):
+        /// the rows a test planted, over an empty composer, unless they already draw
+        /// a recognisable composer of their own or the test asked for no frame. The
+        /// planted rows are transcript, so a prompt a test leaves in its own composer
+        /// frame stays staged and a printed one shows above the composer.
+        fn framed(&self, pane: &str, screen: String) -> String {
+            let kind = self.kind(pane);
+            if self.unframed_panes.lock().unwrap().contains(pane)
+                || !matches!(kind.as_str(), "claude" | "codex")
+                || crate::submission::composer_view(&kind, &screen).is_some()
+            {
+                return screen;
+            }
+            let frame = if kind == "claude" {
+                let rule = "─".repeat(60);
+                format!("{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on")
+            } else {
+                "» \n  ? for shortcuts".to_owned()
+            };
+            if screen.is_empty() {
+                frame
+            } else {
+                format!("{screen}\n{frame}")
+            }
+        }
+
         fn harness(pid: u64) -> CustomProcessIdentity {
             CustomProcessIdentity {
                 version: 1,
@@ -23435,6 +23661,51 @@ pub(crate) mod tests {
         }
     }
     impl AgentApi for Fake {
+        fn harness_identity(
+            &self,
+            pane: &str,
+            _kind: &str,
+        ) -> AdapterResult<Option<CustomProcessIdentity>> {
+            if self.missing_harness_identity.load(Ordering::Relaxed)
+                || !self.started.load(Ordering::Relaxed)
+                || self.dead_panes.lock().unwrap().contains(pane)
+            {
+                return Ok(None);
+            }
+            let mut pids = self.harness_pids.lock().unwrap();
+            let next = 300 + pids.len() as u64;
+            Ok(Some(Self::harness(
+                *pids.entry(pane.to_owned()).or_insert(next),
+            )))
+        }
+        fn verify_harness_identity(
+            &self,
+            pane: &str,
+            expected: &CustomProcessIdentity,
+        ) -> AdapterResult<bool> {
+            if self
+                .root
+                .join("registry/agents/foreign/agent.json")
+                .exists()
+                && self
+                    .replace_harness_after_save
+                    .swap(false, Ordering::Relaxed)
+            {
+                self.harness_pids
+                    .lock()
+                    .unwrap()
+                    .insert(pane.to_owned(), 999);
+            }
+            Ok(self.started.load(Ordering::Relaxed)
+                && !self.dead_panes.lock().unwrap().contains(pane)
+                && self
+                    .panes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.pane_id == pane)
+                && self.harness_pids.lock().unwrap().get(pane) == Some(&expected.pid))
+        }
         fn foreground_session(
             &self,
             pane_id: &str,
@@ -23599,18 +23870,7 @@ pub(crate) mod tests {
                             || changed_after_save
                             || pane == "reported")));
             let launch = self.launches.lock().unwrap().get(pane).cloned();
-            let kind = launch
-                .as_ref()
-                .map(|(kind, _)| kind.as_str())
-                .unwrap_or_else(|| {
-                    if self.custom_reported.load(Ordering::Relaxed) {
-                        "muse"
-                    } else if pane == "claude" {
-                        "claude"
-                    } else {
-                        "codex"
-                    }
-                });
+            let kind = self.kind(pane);
             let session_override = self.session_override.lock().unwrap().clone();
             let requested_session = launch.as_ref().and_then(|(_, arguments)| {
                 arguments.windows(2).find_map(|pair| {
@@ -24266,57 +24526,12 @@ pub(crate) mod tests {
             }
             Ok(workspaces)
         }
-        fn harness_identity(
-            &self,
-            pane: &str,
-            _kind: &str,
-        ) -> AdapterResult<Option<CustomProcessIdentity>> {
-            if self.missing_harness_identity.load(Ordering::Relaxed)
-                || !self.started.load(Ordering::Relaxed)
-                || self.dead_panes.lock().unwrap().contains(pane)
-            {
-                return Ok(None);
-            }
-            let mut pids = self.harness_pids.lock().unwrap();
-            let next = 300 + pids.len() as u64;
-            Ok(Some(Self::harness(
-                *pids.entry(pane.to_owned()).or_insert(next),
-            )))
-        }
         fn process_command_line(&self, expected: &CustomProcessIdentity) -> Option<Vec<String>> {
             self.command_lines
                 .lock()
                 .unwrap()
                 .get(&expected.pid)
                 .cloned()
-        }
-        fn verify_harness_identity(
-            &self,
-            pane: &str,
-            expected: &CustomProcessIdentity,
-        ) -> AdapterResult<bool> {
-            if self
-                .root
-                .join("registry/agents/foreign/agent.json")
-                .exists()
-                && self
-                    .replace_harness_after_save
-                    .swap(false, Ordering::Relaxed)
-            {
-                self.harness_pids
-                    .lock()
-                    .unwrap()
-                    .insert(pane.to_owned(), 999);
-            }
-            Ok(self.started.load(Ordering::Relaxed)
-                && !self.dead_panes.lock().unwrap().contains(pane)
-                && self
-                    .panes
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|entry| entry.pane_id == pane)
-                && self.harness_pids.lock().unwrap().get(pane) == Some(&expected.pid))
         }
         fn input_expect_supported(&self) -> AdapterResult<bool> {
             Ok(self.expect_supported.load(Ordering::SeqCst))
@@ -24337,6 +24552,15 @@ pub(crate) mod tests {
             }
             if text == MISROUTE_NOTE && self.drop_note.load(Ordering::SeqCst) {
                 return self.run(pane, text);
+            }
+            if text == MISROUTE_NOTE {
+                if let Some(lines) = self.note_scrollback.lock().unwrap().take() {
+                    self.scrollback
+                        .lock()
+                        .unwrap()
+                        .insert(pane.to_owned(), lines);
+                    return self.run(pane, text);
+                }
             }
             let written = self
                 .redirect_once
@@ -24386,7 +24610,7 @@ pub(crate) mod tests {
                             .map(|lines| lines.join("\n"))
                             .unwrap_or_default();
                         screen.push_str(&format!("\nrendering {churn}"));
-                        return Ok(screen);
+                        return Ok(self.framed(pane, screen));
                     }
                     let lines = lines.clone();
                     *reveal = None;
@@ -24436,13 +24660,14 @@ pub(crate) mod tests {
                     }
                 }
             }
-            Ok(self
+            let screen = self
                 .scrollback
                 .lock()
                 .unwrap()
                 .get(pane)
                 .map(|lines| lines.join("\n"))
-                .unwrap_or_default())
+                .unwrap_or_default();
+            Ok(self.framed(pane, screen))
         }
         fn send_keys_expect(
             &self,
@@ -26489,7 +26714,10 @@ fi
         let client = WorkspaceClient {
             client: &fixture.client,
             record: &record,
-            goal_objective: Mutex::new(Some("replace the active objective".to_owned())),
+            goal_objective: Mutex::new(Some(RegisteredGoal {
+                objective: "replace the active objective".to_owned(),
+                before: None,
+            })),
             custom_submission: Mutex::new(None),
             queue: None,
             registry: None,

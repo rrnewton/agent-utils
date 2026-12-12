@@ -1533,7 +1533,10 @@ class NamedHarness(HerdrClient):
         self.probes += 1
         if self.probes == self.replace_on_probe:
             self.named_pane = "w1:p2"
-        return AgentPaneInfo(pane_id, "w1", "/work/project", "codex", "idle", None, None)
+        return AgentPaneInfo(pane_id, "w1", "/work/project", "codex", "idle", "codex", "session-1")
+
+    def harness_identity(self, pane_id: str, kind: str) -> None:
+        return None  # the reported session anchors the plain pin
 
     def workspace_label(self, workspace_id: str) -> str:
         return "project"
@@ -1599,7 +1602,9 @@ def test_named_binding_checked_immediately_before_terminal_submission(tmp_path: 
     bridge.tick()
     assert client.prompts == []
     record = _read(next((tmp_path / "requests").glob("*.json")))
-    assert record["phase"] == "delivery_uncertain"
+    # The plain pre-write recipient recheck proves nothing was typed
+    # (#1596 readback-composer-raw-clients), so the work stays queued.
+    assert record["phase"] == "queued"
 
 
 def test_named_coordinator_delivers_when_binding_is_unchanged(tmp_path: Path) -> None:

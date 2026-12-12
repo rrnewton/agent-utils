@@ -519,7 +519,7 @@ class _FakeSharedAgentClient:
     def pane_info(self, pane_id: str) -> object:
         state = self.states[min(self.index, len(self.states) - 1)]
         self.index += 1
-        return AgentPaneInfo(pane_id, "wT", self.cwd, "codex", state, None, None)
+        return AgentPaneInfo(pane_id, "wT", self.cwd, "codex", state, "codex", "session-1")
 
     def workspace_label(self, workspace_id: str) -> str:
         assert workspace_id == "wT"

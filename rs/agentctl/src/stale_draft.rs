@@ -422,14 +422,13 @@ type Record = (f64, PathBuf, Map<String, Value>);
 /// The records of prompts agentctl typed into this agent, changed within `lookback` of `now`,
 /// latest typed first: delivered or quarantined ones by `inflight_at`, stranded ones back in
 /// their inbox by `stranded_at`, and digests a drain set aside. A prompt typed into the wrong
-/// program was never this agent's and is left out.
+/// program was never this agent's and is left out, as is one whose pane stopped holding
+/// the verified recipient around its delivery.
 fn typed_records(queue: &Path, now: SystemTime, lookback: Duration) -> Vec<Record> {
     let mut records: Vec<Record> = recent_records(queue, now, lookback)
         .into_iter()
         .filter_map(|path| match crate::agent::read_private_json(&path) {
-            Ok(Value::Object(document))
-                if document.get("probable_misroute") != Some(&Value::Bool(true)) =>
-            {
+            Ok(Value::Object(document)) if !crate::agent::pane_evidence_blocked(&document) => {
                 let pending = path
                     .parent()
                     .and_then(Path::file_name)
@@ -1887,6 +1886,12 @@ message number {index:02}"
             "m",
             &json!({"text": text("mike"), "inflight_at": 4.0, "probable_misroute": true}),
         );
+        record(
+            queue,
+            "failed",
+            "r",
+            &json!({"text": text("romeo"), "inflight_at": 5.0, "recipient_changed": true}),
+        );
         let now = SystemTime::now();
         let unproven = |draft: String| find(queue, &Draft::Text(draft), Vouching::Unproven, now);
         // A delivered prompt alone is what Up recalls; a quarantined one was never proved taken.
@@ -1900,9 +1905,12 @@ message number {index:02}"
         assert_eq!(unproven(run).map(|found| found.id), Some("b".into()));
         // Any of them vouches where a harness can take back a prompt it showed taken.
         assert!(find(queue, &Draft::Text(text("bravo")), Vouching::Recent, now).is_some());
-        // A prompt typed into the wrong program never vouches, under either rule.
+        // A prompt typed into the wrong program never vouches, under either rule;
+        // neither does one whose pane stopped holding the verified recipient
+        // around its delivery (#1596), whatever program is in the pane now.
         for vouching in [Vouching::Recent, Vouching::Unproven] {
             assert!(find(queue, &Draft::Text(text("mike")), vouching, now).is_none());
+            assert!(find(queue, &Draft::Text(text("romeo")), vouching, now).is_none());
         }
     }
 

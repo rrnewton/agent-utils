@@ -20,7 +20,10 @@ class Harness(HerdrClient):
         self.fail_confirmation = False
 
     def pane_info(self, pane_id: str) -> AgentPaneInfo:
-        return AgentPaneInfo(pane_id, "w1", self.cwd, "codex", self.state, None, None)
+        return AgentPaneInfo(pane_id, "w1", self.cwd, "codex", self.state, "codex", "session-1")
+
+    def harness_identity(self, pane_id: str, kind: str) -> None:
+        return None  # the reported session anchors the plain pin
 
     def workspace_label(self, workspace_id: str) -> str:
         return "project"

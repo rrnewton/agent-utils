@@ -159,7 +159,8 @@ pub(crate) fn stranded_marked(document: &serde_json::Map<String, Value>) -> bool
 /// evicted by the newest-candidates cap below; every other prompt is
 /// timed by when it was typed (`inflight_at`) and the cap keeps the
 /// match set recent on a busy lane. A prompt quarantined as typed into
-/// the wrong program never counts.
+/// the wrong program never counts, and neither does one whose pane
+/// stopped holding the verified recipient around its delivery.
 pub fn delivered_prompts(queue: &Path, now: f64, lookback: Duration) -> Vec<DeliveredPrompt> {
     let oldest = now - lookback.as_secs_f64();
     let mut found: Vec<DeliveredPrompt> = Vec::new();
@@ -180,8 +181,7 @@ pub fn delivered_prompts(queue: &Path, now: f64, lookback: Duration) -> Vec<Deli
             let Ok(Value::Object(document)) = crate::agent::read_private_json(&path) else {
                 continue;
             };
-            if document.get("probable_misroute") == Some(&Value::Bool(true))
-                || document.contains_key("raw_slash")
+            if crate::agent::pane_evidence_blocked(&document) || document.contains_key("raw_slash")
             {
                 // #2838: a raw slash command is never a draft a recovery
                 // may submit, as in `stale_draft`.
@@ -626,6 +626,20 @@ mod tests {
             &queue.join("processed/foreign.json"),
             &serde_json::json!({"id": "foreign", "text": "typed by a person",
                                 "inflight_at": 1_000.0}),
+        )
+        .unwrap();
+        // A prompt whose pane stopped holding the verified recipient around
+        // its delivery is never a candidate (#1596): the paste sitting in
+        // the pane may be a replacement's to flush, not this agent's.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(queue.join("failed"))
+            .unwrap();
+        crate::agent::atomic_json(
+            &queue.join("failed/replaced.json"),
+            &serde_json::json!({"id": "replaced", "text": PROMPT,
+                                "inflight_at": 1_000.0, "possibly_submitted": true,
+                                "recipient_changed": true}),
         )
         .unwrap();
         let found = delivered_prompts(&queue, 1_100.0, Duration::from_secs(3600));

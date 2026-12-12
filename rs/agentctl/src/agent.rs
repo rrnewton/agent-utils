@@ -33,7 +33,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::client::{AgentPaneInfo, HerdrClient, Pane};
+use crate::client::{AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane};
 use crate::error::{AdapterError, AdapterErrorKind, EXIT_BUSY, EXIT_TIMEOUT};
 use crate::submission::{PromptTerminal, Submission};
 
@@ -453,6 +453,33 @@ pub trait AgentApi: Send + Sync {
     ) -> crate::error::Result<Option<String>> {
         self.foreground_session(pane_id, session_agent)
     }
+    /// Pin the pane's foreground harness process; `None` when it cannot be pinned.
+    ///
+    /// This is the one process-identity seam for managed and plain clients alike: the
+    /// Herdr and tmux clients reuse the identity proofs their managed paths already use.
+    fn harness_identity(
+        &self,
+        _pane_id: &str,
+        _kind: &str,
+    ) -> crate::error::Result<Option<CustomProcessIdentity>> {
+        Ok(None)
+    }
+    /// Is the pinned harness process still the pane's foreground harness process?
+    fn verify_harness_identity(
+        &self,
+        _pane_id: &str,
+        _expected: &CustomProcessIdentity,
+    ) -> crate::error::Result<bool> {
+        Err(AdapterError::unavailable(
+            "harness process verification is unavailable",
+        ))
+    }
+    /// Whether this client already checks the delivery recipient around every input
+    /// effect itself, as a managed workspace client does against its record. The shared
+    /// drain then adds no second, weaker claim-time pin; a plain client gets that pin.
+    fn guards_delivery_recipient(&self) -> bool {
+        false
+    }
     /// Whether this client types a follow-up into a working Muse pane only through Muse's
     /// verified editor path (#505 agentctl-muse-followup). A client that would fall back to
     /// Herdr's native prompt, with no empty-editor proof, leaves a working Muse waiting.
@@ -572,6 +599,22 @@ impl AgentApi for HerdrClient {
 
     fn pane_info(&self, pane_id: &str) -> crate::error::Result<AgentPaneInfo> {
         HerdrClient::pane_info(self, pane_id)
+    }
+
+    fn harness_identity(
+        &self,
+        pane_id: &str,
+        kind: &str,
+    ) -> crate::error::Result<Option<CustomProcessIdentity>> {
+        HerdrClient::harness_identity(self, pane_id, kind)
+    }
+
+    fn verify_harness_identity(
+        &self,
+        pane_id: &str,
+        expected: &CustomProcessIdentity,
+    ) -> crate::error::Result<bool> {
+        HerdrClient::verify_harness_identity(self, pane_id, expected)
     }
 
     fn foreground_session(
@@ -1499,9 +1542,16 @@ struct BatchTrackingRuntime<'a> {
     paste_label: std::cell::RefCell<Option<String>>,
     /// The first confirmed input effect of each kind: see [`AgentRuntime::note_input_written`].
     written: std::cell::RefCell<Map<String, Value>>,
+    /// Whether input began, as [`PasteTrackingRuntime`]'s in-memory stamp says
+    /// for one prompt: a stamp write that was lost must not read as nothing
+    /// typed, and one the caller refused before typing must not read as typed.
+    typed: std::cell::Cell<bool>,
 }
 
 impl AgentRuntime for BatchTrackingRuntime<'_> {
+    fn typed_anything(&self) -> Option<bool> {
+        Some(self.typed.get())
+    }
     fn note_input_written(&self, kind: &str) {
         if let Some(field) = input_written_field(kind) {
             self.written
@@ -1568,6 +1618,7 @@ impl AgentRuntime for BatchTrackingRuntime<'_> {
         self.inner.withdraws_unaccepted(message_id)
     }
     fn input_started(&self) {
+        self.typed.set(true);
         self.inner.input_started();
         for path in &self.inflight_paths {
             if let Ok(mut document) = load_message(path) {
@@ -1588,6 +1639,7 @@ impl AgentRuntime for BatchTrackingRuntime<'_> {
                 atomic_json(path, &Value::Object(document)).map_err(|error| error.to_string())?;
             }
         }
+        self.typed.set(true);
         Ok(())
     }
 }
@@ -3337,6 +3389,10 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         for (member, inflight) in &active {
                             let mut document = member.1.clone();
                             document.insert("possibly_submitted".to_owned(), Value::Bool(true));
+                            // A past filing's recipient change never poisons this
+                            // attempt, including one an older requeue left on the
+                            // item (#1596).
+                            document.remove("recipient_changed");
                             document.insert("delivery_state".to_owned(), json!("inflight"));
                             document.insert("inflight_at".to_owned(), json!(batch_at));
                             document.insert("paste_tracking".to_owned(), Value::Bool(true));
@@ -3389,6 +3445,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             inflight_paths: active.iter().map(|(_, p)| p.clone()).collect(),
                             paste_label: std::cell::RefCell::new(None),
                             written: std::cell::RefCell::new(Map::new()),
+                            typed: std::cell::Cell::new(false),
                         };
                         let batch_runtime: &dyn AgentRuntime = &batch_tracking;
                         // Returns the members filed at the blocked-pass bound (#2874), as
@@ -3720,15 +3777,16 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             Err(Undelivered {
                                 error,
                                 probable_misroute,
-                                recipient_changed: _,
+                                recipient_changed,
                             }) => {
                                 let detail = error.to_string();
                                 // One answer for the combined prompt, as every member was
                                 // typed in it (#2875).
-                                let typing_began = active.iter().any(|(_, inflight)| {
-                                    load_message(inflight)
-                                        .is_ok_and(|item| item.contains_key("paste_started_at"))
-                                });
+                                let typing_began = batch_tracking.typed_anything() == Some(true)
+                                    || active.iter().any(|(_, inflight)| {
+                                        load_message(inflight)
+                                            .is_ok_and(|item| item.contains_key("paste_started_at"))
+                                    });
                                 let reach = reached_pane(
                                     client,
                                     &info,
@@ -3740,6 +3798,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     },
                                     &detail,
                                     probable_misroute,
+                                    recipient_changed,
                                 );
                                 for (index, (member, inflight)) in active.iter().enumerate() {
                                     let document = &mut documents[index];
@@ -3757,6 +3816,12 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     if probable_misroute {
                                         document.insert(
                                             "probable_misroute".to_owned(),
+                                            Value::Bool(true),
+                                        );
+                                    }
+                                    if recipient_changed {
+                                        document.insert(
+                                            "recipient_changed".to_owned(),
                                             Value::Bool(true),
                                         );
                                     }
@@ -3830,6 +3895,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 typed += 1;
             }
             document.insert("possibly_submitted".to_owned(), Value::Bool(true));
+            // A past filing's recipient change never poisons this attempt,
+            // including one an older requeue left on the item (#1596).
+            document.remove("recipient_changed");
             document.insert("delivery_state".to_owned(), json!("inflight"));
             document.insert("inflight_at".to_owned(), json!(unix_seconds()));
             // Paste tracking: `paste_started_at` is stamped just before the
@@ -4327,7 +4395,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 Err(Undelivered {
                     error,
                     probable_misroute,
-                    recipient_changed: _,
+                    recipient_changed,
                 }) => {
                     let attempts = attempts.saturating_add(1);
                     let detail = error.to_string();
@@ -4338,6 +4406,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     if probable_misroute {
                         document.insert("probable_misroute".to_owned(), Value::Bool(true));
                     }
+                    if recipient_changed {
+                        document.insert("recipient_changed".to_owned(), Value::Bool(true));
+                    }
                     document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
                     // Whether it reached the target pane, from this delivery's own record and
                     // one look at the target now (#2875).
@@ -4347,7 +4418,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         // command — its echo is not arrival and a settled
                         // absence is not non-arrival — so the filing (and
                         // its receipt's resend advice) stays unproven, as
-                        // the arrival recheck already holds.
+                        // the arrival recheck already holds. A recipient
+                        // change is filed above all the same (#1596), so
+                        // the pane's screen never vouches for it either.
                         Reach::unproven(format!(
                             "the raw slash command in pane {} ended without a harness \
                              answer, so whether the harness acted on it is unproven and \
@@ -4366,6 +4439,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             },
                             &detail,
                             probable_misroute,
+                            recipient_changed,
                         )
                     }
                     .record(&mut document, &info.pane_id);
@@ -4701,7 +4775,7 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
         &typed,
         document,
         runtime,
-        document.get("probable_misroute") == Some(&Value::Bool(true)),
+        pane_evidence_blocked(document),
     ) {
         return (Some(proof.clone()), Reach::yes(proof));
     }
@@ -4718,6 +4792,7 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let probable_misroute = document.get("probable_misroute") == Some(&Value::Bool(true));
+    let recipient_changed = document.get("recipient_changed") == Some(&Value::Bool(true));
     let reach = reached_pane(
         client,
         info,
@@ -4729,6 +4804,7 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
         },
         detail,
         probable_misroute,
+        recipient_changed,
     );
     // A legacy filing's proven-not would be an assumption, not a proof: its drain
     // stamped what it typed to the binary standard whose `no` also covered unproven
@@ -4814,6 +4890,7 @@ pub(crate) fn requeue_failed_id(
         "delivery_error",
         "delivery_failed_at",
         "probable_misroute",
+        "recipient_changed",
         "reached_target",
         "reached_pane",
         "reached_pane_evidence",
@@ -4909,6 +4986,7 @@ fn reclassify_failed_delivered_locked(
     document.insert("reclassified_at".to_owned(), json!(unix_seconds()));
     document.remove("possibly_submitted");
     document.remove("probable_misroute");
+    document.remove("recipient_changed");
     agent_queue::queue::ReachedTarget::Proven.record(&mut document, proof);
     strip_paste_stamps(&mut document);
     atomic_json(&failed_path, &Value::Object(document))?;
@@ -6690,8 +6768,22 @@ struct Undelivered {
     probable_misroute: bool,
     /// The pane stopped holding the verified recipient around the
     /// confirmation, so pane-level screen evidence cannot attribute the
-    /// prompt to the intended program (#2874/#2875).
+    /// prompt to the intended program (#2874/#2875). Filed durably as
+    /// `recipient_changed: true`, absent otherwise (#1596): distinct from
+    /// `probable_misroute`, which proves non-arrival, because the prompt may
+    /// have reached the original program before the change.
     recipient_changed: bool,
+}
+
+/// Whether a queue record's pane-level evidence may never attribute its
+/// prompt to the intended program: a probable misroute, or a pane that
+/// stopped holding the verified recipient around the delivery (#1596).
+/// Each field counts only as the JSON boolean `true` its filing writes.
+/// Such a record is never rescued by the pane's screen, and never vouches
+/// for a draft or paste sitting in the pane now.
+pub(crate) fn pane_evidence_blocked(document: &Map<String, Value>) -> bool {
+    document.get("probable_misroute") == Some(&Value::Bool(true))
+        || document.get("recipient_changed") == Some(&Value::Bool(true))
 }
 
 impl From<AgentError> for Undelivered {
@@ -6937,9 +7029,9 @@ fn screen_blocks_nonarrival(
 /// words every edition records — then the
 /// harness transcript's own record. Either proves the pane took the prompt.
 /// The screen proof is pane-level evidence, so it never overrides a
-/// probable-misroute verdict: the prompt showing in the pane does not say
-/// which program in it took the prompt, and only the harness transcript's
-/// program-level record rescues a misroute filing.
+/// probable-misroute or recipient-changed verdict: the prompt showing in
+/// the pane does not say which program in it took the prompt, and only the
+/// harness transcript's program-level record rescues such a filing.
 fn delivery_proof<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
@@ -7090,6 +7182,9 @@ struct DeliveryEvidence<'a> {
 ///
 /// * A probable misroute (another pane newly shows the prompt, or the pane changed program
 ///   around a write) did not reach the target's program: proven-not, naming the other pane.
+/// * A pane that stopped holding the verified recipient around the delivery: unproven,
+///   whatever its screen or input stamps show, since that pane-level evidence cannot say
+///   which program took the prompt and the original may have had it first.
 /// * The target's composer holds the prompt: proven, unsubmitted.
 /// * A copy above the composer beyond the baseline: proven, taken.
 /// * Herdr confirmed the paste (or the native prompt) in the target pane: proven.
@@ -7105,6 +7200,7 @@ fn reached_pane<A: AgentApi + ?Sized>(
     evidence: &DeliveryEvidence<'_>,
     detail: &str,
     probable_misroute: bool,
+    recipient_changed: bool,
 ) -> Reach {
     let pane = &info.pane_id;
     let written = evidence.written;
@@ -7127,6 +7223,14 @@ fn reached_pane<A: AgentApi + ?Sized>(
         ));
         reach.reached_other = fresh_peer_in(detail);
         return finish(reach);
+    }
+    if recipient_changed {
+        return finish(Reach::unproven(format!(
+            "pane {pane} stopped holding the verified recipient around the delivery, so \
+             pane-level screen and input evidence cannot attribute the prompt to the \
+             intended program: {}",
+            detail.chars().take(300).collect::<String>()
+        )));
     }
     let state = screen_transcript(client, info, typed);
     if state.holds == Some(true) {
@@ -7478,6 +7582,121 @@ fn file_blocked(
     Ok(())
 }
 
+/// What a plain (unmanaged) delivery pins at claim time (#1596
+/// readback-composer-raw-clients): the exact pane and, when reported, its terminal,
+/// anchored by the harness process when one can be pinned, else by the reported
+/// session. In memory only: a crash after the inflight barrier already quarantines,
+/// and a durable pin would break a long-pending prompt after a legitimate restart.
+struct PlainRecipientPin {
+    pane_id: String,
+    terminal_id: Option<String>,
+    agent: Option<String>,
+    session: Option<(Option<String>, String)>,
+    process: Option<CustomProcessIdentity>,
+}
+
+impl PlainRecipientPin {
+    /// Pin `info`, the readiness snapshot, before the first input effect. A pane with
+    /// neither a pinnable harness process nor a reported session is refused, as a
+    /// managed unanchored record is: a replacement in the same pane could not be told
+    /// apart. A process query that fails leaves the process unobtainable, so the
+    /// reported session anchors instead when there is one.
+    fn new<A: AgentApi + ?Sized>(client: &A, info: &AgentPaneInfo) -> Result<Self, String> {
+        let session = info
+            .session_value
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| (info.session_agent.clone(), value.to_owned()));
+        let kind = info
+            .agent
+            .as_deref()
+            .or(info.session_agent.as_deref())
+            .unwrap_or_default();
+        let (process, process_error) = match client.harness_identity(&info.pane_id, kind) {
+            Ok(process) => (process, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        if process.is_none() && session.is_none() {
+            return Err(format!(
+                "refusing input to pane {}: it pins no harness process or reported \
+                 session, so a replacement in the same pane could not be told apart{}",
+                info.pane_id,
+                process_error
+                    .map(|error| format!(" (the process check failed: {error})"))
+                    .unwrap_or_default()
+            ));
+        }
+        Ok(Self {
+            pane_id: info.pane_id.clone(),
+            terminal_id: info.terminal_id.clone(),
+            agent: info.agent.clone(),
+            session,
+            process,
+        })
+    }
+
+    /// Recheck the exact pane, never a re-resolved target. Cwd, tab, and workspace are
+    /// not pinned: a legitimate move does not change the recipient. Before typing, the
+    /// harness and reported session must still be the readiness ones, so a swap between
+    /// readiness and the process capture cannot pin the replacement. Afterwards a
+    /// process anchor stands alone, because a slash clear may change the session in
+    /// the same process; a session anchor must still report that session.
+    fn check<A: AgentApi + ?Sized>(
+        &self,
+        client: &A,
+        runtime: &dyn AgentRuntime,
+        before_typing: bool,
+    ) -> Result<(), String> {
+        let current = client
+            .pane_info_with_runtime(&self.pane_id, runtime)
+            .map_err(|error| format!("pane {} identity check failed: {error}", self.pane_id))?;
+        let mut failures = Vec::new();
+        if current.pane_id != self.pane_id {
+            failures.push(format!("pane is {}", current.pane_id));
+        }
+        if self.terminal_id.is_some() && current.terminal_id != self.terminal_id {
+            failures.push("its terminal changed".to_owned());
+        }
+        if before_typing && self.agent.is_some() && current.agent != self.agent {
+            failures.push(format!(
+                "its harness is {:?}, not {:?}",
+                current.agent, self.agent
+            ));
+        }
+        let session_holds = self.session.as_ref().is_none_or(|(agent, value)| {
+            current.session_agent == *agent && current.session_value.as_deref() == Some(value)
+        });
+        if (before_typing || self.process.is_none()) && !session_holds {
+            failures.push("its reported session changed".to_owned());
+        }
+        if let Some(process) = &self.process {
+            match client.verify_harness_identity(&self.pane_id, process) {
+                Ok(true) => {}
+                Ok(false) => failures.push(format!(
+                    "the pinned harness process (pid {}) is no longer its foreground \
+                     harness process",
+                    process.pid
+                )),
+                Err(error) => {
+                    return Err(format!(
+                        "pane {} identity check failed: {error}",
+                        self.pane_id
+                    ))
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "recipient changed in pane {}: {}",
+                self.pane_id,
+                failures.join("; ")
+            ))
+        }
+    }
+}
+
 fn deliver_one<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
@@ -7495,6 +7714,63 @@ fn deliver_one<A: AgentApi + ?Sized>(
             return Ok(Delivered::NotStaged(refusal));
         }
     }
+    // A managed workspace client checks its record around every effect itself. A
+    // plain client gets a claim-time pin instead (#1596): pinned after readiness and
+    // before the first effect, rechecked on the exact pane just before submission and
+    // again after submission plus any working wait. This detects a pane swapped
+    // between check and write; it does not prevent the one wrong write, which is why
+    // a failed post-check quarantines rather than retries.
+    if client.guards_delivery_recipient() {
+        return deliver_one_unchecked(client, info, text, working_timeout, runtime);
+    }
+    let pin = match PlainRecipientPin::new(client, info) {
+        Ok(pin) => pin,
+        Err(detail) => return Ok(Delivered::NotStaged(format!("{detail}; nothing was typed"))),
+    };
+    if let Err(detail) = pin.check(client, runtime, true) {
+        return Ok(Delivered::NotStaged(format!("{detail}; nothing was typed")));
+    }
+    let outcome = deliver_one_unchecked(client, info, text, working_timeout, runtime);
+    // A confirmed delivery, an ambiguous failure, and a not-staged outcome that began
+    // typing (a stranded paste) all need the post-check: a printed receipt or a
+    // working transition from a replacement proves nothing about the recipient, and
+    // `recipient_changed` keeps the pane's screen from rescuing the filing. Nothing
+    // typed stays pending unchecked, and a countermanded misroute is already settled.
+    let may_have_typed = match &outcome {
+        Ok(Delivered::Confirmed { .. }) | Err(_) => true,
+        Ok(Delivered::NotStaged(_)) => runtime.typed_anything() == Some(true),
+        Ok(Delivered::Misrouted(_)) => false,
+    };
+    if !may_have_typed {
+        return outcome;
+    }
+    let Err(detail) = pin.check(client, runtime, false) else {
+        return outcome;
+    };
+    let (probable_misroute, detail) = match outcome {
+        Err(failed) => (
+            failed.probable_misroute,
+            format!("{}; {detail}", failed.error),
+        ),
+        _ => (false, detail),
+    };
+    Err(Undelivered {
+        error: AgentError::delivery(format!(
+            "{detail}; prompt may have been submitted and is quarantined, never \
+             reported delivered"
+        )),
+        probable_misroute,
+        recipient_changed: true,
+    })
+}
+
+fn deliver_one_unchecked<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    text: &str,
+    working_timeout: Duration,
+    runtime: &dyn AgentRuntime,
+) -> std::result::Result<Delivered, Undelivered> {
     let submission = match client.submit_with_runtime(&info.pane_id, text, runtime) {
         Ok(submission) => submission,
         // A recipient check refused the first input effect: nothing reached the pane.
@@ -9389,6 +9665,16 @@ mod tests {
         /// A text holding this marker is refused before anything is typed, as a transport
         /// refuses a text it can never type (#2804 test).
         refuse_marker: Option<String>,
+        /// The pane's pinnable harness process, when a test sets one (#1596).
+        process_pid: Option<u64>,
+        /// Replace that process as soon as it has been pinned (#1596 pre-write swap).
+        swap_process_after_pin: bool,
+        /// Replace that process just before the next submission writes (#1596).
+        process_pid_on_submit: Option<u64>,
+        /// Report this session from the next submission on, as a slash clear does.
+        session_on_submit: Option<String>,
+        /// Draw this visible screen from the next submission on.
+        visible_on_submit: Option<String>,
     }
 
     struct FakeAgent {
@@ -9482,6 +9768,27 @@ mod tests {
     }
 
     impl AgentApi for FakeAgent {
+        fn harness_identity(
+            &self,
+            _pane_id: &str,
+            _kind: &str,
+        ) -> crate::error::Result<Option<CustomProcessIdentity>> {
+            let mut state = self.state.lock().unwrap();
+            let pinned = state.process_pid.map(fake_process);
+            if pinned.is_some() && std::mem::take(&mut state.swap_process_after_pin) {
+                state.process_pid = Some(999);
+            }
+            Ok(pinned)
+        }
+
+        fn verify_harness_identity(
+            &self,
+            _pane_id: &str,
+            expected: &CustomProcessIdentity,
+        ) -> crate::error::Result<bool> {
+            Ok(self.state.lock().unwrap().process_pid == Some(expected.pid))
+        }
+
         fn foreground_session(
             &self,
             pane_id: &str,
@@ -9661,6 +9968,23 @@ mod tests {
             }
             if self.state.lock().expect("fake state").cancel_submit {
                 return Err(AdapterError::cancelled("control command was cancelled"));
+            }
+            {
+                // A swap between the claim-time check and the write (#1596): only the
+                // process, session, or screen a test named changes, before anything is
+                // recorded as written.
+                let mut state = self.state.lock().expect("fake state");
+                if let Some(pid) = state.process_pid_on_submit.take() {
+                    state.process_pid = Some(pid);
+                }
+                if let Some(session) = state.session_on_submit.take() {
+                    if let Some(info) = state.infos.get_mut(pane_id) {
+                        info.session_value = Some(session);
+                    }
+                }
+                if let Some(visible) = state.visible_on_submit.take() {
+                    state.visible = Some(visible);
+                }
             }
             match &self.screen {
                 // Mirrors the production override: the composer is driven directly, for the
@@ -9926,6 +10250,17 @@ mod tests {
 
         fn cancelled(&self) -> bool {
             self.cancelled.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    fn fake_process(pid: u64) -> CustomProcessIdentity {
+        CustomProcessIdentity {
+            version: 1,
+            boot_id: "22222222-3333-4444-5555-666666666666".to_owned(),
+            pid,
+            starttime_ticks: pid,
+            executable_device: 5,
+            executable_inode: 6,
         }
     }
 
@@ -11409,6 +11744,372 @@ mod tests {
             json_paths(&directory.path().join("failed")).unwrap().len(),
             1
         );
+    }
+
+    /// A plain fake pane with a terminal and a pinnable harness process (#1596).
+    fn pinned_fake(pane: &str) -> FakeAgent {
+        let fake = FakeAgent::with_pane(&["idle"], pane);
+        let mut state = fake.state.lock().unwrap();
+        state.infos.get_mut(pane).expect("pane info").terminal_id = Some(format!("term-{pane}"));
+        state.process_pid = Some(300);
+        drop(state);
+        fake
+    }
+
+    fn printed_receipt() -> crate::submission::SubmissionReceipt {
+        crate::submission::SubmissionReceipt {
+            key: "Enter",
+            key_presses: 1,
+            elapsed: Duration::from_millis(10),
+            evidence: "prompt text appeared above the composer".to_owned(),
+            printed: true,
+            settled: true,
+            queued: false,
+        }
+    }
+
+    fn plain_drain(fake: &FakeAgent, target: &Target, root: &Path) -> QueueResult {
+        drain_with_runtime(
+            fake,
+            target,
+            root,
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                ..DrainOptions::default()
+            },
+            &FakeRuntime::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_plain_drain_whose_process_is_swapped_at_the_write_is_quarantined() {
+        // #1596 readback-composer-raw-clients, Gap 2: the pane, terminal, and session
+        // stay, only the harness process changes just before the write. Neither a
+        // printed receipt nor a working transition from the replacement reports the
+        // prompt delivered, and the copy now above the composer cannot rescue it.
+        let text = "a prompt for the pinned process only";
+        for (label, receipt) in [("printed", true), ("unconfirmed", false)] {
+            let pane = format!("w1:p-1596-{label}");
+            let directory = TestDirectory::new(&format!("plain-swap-{label}"));
+            let fake = pinned_fake(&pane);
+            {
+                let mut state = fake.state.lock().unwrap();
+                state.process_pid_on_submit = Some(999);
+                state.visible = Some("• Earlier answer.\n» \n  ? for shortcuts\n".to_owned());
+                state.visible_on_submit = Some(format!(
+                    "• Earlier answer.\n› {text}\n» \n  ? for shortcuts\n"
+                ));
+                if receipt {
+                    state.receipt = Some(printed_receipt());
+                }
+            }
+            enqueue(directory.path(), text, Some("swapped")).unwrap();
+            let result = plain_drain(&fake, &target_for(&pane), directory.path());
+            assert_eq!(result.quarantined, ["swapped"], "{label}: {result:?}");
+            assert!(result.delivered.is_empty(), "{label}: {result:?}");
+            assert_eq!(
+                fake.runs(),
+                [text],
+                "{label}: one wrong write, never a retry"
+            );
+            assert!(
+                !directory.path().join("processed/swapped.json").exists(),
+                "{label}"
+            );
+            let record = read_private_json(&directory.path().join("failed/swapped.json")).unwrap();
+            assert_eq!(record["possibly_submitted"], true, "{label}: {record}");
+            let detail = record["delivery_error"].as_str().unwrap_or_default();
+            assert!(detail.contains("recipient changed"), "{label}: {detail}");
+            assert!(
+                detail.contains("pinned harness process"),
+                "{label}: {detail}"
+            );
+            // The change is durable, and distinct from a probable misroute: the
+            // prompt may have reached the original program before the swap, so
+            // its reach is unproven, never proven-not.
+            assert_eq!(record["recipient_changed"], true, "{label}: {record}");
+            assert!(
+                record.get("probable_misroute").is_none(),
+                "{label}: {record}"
+            );
+            assert_eq!(record["reached_target"], "unproven", "{label}: {record}");
+            // A second drain still finds the copy above the replacement's
+            // composer. That pane-level sighting must not reclassify the
+            // filing as verified delivery to the intended program.
+            let again = plain_drain(&fake, &target_for(&pane), directory.path());
+            assert!(again.delivered.is_empty(), "{label}: {again:?}");
+            assert_eq!(fake.runs(), [text], "{label}: never typed again");
+            assert!(
+                directory.path().join("failed/swapped.json").is_file(),
+                "{label}"
+            );
+            assert!(
+                !directory.path().join("processed/swapped.json").exists(),
+                "{label}"
+            );
+            let record = read_private_json(&directory.path().join("failed/swapped.json")).unwrap();
+            assert!(
+                record.get("verified_submission").is_none(),
+                "{label}: {record}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_batch_stranded_into_a_replacement_is_quarantined_never_flushed() {
+        // #1596 review: a combined prompt whose paste the pane never draws is
+        // a not-staged outcome that began typing, so the claim-time pin's
+        // post-check must run for a batch exactly as for one prompt. Otherwise
+        // every member stays pending as stranded and a later drain, pinning
+        // the replacement now in the pane, flushes the paste into it.
+        let pane = "w1:p-1596-batch-stranded";
+        let directory = TestDirectory::new("plain-batch-stranded");
+        let screen = crate::submission::fake::FakeScreen::new("claude", true);
+        screen.state().paste_visible_after_reads = u32::MAX;
+        let fake = FakeAgent::with_screen(screen).on_pane(pane);
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.states.clear();
+            state.last_state = "working".to_owned();
+            state.process_pid = Some(300);
+            state.process_pid_on_submit = Some(999);
+            let info = state.infos.get_mut(pane).expect("pane info");
+            info.agent = Some("claude".to_owned());
+            info.session_agent = Some("claude".to_owned());
+            info.terminal_id = Some(format!("term-{pane}"));
+        }
+        let target = Target {
+            session_agent: Some("claude".to_owned()),
+            expected_agent: Some("claude".to_owned()),
+            ..target_for(pane)
+        };
+        enqueue(
+            directory.path(),
+            "[from a via agentctl] first batched note",
+            Some("batch-a"),
+        )
+        .unwrap();
+        enqueue(
+            directory.path(),
+            "[from b via agentctl] second batched note",
+            Some("batch-b"),
+        )
+        .unwrap();
+        let result = drain_with_runtime(
+            &fake,
+            &target,
+            directory.path(),
+            while_working_batched(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.quarantined, ["batch-a", "batch-b"], "{result:?}");
+        assert!(result.delivered.is_empty(), "{result:?}");
+        assert!(result.pending.is_empty(), "{result:?}");
+        for id in ["batch-a", "batch-b"] {
+            let record =
+                read_private_json(&directory.path().join(format!("failed/{id}.json"))).unwrap();
+            assert_eq!(record["recipient_changed"], true, "{id}: {record}");
+            assert!(record.get("probable_misroute").is_none(), "{id}: {record}");
+            assert_eq!(record["reached_target"], "unproven", "{id}: {record}");
+            assert!(record.get("stranded_at").is_none(), "{id}: {record}");
+        }
+        let (pastes, keys) = {
+            let state = fake.screen.as_ref().unwrap().state();
+            (state.pastes.clone(), state.keys.clone())
+        };
+        assert_eq!(pastes.len(), 1, "one combined paste: {pastes:?}");
+        assert!(pastes[0].starts_with("2 queued messages:"), "{pastes:?}");
+        // The paste draws late, in the replacement's composer. No member is
+        // pending to flush, so the next drain presses no key on it.
+        fake.screen
+            .as_ref()
+            .unwrap()
+            .state()
+            .paste_visible_after_reads = 0;
+        let again = drain_with_runtime(
+            &fake,
+            &target,
+            directory.path(),
+            while_working_batched(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert!(again.delivered.is_empty(), "{again:?}");
+        let state = fake.screen.as_ref().unwrap().state();
+        assert_eq!(state.pastes, pastes);
+        assert_eq!(state.keys, keys, "the stranded paste was never flushed");
+    }
+
+    #[test]
+    fn a_plain_swap_before_the_write_stays_pending_with_no_write() {
+        // #1596: the process is replaced as soon as it is pinned, so the exact-pane
+        // recheck just before submission refuses before anything is typed.
+        let pane = "w1:p-1596-pre-write";
+        let directory = TestDirectory::new("plain-pre-write");
+        let fake = pinned_fake(pane);
+        fake.state.lock().unwrap().swap_process_after_pin = true;
+        enqueue(
+            directory.path(),
+            "never typed into a replacement",
+            Some("held"),
+        )
+        .unwrap();
+        let result = plain_drain(&fake, &target_for(pane), directory.path());
+        assert_eq!(result.pending, ["held"], "{result:?}");
+        assert!(result.quarantined.is_empty(), "{result:?}");
+        assert!(fake.runs().is_empty(), "{:?}", fake.runs());
+        assert!(directory.path().join("inbox/held.json").is_file());
+        assert!(
+            result
+                .blocked
+                .as_deref()
+                .is_some_and(|detail| detail.contains("recipient changed")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_pin_anchors_by_process_then_session_and_refuses_neither() {
+        // #1596: a process anchor allows the session a slash clear changes in the
+        // same process; a session anchor refuses a changed session after the write;
+        // a pane with neither anchor is never typed into.
+        let pane = "w1:p-1596-clear";
+        let directory = TestDirectory::new("plain-clear");
+        let fake = pinned_fake(pane);
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.session_on_submit = Some("session-2".to_owned());
+            state.receipt = Some(printed_receipt());
+        }
+        enqueue(directory.path(), "/clear", Some("clear")).unwrap();
+        let result = plain_drain(&fake, &target_for(pane), directory.path());
+        assert_eq!(result.delivered, ["clear"], "{result:?}");
+
+        let pane = "w1:p-1596-session";
+        let directory = TestDirectory::new("plain-session");
+        let fake = pinned_fake(pane);
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.process_pid = None;
+            state.session_on_submit = Some("session-2".to_owned());
+            state.receipt = Some(printed_receipt());
+        }
+        enqueue(
+            directory.path(),
+            "for the reported session",
+            Some("session"),
+        )
+        .unwrap();
+        let result = plain_drain(&fake, &target_for(pane), directory.path());
+        assert_eq!(result.quarantined, ["session"], "{result:?}");
+        assert!(result.delivered.is_empty(), "{result:?}");
+        assert_eq!(fake.runs(), ["for the reported session"]);
+
+        let pane = "w1:p-1596-unanchored";
+        let directory = TestDirectory::new("plain-unanchored");
+        let fake = pinned_fake(pane);
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.process_pid = None;
+            let info = state.infos.get_mut(pane).expect("pane info");
+            info.session_agent = None;
+            info.session_value = None;
+        }
+        enqueue(directory.path(), "no anchor, no typing", Some("unanchored")).unwrap();
+        let target = Target {
+            pane_id: Some(pane.to_owned()),
+            ..Target::default()
+        };
+        let result = plain_drain(&fake, &target, directory.path());
+        assert_eq!(result.pending, ["unanchored"], "{result:?}");
+        assert!(fake.runs().is_empty(), "{:?}", fake.runs());
+        assert!(
+            result
+                .blocked
+                .as_deref()
+                .is_some_and(|detail| detail.contains("pins no harness process")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_stale_recipient_change_left_pending_never_poisons_the_next_attempt() {
+        // #1596 review: a requeue now drops `recipient_changed`, but an older
+        // one could leave it on a pending item. Each claim barrier must drop it
+        // again, or this attempt's ordinary failure loses its later screen
+        // rescue and its confirmed record never vouches for a draft or paste.
+        let stale_pending = |root: &Path, id: &str, text: &str| {
+            enqueue(root, text, Some(id)).unwrap();
+            let queued = root.join(format!("inbox/{id}.json"));
+            let mut document = load_message(&queued).unwrap();
+            document.insert("recipient_changed".to_owned(), Value::Bool(true));
+            document.insert("requeued_at".to_owned(), json!(1.0));
+            document.insert("requeues".to_owned(), json!(1));
+            atomic_json(&queued, &Value::Object(document)).unwrap();
+        };
+
+        let pane = "w1:p-1596-stale-single";
+        let directory = TestDirectory::new("plain-stale-single");
+        let fake = pinned_fake(pane);
+        fake.state.lock().unwrap().receipt = Some(printed_receipt());
+        stale_pending(
+            directory.path(),
+            "stale-single",
+            "a normal attempt after an older requeue",
+        );
+        let result = plain_drain(&fake, &target_for(pane), directory.path());
+        assert_eq!(result.delivered, ["stale-single"], "{result:?}");
+        assert_eq!(fake.runs(), ["a normal attempt after an older requeue"]);
+        let record =
+            read_private_json(&directory.path().join("processed/stale-single.json")).unwrap();
+        assert!(record.get("recipient_changed").is_none(), "{record}");
+
+        let directory = TestDirectory::new("plain-stale-batch");
+        let (fake, target) =
+            working_claude(crate::submission::fake::FakeScreen::new("claude", true));
+        stale_pending(
+            directory.path(),
+            "stale-batch-a",
+            "[from a via agentctl] first normal note",
+        );
+        stale_pending(
+            directory.path(),
+            "stale-batch-b",
+            "[from b via agentctl] second normal note",
+        );
+        let result = drain_with_runtime(
+            &fake,
+            &target,
+            directory.path(),
+            while_working_batched(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result.delivered,
+            ["stale-batch-a", "stale-batch-b"],
+            "{result:?}"
+        );
+        let screen = fake.screen.as_ref().unwrap().state();
+        assert_eq!(
+            screen.pastes.len(),
+            1,
+            "one combined paste: {:?}",
+            screen.pastes
+        );
+        assert!(
+            screen.pastes[0].starts_with("2 queued messages:"),
+            "{:?}",
+            screen.pastes
+        );
+        drop(screen);
+        for id in ["stale-batch-a", "stale-batch-b"] {
+            let record =
+                read_private_json(&directory.path().join(format!("processed/{id}.json"))).unwrap();
+            assert!(record.get("recipient_changed").is_none(), "{id}: {record}");
+        }
     }
 
     #[test]

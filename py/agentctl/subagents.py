@@ -84,7 +84,8 @@ from agentctl.profiles import (
 from agentctl.submission import (
     HELD_PROMPT_EVIDENCE, PromptNotStaged, SubmissionReceipt, _compact, _fingerprint_shows,
     _input_occurrences, _readback_form, _readback_head, _readback_mid, _readback_tail,
-    _shows_outside_tool_output, followup_requested, submit_verified, withdraw_requested,
+    _shows_outside_tool_output, composer_view, followup_requested, submit_verified,
+    withdraw_requested,
 )
 
 _T = TypeVar("_T")
@@ -1793,19 +1794,16 @@ class _ArtifactPublicationUncertainError(_ArchivePublicationUncertainError):
     """An artifact name no longer has a safely reversible generation."""
 
 
-def _goal_replacement_selected(screen: str, objective: str) -> bool:
+def _goal_replacement_offered(screen: str, objective: str) -> bool:
     # Strict, like the hooks trust dialog (#1939): the whole recorded
-    # picker must show, the offered objective must be the one sent (a
-    # cut showing must be its prefix), and Replace must be highlighted.
-    # This is the only auto-answer authority, on goal delivery paths.
+    # picker must show and the offered objective must be the one sent
+    # (a cut showing must be its prefix), whatever is highlighted.
     from agentctl.harness_tui.codex import read_replace_goal_picker
 
     picker = read_replace_goal_picker(screen)
     if picker is None:
         return False
-    shown, cut, selected, _replace, _cancel = picker
-    if selected != 1:
-        return False
+    shown, cut, _selected, _replace, _cancel = picker
     shown_words, wanted_words = shown.split(), objective.split()
     if not cut:
         return shown_words == wanted_words
@@ -1821,6 +1819,49 @@ def _goal_replacement_selected(screen: str, objective: str) -> bool:
     return (whole == len(shown_words)
             or (whole + 1 == len(shown_words) and whole < len(wanted_words)
                 and wanted_words[whole].startswith(shown_words[whole])))
+
+
+def _goal_replacement_selected(screen: str, objective: str) -> bool:
+    # The offered picker with Replace highlighted: the only
+    # auto-answer authority, on goal delivery paths (#1939).
+    from agentctl.harness_tui.codex import read_replace_goal_picker
+
+    picker = read_replace_goal_picker(screen)
+    return (picker is not None and picker[2] == 1
+            and _goal_replacement_offered(screen, objective))
+
+
+def _goal_answer_taken(before: str, after: str, objective: str) -> bool:
+    """Whether ``after`` newly answers ``/goal OBJECTIVE``, against ``before``.
+
+    The Rust edition's ``goal_command::taken``, as a verdict: Codex
+    echoes no goal command as a user turn, it prints ``• Goal active
+    Objective: OBJECTIVE`` (read from live sessions for that proof),
+    so a new objective needs one more such confirmation than
+    ``before`` showed and a subcommand a new goal answer row. An
+    echoed or still-staged command is none of those.
+    """
+    def rows(screen: str) -> list[str]:
+        found = []
+        for line in screen.splitlines():
+            trimmed = line.strip()
+            if trimmed[:1] in ("◆", "⎿", "•") and trimmed[1:2] == " ":
+                row = trimmed[1:].strip()
+                if row and "goal" in row.lower():
+                    found.append(row)
+        return found
+
+    words = objective.split()
+    if words and words[0] in ("clear", "cancel", "stop", "pause", "resume", "edit"):
+        old, new = rows(before), rows(after)
+        return len(new) > len(old) or bool(new and new[-1] != (old[-1] if old else None))
+
+    def confirmations(screen: str) -> int:
+        compact = _compact(screen)
+        return sum(compact.count(_compact(phrase + objective))
+                   for phrase in ("Goal set — ", "Goal set: ", "Goal active Objective: "))
+
+    return confirmations(after) > confirmations(before)
 
 
 #: Longest wait for a sent prompt to appear in the target pane's scrollback.
@@ -1933,6 +1974,11 @@ class _GuardedTerminal:
 class _WorkspaceClient:
     """Add exact workspace checks to every queue readiness probe, after enqueue."""
 
+    #: Every input effect and confirmation already verifies the recorded
+    #: recipient, so the shared drain adds no plain claim-time pin (#1596
+    #: readback-composer-raw-clients).
+    recipient_guarded = True
+
     def __init__(
         self, client: HerdrClient, record: AgentRecord, *,
         queue: str | None = None, check_prompt: bool = True,
@@ -1943,6 +1989,9 @@ class _WorkspaceClient:
     ) -> None:
         self.client, self.record = client, record
         self.goal_objective: str | None = None
+        #: The picker-free visible screen just before a registered goal
+        #: was typed, which its picker or answer is proved against.
+        self.goal_before: str | None = None
         self.queue = queue
         self.check_prompt = check_prompt
         self.expected_workspace = expected_workspace
@@ -1974,12 +2023,22 @@ class _WorkspaceClient:
         windows: dict[str, int] = {}
         for pane in panes:
             try:
-                # Another agent's pane counts the prompt only where typed input lands in it.
-                windows[pane] = self._window(pane, text, peer=pane != pane_id)
-                if pane == pane_id:
-                    # The target is also counted where typed input lands, which decides
-                    # attribution when another pane shows the same text (#704).
-                    windows[self._TARGET_INPUT] = self._window(pane, text, peer=True)
+                # Another agent's pane counts the prompt only where typed input lands in it,
+                # composer included: a prompt staged in a peer is misroute evidence. The
+                # target counts only its transcript (#1596 readback-composer-raw-clients),
+                # except that an unrecognisable baseline stays whole (``_target_baseline``).
+                target = pane == pane_id
+                windows[pane] = self._window(
+                    pane, text, peer=not target,
+                    transcript_harness=self.record.harness if target else None,
+                    baseline=target)
+                if target:
+                    # The target is also counted where typed input lands above its
+                    # composer, which decides attribution when another pane shows
+                    # the same text (#704).
+                    windows[self._TARGET_INPUT] = self._window(
+                        pane, text, peer=True,
+                        transcript_harness=self.record.harness, baseline=True)
             except (HerdrUnavailable, AgentDeliveryError) as exc:
                 missing = _missing_target(exc) if pane != pane_id else None
                 if missing is None:
@@ -1991,14 +2050,53 @@ class _WorkspaceClient:
                 })
         return windows
 
-    def _window(self, pane: str, text: str, *, peer: bool = False) -> int:
+    def _target_transcript(self, screen: str, harness: str | None = None) -> str | None:
+        """The target screen read-back may count (#1596 readback-composer-raw-clients).
+
+        Claude and Codex count only the transcript above the composer, so
+        staged text is never delivery evidence; an unrecognised composer
+        counts nothing fresh. Managed Muse bypasses this read-back for its
+        custom transcript proof, and a harness with no composer model
+        keeps its whole screen, printed receipts included. ``harness`` is
+        this record's, unless a countermand names the wrong pane's occupant;
+        a Muse occupant's note never comes here (``_countermand_note_count``).
+        """
+        harness = self.record.harness if harness is None else harness
+        if harness not in ("claude", "codex"):
+            return screen
+        view = composer_view(harness, screen)
+        return None if view is None else view.transcript
+
+    def _target_baseline(self, screen: str, harness: str | None = None) -> str:
+        """``_target_transcript`` for a pre-send baseline. A Claude or Codex
+        screen with no recognisable composer keeps its whole text, an upper
+        bound on what it held: a later transcript copy counts fresh only
+        beyond every copy that screen showed anywhere, so an old copy cannot
+        become fresh when a frame returns."""
+        transcript = self._target_transcript(screen, harness)
+        return screen if transcript is None else transcript
+
+    def _window(
+        self, pane: str, text: str, *, peer: bool = False,
+        transcript_harness: str | None = None, baseline: bool = False,
+    ) -> int:
         """How often the text shows in the pane's scrollback: its ending, counted only
         in a screen that also shows its head and middle (its fingerprint, see
-        ``_readback_mid``); in another agent's pane, only where typed input lands."""
+        ``_readback_mid``); where typed input lands when ``peer``, and in the
+        transcript of ``transcript_harness`` alone when it is named (its whole
+        screen when ``baseline`` and no composer is recognisable)."""
         tail = _readback_tail(text)
         if not tail:
             return 0
         screen = self.client.read_scrollback(pane)
+        if transcript_harness is not None:
+            if baseline:
+                screen = self._target_baseline(screen, transcript_harness)
+            else:
+                transcript = self._target_transcript(screen, transcript_harness)
+                if transcript is None:
+                    return 0
+                screen = transcript
         if peer:
             return _input_occurrences(screen, text)
         form = _readback_form(screen)
@@ -2006,13 +2104,16 @@ class _WorkspaceClient:
             return 0
         return form.count(tail)
 
-    def _observe(self, pane: str, text: str, before: dict[str, int], *, peer: bool = False) -> str:
+    def _observe(
+        self, pane: str, text: str, before: dict[str, int], *, peer: bool = False,
+        transcript_harness: str | None = None,
+    ) -> str:
         """``fresh`` when the text shows more often than before. When it does not, a pane
         that already showed it is ``uncertain``: an old occurrence may have scrolled or
         redrawn out as a new one came in, which equal counts cannot tell apart, whatever
         the window's length and even when the bytes read are unchanged. Otherwise
         ``absent``."""
-        count = self._window(pane, text, peer=peer)
+        count = self._window(pane, text, peer=peer, transcript_harness=transcript_harness)
         old_count = before.get(pane, 0)
         if count > old_count:
             return "fresh"
@@ -2020,31 +2121,84 @@ class _WorkspaceClient:
             return "uncertain"
         return "absent"
 
+    def _countermand_note_count(
+        self, pane: str, harness: str, *, baseline: bool = False,
+    ) -> int | None:
+        """Copies of the countermand note taken in the wrong pane, or ``None``.
+
+        The note sighting only (#1596 readback-composer-raw-clients):
+        managed Muse delivery keeps its own editor proof, and no
+        other sighting changes. A Muse wrong pane counts the note
+        only as an exact user turn above its
+        editor, the managed proof's transcript count, read for the
+        occupant process the countermand pins and rechecks. ``None``
+        when no editor frame is recognisable, baseline included: a
+        frame returning around an old copy must not look fresh, so an
+        unreadable baseline confirms nothing. Claude and Codex count
+        the transcript above the composer, as before.
+        """
+        if harness != "muse":
+            return self._window(
+                pane, MISROUTE_NOTE, transcript_harness=harness, baseline=baseline)
+        screen = self.client.read_scrollback(pane)
+        if not muse_screen_has_composer(screen):
+            return None
+        return muse_verified_process_prompt_transcript_count(screen, MISROUTE_NOTE)
+
     def _readback_seconds(self) -> float:
         """How long the target has to show a sent prompt."""
         return max(READBACK_SECONDS, self.readback_seconds or 0.0)
 
-    def _seen_in_target(self, pane_id: str, text: str, before: dict[str, int]) -> bool:
-        """Wait for the prompt to appear newly in the target pane. The read-back limit
-        is the earliest a verdict may be reached, never the verdict itself: past it,
-        the wait ends only when the prompt shows or when the target screen has settled
-        (two successive reads alike), because a paste on a hot machine may not have
-        rendered yet while its screen keeps changing (#1427
+    def _goal_taken(self, pane_id: str, text: str) -> bool:
+        """Whether Codex now shows this registered goal taken
+        (#1596 readback-composer-raw-clients).
+
+        Only the exact inflight goal this delivery registered, against
+        the picker-free screen read just before typing: the strict
+        Replace-goal picker offering that objective (no composer
+        stands under it, so transcript read-back can never see it), or
+        a new goal answer row. Neither is staged composer text, and
+        an unregistered or ordinary prompt gets no such proof. The
+        picker itself is still confirmed only in ``wait_agent_status``,
+        with Replace highlighted.
+        """
+        objective, before = self.goal_objective, self.goal_before
+        if (objective is None or before is None or self.record.harness != "codex"
+                or text != f"/goal {objective}"):
+            return False
+        try:
+            screen = self.client.read(pane_id, source="visible", lines=200)
+        except Exception:
+            return False
+        return (_goal_replacement_offered(screen, objective)
+                or _goal_answer_taken(before, screen, objective))
+
+    def _seen_in_target(self, pane_id: str, text: str, before: dict[str, int]) -> str | None:
+        """Wait for the prompt to appear newly in the target transcript
+        (``"transcript"``), or for a registered goal to show taken
+        (``"goal"``, see ``_goal_taken``). The read-back
+        limit is the earliest a verdict may be reached, never the verdict itself: past
+        it, the wait ends only when the prompt shows or when the target screen has
+        settled (two successive reads alike), because a paste on a hot machine may not
+        have rendered yet while its screen keeps changing (#1427
         agentctl-misroute-false-positive)."""
         deadline = time.monotonic() + self._readback_seconds()
         previous: str | None = None
         while True:
             screen = self.client.read_scrollback(pane_id)
+            transcript = self._target_transcript(screen)
             tail = _readback_tail(text)
-            form = _readback_form(screen)
+            form = _readback_form(transcript) if transcript is not None else ""
             count = (form.count(tail) if tail and _readback_head(text) in form
                      and _readback_mid(text) in form else 0)
             old_count = before.get(pane_id, 0)
             if count > old_count:
-                return True
+                return "transcript"
+            if self._goal_taken(pane_id, text):
+                return "goal"
             now = time.monotonic()
             if now >= deadline and previous == screen:
-                return False
+                return None
             previous = screen
             time.sleep(0.25 if now >= deadline
                        else min(0.25, max(0.0, deadline - now)))
@@ -2108,7 +2262,7 @@ class _WorkspaceClient:
         """After an unknown outcome: countermand a prompt that newly shows in exactly one
         other agent's pane and not in the target; otherwise only record what was seen.
         The caller reports the write as possibly submitted either way."""
-        in_target = self._seen_in_target(pane_id, text, before)
+        in_target = self._seen_in_target(pane_id, text, before) is not None
         states = self._peer_states(pane_id, text, before)
         fresh = [peer for peer, state in states.items() if state == "fresh"]
         if len(fresh) == 1 and not in_target:
@@ -2123,8 +2277,9 @@ class _WorkspaceClient:
     ) -> None:
         """Prove the prompt reached this record's pane, or quarantine it.
 
-        Evidence for the target: a receipt that saw the prompt printed there, or the
-        prompt newly in its scrollback, waited for as ``_seen_in_target`` describes
+        Evidence for the target: a receipt that saw the prompt printed there, the
+        prompt newly in its transcript, or a registered goal's picker or answer
+        (``_goal_taken``), waited for as ``_seen_in_target`` describes
         (``READBACK_SECONDS``, or the working timeout for a start brief), each followed by a
         passing recipient check. Every other registered agent's pane is inspected as
         well. The prompt newly in exactly one of them, and not in the target, is a
@@ -2142,8 +2297,9 @@ class _WorkspaceClient:
             self.verify_recipient(pane_id)
         except RecipientChanged as exc:
             self._countermand(pane_id, text, "identity-changed-after-write", str(exc))
-        in_target = (receipt is not None and receipt.evidence in _PRINTED_EVIDENCE) or (
-            self._seen_in_target(pane_id, text, before))
+        printed = receipt is not None and receipt.evidence in _PRINTED_EVIDENCE
+        sighting = None if printed else self._seen_in_target(pane_id, text, before)
+        in_target = printed or sighting is not None
         try:
             self.verify_recipient(pane_id)
         except RecipientChanged as exc:
@@ -2156,11 +2312,15 @@ class _WorkspaceClient:
         # quarantining a delivered prompt invites a duplicate on retry (#704
         # misroute-shared-text). Peers are still read for the record, but
         # cannot downgrade this proof.
-        typed_in_target = receipt is not None and receipt.evidence in _PRINTED_EVIDENCE
+        # A goal picker or answer in the target is typed-in-target
+        # proof likewise: one command lands in one pane, and no peer
+        # holding the same words before the send downgrades it.
+        typed_in_target = printed or sighting == "goal"
         if not typed_in_target and in_target:
             try:
-                typed_in_target = (self._window(pane_id, text, peer=True)
-                                   > before.get(self._TARGET_INPUT, 0))
+                typed_in_target = (self._window(
+                    pane_id, text, peer=True, transcript_harness=self.record.harness)
+                    > before.get(self._TARGET_INPUT, 0))
             except (HerdrUnavailable, AgentDeliveryError):
                 typed_in_target = False
         states = self._peer_states(pane_id, text, before)
@@ -2183,10 +2343,11 @@ class _WorkspaceClient:
         # the target.
         if in_target and not fresh and (uncertain or unreadable):
             try:
-                shows = _shows_outside_tool_output(
-                    self.client.read_scrollback(pane_id), text)
+                transcript = self._target_transcript(self.client.read_scrollback(pane_id))
             except (HerdrUnavailable, AgentDeliveryError):
-                shows = False
+                transcript = None
+            shows = (transcript is not None
+                     and _shows_outside_tool_output(transcript, text))
             if shows:
                 self._log_readback(
                     pane_id, text, "attributed",
@@ -2238,7 +2399,8 @@ class _WorkspaceClient:
         The wrong pane's input lock is taken (within a bounded wait; this sender already
         holds its own target's lock) so no other agentctl input interleaves. The occupant
         seen now (terminal and harness process) is re-verified before the interrupt,
-        before the note, and after it, and the note must newly show in that pane.
+        before the note, and after it, and the note must newly show in that pane's
+        transcript.
         ``MisrouteRecovered`` (one retry) needs all of that; anything less raises
         ``ProbableMisroute`` (quarantine, no retry).
         """
@@ -2294,7 +2456,12 @@ class _WorkspaceClient:
                         self.client.send_keys(wrong_pane, "esc", expect_terminal=expect)
                         interrupted = True
                         time.sleep(0.5)
-                        note_before = {wrong_pane: self._window(wrong_pane, MISROUTE_NOTE)}
+                        # The note counts only above the wrong pane's composer too,
+                        # by that occupant's harness: a note still staged there
+                        # confirms no recovery (#1596 readback-composer-raw-clients).
+                        note_harness = observed_agent or ""
+                        note_before = self._countermand_note_count(
+                            wrong_pane, note_harness, baseline=True)
                         if not same_occupant():
                             skipped = "occupant changed after the interrupt; note not sent"
                         else:
@@ -2302,9 +2469,11 @@ class _WorkspaceClient:
                             note_sent = True
                             deadline = time.monotonic() + READBACK_SECONDS
                             while not note_confirmed:
+                                note_now = self._countermand_note_count(
+                                    wrong_pane, note_harness)
                                 note_confirmed = (
-                                    self._observe(wrong_pane, MISROUTE_NOTE, note_before) == "fresh"
-                                    and same_occupant())
+                                    note_before is not None and note_now is not None
+                                    and note_now > note_before and same_occupant())
                                 if note_confirmed or time.monotonic() >= deadline:
                                     break
                                 time.sleep(0.25)
@@ -2708,7 +2877,7 @@ class _WorkspaceClient:
         return self.client.foreground_session(pane_id, harness)
 
     def prompt_agent(self, pane_id: str, command: str) -> SubmissionReceipt | None:
-        self.goal_objective = None
+        self.goal_objective = self.goal_before = None
         if self.queue is not None:
             for identifier, objective in self.record.goal_messages.items():
                 path = Path(self.queue) / "inflight" / f"{identifier}.json"
@@ -2737,6 +2906,8 @@ class _WorkspaceClient:
                     "a Codex Replace-goal picker is already open; nothing was typed; "
                     "answer it with `agentctl answer` or in the pane, then resend the goal"
                 )
+            if self.goal_objective is not None:
+                self.goal_before = screen
         if self.record.adapter == "herdr-relay":
             if command.lstrip().startswith("/"):
                 raise HerdrUnavailable(

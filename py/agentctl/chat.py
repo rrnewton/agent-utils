@@ -49,7 +49,7 @@ from agentctl.agent import (
     _validate_existing_queue, _validate_private_directory, drain, enqueue, resolve_target,
     queue_artifact_reservation_bytes,
 )
-from agentctl.client import AgentPaneInfo, GuardedInput, HerdrClient, Pane
+from agentctl.client import AgentPaneInfo, CustomProcessIdentity, GuardedInput, HerdrClient, Pane
 from agentctl.chat_output import PaneAgentStatus, PaneOutputSnapshot, PaneOutputStream
 from agentctl.chat_storage import (
     CONFIG, LEGACY_REPLY, REPLY_INPUT, REQUEST, REST_RESPONSE, ArtifactClass,
@@ -832,6 +832,20 @@ class _NamedClient(HerdrClient):
     def read(self, pane_id: str, *, source: str = "recent-unwrapped", lines: int | None = None) -> str:
         self.pane_info(pane_id)
         return self._delegate.read(pane_id, source=source, lines=lines)
+
+    def harness_identity(self, pane_id: str, kind: str) -> CustomProcessIdentity | None:
+        self.pane_info(pane_id)
+        return self._delegate.harness_identity(pane_id, kind)
+
+    def verify_harness_identity(
+        self, pane_id: str, expected: CustomProcessIdentity,
+    ) -> bool:
+        self.pane_info(pane_id)
+        return self._delegate.verify_harness_identity(pane_id, expected)
+
+    def read_screen(self, pane_id: str) -> str:
+        self.pane_info(pane_id)
+        return self._delegate.read_screen(pane_id)
 
     def event_socket(self) -> str:
         return self._delegate.event_socket()

@@ -453,6 +453,20 @@ impl AgentApi for TmuxBackend {
         Ok(to_agent_pane_info(self, info))
     }
 
+    fn harness_identity(&self, pane: &str, kind: &str) -> Result<Option<CustomProcessIdentity>> {
+        let (state, processes) = pane_state_and_processes(self, pane)?;
+        let program = program_for_kind(kind);
+        harness_candidate(&state, &processes, kind, program.as_ref())
+    }
+
+    fn verify_harness_identity(
+        &self,
+        pane: &str,
+        expected: &CustomProcessIdentity,
+    ) -> Result<bool> {
+        verify_foreground_identity(&pane_processes(self, pane)?, expected)
+    }
+
     fn workspace_label(&self, workspace_id: &str) -> Result<String> {
         term_err(self.list_workspaces())?
             .into_iter()
@@ -1466,20 +1480,6 @@ impl crate::subagents::ManagedApi for TmuxBackend {
     fn explain_agent(&self, pane: &str) -> Result<(Option<String>, String)> {
         let info = AgentApi::pane_info(self, pane)?;
         Ok((info.agent, info.status))
-    }
-
-    fn harness_identity(&self, pane: &str, kind: &str) -> Result<Option<CustomProcessIdentity>> {
-        let (state, processes) = pane_state_and_processes(self, pane)?;
-        let program = program_for_kind(kind);
-        harness_candidate(&state, &processes, kind, program.as_ref())
-    }
-
-    fn verify_harness_identity(
-        &self,
-        pane: &str,
-        expected: &CustomProcessIdentity,
-    ) -> Result<bool> {
-        verify_foreground_identity(&pane_processes(self, pane)?, expected)
     }
 
     fn process_command_line(&self, expected: &CustomProcessIdentity) -> Option<Vec<String>> {

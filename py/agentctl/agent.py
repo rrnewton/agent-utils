@@ -22,7 +22,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace as _dataclass_replace
 
-from agentctl.client import AgentPaneInfo, HerdrClient
+from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient
 from agentctl.errors import (
     AgentDeliveryError,
     AgentPending,
@@ -163,6 +163,7 @@ _UPDATE_ENVELOPE: dict[str, object] = {
     "delivery_error": "\x00" * QUEUE_ERROR_MAX_BYTES,
     "possibly_submitted": True,
     "probable_misroute": True,
+    "recipient_changed": True,
     "misroutes": [
         {"at": _LONGEST_JSON_FLOAT, "error": "\x00" * QUEUE_ERROR_MAX_BYTES}
     ] * MAX_MISROUTES,
@@ -2763,6 +2764,7 @@ def _composer_state(
 def _reached_pane(
     client: HerdrClient, info: AgentPaneInfo, typed: str,
     document: dict[str, object], detail: str, *, probable_misroute: bool,
+    recipient_changed: bool = False,
 ) -> tuple[str, str, str | None]:
     """The three-state reach verdict for a delivery about to be filed failed (#2875).
 
@@ -2770,7 +2772,10 @@ def _reached_pane(
     composer or in the transcript region above it, or one a recorded input stamp
     confirms, is proven; an ambiguous atomic submission whose composer was read and
     holds neither the prompt nor its transcript echo, on a screen settled between two
-    reads, is proven-not; anything unreadable stays unproven.
+    reads, is proven-not; anything unreadable stays unproven. A recipient
+    change is unproven either way (#1596 readback-composer-raw-clients):
+    the swap may have followed the original taking the prompt or preceded
+    the replacement taking it, and pane evidence cannot tell those apart.
     """
     pane = info.pane_id
     if probable_misroute:
@@ -2778,6 +2783,13 @@ def _reached_pane(
             REACHED_PROVEN_NOT,
             f"it did not reach the intended program in pane {pane}: {detail[:300]}",
             _fresh_peer_in(detail),
+        )
+    if recipient_changed:
+        return (
+            REACHED_UNPROVEN,
+            f"pane {pane} stopped holding the verified recipient around the submission, "
+            "so its screen and input stamps cannot say which program took the prompt",
+            None,
         )
     written = [field for field in _WRITTEN_STAMPS if field in document]
     baseline = _baseline_of(document)
@@ -2878,7 +2890,13 @@ def _arrival_recheck(
     The screen proof is pane-level evidence, so it never overrides a
     probable-misroute verdict: the prompt showing in the pane does not say
     which program in it took the prompt, and only program-level evidence
-    (the harness transcript) rescues a misroute filing.
+    (the harness transcript) rescues a misroute filing. A filing recorded
+    ``"recipient_changed": true`` bars the same pane evidence, in this
+    recheck as at filing time (#1596 readback-composer-raw-clients): a
+    replacement showing the copy later verifies nothing, and its absence
+    proves no non-arrival. The field is additive and absent unless true,
+    so readers that predate it parse the filing, and its ``unproven``
+    verdict keeps the two-state ``reached_pane`` at ``"yes"`` for them.
     """
     if "raw_slash" in document:
         # #2838: only the Rust edition proved, typed and can judge a bare
@@ -2892,19 +2910,23 @@ def _arrival_recheck(
         )
     if probable_misroute is None:
         probable_misroute = document.get("probable_misroute") is True
+    # The one caller that bars the screen proof in memory is the filing
+    # drain that just saw the recipient change, before it persists it.
+    recipient_changed = document.get("recipient_changed") is True or not screen_proof_allowed
     typed = str(document.get("typed_as") or document.get("text") or "")
-    holds, in_transcript, _blocks = _composer_state(
-        client, info, typed, _baseline_of(document))
-    if in_transcript and not holds and not probable_misroute and screen_proof_allowed:
-        return (
-            f"pane {info.pane_id} shows the prompt above its composer, taken",
-            REACHED_PROVEN,
-            f"pane {info.pane_id} shows the prompt above its composer, taken",
-        )
+    if not probable_misroute and not recipient_changed:
+        holds, in_transcript, _blocks = _composer_state(
+            client, info, typed, _baseline_of(document))
+        if in_transcript and not holds:
+            return (
+                f"pane {info.pane_id} shows the prompt above its composer, taken",
+                REACHED_PROVEN,
+                f"pane {info.pane_id} shows the prompt above its composer, taken",
+            )
     detail = str(document.get("delivery_error") or "")
     verdict, evidence, other = _reached_pane(
         client, info, typed, document, detail,
-        probable_misroute=probable_misroute,
+        probable_misroute=probable_misroute, recipient_changed=recipient_changed,
     )
     # Arrival is not delivery: a prompt staged in the composer, or one a written
     # stamp confirms, reached the pane but was not necessarily taken. Only the
@@ -2912,7 +2934,7 @@ def _arrival_recheck(
     # that reclassifies (the Rust edition's harness-transcript proof likewise).
     if verdict == REACHED_PROVEN:
         return None, verdict, evidence
-    if _is_legacy_reach(document):
+    if _is_legacy_reach(document) and (probable_misroute or not recipient_changed):
         if reached_target_of(document) == REACHED_PROVEN:
             recorded_evidence = str(document.get("reached_pane_evidence") or "")
             return None, REACHED_PROVEN, recorded_evidence or evidence
@@ -3206,6 +3228,7 @@ def requeue_failed_id(
         )
     for field in (
         "possibly_submitted", "delivery_error", "delivery_failed_at", "probable_misroute",
+        "recipient_changed",
         "reached_target", "reached_pane", "reached_pane_evidence", "reached_other",
         "reached_legacy",
         "misroutes", "typing_began", "paste_written_at", "key_sent_at", "prompt_written_at",
@@ -3252,6 +3275,7 @@ def reclassify_failed_delivered(
     document["reclassified_at"] = time.time()
     document.pop("possibly_submitted", None)
     document.pop("probable_misroute", None)
+    document.pop("recipient_changed", None)
     _record_reach(document, REACHED_PROVEN, proof, pane)
     _atomic_json(failed_path, document, max_artifact_bytes=max_artifact_bytes)
     _transition(
@@ -3653,6 +3677,90 @@ def _wait_ready(
         sleep(min(0.25, max(0.0, deadline - monotonic())))
 
 
+@dataclass(frozen=True)
+class _PlainRecipientPin:
+    """What a plain drain pins at claim time (#1596 readback-composer-raw-clients).
+
+    The exact pane and, when reported, its terminal, anchored by the
+    harness process when one is obtainable and otherwise by the reported
+    session. The readiness harness and session are kept either way:
+    before typing they must still hold, because the process capture
+    ignores the kind it is handed and a swap between readiness and
+    that capture would otherwise pin the replacement. Afterwards a
+    process anchor stands alone, so a slash clear may change the
+    session in the same program. Cwd, tab, and workspace stay
+    unpinned, because a move does not change the recipient.
+    """
+
+    pane_id: str
+    terminal_id: str | None
+    agent: str | None
+    process: CustomProcessIdentity | None
+    session: tuple[str | None, str] | None
+
+
+def _plain_recipient_pin(client: HerdrClient, info: AgentPaneInfo) -> _PlainRecipientPin | None:
+    """Pin a plain target after readiness, or ``None`` for a guarded client.
+
+    A workspace client verifies its recorded recipient around every
+    effect, so it gets no second, weaker check. An unanchored plain pane
+    refuses before typing, as a managed unanchored record does.
+    """
+    if getattr(client, "recipient_guarded", False):
+        return None
+    process: CustomProcessIdentity | None = None
+    identity = getattr(client, "harness_identity", None)
+    if callable(identity):
+        try:
+            observed = identity(info.pane_id, info.agent or info.session_agent or "")
+        except Exception:
+            observed = None  # not obtainable; the reported session may anchor
+        if isinstance(observed, CustomProcessIdentity):
+            process = observed
+    session = (None if not info.session_value
+               else (info.session_agent, info.session_value))
+    if process is None and session is None:
+        raise _NotStaged(
+            f"refusing input to pane {info.pane_id}: it pins no harness process or "
+            "reported session, so a replacement in the same pane could not be told "
+            "apart; nothing was typed"
+        )
+    return _PlainRecipientPin(info.pane_id, info.terminal_id, info.agent, process, session)
+
+
+def _check_plain_recipient(
+    client: HerdrClient, pin: _PlainRecipientPin, *, before_typing: bool = False,
+) -> None:
+    """Recheck the exact pinned pane, never a target resolution that may move.
+
+    Before typing, the harness and reported session must still be the
+    readiness ones, so a swap between readiness and the process capture
+    cannot pin the replacement. Afterwards a process anchor stands
+    alone, because a slash clear may change the session in the same
+    process; a session anchor must still report that session.
+    """
+    info = client.pane_info(pin.pane_id)
+    failures: list[str] = []
+    if info.pane_id != pin.pane_id:
+        failures.append(f"pane is {info.pane_id!r}, pinned {pin.pane_id!r}")
+    if pin.terminal_id is not None and info.terminal_id != pin.terminal_id:
+        failures.append(f"terminal is {info.terminal_id!r}, pinned {pin.terminal_id!r}")
+    if before_typing and pin.agent is not None and info.agent != pin.agent:
+        failures.append(f"harness is {info.agent!r}, pinned {pin.agent!r}")
+    if ((before_typing or pin.process is None) and pin.session is not None
+            and (info.session_agent, info.session_value) != pin.session):
+        failures.append(
+            f"native session is {info.session_agent!r}/{info.session_value!r}, "
+            f"pinned {pin.session[0]!r}/{pin.session[1]!r}")
+    if failures:
+        raise RecipientChanged("; ".join(failures))
+    if pin.process is not None and not client.verify_harness_identity(
+            pin.pane_id, pin.process):
+        raise RecipientChanged(
+            f"the pinned harness process (pid {pin.process.pid}) is no longer a "
+            f"foreground process of pane {pin.pane_id}")
+
+
 def _deliver_one(
     client: HerdrClient,
     info: AgentPaneInfo,
@@ -3662,6 +3770,33 @@ def _deliver_one(
 ) -> bool:
     """Type one prompt; give whether its submission was proved admitted
     (#2615 chat-receipt-reaction-missing), as the Rust drain's verified flag."""
+    # A plain client gets a claim-time pin here, after readiness and before
+    # the first effect (#1596 readback-composer-raw-clients). This detects
+    # a swap around the write; it cannot prevent the one wrong write.
+    pin = _plain_recipient_pin(client, info)
+    if pin is not None:
+        try:
+            _check_plain_recipient(client, pin, before_typing=True)
+        except Exception as exc:
+            raise _NotStaged(
+                f"pane {info.pane_id} recipient check failed before typing: "
+                f"{exc}; nothing was typed") from exc
+
+    def post_failure() -> str | None:
+        if pin is None:
+            return None
+        try:
+            _check_plain_recipient(client, pin)
+        except Exception as exc:
+            return str(exc) or exc.__class__.__name__
+        return None
+
+    def changed(detail: str) -> _PossiblySubmitted:
+        return _PossiblySubmitted(
+            f"pane {info.pane_id} recipient check failed after submission: "
+            f"{detail}; prompt may have been submitted",
+            recipient_changed=True)
+
     try:
         from agentctl.harness_tui import harness_tui
         adapter = harness_tui(info.agent)
@@ -3684,12 +3819,20 @@ def _deliver_one(
     except Exception as exc:
         # The terminal server may have accepted the atomic text+Enter before the client lost its
         # response. Once agent.prompt is entered, failure is ambiguous and must never be retried.
+        # A recipient that no longer holds also bars pane screen rescue.
+        failure = post_failure()
         raise _PossiblySubmitted(
             f"pane {info.pane_id} agent-prompt outcome is unknown; prompt may have been submitted: {exc}"
+            + (f"; recipient check after submission: {failure}" if failure else ""),
+            recipient_changed=failure is not None,
         ) from exc
     if isinstance(receipt, SubmissionReceipt):
         # The screen already proved the prompt left the composer. A lifecycle
         # transition adds nothing and is absent when the agent queues the prompt.
+        # Even a printed receipt credits only the pinned recipient.
+        failure = post_failure()
+        if failure is not None:
+            raise changed(failure)
         return True
     try:
         client.wait_agent_status(info.pane_id, "working", max(1, int(working_timeout * 1000)))
@@ -3712,9 +3855,15 @@ def _deliver_one(
         # Confirmation failed after the prompt was written (#2874): the
         # submission is ambiguous whatever the failure's shape, so it
         # files as possibly submitted instead of raising out of the drain.
+        failure = post_failure()
         raise _PossiblySubmitted(
             f"pane {info.pane_id} did not confirm idle/done -> working submission: {exc}"
+            + (f"; recipient check after submission: {failure}" if failure else ""),
+            recipient_changed=failure is not None,
         ) from exc
+    failure = post_failure()
+    if failure is not None:
+        raise changed(failure)
     proves = getattr(client, "working_wait_proves_printed", None)
     return bool(proves()) if proves is not None else False
 
@@ -3956,6 +4105,9 @@ def _drain(
                 # restart-quarantined directory. Updating the inbox file before this rename
                 # would leave a small but real restart-resubmission window.
                 document["possibly_submitted"] = True
+                # A past filing's recipient change never poisons this attempt,
+                # including one an older requeue left on the item (#1596).
+                document.pop("recipient_changed", None)
                 document["delivery_state"] = "inflight"
                 document["inflight_at"] = time.time()
                 if max_artifact_bytes is not None:
@@ -4158,11 +4310,18 @@ def _drain(
                         document["possibly_submitted"] = True
                         if submitted_error.misroute:
                             document["probable_misroute"] = True
+                        if submitted_error.recipient_changed:
+                            # Durable, not only this drain's memory (#1596
+                            # readback-composer-raw-clients): the next drain
+                            # must not verify the replacement's copy. Distinct
+                            # from probable_misroute, which proves non-arrival.
+                            document["recipient_changed"] = True
                         document["delivery_failed_at"] = time.time()
                         verdict, evidence, other = _reached_pane(
                             client, info, _typed_text(document), document,
                             str(submitted_error),
                             probable_misroute=submitted_error.misroute,
+                            recipient_changed=submitted_error.recipient_changed,
                         )
                         _record_reach(
                             document, verdict, evidence, info.pane_id,

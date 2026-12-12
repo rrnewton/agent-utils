@@ -1050,7 +1050,10 @@ class ProcessBackedClient(HerdrClient):
     def pane_info(self, pane_id: str) -> AgentPaneInfo:
         status = self.status if self.status is not None else ("working" if self.agent.busy else "idle")
         return AgentPaneInfo(pane_id, "w1", "/work/project", self.agent.harness,
-                             status, None, None)
+                             status, self.agent.harness, "session-1")
+
+    def harness_identity(self, pane_id: str, kind: str) -> None:
+        return None  # the reported session anchors the plain pin
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex"])
