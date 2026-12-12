@@ -508,7 +508,10 @@ def parser() -> argparse.ArgumentParser:
         ("pause", "Pause automated input while allowing an active turn to finish."),
         ("resume", "Allow automated input after human interaction; clear any unfinished composer draft first."),
         ("reset", "Clear an idle headless worker's conversation context."),
-        ("repair", "Recreate the terminal presentation of a live headless runner."),
+        ("repair", "Recreate a live headless turn-runner worker's terminal presentation. "
+         "Repair of a headless harness-wrapper record, which recreates its proven-dead "
+         "console viewer, is implemented only by the Rust edition; this edition refuses "
+         "that record class by name."),
     ):
         command(name, purpose, f"agentctl {name} reviewer", named=True)
     goal = command("goal", "Inspect a native interactive goal when supported, or submit a goal instruction.",

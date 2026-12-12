@@ -3107,7 +3107,7 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
                     tab_id: tab.clone(),
                     workspace_id: own.clone(),
                     label: None,
-                    idle_shell: true,
+                    idle_shell: Some(true),
                     composer_text: false,
                     foreground: String::new(),
                     cwd: fact.cwd.clone(),
@@ -3164,7 +3164,7 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
                     tab_id: tab.clone(),
                     workspace_id: own.clone(),
                     label: None,
-                    idle_shell: false,
+                    idle_shell: None,
                     composer_text: false,
                     foreground: String::new(),
                     cwd: fact.cwd.clone(),
@@ -5583,7 +5583,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                         tab_id: tab.clone(),
                         workspace_id: own.clone(),
                         label: None,
-                        idle_shell: !dead,
+                        idle_shell: (!dead).then_some(true),
                         composer_text: false,
                         foreground: String::new(),
                         cwd: cwd.clone(),
@@ -7189,12 +7189,15 @@ fn census_ranked_entries<A: ManagedApi + ?Sized>(
 /// those bounds by the pane count — the 77-record `tabs --dry-run` that
 /// appeared to hang for over a minute was spending seconds per pane on
 /// stable-identity observation inside the idle-shell proof, for claimed
-/// panes whose verdict never uses it. Claimed panes (a record's pane, or
-/// a tab a record names as its viewer) therefore skip the proof and the
-/// screen read entirely, one `pane get` serves both cwd and foreground,
-/// and unclaimed panes past the budget are reported unprobed —
-/// `idle_shell: false`, composer holding text — so they are kept, never
-/// closed on missing evidence.
+/// panes whose verdict never uses it. Claimed panes therefore skip the
+/// proof and the screen read, one `pane get` serves both cwd and
+/// foreground, and panes past the budget are reported unprobed —
+/// `idle_shell: None`, composer holding text — so they are kept, never
+/// closed on missing evidence. The one claimed class whose verdict does
+/// use the proof is a running headless agent's viewer (#2791): its
+/// panes are probed last, inside the same budget and with no screen
+/// read, so they can never truncate the closes census, and a viewer
+/// the budget never reaches stays unproven.
 const CENSUS_BUDGET: Duration = Duration::from_secs(60);
 
 /// How far one census's expensive probes may go: the production wall-clock
@@ -7259,7 +7262,8 @@ impl HygieneSeams<'static> {
 
 /// The probe budget one census spends (#2807): every expensive read
 /// (an idle-shell proof with its screen read, a record pane's `pane get`,
-/// a tab report) spends one unit of [`CensusLimit`].
+/// a tab report, a running headless viewer's idle-shell proof) spends
+/// one unit of [`CensusLimit`].
 struct CensusBudget {
     started: Instant,
     limit: CensusLimit,
@@ -7288,14 +7292,39 @@ impl CensusBudget {
     }
 }
 
+/// Whether `fact` sits in a running headless agent's recorded viewer
+/// tab (#2791), verified claim or not: a headless record usually names
+/// no workspace, so its viewer claim rarely verifies, and the tab a
+/// record names is still the viewer path's to judge.
+fn running_headless_viewer_pane(
+    fact: &crate::tabs::PaneFacts,
+    agents: &[crate::tabs::AgentFacts],
+) -> bool {
+    agents.iter().any(|agent| {
+        agent.headless
+            && agent.lifecycle == "running"
+            && agent.viewer_tab_id.as_deref() == Some(fact.tab_id.as_str())
+    })
+}
+
+/// Whether any record names `fact`'s tab as its viewer (#2791): such a
+/// pane is never closed, so it never pays an unclaimed probe; only a
+/// running headless viewer's panes are probed, and then as viewers.
+fn recorded_viewer_pane(fact: &crate::tabs::PaneFacts, agents: &[crate::tabs::AgentFacts]) -> bool {
+    agents
+        .iter()
+        .any(|agent| agent.viewer_tab_id.as_deref() == Some(fact.tab_id.as_str()))
+}
+
 /// Build the pane facts of one census. Only panes in `probe_workspace`
 /// pay for the idle-shell proof and the screen read, and only unclaimed
-/// ones; every other pane is kept (`idle_shell: false`, composer holding
-/// text). Returns the facts, whether the budget cut the probes short, and
-/// every pane whose `pane get` failed, with its reason (#2807). A pane
-/// counts as claimed only on a verified claim
-/// ([`crate::tabs::claim_verified`], workspace or terminal) or a verified
-/// viewer claim.
+/// ones in no recorded viewer tab; every other pane is kept
+/// (`idle_shell: None`, composer holding text), the viewers to be
+/// probed last by [`gather_census`]. Returns the facts, whether the
+/// budget cut the probes short, and every pane whose `pane get` failed,
+/// with its reason (#2807). A pane counts as claimed only on a verified
+/// claim ([`crate::tabs::claim_verified`], workspace or terminal) or a
+/// verified viewer claim.
 fn census_pane_facts<A: ManagedApi + ?Sized>(
     client: &A,
     panes: &[crate::client::Pane],
@@ -7329,7 +7358,7 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
             tab_id: pane.tab_id.clone(),
             workspace_id: pane.workspace_id.clone(),
             label: labels_by_tab.get(&pane.tab_id).cloned(),
-            idle_shell: false,
+            idle_shell: None,
             // An unreadable or unprobed screen counts as holding text
             // (fail-closed); a claimed pane's composer is never read.
             composer_text: true,
@@ -7345,7 +7374,7 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
         });
         if claimed {
             fact.composer_text = false;
-        } else if probed_here {
+        } else if probed_here && !recorded_viewer_pane(&fact, agents) {
             probe_order.push(facts.len());
         }
         facts.push(fact);
@@ -7376,7 +7405,8 @@ fn probe_unclaimed<A: ManagedApi + ?Sized>(
             return true;
         }
         let pane_id = facts[index].pane_id.clone();
-        facts[index].idle_shell = client.pane_is_idle_shell(&pane_id).unwrap_or(false);
+        // A failed proof is unprobed, never proven non-idle (#2791).
+        facts[index].idle_shell = client.pane_is_idle_shell(&pane_id).ok();
         facts[index].composer_text = match client
             .read_screen_with_runtime(&pane_id, &crate::agent::SystemRuntime::default())
         {
@@ -7385,6 +7415,47 @@ fn probe_unclaimed<A: ManagedApi + ?Sized>(
         };
     }
     false
+}
+
+/// The facts a census probes as viewers (#2791): running headless
+/// agents' viewer panes in the own workspace, and no others.
+fn viewer_probe_order(
+    facts: &[crate::tabs::PaneFacts],
+    agents: &[crate::tabs::AgentFacts],
+    own: &str,
+) -> Vec<usize> {
+    facts
+        .iter()
+        .enumerate()
+        .filter(|(_, fact)| fact.workspace_id == own && running_headless_viewer_pane(fact, agents))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The idle-shell proof, and no screen read, of the running headless
+/// viewer facts at `probe_order` (#2791), within `budget`, from a
+/// seed-rotated start. A pane the budget never reaches, or whose proof
+/// fails, stays `None`: its viewer is unproven, never typed into and
+/// never called dead. This never makes the census incomplete; the
+/// closes census was already decided before these probes run.
+fn probe_viewers<A: ManagedApi + ?Sized>(
+    client: &A,
+    facts: &mut [crate::tabs::PaneFacts],
+    mut probe_order: Vec<usize>,
+    budget: &mut CensusBudget,
+    seed: u64,
+) {
+    if !probe_order.is_empty() {
+        let rotation = (seed as usize) % probe_order.len();
+        probe_order.rotate_left(rotation);
+    }
+    for index in probe_order {
+        if !budget.spend() {
+            return;
+        }
+        let pane_id = facts[index].pane_id.clone();
+        facts[index].idle_shell = client.pane_is_idle_shell(&pane_id).ok();
+    }
 }
 
 /// The registry's own workspace from its `workspace` policy label
@@ -7433,6 +7504,7 @@ fn agent_facts_of(name: &str, status: &Value) -> crate::tabs::AgentFacts {
         lifecycle: status["lifecycle"].as_str().unwrap_or_default().to_owned(),
         headless: status["mode"].as_str() == Some("headless"),
         viewer_is_tail: status["viewer_kind"].as_str() == Some("tail"),
+        viewer_created_at: status["viewer_created_at"].as_f64(),
         live_proven: false,
         workspace_id: status["workspace_id"].as_str().map(str::to_owned),
         terminal_id: status["terminal_id"].as_str().map(str::to_owned),
@@ -7519,9 +7591,11 @@ struct Census {
 /// disagreement with the designated coordinator), its tab listing and
 /// order (read before any probe, #1918), its scoped pane listing (which
 /// must agree with the global one), the probes of its unclaimed panes,
-/// the fate of every record pane no listing holds, and Herdr's report on
-/// each orphan candidate. Every read that fails or disagrees becomes an
-/// incompleteness reason, which closes nothing.
+/// the fate of every record pane no listing holds, Herdr's report on
+/// each orphan candidate, and last the idle-shell probes of its running
+/// headless viewers (#2791). Every read that fails or disagrees becomes
+/// an incompleteness reason, which closes nothing; a viewer probe the
+/// budget never reaches is unproven instead, never incomplete.
 fn gather_census<A: ManagedApi + ?Sized>(
     client: &A,
     manager: &ManagedAgents<'_, A>,
@@ -7682,6 +7756,7 @@ fn gather_census<A: ManagedApi + ?Sized>(
             .enumerate()
             .filter(|(_, fact)| {
                 &fact.workspace_id == own_id
+                    && !recorded_viewer_pane(fact, &agents)
                     && !agents.iter().any(|agent| {
                         crate::tabs::claim_verified(fact, agent)
                             || crate::tabs::viewer_claim_verified(fact, agent)
@@ -7739,6 +7814,19 @@ fn gather_census<A: ManagedApi + ?Sized>(
             Err("pane census budget reached".to_owned())
         };
         tab_reports.insert(tab.clone(), report);
+    }
+    // Running headless viewers last (#2791), inside the same budget:
+    // they can never truncate the closes census above, and a viewer the
+    // budget never reaches stays unproven rather than incomplete.
+    if let Ok(own_id) = &own {
+        let probe_order = viewer_probe_order(&pane_facts, &agents, own_id);
+        probe_viewers(
+            client,
+            &mut pane_facts,
+            probe_order,
+            &mut budget,
+            seams.seed.unwrap_or_else(|| unix_now() as u64),
+        );
     }
     let (own_workspace, own_reason) = match own {
         Ok(id) => (Some(id), None),
@@ -8011,16 +8099,20 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
         });
         order_tabs = drop_gained_orphans(order_tabs, &census_live, fresh_live.as_ref());
     }
-    // Plan as though every grace had elapsed, so the planner names the
-    // closes a pass takes once each idle shell or orphan has stayed
-    // past `bare_shell_grace_seconds`; shaping below turns exactly
-    // those closes into previews.
+    // Plan as though every close grace had elapsed, so the planner
+    // names the closes a pass takes once each idle shell or orphan has
+    // stayed past `bare_shell_grace_seconds`; shaping below turns
+    // exactly those closes into previews. The clock itself is real
+    // (#2791): a just-created viewer keeps its own grace in a dry run.
     let grace = config.bare_shell_grace_seconds as f64;
+    let now = host.now();
     let assumed_since: BTreeMap<String, f64> = census
         .pane_facts
         .iter()
-        .filter(|pane| pane.idle_shell && crate::tabs::claim_of(pane, &census.agents).is_none())
-        .map(|pane| (pane.pane_id.clone(), 0.0))
+        .filter(|pane| {
+            pane.idle_shell == Some(true) && crate::tabs::claim_of(pane, &census.agents).is_none()
+        })
+        .map(|pane| (pane.pane_id.clone(), now - grace))
         .collect();
     // Same assumption for orphan tabs (#1918): previewed as long-seen.
     let live_tabs: std::collections::BTreeSet<&str> = census
@@ -8032,7 +8124,7 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
         .iter()
         .map(|(_, tab)| tab.as_str())
         .filter(|tab| !live_tabs.contains(tab))
-        .map(|tab| (tab.to_owned(), 0.0))
+        .map(|tab| (tab.to_owned(), now - grace))
         .collect();
     let (rows, actions) = crate::tabs::plan(
         &census.pane_facts,
@@ -8040,7 +8132,7 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
         &census.agents,
         &assumed_since,
         &assumed_tab_since,
-        grace,
+        now,
         grace,
         &census.evidence,
     );
@@ -8237,9 +8329,10 @@ fn push_recheck_refusal(
 /// state; a pass that cannot take the lock is skipped, never queued.
 /// Grace clocks recorded under another boot id, or older than
 /// [`TAB_HYGIENE_CLOCK_MAX_AGE`], are dropped before the pass. Viewer
-/// creation is suppressed in these standalone passes until #1973
-/// mu-headlesstab settles viewer ownership; ordering and closes are
-/// unaffected.
+/// healing is watch-only (#2791), so it is suppressed in these
+/// standalone passes: a timer pass leaves a dead viewer unhealed for
+/// `repair`, `restore`, the wrapper or a watch pass. Ordering and
+/// closes are unaffected.
 ///
 /// # Errors
 ///
@@ -8346,6 +8439,203 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
     }))
 }
 
+/// One `headless_viewer` finding carrying its per-agent viewer row
+/// (#2791): `recreated` is healthy, `dead` and `failed` fail (so the
+/// coordinator alert names them, at most hourly per agent, and a
+/// `--once` pass fails on them), and `unproven` is could-not-check —
+/// `ok` null, never a failing finding and never alerted, although a
+/// `--once` pass still exits 1 because not every check passed.
+fn headless_viewer_finding(mut row: Value) -> Value {
+    let name = row["name"].as_str().unwrap_or_default().to_owned();
+    let state = row["state"].as_str().unwrap_or_default().to_owned();
+    let reason = row["reason"].as_str().unwrap_or_default().to_owned();
+    let mut found = if state == "unproven" {
+        unchecked("headless_viewer", &name, reason, Value::Null)
+    } else {
+        finding(
+            "headless_viewer",
+            &name,
+            state == "recreated",
+            format!("{state}: {reason}"),
+            Value::Null,
+        )
+    };
+    found["viewer"] = row.take();
+    found
+}
+
+/// The viewer row of one affected agent (#2791).
+fn headless_viewer_row(name: &str, tab: Option<&str>, state: &str, reason: String) -> Value {
+    json!({"name": name, "state": state, "viewer_tab_id": tab, "reason": reason})
+}
+
+/// Prove (and, when `heal`, recreate) every running headless agent's
+/// recorded viewer from one census (#2791). Only a complete census of
+/// the own workspace reaches the proof, and only an agent whose viewer
+/// panes the census probed, or whose tab is missing: the proof's fresh
+/// Herdr reads never bypass the census budget. A live viewer emits
+/// nothing; an unproven one is could-not-check and untouched; a dead
+/// one is recreated in the census's own workspace, or reported dead on
+/// a report-only pass. No harness process is started or restarted.
+fn census_viewer_findings<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    census: &Census,
+    heal: bool,
+    allow_close: bool,
+    unprocessed: &mut Vec<Value>,
+) -> Vec<Value> {
+    let Some(own) = census.evidence.own_workspace.as_deref() else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for agent in census
+        .agents
+        .iter()
+        .filter(|agent| agent.headless && agent.lifecycle == "running")
+    {
+        let Some(tab) = agent.viewer_tab_id.as_deref() else {
+            continue;
+        };
+        let unproven = |reason: String| {
+            headless_viewer_finding(headless_viewer_row(
+                &agent.name,
+                Some(tab),
+                "unproven",
+                reason,
+            ))
+        };
+        if !census.evidence.incomplete.is_empty() {
+            findings.push(unproven(format!(
+                "census incomplete ({})",
+                census.evidence.incomplete.join("; ")
+            )));
+            continue;
+        }
+        let panes: Vec<&crate::tabs::PaneFacts> = census
+            .pane_facts
+            .iter()
+            .filter(|fact| fact.tab_id == tab)
+            .collect();
+        if panes.iter().any(|fact| fact.workspace_id != own) {
+            findings.push(unproven(format!(
+                "viewer tab {tab} is outside the own workspace"
+            )));
+            continue;
+        }
+        if let Some(fact) = panes.iter().find(|fact| fact.idle_shell.is_none()) {
+            findings.push(unproven(format!(
+                "viewer pane {} was not probed inside the census budget",
+                fact.pane_id
+            )));
+            continue;
+        }
+        let proof = match manager.headless_viewer_proof(&agent.name) {
+            Ok((_, proof)) => proof,
+            Err(error) => {
+                findings.push(unproven(error.to_string()));
+                continue;
+            }
+        };
+        match proof {
+            crate::subagents::HeadlessViewerProof::Live
+            | crate::subagents::HeadlessViewerProof::NoViewer => {}
+            crate::subagents::HeadlessViewerProof::Unproven(reason) => {
+                findings.push(unproven(reason));
+            }
+            crate::subagents::HeadlessViewerProof::Dead(reason) if !heal => {
+                findings.push(headless_viewer_finding(headless_viewer_row(
+                    &agent.name,
+                    Some(tab),
+                    "dead",
+                    reason,
+                )));
+            }
+            crate::subagents::HeadlessViewerProof::Dead(reason) => {
+                let recreated = manager.recreate_headless_viewer_in_workspace(
+                    &agent.name,
+                    allow_close,
+                    Some(own),
+                );
+                match recreated {
+                    Ok((_, crate::subagents::ViewerRecreation::AlreadyLive)) => {}
+                    Ok((now, how))
+                        if !matches!(how, crate::subagents::ViewerRecreation::EnsuredExisting)
+                            || matches!(
+                                manager.headless_viewer_proof(&agent.name),
+                                Ok((_, crate::subagents::HeadlessViewerProof::Live))
+                            ) =>
+                    {
+                        findings.push(headless_viewer_finding(headless_viewer_row(
+                            &agent.name,
+                            Some(&now),
+                            "recreated",
+                            reason,
+                        )));
+                    }
+                    Ok(_) => {
+                        let failed = format!("viewer for {} failed: {reason}", agent.name);
+                        unprocessed.push(unprocessed_workspace(Some(own), "viewers", failed));
+                        findings.push(headless_viewer_finding(headless_viewer_row(
+                            &agent.name,
+                            Some(tab),
+                            "failed",
+                            reason,
+                        )));
+                    }
+                    Err(error) => {
+                        let failed = format!("viewer for {} failed: {error}", agent.name);
+                        unprocessed.push(unprocessed_workspace(Some(own), "viewers", failed));
+                        let mut row = headless_viewer_row(
+                            &agent.name,
+                            Some(tab),
+                            "failed",
+                            error.to_string(),
+                        );
+                        row["dead_reason"] = json!(reason);
+                        findings.push(headless_viewer_finding(row));
+                    }
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// A viewer-only report for a watch pass that may repair nothing
+/// (#2791): `--check-only`, the tab-hygiene duty off, or a pin. It
+/// gathers the ordinary complete census and reports dead and unproven viewers
+/// report-only; it orders, renames, closes and types nothing, and
+/// vouches for no grace clock. A duty-off or pinned dead viewer alerts
+/// through the ordinary hourly dedupe; check-only never alerts.
+fn viewer_report<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    socket: Option<&Path>,
+    seams: &HygieneSeams<'_>,
+) -> Vec<Value> {
+    let manager = match ManagedAgents::new(client, registry) {
+        Ok(manager) => manager,
+        Err(error) => {
+            return vec![unchecked(
+                "hygiene",
+                "registry",
+                error.to_string(),
+                Value::Null,
+            )];
+        }
+    };
+    match gather_census(client, &manager, registry, config, socket, seams) {
+        Ok(census) => census_viewer_findings(&manager, &census, false, false, &mut Vec::new()),
+        Err(error) => vec![unchecked(
+            "hygiene",
+            "census",
+            error.to_string(),
+            Value::Null,
+        )],
+    }
+}
+
 /// One hygiene pass, inside the registry's own workspace only (#2807):
 /// canonical tab order, label sync, closing unclaimed bare shells idle
 /// past the grace period, closing proven orphan tabs, and healing
@@ -8385,14 +8675,20 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     // pass only reports. Read per pass, so a pin written while the
     // watch runs takes effect on the next pass without a restart.
     if let Some(reason) = crate::tab_gardening::pin_reason(registry) {
+        // A pin stops the keeper, not the facts (#2791): a dead viewer
+        // is reported, never healed, on a watch pass.
+        let mut findings = vec![finding(
+            "hygiene",
+            "tab-hygiene.pin",
+            true,
+            format!("pinned off ({reason}); hygiene pass is report-only"),
+            Value::Null,
+        )];
+        if !suppress_viewers {
+            findings.extend(viewer_report(client, registry, config, socket, seams));
+        }
         return HygieneOutcome {
-            findings: vec![finding(
-                "hygiene",
-                "tab-hygiene.pin",
-                true,
-                format!("pinned off ({reason}); hygiene pass is report-only"),
-                Value::Null,
-            )],
+            findings,
             unprocessed_workspaces: vec![unprocessed_workspace(
                 None,
                 "tab_hygiene",
@@ -8571,9 +8867,22 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     let now = host.now();
     let mut seen: std::collections::BTreeSet<String> = Default::default();
     for fact in &census.pane_facts {
-        if fact.idle_shell
+        // No bare-shell clock for a tab a record names (#2791): its
+        // viewer or seat path owns it, and a clock kept from while it
+        // was named must not close it at once if the name goes away.
+        let tab_named = census
+            .agents
+            .iter()
+            .any(|agent| agent.viewer_tab_id.as_deref() == Some(fact.tab_id.as_str()))
+            || census
+                .evidence
+                .seats
+                .iter()
+                .any(|seat| seat.tab_id.as_deref() == Some(fact.tab_id.as_str()));
+        if fact.idle_shell == Some(true)
             && own.as_deref() == Some(fact.workspace_id.as_str())
             && !claimed.contains_key(&fact.pane_id)
+            && !tab_named
         {
             seen.insert(fact.pane_id.clone());
             bare_since.entry(fact.pane_id.clone()).or_insert(now);
@@ -8899,11 +9208,12 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                 agent,
                 workspace_id,
             } => {
-                // Suppressed in standalone passes (#1971 cold review) until
-                // #1973 mu-headlesstab settles viewer ownership. The viewer
-                // path proves and closes a stale viewer itself (#2807): it
-                // may close only inside the own workspace, never through a
-                // snapshotting client.
+                // Viewer healing is watch-only (#2791): a standalone
+                // timer pass gains no new duty, and restore heals viewers
+                // itself after its hygiene pass, so neither acts here.
+                // The viewer path proves and closes a stale viewer itself
+                // (#2807): it may close only inside the own workspace,
+                // never through a snapshotting client.
                 if suppress_viewers {
                     unprocessed.push(unprocessed_workspace(
                         Some(own),
@@ -8912,6 +9222,19 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                             "viewer for {agent} suppressed in a standalone pass (the watch heals it)"
                         ),
                     ));
+                    continue;
+                }
+                // Never heal one agent twice in a pass (#2791): the proof
+                // path below owns a running headless agent that names a
+                // viewer tab, so the planner's action keeps the ensure
+                // path only for an agent that names none (and a
+                // live-proven record the proof does not judge).
+                if agent_facts.iter().any(|facts| {
+                    facts.name == agent
+                        && facts.headless
+                        && facts.lifecycle == "running"
+                        && facts.viewer_tab_id.is_some()
+                }) {
                     continue;
                 }
                 let recorded_inside = agent_facts
@@ -8941,6 +9264,17 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             }
         }
     }
+    // The named-viewer proof path (#2791), watch-only: a standalone
+    // pass suppressed the planner's viewers above and proves none.
+    if !suppress_viewers {
+        findings.extend(census_viewer_findings(
+            &manager,
+            &census,
+            true,
+            closes_allowed,
+            &mut unprocessed,
+        ));
+    }
     HygieneOutcome {
         findings,
         unprocessed_workspaces: unprocessed,
@@ -8956,6 +9290,30 @@ pub fn watch<A: ManagedApi + ?Sized>(
     config: &RestoreConfig,
     options: &WatchOptions,
     socket: Option<&Path>,
+) -> Result<Value> {
+    watch_with(
+        client,
+        registry,
+        host,
+        config,
+        options,
+        socket,
+        &HygieneSeams::production(),
+    )
+}
+
+/// [`watch`] with explicit [`HygieneSeams`] (#2791: a test can spend
+/// the census budget before a viewer probe, which production timing
+/// never makes deterministic).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    host: &dyn Host,
+    config: &RestoreConfig,
+    options: &WatchOptions,
+    socket: Option<&Path>,
+    seams: &HygieneSeams<'_>,
 ) -> Result<Value> {
     // Heartbeat from daemon start (#1914), before any state is read, so a block
     // in startup or in the first pass still shows an advancing heartbeat.
@@ -9036,8 +9394,12 @@ pub fn watch<A: ManagedApi + ?Sized>(
         // recreated layout unreconciled, and anything it cannot
         // process is named in the health file.
         let unprocessed_workspaces = if pass_options.check_only {
+            // The viewer report runs even when no repair may happen
+            // (#2791); check-only itself never alerts, below.
+            findings.extend(viewer_report(client, registry, config, socket, seams));
             vec![unprocessed_workspace(None, "tab_hygiene", "check only")]
         } else if !config.duties.tab_hygiene {
+            findings.extend(viewer_report(client, registry, config, socket, seams));
             vec![unprocessed_workspace(
                 None,
                 "tab_hygiene",
@@ -9062,7 +9424,7 @@ pub fn watch<A: ManagedApi + ?Sized>(
                 &mut closed_bare_shells,
                 socket,
                 false,
-                &HygieneSeams::production(),
+                seams,
             );
             if outcome.observed {
                 clocks_stamp = Some(host.now());
@@ -9518,20 +9880,33 @@ mod tests {
             pane("w1:p1", "w1:t1"), // claimed by a record's pane
             pane("w1:p2", "w1:t2"), // in a record's viewer tab
             pane("w1:p3", "w1:t3"), // unclaimed: probed
+            pane("w1:p4", "w1:t4"), // a running headless viewer
+            pane("w1:p5", "w1:t5"), // a stopped headless viewer
         ]);
-        let agents = vec![crate::tabs::AgentFacts {
+        let mut agents = vec![crate::tabs::AgentFacts {
             name: "agent-a".to_owned(),
             pane_id: Some("w1:p1".to_owned()),
             viewer_tab_id: Some("w1:t2".to_owned()),
             lifecycle: "running".to_owned(),
             headless: false,
             viewer_is_tail: false,
+            viewer_created_at: None,
             cwd: "/work/slot".to_owned(),
             live_proven: false,
             workspace_id: Some("w1".to_owned()),
             terminal_id: None,
         }];
-        let (facts, truncated, unreadable) = census_pane_facts(
+        for (name, tab, lifecycle) in [("head", "w1:t4", "running"), ("gone", "w1:t5", "stopped")] {
+            let mut headless = agents[0].clone();
+            headless.name = name.to_owned();
+            headless.pane_id = None;
+            headless.viewer_tab_id = Some(tab.to_owned());
+            headless.lifecycle = lifecycle.to_owned();
+            headless.headless = true;
+            headless.workspace_id = None;
+            agents.push(headless);
+        }
+        let (mut facts, truncated, unreadable) = census_pane_facts(
             &fake,
             &fake.panes.clone(),
             &BTreeMap::new(),
@@ -9544,7 +9919,7 @@ mod tests {
         assert!(unreadable.is_empty(), "{unreadable:?}");
         assert_eq!(
             fake.pane_info_calls.lock().unwrap().len(),
-            3,
+            5,
             "one pane get per pane"
         );
         assert_eq!(
@@ -9558,12 +9933,40 @@ mod tests {
             "screen read only for the unclaimed pane"
         );
         let unclaimed = facts.iter().find(|fact| fact.pane_id == "w1:p3").unwrap();
-        assert!(unclaimed.idle_shell && !unclaimed.composer_text);
+        assert!(unclaimed.idle_shell == Some(true) && !unclaimed.composer_text);
         for fact in facts.iter().filter(|fact| fact.pane_id != "w1:p3") {
-            assert!(!fact.idle_shell, "claimed panes are never closable here");
+            assert_eq!(fact.idle_shell, None, "unprobed, never closable here");
             assert_eq!(fact.foreground, "muse");
             assert_eq!(fact.cwd, "/work/slot");
         }
+        // Viewers last (#2791): only the running headless viewer is
+        // probed, and it pays no screen read.
+        let order = viewer_probe_order(&facts, &agents, "w1");
+        probe_viewers(
+            &fake,
+            &mut facts,
+            order,
+            &mut CensusBudget::new(CensusLimit::Budget(CENSUS_BUDGET)),
+            0,
+        );
+        assert_eq!(
+            *fake.idle_calls.lock().unwrap(),
+            vec!["w1:p3".to_owned(), "w1:p4".to_owned()],
+            "the stopped viewer and claimed panes are never probed"
+        );
+        assert_eq!(
+            *fake.read_calls.lock().unwrap(),
+            vec!["w1:p3".to_owned()],
+            "a viewer probe reads no screen"
+        );
+        assert_eq!(
+            facts
+                .iter()
+                .find(|fact| fact.pane_id == "w1:p4")
+                .unwrap()
+                .idle_shell,
+            Some(true)
+        );
     }
 
     /// Lets a child parked between fork and exec go on to exec (and exit) when dropped, so a

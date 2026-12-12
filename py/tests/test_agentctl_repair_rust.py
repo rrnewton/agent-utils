@@ -176,3 +176,47 @@ def test_rust_repair_refuses_reused_pid_like_python(tmp_path: Path, monkeypatch:
     finally:
         runner.terminate()
         runner.wait(timeout=10)
+
+
+def test_harness_wrapper_repair_is_rust_only_by_name(tmp_path: Path) -> None:
+    """#2791: one running harness-wrapper record, two editions.
+
+    Rust answers the viewer schema (here `no-viewer`, exit 1, with no
+    Herdr call to make); Python, which has no such record or viewer
+    proof, refuses that record class by name instead of calling its
+    adapter unsupported or demanding a turn runner.
+    """
+    registries = []
+    for label in ("py-copy", "rs-copy"):
+        registry = tmp_path / label
+        directory = registry / "agents" / "worker"
+        directory.mkdir(parents=True)
+        registry.chmod(0o700)
+        (registry / "agents").chmod(0o700)
+        directory.chmod(0o700)
+        record = directory / "agent.json"
+        record.write_text(json.dumps({
+            "name": "worker", "token": "synthetic-fixture", "harness": "muse",
+            "cwd": str(tmp_path), "created_at": 1.0, "schema": 1,
+            "lifecycle": "running", "workspace_id": None, "tab_id": None,
+            "pane_id": None, "arguments": [], "mode": "headless",
+            "adapter": "harness-wrapper", "backend": "none",
+        }))
+        record.chmod(0o600)
+        registries.append(registry)
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    python_result = _run(AU_ROOT / "py" / "bin" / "agentctl", registries[0],
+                         fake_bin, tmp_path / "py3-state", tmp_path / "py3.log")
+    rust_result = _run(rust_agentctl(), registries[1], fake_bin,
+                       tmp_path / "rs3-state", tmp_path / "rs3.log")
+    assert python_result.returncode != 0
+    assert "harness-wrapper record is implemented only by the Rust edition" in python_result.stderr
+    assert "unsupported runtime adapter" not in python_result.stderr
+    assert "turn-runner" not in python_result.stderr
+    assert rust_result.returncode == 1, rust_result.stderr
+    document = json.loads(rust_result.stdout)
+    assert document["name"] == "worker"
+    assert document["state"] == "no-viewer"
+    assert document["viewer_tab_id"] is None
+    assert "records no viewer tab" in document["reason"]

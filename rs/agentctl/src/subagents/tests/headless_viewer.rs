@@ -556,3 +556,143 @@ fn a_viewer_close_needs_every_last_proof() {
     assert!(!closes(None), "no report: refused");
     assert!(closes(Some(one)), "every proof holds: closes");
 }
+
+#[test]
+fn repair_recreates_a_dead_headless_viewer_and_names_every_refusal() {
+    // #2791: repair on a harness-wrapper record answers one schema,
+    // never the turn-runner refusal. A dead viewer is recreated in its
+    // pane with the dead reason kept; live, no-viewer and unproven
+    // touch nothing; paused, non-running and cloud refuse by name.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "console");
+    push_pane(&fixture, "w1:p5", "w1:t5", "w1");
+    pane_blank(&fixture);
+    let row = manager.repair("lead").unwrap();
+    assert_eq!(row["state"], "recreated", "{row}");
+    assert_eq!(row["viewer_tab_id"], "w1:t5", "{row}");
+    assert!(
+        row["reason"].as_str().unwrap().contains("idle shell"),
+        "{row}"
+    );
+    assert_eq!(fixture.client.viewer_commands.lock().unwrap().len(), 1);
+
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    assert_eq!(manager.repair("lead").unwrap()["state"], "no-viewer");
+    record_viewer(&manager, "w1:t5", "console");
+    push_pane(&fixture, "w1:p5", "w1:t5", "w1");
+    pane_busy(&fixture);
+    // Non-idle with no readable foreground: unproven, untouched.
+    let row = manager.repair("lead").unwrap();
+    assert_eq!(row["state"], "unproven", "{row}");
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    plant_foreground(&fixture, "w1:p5", console_argv(&fixture, "lead"));
+    let row = manager.repair("lead").unwrap();
+    assert_eq!(row["state"], "live", "{row}");
+    assert_eq!(row["reason"], Value::Null, "{row}");
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+
+    for (mutate, needle) in [
+        ("paused", "paused for human input"),
+        ("stopped", "rather than running"),
+    ] {
+        let fixture = Fixture::new();
+        let manager = headless_agent(&fixture);
+        record_viewer(&manager, "w1:t5", "console");
+        let mut record = manager.load("lead").unwrap();
+        match mutate {
+            "paused" => record.paused = true,
+            _ => record.lifecycle = "stopped".to_owned(),
+        }
+        manager.save(&record).unwrap();
+        let error = manager.repair("lead").unwrap_err().to_string();
+        assert!(error.contains(needle), "{mutate}: {error}");
+        assert!(!error.contains("turn-runner session"), "{mutate}: {error}");
+        assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    }
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    let mut record = manager.load("worker").unwrap();
+    record.adapter = "agentcloud".to_owned();
+    record.harness = "agentcloud".to_owned();
+    record.foreign_shell_identity = None;
+    record.harness_identity = None;
+    record.anchor_rule = None;
+    record.session_agent = Some("agentcloud".to_owned());
+    record.session_value = None;
+    record.native_session = None;
+    record.launch_spec = None;
+    record.agentcloud = Some(cloud::CloudRecord {
+        unknown: Default::default(),
+        launch: cloud::CloudLaunch::default(),
+        agentterm: "/bin/true".to_owned(),
+        endpoint: Some("wss://example.invalid/ws".to_owned()),
+        create_exit: Some(0),
+        verified: Some(true),
+        create_note: None,
+        terminal_identity: None,
+        halted: false,
+        attached_self: false,
+    });
+    manager.save(&record).unwrap();
+    let error = manager.repair("worker").unwrap_err().to_string();
+    assert!(error.contains("agentcloud session"), "{error}");
+    assert!(error.contains("#2793"), "{error}");
+}
+
+#[test]
+fn the_proof_judges_stale_tails_splits_and_young_viewers() {
+    // #2791: a recorded tail viewer running its follow tail is stale,
+    // a split with any non-idle pane is alive, and a just-created idle
+    // viewer is unproven.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    let (_, proof) = manager.headless_viewer_proof("lead").unwrap();
+    assert!(
+        matches!(proof, HeadlessViewerProof::Dead(ref reason) if reason.contains("stale tail")),
+        "{proof:?}"
+    );
+    // The console itself is the paved view, whatever the record says.
+    plant_foreground(&fixture, "w1:p5", console_argv(&fixture, "lead"));
+    assert_eq!(
+        manager.headless_viewer_proof("lead").unwrap().1,
+        HeadlessViewerProof::Live
+    );
+
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "console");
+    push_pane(&fixture, "w1:p5", "w1:t5", "w1");
+    push_pane(&fixture, "w1:p6", "w1:t5", "w1");
+    pane_blank(&fixture);
+    plant_foreground(
+        &fixture,
+        "w1:p6",
+        vec!["muse".to_owned(), "--resume".to_owned()],
+    );
+    assert_eq!(
+        manager.headless_viewer_proof("lead").unwrap().1,
+        HeadlessViewerProof::Live,
+        "any non-idle split pane keeps the viewer alive"
+    );
+
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "console");
+    let mut record = manager.load("lead").unwrap();
+    record.set_viewer_created_at(Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64(),
+    ));
+    manager.save(&record).unwrap();
+    push_pane(&fixture, "w1:p5", "w1:t5", "w1");
+    pane_blank(&fixture);
+    assert!(matches!(
+        manager.headless_viewer_proof("lead").unwrap().1,
+        HeadlessViewerProof::Unproven(_)
+    ));
+}

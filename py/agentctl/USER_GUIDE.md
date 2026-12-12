@@ -2172,16 +2172,47 @@ boot too: enabling one runner while the other is stopped but still
 systemd-enabled or listed in `restore.json` units disables the other and
 removes its restore listing, so exactly one runner starts at boot.
 
-A `dead-viewer` row names the remedy that recreates the viewer today,
-which depends on how it died. A missing viewer tab, a viewer tab with no
-live pane, and a stale tail viewer are recreated by the keeper's next
-pass, or at once with `agentctl watch --once`. A viewer pane proven to
-be an idle shell is recreated today only by `agentctl restore`, whose
-headless-viewer rows recreate dead viewers; per-agent viewer healing
-for that class lands with #2791 headless-viewer-heal, and the row says
-so. `agentctl repair NAME` is not the viewer remedy: it recreates a
-turn-runner worker's presentation and refuses harness-wrapper headless
-records, the class the viewer proof judges.
+Who keeps each Herdr invariant (#2791
+agentctl-headless-viewer-heal):
+
+- **Tab order, label sync, and closing proven bare shells and orphan
+  tabs:** the registry's tab-hygiene runner, the watch keeper or the
+  timer pair, inside the own workspace and only on positive evidence.
+  A pin makes it report-only.
+- **Headless console viewers:** the watch's hygiene pass, beside the
+  wrapper ensuring its own tab while it runs. Each watch pass proves
+  every running headless agent's recorded viewer from a complete
+  own-workspace census — a listed tab is not a
+  live viewer, a proven non-idle pane is, a stale tail viewer is dead,
+  and a just-created or unprobed viewer is unproven — and recreates a
+  proven-dead one in the recorded tab's own idle pane when that pane is
+  ours and alone, else as a fresh console tab in the own workspace.
+  Each affected agent gets a `headless_viewer` finding carrying its
+  viewer row: `recreated` with the dead reason it healed, `dead` on a
+  report-only pass, or `failed` with the reason, so the coordinator
+  alert names a dead or failed viewer at most hourly per agent. An
+  unproven viewer is could-not-check (`ok` null): never a failing
+  finding and never alerted, although a `--once` pass still exits 1
+  because not every check passed. `--check-only`, a `tab_hygiene` duty
+  off, and a pin all report a dead viewer report-only and type nothing;
+  check-only never alerts, while a duty-off or pinned dead viewer
+  alerts through the ordinary hourly dedupe. `agentctl restore` heals
+  viewers at boot too, and `agentctl repair NAME` recreates one running
+  headless agent's proven-dead viewer at once, printing `live`,
+  `recreated`, `no-viewer`, or `unproven` with the reason. A standalone
+  timer pass gains no viewer duty: in a timer-only registry it leaves a
+  dead viewer unhealed, and `tabs check` names it. No harness
+  process is started or restarted by any of this; the console is a
+  client of the running session.
+- **Cloud `agentterm` viewers:** nobody yet. A cloud record's
+  disconnected viewer pane is neither detected nor reopened, and
+  `repair` refuses a cloud record by name; only the manual viewer
+  command is printed today (#2793
+  agentctl-restore-cloud-agentterm-viewers).
+
+A `dead-viewer` row in `tabs check` names those remedies: one keeper
+pass with `agentctl watch --once`, and, for a recorded viewer,
+`agentctl repair NAME` at once.
 
 Tab hygiene acts only inside the registry's own workspace (#2807): the
 `workspace` label of the project's `.agentctl/profiles.json`, resolved to

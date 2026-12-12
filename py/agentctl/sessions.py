@@ -434,9 +434,35 @@ class Sessions(ManagedAgents):
             self._save(record)
             return {"name": name, "token": record.token, "paused": paused}
 
+    def _refuse_rust_only_repair(self, name: str) -> None:
+        """Name the Rust-only record class before the loader refuses it (#2791).
+
+        This edition has no harness-wrapper record, viewer proof, or ensure
+        path, so its loader calls that adapter unsupported. A repair of one
+        is a named Rust-only refusal instead. Anything unreadable falls
+        through to the ordinary load, which reports it in its own words.
+        """
+        try:
+            path = self._directory(self._resolve_alias(name)) / "agent.json"
+            value = agent._read_queue_json(str(path), "agent record", require_private=True)
+        except Exception:
+            return
+        if not isinstance(value, dict):
+            return
+        adapter = value.get("adapter")
+        if adapter is None and isinstance(value.get("launch"), dict):
+            adapter = value["launch"].get("adapter")
+        if adapter == "harness-wrapper":
+            raise AgentDeliveryError(
+                "repair of a headless harness-wrapper record is implemented only by the "
+                "Rust edition of agentctl; run it with the Rust agentctl "
+                "(for example DAGRUN_ENGINE=rust)")
+
     def runtime_operation(self, name: str, action: str, **options: object) -> dict[str, object]:
         """Run a headless capability under the same canonical lifecycle lock."""
         with self._lock(name):
+            if action == "repair":
+                self._refuse_rust_only_repair(name)
             record = self._load(name)
             if record.adapter != "turn-runner":
                 raise AgentDeliveryError(f"{action} requires a persistent turn-runner session")

@@ -194,7 +194,7 @@ enum Commands {
     Services(Services),
     /// Check and repair, every interval: the Herdr server (start herdr_unit), each configured unit (reset-failed and start), each configured timer (restart it when its schedule is broken; never start a timer an operator stopped — reported once as stopped by operator — unless its entry sets repair_stopped; start its service when it still never fires; report, never repair, a service that failed on its last run), slot images (wrkslots image status, on the first pass and every tenth), this boot's restore, and the coordinator's harness. A unit or timer that systemctl could not check, even after one retry 5 seconds later, is a warning: never repaired and never alerted on. Writes health.json and tells the coordinator, at most hourly per problem, about anything it could not repair
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused. restore.json gives\nwatch its coordinator and units, and is read once per boot by restore, which ignores watch.json.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties and unprocessed_workspaces: tab hygiene runs every pass\nwhether this boot's restore completed, refused its lanes, or never ran, and each part it\ncould not process (tab_order, closes, label_sync, viewers, promotion, or the whole tab_hygiene pass) is named\nthere with its workspace and reason. With --once, exit 0 when every check passed and 1 otherwise.\nWithout it the watch runs until stopped."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused. restore.json gives\nwatch its coordinator and units, and is read once per boot by restore, which ignores watch.json.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties and unprocessed_workspaces: tab hygiene runs every pass\nwhether this boot's restore completed, refused its lanes, or never ran, and each part it\ncould not process (tab_order, closes, label_sync, viewers, promotion, or the whole tab_hygiene pass) is named\nthere with its workspace and reason. Tab hygiene also proves every running headless agent's\nrecorded console viewer from a complete own-workspace census and recreates a proven-dead\none, with a headless_viewer finding per affected agent (recreated, dead, or failed, carrying\nthe viewer row); --check-only, a tab_hygiene duty off, and a pin report it report-only and\ntype nothing. A viewer the census budget never probed is could-not-check (ok null): never a\nfailing finding and never alerted. With --once, exit 0 when every check passed and 1 otherwise,\nso an unproven viewer still exits 1. Without it the watch runs until stopped."
     )]
     Watch(Watch),
     /// List this registry's Herdr tabs, run one tab-hygiene pass, or turn tab gardening on, off, and check it: `tabs enable` installs and starts the keeper (the watch daemon, or the timer pair with --timer) after a dry run, `tabs disable --reason TEXT` records the opt-out pin, and `tabs check` proves the tab invariants read-only
@@ -451,8 +451,10 @@ enum Commands {
     /// Reset an idle headless turn-runner worker's conversation context
     #[command(after_help = "Example: agentctl reset worker")]
     Reset(Named),
-    /// Recreate the terminal presentation of a live headless runner
-    #[command(after_help = "Example: agentctl repair worker")]
+    /// Recreate a live headless runner's terminal presentation: a turn-runner worker's window, or a running harness-wrapper record's proven-dead console viewer
+    #[command(
+        after_help = "Examples:\n  agentctl repair worker\n  agentctl repair coordinator\n\nFor a turn-runner record, repair recreates the worker's terminal presentation as before.\nFor a running headless harness-wrapper record it proves the recorded viewer tab and prints\n{name, state, viewer_tab_id, reason}: live (untouched), recreated (the console typed into\nthe recorded tab's own idle pane when that pane is ours and alone, else a fresh console tab\nin the recorded workspace; reason is the dead reason it healed), no-viewer, or unproven\n(untouched, with the proof's reason). No-viewer and unproven exit 1. A paused or\nnon-running headless record and a cloud record refuse by name; cloud agentterm viewers are\nnot recreated here. No harness or cloud session is started or restarted: the console is a\nclient of the running session."
+    )]
     Repair(Named),
     /// Re-enable automation input; queued messages still require drain or send
     #[command(after_help = "Example: agentctl resume reviewer && agentctl drain reviewer")]
@@ -7073,6 +7075,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         hostname: from_environment.hostname,
     });
     let mut send_waiting: Option<(Value, String)> = None;
+    // A printed refusal document (`repair` with no viewer, or an
+    // unproven one, #2791) still exits nonzero.
+    let mut refused = false;
     let mut result = match command {
         Commands::KillPid(value) => {
             match crate::kill_pid::run_kill_pid(
@@ -8544,7 +8549,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             result
         }
         Commands::Reset(value) => manager.reset(&value.name)?,
-        Commands::Repair(value) => manager.repair(&value.name)?,
+        Commands::Repair(value) => {
+            let result = manager.repair(&value.name)?;
+            refused = matches!(result["state"].as_str(), Some("no-viewer" | "unproven"));
+            result
+        }
         Commands::Progress(value) => {
             let result = manager.progress(
                 &value.name,
@@ -8609,7 +8618,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         rows.iter()
             .any(|row| row.get("record_error").and_then(Value::as_bool) == Some(true))
     });
-    Ok(i32::from(incomplete))
+    Ok(i32::from(incomplete || refused))
 }
 
 /// The warning `send` prints when its prompt is waiting in the harness's own queue behind a

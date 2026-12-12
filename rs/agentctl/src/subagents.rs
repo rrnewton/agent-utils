@@ -61,14 +61,13 @@ pub(crate) use cloud::{
     validate_create_arguments as validate_cloud_create_arguments, CLOUD_DRIVERS,
 };
 pub use cloud::{CloudLaunch, CloudTools};
-#[cfg(test)]
-pub(crate) use control::HeadlessViewerProof;
 pub(crate) use control::{
     acknowledge_team_notice, agent_teams_state_dir, controller_of, declared_team_for_registry,
     designated_coordinator_name, registry_tree_view, restore_agent_names, team_declaration_flags,
     team_undeliverable_notices, tree_order,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
+pub(crate) use control::{HeadlessViewerProof, ViewerRecreation};
 pub use headless::{
     headless_refusal, HeadlessApprovals, HeadlessStart, TakeoverOptions, TurnoverOptions,
 };
@@ -15103,7 +15102,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// fields the record already carries.
     pub fn census_record(&self, agent_name: &str) -> Result<Value> {
         let record = self.load(agent_name)?;
-        self.record_row(&record)
+        let mut row = self.record_row(&record)?;
+        // Census-only (#2791): the viewer's creation time, so a dry run
+        // protects a just-created viewer exactly as a real pass does.
+        // No status surface gains a field.
+        if let Some(at) = record.viewer_created_at() {
+            row[control::VIEWER_CREATED] = json!(at);
+        }
+        Ok(row)
     }
 
     /// [`Self::status`], optionally with full launch argument values (#1937).
@@ -19112,13 +19118,45 @@ its drain would also type, so it was not queued",
         Ok(json!({"name": agent_name, "token": record.token, "paused": paused}))
     }
 
-    /// Recreate one live headless turn-runner worker's presentation,
-    /// under the same lifecycle lock as `reset`.
+    /// Recreate one live headless presentation (#2791): a running
+    /// `harness-wrapper` record's proven-dead console viewer, branched
+    /// before any lifecycle lock because recreation takes that lock
+    /// itself, or a turn-runner worker's presentation under the same
+    /// lifecycle lock as `reset`. A paused or non-running headless
+    /// record and a cloud record refuse by name; no harness or cloud
+    /// session is started or restarted.
     pub fn repair(&self, agent_name: &str) -> Result<Value> {
+        let named = self.load(agent_name)?;
+        if named.is_cloud() {
+            return Err(fail(format!(
+                "agent {agent_name:?} is an agentcloud session; repair does not \
+                 recreate cloud agentterm viewers (#2793 \
+                 agentctl-restore-cloud-agentterm-viewers)"
+            )));
+        }
+        if named.is_headless() {
+            if named.paused {
+                return Err(fail(format!(
+                    "agent {agent_name:?} is paused for human input; resume it before \
+                     repair recreates its headless viewer"
+                )));
+            }
+            if named.lifecycle != "running" {
+                return Err(fail(format!(
+                    "agent {agent_name:?} is {} rather than running; repair recreates \
+                     a headless viewer only for a running record",
+                    named.lifecycle
+                )));
+            }
+            return self.repair_headless_viewer(&named.name);
+        }
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
         if record.adapter != "turn-runner" {
-            return Err(fail("repair requires a persistent turn-runner session"));
+            return Err(fail(
+                "repair requires a persistent turn-runner session or a running \
+                 headless harness-wrapper record",
+            ));
         }
         if record.paused {
             return Err(fail(format!(

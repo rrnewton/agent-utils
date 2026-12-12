@@ -40,7 +40,7 @@ pub(crate) const VIEWER_KIND: &str = "viewer_kind";
 /// young is never judged blank, because its console may still be starting.
 pub(crate) const VIEWER_CREATED: &str = "viewer_created_at";
 /// Grace for a just-created viewer tab before it may be judged blank (#1973).
-pub(crate) const VIEWER_GRACE_SECONDS: f64 = 60.0;
+pub(crate) const VIEWER_GRACE_SECONDS: f64 = crate::tabs::VIEWER_GRACE_SECONDS;
 /// A one-line description of what the agent is for (#1342 agent-purpose-line):
 /// display-only metadata recorded at start. Unlike `goal` it is never sent to
 /// the harness as an instruction.
@@ -3297,12 +3297,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Prove the recorded viewer tab of a headless agent is live (#2214
-    /// agentctl-restore-headless-viewer-tab), without touching anything:
-    /// the tab exists and its pane provably runs `agentctl console NAME` or
-    /// `agentctl tail NAME --follow` for this registry. An idle shell, a
-    /// missing tab, or a viewer of a different agent is `Dead`; a state
-    /// nothing can prove (unreadable foreground, a just-created viewer
-    /// still starting) is `Unproven`, never a reason to touch the tab.
+    /// agentctl-restore-headless-viewer-tab, #2791), without touching
+    /// anything: the tab exists and a pane in it provably runs
+    /// `agentctl console NAME` or `agentctl tail NAME --follow` for this
+    /// registry, or a split in it holds a proven non-idle pane. A
+    /// recorded tail viewer with any non-idle pane is stale, never live
+    /// (the console is the paved view), unless a pane provably runs the
+    /// console itself. An idle shell, a missing tab, or a sole pane
+    /// running something else is `Dead`; a state nothing can prove
+    /// (unreadable foreground, a just-created viewer still starting) is
+    /// `Unproven`, never a reason to touch the tab.
     pub(crate) fn headless_viewer_proof(
         &self,
         agent_name: &str,
@@ -3312,63 +3316,104 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Ok((None, HeadlessViewerProof::NoViewer));
         };
         let panes = self.client.panes()?;
-        let Some(pane) = panes.iter().find(|pane| pane.tab_id == tab) else {
+        let tab_panes: Vec<&crate::client::Pane> =
+            panes.iter().filter(|pane| pane.tab_id == tab).collect();
+        if tab_panes.is_empty() {
             return Ok((
                 Some(tab.clone()),
                 HeadlessViewerProof::Dead(format!("recorded viewer tab {tab} does not exist")),
             ));
-        };
-        let young = record.viewer_created_at().is_some_and(|at| {
+        }
+        let young = crate::tabs::viewer_is_young(
+            record.viewer_created_at(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .is_ok_and(|now| now.as_secs_f64() - at < VIEWER_GRACE_SECONDS)
-        });
-        match self.client.pane_foreground_argv(&pane.pane_id) {
-            Ok(argv)
-                if argv
-                    .iter()
-                    .any(|argv| argv_is_viewer_for(argv, agent_name, &self.registry)) =>
-            {
-                Ok((Some(tab), HeadlessViewerProof::Live))
-            }
-            Ok(argv) if !argv.is_empty() => Ok((
-                Some(tab.clone()),
-                HeadlessViewerProof::Dead(format!(
-                    "viewer tab {tab} does not run agentctl console {agent_name} or \
-                     agentctl tail {agent_name} --follow for this registry"
-                )),
-            )),
-            Ok(_) => match self.client.pane_is_idle_shell(&pane.pane_id) {
-                Ok(true) if young => Ok((
-                    Some(tab.clone()),
-                    HeadlessViewerProof::Unproven(format!(
-                        "viewer tab {tab} was just created and is still starting"
-                    )),
-                )),
-                Ok(true) => Ok((
-                    Some(tab.clone()),
-                    HeadlessViewerProof::Dead(format!("viewer tab {tab} holds an idle shell")),
-                )),
-                Ok(false) => Ok((
-                    Some(tab.clone()),
-                    HeadlessViewerProof::Unproven(format!(
-                        "viewer tab {tab} has no readable foreground process"
-                    )),
-                )),
-                Err(error) => Ok((
-                    Some(tab.clone()),
-                    HeadlessViewerProof::Unproven(format!(
-                        "viewer tab {tab} cannot be proved: {error}"
-                    )),
-                )),
-            },
-            Err(error) => Ok((
-                Some(tab.clone()),
-                HeadlessViewerProof::Unproven(format!(
-                    "viewer tab {tab} cannot be proved: {error}"
-                )),
-            )),
+                .map(|now| now.as_secs_f64())
+                .unwrap_or_default(),
+        );
+        enum PaneState {
+            Console,
+            Tail,
+            Foreign,
+            Idle,
+            NonIdle,
+            Unproven(String),
         }
+        let states: Vec<PaneState> = tab_panes
+            .iter()
+            .map(
+                |pane| match self.client.pane_foreground_argv(&pane.pane_id) {
+                    Ok(argv)
+                        if argv
+                            .iter()
+                            .any(|argv| argv_is_console_for(argv, agent_name, &self.registry)) =>
+                    {
+                        PaneState::Console
+                    }
+                    Ok(argv)
+                        if argv.iter().any(|argv| {
+                            argv_is_follow_tail_for(argv, agent_name, &self.registry)
+                        }) =>
+                    {
+                        PaneState::Tail
+                    }
+                    Ok(argv) if !argv.is_empty() => PaneState::Foreign,
+                    Ok(_) => match self.client.pane_is_idle_shell(&pane.pane_id) {
+                        Ok(true) => PaneState::Idle,
+                        Ok(false) => PaneState::NonIdle,
+                        Err(error) => PaneState::Unproven(format!(
+                            "viewer tab {tab} cannot be proved: {error}"
+                        )),
+                    },
+                    Err(error) => {
+                        PaneState::Unproven(format!("viewer tab {tab} cannot be proved: {error}"))
+                    }
+                },
+            )
+            .collect();
+        let console = states
+            .iter()
+            .any(|state| matches!(state, PaneState::Console));
+        let tail = states.iter().any(|state| matches!(state, PaneState::Tail));
+        let foreign = states
+            .iter()
+            .any(|state| matches!(state, PaneState::Foreign));
+        let non_idle = states
+            .iter()
+            .any(|state| matches!(state, PaneState::NonIdle));
+        let unproven = states.iter().find_map(|state| match state {
+            PaneState::Unproven(reason) => Some(reason.clone()),
+            _ => None,
+        });
+        let proof = if console {
+            HeadlessViewerProof::Live
+        } else if record.viewer_kind().as_deref() == Some("tail") && (tail || foreign || non_idle) {
+            HeadlessViewerProof::Dead(format!(
+                "viewer tab {tab} is a stale tail viewer (console is the paved view)"
+            ))
+        } else if tail || (tab_panes.len() > 1 && (foreign || non_idle)) {
+            HeadlessViewerProof::Live
+        } else if let Some(reason) = unproven {
+            HeadlessViewerProof::Unproven(reason)
+        } else if states.iter().all(|state| matches!(state, PaneState::Idle)) {
+            if young {
+                HeadlessViewerProof::Unproven(format!(
+                    "viewer tab {tab} was just created and is still starting"
+                ))
+            } else {
+                HeadlessViewerProof::Dead(format!("viewer tab {tab} holds an idle shell"))
+            }
+        } else if foreign {
+            HeadlessViewerProof::Dead(format!(
+                "viewer tab {tab} does not run agentctl console {agent_name} or \
+                 agentctl tail {agent_name} --follow for this registry"
+            ))
+        } else {
+            HeadlessViewerProof::Unproven(format!(
+                "viewer tab {tab} has no readable foreground process"
+            ))
+        };
+        Ok((Some(tab), proof))
     }
 
     /// Recreate a headless agent's dead viewer (#2214), through the same
@@ -3384,6 +3429,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         allow_close: bool,
+    ) -> Result<(String, ViewerRecreation)> {
+        self.recreate_headless_viewer_in_workspace(agent_name, allow_close, None)
+    }
+
+    /// [`Self::recreate_headless_viewer`], creating a fresh tab only in
+    /// `workspace` when one is named (#2791: the watch passes the own
+    /// workspace its census proved, never a workspace resolved afresh;
+    /// `repair` and restore name none and keep the recorded workspace).
+    /// An in-place recreation likewise stays inside a named workspace.
+    pub(crate) fn recreate_headless_viewer_in_workspace(
+        &self,
+        agent_name: &str,
+        allow_close: bool,
+        workspace: Option<&str>,
     ) -> Result<(String, ViewerRecreation)> {
         let (recorded, proof) = self.headless_viewer_proof(agent_name)?;
         match proof {
@@ -3409,6 +3468,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // Never type into a pane another record names (#2807 S15).
                 if ours
                     && tab_panes.len() == 1
+                    && workspace.is_none_or(|own| tab_panes[0].workspace_id == own)
                     && self.no_other_record_names(agent_name, &tab, &tab_panes[0].pane_id)
                 {
                     let pane = tab_panes[0];
@@ -3435,8 +3495,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         return Ok((tab, ViewerRecreation::InRecordedTab));
                     }
                 }
-                let ensured =
-                    self.ensure_headless_console_tab_with_close(agent_name, allow_close)?;
+                let ensured = match workspace {
+                    Some(own) => {
+                        self.ensure_headless_viewer_with_close(agent_name, own, allow_close)?
+                    }
+                    None => self.ensure_headless_console_tab_with_close(agent_name, allow_close)?,
+                };
                 let how = if ensured == tab {
                     ViewerRecreation::EnsuredExisting
                 } else {
@@ -3445,6 +3509,64 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Ok((ensured, how))
             }
         }
+    }
+
+    /// `agentctl repair NAME` for a running headless record (#2791):
+    /// prove its recorded viewer and recreate a proven-dead one in the
+    /// recorded workspace. One schema for every answer,
+    /// `{name, state, viewer_tab_id, reason}`: `live` (untouched),
+    /// `recreated` (with the dead reason it healed), `no-viewer`, or
+    /// `unproven` (untouched, with the proof's reason). No harness
+    /// process is started or restarted. The caller branches here before
+    /// any lifecycle lock, because recreation takes that lock itself.
+    pub(crate) fn repair_headless_viewer(&self, agent_name: &str) -> Result<Value> {
+        let recorded = self.load(agent_name)?.viewer_tab();
+        let (tab, proof) = match self.headless_viewer_proof(agent_name) {
+            Ok(found) => found,
+            Err(error) => {
+                return Ok(json!({
+                    "name": agent_name, "state": "unproven",
+                    "viewer_tab_id": recorded, "reason": error.to_string(),
+                }));
+            }
+        };
+        Ok(match proof {
+            HeadlessViewerProof::Live => json!({
+                "name": agent_name, "state": "live",
+                "viewer_tab_id": tab, "reason": Value::Null,
+            }),
+            HeadlessViewerProof::NoViewer => json!({
+                "name": agent_name, "state": "no-viewer", "viewer_tab_id": Value::Null,
+                "reason": format!("agent {agent_name:?} records no viewer tab to recreate"),
+            }),
+            HeadlessViewerProof::Unproven(reason) => json!({
+                "name": agent_name, "state": "unproven",
+                "viewer_tab_id": tab, "reason": reason,
+            }),
+            HeadlessViewerProof::Dead(reason) => {
+                let (now, how) = self.recreate_headless_viewer(agent_name, true)?;
+                if matches!(how, ViewerRecreation::AlreadyLive) {
+                    json!({
+                        "name": agent_name, "state": "live",
+                        "viewer_tab_id": now, "reason": Value::Null,
+                    })
+                } else if matches!(how, ViewerRecreation::EnsuredExisting)
+                    && !matches!(
+                        self.headless_viewer_proof(agent_name),
+                        Ok((_, HeadlessViewerProof::Live))
+                    )
+                {
+                    return Err(fail(format!(
+                        "viewer for {agent_name} was not recreated: {reason}"
+                    )));
+                } else {
+                    json!({
+                        "name": agent_name, "state": "recreated",
+                        "viewer_tab_id": now, "reason": reason,
+                    })
+                }
+            }
+        })
     }
 
     /// One `headless_viewers` report row for restore (#2214): prove the

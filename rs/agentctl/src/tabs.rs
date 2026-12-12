@@ -7,7 +7,7 @@
 //! fakes prove the safety cases without a terminal: a pass never acts outside
 //! the own workspace, never closes anything while its census is incomplete,
 //! never closes a pane with a foreground process other than its shell
-//! (`idle_shell` false), never closes a pane whose composer holds unsent text
+//! (`idle_shell` not proven true), never closes a pane whose composer holds unsent text
 //! (an unreadable screen counts as holding text), never closes a pane a
 //! registry record points to, and closes an orphan tab only on positive proof
 //! ([`orphan_proof`]). The close-time re-checks ([`recheck_close_pane`],
@@ -18,6 +18,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use crate::idle::Measurement;
+
+/// Grace for a just-created viewer tab before it may be judged blank
+/// (#1973): its console may still be starting.
+pub const VIEWER_GRACE_SECONDS: f64 = 60.0;
+
+/// Whether a viewer created at `created_at` is still inside its grace
+/// at `now` (#2791: a dry run protects it exactly as a real pass does).
+/// A creation time in the future is young too: a clock step never makes
+/// a new viewer judgeable.
+#[must_use]
+pub fn viewer_is_young(created_at: Option<f64>, now: f64) -> bool {
+    created_at.is_some_and(|at| now - at < VIEWER_GRACE_SECONDS)
+}
 
 /// Observed facts about one live pane.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,8 +43,11 @@ pub struct PaneFacts {
     pub workspace_id: String,
     /// The tab's current label, when known.
     pub label: Option<String>,
-    /// Kernel proof the pane's only foreground process is its shell.
-    pub idle_shell: bool,
+    /// Kernel proof the pane's only foreground process is its shell:
+    /// `Some(true)` proven idle, `Some(false)` proven non-idle, `None`
+    /// unprobed or unprovable (#2791). Only `Some(true)` is dead or
+    /// closable evidence; `None` is never either.
+    pub idle_shell: Option<bool>,
     /// The composer holds unsent text; unknown counts as true (fail-closed).
     pub composer_text: bool,
     /// Foreground process display name, for listings.
@@ -59,6 +75,10 @@ pub struct AgentFacts {
     /// only an explicit tail viewer is stale. An older record with no kind
     /// is left untouched until a deliberate turnover.
     pub viewer_is_tail: bool,
+    /// When its recorded viewer tab was created, in unix seconds, when
+    /// recorded (#2791: a just-created viewer is never judged blank,
+    /// in a dry run either).
+    pub viewer_created_at: Option<f64>,
     /// Its recorded working directory.
     pub cwd: String,
     /// The pinned process is proven live as the pane's foreground process.
@@ -1339,7 +1359,9 @@ pub fn plan(
         } else if owner.is_none() {
             // Unclaimed: a duplicate only with name+cwd corroboration.
             let duplicate = duplicate_of(pane, agents).is_some();
-            if !pane.idle_shell {
+            if pane.idle_shell.is_none() {
+                verdict = "keep (unprobed)".to_owned();
+            } else if pane.idle_shell != Some(true) {
                 verdict = "keep (foreground process)".to_owned();
             } else if pane.composer_text {
                 verdict = "keep (composer text)".to_owned();
@@ -1441,14 +1463,28 @@ pub fn plan(
         // closed or pane-dead viewer, or a stale tail viewer, heals as a
         // console in the own workspace. Replacing a stale viewer is the
         // viewer path's to prove and close (#2807), never a direct close.
-        let viewer_alive = agent
+        // A listed tab is not a live viewer (#2791): the recorded tab
+        // counts as alive only while a pane in it is proven non-idle, so
+        // any non-idle pane of a split keeps it, a tab whose panes are
+        // all proven idle shells is dead, and an unprobed pane proves
+        // neither. A just-created viewer is never judged blank.
+        let viewer_panes: Vec<&PaneFacts> = agent
             .viewer_tab_id
             .as_deref()
-            .is_some_and(|tab| live_tabs.contains(tab));
+            .map(|tab| panes.iter().filter(|pane| pane.tab_id == tab).collect())
+            .unwrap_or_default();
+        let viewer_alive = viewer_panes
+            .iter()
+            .any(|pane| pane.idle_shell == Some(false));
+        let viewer_dead = viewer_panes.is_empty()
+            || (!viewer_is_young(agent.viewer_created_at, now)
+                && viewer_panes
+                    .iter()
+                    .all(|pane| pane.idle_shell == Some(true)));
         let stale_tail = viewer_alive && agent.viewer_is_tail;
         if agent.headless
             && (agent.lifecycle == "running" || agent.live_proven)
-            && (stale_tail || !viewer_alive)
+            && (stale_tail || viewer_dead)
         {
             // Not while the census is incomplete (#2807 S3).
             if let Some(workspace) = own.filter(|_| complete) {
@@ -1527,7 +1563,7 @@ pub fn tab_idle_owners(rows: &[Value], claims: &[IdleClaim]) -> Vec<Option<Strin
                         tab_id: tab.to_owned(),
                         workspace_id: workspace.to_owned(),
                         label: None,
-                        idle_shell: false,
+                        idle_shell: None,
                         composer_text: false,
                         foreground: row["foreground"].as_str().unwrap_or_default().to_owned(),
                         cwd: String::new(),
@@ -1582,7 +1618,7 @@ mod tests {
             tab_id: tab.into(),
             workspace_id: ws.into(),
             label: Some(label.into()),
-            idle_shell: idle,
+            idle_shell: Some(idle),
             composer_text: composer,
             foreground: if idle { "bash".into() } else { "muse".into() },
             cwd: "/work/slot".into(),
@@ -1597,6 +1633,7 @@ mod tests {
             lifecycle: "running".into(),
             headless: false,
             viewer_is_tail: false,
+            viewer_created_at: None,
             cwd: "/work/slot".into(),
             live_proven: pane.is_some(),
             workspace_id: Some("w1".into()),
@@ -2070,6 +2107,51 @@ mod tests {
             &Evidence::complete("w1"),
         );
         assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn a_viewer_is_alive_only_on_a_proven_non_idle_pane() {
+        // #2791: a listed viewer tab holding only an idle shell yields a
+        // viewer-creation action, a non-idle pane (one pane of a split
+        // included) keeps it alive, an unprobed pane proves neither, and
+        // a just-created viewer is not judged blank in a dry run either.
+        let mut headless = agent("coord", None);
+        headless.headless = true;
+        headless.viewer_tab_id = Some("w1:t5".into());
+        let order = vec![("w1".to_owned(), "w1:t5".to_owned())];
+        let creates = |panes: &[PaneFacts], agent: &AgentFacts, now: f64| {
+            plan(
+                panes,
+                &order,
+                std::slice::from_ref(agent),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                now,
+                600.0,
+                &Evidence::complete("w1"),
+            )
+            .1
+            .iter()
+            .any(|action| matches!(action, TabAction::CreateViewer { .. }))
+        };
+        let idle = pane("w1:p5", "w1:t5", "w1", "coord", true, false);
+        let busy = pane("w1:p5", "w1:t5", "w1", "coord", false, false);
+        assert!(creates(std::slice::from_ref(&idle), &headless, 10_000.0));
+        assert!(!creates(&[busy], &headless, 10_000.0));
+        // A split: any proven non-idle pane keeps the viewer alive.
+        let mut split = idle.clone();
+        split.pane_id = "w1:p6".into();
+        split.idle_shell = Some(false);
+        assert!(!creates(&[idle.clone(), split], &headless, 10_000.0));
+        // Unprobed is neither dead nor alive: nothing is created.
+        let mut unprobed = idle.clone();
+        unprobed.idle_shell = None;
+        assert!(!creates(&[unprobed], &headless, 10_000.0));
+        // Young, then past grace: the creation time decides.
+        let mut young = headless.clone();
+        young.viewer_created_at = Some(10_000.0 - 30.0);
+        assert!(!creates(std::slice::from_ref(&idle), &young, 10_000.0));
+        assert!(creates(&[idle], &young, 10_000.0 + 60.0));
     }
 
     #[test]
@@ -2818,8 +2900,8 @@ mod tests {
             .iter()
             .filter(|r| r.tab_id == "w1:t5" || r.tab_id == "w1:t6")
             .all(|r| r.verdict == "keep (a record names this tab)"));
-        // The headless viewer pane is live, so no viewer is created; with
-        // the viewer gone and the census incomplete, still none.
+        // With the viewer gone and the census incomplete, no viewer is
+        // created either.
         let mut incomplete = Evidence::complete("w1");
         incomplete
             .incomplete

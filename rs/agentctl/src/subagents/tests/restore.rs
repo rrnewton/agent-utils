@@ -7597,7 +7597,10 @@ fn viewer_and_promotion_parts_are_named_when_they_cannot_run() {
     );
     assert!(
         health["findings"].as_array().unwrap().iter().any(|row| {
-            row["check"] == "hygiene" && row["subject"] == "lead" && row["ok"] == false
+            row["check"] == "headless_viewer"
+                && row["subject"] == "lead"
+                && row["ok"] == false
+                && row["viewer"]["state"] == "failed"
         }),
         "{health}"
     );
@@ -7632,6 +7635,375 @@ fn viewer_and_promotion_parts_are_named_when_they_cannot_run() {
         }),
         "{applied}"
     );
+}
+
+/// `lead` running headless in the own workspace, its recorded console
+/// viewer tab `tab-v` fallen back to one idle shell `pv` (#2791).
+fn dead_viewer_world() -> (Fixture, ScriptedHost, RestoreConfig) {
+    let fixture = two_lanes();
+    headless_lead(&fixture, "tab-v", "console");
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: "pv".to_owned(),
+        tab_id: "tab-v".to_owned(),
+        workspace_id: "workspace".to_owned(),
+    });
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert("tab-v".to_owned(), "lead".to_owned());
+    fixture.client.custom_alive.store(false, Ordering::Relaxed);
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(true, Ordering::Relaxed);
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    (fixture, host, config)
+}
+
+fn viewer_watch_options(fixture: &Fixture, check_only: bool) -> WatchOptions {
+    WatchOptions {
+        interval: Duration::from_secs(60),
+        once: true,
+        check_only,
+        wrkslots: None,
+        state_dir: Some(fixture.root.join("watch")),
+        queue_stale: Duration::from_secs(600),
+    }
+}
+
+fn viewer_findings(health: &Value) -> Vec<Value> {
+    health["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["check"] == "headless_viewer")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_watch_pass_recreates_a_dead_headless_viewer_in_its_pane() {
+    // #2791 agentctl-headless-viewer-heal: the recorded viewer tab
+    // exists but its pane is a bare shell. One watch pass types exactly
+    // one console command into that same pane, reports `recreated`
+    // with the dead reason, closes no tab, and keeps the recorded tab.
+    let (fixture, host, config) = dead_viewer_world();
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+    )
+    .unwrap();
+    let findings = viewer_findings(&health);
+    assert_eq!(findings.len(), 1, "{health}");
+    assert_eq!(findings[0]["subject"], "lead", "{health}");
+    assert_eq!(findings[0]["ok"], true, "{health}");
+    assert_eq!(findings[0]["viewer"]["state"], "recreated", "{health}");
+    assert_eq!(findings[0]["viewer"]["viewer_tab_id"], "tab-v", "{health}");
+    assert!(
+        findings[0]["viewer"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("idle shell"),
+        "{health}"
+    );
+    let commands = fixture.client.viewer_commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0].0, "pv");
+    assert!(commands[0].1.contains(" console lead"), "{commands:?}");
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture
+            .manager()
+            .load("lead")
+            .unwrap()
+            .viewer_tab()
+            .as_deref(),
+        Some("tab-v")
+    );
+}
+
+#[test]
+fn report_only_watch_passes_report_a_dead_viewer_and_type_nothing() {
+    // #2791: --check-only, the tab-hygiene duty off, and a pin all
+    // report a dead viewer report-only. Check-only never alerts; a
+    // duty-off dead viewer reaches the ordinary alert path (here the
+    // coordinator cannot hear, rather than nothing being due).
+    for case in ["check-only", "duty-off", "pinned"] {
+        let (fixture, host, mut config) = dead_viewer_world();
+        if case == "duty-off" {
+            config.duties.tab_hygiene = false;
+        }
+        if case == "pinned" {
+            fs::write(fixture.root.join(".agentctl/tab-hygiene.pin"), "manual\n").unwrap();
+        }
+        let health = crate::restore::watch(
+            &fixture.client,
+            &fixture.root.join(".agentctl"),
+            &host,
+            &config,
+            &viewer_watch_options(&fixture, case == "check-only"),
+            None,
+        )
+        .unwrap();
+        let findings = viewer_findings(&health);
+        assert_eq!(findings.len(), 1, "{case}: {health}");
+        assert_eq!(findings[0]["ok"], false, "{case}: {health}");
+        assert_eq!(findings[0]["viewer"]["state"], "dead", "{case}: {health}");
+        assert!(
+            fixture.client.viewer_commands.lock().unwrap().is_empty(),
+            "{case}: a report-only pass typed a console"
+        );
+        assert!(
+            fixture.client.closed_tabs.lock().unwrap().is_empty(),
+            "{case}"
+        );
+        if case == "check-only" {
+            assert_eq!(health["notice"]["reason"], "check only", "{health}");
+        }
+        if case == "duty-off" {
+            assert!(
+                health["notice"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("coordinator cannot hear"),
+                "the dead viewer was due an alert: {health}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_viewer_the_census_budget_never_probed_stays_unproven() {
+    // #2791: no census probe at all, so the viewer is could-not-check:
+    // no typed command and no failing headless_viewer finding. It is
+    // not a green pass either: `ok` is null, so a `--once` pass exits
+    // 1 because not every check passed.
+    let (fixture, host, config) = dead_viewer_world();
+    let health = crate::restore::watch_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+        &seams(0, &no_hook),
+    )
+    .unwrap();
+    let findings = viewer_findings(&health);
+    assert_eq!(findings.len(), 1, "{health}");
+    assert_eq!(findings[0]["ok"], Value::Null, "{health}");
+    assert_eq!(findings[0]["warning"], "could-not-check", "{health}");
+    assert_eq!(findings[0]["viewer"]["state"], "unproven", "{health}");
+    assert!(
+        findings[0]["viewer"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("census budget"),
+        "{health}"
+    );
+    assert!(findings.iter().all(|row| row["ok"] != false), "{health}");
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    assert_eq!(health["ok"], false, "{health}");
+}
+
+#[test]
+fn a_live_console_viewer_produces_no_finding_and_a_stale_tail_heals() {
+    // #2791: a pane provably running the agent's console is left
+    // exactly as found; a recorded tail viewer is stale, never live,
+    // so moving named viewers to the proof path loses no planner case.
+    let (fixture, host, config) = dead_viewer_world();
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.foreground_argv.lock().unwrap().insert(
+        "pv".to_owned(),
+        vec![vec![
+            "agentctl".to_owned(),
+            "--registry".to_owned(),
+            fixture.root.join(".agentctl").display().to_string(),
+            "console".to_owned(),
+            "lead".to_owned(),
+        ]],
+    );
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+    )
+    .unwrap();
+    assert!(viewer_findings(&health).is_empty(), "{health}");
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+
+    let (fixture, host, config) = dead_viewer_world();
+    fixture
+        .manager()
+        .set_viewer_tab_kind("lead", Some("tab-v".to_owned()), Some("tail"))
+        .unwrap();
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture
+        .client
+        .tail_panes
+        .lock()
+        .unwrap()
+        .insert("pv".to_owned());
+    fixture.client.tab_infos.lock().unwrap().insert(
+        "tab-v".to_owned(),
+        crate::client::TabInfo {
+            workspace_id: Some("workspace".to_owned()),
+            pane_count: Some(1),
+            agent_status: None,
+        },
+    );
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+    )
+    .unwrap();
+    let findings = viewer_findings(&health);
+    assert_eq!(findings.len(), 1, "{health}");
+    assert_eq!(findings[0]["viewer"]["state"], "recreated", "{health}");
+    assert!(
+        findings[0]["viewer"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("stale tail"),
+        "{health}"
+    );
+    assert_eq!(fixture.client.viewer_commands.lock().unwrap().len(), 1);
+    assert_ne!(
+        fixture
+            .manager()
+            .load("lead")
+            .unwrap()
+            .viewer_tab()
+            .as_deref(),
+        Some("tab-v")
+    );
+}
+
+#[test]
+fn standalone_passes_leave_viewers_unhealed_and_the_planner_keeps_the_unnamed() {
+    // #2791: healing is watch-only, so a timer pass names the
+    // suppression and types nothing; on a watch pass the planner's
+    // ensure path still creates a viewer for an agent naming none.
+    let (fixture, host, config) = dead_viewer_world();
+    let applied = crate::restore::tabs_apply_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &config,
+        &host,
+        None,
+        &seams(100, &no_hook),
+    )
+    .unwrap();
+    assert!(
+        fixture.client.viewer_commands.lock().unwrap().is_empty(),
+        "{applied}"
+    );
+    assert!(
+        reason_contains(
+            &unprocessed_rows(&applied, "viewers"),
+            "suppressed in a standalone pass"
+        ),
+        "{applied}"
+    );
+
+    let fixture = two_lanes();
+    headless_lead(&fixture, "tab-v", "console");
+    fixture.manager().set_viewer_tab("lead", None).unwrap();
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+    )
+    .unwrap();
+    assert!(viewer_findings(&health).is_empty(), "{health}");
+    assert_eq!(
+        fixture.client.viewer_commands.lock().unwrap().len(),
+        1,
+        "{health}"
+    );
+    assert!(fixture
+        .manager()
+        .load("lead")
+        .unwrap()
+        .viewer_tab()
+        .is_some());
+}
+
+#[test]
+fn a_young_viewer_keeps_its_grace_in_a_dry_run_and_an_incomplete_census_proves_none() {
+    // #2791: the dry run carries the viewer's creation time and a real
+    // clock, so a just-created idle viewer proposes no creation; and
+    // only a complete census reaches the proof.
+    let (fixture, host, config) = dead_viewer_world();
+    let mut record = fixture.manager().load("lead").unwrap();
+    record.set_viewer_created_at(Some(host.now.get() - 30.0));
+    fixture.manager().save(&record).unwrap();
+    let dry = crate::restore::tabs_dry_run_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &config,
+        &host,
+        None,
+        &seams(100, &no_hook),
+    )
+    .unwrap();
+    assert!(
+        !dry.proposed
+            .iter()
+            .any(|action| matches!(action, crate::tabs::TabAction::CreateViewer { .. })),
+        "{:?}",
+        dry.proposed
+    );
+
+    let (fixture, host, config) = dead_viewer_world();
+    for index in 0..3 {
+        fixture.client.panes.lock().unwrap().push(Pane {
+            pane_id: format!("stray-{index}"),
+            tab_id: format!("tab-stray-{index}"),
+            workspace_id: "workspace".to_owned(),
+        });
+    }
+    let health = crate::restore::watch_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &viewer_watch_options(&fixture, false),
+        None,
+        &seams(1, &no_hook),
+    )
+    .unwrap();
+    let findings = viewer_findings(&health);
+    assert_eq!(findings.len(), 1, "{health}");
+    assert_eq!(findings[0]["viewer"]["state"], "unproven", "{health}");
+    assert!(
+        findings[0]["viewer"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("census incomplete"),
+        "{health}"
+    );
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
 }
 
 #[test]

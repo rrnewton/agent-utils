@@ -38,3 +38,5 @@ A running headless agent's recorded viewer tab fell back to a bare shell: the ta
 # Notes
 
 Related: #2214 (restore proves and recreates headless viewers), #1973 (the headless start path ensures the console tab), #1971 (scheduled tab hygiene), #1879 (console is the paved view). Cloud `agentterm -s` viewer panes for cloud records are the follow-up #2793; today only a manual viewer command is printed for them.
+
+Settled while implementing: healing is watch-only among hygiene passes, so a timer-only registry's dead viewer stays unhealed by its timer pass until `repair`, `restore`, the wrapper, or a watch pass; a pin reports a dead viewer without healing it; a duty-off dead viewer alerts through the ordinary hourly dedupe and check-only never alerts; an unproven viewer is never a failing finding or an alert, although a `--once` pass still exits 1 because not every check passed; and Python refuses the harness-wrapper repair class by name as Rust-only.

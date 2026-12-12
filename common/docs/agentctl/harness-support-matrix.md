@@ -666,7 +666,12 @@ the adapters registered in `rs/agentctl/src/headless/adapter.rs` — Claude
 Code over stream-json (#565 headless-coordinator) and Muse over `muse
 serve` (MSP over stdio; `muse exec --json` per turn is the explicit
 fallback transport), both under the same wrapper, so queue, event log,
-`tail`, `console`, and approvals behave the same way. Codex headless:
+`tail`, `console`, and approvals behave the same way. Console-viewer
+healing (#2791 agentctl-headless-viewer-heal) is likewise
+harness-neutral terminal mechanics for the headless record class: the
+Rust watch proves and recreates a running record's dead viewer and
+Rust `repair` does one at once, while the Python edition refuses that
+record class by name; it changes no per-harness cell. Codex headless:
 none in this edition, and `start`, `restore` and `turnover` refuse it up
 front naming this row (#1879). The Python edition's headless workers are
 a different mechanism; see

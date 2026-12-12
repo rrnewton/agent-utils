@@ -1053,23 +1053,10 @@ enum ViewerState {
     Unprobed(String),
 }
 
-/// What recreates a dead viewer today (#2878 M4): a keeper pass
-/// creates a missing or stale viewer, while an idle-shell viewer is
-/// recreated only by restore's headless-viewer rows until per-agent
-/// viewer healing lands (#2791). `agentctl repair` is never the
-/// remedy here: it refuses harness-wrapper headless records, the
-/// class this proof judges.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ViewerHeal {
-    KeeperPass,
-    RestoreOnly,
-}
-
 struct ViewerFact {
     agent: String,
     tab: Option<String>,
     state: ViewerState,
-    heal: ViewerHeal,
 }
 
 struct CoordinatorFact {
@@ -1296,16 +1283,14 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
                     viewer.agent,
                     viewer.tab.as_deref().unwrap_or("none")
                 ),
-                Some(match viewer.heal {
-                    ViewerHeal::KeeperPass => {
-                        "recreate the viewer with one keeper pass: agentctl watch --once".to_owned()
-                    }
-                    ViewerHeal::RestoreOnly => {
-                        "recreate the viewer with agentctl restore (its headless-viewer rows \
-                         recreate dead viewers today); per-agent viewer healing lands with \
-                         #2791 headless-viewer-heal"
-                            .to_owned()
-                    }
+                Some(if viewer.tab.is_some() {
+                    format!(
+                        "recreate the viewer with one keeper pass: agentctl watch --once, \
+                         or at once with agentctl repair {}",
+                        viewer.agent
+                    )
+                } else {
+                    "recreate the viewer with one keeper pass: agentctl watch --once".to_owned()
                 }),
             )),
             ViewerState::Unprobed(reason) => unproven.push(CheckRow::new(
@@ -1490,7 +1475,9 @@ pub(crate) fn recheck_proposed_closes(dry: &DryRunFacts) -> std::result::Result<
                         Some(pane.tab_id.clone()),
                         pane.terminal_id.clone(),
                     )),
-                    idle_shell: Ok(pane.idle_shell),
+                    idle_shell: pane
+                        .idle_shell
+                        .ok_or_else(|| "pane was not probed".to_owned()),
                     composer_text: Ok(pane.composer_text),
                 };
                 crate::tabs::recheck_close_pane(pane, own, &fresh)
@@ -1567,12 +1554,7 @@ fn merged_clocks(
 /// a viewer is dead when its tab is gone, holds no pane, holds only a
 /// proven idle shell, or is a stale tail viewer; a pane that cannot
 /// be probed is unprobed, never typed into and never called dead.
-fn viewer_facts<A: ManagedApi + ?Sized>(
-    client: &A,
-    dry: &DryRunFacts,
-    own: &str,
-    complete: bool,
-) -> Vec<ViewerFact> {
+fn viewer_facts(dry: &DryRunFacts, own: &str, complete: bool, now: f64) -> Vec<ViewerFact> {
     let mut viewers = Vec::new();
     for agent in dry
         .agents
@@ -1584,7 +1566,6 @@ fn viewer_facts<A: ManagedApi + ?Sized>(
                 agent: agent.name.clone(),
                 tab: None,
                 state: ViewerState::Dead("no recorded viewer tab".to_owned()),
-                heal: ViewerHeal::KeeperPass,
             });
             continue;
         };
@@ -1607,7 +1588,6 @@ fn viewer_facts<A: ManagedApi + ?Sized>(
                 } else {
                     ViewerState::Unprobed(format!("{reason} (census incomplete)"))
                 },
-                heal: ViewerHeal::KeeperPass,
             });
             continue;
         }
@@ -1616,51 +1596,39 @@ fn viewer_facts<A: ManagedApi + ?Sized>(
                 agent: agent.name.clone(),
                 tab: Some(tab),
                 state: ViewerState::Unprobed("viewer tab is outside the own workspace".to_owned()),
-                heal: ViewerHeal::KeeperPass,
             });
             continue;
         }
-        let mut alive = false;
-        let mut unprobed: Option<String> = None;
-        for fact in &panes {
+        // The census facts alone (#2791): no fresh probe here may
+        // bypass the census budget that left a viewer unprobed.
+        let alive = panes.iter().any(|fact| fact.idle_shell == Some(false));
+        let unprobed = panes.iter().find_map(|fact| {
             if dry.unreadable_panes.contains(&fact.pane_id) {
-                unprobed = Some(format!("viewer pane {} could not be read", fact.pane_id));
-                continue;
+                Some(format!("viewer pane {} could not be read", fact.pane_id))
+            } else if fact.idle_shell.is_none() {
+                Some(format!(
+                    "viewer pane {} was not probed inside the census budget",
+                    fact.pane_id
+                ))
+            } else {
+                None
             }
-            match client.pane_is_idle_shell(&fact.pane_id) {
-                Ok(false) => alive = true,
-                Ok(true) => {}
-                Err(error) => {
-                    unprobed = Some(format!(
-                        "viewer pane {} idle-shell proof failed: {error}",
-                        fact.pane_id
-                    ));
-                }
-            }
-        }
-        let (state, heal) = if alive && agent.viewer_is_tail {
-            (
-                ViewerState::Dead("viewer is a stale tail viewer".to_owned()),
-                ViewerHeal::KeeperPass,
-            )
+        });
+        let state = if alive && agent.viewer_is_tail {
+            ViewerState::Dead("viewer is a stale tail viewer".to_owned())
         } else if alive {
-            (ViewerState::Alive, ViewerHeal::KeeperPass)
+            ViewerState::Alive
         } else if let Some(reason) = unprobed {
-            (ViewerState::Unprobed(reason), ViewerHeal::KeeperPass)
+            ViewerState::Unprobed(reason)
+        } else if crate::tabs::viewer_is_young(agent.viewer_created_at, now) {
+            ViewerState::Unprobed("viewer was just created and is still starting".to_owned())
         } else {
-            // An idle-shell viewer tab still holds a pane, so the
-            // planner sees the viewer as present and no keeper pass
-            // recreates it today (#2878 M4).
-            (
-                ViewerState::Dead("viewer pane is a proven idle shell".to_owned()),
-                ViewerHeal::RestoreOnly,
-            )
+            ViewerState::Dead("viewer pane is a proven idle shell".to_owned())
         };
         viewers.push(ViewerFact {
             agent: agent.name.clone(),
             tab: Some(tab),
             state,
-            heal,
         });
     }
     viewers
@@ -1855,7 +1823,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         }
     }
     let viewers = match dry.own_workspace.as_deref() {
-        Some(own) => viewer_facts(client, &dry, own, complete),
+        Some(own) => viewer_facts(&dry, own, complete, facts.now),
         None => Vec::new(),
     };
     check_report(&CheckFacts {
@@ -3438,7 +3406,6 @@ mod tests {
             agent: "head".to_owned(),
             tab: Some("w1:t5".to_owned()),
             state: ViewerState::Dead("viewer pane is a proven idle shell".to_owned()),
-            heal: ViewerHeal::RestoreOnly,
         });
         let (violations, _, _, exit) = evaluate_check(&stray);
         assert_eq!(exit, 1);
@@ -3454,18 +3421,19 @@ mod tests {
             "{}",
             violations[0].evidence
         );
-        // An idle-shell viewer's fix names restore and #2791, never
-        // `agentctl repair` (#2878 M4).
+        // A named dead viewer's fix names one keeper pass and the
+        // per-agent repair (#2791).
         let viewer_fix = violations[2].fix.as_deref().unwrap();
-        assert!(viewer_fix.contains("agentctl restore"), "{viewer_fix}");
-        assert!(viewer_fix.contains("#2791"), "{viewer_fix}");
-        assert!(!viewer_fix.contains("repair"), "{viewer_fix}");
-        // A missing viewer's fix names one keeper pass.
-        stray.viewers[0].heal = ViewerHeal::KeeperPass;
-        stray.viewers[0].state = ViewerState::Dead("viewer tab no longer exists".to_owned());
+        assert!(viewer_fix.contains("agentctl watch --once"), "{viewer_fix}");
+        assert!(viewer_fix.contains("agentctl repair head"), "{viewer_fix}");
+        // No recorded viewer: only a keeper pass creates one, because
+        // repair refuses a record naming no viewer.
+        stray.viewers[0].tab = None;
+        stray.viewers[0].state = ViewerState::Dead("no recorded viewer tab".to_owned());
         let (violations, _, _, _) = evaluate_check(&stray);
         let viewer_fix = violations[2].fix.as_deref().unwrap();
         assert!(viewer_fix.contains("agentctl watch --once"), "{viewer_fix}");
+        assert!(!viewer_fix.contains("repair"), "{viewer_fix}");
         // Dead daemon.
         let mut dead = check_facts();
         dead.verdict = runner_verdict(&facts(), Path::new("/reg"));
@@ -3574,7 +3542,6 @@ mod tests {
             agent: "head".to_owned(),
             tab: Some("w1:t5".to_owned()),
             state: ViewerState::Unprobed("proof failed".to_owned()),
-            heal: ViewerHeal::KeeperPass,
         });
         let (_, _, unproven, exit) = evaluate_check(&unprobed);
         assert_eq!(exit, 2);
@@ -3588,7 +3555,7 @@ mod tests {
             tab_id: tab.to_owned(),
             workspace_id: "w1".to_owned(),
             label: Some("shell".to_owned()),
-            idle_shell: idle,
+            idle_shell: Some(idle),
             composer_text: false,
             foreground: "bash".to_owned(),
             cwd: "/work/slot".to_owned(),
@@ -3632,6 +3599,7 @@ mod tests {
             lifecycle: "running".to_owned(),
             headless: false,
             viewer_is_tail: false,
+            viewer_created_at: None,
             cwd: "/work/slot".to_owned(),
             live_proven: true,
             workspace_id: Some("w1".to_owned()),
@@ -4029,7 +3997,7 @@ mod tests {
             tab_id: "w1:t9".to_owned(),
             workspace_id: "w1".to_owned(),
             label: Some("shell".to_owned()),
-            idle_shell: true,
+            idle_shell: Some(true),
             composer_text: false,
             foreground: "bash".to_owned(),
             cwd: "/work/slot".to_owned(),
@@ -4042,6 +4010,7 @@ mod tests {
             lifecycle: "running".to_owned(),
             headless: false,
             viewer_is_tail: false,
+            viewer_created_at: None,
             cwd: "/work/slot".to_owned(),
             live_proven: true,
             workspace_id: Some("w1".to_owned()),
@@ -4637,10 +4606,10 @@ mod tests {
     #[test]
     fn dead_viewer_remedies_recreate_the_fixture_record_class() {
         // The dead-viewer row judges harness-wrapper headless
-        // records, which `agentctl repair` refuses (#2878 M4). The
-        // remedies the row names must accept that class: restore's
-        // headless-viewer row recreates an idle-shell viewer, and
-        // one keeper pass creates a missing one.
+        // records (#2878 M4, #2791). The remedies the row names must
+        // accept that class: `agentctl repair` recreates an
+        // idle-shell viewer, and one keeper pass creates a missing
+        // one.
         let (root, registry, mut client) = clean_fixture("viewer-heal");
         write_agent(
             &registry,
@@ -4685,15 +4654,12 @@ mod tests {
             .find(|row| row["name"] == "dead-viewer")
             .expect("dead-viewer row");
         let fix = viewer["fix"].as_str().unwrap();
-        assert!(fix.contains("agentctl restore"), "{fix}");
-        assert!(fix.contains("#2791"), "{fix}");
-        assert!(!fix.contains("repair"), "{fix}");
-        // The named remedy accepts the fixture: restore's viewer
-        // row recreates the idle-shell viewer in place.
+        assert!(fix.contains("agentctl watch --once"), "{fix}");
+        assert!(fix.contains("agentctl repair head"), "{fix}");
+        // The named remedy accepts the fixture: repair recreates
+        // the idle-shell viewer in place.
         let manager = crate::subagents::ManagedAgents::new(&client, &registry).unwrap();
-        let row = manager
-            .restore_headless_viewer_with_close("head", false, true)
-            .expect("viewer row");
+        let row = manager.repair("head").expect("viewer row");
         assert_eq!(row["state"], "recreated", "{row}");
         // Recreation types the console into the idle pane in place,
         // or replaces the tab through the ensure path; either is the
