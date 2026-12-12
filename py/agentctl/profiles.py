@@ -197,6 +197,8 @@ class LaunchProfile:
     #: MCP config a Claude launch is pinned to (#2558); parsed here so a
     #: shared profiles file loads in both editions.
     strict_mcp_config: str | None = None
+    #: Whether control edges are recorded (#2996); None keeps the default.
+    record_edges: bool | None = None
 
     def public(self) -> dict[str, object]:
         """Return discovery metadata without argument or environment values."""
@@ -763,7 +765,7 @@ def _profile(name: str, raw: object) -> LaunchProfile:
     return LaunchProfile(
         name, harness, mode, model, effort, argv, tuple(environment), agentcloud,
         required, hooks_trust, tuple(masked or ()), tuple(unset or ()), bool(no_mcp) or bool(lean),
-        bool(lean), strict_mcp,
+        bool(lean), strict_mcp, raw.get("record_edges"),
     )
 
 

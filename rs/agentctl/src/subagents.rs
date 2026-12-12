@@ -7798,6 +7798,8 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     alias_used: Mutex<Option<AliasRecord>>,
     /// Transcripts read for idle measurement (#2990), reused while unchanged.
     idle_transcripts: crate::harness::transcript::Cache,
+    /// An explicit start manager and the warning creation produced (#2996).
+    start_edges: Mutex<control::StartEdges>,
     #[cfg(test)]
     revive_wrkslots_executable: Option<PathBuf>,
     /// The registry launch environment as a test pretends it, instead of `profiles.json`.
@@ -7901,6 +7903,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             alias_noted: AtomicBool::new(false),
             alias_used: Mutex::new(None),
             idle_transcripts: crate::harness::transcript::Cache::default(),
+            start_edges: Mutex::new(control::StartEdges::default()),
             #[cfg(test)]
             revive_wrkslots_executable: None,
             #[cfg(test)]

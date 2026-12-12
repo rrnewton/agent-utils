@@ -142,6 +142,41 @@ pub(crate) struct Edge {
     pub(crate) unknown: crate::forward_compat::KeptKeys,
 }
 
+/// An explicit start manager and the warning creation produced (#2996).
+#[derive(Clone, Debug, Default)]
+pub(super) struct StartEdges {
+    explicit: Option<Edge>,
+    warning: Option<String>,
+}
+
+/// Why a start's management needs saying (#2996): detected ancestry and
+/// an explicit `managed_by` disagree, an explicit manager has no
+/// ancestry proof behind the start, or no edge could be proved at all.
+pub(super) fn start_edge_warning(
+    agent: &str,
+    ancestry: Option<&Edge>,
+    explicit: Option<&Edge>,
+) -> Option<String> {
+    match (ancestry, explicit) {
+        (Some(ancestry), Some(explicit)) if ancestry.token != explicit.token => Some(format!(
+            "managed_by records {:?} (--managed-by), but process ancestry proves the caller \
+             is {:?}; created_by records {:?}",
+            explicit.agent, ancestry.agent, ancestry.agent
+        )),
+        (None, Some(explicit)) => Some(format!(
+            "managed_by records {:?} (--managed-by); process ancestry proves no calling \
+             agent, so created_by is unrecorded",
+            explicit.agent
+        )),
+        (None, None) => Some(format!(
+            "no managed_by edge could be proved from process ancestry for {agent:?}; it \
+             answers to the designated coordinator unless a manager is recorded with \
+             --managed-by NAME or `agentctl manage {agent} --by NAME`"
+        )),
+        _ => None,
+    }
+}
+
 /// The registry's coordinator designation, `REGISTRY/coordinator.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Designation {
@@ -1637,15 +1672,65 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             })
     }
 
+    /// Name an explicit manager for the next start on this manager
+    /// (#2996, `start --managed-by`): the `manage --by` rules — a
+    /// registered agent of this registry, never the new agent itself,
+    /// recorded with proof `assigned`. A new record's fresh token can
+    /// close no cycle. An unauthenticated environment name is never
+    /// consulted, here or in [`Self::creation_edges`].
+    pub fn set_start_managed_by(&self, agent: &str, manager: Option<&str>) -> Result<()> {
+        let explicit = match manager {
+            Some(manager) => {
+                let record = self.load(manager)?;
+                if record.name == agent {
+                    return Err(fail(format!("agent {agent:?} cannot manage itself")));
+                }
+                Some(Edge {
+                    unknown: Default::default(),
+                    agent: record.name,
+                    registry: self.registry_text(),
+                    token: record.token,
+                    proof: PROOF_ASSIGNED.to_owned(),
+                })
+            }
+            None => None,
+        };
+        let mut start = self.start_edges.lock().expect("start edges lock poisoned");
+        start.explicit = explicit;
+        start.warning = None;
+        Ok(())
+    }
+
+    /// The warning the last creation produced, taken once (#2996).
+    pub fn take_start_edge_warning(&self) -> Option<String> {
+        self.start_edges
+            .lock()
+            .expect("start edges lock poisoned")
+            .warning
+            .take()
+    }
+
     /// The edges a new record gets from its creator, unless `record_edges` is off.
+    /// `created_by` is ancestry alone; an explicit manager wins
+    /// `managed_by`. A disagreement, or no provable edge, is kept as
+    /// the start warning instead of silently losing a lieutenant.
     pub(super) fn creation_edges(&self, record: &mut AgentRecord, record_edges: bool) {
-        if !record_edges {
+        let explicit = self
+            .start_edges
+            .lock()
+            .expect("start edges lock poisoned")
+            .explicit
+            .clone();
+        if !record_edges && explicit.is_none() {
             return;
         }
-        if let Some(edge) = self.caller_edge() {
-            record.set_edge(CREATED_BY, Some(&edge));
-            record.set_edge(MANAGED_BY, Some(&edge));
-        }
+        let ancestry = self.caller_edge();
+        record.set_edge(CREATED_BY, ancestry.as_ref());
+        record.set_edge(MANAGED_BY, explicit.as_ref().or(ancestry.as_ref()));
+        self.start_edges
+            .lock()
+            .expect("start edges lock poisoned")
+            .warning = start_edge_warning(&record.name, ancestry.as_ref(), explicit.as_ref());
     }
 
     fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {

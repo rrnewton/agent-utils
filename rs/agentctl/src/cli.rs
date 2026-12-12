@@ -2279,8 +2279,11 @@ struct Start {
     #[arg(long, value_name = "NAME", requires = "project_box")]
     box_name: Option<String>,
     /// Record no created_by or managed_by edge naming the calling agent (default: record them when the caller is a registered agent of this registry; a profile's "record_edges": false does the same)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "managed_by")]
     no_edges: bool,
+    /// Record this registered agent as managed_by, with proof assigned, as `agentctl manage NAME --by MANAGER` would; created_by still records only a caller proved by process ancestry, and the result warns (managed_by_warning) when ancestry disagrees or proves no caller. An unauthenticated environment name is never proof. Conflicts with --no-edges, and wins over a profile's "record_edges": false (default: the ancestry-proved caller, when one can be proved)
+    #[arg(long, value_name = "MANAGER")]
+    managed_by: Option<String>,
     /// Record the agent as pinned, a persistent lane (default: the profile's "pinned", else unpinned) (#917 chat-bang-commands)
     #[arg(long)]
     pinned: bool,
@@ -7115,7 +7118,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     eprintln!("agentctl: warning: {label}: {warning}");
                 }
             }
-            if mode == "headless" {
+            // #2996: an explicit manager is validated before anything
+            // starts, and wins over a profile's record_edges: false.
+            if value.managed_by.is_some() {
+                record_edges = true;
+            }
+            manager.set_start_managed_by(&value.agent.name, value.managed_by.as_deref())?;
+            let mut started = if mode == "headless" {
                 // #1879 E: refuse up front, naming the matrix row, before any
                 // record, unit or tab change.
                 if let Some(refusal) = crate::subagents::headless_refusal(&harness) {
@@ -7263,7 +7272,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 };
                 manager.bring_coordinator_tab_forward(&value.agent.name, tab_socket);
                 started
+            };
+            if let Some(warning) = manager.take_start_edge_warning() {
+                eprintln!("agentctl: warning: {warning}");
+                started["managed_by_warning"] = json!(warning);
             }
+            started
         }
         Commands::Adopt(value) => {
             let mut result = manager.adopt(
@@ -9781,6 +9795,15 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["agentctl", "idle", "--limit", "0"]).is_err());
         assert!(Cli::try_parse_from(["agentctl", "idle", "--limit", "1001"]).is_err());
+        assert!(Cli::try_parse_from([
+            "agentctl",
+            "start",
+            "w",
+            "--managed-by",
+            "lead",
+            "--no-edges",
+        ])
+        .is_err());
         let mut command = Cli::command();
         let help = command
             .find_subcommand_mut("idle")

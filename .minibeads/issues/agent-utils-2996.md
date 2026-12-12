@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-start-managed-by: explicit start manager and ancestry mismatch warning'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
@@ -17,3 +17,6 @@ Allow `start --managed-by` under the existing manage rules, warn when detected c
 
 - Fake-clock or synthetic tests prove the behavior and exceptions.
 - Help, user guide, and harness matrix update in the same commit.
+
+Rust `start --managed-by`; Python start keeps ancestry-only edges and
+no explicit manager, documented rather than silently diverging on proof.

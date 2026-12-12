@@ -1617,6 +1617,10 @@ def test_profile_resume_cli_preserves_policy_and_boxes_the_selected_native_launc
         ""
         if harness != "muse"
         else f"agentctl: warning: worker: this launch {blocking_question_warning('muse', ())}\n"
+    ) + (
+        'agentctl: warning: no managed_by edge could be proved from process ancestry '
+        'for "worker"; it answers to the designated coordinator unless a manager is '
+        'recorded with --managed-by NAME or `agentctl manage worker --by NAME`\n'
     )
     assert result["lifecycle"] == "running" and captured.err == expected_err
 
@@ -1782,6 +1786,10 @@ def test_profile_resume_raw_only_selectors_remain_allowed_without_structured_res
         ""
         if harness != "muse"
         else f"agentctl: warning: worker: this launch {blocking_question_warning('muse', ())}\n"
+    ) + (
+        'agentctl: warning: no managed_by edge could be proved from process ancestry '
+        'for "worker"; it answers to the designated coordinator unless a manager is '
+        'recorded with --managed-by NAME or `agentctl manage worker --by NAME`\n'
     )
     launched = fake.launched[0][3]
     assert captured.err == expected_err and any(

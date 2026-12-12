@@ -1472,3 +1472,65 @@ fn manages_follows_managed_by_edges_at_any_depth() {
     assert!(!manager.manages("coordinator", "coordinator"));
     assert!(!manager.manages("coordinator", "nobody"));
 }
+
+#[test]
+fn start_managed_by_is_explicit_and_ancestry_disagreement_warns() {
+    // #2996: --managed-by records the lieutenant with proof assigned,
+    // created_by keeps the ancestry-proved caller, and the mismatch
+    // is said. No environment name is ever proof.
+    let fixture = Fixture::new();
+    register(&fixture, "caller", 77);
+    let lieutenant = register(&fixture, "lieutenant", 88);
+    let mut manager = fixture.manager();
+    manager.caller_ancestry = called_from(&[77]);
+    manager
+        .set_start_managed_by("worker", Some("lieutenant"))
+        .unwrap();
+    manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let document = record(&fixture, "worker");
+    assert_eq!(document["created_by"]["agent"], "caller");
+    assert_eq!(document["created_by"]["proof"], "harness-ancestry");
+    assert_eq!(document["managed_by"]["agent"], "lieutenant");
+    assert_eq!(document["managed_by"]["token"], lieutenant);
+    assert_eq!(document["managed_by"]["proof"], "assigned");
+    let warning = manager.take_start_edge_warning().expect("mismatch warns");
+    assert!(
+        warning.contains("lieutenant") && warning.contains("caller"),
+        "{warning}"
+    );
+    assert!(manager.take_start_edge_warning().is_none());
+    assert!(manager
+        .set_start_managed_by("next", Some("missing"))
+        .is_err());
+    assert!(manager
+        .set_start_managed_by("lieutenant", Some("lieutenant"))
+        .is_err());
+
+    // No proved caller and no explicit manager warns too, instead of
+    // silently losing the edge; --no-edges stays quiet.
+    let human = Fixture::new();
+    let manager = human.manager();
+    manager
+        .start(
+            "worker",
+            &human.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(record(&human, "worker").get("managed_by").is_none());
+    assert!(manager
+        .take_start_edge_warning()
+        .is_some_and(|warning| warning.contains("--managed-by")),);
+}

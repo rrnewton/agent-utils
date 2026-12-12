@@ -2113,6 +2113,11 @@ threshold, 4 hours, and 12 hours; over 24 hours is a red alert. Standing
 is the explicit idle-no-verdict exception. Pinned alone is not an
 exception, and child-done or API-error episodes still escalate.
 
+`agentctl start --managed-by MANAGER` (#2996, Rust) records a registered
+manager with proof `assigned`, so a lieutenant is not lost when ancestry
+cannot prove the caller. The result warns when ancestry disagrees or
+proves no caller. An environment name is never proof.
+
 Every agent may carry a one-line `purpose`: what it is for (#1342
 agent-purpose-line). `agentctl start` records one from `--purpose TEXT`,
 else the slot's recorded wrkslots purpose, else the brief's first meaningful

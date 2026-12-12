@@ -826,6 +826,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 slot=args.slot, slot_isolation=args.slot_isolation,
                 slot_project=args.slot_project, profile=args.profile,
                 deliver_while_working=args.deliver_while_working)
+            # #2996: this edition records no control edges, but an
+            # unproved caller is named exactly as the Rust edition names it.
+            if (profile is None or profile.record_edges is not False) \
+                    and sessions.caller_agent() is None:
+                warning = (
+                    f'no managed_by edge could be proved from process ancestry for "{name}"; '
+                    "it answers to the designated coordinator unless a manager is recorded "
+                    f"with --managed-by NAME or `agentctl manage {name} --by NAME`")
+                print(f"agentctl: warning: {warning}", file=sys.stderr)
+                result["managed_by_warning"] = warning
         elif args.command == "adopt":
             result = sessions.adopt(name, pane_id=args.pane,
                 expected_workspace=args.workspace, expected_cwd=args.cwd,
