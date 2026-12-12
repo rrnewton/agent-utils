@@ -580,6 +580,13 @@ enum CoordinatorHandoffCommand {
         /// Handoff ID printed by plan
         id: String,
     },
+    /// Record a proved successor delivery after re-home
+    AcknowledgeRoute {
+        /// Handoff ID printed by plan
+        id: String,
+        /// Delivery ID from the successor queue
+        message_id: String,
+    },
     /// Archive this preparation journal without changing any agent or route
     Abort {
         /// Exact handoff ID printed by plan or status
@@ -7464,6 +7471,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     CoordinatorHandoffCommand::Rehome { id } => {
                         manager.rehome_coordinator_handoff(&id)?
                     }
+                    CoordinatorHandoffCommand::AcknowledgeRoute { id, message_id } => {
+                        manager.acknowledge_coordinator_route(&id, &message_id)?
+                    }
                     CoordinatorHandoffCommand::Abort { id } => {
                         manager.abort_coordinator_handoff(&id)?
                     }
@@ -13141,6 +13151,7 @@ fn coordinator_handoff_cli_distinguishes_read_only_status_from_journal_writes() 
         (vec!["prepare", "id"], true),
         (vec!["acknowledge", "id", "message"], true),
         (vec!["rehome", "id"], true),
+        (vec!["acknowledge-route", "id", "message"], true),
         (vec!["abort", "id"], true),
     ] {
         let parsed = Cli::try_parse_from(

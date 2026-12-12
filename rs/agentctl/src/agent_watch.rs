@@ -3774,6 +3774,19 @@ fn send_batch(
     }
 }
 
+/// Identify a normal child-done receipt by the same key and retry IDs the watcher uses.
+pub(crate) fn child_done_matches(message_id: &str, key: &str, lane: &str) -> bool {
+    let prefix = format!("child-done:{lane}:child-done:");
+    if !key.starts_with(&prefix) {
+        return false;
+    }
+    let base = format!(
+        "agent-watch-done-{:016x}",
+        stable_hash(&key["child-done:".len()..])
+    );
+    (0..=NOTICE_REQUEUE_ATTEMPTS).any(|attempt| attempt_message_id(&base, attempt) == message_id)
+}
+
 /// Send each finished child's notice as a message of its own, every pass: a finish is not
 /// batched with other kinds, held by the rate limit, or counted against it. A failed send is
 /// tried again after its own backoff. Each message ID is derived from its notice, so a retry
@@ -9298,6 +9311,9 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
 mod scale_tests;
 
 #[cfg(test)]
+pub(crate) use tests::emit_handoff_fixture_notice;
+
+#[cfg(test)]
 mod tests {
     // #2874: senders told about their possibly-submitted filings.
     mod sender_notices;
@@ -9639,6 +9655,39 @@ mod tests {
             notice_fallback: Vec::new(),
             standing: Vec::new(),
         }
+    }
+
+    pub(crate) fn emit_handoff_fixture_notice<A: ManagedApi + ?Sized>(
+        api: &A,
+        registry: &Path,
+        lane: &str,
+        now: f64,
+    ) -> String {
+        let manager = ManagedAgents::new(api, registry).unwrap();
+        let mut options = options();
+        options.coordinator = "old".into();
+        let (target, _) = manager.manager_target(lane).unwrap();
+        let observation = Observation {
+            recipient: Some(target),
+            ..observation(lane, "idle", Some(PROMPT_SCREEN))
+        };
+        let mut state = WatchState::default();
+        state.pending.push(PendingNotice {
+            agent: lane.into(),
+            kind: EpisodeKind::ChildDone,
+            since: now,
+            detail: "DONE: fixture finished a turn".into(),
+            recipient: recipient_for(&state, &[observation], lane, now, &options),
+            next: Vec::new(),
+            redirected: false,
+            delivery: None,
+            retry: Retry::default(),
+            idle_level: None,
+        });
+        let mut notifier = ManagedNotifier::new(api, registry);
+        let rows = flush_child_done(&mut state, &mut notifier, now, &options);
+        assert_eq!(rows[0]["sent"], true, "{rows:?}");
+        rows[0]["message_id"].as_str().unwrap().to_owned()
     }
 
     #[test]

@@ -2109,6 +2109,12 @@ fn coordinator_handoff_agent(fixture: &Fixture, name: &str, pid: u64) {
     record.cwd = fixture.root.display().to_string();
     record.workspace_id = Some("workspace".to_owned());
     record.terminal_id = Some(fixture.client.terminal(&pane));
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert(format!("{name}-tab"), name.to_owned());
     fixture.client.panes.lock().unwrap().push(Pane {
         pane_id: pane.clone(),
         tab_id: format!("{name}-tab"),
@@ -2495,4 +2501,206 @@ fn coordinator_handoff_rehome_refuses_replaced_lane_and_changed_designation() {
         manager.abort_coordinator_handoff(id).unwrap()["phase"],
         "aborted"
     );
+}
+
+fn claim_team_route(
+    fixture: &Fixture,
+    target: &str,
+    id: &str,
+) -> (PathBuf, Value, agent_teams::ledger::AcceptAnswer) {
+    use agent_teams::{deliver, envelope, ledger, model, timeutil};
+    let state = fixture.root.join("fixture-team-state");
+    let ledger_path = ledger::entry_path(&state, "fixture", id);
+    let declaration = model::parse_declaration(json!({
+        "team": "fixture",
+        "deliverer": {
+            "kind": "agentctl-queue", "registry": canonical_registry(fixture),
+            "agent": target, "auto_drain": false
+        },
+        "accepts_from": [{"sender": "peer", "kinds": ["reply"]}],
+    }))
+    .unwrap();
+    let context = ledger::AcceptContext {
+        state: &state,
+        this_host: "receiver",
+        declaration: &declaration,
+        via: "fixture-transport",
+        proof_note: "fixture peer",
+        relayed_by: None,
+        peer_host: "sender",
+        via_chat_relay: true,
+    };
+    let now = timeutil::now_unix_ms();
+    let envelope = envelope::build_envelope(
+        id,
+        id,
+        "peer",
+        "sender",
+        10,
+        "fixture-peer",
+        "fixture",
+        "receiver",
+        "reply",
+        None,
+        &[],
+        false,
+        now,
+        now + 20_000,
+        Some("tm-fixture-original"),
+        "Fixture inter-team message",
+    );
+    let deliverer = deliver::deliverer_for(
+        &declaration,
+        &state.join("teams.d").join("fixture"),
+        &ledger_path,
+    )
+    .unwrap();
+    let accepted = ledger::accept(&context, &envelope, deliverer.as_ref()).unwrap();
+    (ledger_path, envelope, accepted)
+}
+
+#[test]
+fn coordinator_handoff_acknowledges_real_notice_and_addressed_team_receipts_without_cutover() {
+    let fixture = Fixture::new();
+    let plan = handoff_prepared_rehome(&fixture);
+    let id = plan["id"].as_str().unwrap();
+    let mut manager = fixture.manager();
+    let successor = manager.load("new").unwrap();
+    write_handoff_brief(&fixture, id, &successor.token, true);
+    manager.caller_ancestry = called_from(&[85]);
+    manager
+        .acknowledge_coordinator_handoff(id, "brief-1")
+        .unwrap();
+    assert!(manager
+        .acknowledge_coordinator_route(id, "brief-1")
+        .is_err());
+
+    let chat_state = fixture.root.join("fixture-chat-state.json");
+    let chat = json!({"agent": "old", "cursor": "123", "lease": "fixture"});
+    agent::atomic_json(&chat_state, &chat).unwrap();
+    *fixture.client.receipt.lock().unwrap() = Some(crate::submission::SubmissionReceipt {
+        key: "Enter",
+        key_presses: 1,
+        elapsed: Duration::ZERO,
+        evidence: "fake composer confirmed the exact prompt".to_owned(),
+        printed: true,
+        settled: true,
+        queued: false,
+    });
+    let old_notice = crate::agent_watch::emit_handoff_fixture_notice(
+        &fixture.client,
+        &registry(&fixture),
+        "direct",
+        unix_seconds() - 10.0,
+    );
+    manager.rehome_coordinator_handoff(id).unwrap();
+    let failure = manager
+        .acknowledge_coordinator_route(id, &old_notice)
+        .unwrap_err();
+    assert!(
+        failure.to_string().contains("outgoing queue delivered"),
+        "{failure}"
+    );
+
+    let notice = crate::agent_watch::emit_handoff_fixture_notice(
+        &fixture.client,
+        &registry(&fixture),
+        "direct",
+        unix_seconds(),
+    );
+    let queue = manager.queue("new").unwrap();
+    let notice_path = queue.join("processed").join(format!("{notice}.json"));
+    let notice_record = agent::read_private_json(&notice_path).unwrap();
+    assert_eq!(notice_record["delivery_pane"], successor.pane_id.unwrap());
+    assert_eq!(
+        notice_record["delivery_recipient"]["token"],
+        agent::token_marker(&successor.token)
+    );
+    assert!(fixture
+        .manager()
+        .acknowledge_coordinator_route(id, &notice)
+        .is_err());
+
+    let report = manager.acknowledge_coordinator_route(id, &notice).unwrap();
+    assert_eq!(report["route_receipts"][0]["route"]["lane"], "direct");
+    assert_eq!(
+        manager.acknowledge_coordinator_route(id, &notice).unwrap(),
+        report
+    );
+
+    let team_id = "tm-peer-0123456789abcdef";
+    let (ledger, envelope, accepted) = claim_team_route(&fixture, "new", team_id);
+    assert_eq!(accepted.outcome, "accepted", "{accepted:?}");
+    let pending = manager
+        .acknowledge_coordinator_route(id, team_id)
+        .unwrap_err();
+    assert!(
+        pending.to_string().contains("successor queue pending"),
+        "{pending}"
+    );
+    manager
+        .drain_one("new", team_id, DrainOptions::default())
+        .unwrap();
+    let team_path = queue.join("processed").join(format!("{team_id}.json"));
+    let mut team_receipt = agent::read_private_json(&team_path).unwrap();
+    assert_eq!(team_receipt["envelope"], envelope);
+    let team_prompt = team_receipt["text"].as_str().unwrap();
+    assert!(
+        team_prompt.contains(&format!("agent-teams reply {team_id}")),
+        "{team_prompt:?}"
+    );
+    assert!(
+        team_receipt["recipient_token"].is_null(),
+        "team enqueue does not stamp a token"
+    );
+    assert_eq!(
+        team_receipt["delivery_recipient"]["token"],
+        agent::token_marker(&successor.token)
+    );
+    assert_eq!(
+        agent_queue::fsio::read_json(&ledger).unwrap()["envelope"]["reply_to"],
+        envelope["reply_to"]
+    );
+    let verified = team_receipt["verified_submission"].take();
+    team_receipt["possibly_submitted"] = json!(true);
+    agent::atomic_json(&team_path, &team_receipt).unwrap();
+    assert!(manager.acknowledge_coordinator_route(id, team_id).is_err());
+    assert_eq!(manager.coordinator_handoff_status().unwrap(), report);
+    team_receipt["verified_submission"] = verified;
+    team_receipt
+        .as_object_mut()
+        .unwrap()
+        .remove("possibly_submitted");
+    agent::atomic_json(&team_path, &team_receipt).unwrap();
+    let mut restarted = fixture.manager();
+    restarted.caller_ancestry = called_from(&[85]);
+    let result = restarted
+        .acknowledge_coordinator_route(id, team_id)
+        .unwrap();
+    assert_eq!(result["route_receipts"][1]["route"]["reply_team"], "peer");
+    assert_eq!(result["route_receipts"][1]["route"]["reply_host"], "sender");
+    assert_eq!(result["routing_ready"], false);
+    assert_eq!(result["exit_ready"], false);
+    assert_eq!(restarted.coordinator_show().unwrap()["name"], "old");
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
+    assert_eq!(agent::read_private_json(&chat_state).unwrap(), chat);
+    assert_eq!(restarted.coordinator_handoff_status().unwrap(), result);
+    assert_eq!(
+        restarted
+            .acknowledge_coordinator_route(id, team_id)
+            .unwrap(),
+        result
+    );
+    assert_eq!(
+        claim_team_route(&fixture, "new", team_id).2.outcome,
+        "known"
+    );
+    assert!(restarted.abort_coordinator_handoff(id).is_err());
+
+    let mut replacement = restarted.load("new").unwrap();
+    replacement.token = "unrelated-generation".to_owned();
+    restarted.save(&replacement).unwrap();
+    assert!(restarted
+        .acknowledge_coordinator_route(id, team_id)
+        .is_err());
 }
