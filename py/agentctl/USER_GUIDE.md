@@ -2107,6 +2107,12 @@ verdict, and owner requests left undelivered. `list` and `status` show
 `standing: true` for it, and each pass's report lists standing agents under
 `standing`, so the exemption stays visible.
 
+Idle warnings (#2995) are timed from the real turn end when known, else
+first-seen. The nearest reachable manager is warned at the configured
+threshold, 4 hours, and 12 hours; over 24 hours is a red alert. Standing
+is the explicit idle-no-verdict exception. Pinned alone is not an
+exception, and child-done or API-error episodes still escalate.
+
 Every agent may carry a one-line `purpose`: what it is for (#1342
 agent-purpose-line). `agentctl start` records one from `--purpose TEXT`,
 else the slot's recorded wrkslots purpose, else the brief's first meaningful

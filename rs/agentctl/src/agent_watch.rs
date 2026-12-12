@@ -315,6 +315,14 @@ impl EpisodeKind {
         )
     }
 
+    /// Whether this kind is an idle episode whose warning escalates with age
+    /// (#2995 agentctl-idle-warnings): the configured threshold, 4 hours,
+    /// 12 hours, and a red alert over 24 hours. An API error that ended the
+    /// turn leaves the agent just as idle, so it escalates the same way.
+    const fn idle_escalation(self) -> bool {
+        matches!(self, Self::IdleNoVerdict | Self::ApiError | Self::ChildDone)
+    }
+
     /// Whether a notice of this kind is its detail alone: one line that already says what is
     /// wrong, such as `gate step Y blocked 40 min: ... held by ...`.
     const fn self_describing(self) -> bool {
@@ -434,6 +442,12 @@ pub struct Observation {
     /// A standing agent (`agentctl set NAME --standing`, or `watch-agents --standing NAME`)
     /// rests idle between requests by design: it gets no idle-without-verdict episode (#901).
     pub standing: bool,
+    /// The record's explicit pinned flag. Pinning is display/ordering
+    /// classification, never an idle-warning exception (#2995): only
+    /// `standing` records that idleness is expected. It is reported on the
+    /// episode row and otherwise ignored here; thread pinning is a tab-order
+    /// read the watcher never receives at all.
+    pub pinned: bool,
 }
 
 use crate::harness::transcript::Activity;
@@ -797,6 +811,39 @@ struct AgentMemory {
     /// When [`Self::child_done_verdict`] was notified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     child_done_notified_at: Option<f64>,
+    /// The turn end [`Self::child_done_verdict`] was timed from (#2995), so a
+    /// later end with the same verdict text is a new finish even when the
+    /// live episode was ended between the two. Absent in older state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_done_turn_end_at: Option<f64>,
+    /// The idle-escalation level last notified for that finish (#2995), so a
+    /// restarted episode does not repeat a 4-hour, 12-hour, or red warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_done_idle_level: Option<u8>,
+    /// Turn-end identity and notified level of the live idle episode
+    /// (#2995). Optional and defaulted: older state has none (its notified
+    /// episode adopts the current end at level 0, the one notice an older
+    /// watcher could send), and an older reader ignores the field -- no
+    /// watcher state struct denies unknown fields, and no new episode kind
+    /// is ever emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_episode: Option<IdleEpisode>,
+}
+
+/// What an idle episode ([`EpisodeKind::idle_escalation`]) remembers beyond
+/// [`Episode`] itself (#2995 agentctl-idle-warnings).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct IdleEpisode {
+    /// The live episode's kind; a state whose kind no longer matches the
+    /// live episode is stale and ignored.
+    kind: EpisodeKind,
+    /// The harness turn end the episode is timed from, when one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_end_at: Option<f64>,
+    /// The highest escalation level durably notified (0 threshold, 1 4 h,
+    /// 2 12 h, 3 red over 24 h); a level still only owed does not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notified_level: Option<u8>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -859,16 +906,29 @@ struct PendingNotice {
     /// For `child-done`, sent alone: failed sends so far, and when the next may be tried.
     #[serde(default, skip_serializing_if = "Retry::is_clear")]
     retry: Retry,
+    /// For an idle episode, which escalation level this notice is (#2995);
+    /// `None` for every other kind and for a notice an older watcher owed,
+    /// which can only be the threshold level. Optional and defaulted, so an
+    /// older reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_level: Option<u8>,
 }
 
 impl PendingNotice {
     fn key(&self) -> String {
-        format!(
+        let key = format!(
             "{}:{}:{}",
             self.agent,
             self.kind.as_str(),
             self.since as u64
-        )
+        );
+        // An escalation shares its episode's clock, so the level is part of
+        // its identity; the threshold level keeps the legacy key, so a batch
+        // or queue ID derived before an upgrade still names the same notice.
+        match self.idle_level {
+            Some(level) if level > 0 => format!("{key}:idle{level}"),
+            _ => key,
+        }
     }
 }
 
@@ -2388,10 +2448,10 @@ fn classify_headless(
                     format!("turn {}: {verdict}", view.turn),
                 ));
             }
-            let ended = view.turn_completed_at.unwrap_or(now);
-            Some(Finding::timed(
-                EpisodeKind::IdleNoVerdict,
-                format!(
+            // No completion in the window is no clock (#2995): the episode
+            // keeps its first-seen time, never a fresh `now` every pass.
+            let detail = match view.turn_completed_at {
+                Some(ended) => format!(
                     "idle for {} since turn {} ended {}",
                     age(ended),
                     view.turn,
@@ -2399,9 +2459,15 @@ fn classify_headless(
                         .as_deref()
                         .unwrap_or("(not in the recent log)")
                 ),
-                ended,
-                None,
-            ))
+                None => format!(
+                    "idle since turn {} ended (completion time not in the recent log)",
+                    view.turn
+                ),
+            };
+            Some(match view.turn_completed_at {
+                Some(ended) => Finding::timed(EpisodeKind::IdleNoVerdict, detail, ended, None),
+                None => Finding::new(EpisodeKind::IdleNoVerdict, detail),
+            })
         }
         _ => None,
     }
@@ -2623,12 +2689,68 @@ fn owes_notice(state: &WatchState, agent: &str, kind: EpisodeKind) -> bool {
         .any(|notice| notice.agent == agent && notice.kind == kind)
 }
 
+/// The current harness turn end an idle episode is timed from (#2995), when
+/// one is provably current: a headless agent's exact `turn.completed`, else
+/// the transcript measurement [`crate::idle::Measurement`] accepts (a turn,
+/// request, or foreground tool still open, an unreadable transcript, or a
+/// status that is not idle/done yields none). Never creation time, output,
+/// file time, or screen stillness.
+fn current_turn_end(observation: &Observation, now: f64) -> Option<f64> {
+    if let Some(view) = &observation.headless {
+        return (observation.status == "idle")
+            .then_some(view.turn_completed_at)
+            .flatten();
+    }
+    let measured = crate::idle::Measurement::from_activity(
+        now,
+        &observation.status,
+        observation.transcript.as_ref(),
+    );
+    measured.idle_seconds.and(measured.last_turn_end_at)
+}
+
+/// The escalation wording of an idle notice past its threshold level
+/// (#2995), read at send time so the age is the one the recipient sees. The
+/// threshold level keeps each kind's own wording.
+fn idle_warning(notice: &PendingNotice, now: f64) -> Option<String> {
+    let age = crate::turn_state::format_age(now - notice.since);
+    match notice.idle_level {
+        Some(1) => Some(format!("IDLE WARNING: idle for {age} (4-hour escalation)")),
+        Some(2) => Some(format!("IDLE WARNING: idle for {age} (12-hour escalation)")),
+        Some(level) if level >= 3 => Some(format!(
+            "RED ALERT: idle for {age}, over 24 hours; give it work, stop it, or mark it standing"
+        )),
+        _ => None,
+    }
+}
+
+/// One batched notice's line: its kind's line, with an idle escalation
+/// (#2995) named first when the notice is one.
+fn notice_line(notice: &PendingNotice, now: f64, options: &WatchAgentsOptions) -> String {
+    let line = notice.kind.line(&notice.agent, &notice.detail, options);
+    match idle_warning(notice, now) {
+        Some(warning) => {
+            let rest = line
+                .strip_prefix(&format!("- {}: ", notice.agent))
+                .unwrap_or(&line);
+            format!("- {}: {warning}: {rest}", notice.agent)
+        }
+        None => line,
+    }
+}
+
 /// Record that `notice` was durably queued: the agent's episode of that kind is reported. Only
 /// here does an episode become `notified`, so the report's `reported` means delivered.
 fn mark_notified(state: &mut WatchState, notice: &PendingNotice, now: f64) {
     let Some(memory) = state.agents.get_mut(&notice.agent) else {
         return;
     };
+    // A notice an older watcher owed carries no level and can only be the
+    // threshold one (#2995).
+    let level = notice
+        .kind
+        .idle_escalation()
+        .then(|| notice.idle_level.unwrap_or(0));
     // A notified finish is remembered apart from its episode (#1226): the
     // episode may end and restart around a mass screen change, and the same
     // verdict on the same harness turn must still not be notified again.
@@ -2640,6 +2762,23 @@ fn mark_notified(state: &mut WatchState, notice: &PendingNotice, now: f64) {
             .filter(|episode| episode.kind == notice.kind)
             .and_then(|episode| episode.turn_stamp);
         memory.child_done_notified_at = Some(now);
+        if let Some(idle) = memory
+            .idle_episode
+            .as_ref()
+            .filter(|idle| idle.kind == notice.kind)
+        {
+            memory.child_done_turn_end_at = idle.turn_end_at;
+        }
+        memory.child_done_idle_level = level;
+    }
+    if let (Some(idle), Some(level)) = (
+        memory
+            .idle_episode
+            .as_mut()
+            .filter(|idle| idle.kind == notice.kind),
+        level,
+    ) {
+        idle.notified_level = Some(idle.notified_level.map_or(level, |old| old.max(level)));
     }
     if let Some(episode) = memory
         .episode
@@ -3009,6 +3148,8 @@ fn update_episode(
         memory.child_done_verdict = None;
         memory.child_done_turn_stamp = None;
         memory.child_done_notified_at = None;
+        memory.child_done_turn_end_at = None;
+        memory.child_done_idle_level = None;
     }
     // A standing agent rests idle by design: only its idle-without-verdict finding is dropped.
     let found = classify(observation, options, &memory, now)
@@ -3069,6 +3210,7 @@ fn update_episode(
     }
     let Some((kind, detail, given_since, window)) = found else {
         memory.episode = None;
+        memory.idle_episode = None;
         memory.stale_background = None;
         state.agents.insert(observation.name.clone(), memory);
         return None;
@@ -3108,6 +3250,70 @@ fn update_episode(
     // carries its own clock is a new episode when that clock moved by more than a few minutes
     // (a new turn, a new step, a metric that moved and stopped again).
     let turn = (kind == EpisodeKind::ChildDone).then(|| verdict_turn(&detail));
+    // An idle episode is timed from the current harness turn end when one
+    // is known (#2995), and a different end is a new episode however short
+    // the missed turn between them was -- the end is exact, so no clock
+    // slack applies. An API error's recorded time is that turn's end even
+    // when the transcript measurement cannot vouch for it. A legacy episode
+    // remembers no end: it adopts the current one below, keeping the one
+    // notice it may already have sent.
+    let turn_end = kind
+        .idle_escalation()
+        .then(|| {
+            current_turn_end(observation, now).or_else(|| {
+                (kind == EpisodeKind::ApiError)
+                    .then_some(given_since)
+                    .flatten()
+            })
+        })
+        .flatten();
+    let remembered_end = memory
+        .idle_episode
+        .as_ref()
+        .filter(|idle| {
+            idle.kind == kind
+                && memory
+                    .episode
+                    .as_ref()
+                    .is_some_and(|episode| episode.kind == kind)
+        })
+        .and_then(|idle| idle.turn_end_at);
+    // The live episode's end wins over the last notified finish's: once a
+    // new finish's episode stands, its end differing from that older finish
+    // must not end it again on every pass before its notice is sent.
+    let finish_end = (kind == EpisodeKind::ChildDone)
+        .then_some(memory.child_done_turn_end_at)
+        .flatten();
+    // With no remembered end (older or fallback state), an end materially
+    // after the episode was seen or notified is a turn that ran during
+    // downtime, not the same turn adopted (#2995). A same-turn end precedes
+    // first-seen; slack covers a screen read idle just before it.
+    let unremembered_anchor = memory
+        .episode
+        .as_ref()
+        .filter(|episode| episode.kind == kind)
+        .map(|episode| {
+            episode
+                .since
+                .max(episode.notified_at.unwrap_or(episode.since))
+        })
+        .or_else(|| {
+            (kind == EpisodeKind::ChildDone)
+                .then_some(memory.child_done_notified_at)
+                .flatten()
+        });
+    let new_turn_end = matches!(
+        (remembered_end.or(finish_end), turn_end),
+        (Some(old), Some(new)) if old != new
+    ) || (remembered_end.or(finish_end).is_none()
+        && matches!((unremembered_anchor, turn_end),
+            (Some(anchor), Some(end)) if end > anchor + CLOCK_SLACK_SECONDS));
+    if new_turn_end {
+        if let Some(cleared) = memory.episode.take_if(|episode| episode.kind == kind) {
+            withdraw_pending(state, &observation.name, &cleared);
+        }
+        memory.idle_episode = None;
+    }
     if let Some(cleared) = memory.episode.take_if(|episode| {
         episode.kind == kind
             && (episode.turn != turn
@@ -3119,35 +3325,53 @@ fn update_episode(
     }) {
         withdraw_pending(state, &observation.name, &cleared);
     }
+    // The idle state that belongs to the episode still live, if any: a
+    // verdict or clock change above ended the episode, and its state with it.
+    let previous_idle = memory.idle_episode.clone().filter(|idle| {
+        idle.kind == kind
+            && memory
+                .episode
+                .as_ref()
+                .is_some_and(|episode| episode.kind == kind)
+    });
+    // A turn end read on an earlier pass stands through a pass that cannot
+    // read one (a transcript hiccup), rather than reverting to first-seen.
+    let turn_end = turn_end.or(previous_idle.as_ref().and_then(|idle| idle.turn_end_at));
     // A stall is timed from the last screen change, not from the first working poll:
     // an agent that works for an hour with changing output, then stops changing,
     // has been stalled only since it stopped.
-    // Idle is timed from the last screen change too: Herdr can report a Claude Code agent
-    // idle while its output still streams, and new output is not idleness.
+    // Idle with a known turn end is timed from that end (#2995). Without
+    // one it keeps the old clock: Herdr can report a Claude Code agent idle
+    // while its output still streams, and new output is not idleness.
     // A finish is keyed on its verdict and harness turn, not on the screen
     // (#1226): its clock does not move when the screen changes around an
     // unchanged verdict.
     let turn_stamp = (kind == EpisodeKind::ChildDone)
         .then(|| child_done_turn_stamp(observation, &memory))
         .flatten();
-    let already_notified =
-        kind == EpisodeKind::ChildDone && child_done_already_notified(&memory, &detail, turn_stamp);
-    let since = match (kind, given_since) {
+    // A new turn end is a new finish even when the verdict text and the
+    // older turn stamp cannot tell the two turns apart (#2995).
+    let already_notified = kind == EpisodeKind::ChildDone
+        && !new_turn_end
+        && !matches!((finish_end, turn_end), (Some(old), Some(new)) if old != new)
+        && child_done_already_notified(&memory, &detail, turn_stamp);
+    let since = match (turn_end, kind, given_since) {
+        (Some(end), _, _) => end,
         // The finding's own clock, kept steady across passes against a jittering screen timer.
-        (_, Some(given)) => match &memory.episode {
+        (None, _, Some(given)) => match &memory.episode {
             Some(episode) if episode.kind == kind => episode.since,
             _ => given,
         },
-        (EpisodeKind::Stalled, None) => memory.screen_changed_at,
-        (EpisodeKind::ChildDone, None) => match &memory.episode {
+        (None, EpisodeKind::Stalled, None) => memory.screen_changed_at,
+        (None, EpisodeKind::ChildDone, None) => match &memory.episode {
             Some(episode) if episode.kind == kind => episode.since,
             _ => now,
         },
-        (EpisodeKind::IdleNoVerdict, None) => match &memory.episode {
+        (None, EpisodeKind::IdleNoVerdict, None) => match &memory.episode {
             Some(episode) if episode.kind == kind => episode.since.max(memory.screen_changed_at),
             _ => now,
         },
-        (_, None) => match &memory.episode {
+        (None, _, None) => match &memory.episode {
             Some(episode) if episode.kind == kind => episode.since,
             _ => now,
         },
@@ -3165,6 +3389,22 @@ fn update_episode(
         notified_at
     };
     let notified = notified_at.is_some();
+    // The highest idle level already durably notified (#2995). A notified
+    // episode with no remembered level is a legacy one, credited with the
+    // threshold level alone -- the only notice an older watcher could
+    // send -- so adopting the current end repeats nothing at that level,
+    // while a 4-hour, 12-hour, or red warning it never got still fires. A
+    // finish restarted around a cleared episode keeps its remembered level.
+    let notified_level = kind
+        .idle_escalation()
+        .then(|| {
+            previous_idle
+                .as_ref()
+                .and_then(|idle| idle.notified_level)
+                .or_else(|| already_notified.then(|| memory.child_done_idle_level.unwrap_or(0)))
+                .or_else(|| notified.then_some(0))
+        })
+        .flatten();
     let episode = Episode {
         kind,
         since,
@@ -3175,19 +3415,40 @@ fn update_episode(
         window,
     };
     let due = now - since >= episode_window(&episode, options);
+    let window = episode_window(&episode, options);
     memory.episode = Some(episode);
+    memory.idle_episode = kind.idle_escalation().then_some(IdleEpisode {
+        kind,
+        turn_end_at: turn_end,
+        notified_level,
+    });
     let age = now - since;
+    // An idle episode owes the highest level now due above the one already
+    // notified (#2995): the configured threshold, 4 hours, 12 hours, red
+    // over 24 hours. First seen late, it owes that one warning, not every
+    // level it slept through. Every other kind owes its one notice.
+    let idle_level = kind
+        .idle_escalation()
+        .then(|| crate::idle::due_level(age, window))
+        .flatten();
+    let notice_due = if kind.idle_escalation() {
+        idle_level.is_some_and(|level| notified_level.is_none_or(|old| level > old))
+    } else {
+        due && !notified
+    };
     // A check-only pass reports what is due without consuming the episode's one
     // report: nothing is queued and `notified` is left alone. The episode owes at most one
-    // notice, whatever its clock has done since that notice was made: `notified` is set only
-    // once a send of it succeeds ([`mark_notified`]), so until then a later pass must not owe
-    // a second.
-    if due && !notified && !options.check_only && !owes_notice(state, &observation.name, kind) {
+    // notice at a time, whatever its clock has done since that notice was made: `notified` is
+    // set only once a send of it succeeds ([`mark_notified`]), so until then a later pass must
+    // not owe a second -- an escalation whose predecessor is still owed waits for it.
+    if notice_due && !options.check_only && !owes_notice(state, &observation.name, kind) {
         state.pending.push(PendingNotice {
             agent: observation.name.clone(),
             kind,
             since,
-            next: if turn.is_some() {
+            // Landing holders ride the finish's first notice, at whatever
+            // level it was first seen; an escalation does not name them again.
+            next: if turn.is_some() && !notified {
                 waiting_holders(options, &observation.name, &detail)
             } else {
                 Vec::new()
@@ -3200,6 +3461,7 @@ fn update_episode(
             redirected: false,
             delivery: None,
             retry: Retry::default(),
+            idle_level,
         });
     }
     let row = memory.episode.as_ref().map(|episode| {
@@ -3216,6 +3478,15 @@ fn update_episode(
         });
         if stale_key.is_some() {
             row["level"] = json!("info");
+        }
+        if observation.pinned {
+            row["pinned"] = json!(true);
+        }
+        if let Some(level) = idle_level {
+            row["idle_level"] = json!(level);
+        }
+        if let Some(end) = turn_end {
+            row["turn_end_at"] = json!(end);
         }
         row
     });
@@ -3391,7 +3662,7 @@ fn send_batch(
     }
     let lines = notices
         .iter()
-        .map(|notice| notice.kind.line(&notice.agent, &notice.detail, options))
+        .map(|notice| notice_line(notice, now, options))
         .collect::<Vec<_>>();
     let text = format!(
         "[agentctl watch-agents] {} agent(s) need attention:\n{}\nInspect with `agentctl status NAME` and `agentctl read NAME`. The watcher never answers prompts itself.",
@@ -3402,8 +3673,17 @@ fn send_batch(
     // A batch carries distinct once-only episode notices, so it expires but never
     // supersedes: a per-recipient key would silently discard the other lanes'
     // notices in the batch it replaced (#1157).
-    let batch_ttl = (options.min_notice_interval * 2).max(NOTICE_TTL);
-    match notifier.notify_expiring(recipient, &text, &batch.message_id, Some(batch_ttl), None) {
+    // A red alert is the last level (#2995): no later pass supersedes it,
+    // so a batch carrying one never expires unread.
+    let batch_ttl = if notices
+        .iter()
+        .any(|notice| notice.idle_level.is_some_and(|level| level >= 3))
+    {
+        None
+    } else {
+        Some((options.min_notice_interval * 2).max(NOTICE_TTL))
+    };
+    match notifier.notify_expiring(recipient, &text, &batch.message_id, batch_ttl, None) {
         Ok(outcome) => {
             for notice in &notices {
                 mark_notified(state, notice, now);
@@ -3506,6 +3786,12 @@ fn flush_child_done(
             notice.kind.describe(options),
             notice.detail
         );
+        if let Some(warning) = idle_warning(&notice, now) {
+            text = format!(
+                "[agentctl watch-agents] {}: {warning}\n{text}",
+                notice.agent
+            );
+        }
         if !notice.next.is_empty() {
             text.push_str(&format!(
                 "\nLanding queue: {} waited on {} and is next.",
@@ -3518,11 +3804,13 @@ fn flush_child_done(
             notice.agent
         ));
         let supersede_key = format!("child-done:{key}");
+        // A red finish alert never expires unread (#2995).
+        let ttl = (!notice.idle_level.is_some_and(|level| level >= 3)).then_some(NOTICE_TTL);
         let mut sent = notifier.notify_expiring(
             notice_target(options, &notice),
             &text,
             &message_id,
-            Some(NOTICE_TTL),
+            ttl,
             Some(&supersede_key),
         );
         // A manager that cannot take the finish (stopped, renamed, paused since) passes it to
@@ -3540,7 +3828,7 @@ fn flush_child_done(
                 &options.coordinator,
                 &text,
                 &message_id,
-                Some(NOTICE_TTL),
+                ttl,
                 Some(&supersede_key),
             );
         }
@@ -4413,6 +4701,7 @@ fn watch_agents_once(
                 redirected: false,
                 delivery: Some(outcome),
                 retry: Retry::default(),
+                idle_level: None,
             });
         }
     }
@@ -4786,6 +5075,7 @@ fn check_blocked(
                 redirected: false,
                 delivery: None,
                 retry: Retry::default(),
+                idle_level: None,
             });
         }
         found.push(json!({"agent": name, "kind": kind.as_str(), "detail": detail, "due": due}));
@@ -7765,6 +8055,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             transcript,
             headless,
             standing: row["standing"] == true,
+            // Flat records carry it top-level, nested ones in extensions.
+            pinned: row["pinned"] == true || row["extensions"]["pinned"] == true,
             name,
         }
     }
@@ -8651,6 +8943,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                 transcript: None,
                 headless: None,
                 standing: false,
+                pinned: false,
             });
         }
         Ok(observations)
@@ -8984,6 +9277,8 @@ mod scale_tests;
 mod tests {
     // #2874: senders told about their possibly-submitted filings.
     mod sender_notices;
+    // #2995: turn-end idle timing and escalating warnings.
+    mod idle_escalation;
 
     #[test]
     fn a_coordinator_that_sent_the_filed_message_gets_one_notice() {
@@ -9473,6 +9768,7 @@ mod tests {
             transcript: None,
             headless: None,
             standing: false,
+            pinned: false,
         }
     }
 
@@ -9634,6 +9930,7 @@ mod tests {
             redirected: false,
             delivery: None,
             retry: Retry::default(),
+            idle_level: None,
         }
     }
 

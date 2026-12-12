@@ -989,6 +989,11 @@ on screen, whatever harness drew it; progress evidence is per-harness.
 - **agentcloud**: none — skipped the same way; it has no local screen
   at all (`rs/agentctl/src/harness/agentcloud.rs`).
 
+Idle escalation (#2995) times episodes from the #2990 turn end where the
+harness records one, else first-seen, and warns at the threshold, 4
+hours, 12 hours, and red over 24 hours. Standing is the idle exception;
+pinned is not. State additions are optional fields, with no new kind.
+
 ### Turn ended on an API error (#2523)
 
 When the model provider refuses a turn (a 429 rate limit, a 5xx, a

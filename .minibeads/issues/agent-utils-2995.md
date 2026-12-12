@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-idle-warnings: escalating watcher idle warnings and over-24-hour red alert'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
@@ -17,3 +17,8 @@ Time watcher idle and child-done episodes from the #2990 turn end when present, 
 
 - Fake-clock or synthetic tests prove the behavior and exceptions.
 - Help, user guide, and harness matrix update in the same commit.
+
+Persisted format: optional defaulted fields only, no new episode kind.
+Older readers ignore unknown fields. A legacy notified episode is credited
+at threshold level only. Standing drops idle-no-verdict; child-done and
+API-error episodes still escalate. Pinned is reported, never an exception.
