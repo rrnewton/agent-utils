@@ -1,6 +1,7 @@
 //! `agent-teams`: message another team's coordinator, across hosts, exactly once.
 //!
-//! A team is a coordinator plus the workers it manages, on one host. Only
+//! A team is one host's agents under one coordinator; a fleet is all the
+//! teams across hosts on the same repository (`FLEET@HOST`). Only
 //! coordinators (and registered services) send team messages, addressed to
 //! another team's coordinator. Delivery is behind the
 //! [`deliver::Deliverer`] trait and transport behind the

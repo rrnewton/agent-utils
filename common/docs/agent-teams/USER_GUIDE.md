@@ -1,8 +1,9 @@
 # agent-teams user guide
 
 `agent-teams` carries a message from one team's coordinator to another's,
-across hosts, exactly once. A **team** is a coordinator plus the workers it
-manages, on one host. Control inside a team is a tree: the registry's
+across hosts, exactly once. A **team** is one host's agents under one coordinator;
+a **fleet** is all the teams across hosts on the same repository
+(`FLEET@HOST`). Control inside a team is a tree: the registry's
 designated coordinator at the root, lieutenants below it. Cross-team sending
 stays with the root coordinator and registered services; a lieutenant or
 worker that needs another team asks its coordinator. Messages are addressed
@@ -20,10 +21,10 @@ by group or others are refused.
 
 - **teams.json** — `$XDG_CONFIG_HOME/agent-teams/teams.json` (or
   `$AGENT_TEAMS_FILE`, or `--teams`). A sparse routing hint: hosts with
-  ordered route names and registered services; teams with one entry per host
+  ordered route names and registered services; fleets with one entry per host
   and ordered contacts (`host`, or `session` for a runtime session); an
-  optional `topology` object naming star hubs. A team, or one of its
-  entries, may also carry its own ordered `routes` list (see "Per-team
+  optional `topology` object naming star hubs. A fleet, or one of its per-host team
+  entries, may also carry its own ordered `routes` list (see "Per-fleet
   routes" under Routes). Stale data costs a warning,
   not a misdelivery: the receiving host re-checks everything.
 - **routes.d/*.json** — route definitions by name. Private definitions (for
@@ -31,12 +32,12 @@ by group or others are refused.
   in `routes.d`, in `$AGENT_TEAMS_ROUTES_PATH` directories, and in `--routes`
   directories, one namespace. `*.example.json` files are placeholders and are
   never loaded as live routes.
-- **declaration.json** — per team per host, written by `init` under
-  `$XDG_STATE_HOME/agent-teams/teams.d/<team>/`. Names the deliverer, how
+- **declaration.json** — one per team, written by `init` under
+  `$XDG_STATE_HOME/agent-teams/teams.d/<fleet>/`. Names the deliverer, how
   the coordinator is designated (the agentctl registry's designation, or a
   pinned harness identity from `--coordinator-self`), `accepts_from` policy,
   limits, and relay hubs accepted.
-- **State** — `outbox/<id>.json` (sender), `teams.d/<team>/ledger/<id>.json`
+- **State** — `outbox/<id>.json` (sender), `teams.d/<fleet>/ledger/<id>.json`
   (receiver; the durable seen-set), `team-log.jsonl` (no bodies), `seq.json`,
   `links/<route>.json` (link health). Override with `$AGENT_TEAMS_STATE_DIR`
   or `--state-dir`; the host key with `$AGENT_TEAMS_HOST`.
@@ -58,9 +59,9 @@ directory sits under a config tree.
 
 ### Read-only model
 
-- `show [TEAM] [--json]` — teams, hosts, routes, and freshness (`stale?`
+- `show [FLEET] [--json]` — teams, hosts, routes, and freshness (`stale?`
   past 7 days unreviewed).
-- `check [TEAM[@HOST]]... [--strict] [--json]` — verifies that local
+- `check [FLEET[@HOST]]... [--strict] [--json]` — verifies that local
   entries have a live declaration and coordinator, that route names exist,
   and that a spoke has a route to the first hub (`no-hub-link`). Exit 0 when
   every selected entry has at least one verified contact.
@@ -76,15 +77,15 @@ directory sits under a config tree.
   and how do I message one": each row names the team, the coordinator,
   live or stale, the harness working directory, and the repository
   origin when one was found.
-- `join TEAM --registry R [--accepts-from SENDER]...` — one-step team
+- `join FLEET --registry R [--accepts-from SENDER]...` — one-step team
   setup on this host: writes the declaration like `init`, then adds this
   host's entry to teams.json when it is not there yet.
 - `relay setup|status|announce|teams|confirm|ban|alarms` and `relay-in` —
   the chat relay: onboarding, discovery, stranger alarms, and the bridge's
   inbound hand-off (see "Chat relay" below). A **team** is one host's
-  agents under one coordinator (`TEAM@HOST`); a **fleet** is all the teams
-  across hosts on the same repository (the name before the `@`). Relay
-  mappings name a fleet plus a team (`FLEET@HOST`).
+  agents under one coordinator; a **fleet** is all the teams across
+  hosts on the same repository. In `FLEET@HOST` the name before the `@`
+  is the fleet and the whole address names one team.
 
 ### The host coordinator index
 
@@ -100,7 +101,7 @@ No secrets; written atomically; `coordinator clear` removes the entry.
 It lives in host state, never in synced config. The registry's own
 `coordinator.json` remains the authority - the index is a discovery
 cache, so readers treat dead harnesses and changed boots as stale rows,
-and `send TEAM` can fall back to it: a team missing from teams.json
+and `send FLEET` can fall back to it: a team missing from teams.json
 resolves through a live index entry on this host, addressed at its
 designated coordinator over the local route.
 
@@ -115,17 +116,17 @@ explicit rule.
 
 ### Messaging
 
-- `init TEAM (--registry R | --coordinator-self [--coordinator-pid PID])
+- `init FLEET (--registry R | --coordinator-self [--coordinator-pid PID])
   [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
   [--accepts-from SENDER]... [--accepts-relay-from HUB]...` — declares this
   host's team. Re-running `--coordinator-self` from a new session refreshes
   a pinned identity; existing `comment`, `notes`, `may_send_to` and (when
   `--accepts-from` is absent) policy are preserved. For a `command`
   deliverer, everything after `--argv` is the command.
-- `send TEAM[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
+- `send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
   [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
   [--kind info|request|hold|resume|reply] [--private]
-  [--from-service NAME] [--from-team TEAM] [--json]`
+  [--from-service NAME] [--from-team FLEET] [--json]`
   - `--file -` reads the body from stdin. DUR is seconds or `s/m/h/d`;
     TIME is RFC 3339 UTC. Default TTL: the receiving team's
     `default_ttl_seconds`, else 2 hours; never beyond its `max_ttl_seconds`
@@ -165,7 +166,7 @@ explicit rule.
 - `seen ID` — this host's ledger state for an ID.
 - `resolve ID (--fence | --mark-delivered)` — human-only settlement on the
   receiving host.
-- `hook [--team TEAM]` — the harness hook for `hook-inbox`: claims items by
+- `hook [--team FLEET]` — the harness hook for `hook-inbox`: claims items by
   rename, re-checks expiry and tombstones, prints what survives, including
   ledgerless late parts, unverified and unparseable posts, and alarms. An
   item it cannot print is named with the reason and where it is kept, never
@@ -250,13 +251,13 @@ the sender asks for a receipt; it never resends blind.
   and the walk's other rules (order, pinning, failover to ssh/node-exec)
   apply unchanged: the relay is a route like any other, chosen last.
 
-### Per-team routes and relay fallback
+### Per-fleet routes and relay fallback
 
-A host's `routes` list is only the default. A team may carry its own
-ordered `routes` in teams.json, and one entry may carry its own, winning
-over the team's: the entry's list wins, then the team's, then the host's,
+A host's `routes` list is only the default. A fleet may carry its own
+ordered `routes` in teams.json, and one per-host team entry may carry its
+own, winning over the fleet's: the entry's list wins, then the fleet's, then the host's,
 and the relay still sorts last within whichever list applies. A relay
-route named in a team's or entry's own list is the destination's
+route named in a fleet's or entry's own list is the destination's
 explicit opt-in. Every other relay route is kept only when BOTH teams
 are **relay-enabled** for it — each one's declaration on the sending
 host names a `relay_channels` entry for that route — and the sending
@@ -445,13 +446,13 @@ confirmed automatically. Otherwise the owner approves with one line
 (`relay confirm SENDER --owner-approved`). Never admit an unconfirmed
 claim. When several teams share one relay bot,
 `confirm` rightly refuses to remap the bot to a second team; trust that
-team's signing key on its own with `relay trust-key TEAM@HOST`, which
+team's signing key on its own with `relay trust-key FLEET@HOST`, which
 reads the team's `relay_pubkey` from its host's probe over an
 already-trusted route (routes that cannot reach that host are never
 probed, and the probe's own host must match) and records only the key.
-`relay keys` lists trusted keys and `relay untrust-key TEAM@HOST`
+`relay keys` lists trusted keys and `relay untrust-key FLEET@HOST`
 removes one; re-keying needs `--replace`. trust-key also releases
-quarantined posts claiming that team@host and closes their alarms.
+quarantined posts claiming that fleet@host and closes their alarms.
 Signed admission
 consults the trusted key and the declaration's peer list, never the
 sender mapping, so key-only trust is exactly what a shared bot needs. Onboarding is `relay setup`: it suggests the per-fleet channel

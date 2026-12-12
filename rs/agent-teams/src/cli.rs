@@ -29,19 +29,22 @@ const USERGUIDE: &str = include_str!("embedded_userguide.md");
 const HELP: &str = "\
 agent-teams: message another team's coordinator, across hosts, exactly once
 
-A team is a coordinator plus the workers it manages, on one host. Only a team's
+A team is one host's agents under one coordinator. A fleet is all the
+teams across hosts on the same repository; in `FLEET@HOST` the name before
+the `@` is the fleet and the whole address names one team. Only a team's
 coordinator (proved by process ancestry) or a registered service may send, and
 only to another team's coordinator. Every route ends at the receiving host's
 own `agent-teams accept`, which claims the message ID in that team's ledger
 before handing it to a local deliverer, so retries and second routes cannot
-deliver twice.
+deliver twice. Command/flag names, teams.json keys, teams.d paths and
+JSON team fields keep their historical names.
 
 USAGE
   agent-teams [--teams FILE] [--routes DIR]... <command> ...
 
 READ-ONLY MODEL
-  show [TEAM] [--json]                 Teams, hosts, routes and freshness.
-  check [TEAM[@HOST]]... [--strict] [--json]
+  show [FLEET] [--json]                 Teams, hosts, routes and freshness.
+  check [FLEET[@HOST]]... [--strict] [--json]
                                        Verify declarations, contacts and routes,
                                        and flag unhealthy delivery targets
                                        (pinned, missing, archived, not live,
@@ -51,25 +54,25 @@ READ-ONLY MODEL
   import --coordinators-file FILE --team NAME [--json]
                                        Convert a per-host coordinators file; prints only.
   coordinators [--json]                Designated coordinators on this host, plus remote entries.
-  join TEAM --registry R [--accepts-from S]...
+  join FLEET --registry R [--accepts-from S]...
                                        One-step team setup: declaration plus teams.json entry.
 
 MESSAGING
-  init TEAM (--registry R | --coordinator-self [--coordinator-pid PID])
+  init FLEET (--registry R | --coordinator-self [--coordinator-pid PID])
       [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
       [--accepts-from SENDER]... [--accepts-relay-from HUB]...
-      [--relay ROUTE:CHANNEL:SENDER=TEAM[,SENDER=TEAM...]]...
-  send TEAM[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
+      [--relay ROUTE:CHANNEL:SENDER=FLEET[@HOST][,SENDER=FLEET[@HOST]...]]...
+  send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
       [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
       [--kind info|request|hold|resume] [--private] [--from-service NAME]
-      [--from-team TEAM] [--json]
+      [--from-team FLEET] [--json]
                                        The sender team's declaration may allow-list
-                                       destinations (may_send_to: team or team@host);
+                                       destinations (may_send_to: fleet or fleet@host);
                                        refused destinations name the allowed front door.
   reply ID (--file FILE | --text TEXT) [--key KEY] [--json]
   retract ID [--json]
   status ID [--json]                   One message, from the outbox and receipts.
-  body ID [--team TEAM] [--out FILE] [--force]
+  body ID [--team FLEET] [--out FILE] [--force]
                                        The stored body of ID, byte-exact: printed
                                        exactly as sent (never the rendered,
                                        escaped form), verified against the
@@ -83,9 +86,9 @@ MESSAGING
                                        Retry deferred and ambiguous messages;
                                        --deferred retries only deferred ones.
   seen ID                              Has this host's ledger delivered ID?
-  prune [TEAM]                         Drop terminal entries 30 days past not_after.
+  prune [FLEET]                         Drop terminal entries 30 days past not_after.
   resolve ID (--fence | --mark-delivered)   Human only, on the receiving host.
-  hook [--team TEAM]                   Harness hook for the hook-inbox deliverer.
+  hook [--team FLEET]                   Harness hook for the hook-inbox deliverer.
 
 RECEIVING HOST (run by routes, not by hand)
   serve --stdio --peer HOST            Forced-command protocol endpoint.
@@ -110,7 +113,7 @@ the poster's sender ID and can post into a channel)
                                        other teams are filtered silently.
   relay setup [--team T] [--provider slack|discord|generic]
       [--channel-name NAME] [--channel ID] [--route R] [--sender-id ID]
-      [--peer ID=TEAM]... [--repo-url URL]
+      [--peer ID=FLEET[@HOST]]... [--repo-url URL]
                                        Print owner steps and config snippets.
                                        Creates no channel; writes nothing.
   relay status [--json]                Relay routes, channels, candidates.
@@ -128,16 +131,16 @@ the poster's sender ID and can post into a channel)
                                        Confirm a candidate mapping, by a
                                        trusted-route check or owner approval.
                                        Unconfirmed claims are never admitted.
-  relay trust-key TEAM@HOST [--replace] [--json]
+  relay trust-key FLEET@HOST [--replace] [--json]
                                        Trust only that team's signing key,
                                        read from its host's verified probe
                                        over a trusted route; maps no sender,
                                        so it works with a shared relay bot.
                                        Re-keying needs --replace. Releases
-                                       quarantined posts claiming TEAM@HOST.
+                                       quarantined posts claiming FLEET@HOST.
   relay keys [--json]                  List trusted signing keys.
-  relay untrust-key TEAM@HOST          Remove a trusted signing key.
-  relay reset-sig-v2 TEAM@HOST         Clear a trusted key's sticky v2
+  relay untrust-key FLEET@HOST          Remove a trusted signing key.
+  relay reset-sig-v2 FLEET@HOST         Clear a trusted key's sticky v2
                                        record after that peer rolled back
                                        to a v1 build, so its sig-only
                                        envelopes are admitted again.
@@ -514,7 +517,7 @@ fn synced_state_warning(state: &Path, config: &Path) -> Option<String> {
 const TOPOLOGY_HELP: &str = "\
 agent-teams topology check [--dir DIR] [--json]
 
-Merge the per-team topology fragments in DIR, validate them, and report
+Merge the per-fleet topology fragments in DIR, validate them, and report
 conflicts as a list. Conflicts are never silently merged.
 
 ARGUMENTS
@@ -526,14 +529,14 @@ ARGUMENTS
                instead of text lines. Also honoured as the global --json.
 
 INPUT
-  One JSON file per team, <team>.json with schema agent-utils-topology/v1
+  One JSON file per fleet, <fleet>.json with schema agent-utils-topology/v1
   (see ai_docs/plans/2026-11-12-team-topology-config.md). The global --teams
   FILE supplies the declared routes used to validate routes_override entries.
 
 WRITERS (dotsync)
   The default directory is dotsynced across hosts, and dotsync is
-  last-writer-wins: each team's fragment has exactly one writer host. Edit
-  <team>.json only on that team's writer host (normally where its lead
+  last-writer-wins: each fleet's fragment has exactly one writer host. Edit
+  <fleet>.json only on that fleet's writer host (normally where its lead
   lands it from its own harness repo); other hosts only read and check.
 
 EXIT STATUS
@@ -995,7 +998,7 @@ fn cmd_join(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let team = positional(args)
         .into_iter()
         .next()
-        .ok_or_else(|| err("usage", "join needs a TEAM name"))?;
+        .ok_or_else(|| err("usage", "join needs a FLEET name"))?;
     let rc = cmd_init(globals, args)?;
     if rc != 0 {
         return Ok(rc);
@@ -1154,7 +1157,7 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let team = positional(args)
         .into_iter()
         .next()
-        .ok_or_else(|| err("usage", "init needs a TEAM name"))?;
+        .ok_or_else(|| err("usage", "init needs a FLEET name"))?;
     if !crate::model::valid_team_name(&team) {
         return Err(err(
             "usage",
@@ -1223,7 +1226,7 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         else {
             return Err(err(
                 "usage",
-                format!("--relay {spec:?} must be ROUTE:CHANNEL:SENDER=TEAM[,SENDER=TEAM...]"),
+                format!("--relay {spec:?} must be ROUTE:CHANNEL:SENDER=FLEET[@HOST][,SENDER=FLEET[@HOST]...]"),
             ));
         };
         let mut peer_map = serde_json::Map::new();
@@ -1231,7 +1234,7 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             let Some((sender, team)) = pair.split_once('=') else {
                 return Err(err(
                     "usage",
-                    format!("--relay peer {pair:?} must be SENDER=TEAM"),
+                    format!("--relay peer {pair:?} must be SENDER=FLEET[@HOST]"),
                 ));
             };
             peer_map.insert(sender.to_string(), json!(team));
@@ -1677,7 +1680,7 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let target = positional(args)
         .into_iter()
         .next()
-        .ok_or_else(|| err("usage", "send needs TEAM[@HOST]"))?;
+        .ok_or_else(|| err("usage", "send needs FLEET[@HOST]"))?;
     let (to_team, to_host_arg) = parse_target(&target);
     let body = read_body(args)?;
     let teams = globals.load_teams()?;
@@ -3246,7 +3249,7 @@ fn cmd_relay_setup(globals: &Globals, args: &[String]) -> Result<i32, DataError>
         );
     }
     println!();
-    println!("## 3b. This team's declaration: agent-teams init {team} ... --relay {route}:{channel}:<SENDER=TEAM,...>");
+    println!("## 3b. This team's declaration: agent-teams init {team} ... --relay {route}:{channel}:<SENDER=FLEET[@HOST],...>");
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -3819,14 +3822,14 @@ fn cmd_relay_trust_key(globals: &Globals, args: &[String]) -> Result<i32, DataEr
     let target = positional(args)
         .into_iter()
         .nth(1)
-        .ok_or_else(|| err("usage", "relay trust-key needs TEAM@HOST"))?;
+        .ok_or_else(|| err("usage", "relay trust-key needs FLEET@HOST"))?;
     let (team, host) = target
         .split_once('@')
         .filter(|(team, host)| !team.is_empty() && !host.is_empty())
         .ok_or_else(|| {
             err(
                 "usage",
-                format!("relay trust-key needs TEAM@HOST, not {target:?}"),
+                format!("relay trust-key needs FLEET@HOST, not {target:?}"),
             )
         })?;
     let (team, host) = (team.to_string(), host.to_string());
@@ -3953,14 +3956,14 @@ fn cmd_relay_untrust_key(globals: &Globals, args: &[String]) -> Result<i32, Data
     let target = positional(args)
         .into_iter()
         .nth(1)
-        .ok_or_else(|| err("usage", "relay untrust-key needs TEAM@HOST"))?;
+        .ok_or_else(|| err("usage", "relay untrust-key needs FLEET@HOST"))?;
     let (team, host) = target
         .split_once('@')
         .filter(|(team, host)| !team.is_empty() && !host.is_empty())
         .ok_or_else(|| {
             err(
                 "usage",
-                format!("relay untrust-key needs TEAM@HOST, not {target:?}"),
+                format!("relay untrust-key needs FLEET@HOST, not {target:?}"),
             )
         })?;
     if crate::relay::untrust_key(&globals.state, team, host)? {
@@ -3976,14 +3979,14 @@ fn cmd_relay_reset_sig_v2(globals: &Globals, args: &[String]) -> Result<i32, Dat
     let target = positional(args)
         .into_iter()
         .nth(1)
-        .ok_or_else(|| err("usage", "relay reset-sig-v2 needs TEAM@HOST"))?;
+        .ok_or_else(|| err("usage", "relay reset-sig-v2 needs FLEET@HOST"))?;
     let (team, host) = target
         .split_once('@')
         .filter(|(team, host)| !team.is_empty() && !host.is_empty())
         .ok_or_else(|| {
             err(
                 "usage",
-                format!("relay reset-sig-v2 needs TEAM@HOST, not {target:?}"),
+                format!("relay reset-sig-v2 needs FLEET@HOST, not {target:?}"),
             )
         })?;
     if crate::relay::reset_trusted_key_sig_v2(&globals.state, team, host)? {

@@ -1,8 +1,9 @@
 # agent-teams user guide
 
 `agent-teams` carries a message from one team's coordinator to another's,
-across hosts, exactly once. A **team** is a coordinator plus the workers it
-manages, on one host. Control inside a team is a tree: the registry's
+across hosts, exactly once. A **team** is one host's agents under one coordinator;
+a **fleet** is all the teams across hosts on the same repository
+(`FLEET@HOST`). Control inside a team is a tree: the registry's
 designated coordinator at the root, lieutenants below it. Cross-team sending
 stays with the root coordinator and registered services; a lieutenant or
 worker that needs another team asks its coordinator. Messages are addressed
@@ -20,10 +21,10 @@ by group or others are refused.
 
 - **teams.json** — `$XDG_CONFIG_HOME/agent-teams/teams.json` (or
   `$AGENT_TEAMS_FILE`, or `--teams`). A sparse routing hint: hosts with
-  ordered route names and registered services; teams with one entry per host
+  ordered route names and registered services; fleets with one entry per host
   and ordered contacts (`host`, or `session` for a runtime session); an
-  optional `topology` object naming star hubs. A team, or one of its
-  entries, may also carry its own ordered `routes` list (see "Per-team
+  optional `topology` object naming star hubs. A fleet, or one of its per-host team
+  entries, may also carry its own ordered `routes` list (see "Per-fleet
   routes" under Routes). Stale data costs a warning,
   not a misdelivery: the receiving host re-checks everything.
 - **routes.d/*.json** — route definitions by name. Private definitions (for
@@ -31,12 +32,12 @@ by group or others are refused.
   in `routes.d`, in `$AGENT_TEAMS_ROUTES_PATH` directories, and in `--routes`
   directories, one namespace. `*.example.json` files are placeholders and are
   never loaded as live routes.
-- **declaration.json** — per team per host, written by `init` under
-  `$XDG_STATE_HOME/agent-teams/teams.d/<team>/`. Names the deliverer, how
+- **declaration.json** — one per team, written by `init` under
+  `$XDG_STATE_HOME/agent-teams/teams.d/<fleet>/`. Names the deliverer, how
   the coordinator is designated (the agentctl registry's designation, or a
   pinned harness identity from `--coordinator-self`), `accepts_from` policy,
   limits, and relay hubs accepted.
-- **State** — `outbox/<id>.json` (sender), `teams.d/<team>/ledger/<id>.json`
+- **State** — `outbox/<id>.json` (sender), `teams.d/<fleet>/ledger/<id>.json`
   (receiver; the durable seen-set), `team-log.jsonl` (no bodies), `seq.json`,
   `links/<route>.json` (link health). Override with `$AGENT_TEAMS_STATE_DIR`
   or `--state-dir`; the host key with `$AGENT_TEAMS_HOST`.
@@ -58,9 +59,9 @@ directory sits under a config tree.
 
 ### Read-only model
 
-- `show [TEAM] [--json]` — teams, hosts, routes, and freshness (`stale?`
+- `show [FLEET] [--json]` — teams, hosts, routes, and freshness (`stale?`
   past 7 days unreviewed).
-- `check [TEAM[@HOST]]... [--strict] [--json]` — verifies that local
+- `check [FLEET[@HOST]]... [--strict] [--json]` — verifies that local
   entries have a live declaration and coordinator, that route names exist,
   and that a spoke has a route to the first hub (`no-hub-link`). It also
   health-checks every local declaration's delivery target against its
@@ -81,15 +82,15 @@ directory sits under a config tree.
   and how do I message one": each row names the team, the coordinator,
   live or stale, the harness working directory, and the repository
   origin when one was found.
-- `join TEAM --registry R [--accepts-from SENDER]...` — one-step team
+- `join FLEET --registry R [--accepts-from SENDER]...` — one-step team
   setup on this host: writes the declaration like `init`, then adds this
   host's entry to teams.json when it is not there yet.
 - `relay setup|status|announce|teams|confirm|ban|alarms` and `relay-in` —
   the chat relay: onboarding, discovery, stranger alarms, and the bridge's
   inbound hand-off (see "Chat relay" below). A **team** is one host's
-  agents under one coordinator (`TEAM@HOST`); a **fleet** is all the teams
-  across hosts on the same repository (the name before the `@`). Relay
-  mappings name a fleet plus a team (`FLEET@HOST`).
+  agents under one coordinator; a **fleet** is all the teams across
+  hosts on the same repository. In `FLEET@HOST` the name before the `@`
+  is the fleet and the whole address names one team.
 
 ### The host coordinator index
 
@@ -105,7 +106,7 @@ No secrets; written atomically; `coordinator clear` removes the entry.
 It lives in host state, never in synced config. The registry's own
 `coordinator.json` remains the authority - the index is a discovery
 cache, so readers treat dead harnesses and changed boots as stale rows,
-and `send TEAM` can fall back to it: a team missing from teams.json
+and `send FLEET` can fall back to it: a team missing from teams.json
 resolves through a live index entry on this host, addressed at its
 designated coordinator over the local route.
 
@@ -120,7 +121,7 @@ explicit rule.
 
 ### Messaging
 
-- `init TEAM (--registry R | --coordinator-self [--coordinator-pid PID])
+- `init FLEET (--registry R | --coordinator-self [--coordinator-pid PID])
   [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
   [--accepts-from SENDER]... [--accepts-relay-from HUB]...` — declares this
   host's team. Prefer `--registry R`: the declaration then names only the
@@ -131,10 +132,10 @@ explicit rule.
   existing `comment`, `notes`, `may_send_to` and (when `--accepts-from` is
   absent) policy. For a `command` deliverer, everything after `--argv` is
   the command.
-- `send TEAM[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
+- `send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
   [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
   [--kind info|request|hold|resume|reply] [--private]
-  [--from-service NAME] [--from-team TEAM] [--json]`
+  [--from-service NAME] [--from-team FLEET] [--json]`
   - `--file -` reads the body from stdin. DUR is seconds or `s/m/h/d`;
     TIME is RFC 3339 UTC. Default TTL: the receiving team's
     `default_ttl_seconds`, else 2 hours; never beyond its `max_ttl_seconds`
@@ -152,17 +153,17 @@ explicit rule.
     limit, is paced: the receiver answers `deferred` and records nothing,
     so the sender keeps the message and its pump retries it once the hour
     slides. One notice per sender per day
-    (`teams.d/<team>/notices/rate-paced-<sender>-<date>.json`, event
+    (`teams.d/<fleet>/notices/rate-paced-<sender>-<date>.json`, event
     `rate-paced-notice`) tells the coordinator.
   - A body over the receiving team's `max_bytes` (default 8192) is
     delivered with a `[relay warning: N bytes, over this team's max_bytes
     M]` line, never refused (#2420). A body over both `max_bytes` and
-    16 KiB is saved to `teams.d/<team>/bodies/<id>.txt` (private, kept as
+    16 KiB is saved to `teams.d/<fleet>/bodies/<id>.txt` (private, kept as
     long as the message's ledger entry), and the coordinator gets the
     file's path and sha256 on the warning line and the body's first 20
     lines, so nothing is lost and a lane's context is not flooded.
   - A team's declaration may carry a `may_send_to` allow list: entries are
-    `team` (any host) or `team@host` (only that host — the front door).
+    `fleet` (any host) or `fleet@host` (only that host — the front door).
     `send` and `reply` refuse a destination outside the sender team's list
     (`refused: may-send-to`, naming the allowed front door; exit non-zero,
     nothing queued). Same-team sends are always allowed, and an absent or
@@ -186,7 +187,7 @@ explicit rule.
   - `--from-service NAME` needs NAME registered for this host with a systemd
     unit and this process inside that unit; it is refused when an agent
     harness is in the ancestry. The service sends as its own team: the
-    entry's `"team"` (`services.NAME = {"unit": "...", "team": "TEAM"}`)
+    entry's `"team"` (`services.NAME = {"unit": "...", "team": "FLEET"}`)
     wins, then `--from-team`; with neither, a host declaring exactly one
     team keeps the legacy behaviour, and a host declaring several refuses
     rather than attribute the message to the wrong team. The named team
@@ -197,7 +198,7 @@ explicit rule.
   `reply:<ID>`, so answering twice sends one reply.
 - `retract ID` — cancels a message not yet typed (this host's ledger).
 - `status ID [--json]`, `outbox [--json]` — sender-side views.
-- `body ID [--team TEAM] [--out FILE] [--force]` — the stored body of a message, byte-exact as sent (never the rendered form, whose header-like lines are indented and counted in an `[escaped: ...]` line under the message header). The body comes from the sender outbox, the receiving team's ledger envelope, or an oversize saved body file, and is verified against its stored `body_sha256` before it is printed or written; the command says (on stderr, or in its `--out` line) which copy it printed. If verified copies under different teams disagree, the ID is ambiguous: name `--team`, and nothing is printed. `--out` writes through a temp file plus rename at mode 0600, refuses a symlinked target, and refuses to overwrite without `--force`. Unknown flags, and `--out`/`--team` without a value, are usage errors. When no stored body remains (for example after its ledger entry was pruned), the command refuses by name and prints nothing.
+- `body ID [--team FLEET] [--out FILE] [--force]` — the stored body of a message, byte-exact as sent (never the rendered form, whose header-like lines are indented and counted in an `[escaped: ...]` line under the message header). The body comes from the sender outbox, the receiving team's ledger envelope, or an oversize saved body file, and is verified against its stored `body_sha256` before it is printed or written; the command says (on stderr, or in its `--out` line) which copy it printed. If verified copies under different teams disagree, the ID is ambiguous: name `--team`, and nothing is printed. `--out` writes through a temp file plus rename at mode 0600, refuses a symlinked target, and refuses to overwrite without `--force`. Unknown flags, and `--out`/`--team` without a value, are usage errors. When no stored body remains (for example after its ledger entry was pruned), the command refuses by name and prints nothing.
 - `pump [--retry-refused] [--deferred]` — retries deferred and ambiguous messages: asks
   the receiver first, resends the same ID only when the receipt says
   unknown, and never tries a second contact after ambiguity without a
@@ -207,7 +208,7 @@ explicit rule.
   receivers deliver it late with the warning on its first line. A day
   past its `not_after`, one notice tells the sending team: the outbox
   entry gets `overdue_notice_at`, and agentctl watch-agents reads
-  `teams.d/<team>/notices/<id>.json` (event `overdue-notice`) and tells
+  `teams.d/<fleet>/notices/<id>.json` (event `overdue-notice`) and tells
   the coordinator as an alarm, not as a refusal.
   `--deferred` retries only messages that never reached a receiver
   (state `deferred`); `agentctl watch-agents` pumps that way. One pump runs
@@ -222,7 +223,7 @@ explicit rule.
 - `seen ID` — this host's ledger state for an ID.
 - `resolve ID (--fence | --mark-delivered)` — human-only settlement on the
   receiving host.
-- `hook [--team TEAM]` — the harness hook for `hook-inbox`: claims items by
+- `hook [--team FLEET]` — the harness hook for `hook-inbox`: claims items by
   rename, re-checks expiry and tombstones, prints what survives, including
   ledgerless late parts, unverified and unparseable posts, and alarms. An
   item it cannot print is named with the reason and where it is kept, never
@@ -247,7 +248,7 @@ accept whose delivery target is missing or archived answers
 on the receiving host, the message stays in the sender's outbox as
 `deferred` with the reason beside it (`deferred` is a state every build's
 `pump` retries, so an older sender retries it too), and the receiving host
-records a notice under `teams.d/<team>/notices/`, which `agentctl
+records a notice under `teams.d/<fleet>/notices/`, which `agentctl
 watch-agents` tells the designated coordinator once per message and then
 moves to `notices-told/`. A hand-over that fails after the claim (the hook
 inbox cannot be written, the queue proves the item absent, the command
@@ -355,11 +356,11 @@ the sender asks for a receipt; it never resends blind.
   and the walk's other rules (order, pinning, failover to ssh/node-exec)
   apply unchanged: the relay is a route like any other, chosen last.
 
-### Per-team routes and relay fallback
+### Per-fleet routes and relay fallback
 
-A host's `routes` list is only the default. A team may carry its own
-ordered `routes` in teams.json, and one entry may carry its own, winning
-over the team's: the entry's list wins, then the team's, then the host's,
+A host's `routes` list is only the default. A fleet may carry its own
+ordered `routes` in teams.json, and one per-host team entry may carry its
+own, winning over the fleet's: the entry's list wins, then the fleet's, then the host's,
 and the relay still sorts last within whichever list applies. That is how
 the relay becomes a fallback for one team only:
 
@@ -370,7 +371,7 @@ the relay becomes a fallback for one team only:
 ]}
 ```
 
-A relay route named in a team's or entry's own list is the
+A relay route named in a fleet's or entry's own list is the
 destination's explicit opt-in. Every other relay route is kept only
 when BOTH teams are **relay-enabled** for it — each one's declaration on
 the sending host names a `relay_channels` entry for that route — and
@@ -561,7 +562,7 @@ for nothing in any host's route list: mirror routes are found in
 - Only relay-enabled teams are mirrored, on BOTH sides: the sending
   team's declaration and the destination team's declaration on the
   sending host must each name a `relay_channels` entry for that route,
-  and the sender must hold a signing key for its team@host (an unsigned
+  and the sender must hold a signing key for its fleet@host (an unsigned
   mirror copy is indistinguishable from a stranger's post at the
   receiver, whose bridge must also have confirmed that key through the
   usual announce/confirm). A team with no relay is never mirrored.
@@ -669,13 +670,13 @@ confirmed automatically. Otherwise the owner approves with one line
 (`relay confirm SENDER --owner-approved`). Never admit an unconfirmed
 claim. When several teams share one relay bot,
 `confirm` rightly refuses to remap the bot to a second team; trust that
-team's signing key on its own with `relay trust-key TEAM@HOST`, which
+team's signing key on its own with `relay trust-key FLEET@HOST`, which
 reads the team's `relay_pubkey` from its host's probe over an
 already-trusted route (routes that cannot reach that host are never
 probed, and the probe's own host must match) and records only the key.
-`relay keys` lists trusted keys and `relay untrust-key TEAM@HOST`
+`relay keys` lists trusted keys and `relay untrust-key FLEET@HOST`
 removes one; re-keying needs `--replace`. trust-key also releases
-quarantined posts claiming that team@host and closes their alarms.
+quarantined posts claiming that fleet@host and closes their alarms.
 Signed admission
 consults the trusted key and the declaration's peer list, never the
 sender mapping, so key-only trust is exactly what a shared bot needs. A
@@ -716,7 +717,7 @@ its `not_after` (beyond the ledger's horizon, where a replay cannot be
 ruled out) is delivered with `warning: UNVERIFIED: more than 30 days late;
 a replay cannot be ruled out; reconfirm before acting`. Its proof is
 replaced by `sender UNVERIFIED`, and one notice
-(`teams.d/<team>/notices/<id>.json`, event `replay-unproven-notice`) tells
+(`teams.d/<fleet>/notices/<id>.json`, event `replay-unproven-notice`) tells
 the coordinator. Its entry is kept 30 days from its arrival, so a copy is
 a known duplicate.
 

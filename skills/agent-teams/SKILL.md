@@ -5,7 +5,9 @@ description: Message another team's coordinator across hosts, exactly once, with
 
 # agent-teams
 
-A team is a coordinator plus the workers it manages, on one host. `agent-teams`
+A team is one host's agents under one coordinator. A fleet is all the
+teams across hosts on the same repository; in `FLEET@HOST` the name before
+the `@` is the fleet and the whole address names one team. `agent-teams`
 carries a message from one team's coordinator to another team's designated
 coordinator, across hosts, exactly once: the receiving host claims the message
 ID in its team ledger before typing anything, so retries, second routes, and
@@ -50,7 +52,7 @@ The installed command is the authority for its own usage:
 Run `agent-teams coordinators` before guessing: it lists every designated
 coordinator on this host from the host index (team, live or stale,
 harness directory, repository origin), plus the teams file's remote
-entries and their routes. `agent-teams send TEAM` resolves a team that
+entries and their routes. `agent-teams send FLEET` resolves a team that
 is missing from teams.json through a live index entry on this host, so
 messaging a neighbouring harness's coordinator is just:
 
@@ -58,7 +60,7 @@ messaging a neighbouring harness's coordinator is just:
 agent-teams send their-team --text "..."
 ```
 
-New team on this host: `agent-teams join TEAM --registry <registry>`
+New team on this host: `agent-teams join FLEET --registry <registry>`
 writes the declaration and the teams.json entry in one step. Senders
 with no explicit `accepts_from` rule who are designated coordinators on
 the same host are accepted by default (same user, same host trust);
@@ -67,7 +69,7 @@ an explicit rule always wins.
 ## Send, reply, track
 
 ```bash
-agent-teams send TEAM[@HOST] --file MSG.md --key HANDOFF-SLUG
+agent-teams send FLEET[@HOST] --file MSG.md --key HANDOFF-SLUG
 agent-teams reply ID --file REPLY.md        # ID from the typed message
 agent-teams status ID                       # outbox + receiver receipt
 agent-teams pump                            # retry deferred/ambiguous

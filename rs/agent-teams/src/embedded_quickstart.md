@@ -12,6 +12,10 @@ claims that ID in the team's ledger before handing it to a local deliverer,
 so a second route or a retry can never deliver it twice. Nothing drives a
 remote host's terminal: the receiving host does its own typing.
 
+A team is one host's agents under one coordinator. A fleet is all the
+teams across hosts on the same repository; in `FLEET@HOST` the name before
+the `@` is the fleet and the whole address names one team.
+
 **Dependencies.** One Rust binary per host. No Herdr, no agentctl and no chat
 bridge are required: with the `hook-inbox` deliverer a harness hook prints
 messages at the next turn boundary. With agentctl, the `agentctl-queue`
@@ -76,9 +80,9 @@ snippets; it creates no channel. Unconfirmed bots in the channel are loud
 strangers — quarantined and alarmed to the coordinator, never silently
 dropped — until confirmed (`relay confirm`) or banned (`relay ban`).
 
-Two relay options build on that. **Per-team routes:** a team or one of its
+Two relay options build on that. **Per-fleet routes:** a fleet or one of its per-host team
 entries in teams.json may carry its own `routes` list (the entry's wins,
-then the team's, then the host's), and a relay inherited from a host list
+then the fleet's, then the host's), and a relay inherited from a host list
 is used only when both teams' declarations name `relay_channels` for it —
 so the relay is a fallback for relay-enabled teams when a direct route is
 down, and never carries a team with no relay. Upgrade every build sharing

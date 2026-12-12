@@ -9,7 +9,8 @@ agent-teams check        # verify declarations, contacts and routes
 agent-teams send other-team --file msg.md
 ```
 
-A team is a coordinator plus the workers it manages, on one host. Only the
+A team is one host's agents under one coordinator; a fleet is all the
+teams across hosts on the same repository (`FLEET@HOST`). Only the
 root coordinator (proved by process ancestry over the `managed_by` tree) or
 a registered service may send, and only to another team's coordinator.
 Delivery goes through a `Deliverer` trait (agentctl queue, hook inbox,

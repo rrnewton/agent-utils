@@ -8,8 +8,9 @@ description: Activate and operate the agent-teams chat relay for one fleet - sug
 The chat relay is a third `agent-teams` delivery route through a shared
 chat channel, beside ssh and node-exec. The owner can read the inter-team
 traffic there. Words: a **team** is one host's agents under one
-coordinator (`TEAM@HOST`); a **fleet** is all the teams across hosts on
-the same repository (the name before the `@`).
+coordinator; a **fleet** is all the teams across hosts on
+the same repository. In `FLEET@HOST` the name before the `@` is the fleet
+and the whole address names one team.
 
 The installed command is the authority: `agent-teams relay setup`,
 `relay status`, `relay announce`, `relay teams`, `relay confirm`,
