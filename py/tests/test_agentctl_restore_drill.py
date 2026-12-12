@@ -56,6 +56,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType, TracebackType
 from typing import cast
@@ -1501,13 +1502,36 @@ def _force_fuse_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     The proofs below assert a FUSE mount is visible and then gone; on
     a host where the kernel backend is usable (passwordless sudo) the
     auto backend mounts ext4 instead and the premise silently
-    vanishes, so the backend is forced and the proof skips only
-    where FUSE itself is unavailable.
+    vanishes, so the backend is forced. The proof skips where FUSE
+    itself is unavailable, and -- below -- where the forced fuse2fs
+    ignores O_TRUNC and provision therefore refuses it.
     """
 
     if not slotimage.fuse_available():
         pytest.skip("no fuse2fs or /dev/fuse on this host")
     monkeypatch.setenv("WRKSLOTS_IMAGE_BACKEND", "fuse")
+
+
+# #1599 image-fuse-otrunc, as in the slot-image lifecycle tests: fuse is
+# forced here even where the kernel backend is usable, and a
+# truncate-ignoring fuse2fs makes provision correctly refuse the fresh
+# image, so no real FUSE mount can be exercised. The two proofs that
+# provision through the forced backend (the failing drill and the SIGTERM
+# child) assert that named refusal undid everything, then skip naming the
+# lost coverage; a failed undo or any residue still fails. The same
+# failing and SIGTERM teardown runs on every host against a fake mount
+# table (test_fake_host_drill_failing_test_leaves_no_fuse_mount and
+# test_fake_host_drill_sigterm_mid_run_leaves_no_fuse_mount). The
+# deliberate-leak proof below mounts directly, without provisioning, so
+# the O_TRUNC probe never runs and it stays real on such a host.
+_OTRUNC_REFUSAL = "ignores O_TRUNC"
+
+
+def _assert_otrunc_refusal_undid(root: Path, message: str) -> None:
+    """The refusal itself is the product working; residue still fails."""
+    assert "it was unmounted again" in message, message
+    assert sorted(root.rglob("*.img")) == [], message
+    assert _fuse_mounts_under([root]) == [], message
 
 
 @pytest.mark.parametrize("failure", [AssertionError, TimeoutError])
@@ -1525,13 +1549,38 @@ def test_drill_failing_test_leaves_no_fuse_mount(
     root = tmp_path / "drill"
     root.mkdir()
     previous_handler = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(failure):
+    refusal: str | None = None
+    forced = False
+    try:
         with Drill(root, slot_representation="image") as drill:
-            drill.create_slot("slot01", "slotlane")
-            assert "slot01" in drill.image_slots
-            assert _fuse_mounts_under([root]), "image slot mount not visible"
-            assert signal.getsignal(signal.SIGTERM) == drill._handle_sigterm
-            raise failure("forced failure after mount")
+            try:
+                drill.create_slot("slot01", "slotlane")
+            except AssertionError as exc:
+                if _OTRUNC_REFUSAL not in str(exc):
+                    raise
+                refusal = str(exc)
+                # Before teardown's sweep could mask a leftover mount.
+                _assert_otrunc_refusal_undid(root, refusal)
+            if refusal is None:
+                assert "slot01" in drill.image_slots
+                assert _fuse_mounts_under([root]), "image slot mount not visible"
+                assert signal.getsignal(signal.SIGTERM) == drill._handle_sigterm
+                forced = True
+                raise failure("forced failure after mount")
+    except Exception as exc:
+        # Only the forced failure itself is expected: a bare
+        # pytest.raises(AssertionError) also swallowed the create
+        # assertion above, so the AssertionError case passed with no
+        # mount ever made (#1599 image-fuse-otrunc).
+        if not forced or type(exc) is not failure or str(exc) != "forced failure after mount":
+            raise
+    if refusal is not None:
+        pytest.skip(
+            "real failing-drill FUSE teardown coverage lost: the forced "
+            f"fuse2fs {_OTRUNC_REFUSAL} and provision refused it "
+            "(#1599 image-fuse-otrunc)"
+        )
+    assert forced
     assert _fuse_mounts_under([root]) == []
     # Teardown restored whatever handler preceded the drill, even on
     # the failure path.
@@ -1601,6 +1650,106 @@ def _bare_drill(root: Path) -> Drill:
     drill.home = None
     drill.session = "bare"
     return drill
+
+
+@contextmanager
+def _fake_fuse_drill(root: Path) -> Iterator[Drill]:
+    """A bare drill whose slot and state images are mounted in a fake table.
+
+    #1599 image-fuse-otrunc: for hosts where the forced fuse2fs refuses
+    provision. Only the mount seams are fake -- the verification table
+    (a JSON file under ``root``, so a SIGTERM child's mounts are visible
+    to its parent) and ``slotimage.unmount`` -- plus the slot-manager
+    call and the session probe a bare drill has no server for. The slot
+    manager releases only the slot image, so the state mount survives it
+    and teardown's sweep is what must release that one. Close, the
+    SIGTERM handler, the tracked unmount, and the sweep are the drill's
+    own. A real fuse2fs server and lazy detach stay with the real tests.
+    """
+
+    images = root / "images"
+    slot_point = root / "slot01"
+    state_point = images / "state-mount"
+    for directory in (images, slot_point, state_point):
+        directory.mkdir(parents=True, exist_ok=True)
+    for image in (images / "slot.img", images / "state.img"):
+        image.write_bytes(b"image")
+    table_path = root / "fake-mounts.json"
+
+    def write_table(entries: Sequence[slotimage.MountEntry]) -> None:
+        table_path.write_text(
+            json.dumps([[str(e.mount_point), e.fstype, e.source] for e in entries]),
+            encoding="utf-8",
+        )
+
+    def table() -> list[slotimage.MountEntry]:
+        rows = cast(list[list[str]], json.loads(table_path.read_text(encoding="utf-8")))
+        return [slotimage.MountEntry(Path(row[0]), row[1], row[2]) for row in rows]
+
+    def fake_unmount(image_file: Path, mount_point: Path) -> list[str]:
+        entries = table()
+        assert all(
+            entry.source == str(image_file)
+            for entry in entries
+            if entry.mount_point == mount_point
+        )
+        write_table([entry for entry in entries if entry.mount_point != mount_point])
+        return []
+
+    write_table([
+        slotimage.MountEntry(slot_point, "fuse.ext4", str(images / "slot.img")),
+        slotimage.MountEntry(state_point, "fuse.ext4", str(images / "state.img")),
+    ])
+    drill = _bare_drill(root)
+    drill.image_slots = ["slot01"]
+
+    def wrkslots_project(
+        *args: str, timeout: float = 900,
+    ) -> subprocess.CompletedProcess[str]:
+        del timeout
+        assert args == ("image", "unmount", "slot01"), args
+        slotimage.unmount(images / "slot.img", slot_point)
+        return subprocess.CompletedProcess(args=list(args), returncode=0, stdout="", stderr="")
+
+    setattr(drill, "wrkslots_project", wrkslots_project)
+    setattr(drill, "_session_socket_probe", lambda: (True, None))
+    original_table = slotimage.verification_table
+    original_unmount = slotimage.unmount
+    original_forget = slotimage._forget_host_table
+    slotimage.verification_table = table
+    slotimage.unmount = fake_unmount
+    slotimage._forget_host_table = lambda: None
+    drill._install_sigterm_handler()
+    try:
+        yield drill
+    finally:
+        drill._restore_sigterm_handler()
+        slotimage.verification_table = original_table
+        slotimage.unmount = original_unmount
+        slotimage._forget_host_table = original_forget
+
+
+@pytest.mark.parametrize("failure", [AssertionError, TimeoutError])
+def test_fake_host_drill_failing_test_leaves_no_fuse_mount(
+    tmp_path: Path, failure: type[BaseException],
+) -> None:
+    """#1599: the failing-drill teardown on a host with no safe forced fuse.
+
+    Both failures exit through the context manager after the slot and
+    state mounts are visible; ``match`` pins the forced failure, so a
+    teardown assertion cannot satisfy the AssertionError case.
+    """
+
+    root = tmp_path / "drill"
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    with _fake_fuse_drill(root) as drill:
+        assert len(_fuse_mounts_under([root])) == 2
+        assert signal.getsignal(signal.SIGTERM) == drill._handle_sigterm
+        with pytest.raises(failure, match="forced failure after mount"):
+            with drill:
+                raise failure("forced failure after mount")
+        assert _fuse_mounts_under([root]) == []
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
 
 
 def test_drill_close_lane_listing_failure_still_unmounts_and_restores_handler(
@@ -1847,6 +1996,37 @@ with Drill(root, slot_representation="image") as drill:
 """
 
 
+def _start_sigterm_child(
+    tmp_path: Path, root: Path, script: str,
+) -> tuple[subprocess.Popen[str], Path]:
+    ready = tmp_path / "ready"
+    child_script = tmp_path / "sigterm_child.py"
+    child_script.write_text(script, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "py")
+    process = subprocess.Popen(
+        [sys.executable, str(child_script), str(root), str(ready)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return process, ready
+
+
+def _sigterm_child_early_output(
+    process: subprocess.Popen[str], ready: Path,
+) -> str | None:
+    """None once the child signals readiness; its output if it exited first."""
+    deadline = time.monotonic() + 600
+    while not ready.is_file():
+        if process.poll() is not None:
+            return process.stdout.read() if process.stdout is not None else ""
+        assert time.monotonic() < deadline, "sigterm child never became ready"
+        time.sleep(0.1)
+    return None
+
+
 def test_drill_sigterm_mid_run_leaves_no_fuse_mount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1863,26 +2043,20 @@ def test_drill_sigterm_mid_run_leaves_no_fuse_mount(
     root = tmp_path / "sigterm-drill"
     root.mkdir()
     _register_drill_root(root)
-    ready = tmp_path / "ready"
-    child_script = tmp_path / "sigterm_child.py"
-    child_script.write_text(_SIGTERM_CHILD, encoding="utf-8")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "py")
-    process = subprocess.Popen(
-        [sys.executable, str(child_script), str(root), str(ready)],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    process, ready = _start_sigterm_child(tmp_path, root, _SIGTERM_CHILD)
     try:
-        deadline = time.monotonic() + 600
-        while not ready.is_file():
-            if process.poll() is not None:
-                output = process.stdout.read() if process.stdout is not None else ""
-                raise AssertionError(f"sigterm child exited early: {output}")
-            assert time.monotonic() < deadline, "sigterm child never became ready"
-            time.sleep(0.1)
+        early = _sigterm_child_early_output(process, ready)
+        if early is not None:
+            if _OTRUNC_REFUSAL not in early:
+                raise AssertionError(f"sigterm child exited early: {early}")
+            # Provision refused before readiness. The named undo must be
+            # complete -- no images, no mount -- or this fails instead.
+            _assert_otrunc_refusal_undid(root, early)
+            pytest.skip(
+                "real SIGTERM FUSE teardown coverage lost: the forced "
+                f"fuse2fs {_OTRUNC_REFUSAL} and provision refused it "
+                "(#1599 image-fuse-otrunc)"
+            )
         assert _fuse_mounts_under([root]), "child image slot mount not visible"
         process.send_signal(signal.SIGTERM)
         output, _ = process.communicate(timeout=300)
@@ -1893,3 +2067,45 @@ def test_drill_sigterm_mid_run_leaves_no_fuse_mount(
             process.kill()
             process.wait(timeout=30)
         _sweep_fuse_mounts([root])
+
+
+_FAKE_SIGTERM_CHILD = """
+import sys
+import time
+from pathlib import Path
+
+from tests.test_agentctl_restore_drill import _fake_fuse_drill
+
+root = Path(sys.argv[1])
+ready = Path(sys.argv[2])
+with _fake_fuse_drill(root):
+    ready.write_text("ready\\n", encoding="utf-8")
+    while True:
+        time.sleep(3600)
+"""
+
+
+def test_fake_host_drill_sigterm_mid_run_leaves_no_fuse_mount(tmp_path: Path) -> None:
+    """#1599: the SIGTERM teardown on a host with no safe forced fuse.
+
+    A real child process, so the handler really runs from a signal
+    rather than a call: the fake table on disk shows both mounts before
+    SIGTERM and none after, and the child still terminates as signalled.
+    """
+
+    root = tmp_path / "sigterm-drill"
+    root.mkdir()
+    process, ready = _start_sigterm_child(tmp_path, root, _FAKE_SIGTERM_CHILD)
+    try:
+        early = _sigterm_child_early_output(process, ready)
+        assert early is None, f"sigterm child exited early: {early}"
+        table_path = root / "fake-mounts.json"
+        assert len(json.loads(table_path.read_text(encoding="utf-8"))) == 2
+        process.send_signal(signal.SIGTERM)
+        output, _ = process.communicate(timeout=300)
+        assert process.returncode == -signal.SIGTERM, output
+        assert json.loads(table_path.read_text(encoding="utf-8")) == [], output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
