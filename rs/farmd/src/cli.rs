@@ -1,0 +1,347 @@
+//! Bounded hand-rolled CLI: `quickstart`, `userguide`, `--help`, and
+//! per-subcommand help, per repository convention.
+
+use crate::*;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+farmd -- loopback pull-worker job farm prototype (slice 1, #3008 job-farm-prototype)
+
+Whole runs spread over workers that only dial out and claim only when the
+local box says yes. Jobs name a worker-configured profile, never a command.
+Loopback only, no TLS, trusted code only: not wide-area safety.
+
+Usage: farmd <command> [options]     (farmd help <command> for details)
+  quickstart   first farm in a few minutes
+  userguide    every rule, default, and refusal
+  token mint   mint a submitter|worker|admin token (hash stored, shown once)
+  serve        queue server on a loopback listener
+  worker       pull worker from a strict JSON config
+  submit       submit a whole run (optional git bundle at an exact commit)
+  status       one job plus why it waits
+  queue        all visible jobs and workers (--explain adds the reasons)
+  cancel       cancel a queued job or tombstone a running one
+  wait         poll until terminal (exit 0 only on succeeded)
+  collect      write job.json, the log, and hashed artifacts to a directory
+
+Client options on submit/status/queue/cancel/wait/collect/worker:
+  --server ADDR       default 127.0.0.1:7411
+  --token-file FILE   mode-600 token file (required; tokens never ride argv)
+";
+
+fn help(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\n  Prints a 256-bit token once; only its SHA-256 is stored under DIR/tokens/.\n  Save it mode 600:  (umask 077; farmd token mint ... > w1.token)\n",
+        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--class-credit ci=7200000]...\n  Loopback only: a non-loopback --listen refuses by name. Port 0 picks a free\n  port. Prints one JSON line {\"listening\":...,\"state\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
+        "worker" => "farmd worker --config FILE --server ADDR --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...]}}.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
+        "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
+        "status" => "farmd status --job ID --server ADDR --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
+        "queue" => "farmd queue [--explain] --server ADDR --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
+        "cancel" => "farmd cancel --job ID --server ADDR --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
+        "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
+        "collect" => "farmd collect --job ID --out DIR --server ADDR --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+struct Opts(BTreeMap<String, Vec<String>>);
+
+impl Opts {
+    fn get(&self, k: &str) -> Option<&str> {
+        self.0.get(k).and_then(|v| v.last()).map(|s| s.as_str())
+    }
+    fn req(&self, k: &str) -> Result<&str, String> {
+        self.get(k)
+            .ok_or_else(|| format!("missing --{k} (see farmd --help)"))
+    }
+    fn all(&self, k: &str) -> Vec<String> {
+        self.0.get(k).cloned().unwrap_or_default()
+    }
+    fn flag(&self, k: &str) -> bool {
+        self.0.contains_key(k)
+    }
+    fn num(&self, k: &str, default: u64) -> Result<u64, String> {
+        self.get(k).map_or(Ok(default), |v| {
+            v.parse()
+                .map_err(|_| format!("--{k} {v:?} is not a number"))
+        })
+    }
+}
+
+fn parse_opts(args: &[String], allowed: &[&str], bools: &[&str]) -> Result<Opts, String> {
+    let mut o = Opts::default();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(k) = args[i].strip_prefix("--") else {
+            return Err(format!(
+                "unexpected argument {:?} (options start --)",
+                args[i]
+            ));
+        };
+        if !allowed.contains(&k) && !bools.contains(&k) {
+            return Err(format!("unknown option --{k}"));
+        }
+        if bools.contains(&k) {
+            o.0.entry(k.into()).or_default();
+            i += 1;
+        } else {
+            let v = args.get(i + 1).ok_or(format!("--{k} needs a value"))?;
+            o.0.entry(k.into()).or_default().push(v.clone());
+            i += 2;
+        }
+    }
+    Ok(o)
+}
+
+const CLIENT: [&str; 2] = ["server", "token-file"];
+
+fn client(o: &Opts) -> Result<(String, String), String> {
+    Ok((
+        o.get("server").unwrap_or("127.0.0.1:7411").into(),
+        read_token_file(Path::new(o.req("token-file")?))?,
+    ))
+}
+
+fn call(
+    o: &Opts,
+    verb: &str,
+    body: serde_json::Value,
+    blob: &[u8],
+) -> Result<(serde_json::Value, Vec<u8>), String> {
+    let (addr, token) = client(o)?;
+    request(&addr, Some(&token), verb, body, blob)
+}
+
+fn print(v: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap());
+}
+
+/// Entry point; returns the process exit code.
+pub fn main(args: Vec<String>) -> i32 {
+    match run(&args) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("farmd: {e}");
+            1
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let Some(cmd) = args.first().map(|s| s.as_str()) else {
+        print!("{USAGE}");
+        return Ok(());
+    };
+    let rest = &args[1..];
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", help(cmd).unwrap_or(USAGE));
+        return Ok(());
+    }
+    match cmd {
+        "--help" | "-h" | "help" => {
+            match rest.first() {
+                Some(c) => print!("{}", help(c).ok_or(format!("no help for {c}"))?),
+                None => print!("{USAGE}"),
+            }
+            Ok(())
+        }
+        "quickstart" => {
+            print!("{}", include_str!("embedded_quickstart.md"));
+            Ok(())
+        }
+        "userguide" => {
+            print!("{}", include_str!("embedded_userguide.md"));
+            Ok(())
+        }
+        "token" => {
+            if rest.first().map(|s| s.as_str()) != Some("mint") {
+                return Err("usage: farmd token mint --state DIR --id ID --role ROLE".into());
+            }
+            let o = parse_opts(&rest[1..], &["state", "id", "role"], &[])?;
+            println!(
+                "{}",
+                server::mint(Path::new(o.req("state")?), o.req("id")?, o.req("role")?)?
+            );
+            Ok(())
+        }
+        "serve" => {
+            let o = parse_opts(
+                rest,
+                &[
+                    "state",
+                    "listen",
+                    "lease-ms",
+                    "protected-after-ms",
+                    "log-cap-bytes",
+                    "artifact-cap-bytes",
+                    "class-credit",
+                ],
+                &[],
+            )?;
+            let mut cfg = ServerConfig::new(PathBuf::from(o.req("state")?));
+            cfg.lease_ms = o.num("lease-ms", cfg.lease_ms)?;
+            cfg.protected_after_ms = o.num("protected-after-ms", cfg.protected_after_ms)?;
+            cfg.log_cap = o.num("log-cap-bytes", cfg.log_cap)?;
+            cfg.artifact_cap = o.num("artifact-cap-bytes", cfg.artifact_cap)?;
+            for c in o.all("class-credit") {
+                let (k, v) = c
+                    .split_once('=')
+                    .ok_or(format!("--class-credit {c:?}, want class=ms"))?;
+                if !CLASSES.contains(&k) {
+                    return Err(format!("bad-class: {k}"));
+                }
+                cfg.credits_ms.insert(
+                    k.into(),
+                    v.parse().map_err(|_| format!("--class-credit {c:?}"))?,
+                );
+            }
+            server::serve(cfg, o.get("listen").unwrap_or("127.0.0.1:7411"))
+        }
+        "worker" => {
+            let o = parse_opts(rest, &["config", "server", "token-file"], &[])?;
+            let (addr, token) = client(&o)?;
+            worker::run(
+                addr,
+                token,
+                worker::load_config(Path::new(o.req("config")?))?,
+            )
+        }
+        "submit" => submit(rest),
+        "status" | "cancel" => {
+            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], "job"], &[])?;
+            print(&call(&o, cmd, json!({"job_id": o.req("job")?}), &[])?.0);
+            Ok(())
+        }
+        "queue" => {
+            let o = parse_opts(rest, &CLIENT, &["explain"])?;
+            print(&call(&o, "queue", json!({}), &[])?.0);
+            Ok(())
+        }
+        "wait" => {
+            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], "job", "timeout-ms"], &[])?;
+            let deadline = Instant::now() + Duration::from_millis(o.num("timeout-ms", 600_000)?);
+            loop {
+                let (body, _) = call(&o, "status", json!({"job_id": o.req("job")?}), &[])?;
+                let state = body["job"]["state"].as_str().unwrap_or("").to_string();
+                if !matches!(state.as_str(), "queued" | "running") {
+                    print(&body);
+                    return if state == "succeeded" {
+                        Ok(())
+                    } else {
+                        Err(format!("job {} ended {state}", o.req("job")?))
+                    };
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!("wait-timeout: {} still {state}", o.req("job")?));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        "collect" => collect(rest),
+        other => Err(format!("unknown command {other}\n{USAGE}")),
+    }
+}
+
+fn submit(rest: &[String]) -> Result<(), String> {
+    let o = parse_opts(
+        rest,
+        &[
+            CLIENT[0],
+            CLIENT[1],
+            "idempotency-key",
+            "label",
+            "class",
+            "profile",
+            "bundle",
+            "commit",
+            "tree",
+            "cpus",
+            "memory-bytes",
+            "disk-bytes",
+            "require",
+            "timeout-secs",
+            "max-attempts",
+            "output",
+        ],
+        &["exclusive"],
+    )?;
+    let (input, blob) = match o.get("bundle") {
+        Some(p) => (
+            Input {
+                kind: "git-bundle".into(),
+                blob_sha256: None,
+                commit: Some(o.req("commit")?.into()),
+                tree: Some(o.req("tree")?.into()),
+            },
+            std::fs::read(p).map_err(|e| format!("bundle {p}: {e}"))?,
+        ),
+        None => (
+            Input {
+                kind: "none".into(),
+                blob_sha256: None,
+                commit: None,
+                tree: None,
+            },
+            vec![],
+        ),
+    };
+    let spec = SubmitBody {
+        idempotency_key: o.req("idempotency-key")?.into(),
+        label: o.get("label").unwrap_or(o.req("idempotency-key")?).into(),
+        class: o.get("class").unwrap_or("ci").into(),
+        profile: o.req("profile")?.into(),
+        input,
+        resources: Resources {
+            cpus: o.num("cpus", 1)?,
+            memory_bytes: o.num("memory-bytes", 0)?,
+            disk_bytes: o.num("disk-bytes", 0)?,
+            exclusive: o.flag("exclusive"),
+        },
+        requirements: o.all("require"),
+        timeout_secs: o.num("timeout-secs", 3600)?,
+        max_attempts: o.num("max-attempts", 3)?,
+        outputs: o.all("output"),
+    };
+    print(&call(&o, "submit", serde_json::to_value(spec).unwrap(), &blob)?.0);
+    Ok(())
+}
+
+fn collect(rest: &[String]) -> Result<(), String> {
+    let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], "job", "out"], &[])?;
+    let (id, out) = (o.req("job")?.to_string(), PathBuf::from(o.req("out")?));
+    let (body, _) = call(&o, "status", json!({"job_id": id}), &[])?;
+    let job: Job = serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    std::fs::write(
+        out.join("job.json"),
+        serde_json::to_string_pretty(&job).unwrap(),
+    )
+    .map_err(|e| e.to_string())?;
+    let (_, log) = call(&o, "get-log", json!({"job_id": id, "offset": 0}), &[])?;
+    std::fs::write(out.join("job.log"), &log).map_err(|e| e.to_string())?;
+    for a in &job.artifacts {
+        let (_, bytes) = call(
+            &o,
+            "get-blob",
+            json!({"job_id": id, "sha256": a.sha256}),
+            &[],
+        )?;
+        if sha256_hex(&bytes) != a.sha256 {
+            return Err(format!(
+                "artifact-hash-mismatch: {} record {}, fetched {}",
+                a.path,
+                a.sha256,
+                sha256_hex(&bytes)
+            ));
+        }
+        atomic_write(&out.join(&a.path), &bytes)?;
+    }
+    print(
+        &json!({"job": id, "state": job.state, "out": out.display().to_string(),
+                  "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
+    );
+    Ok(())
+}

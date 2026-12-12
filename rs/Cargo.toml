@@ -26,6 +26,7 @@ members = [
     "change-classifier",
     "local-ci-hub",
     "dirsize",
+    "farmd",
 ]
 
 [workspace.package]
