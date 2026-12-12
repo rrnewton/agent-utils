@@ -399,22 +399,26 @@ with `wrkslots adopt SLOT --agent AGENT --owner-pid "$PPID" --expected-generatio
 tool shell. Until it does, the row's `owner` is null and `owner_state` is `indeterminate`: the
 owner PROCESS is unknown, because none was ever bound. A null owner says nothing about whether the
 slot is live or dead, so a sweep or cleanup job must never treat it as dead, nor as alive;
-`liveness_state` (the registered liveness authority above) decides, and `remove` and
-`recover-unbound-owner` act on that answer. (A launch that skipped `adopt` once had its live slot's
-caches swept because the null owner was read as death.) `status` says so for an agent slot: its
-JSON row carries `owner_binding: "unbound"` with an `owner_binding_detail`, and its text adds an
-`owner: unbound: the owner process is unknown (never bound); ...` line under the row; `audit` JSON
-rows carry `owner_binding: "unbound"` too. Bound rows, validate rows (their run is their liveness
-authority), and every row an older wrkslots reports carry no `owner_binding`, so its absence means
-"not reported unbound", never a binding answer; the existing fields keep their types and meanings.
-Nothing new is persisted. Both editions print the same words. `doctor` reports an agent slot still
-unbound more than 15 minutes after its create as `unbound-owner`. The finding judges no liveness
-itself, since its words come only from the stored row: unless a handoff is recorded, it always
-includes the exact `adopt` command, worded conditionally ("if `wrkslots status` shows
-liveness_state live, bind it from the agent's own tool shell with: ..."), and its remedy adds that
-a dead slot is never adopted (see `wrkslots recover-unbound-owner --help`). Once a handoff is
-recorded the finding says "handoff pending" and offers no `adopt` at all: adopting would bind a
-live owner to a slot that awaits removal and block that removal.
+`liveness_state` (the registered liveness authority above, `"alive"`, `"dead"` or
+`"unverifiable"`) decides, and `remove` and `recover-unbound-owner` act on that answer. (A launch
+that skipped `adopt` once had its live slot's caches swept because the null owner was read as
+death.) `status` says so for an agent slot: its JSON row carries `owner_binding: "unbound"` with
+an `owner_binding_detail`, and its text adds an `owner: unbound: the owner process is unknown
+(never bound); ...` line under the row; `audit` JSON rows carry `owner_binding: "unbound"` too.
+Bound rows, validate rows (their run is their liveness authority), and every row an older wrkslots
+reports carry no `owner_binding`, so its absence means "not reported unbound", never a binding
+answer; the existing fields keep their types and meanings. Nothing new is persisted. Both editions
+print the same words. `doctor` reports an agent slot still unbound more than 15 minutes after its
+create as `unbound-owner`. The finding judges no liveness itself, since its words come only from
+the stored row: unless a handoff is recorded, it always includes the exact `adopt` command, worded
+conditionally: if this slot's liveness_state in `wrkslots status --format json` is "alive", bind
+it from the agent's own tool shell with that command (the text form of `status` does not print
+`liveness_state`, and `"live"` is not one of its values). Its remedy covers all three values:
+`"alive"` adopts as above, a `"dead"` slot is never adopted (see `wrkslots recover-unbound-owner
+--help`), and an `"unverifiable"` slot is neither adopted nor recovered on that evidence -- see
+`liveness_detail`, resolve why the liveness authority could not answer, then read it again. Once a
+handoff is recorded the finding says "handoff pending" and offers no `adopt` at all: adopting
+would bind a live owner to a slot that awaits removal and block that removal.
 
 By default `audit`, like `status` and `doctor`, reads only the local machine's shard. A shard
 recorded by another machine (a stale copy, usually) is named in a NOTE -- with its machine and

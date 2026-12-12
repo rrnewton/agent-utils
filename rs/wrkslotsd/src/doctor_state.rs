@@ -349,7 +349,9 @@ const UNBOUND_OWNER_FINDING_SECONDS: i64 = 15 * 60;
 /// [`UNBOUND_OWNER_FINDING_SECONDS`] after create. The words depend only on
 /// the stored row (no live age, no liveness probe), so both editions and
 /// both doctor forms print the same finding. adopt is offered only for a
-/// slot whose liveness_state is live, and never once a handoff is recorded.
+/// slot whose liveness_state in `status --format json` is "alive" (the text
+/// form does not print that field, and "live" is not one of its values),
+/// never for "dead" or "unverifiable", and never once a handoff is recorded.
 fn unbound_owner(record: &Value, slot: Option<&str>, machine: Option<&str>) -> Option<Value> {
     if !crate::status_state::owner_unbound(record) {
         return None;
@@ -397,10 +399,10 @@ fn unbound_owner(record: &Value, slot: Option<&str>, machine: Option<&str>) -> O
         );
         (
             format!(
-                "{head}; if 'wrkslots status' shows liveness_state live, bind it from the agent's own tool shell with: {adopt}"
+                "{head}; if this slot's liveness_state in 'wrkslots status --format json' is \"alive\", bind it from the agent's own tool shell with: {adopt}"
             ),
             format!(
-                "if liveness_state is live, from the agent's own tool shell ($PPID is its harness process): {adopt}; if it is dead, never adopt: see 'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
+                "read this slot's liveness_state in 'wrkslots status --format json' (the text form does not print it): if it is \"alive\", from the agent's own tool shell ($PPID is its harness process): {adopt}; if it is \"dead\", never adopt: see 'wrkslots recover-unbound-owner --help'; if it is \"unverifiable\", neither adopt nor recover it on this evidence: see liveness_detail, resolve why the liveness authority could not answer, then read it again; diagnosis alone authorizes no mutation"
             ),
         )
     };

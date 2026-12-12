@@ -5,8 +5,9 @@
 explicit, output-only answer: ``status`` and ``audit`` JSON rows carry ``owner_binding: "unbound"``
 (bound and validate rows carry no such key, and the existing fields keep their meanings), the words
 say the owner PROCESS is unknown and liveness_state decides, and ``doctor`` flags an agent slot
-still unbound 15 minutes after create: with the exact ``adopt`` command only when liveness_state is
-live, and with no ``adopt`` at all once a handoff is recorded.
+still unbound 15 minutes after create: with the exact ``adopt`` command only when the slot's
+liveness_state in ``status --format json`` is "alive" (the text form does not print that field),
+never for "dead" or "unverifiable", and with no ``adopt`` at all once a handoff is recorded.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ def test_status_says_an_unbound_owner_is_unbound_not_dead(
     assert unbound["owner_binding"] == "unbound"
     assert unbound["owner_binding_detail"] == cli.UNBOUND_OWNER_TEXT == (
         "unbound: the owner process is unknown (never bound); a null owner is not "
-        "evidence of death; liveness_state decides whether the slot is live or dead"
+        'evidence of death; liveness_state reports "alive", "dead" or "unverifiable"'
     )
     # A bound row carries no owner_binding, as rows from older wrkslots do not.
     assert "owner_binding" not in bound and "owner_binding_detail" not in bound
@@ -113,13 +114,19 @@ def test_the_unbound_owner_threshold_and_message_are_pinned(tmp_path: Path) -> N
     assert detail == (
         f"owner unbound more than 900s after create (created {unbound.created_at}): the owner "
         "process is unknown (never bound); a null owner is not evidence of death; liveness_state "
-        f"decides; if 'wrkslots status' shows liveness_state live, bind it from the agent's own "
-        f"tool shell with: {adopt}"
+        "decides; if this slot's liveness_state in 'wrkslots status --format json' "
+        f'is "alive", bind it from the agent\'s own tool shell with: {adopt}'
     )
     assert finding["remedy"] == (
-        "if liveness_state is live, from the agent's own tool shell ($PPID is its harness "
-        f"process): {adopt}; if it is dead, never adopt: see 'wrkslots recover-unbound-owner "
-        "--help'; diagnosis alone authorizes no mutation"
+        "read this slot's liveness_state in 'wrkslots status --format json' "
+        "(the text form does not print it): "
+        'if it is "alive", from the agent\'s own tool shell ($PPID is its harness '
+        f"process): {adopt}; "
+        'if it is "dead", never adopt: see '
+        "'wrkslots recover-unbound-owner --help'; "
+        'if it is "unverifiable", neither adopt nor recover it on this evidence: '
+        "see liveness_detail, resolve why the liveness authority could not answer, "
+        "then read it again; diagnosis alone authorizes no mutation"
     )
     # No live age in the words: the detail is the same at any later time.
     later = cli._unbound_owner_finding(

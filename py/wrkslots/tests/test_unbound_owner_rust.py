@@ -114,7 +114,7 @@ def test_status_marks_only_the_unbound_agent_row_in_both_editions(tmp_path: Path
         assert row["owner_binding"] == "unbound"
         assert row["owner_binding_detail"] == (
             "unbound: the owner process is unknown (never bound); a null owner is not "
-            "evidence of death; liveness_state decides whether the slot is live or dead"
+            'evidence of death; liveness_state reports "alive", "dead" or "unverifiable"'
         )
         assert row["owner"] is None and row["owner_state"] == "indeterminate"
     python_text, rust_text = _both(root, ["status"], ["status-text"])
@@ -154,13 +154,19 @@ def test_doctor_reports_the_same_unbound_owner_finding_in_both_editions(tmp_path
         assert set(by_slot) == {"slot-none", "slot-handoff"}
         none = by_slot["slot-none"]
         assert none["detail"] == (
-            f"{HEAD}; if 'wrkslots status' shows liveness_state live, bind it from the "
-            f"agent's own tool shell with: {ADOPT}"
+            f"{HEAD}; if this slot's liveness_state in 'wrkslots status --format json' "
+            f'is "alive", bind it from the agent\'s own tool shell with: {ADOPT}'
         )
         assert none["remedy"] == (
-            "if liveness_state is live, from the agent's own tool shell ($PPID is its "
-            f"harness process): {ADOPT}; if it is dead, never adopt: see "
-            "'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
+            "read this slot's liveness_state in 'wrkslots status --format json' "
+            "(the text form does not print it): "
+            'if it is "alive", from the agent\'s own tool shell ($PPID is its harness '
+            f"process): {ADOPT}; "
+            'if it is "dead", never adopt: see '
+            "'wrkslots recover-unbound-owner --help'; "
+            'if it is "unverifiable", neither adopt nor recover it on this evidence: '
+            "see liveness_detail, resolve why the liveness authority could not answer, "
+            "then read it again; diagnosis alone authorizes no mutation"
         )
         handed_off = by_slot["slot-handoff"]
         assert str(handed_off["detail"]).endswith(

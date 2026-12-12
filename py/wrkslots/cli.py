@@ -31337,10 +31337,10 @@ _UNBOUND_OWNER_FINDING_SECONDS = 15 * 60
 
 #: What every output says about a row with no bound owner (#2645). The owner
 #: PROCESS is unknown; liveness_state (the registered liveness authority)
-#: decides whether the slot is live or dead, never the null owner.
+#: reports "alive", "dead" or "unverifiable", never the null owner.
 UNBOUND_OWNER_TEXT = (
     "unbound: the owner process is unknown (never bound); a null owner is not "
-    "evidence of death; liveness_state decides whether the slot is live or dead"
+    'evidence of death; liveness_state reports "alive", "dead" or "unverifiable"'
 )
 
 
@@ -31379,8 +31379,10 @@ def _unbound_owner_finding(
     The words depend only on the stored row (never on a live age or a
     liveness probe), so both editions, and the full and quick doctor, print
     the same finding. adopt is offered only for a slot whose liveness_state
-    is live, and never once a handoff is recorded: adopting then would bind a
-    live owner to a slot that awaits removal and block that removal.
+    in ``status --format json`` is "alive" (the text form does not print that
+    field, and "live" is not one of its values), never for "dead" or
+    "unverifiable", and never once a handoff is recorded: adopting then would
+    bind a live owner to a slot that awaits removal and block that removal.
     """
 
     if record.owner is not None or record.slot_type != "agent":
@@ -31407,13 +31409,20 @@ def _unbound_owner_finding(
         )
     else:
         detail = (
-            f"{head}; if 'wrkslots status' shows liveness_state live, bind it from the "
-            f"agent's own tool shell with: {_adopt_command(record)}"
+            f"{head}; if this slot's liveness_state in 'wrkslots status --format json' "
+            'is "alive", bind it from the agent\'s own tool shell with: '
+            f"{_adopt_command(record)}"
         )
         remedy = (
-            "if liveness_state is live, from the agent's own tool shell ($PPID is its "
-            f"harness process): {_adopt_command(record)}; if it is dead, never adopt: see "
-            "'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
+            "read this slot's liveness_state in 'wrkslots status --format json' "
+            "(the text form does not print it): "
+            'if it is "alive", from the agent\'s own tool shell ($PPID is its harness '
+            f"process): {_adopt_command(record)}; "
+            'if it is "dead", never adopt: see '
+            "'wrkslots recover-unbound-owner --help'; "
+            'if it is "unverifiable", neither adopt nor recover it on this evidence: '
+            "see liveness_detail, resolve why the liveness authority could not answer, "
+            "then read it again; diagnosis alone authorizes no mutation"
         )
     finding = _operational_finding("unbound-owner", record.slot, machine, detail)
     finding["remedy"] = remedy
