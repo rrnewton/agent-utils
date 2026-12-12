@@ -22,8 +22,8 @@ from agentctl.client import (
     AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, PaneShellProof,
 )
 from agentctl.errors import (
-    AgentDeliveryError, AgentPossiblySubmitted, HerdrRunError, HerdrUnavailable,
-    RecoveryAction, _with_recovery,
+    AgentDeliveryError, AgentPending, AgentPossiblySubmitted, HerdrRunError,
+    HerdrUnavailable, RecoveryAction, _with_recovery,
 )
 from agentctl.sessions import Sessions
 from agentctl.stop_recovery import stop_refusal_message
@@ -1360,6 +1360,176 @@ def test_adopt_refuses_a_reported_session_visible_in_two_live_panes(
     assert not (sessions.registry / "agents" / "foreign").exists()
 
 
+def _expose_other_workspace_pane(
+    fake: FakeManagedClient, cwd: Path, *, harness: str, session: str,
+) -> str:
+    """One live pane in another workspace, so a saved-workspace census misses it."""
+    pane = "w-project:p9"
+    fake.presentations.append(Pane(pane, "w-project:t9", "w-project"))
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w-project", str(cwd), harness, "idle", harness, session,
+        terminal_id="term-other", tab_id="w-project:t9",
+    )
+    return pane
+
+
+def _inbox_texts(sessions: Sessions) -> list[str]:
+    inbox = sessions.registry / "agents" / "foreign" / "queue" / "inbox"
+    return [str(json.loads(path.read_text())["text"])
+            for path in sorted(inbox.glob("*.json"))]
+
+
+def test_duplicate_native_session_in_another_workspace_blocks_submission_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1593 existing-tab-adoption: submission applies the observation
+    # resolver's global provider-local uniqueness, not a saved-workspace one.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    duplicate = _expose_other_workspace_pane(
+        fake, tmp_path, harness="codex", session="native-session")
+
+    with pytest.raises(AgentPending, match="exactly one live pane"):
+        sessions.send_session("foreign", "blocked send", ready_timeout=0.0)
+    assert fake.submitted == []
+    assert _inbox_texts(sessions) == ["blocked send"]
+
+    drained = sessions.drain("foreign", ready_timeout=0.0)
+    assert drained.outcome == "pending" and drained.delivered == ()
+    assert drained.blocked is not None and "exactly one live pane" in drained.blocked
+    assert len(drained.pending) == 1 and fake.submitted == []
+    assert _inbox_texts(sessions) == ["blocked send"]
+
+    # The pending prompt is safely deliverable once the duplicate is gone,
+    # so the goal below is itself the queue head it must refuse.
+    fake.presentations = [item for item in fake.presentations
+                          if item.pane_id != duplicate]
+    del fake.infos[duplicate]
+    assert sessions.drain("foreign", ready_timeout=0.0).outcome == "delivered"
+    assert fake.submitted == ["blocked send"]
+
+    _expose_other_workspace_pane(
+        fake, tmp_path, harness="codex", session="native-session")
+    with pytest.raises(AgentPending, match="exactly one live pane"):
+        sessions.goal("foreign", "blocked goal", ready_timeout=0.0)
+    assert fake.submitted == ["blocked send"]
+    assert _inbox_texts(sessions) == ["/goal blocked goal"]
+    assert sessions.get("foreign").goal_delivery == "pending"
+
+
+def _adopt_claude(
+    sessions: Sessions, fake: FakeManagedClient, pane: str, cwd: Path,
+) -> None:
+    fake.infos[pane] = replace(
+        fake.infos[pane], agent="claude", session_agent="claude")
+    sessions.adopt("foreign", pane_id=pane, expected_workspace="subagents",
+                   expected_cwd=str(cwd), harness="claude")
+
+
+def _expose_other_workspace_argv_pane(
+    fake: FakeManagedClient, cwd: Path, *, harness: str, argv: tuple[str, ...],
+) -> str:
+    """One live pane in another workspace reporting no session at all, so
+    only its foreground argv names the session it resumes."""
+    pane = "w-project:p9"
+    fake.presentations.append(Pane(pane, "w-project:t9", "w-project"))
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w-project", str(cwd), harness, "idle", None, None,
+        terminal_id="term-other", tab_id="w-project:t9",
+    )
+    fake.harness_pids[pane] = 909
+    fake.command_lines[909] = argv
+    return pane
+
+
+def test_argv_only_duplicate_in_another_workspace_blocks_submission_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1593 existing-tab-adoption: the submission wrapper must answer the
+    # resolver's foreground-argv probe as the raw client does (#947), or a
+    # session-less `claude --resume S` elsewhere escapes uniqueness.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    _adopt_claude(sessions, fake, pane, tmp_path)
+    duplicate = _expose_other_workspace_argv_pane(
+        fake, tmp_path, harness="claude",
+        argv=("claude", "--resume", "native-session"))
+
+    with pytest.raises(AgentPending, match="exactly one live pane"):
+        sessions.send_session("foreign", "blocked send", ready_timeout=0.0)
+    assert fake.submitted == [] and fake.staged == {} and fake.keys_sent == []
+    assert _inbox_texts(sessions) == ["blocked send"]
+
+    drained = sessions.drain("foreign", ready_timeout=0.0)
+    assert drained.outcome == "pending" and drained.delivered == ()
+    assert drained.blocked is not None and "exactly one live pane" in drained.blocked
+    assert len(drained.pending) == 1
+    assert fake.submitted == [] and fake.staged == {} and fake.keys_sent == []
+    assert _inbox_texts(sessions) == ["blocked send"]
+
+    # The pending prompt is safely deliverable once the duplicate is gone,
+    # so the goal below is itself the queue head it must refuse.
+    fake.presentations = [item for item in fake.presentations
+                          if item.pane_id != duplicate]
+    del fake.infos[duplicate]
+    assert sessions.drain("foreign", ready_timeout=0.0).outcome == "delivered"
+    assert fake.submitted == ["blocked send"]
+
+    _expose_other_workspace_argv_pane(
+        fake, tmp_path, harness="claude",
+        argv=("claude", "--resume", "native-session"))
+    with pytest.raises(AgentPending, match="exactly one live pane"):
+        sessions.goal("foreign", "blocked goal", ready_timeout=0.0)
+    assert fake.submitted == ["blocked send"]
+    assert fake.staged == {} and fake.keys_sent == []
+    assert _inbox_texts(sessions) == [
+        "Your ongoing goal: blocked goal\n"
+        "Work toward this goal and report completion or blockers."]
+    assert sessions.get("foreign").goal_delivery == "pending"
+
+
+@pytest.mark.parametrize(("harness", "argv"), [
+    ("claude", ("claude", "--resume", "unrelated-session")),
+    ("codex", ("codex", "resume", "native-session")),
+])
+def test_other_workspace_argv_that_is_not_a_duplicate_stays_deliverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    harness: str, argv: tuple[str, ...],
+) -> None:
+    # #1593 controls: argv naming an unrelated session, and the same ID
+    # string resumed by a different harness, are not duplicates.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    _adopt_claude(sessions, fake, pane, tmp_path)
+    _expose_other_workspace_argv_pane(fake, tmp_path, harness=harness, argv=argv)
+
+    assert sessions.send_session(
+        "foreign", "control send", ready_timeout=0.0)["outcome"] == "delivered"
+    assert fake.submitted == ["control send"] and _inbox_texts(sessions) == []
+
+
+@pytest.mark.parametrize(("harness", "session"), [
+    ("codex", "unrelated-session"),
+    ("claude", "native-session"),
+])
+def test_other_workspace_session_that_is_not_a_duplicate_stays_deliverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, session: str,
+) -> None:
+    # #1593 controls: an unrelated session, and the same ID string under a
+    # different harness, are not provider-local duplicates.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    _expose_other_workspace_pane(fake, tmp_path, harness=harness, session=session)
+
+    assert sessions.send_session(
+        "foreign", "control send", ready_timeout=0.0)["outcome"] == "delivered"
+    sessions.send_session("foreign", "control queued", queue_only=True)
+    drained = sessions.drain("foreign", ready_timeout=0.0)
+    assert drained.outcome == "delivered" and drained.pending == ()
+    goal = sessions.goal("foreign", "control goal", ready_timeout=0.0)
+    assert goal["delivery"] == "delivered" and goal["native_status"] == "active"
+    assert fake.submitted == ["control send", "control queued", "/goal control goal"]
+    assert _inbox_texts(sessions) == []
+
+
 @pytest.mark.parametrize("native_session", [True, False])
 def test_adopt_archives_failed_generation_if_identity_changes_after_save(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_session: bool,
@@ -1754,6 +1924,44 @@ def test_adopt_help_names_every_required_identity_assertion(
                   "without taking ownership"):
         assert value in output
     assert "Muse requires a pinned foreground process" in output
+    # #1593 existing-tab-adoption: self-contained discovery, and NAME is new.
+    flat = " ".join(output.split())
+    for value in (
+        "herdr pane list", "herdr pane get w1:p2", "herdr workspace get w1",
+        "new local registry name you choose",
+        "never a tab_id, tab title, or label",
+        "--workspace takes the label, not the ID",
+        "adoption renames nothing in Herdr",
+        "pass the same --registry to adopt and to every later agentctl command",
+    ):
+        assert value in flat
+    assert "registered session name" not in flat
+
+
+def test_quickstart_and_guide_name_adoption_discovery_and_goal_state() -> None:
+    # #1593 existing-tab-adoption, including which command inspects a goal.
+    package = Path(__file__).resolve().parents[1] / "agentctl"
+    quickstart = " ".join((package / "QUICKSTART.md").read_text().split())
+    guide = " ".join((package / "USER_GUIDE.md").read_text().split())
+    for text in (quickstart, guide):
+        for value in (
+            "herdr pane list", "herdr pane get w1:p2", "herdr workspace get w1",
+            "new local registry name you choose",
+            "adoption renames nothing in Herdr",
+            "same `--registry`",
+        ):
+            assert value in text
+    assert "never a `tab_id`, tab title, or label" in quickstart
+    assert "`--workspace` takes the label, not the ID" in quickstart
+    for value in (
+        "**Submission.**", "**Confirmed delivery.**", "**Native goal state.**",
+        "**Completion.**",
+        "Only the `goal` command reports whether native state is available",
+        "`status` never calls the goal RPC",
+        "Only `native_status: complete` from `goal` is native completion",
+    ):
+        assert value in guide
+    assert "`status` and `goal` expose whether the native state" not in guide
 
 
 def _suggestion13_foreign_muse(

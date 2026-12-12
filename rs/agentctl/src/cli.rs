@@ -112,7 +112,7 @@ enum Commands {
     Skill(Skill),
     /// Register an existing agent in a Herdr or tmux pane without taking ownership of its runtime; Muse requires a pinned foreground process
     #[command(
-        after_help = "Examples:\n  agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl --term-backend tmux adopt reviewer --pane %2 --workspace project --cwd /work/project --harness claude"
+        after_help = "Examples:\n  herdr pane list\n  herdr pane get w1:p2\n  herdr workspace get w1\n  agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl --registry /work/project/.agentctl status reviewer\n  tmux list-panes -a -F '#{pane_id} #{session_name} #{pane_current_path}'\n  agentctl --registry /work/project/.agentctl --term-backend tmux adopt reviewer --pane %2 --workspace project --cwd /work/project --harness claude\n\nThe first three Herdr commands are read-only discovery for an existing tab. `herdr pane list` lists every pane with its pane_id, tab_id and workspace_id; a tab can hold several panes, so --pane takes the exact agent pane's pane_id, never the tab_id or a tab or pane title. `herdr pane get w1:p2` confirms that pane and reports its workspace_id, tab_id, cwd, and agent (the harness kind) and agent_session when Herdr knows them. `herdr workspace get w1` takes that backend workspace ID and reports its label: adopt --workspace takes the label (project above), not the workspace ID (w1). Assert --cwd as pane get reports it and --harness as its agent when one is reported (the --harness help covers a pane with no recognised agent), and give --session only an ID that exact pane already reports; omit it when pane get reports no native session. For tmux, list-panes reports the exact pane_id, the session_name that is the --workspace label, and the pane path.\n\nNAME (reviewer above) is a new local registry name you choose, not a name the backend already has. Adoption renames nothing in the backend: not the tab, pane, workspace, agent or process, and it restarts nothing. Use the same --registry for adopt and every later command for the agent (status, send, goal, stop), as above, or the later command looks in another registry."
     )]
     Adopt(Adopt),
     /// Show, set, or clear this registry's designated coordinator: the root of the control tree, the agent watch-agents and restore notify when no nearer manager is recorded
@@ -2347,8 +2347,8 @@ struct SkillInstall {
 
 #[derive(Args)]
 struct Adopt {
-    #[command(flatten)]
-    agent: Named,
+    /// New local registry name to register the existing agent under (1-32 lowercase letters, digits, and hyphens, starting with a letter); adoption renames nothing in the backend
+    name: String,
     /// Exact live pane containing the agent, in the selected backend's spelling (required)
     #[arg(long, value_name = "ID")]
     pane: String,
@@ -4644,7 +4644,7 @@ fn lineage_action(command: &Commands) -> Option<crate::lineage::Action> {
     use crate::lineage::Action;
     Some(match command {
         Commands::Start(value) => Action::Start(value.agent.name.clone()),
-        Commands::Adopt(value) => Action::Adopt(value.agent.name.clone()),
+        Commands::Adopt(value) => Action::Adopt(value.name.clone()),
         Commands::AttachSelf(value) => Action::Adopt(value.agent.name.clone()),
         Commands::RetireStaleRegistration(value) if !value.dry_run => {
             Action::Retire(value.agent.name.clone())
@@ -7343,7 +7343,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         }
         Commands::Adopt(value) => {
             let mut result = manager.adopt(
-                &value.agent.name,
+                &value.name,
                 AdoptOptions {
                     pane_id: value.pane,
                     expected_workspace: value.workspace,
@@ -7354,8 +7354,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     profile: value.profile,
                 },
             )?;
-            manager.designate_after(&mut result, &value.agent.name, value.as_coordinator);
-            manager.bring_coordinator_tab_forward(&value.agent.name, tab_socket);
+            manager.designate_after(&mut result, &value.name, value.as_coordinator);
+            manager.bring_coordinator_tab_forward(&value.name, tab_socket);
             result
         }
         Commands::Coordinator(value) => match value.command {
@@ -11381,6 +11381,26 @@ mod tests {
         }
         assert!(help.contains("without taking ownership"));
         assert!(help.contains("Muse requires a pinned foreground process"));
+        // #1593 existing-tab-adoption: adopt help alone must show the
+        // read-only discovery, ID against label, tab against pane, the new
+        // local NAME, and one registry throughout (clap wraps, so the
+        // whitespace is flattened first).
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "herdr pane list",
+            "herdr pane get w1:p2",
+            "herdr workspace get w1",
+            "read-only discovery",
+            "never the tab_id",
+            "not the workspace ID (w1)",
+            "New local registry name",
+            "adoption renames nothing in the backend",
+            "same --registry for adopt and every later command",
+            "tmux list-panes -a",
+        ] {
+            assert!(flat.contains(required), "{required}: {flat}");
+        }
+        assert!(!flat.contains("Registered agent name"), "{flat}");
         let error = Cli::try_parse_from(["agentctl", "stop", "--help"])
             .err()
             .unwrap();

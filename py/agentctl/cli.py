@@ -227,20 +227,39 @@ def parser() -> argparse.ArgumentParser:
     _delivery(start)
 
     adopt = command("adopt", "Register an existing Herdr agent without taking ownership of its runtime; Muse requires a pinned foreground process.",
-        "agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex",
-        named=True)
+        "agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex")
+    adopt.add_argument("name", metavar="NAME",
+        help="new local registry name you choose for this agent (lowercase letters, digits, hyphens); not a Herdr name, and an already-registered name is refused")
     adopt.add_argument("--pane", required=True, metavar="ID",
-        help="exact live Herdr pane containing the agent (required)")
+        help="exact live Herdr pane containing the agent: the pane_id from `herdr pane list`, never a tab ID or title (required)")
     adopt.add_argument("--workspace", required=True, metavar="LABEL",
-        help="expected live Herdr workspace label; a mismatch is refused (required)")
+        help="expected live Herdr workspace label, as `herdr workspace get WORKSPACE_ID` reports it, not the workspace ID; a mismatch is refused (required)")
     adopt.add_argument("--cwd", required=True, metavar="DIR",
-        help="expected live agent working directory; compared canonically (required)")
+        help="expected live agent working directory, as `herdr pane get PANE_ID` reports it; compared canonically (required)")
     adopt.add_argument("--harness", required=True, metavar="KIND",
-        help="expected live harness kind, for example codex, claude, or muse (required)")
+        help="expected live harness kind (the agent `herdr pane get PANE_ID` reports), for example codex, claude, or muse (required)")
     adopt.add_argument("--session", metavar="ID",
         help="optional stable native conversation ID already reported by this exact pane")
     adopt.add_argument("--profile", metavar="NAME",
         help="launch profile to attach at adoption: the profile must exist and name the adopted harness kind, or adoption is refused. `bind-profile` attaches one later instead")
+    adopt.epilog = (
+        "Discover the assertions first, with read-only Herdr commands:\n\n"
+        "  herdr pane list\n"
+        "  herdr pane get w1:p2\n"
+        "  herdr workspace get w1\n\n"
+        "`pane list` names every pane with its tab and workspace IDs. A tab can hold\n"
+        "several panes, so pick the exact pane running the agent: --pane takes that\n"
+        "pane_id, never a tab_id, tab title, or label. `pane get` on it reports the\n"
+        "workspace_id, cwd, agent (the --harness kind), and native session if any.\n"
+        "Give that workspace_id (w1 here) to `herdr workspace get`, which reports the\n"
+        "workspace label (project here): --workspace takes the label, not the ID.\n"
+        "NAME is a new local registry name you choose; adoption renames nothing in\n"
+        "Herdr, so the pane, tab, workspace, agent, and process keep their names.\n"
+        "When you name a registry, pass the same --registry to adopt and to every\n"
+        "later agentctl command for NAME (status, send, drain, goal, stop); the\n"
+        "Herdr discovery commands take no registry.\n\n"
+        + (adopt.epilog or "")
+    )
 
     command("move", "Move a running owned native Herdr agent into an existing workspace required by project configuration; adopted, custom-pane, and multi-pane tabs are refused.",
         "agentctl move reviewer", named=True)

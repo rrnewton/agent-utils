@@ -3145,6 +3145,17 @@ fn generic_clock() -> Duration {
 }
 
 impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
+    /// Whether `pane_id` is a pane other than this record's recorded pane. The session
+    /// resolver reads such panes only to ask whether the native session is unique
+    /// (#1593 existing-tab-adoption), so they get the backend's own report, in any
+    /// workspace; the recorded pane keeps every exact-pane check below.
+    fn other_pane(&self, pane_id: &str) -> bool {
+        self.record
+            .pane_id
+            .as_deref()
+            .is_some_and(|recorded| recorded != pane_id)
+    }
+
     /// Whether `pane_id` is this record's pane and its harness is driven by the generic rules.
     fn generic_pane(&self, pane_id: &str) -> bool {
         Some(pane_id) == self.record.pane_id.as_deref()
@@ -6852,14 +6863,15 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
     }
 
     fn panes(&self) -> crate::error::Result<Vec<Pane>> {
-        Ok(self
-            .client
-            .panes()?
-            .into_iter()
-            .filter(|pane| Some(&pane.workspace_id) == self.record.workspace_id.as_ref())
-            .collect())
+        // Every live pane, as the observation resolver enumerates them: a second
+        // pane reporting this record's native session in another workspace must
+        // refuse submission too (#1593 existing-tab-adoption), not only reads.
+        self.client.panes()
     }
     fn pane_info(&self, pane_id: &str) -> crate::error::Result<AgentPaneInfo> {
+        if self.other_pane(pane_id) {
+            return self.client.pane_info(pane_id);
+        }
         if self.record.adapter == "herdr" {
             let named = self.client.agent_pane(&self.record.name);
             if named.as_ref().ok() != self.record.pane_id.as_ref()
@@ -6949,6 +6961,30 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
             }
         }
         Ok(info)
+    }
+    fn foreground_session(
+        &self,
+        pane_id: &str,
+        session_agent: &str,
+    ) -> crate::error::Result<Option<String>> {
+        // Every pane, as `panes` and the other-pane report above: the
+        // resolver counts a session only the foreground argv names, so
+        // an argv-only duplicate in another workspace refuses
+        // submission as a reported one does, and the recorded pane
+        // gets the same lookup when Herdr reports no session for it
+        // (#1593 existing-tab-adoption).
+        self.client.foreground_session(pane_id, session_agent)
+    }
+    fn foreground_session_with_runtime(
+        &self,
+        pane_id: &str,
+        session_agent: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> crate::error::Result<Option<String>> {
+        // The backend's own cancellation-aware call, never the trait
+        // default's plain one.
+        self.client
+            .foreground_session_with_runtime(pane_id, session_agent, runtime)
     }
     fn workspace_label(&self, workspace_id: &str) -> crate::error::Result<String> {
         self.client.workspace_label(workspace_id)
@@ -7076,12 +7112,8 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         &self,
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<Vec<Pane>> {
-        Ok(self
-            .client
-            .panes_with_runtime(runtime)?
-            .into_iter()
-            .filter(|pane| Some(&pane.workspace_id) == self.record.workspace_id.as_ref())
-            .collect())
+        // Global, as `panes` above (#1593 existing-tab-adoption).
+        self.client.panes_with_runtime(runtime)
     }
 
     fn pane_info_with_runtime(
@@ -7089,6 +7121,9 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         pane_id: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<AgentPaneInfo> {
+        if self.other_pane(pane_id) {
+            return self.client.pane_info_with_runtime(pane_id, runtime);
+        }
         if self.record.adapter == "herdr" {
             let named = self
                 .client
@@ -21979,6 +22014,7 @@ pub(crate) mod tests {
                     fresh_presentations: AtomicBool::new(false),
                     dead_panes: Mutex::new(BTreeSet::new()),
                     stale_reported_panes: Mutex::new(BTreeSet::new()),
+                    sessionless_panes: Mutex::new(BTreeSet::new()),
                     liveness_unknown: AtomicBool::new(false),
                     custom_processes: Mutex::new(BTreeMap::new()),
                     launches: Mutex::new(BTreeMap::new()),
@@ -22531,6 +22567,9 @@ pub(crate) mod tests {
         fresh_presentations: AtomicBool,
         dead_panes: Mutex<BTreeSet<String>>,
         stale_reported_panes: Mutex<BTreeSet<String>>,
+        /// Panes Herdr reports no `agent_session` for, whatever their
+        /// foreground argv resumes.
+        sessionless_panes: Mutex<BTreeSet<String>>,
         liveness_unknown: AtomicBool,
         custom_processes: Mutex<BTreeMap<String, CustomProcessIdentity>>,
         launches: Mutex<BTreeMap<String, (String, Vec<String>)>>,
@@ -22895,6 +22934,21 @@ pub(crate) mod tests {
             Ok(argv.and_then(|argv| crate::client::argv_session(session_agent, &argv)))
         }
 
+        fn foreground_session_with_runtime(
+            &self,
+            pane_id: &str,
+            session_agent: &str,
+            runtime: &dyn agent::AgentRuntime,
+        ) -> AdapterResult<Option<String>> {
+            // As Herdr's cancellation-aware process-info call.
+            if runtime.cancelled() {
+                return Err(AdapterError::cancelled(
+                    "Herdr control operation was cancelled",
+                ));
+            }
+            self.foreground_session(pane_id, session_agent)
+        }
+
         fn codex_idle_ready_with_runtime(
             &self,
             info: &AgentPaneInfo,
@@ -23006,11 +23060,12 @@ pub(crate) mod tests {
             let changed_after_save = changed_after_save || owned_changed_after_save;
             let dead = self.dead_panes.lock().unwrap().contains(pane);
             let stale_report = self.stale_reported_panes.lock().unwrap().contains(pane);
-            let report_session = stale_report
-                || (!dead
-                    && (self.report_session.load(Ordering::Relaxed)
-                        || changed_after_save
-                        || pane == "reported"));
+            let report_session = !self.sessionless_panes.lock().unwrap().contains(pane)
+                && (stale_report
+                    || (!dead
+                        && (self.report_session.load(Ordering::Relaxed)
+                            || changed_after_save
+                            || pane == "reported")));
             let launch = self.launches.lock().unwrap().get(pane).cloned();
             let kind = launch
                 .as_ref()
@@ -29447,6 +29502,325 @@ fi
             .unwrap_err();
         assert!(error.to_string().contains("exactly one live pane"));
         assert!(!fixture.root.join("registry/agents/foreign").exists());
+    }
+
+    /// Expose one more live pane, in another workspace, reporting `session`
+    /// under `harness` (#1593 existing-tab-adoption).
+    fn expose_other_workspace_pane(fixture: &Fixture, pane: &str, harness: &str, session: &str) {
+        let mut other = Fake::pane(pane);
+        other.tab_id = format!("{pane}-tab");
+        other.workspace_id = "other-workspace".to_owned();
+        fixture.client.panes.lock().unwrap().push(other);
+        fixture.client.launches.lock().unwrap().insert(
+            pane.to_owned(),
+            (
+                harness.to_owned(),
+                vec!["--session-id".to_owned(), session.to_owned()],
+            ),
+        );
+    }
+
+    /// Adopt the standard pane as a Claude Code agent Herdr reports
+    /// session `thread` for (#1593 existing-tab-adoption).
+    fn adopt_reported_claude(fixture: &Fixture) {
+        fixture.prepare_foreign();
+        fixture.client.launches.lock().unwrap().insert(
+            "owned".to_owned(),
+            (
+                "claude".to_owned(),
+                vec!["--session-id".to_owned(), "thread".to_owned()],
+            ),
+        );
+        let mut options = fixture.adopt_options();
+        options.harness = "claude".to_owned();
+        let adopted = fixture.manager().adopt("foreign", options).unwrap();
+        assert_eq!(adopted["session_agent"], "claude");
+        assert_eq!(adopted["session_value"], "thread");
+    }
+
+    /// Expose a second Claude Code pane in another workspace that Herdr
+    /// reports no `agent_session` for: only its foreground
+    /// `claude --resume thread` argv names the adopted session
+    /// (#1593 existing-tab-adoption).
+    fn expose_argv_only_claude_duplicate(fixture: &Fixture) {
+        let mut other = Fake::pane("duplicate");
+        other.tab_id = "duplicate-tab".to_owned();
+        other.workspace_id = "other-workspace".to_owned();
+        fixture.client.panes.lock().unwrap().push(other);
+        fixture
+            .client
+            .launches
+            .lock()
+            .unwrap()
+            .insert("duplicate".to_owned(), ("claude".to_owned(), Vec::new()));
+        fixture
+            .client
+            .sessionless_panes
+            .lock()
+            .unwrap()
+            .insert("duplicate".to_owned());
+        fixture
+            .client
+            .harness_pids
+            .lock()
+            .unwrap()
+            .insert("duplicate".to_owned(), 777);
+        fixture.client.command_lines.lock().unwrap().insert(
+            777,
+            vec![
+                "claude".to_owned(),
+                "--resume".to_owned(),
+                "thread".to_owned(),
+            ],
+        );
+        let info = fixture.client.pane_info("duplicate").unwrap();
+        assert_eq!(info.workspace_id, "other-workspace");
+        assert_eq!(info.agent.as_deref(), Some("claude"));
+        assert_eq!(info.session_agent, None);
+        assert_eq!(info.session_value, None);
+        assert_eq!(
+            fixture
+                .client
+                .foreground_session("duplicate", "claude")
+                .unwrap()
+                .as_deref(),
+            Some("thread")
+        );
+    }
+
+    /// No prompt, key or paste reached any pane.
+    fn assert_nothing_typed(fixture: &Fixture) {
+        assert!(fixture.client.runs.lock().unwrap().is_empty());
+        assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+        assert!(fixture.client.literal_pastes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_native_session_after_adoption_refuses_submission_and_keeps_it_pending() {
+        // #1593 existing-tab-adoption: the second pane appears only after
+        // adoption, in another workspace, so a wrapper enumerating the saved
+        // workspace alone would type into the first pane. Send, a pending
+        // drain and goal submission each refuse in a fixture of their own,
+        // so no blocked head of queue can stand in for another path.
+        let fixture = Fixture::new();
+        fixture.adopt();
+        expose_other_workspace_pane(&fixture, "duplicate", "codex", "thread");
+        let manager = fixture.manager();
+        let error = manager
+            .send_identified(
+                "foreign",
+                "blocked send",
+                DrainOptions::default(),
+                Some("blocked-send"),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("expected exactly one live pane for session \"thread\", found 2"),
+            "{error}"
+        );
+        assert_eq!(
+            manager
+                .pending_prompts("foreign")
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            ["blocked-send"]
+        );
+        assert!(fixture.client.runs.lock().unwrap().is_empty());
+
+        let fixture = Fixture::new();
+        fixture.adopt();
+        let queue = fixture.root.join("registry/agents/foreign/queue");
+        agent::enqueue(&queue, "queued before the duplicate", Some("queued")).unwrap();
+        expose_other_workspace_pane(&fixture, "duplicate", "codex", "thread");
+        let manager = fixture.manager();
+        let drained = manager.drain("foreign", DrainOptions::default()).unwrap();
+        assert!(
+            drained.blocked.as_deref().is_some_and(|blocked| blocked
+                .contains("expected exactly one live pane for session \"thread\", found 2")),
+            "{drained:?}"
+        );
+        assert_eq!(drained.pending, ["queued"]);
+        assert!(drained.delivered.is_empty() && drained.quarantined.is_empty());
+        assert!(fixture.client.runs.lock().unwrap().is_empty());
+
+        let fixture = Fixture::new();
+        fixture.adopt();
+        expose_other_workspace_pane(&fixture, "duplicate", "codex", "thread");
+        let manager = fixture.manager();
+        let error = manager
+            .goal(
+                "foreign",
+                Some("finish adopted work"),
+                DrainOptions::default(),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("expected exactly one live pane for session \"thread\", found 2"),
+            "{error}"
+        );
+        let record = manager.load("foreign").unwrap();
+        assert_eq!(record.goal_delivery.as_deref(), Some("pending"));
+        assert_eq!(
+            manager
+                .pending_prompts("foreign")
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [record.goal_message_id.expect("goal message id")]
+        );
+        assert!(fixture.client.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_argv_only_duplicate_session_after_adoption_refuses_submission_and_keeps_it_pending() {
+        // #1593 existing-tab-adoption: the second pane reports no
+        // `agent_session`, so only the foreground argv the raw resolver
+        // counts makes the adopted Claude Code session ambiguous. A
+        // submission wrapper that drops that lookup types into the first
+        // pane. Send, a pending drain and goal submission each refuse in
+        // a fixture of their own, type nothing and keep their prompt.
+        let refusal = "expected exactly one live pane for session \"thread\", found 2";
+        let pending = |manager: &ManagedAgents<'_, Fake>| {
+            manager
+                .pending_prompts("foreign")
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+
+        let fixture = Fixture::new();
+        adopt_reported_claude(&fixture);
+        expose_argv_only_claude_duplicate(&fixture);
+        let manager = fixture.manager();
+        {
+            // Both wrapper lookups reach the backend, and the runtime
+            // one keeps its cancellation instead of falling back to the
+            // plain call.
+            let record = manager.load("foreign").unwrap();
+            let client = manager.workspace_client(&record);
+            assert_eq!(
+                client
+                    .foreground_session("duplicate", "claude")
+                    .unwrap()
+                    .as_deref(),
+                Some("thread")
+            );
+            assert_eq!(
+                client
+                    .foreground_session_with_runtime(
+                        "duplicate",
+                        "claude",
+                        &agent::GraceRuntime::new(Duration::from_secs(60)),
+                    )
+                    .unwrap()
+                    .as_deref(),
+                Some("thread")
+            );
+            let error = client
+                .foreground_session_with_runtime(
+                    "duplicate",
+                    "claude",
+                    &agent::GraceRuntime::new(Duration::ZERO),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), AdapterErrorKind::Cancelled, "{error}");
+        }
+        let error = manager
+            .send_identified(
+                "foreign",
+                "blocked send",
+                DrainOptions::default(),
+                Some("blocked-send"),
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert_eq!(pending(&manager), ["blocked-send"]);
+        assert_nothing_typed(&fixture);
+
+        let fixture = Fixture::new();
+        adopt_reported_claude(&fixture);
+        let queue = fixture.root.join("registry/agents/foreign/queue");
+        agent::enqueue(&queue, "queued before the duplicate", Some("queued")).unwrap();
+        expose_argv_only_claude_duplicate(&fixture);
+        let manager = fixture.manager();
+        let drained = manager.drain("foreign", DrainOptions::default()).unwrap();
+        assert!(
+            drained
+                .blocked
+                .as_deref()
+                .is_some_and(|blocked| blocked.contains(refusal)),
+            "{drained:?}"
+        );
+        assert_eq!(drained.pending, ["queued"]);
+        assert_eq!(pending(&manager), ["queued"]);
+        assert!(drained.delivered.is_empty() && drained.quarantined.is_empty());
+        assert_nothing_typed(&fixture);
+
+        let fixture = Fixture::new();
+        adopt_reported_claude(&fixture);
+        expose_argv_only_claude_duplicate(&fixture);
+        let manager = fixture.manager();
+        let error = manager
+            .goal(
+                "foreign",
+                Some("finish adopted work"),
+                DrainOptions::default(),
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{error}");
+        let record = manager.load("foreign").unwrap();
+        assert_eq!(record.goal_delivery.as_deref(), Some("pending"));
+        assert_eq!(
+            pending(&manager),
+            [record.goal_message_id.expect("goal message id")]
+        );
+        assert_nothing_typed(&fixture);
+    }
+
+    #[test]
+    fn an_unrelated_session_and_the_same_id_under_another_harness_stay_deliverable() {
+        // #1593 existing-tab-adoption: uniqueness is provider-local, so a
+        // codex pane on another session and a claude pane reusing the same
+        // ID string, both in another workspace, refuse nothing.
+        let fixture = Fixture::new();
+        fixture.adopt();
+        let queue = fixture.root.join("registry/agents/foreign/queue");
+        agent::enqueue(&queue, "queued work", Some("queued")).unwrap();
+        expose_other_workspace_pane(&fixture, "unrelated", "codex", "other-thread");
+        expose_other_workspace_pane(&fixture, "claude-twin", "claude", "thread");
+        let manager = fixture.manager();
+        let drained = manager.drain("foreign", DrainOptions::default()).unwrap();
+        assert_eq!(drained.delivered, ["queued"], "{drained:?}");
+        manager
+            .send("foreign", "follow up", DrainOptions::default())
+            .unwrap();
+        let command = ["/bin/false".to_owned()];
+        let goal = manager
+            .goal(
+                "foreign",
+                Some("finish adopted work"),
+                DrainOptions::default(),
+                Some(&command),
+            )
+            .unwrap();
+        assert_eq!(goal["delivery"], "delivered");
+        assert_eq!(
+            *fixture.client.runs.lock().unwrap(),
+            ["queued work", "follow up", "/goal finish adopted work"]
+        );
+        assert!(manager.pending_prompts("foreign").unwrap().is_empty());
     }
 
     #[test]

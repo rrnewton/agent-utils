@@ -114,12 +114,33 @@ while keeping their terminals available for direct inspection.
    command behaves for an agentcloud session.
 
    To keep an agent that is already running in Herdr, adopt its exact live
-   identity instead. All four assertions are required; adoption changes neither
-   the pane nor its process:
+   identity instead. Discover the assertions first, with read-only Herdr
+   commands:
 
    ```sh
-   agentctl adopt reviewer --pane w1:p2 --workspace project \
-     --cwd /work/project --harness codex
+   herdr pane list
+   herdr pane get w1:p2
+   herdr workspace get w1
+   ```
+
+   `pane list` names every pane with its tab and workspace IDs. A tab can hold
+   several panes, so pick the exact pane running the agent: `--pane` takes that
+   `pane_id`, never a `tab_id`, tab title, or label. `pane get` on it reports
+   the `workspace_id`, `cwd`, `agent` (the `--harness` kind), and native
+   session if any. Give that workspace ID (`w1` here) to `herdr workspace
+   get`, which reports the workspace label (`project` here): `--workspace`
+   takes the label, not the ID. The name (`reviewer` here) is a new local
+   registry name you choose, not a Herdr name; adoption renames nothing in
+   Herdr, so the pane, tab, workspace, agent, and process keep their names.
+   All four assertions are required, and adoption changes neither the pane
+   nor its process. When you name a registry, pass the same `--registry` to
+   `adopt` and to every later `agentctl` command for that name (`status`,
+   `send`, `drain`, `goal`, `stop`); the Herdr discovery commands take no
+   registry:
+
+   ```sh
+   agentctl --registry /work/project/.agentctl adopt reviewer \
+     --pane w1:p2 --workspace project --cwd /work/project --harness codex
    ```
 
    Muse can also be adopted with `--harness muse`. Adoption requires a stable
@@ -136,8 +157,11 @@ while keeping their terminals available for direct inspection.
    ```
 
    Busy input can wait. Use `--ready-timeout 0` to leave it durably queued, then
-   `agentctl drain reviewer` to attempt delivery. A native goal is authoritative
-   only when the session is bound and its harness supports goal inspection.
+   `agentctl drain reviewer` to attempt delivery. Only `agentctl goal reviewer`
+   reports whether native goal state is available; `status` shows the requested
+   objective and its delivery, and a delivered goal is not a completed one. A
+   native goal is authoritative only when the session is bound and its harness
+   supports goal inspection.
 
 4. To type directly, pause automated input first. Let any current turn finish,
    open the terminal, and clear any unfinished draft before resuming:

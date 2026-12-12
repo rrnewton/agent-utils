@@ -2487,6 +2487,13 @@ class _WorkspaceClient:
         # assigning or replacing a native name would mutate a runtime this
         # registry does not own.  Their exact pane/session/workspace/cwd/harness
         # assertions remain the authority instead.
+        if pane_id != self.record.pane_id:
+            # Enumeration evidence only (#1593 existing-tab-adoption): the
+            # resolver reads every pane to judge provider-local native-session
+            # uniqueness, so another workspace's pane must be reportable. It
+            # gains no authority: the resolver still refuses unless the one
+            # match is the recorded exact pane, checked in full below.
+            return self.client.pane_info(pane_id)
         if (self.record.adapter == "herdr"
                 and self.client.agent_pane(self.record.name) != self.record.pane_id):
             raise HerdrUnavailable(f"agent {self.record.name!r} no longer owns its recorded pane")
@@ -2683,11 +2690,22 @@ class _WorkspaceClient:
         )
 
     def panes(self, workspace_id: str | None = None) -> tuple[Pane, ...]:
-        del workspace_id
-        return self.client.panes(self.record.workspace_id)
+        # No workspace named means every pane, as the raw observation client
+        # enumerates (#1593 existing-tab-adoption): a duplicate native
+        # session in another workspace must block submission too, not only
+        # observation. An explicit workspace is honoured as given.
+        return self.client.panes(workspace_id)
 
     def workspace_label(self, workspace_id: str) -> str:
         return self.client.workspace_label(workspace_id)
+
+    def foreground_session(self, pane_id: str, harness: str) -> str | None:
+        # Enumeration evidence, like another pane's ``pane_info`` above
+        # (#1593 existing-tab-adoption): the resolver probes this only
+        # through ``getattr``, so without the delegate a session-less pane
+        # whose foreground argv resumes the session (#947) escapes the
+        # uniqueness census on submission, though the raw client counts it.
+        return self.client.foreground_session(pane_id, harness)
 
     def prompt_agent(self, pane_id: str, command: str) -> SubmissionReceipt | None:
         self.goal_objective = None

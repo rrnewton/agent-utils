@@ -2703,6 +2703,17 @@ ownership of its runtime.
 
 Use the pane ID, working directory, harness, workspace ID, and workspace label
 reported by those read-only Herdr commands; do not infer them from a tab title.
+`pane list` names every pane with its tab and workspace IDs, and a tab can hold
+several panes, so `--pane` takes the exact `pane_id` running the agent, never a
+`tab_id`, tab title, or label. `pane get` on that pane reports its
+`workspace_id`, `cwd`, `agent` (the `--harness` kind), and native session if
+any; give that workspace ID (`w1` above) to `herdr workspace get`, which
+reports the label (`project` above) that `--workspace` takes — the label, not
+the ID. `NAME` (`reviewer` above) is a new local registry name you choose, not
+a Herdr name; adoption renames nothing in Herdr, so the pane, tab, workspace,
+agent, and process keep their names. When you name a registry, pass the same
+`--registry` to `adopt` and to every later `agentctl` command for that name;
+the Herdr discovery commands take no registry.
 `--pane`, `--workspace`, `--cwd`, and `--harness` are required identity
 assertions. Adoption resolves the workspace label, canonicalizes the directory,
 requires a live matching harness, pins the exact pane and tab, and refuses a
@@ -3725,12 +3736,38 @@ agentctl goal reviewer
 agentctl bind-session reviewer NATIVE_SESSION_ID
 ```
 
-Setting a goal submits a native `/goal` command for Codex or an ordinary goal
-instruction for other harnesses. It records the requested objective separately
-from the native goal result. Native inspection requires a supporting harness,
-a known conversation ID, and a working goal RPC interface. If the ID was not
-reported automatically, use `bind-session` with the ID reported by that exact
-agent. A shared working directory is not sufficient evidence of identity.
+Submission, confirmed delivery, native goal state, and completion are four
+different things:
+
+- **Submission.** `agentctl goal NAME TEXT` records the requested objective and
+  submits a native `/goal` command for Codex or an ordinary goal instruction
+  for other harnesses, through the same durable queue as `send`. A goal that
+  cannot be typed yet stays `pending` in that queue; nothing was submitted to
+  the harness.
+- **Confirmed delivery.** `delivery: delivered` in the `goal` result (and
+  `goal_delivery` in `status`) proves only that the goal prompt was confirmed
+  in the exact pane. It does not prove the harness registered a native goal,
+  and `possibly_submitted` does not even prove the prompt arrived.
+- **Native goal state.** Only the `goal` command reports whether native state
+  is available: `agentctl goal NAME` with no text queries it, and a goal
+  submission that is delivered returns the same check. `status` never calls
+  the goal RPC — it shows the requested objective (`goal_source: requested`
+  when one was set) and `goal_delivery`, so it cannot say a native goal
+  exists or is complete.
+  Native inspection is Codex-only and requires a known conversation ID and a
+  working goal RPC interface: success reports `source: native` with a
+  `native_status` (`absent` when Codex holds no goal), and anything else —
+  another harness, an unknown session, or a failed RPC — reports
+  `source: requested` and `native_status: unverified`, with `native_error`
+  naming the Codex failure.
+- **Completion.** Only `native_status: complete` from `goal` is native
+  completion. A requested or delivered goal, an idle or done pane, and a
+  finished `wait` are not completion; for a harness without native inspection,
+  completion is what the agent reports in its conversation.
+
+If the ID was not reported automatically, use `bind-session` with the ID
+reported by that exact agent. A shared working directory is not sufficient
+evidence of identity.
 
 Herdr reports no conversation ID for Muse or Codex, so `start` and `adopt`
 read it from the session files the agent's own processes hold open: the
@@ -3760,9 +3797,9 @@ Headless turn runners expose their supported operations in `agentctl status`;
 they do not acquire native goal RPC support by using Herdr for presentation.
 
 An installation can select its native goal RPC with
-`--goal-command-json '["/absolute/path/to/goal-rpc"]'`. `status` and `goal` expose
-whether the native state is available; unverified intent is not reported as a
-completed native goal.
+`--goal-command-json '["/absolute/path/to/goal-rpc"]'`. Only `goal`
+exposes whether the native state is available, as above; unverified intent is
+not reported as a completed native goal.
 
 ## Stop and recover
 
