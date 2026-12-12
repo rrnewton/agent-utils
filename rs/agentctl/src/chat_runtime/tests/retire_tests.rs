@@ -259,7 +259,9 @@ fn retire_writes_the_settled_pair_tells_the_owner_once_and_nothing_types_it_agai
     let told = replies(&state, &key);
     assert_eq!(told.len(), 1);
     assert!(
-        told[0].starts_with("[agentctl] Not delivered: this message was retired by operator"),
+        told[0].starts_with(
+            "[agentctl chat bridge] WARNING: _Not delivered: this message was retired by operator"
+        ),
         "{}",
         told[0]
     );
@@ -313,6 +315,65 @@ fn a_prompt_waiting_in_a_live_queue_is_set_aside_before_the_retirement() {
     );
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(registry).unwrap();
+}
+
+/// #2817: the retirement notice is stored as a reply, but it is not a bang
+/// post and not the agent's words. On the wire it starts with the bridge
+/// tag at WARNING, with no agent label and no late tag, in the current
+/// wording or a pre-#2817 stored one. An agent reply whose warning line
+/// carries the same tag keeps its agent label.
+#[test]
+fn the_retire_notice_posts_in_the_bridge_voice() {
+    let registry = retire_registry("retire-tag-registry", &[("lane-new", "t-lane", json!({}))]);
+    let (state, root, key) = stranded_request("retire-tag", "lane-old", "t-lane");
+    let outcome =
+        crate::chat_service::retire_request(&root, &retire(&key, &registry, false)).unwrap();
+    assert!(outcome.retired, "{}", outcome.document);
+    let state = state.with_late_reply_after(Some(Duration::ZERO));
+    let mut transport = FakeReplyTransport::default();
+    assert!(state.publish_one(&key, &mut transport).unwrap().is_some());
+    assert_eq!(transport.submissions.len(), 1);
+    let wire = &transport.submissions[0].2;
+    assert_agentctl_tagged(wire, "retire notice", "WARNING");
+    assert!(
+        wire.starts_with(
+            "[agentctl chat bridge] WARNING: _Not delivered: this message was retired by operator"
+        ),
+        "{wire}"
+    );
+    assert!(!wire.contains("[codex coordinator]"), "{wire}");
+    assert!(!wire.contains("[late reply:"), "{wire}");
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(registry).unwrap();
+
+    // A notice an older build stored, and an agent reply posted from the
+    // transcript under the bridge's warning line.
+    for (name, stored, opening) in [
+        (
+            "retire-tag-legacy",
+            "[agentctl] Not delivered: this message was retired by operator at noon: stale\n\
+             It was not typed into lane-old; send it again if it still needs an answer.",
+            "[agentctl chat bridge] WARNING: _Not delivered: this message was retired by operator",
+        ),
+        (
+            "retire-tag-agent",
+            "[agentctl chat bridge] WARNING: missed when printed, posted from the transcript \
+             3 min later\nthe gate is green",
+            "[codex coordinator] [agentctl chat bridge] WARNING: missed when printed",
+        ),
+    ] {
+        let (state, root, key) = stranded_request(name, "lane-old", "t-lane");
+        let route = state.next_reply_route(&key).unwrap().expect("open route");
+        state.submit_reply(&key, &route.identifier, stored).unwrap();
+        let mut transport = FakeReplyTransport::default();
+        assert!(state.publish_one(&key, &mut transport).unwrap().is_some());
+        assert!(
+            transport.submissions[0].2.starts_with(opening),
+            "{}",
+            transport.submissions[0].2
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
@@ -383,7 +444,7 @@ fn only_a_tombstone_refuses_without_force_and_force_tells_the_owner_it_may_have_
     assert!(tombstone(&registry, "lane", &message_id).is_file());
     let told = replies(&state, &key);
     assert!(
-        told[0].starts_with("[agentctl] May have been delivered:"),
+        told[0].starts_with("[agentctl chat bridge] WARNING: _May have been delivered:"),
         "{}",
         told[0]
     );
@@ -527,7 +588,8 @@ fn a_failed_copy_retires_as_may_have_been_delivered() {
         crate::chat_service::retire_request(&root, &retire(&key, &registry, false)).unwrap();
     assert!(outcome.retired, "{}", outcome.document);
     assert_eq!(outcome.document["told_as"], "may have been delivered");
-    assert!(replies(&state, &key)[0].starts_with("[agentctl] May have been delivered:"));
+    assert!(replies(&state, &key)[0]
+        .starts_with("[agentctl chat bridge] WARNING: _May have been delivered:"));
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(registry).unwrap();
 }
@@ -660,7 +722,8 @@ fn a_drain_that_takes_the_queue_meanwhile_finishes_the_retirement_as_may_have_be
         record.settlement.map(|settlement| settlement.kind),
         Some(SettlementKind::Abandoned)
     );
-    assert!(replies(&state, &key)[0].starts_with("[agentctl] May have been delivered:"));
+    assert!(replies(&state, &key)[0]
+        .starts_with("[agentctl chat bridge] WARNING: _May have been delivered:"));
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(registry).unwrap();
 }

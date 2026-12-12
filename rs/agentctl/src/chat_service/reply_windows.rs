@@ -409,10 +409,11 @@ pub(crate) fn agent_notice(
             ));
         }
     }
-    let channel_note = state.config().channel_ids.first().map_or_else(
-        String::new,
-        |channel| format!(" in {channel}"),
-    );
+    let channel_note = state
+        .config()
+        .channel_ids
+        .first()
+        .map_or_else(String::new, |channel| format!(" in {channel}"));
     lines.push(format!(
         "[agentctl chat bridge] NOTICE: {} chat request(s){channel_note} {why}; their reply IDs take no more replies. The \
          bridge cannot show whether they were answered outside reply capture (an inline reply \

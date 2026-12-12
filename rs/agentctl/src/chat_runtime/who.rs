@@ -17,7 +17,9 @@ use super::bang::{near_matches, BangAgent, BangSnapshot};
 /// stopped keep their designed categories.
 const VERIFIED_STATUS_TRUSTED: bool = false;
 const MAX_BODY_LINES: usize = 50;
-const MAX_BODY_BYTES: usize = 30_000;
+/// Under the 30,000-byte outbound cap by the bridge tag and a pair of
+/// italic markers a line, which the send adds (#2817).
+const MAX_BODY_BYTES: usize = 30_000 - 200;
 
 /// A bound thread's identity as admission computed it.
 #[derive(Clone, Debug, Eq, PartialEq)]

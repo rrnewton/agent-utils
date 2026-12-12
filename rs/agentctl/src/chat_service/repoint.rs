@@ -453,6 +453,7 @@ mod tests {
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -464,11 +465,16 @@ mod tests {
         );
         assert_eq!(transport.bodies.len(), 1, "{:?}", transport.bodies);
         assert!(
-            transport.bodies[0].starts_with("[agentctl chat bridge] NOTICE: _now typing into new-agent"),
+            transport.bodies[0]
+                .starts_with("[agentctl chat bridge] NOTICE: _now typing into new-agent"),
             "{}",
             transport.bodies[0]
         );
-        assert!(!transport.bodies[0].contains("[chat-bridge"), "{}", transport.bodies[0]);
+        assert!(
+            !transport.bodies[0].contains("[chat-bridge"),
+            "{}",
+            transport.bodies[0]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

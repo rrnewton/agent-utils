@@ -3882,7 +3882,8 @@ The request becomes `delivery_uncertain` with an `abandoned` settlement (who,
 when, why), the evidence in its delivery error, and its uncertain report time
 set: a record every bridge release accepts and none types again. The owner is
 told once, in the request's thread, by a bridge reply that opens
-`[agentctl] Not delivered: ...`, or `[agentctl] May have been delivered: ...`
+`[agentctl chat bridge] WARNING: Not delivered: ...`, or
+`[agentctl chat bridge] WARNING: May have been delivered: ...`
 when `--force` was needed or a queue shows the prompt possibly submitted; the
 bridge sends it when it starts. Running the command again on a retired request
 only completes that reply.

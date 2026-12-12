@@ -9299,10 +9299,15 @@ impl BridgeState {
         // A relay receipt is relay-in's own output: dispatching it back
         // into relay-in makes the two sides post receipts forever, each
         // as a new provider message the per-id dedupe cannot recognise
-        // (#793). It is noted as dispatched and never dispatched.
-        if message
-            .text
-            .trim_start()
+        // (#793). It is noted as dispatched and never dispatched. A
+        // bridge posts it tagged and italic now (#2817), so the tag and
+        // its italic marker come off first; a fenced receipt still
+        // reaches relay-in, as its tag line is not this opening.
+        let (_, receipt) = strip_bridge_lead(BridgeLevel::Notice, message.text.trim_start());
+        let receipt = receipt.as_ref();
+        if receipt
+            .strip_prefix('_')
+            .unwrap_or(receipt)
             .starts_with("agent-teams receipt:")
         {
             self.relay_note_dispatched(&message.message_id)?;
@@ -10664,10 +10669,12 @@ impl BridgeState {
         }
         let mut bang_posts: Vec<BangPost> = Vec::new();
         for candidate in &bang_candidates {
-            // #2817: the queued answer carries the bridge tag; the send
-            // applies it again for files an older build queued.
-            let mut post = candidate.clone();
-            post.body = bridge_post_text(BridgeLevel::Notice, &post.body);
+            // The stored body stays as built: it is the post's identity
+            // (a replaced notice is recognised by it, and its operation
+            // ID and durable source are derived from it, #2713). The
+            // bridge tag (#2817) goes on at the send, the one choke point
+            // every bang post reaches the wire through.
+            let post = candidate.clone();
             let path = self.bang_post_path(&post.operation_id);
             if fs::symlink_metadata(&path).is_err() {
                 if let Some(parent) = path.parent() {
@@ -16947,7 +16954,14 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // the relative-age line instead, aged at send time by the same formatter; it
         // is delivered plain in every other respect, never held.
         let now = unix_millis();
-        let linked_body = if let Some(prefix) =
+        // #2817: a retirement's owner notice is stored as a reply but is
+        // the bridge's own words, so it takes no late tag and no agent
+        // label below. Its fixed opening tells it from an agent reply,
+        // whose warning line may carry the same bridge tag.
+        let retire_notice = retire::is_retire_notice(&reply.body);
+        let linked_body = if retire_notice {
+            linked_body
+        } else if let Some(prefix) =
             late_reply_prefix(reply.late_block, reply.captured_at_millis, now)
         {
             format!("{prefix}\n\n{linked_body}")
@@ -16965,7 +16979,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 _ => linked_body,
             }
         };
-        let body_text = outbound_text(&self.config.agent_label, &linked_body);
+        let body_text = if retire_notice {
+            // Idempotent on a current notice; renames a pre-#2817 one.
+            bridge_post_text(BridgeLevel::Warning, &linked_body)
+        } else {
+            outbound_text(&self.config.agent_label, &linked_body)
+        };
         // #2629: every reply post names the message it answers, where that
         // message's stored id gives a Slack `ts`; never a reason to fail.
         let reply_metadata = reply_to_metadata(
@@ -17847,8 +17866,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     continue;
                 }
             }
-            // #2817: tag at the send too, so a post an older build queued
-            // still posts in the current wording.
+            // #2817: the one bang choke point. Tagging only here, never
+            // in the stored body, keeps a replaced notice recognisable
+            // and its operation ID and durable source in agreement
+            // (#2713), and a post an older build queued still posts in
+            // the current wording. A caller that already tagged its
+            // body (the auto-unbind warning) keeps its level.
             let body = bridge_post_text(BridgeLevel::Notice, &post.body);
             let submission = ReplySubmission {
                 channel_id: &post.channel_id,
@@ -18051,11 +18074,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             if let Some(parent) = path.parent() {
                 agent::create_private_directory(parent, "chat bang post directory", true, true)?;
             }
-            // #2817: a queued answer carries the bridge tag (a caller that
-            // already tagged a warning keeps its level).
-            let mut post = post.clone();
-            post.body = bridge_post_text(BridgeLevel::Notice, &post.body);
-            write_document(&path, &post)?;
+            // Stored as built, for the identity reasons at the admission
+            // save; the send tags it (#2817).
+            write_document(&path, post)?;
         }
         Ok(())
     }
@@ -22605,11 +22626,19 @@ fn body_view_hashes(text: &str, stored: bool) -> BTreeSet<[u8; 32]> {
     hashes
 }
 
-/// `body` without the screen-table warning line a stored screen table carries.
+/// `body` without the screen-table warning line a stored screen table carries,
+/// in the current wording or the pre-#2817 one a stored body may still hold.
 fn strip_screen_warning(body: &str) -> &str {
-    body.strip_prefix(SCREEN_TABLE_WARNING)
-        .and_then(|rest| rest.strip_prefix('\n'))
-        .unwrap_or(body)
+    [
+        SCREEN_TABLE_WARNING,
+        "[chat-bridge warning: table read from the screen, it may be garbled]",
+    ]
+    .iter()
+    .find_map(|warning| {
+        body.strip_prefix(warning)
+            .and_then(|rest| rest.strip_prefix('\n'))
+    })
+    .unwrap_or(body)
 }
 
 /// `body` without the `(part k/N)` line a stored reply part opens with.
@@ -22634,23 +22663,33 @@ fn strip_part_header(body: &str) -> &str {
 }
 
 /// `body` without the capture-miss warning line a reply posted from the transcript
-/// carries (`[chat-bridge warning: missed when printed, posted from the transcript
-/// N min later]`): the index must recognise such a stored body as the reply it
-/// holds, as it does a screen-table warning (chat-fallback-dedup).
+/// carries (`[agentctl chat bridge] WARNING: missed when printed, posted from the
+/// transcript N min later`, or the pre-#2817 `[chat-bridge warning: … N min later]`
+/// a stored body may still hold): the index must recognise such a stored body as
+/// the reply it holds, as it does a screen-table warning (chat-fallback-dedup).
 fn strip_capture_miss_warning(body: &str) -> &str {
-    let Some(rest) =
-        body.strip_prefix("[chat-bridge warning: missed when printed, posted from the transcript ")
-    else {
+    for (lead, tail) in [
+        (
+            "[agentctl chat bridge] WARNING: missed when printed, posted from the transcript ",
+            " min later\n",
+        ),
+        (
+            "[chat-bridge warning: missed when printed, posted from the transcript ",
+            " min later]\n",
+        ),
+    ] {
+        let Some(rest) = body.strip_prefix(lead) else {
+            continue;
+        };
+        let Some((minutes, text)) = rest.split_once(tail) else {
+            return body;
+        };
+        if !minutes.is_empty() && minutes.bytes().all(|byte| byte.is_ascii_digit()) {
+            return text;
+        }
         return body;
-    };
-    let Some((minutes, text)) = rest.split_once(" min later]\n") else {
-        return body;
-    };
-    if !minutes.is_empty() && minutes.bytes().all(|byte| byte.is_ascii_digit()) {
-        text
-    } else {
-        body
     }
+    body
 }
 
 /// The reply text a stored body holds: without the prefixes storage adds that a
@@ -24808,7 +24847,10 @@ fn list_marker_len(trimmed: &str) -> Option<usize> {
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
         return Some(2);
     }
-    let digits = trimmed.len() - trimmed.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let digits = trimmed.len()
+        - trimmed
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .len();
     if digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") ")) {
         return Some(digits + 2);
     }
@@ -28385,9 +28427,11 @@ pub(crate) mod tests {
         );
         assert_eq!(state.request_keys().unwrap(), requests_before);
         let sent = flush_stored_bang_posts(state);
+        // The wire body is the stored body tagged at the send (#2817);
+        // the enumeration tests pin that wording exactly.
         let expected_sent: Vec<(String, String)> = expected
             .iter()
-            .map(|(id, body)| (id.clone(), body.clone()))
+            .map(|(id, body)| (id.clone(), bridge_post_text(BridgeLevel::Notice, body)))
             .collect();
         assert_eq!(
             sent, expected_sent,
@@ -30292,7 +30336,7 @@ fi"#
         let sent = flush_stored_bang_posts(&state);
         let expected_sent: Vec<(String, String)> = expected
             .iter()
-            .map(|(id, body)| (id.clone(), body.clone()))
+            .map(|(id, body)| (id.clone(), bridge_post_text(BridgeLevel::Notice, body)))
             .collect();
         assert_eq!(sent, expected_sent, "the retry sends the stored body once");
         assert!(stored_bang_posts(&root).is_empty());
@@ -30841,7 +30885,12 @@ fi"#
             .filter(|s| s.1.ends_with("open1"))
             .collect();
         assert_eq!(loser.len(), 2, "{loser:?}");
-        assert!(loser[0].2.starts_with("Bound to worker"), "{loser:?}");
+        assert!(
+            loser[0]
+                .2
+                .starts_with("[agentctl chat bridge] NOTICE: _Bound to worker"),
+            "{loser:?}"
+        );
         assert!(
             loser[1]
                 .2
@@ -31138,7 +31187,10 @@ fi"#
             "Bound to worker. Messages in this thread go to it; it replies here. Its parent has been told once.",
         );
         assert!(transport.submissions.iter().any(|s| {
-            s.1.ends_with("x1") && s.2.starts_with("Bound to worker") && s.3 == winner_ack
+            s.1.ends_with("x1")
+                && s.2
+                    .starts_with("[agentctl chat bridge] NOTICE: _Bound to worker")
+                && s.3 == winner_ack
         }));
         let stale = state
             .thread_bindings()
@@ -31265,10 +31317,11 @@ fi"#
             !(s.1.ends_with("x1") && s.2.contains("ended because a new thread was started"))
         }));
         // M-d: coordb's fresh Bound ack in X is delivered, never dropped.
-        assert!(transport
-            .submissions
-            .iter()
-            .any(|s| { s.1.ends_with("x1") && s.2.starts_with("Bound to coordb") }));
+        assert!(transport.submissions.iter().any(|s| {
+            s.1.ends_with("x1")
+                && s.2
+                    .starts_with("[agentctl chat bridge] NOTICE: _Bound to coordb")
+        }));
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -31501,7 +31554,8 @@ fi"#
             .map(|submission| submission.2.as_str())
             .collect();
         assert_eq!(bang1_bodies.len(), 2, "{bang1_bodies:?}");
-        assert!(bang1_bodies[0].starts_with("Bound to orbit-example-lane"));
+        assert!(bang1_bodies[0]
+            .starts_with("[agentctl chat bridge] NOTICE: _Bound to orbit-example-lane"));
         assert!(bang1_bodies[1].contains("ended because a new thread was started"));
         assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 0);
         let bindings = state.thread_bindings().unwrap();
@@ -32054,7 +32108,10 @@ fi"#
             .filter(|s| s.2.contains("ended because a new thread was started"))
             .collect();
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].2, stored_body);
+        assert_eq!(
+            notices[0].2,
+            format!("[agentctl chat bridge] NOTICE: _{stored_body}_")
+        );
         assert_eq!(
             notices[0].3,
             relay_receipt_operation_id(
@@ -32215,10 +32272,11 @@ fi"#
             "no thread hears a replacement its newest binding superseded: {:?}",
             transport.submissions
         );
-        assert!(transport
-            .submissions
-            .iter()
-            .any(|s| s.1.ends_with("x1") && s.2.starts_with("Bound to coordb")));
+        assert!(transport.submissions.iter().any(|s| {
+            s.1.ends_with("x1")
+                && s.2
+                    .starts_with("[agentctl chat bridge] NOTICE: _Bound to coordb")
+        }));
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -32346,10 +32404,11 @@ fi"#
             "X hears no stale replacement: {:?}",
             transport.submissions
         );
-        assert!(transport
-            .submissions
-            .iter()
-            .any(|s| s.1.ends_with("x1") && s.2.starts_with("Binding to worker ended.")));
+        assert!(transport.submissions.iter().any(|s| {
+            s.1.ends_with("x1")
+                && s.2
+                    .starts_with("[agentctl chat bridge] NOTICE: _Binding to worker ended.")
+        }));
         // Y's own notice is its newest binding's, so it still posts.
         assert!(transport.submissions.iter().any(|s| {
             s.1.ends_with("y1")
@@ -32412,7 +32471,11 @@ fi"#
             .filter(|s| s.2.contains("ended because a new thread was started"))
             .collect();
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_eq!(notices[0].2, body, "the exact stored body, healed");
+        assert_eq!(
+            notices[0].2,
+            format!("[agentctl chat bridge] NOTICE: _{body}_"),
+            "the exact stored body, healed and tagged at the send"
+        );
         assert_eq!(notices[0].3, op, "under its original operation ID");
         assert!(notices[0].1.ends_with("bang1"));
         assert!(!state.bang_post_path(&op).exists());
@@ -32578,30 +32641,8 @@ fi"#
         let bound = admit(6, "tag6", "tag6", "!@worker hello worker", false);
         admit(7, "tag7", "tag6", "!end", true);
         assert_eq!(bodies.len(), 7, "{bodies:?}");
-        for (command, body) in &bodies {
-            assert_agentctl_tagged(body, command, "NOTICE");
-        }
-        // Italics: the tag stays outside them; prose lines are italic and a
-        // list line keeps its marker with its content italic.
-        let help = &bodies[0].1;
-        assert!(
-            help.starts_with("[agentctl chat bridge] NOTICE: _**Owner commands**"),
-            "{help}"
-        );
-        assert!(
-            help.contains("\n- _`!who` — the sub-agents of this coordinator:"),
-            "{help}"
-        );
-        let ack = bodies
-            .iter()
-            .find(|(command, _)| command.starts_with("!@worker"))
-            .map(|(_, body)| body)
-            .expect("bound ack");
-        assert_eq!(
-            ack,
-            "[agentctl chat bridge] NOTICE: _Bound to worker. Messages in this thread go to \
-             it; it replies here. Its parent has been told once._"
-        );
+        // Stored bodies stay as built (identity, #2713); every assertion
+        // below is on a flushed wire body.
         // The bound agent's own reply is untouched: its label, no bridge tag,
         // no italics added by the bridge.
         let key = bound.new_request_keys[0].clone();
@@ -32618,12 +32659,51 @@ fi"#
             transport.submissions[0].2, "[codex coordinator] the gate is green",
             "agent reply must stay the agent's own words"
         );
-        // The flushed wire bodies carry the same tag.
+        // The flushed wire bodies carry the tag, once each.
         let mut transport = FakeReplyTransport::default();
         assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 7);
         for submission in &transport.submissions {
             assert_agentctl_tagged(&submission.2, "flushed bang post", "NOTICE");
         }
+        let wire = |thread: &str, needle: &str| {
+            transport
+                .submissions
+                .iter()
+                .find(|s| s.1.ends_with(thread) && s.2.contains(needle))
+                .map(|s| s.2.clone())
+                .unwrap_or_else(|| panic!("no wire post in {thread} holding {needle:?}"))
+        };
+        // Italics: the tag stays outside them; prose lines are italic and a
+        // list line keeps its marker with its content italic.
+        let help = wire("tag1", "Owner commands");
+        assert!(
+            help.starts_with("[agentctl chat bridge] NOTICE: _**Owner commands**"),
+            "{help}"
+        );
+        assert!(help.contains("\n- _`!who` — in a bound thread,"), "{help}");
+        // The org chart (#2841): tagged header, and every chart row keeps
+        // its indent and list marker, with its content italic. The host
+        // name is not asserted, so the header's italics are not either.
+        let who = wire("tag2", "Sub-agents of coordb");
+        assert!(who.contains("\n- _coordb"), "{who}");
+        assert!(who.contains("\n  - _worker"), "{who}");
+        assert!(who.contains("· pinned"), "{who}");
+        assert!(who.len() <= 30_000, "{}", who.len());
+        let one = wire("tag3", "worker");
+        assert!(
+            one.starts_with("[agentctl chat bridge] NOTICE: _**worker**"),
+            "{one}"
+        );
+        assert!(
+            one.contains("\nSub-team:\n") || one.contains("\n_Sub-team:_\n"),
+            "{one}"
+        );
+        assert!(one.contains("\n- _worker"), "{one}");
+        assert_eq!(
+            wire("tag6", "Bound to worker"),
+            "[agentctl chat bridge] NOTICE: _Bound to worker. Messages in this thread go to \
+             it; it replies here. Its parent has been told once._"
+        );
         // An auto-unbind notice queued with an untagged body (a retire reply's
         // shape, or a file a pre-upgrade build queued) still posts tagged.
         let notice = BangPost {
@@ -32643,7 +32723,11 @@ fi"#
         .unwrap();
         let mut transport = FakeReplyTransport::default();
         assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
-        assert_agentctl_tagged(&transport.submissions[0].2, "queued unbind notice", "NOTICE");
+        assert_agentctl_tagged(
+            &transport.submissions[0].2,
+            "queued unbind notice",
+            "NOTICE",
+        );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
 
@@ -32657,18 +32741,185 @@ fi"#
                 None,
             )
             .unwrap();
-        let admission = state
+        state
             .admit_batch(&bang_batch("!who", "users/grantee"))
             .unwrap();
-        assert_agentctl_tagged(&admission.bang_posts[0].body, "owner-only refusal", "NOTICE");
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert_agentctl_tagged(&transport.submissions[0].2, "owner-only refusal", "NOTICE");
         fs::remove_dir_all(root).unwrap();
         let root = temporary("bang-tag-unbound");
         let state = BridgeState::initialize(&root, config()).unwrap();
-        let admission = state
+        state
             .admit_batch(&bang_batch("!end", "users/owner"))
             .unwrap();
-        assert_agentctl_tagged(&admission.bang_posts[0].body, "unbound !end", "NOTICE");
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert_agentctl_tagged(&transport.submissions[0].2, "unbound !end", "NOTICE");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #2817 on the posts that landed after it was written: a mention
+    /// bind's ack, its already-bound notice and its collision refusal
+    /// (#2953), and a replaced thread's notice (#2713), all tagged at the
+    /// one bang send. The replaced notice still revalidates and posts
+    /// last in its thread, because its stored body is never tagged.
+    #[test]
+    fn mention_and_replaced_bang_posts_carry_the_agentctl_tag() {
+        let registry = mention_registry("bang-tag-mention-registry", &["orbit-example-lane"]);
+        let root = temporary("bang-tag-mention");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+            ))
+            .unwrap();
+        state
+            .admit_batch(&bang_batch_at(
+                2,
+                "ment2",
+                "bang1",
+                "!<@U0ORBIT001>-example-lane hello again",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 2);
+        for submission in &transport.submissions {
+            assert_agentctl_tagged(&submission.2, "mention bang post", "NOTICE");
+        }
+        assert!(
+            transport
+                .submissions
+                .iter()
+                .any(|s| s.2.contains("Bound to orbit-example-lane")
+                    && s.2.contains("the username is unconfirmed")),
+            "{:?}",
+            transport.submissions
+        );
+        assert!(
+            transport
+                .submissions
+                .iter()
+                .any(|s| s.2.contains("already bound to orbit-example-lane")
+                    && s.2.contains("binding is unchanged")),
+            "{:?}",
+            transport.submissions
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+
+        // An ambiguous reconstruction binds nothing and says so, tagged.
+        let registry = mention_registry(
+            "bang-tag-collision-registry",
+            &["orbit-example-lane", "other-example-lane"],
+        );
+        let root = temporary("bang-tag-collision");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+            ))
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert_agentctl_tagged(&transport.submissions[0].2, "mention collision", "NOTICE");
+        assert!(
+            transport.submissions[0]
+                .2
+                .contains("Nothing was bound or delivered"),
+            "{}",
+            transport.submissions[0].2
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+
+        // A replaced thread: the stored notice is the binding's durable
+        // source byte for byte, so revalidation sends it, last in its
+        // thread, and only the wire body is tagged.
+        let registry = bang_registry("bang-tag-replaced-registry");
+        let root = temporary("bang-tag-replaced");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "repl1",
+                "repl1",
+                "!@worker hello",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let second = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "repl2",
+                "repl2",
+                "!@worker again",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let notice = second
+            .bang_posts
+            .iter()
+            .find(|post| post_is_replaced(post))
+            .expect("replaced notice");
+        let ended = state
+            .thread_bindings()
+            .unwrap()
+            .into_iter()
+            .find(|binding| binding.thread_id.ends_with("repl1"))
+            .expect("ended binding");
+        assert_eq!(
+            ended.replaced_notice_body.as_deref(),
+            Some(notice.body.as_str())
+        );
+        assert!(!notice.body.starts_with(BRIDGE_TAG), "{}", notice.body);
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 3);
+        let first: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.1.ends_with("repl1"))
+            .collect();
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_agentctl_tagged(&first[0].2, "replaced thread ack", "NOTICE");
+        assert_eq!(
+            first[1].2,
+            "[agentctl chat bridge] NOTICE: _This direct session with worker ended \
+             because a new thread was started: spaces/example/threads/repl2_"
+        );
+        // A body its caller already tagged keeps its level at the send:
+        // the auto-unbind warning's shape.
+        state
+            .queue_bang_post(&BangPost {
+                operation_id: bang::bang_operation_id("spaces/example", "tag-warning"),
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/repl2".to_owned(),
+                body: bridge_post_text(
+                    BridgeLevel::Warning,
+                    "Binding to worker ended: the agent stopped.",
+                ),
+            })
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert_eq!(
+            transport.submissions[0].2,
+            "[agentctl chat bridge] WARNING: _Binding to worker ended: the agent stopped._"
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
     }
 
     #[test]
@@ -32689,7 +32940,7 @@ fi"#
         .expect("copy native helper");
         let record = script_root.join("wire.txt");
         let helper_script = format!(
-            "IFS= read -r request || exit 2; printf '%s' \"$request\" > {}; id=$(printf '%s' \"$request\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":true,\"receipt\":{{\"message_id\":\"spaces/example/messages/receipt\"}}}}\\n' \"$id\"",
+            "IFS= read -r request || exit 2; printf '%s' \"$request\" > {}; id=$(printf '%s' \"$request\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":true,\"receipt\":{{\"message_id\":\"relay/channel/messages/receipt\"}}}}\\n' \"$id\"",
             record.display()
         );
         #[cfg(unix)]
@@ -33158,6 +33409,17 @@ fi"#
         assert_eq!(fenced_receipt.relay_dispatches[0].outcome, "accepted");
         let recorded = fs::read_to_string(&record).expect("command record");
         assert!(recorded.contains("receipt: delivered"), "{recorded}");
+        // The same plain receipt as a bridge posts it now (#2817): tagged
+        // and italic, and still never fed back.
+        let tagged = state
+            .admit_batch(&batch(
+                6,
+                "relay/channel/messages/46",
+                "[agentctl chat bridge] NOTICE: _agent-teams receipt: not-recorded \
+                 (unparseable relay post)_",
+            ))
+            .expect("tagged receipt offer");
+        assert_eq!(tagged.relay_dispatches[0].outcome, "ignored-relay-receipt");
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(script_root).unwrap();
     }
@@ -43800,6 +44062,25 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
             "a stored capture-miss warning body"
         );
         assert!(matches(&whole, &warned), "a candidate carrying the warning");
+        // The current wording (#2817), and a screen-table warning in either.
+        let current = format!(
+            "[agentctl chat bridge] WARNING: missed when printed, posted from the \
+             transcript 3 min later\n{whole}"
+        );
+        assert!(matches(&current, &whole), "a current capture-miss warning");
+        assert!(
+            matches(&whole, &current),
+            "a candidate under the current warning"
+        );
+        for screen in [
+            SCREEN_TABLE_WARNING.to_owned(),
+            "[chat-bridge warning: table read from the screen, it may be garbled]".to_owned(),
+        ] {
+            assert!(
+                matches(&format!("{screen}\n{whole}"), &whole),
+                "a screen-table warning: {screen}"
+            );
+        }
         assert!(
             matches(&whole, &format!("(part 1/2)\n\n{alpha}")),
             "a candidate carrying a part line"
@@ -43953,6 +44234,11 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
              later]\n{body}"
         );
         assert_eq!(reply_body_hash(&warned), reply_body_hash(body));
+        let current = format!(
+            "[agentctl chat bridge] WARNING: missed when printed, posted from the \
+             transcript 3 min later\n{body}"
+        );
+        assert_eq!(reply_body_hash(&current), reply_body_hash(body));
         assert_eq!(
             reply_body_hash(&format!("(part 1/2)\n\n{body}")),
             reply_body_hash(body)
@@ -50940,11 +51226,9 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                     let indent = &line[..line.len() - trimmed.len()];
                     let marker = list_marker_len(trimmed)
                         .or_else(|| {
-                            let hashes =
-                                trimmed.len() - trimmed.trim_start_matches('#').len();
-                            ((1..=6).contains(&hashes)
-                                && trimmed[hashes..].starts_with(' '))
-                            .then_some(hashes + 1)
+                            let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
+                            ((1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' '))
+                                .then_some(hashes + 1)
                         })
                         .unwrap_or(0);
                     let (marker, content) = trimmed.split_at(marker);

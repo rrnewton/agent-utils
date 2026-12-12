@@ -489,7 +489,7 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
     );
     assert!(!other.contains("[agentctl chat bridge] ERROR:"), "{other}");
     assert!(
-        other.contains("1 chat request(s) had no captured reply"),
+        other.contains("1 chat request(s) in spaces/example had no captured reply"),
         "{other}"
     );
     // Both in one batch: one alarm line, for the owner's.
@@ -499,7 +499,11 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
         48 * HOUR,
         None,
     );
-    assert_eq!(both.matches("[agentctl chat bridge] ERROR:").count(), 1, "{both}");
+    assert_eq!(
+        both.matches("[agentctl chat bridge] ERROR:").count(),
+        1,
+        "{both}"
+    );
     assert!(
         both.contains(&owner_key) && !both.lines().next().unwrap_or_default().contains(&other_key)
     );
@@ -642,7 +646,9 @@ fn the_full_store_warning_repeats_hourly_and_clears_once() {
     }
     assert_eq!(posted.len(), 3, "{posted:?}");
     assert!(
-        posted[2][0].text.starts_with("[agentctl chat bridge] NOTICE: Resolved"),
+        posted[2][0]
+            .text
+            .starts_with("[agentctl chat bridge] NOTICE: Resolved"),
         "{:?}",
         posted[2]
     );

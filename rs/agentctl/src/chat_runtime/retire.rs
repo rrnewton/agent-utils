@@ -33,11 +33,6 @@
 
 use super::*;
 
-/// The tag every message the bridge writes itself opens with (#2817). A local copy: when
-/// #2817's `bridge_post_text` and `BRIDGE_POST_PREFIX` are in this module's parent, the reply
-/// bodies are built with that helper and this constant goes.
-pub(crate) const AGENTCTL_TAG: &str = "[agentctl] ";
-
 /// The oldest agentctl commit whose drains check queue tombstones before typing.
 pub const OLDEST_TOMBSTONE_DRAINER: &str = "53bcc1a5e";
 
@@ -53,6 +48,23 @@ const NOT_DELIVERED: &str = "Not delivered: this message was retired by ";
 
 /// How the owner's reply opens when a copy may have been typed.
 const MAY_HAVE_BEEN_DELIVERED: &str = "May have been delivered: this message was retired by ";
+
+/// Whether a stored reply body is a retirement's owner notice, in the current
+/// tagged wording (#2817, italic first line or plain where italics cannot
+/// survive) or the pre-#2817 `[agentctl] ` one a stored reply may still hold.
+/// It is stored as a reply, so the send must tell it from the agent's words:
+/// only this fixed opening, never the bridge tag alone, which also heads the
+/// warning line of an agent reply posted from the transcript.
+pub(crate) fn is_retire_notice(body: &str) -> bool {
+    let rest = body.strip_prefix("[agentctl] ").or_else(|| {
+        body.strip_prefix(BRIDGE_TAG)
+            .and_then(|rest| rest.strip_prefix("WARNING: "))
+            .map(|rest| rest.strip_prefix('_').unwrap_or(rest))
+    });
+    rest.is_some_and(|rest| {
+        rest.starts_with(NOT_DELIVERED) || rest.starts_with(MAY_HAVE_BEEN_DELIVERED)
+    })
+}
 
 /// One retirement as the operator asks for it.
 #[derive(Clone, Copy, Debug)]
@@ -257,17 +269,18 @@ fn written_stays() -> String {
 /// reached `agent`.
 fn owner_notice(may_have: bool, by: &str, reason: &str, at_millis: u64, agent: &str) -> String {
     let at = crate::chat_trace::et_stamp(at_millis as f64 / 1_000.0);
-    if may_have {
+    let body = if may_have {
         format!(
-            "{AGENTCTL_TAG}{MAY_HAVE_BEEN_DELIVERED}{by} at {at}: {reason}\nIts prompt may have \
+            "{MAY_HAVE_BEEN_DELIVERED}{by} at {at}: {reason}\nIts prompt may have \
              reached {agent}; check there before sending it again."
         )
     } else {
         format!(
-            "{AGENTCTL_TAG}{NOT_DELIVERED}{by} at {at}: {reason}\nIt was not typed into {agent}; \
+            "{NOT_DELIVERED}{by} at {at}: {reason}\nIt was not typed into {agent}; \
              send it again if it still needs an answer."
         )
-    }
+    };
+    bridge_post_text(BridgeLevel::Warning, &body)
 }
 
 impl BridgeState {
@@ -842,16 +855,9 @@ impl BridgeState {
         if !self.config.outbound_enabled {
             return Ok(json!({"told": false, "why": "outbound chat is off for this bridge"}));
         }
-        let openings = [
-            format!("{AGENTCTL_TAG}{NOT_DELIVERED}"),
-            format!("{AGENTCTL_TAG}{MAY_HAVE_BEEN_DELIVERED}"),
-        ];
         for ordinal in 1..=record.reply_count {
             if let Ok(reply) = self.read_reply(&record.key, ordinal) {
-                if openings
-                    .iter()
-                    .any(|opening| reply.body.starts_with(opening.as_str()))
-                {
+                if is_retire_notice(&reply.body) {
                     return Ok(json!({"told": true, "ordinal": ordinal, "already_stored": true}));
                 }
             }

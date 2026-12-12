@@ -502,9 +502,11 @@ bridge, so do not send that reply again:\n{lines}\n"
 command, you can instead write the reply to a file and send it with that command. {close}"
             )
         };
+        // The composed prompt also carries the bridge tag (#2817).
+        let budget = MAX_REPLY_REMINDER_PROMPT_BYTES - super::BRIDGE_TAG.len() - "NOTICE: ".len();
         let bounded_generic = || {
             let generic = generic_with(&check);
-            if generic.len() <= MAX_REPLY_REMINDER_PROMPT_BYTES {
+            if generic.len() <= budget {
                 generic
             } else {
                 generic_with(&general_check)
@@ -529,7 +531,7 @@ command, you can instead write the reply to a file and send it with that command
 lines, and send it with `agentctl chat reply`, putting the file's path in place of \
 {placeholder}:\n{commands}\n{close}"
         );
-        if offered.len() <= MAX_REPLY_REMINDER_PROMPT_BYTES {
+        if offered.len() <= budget {
             offered
         } else {
             bounded_generic()

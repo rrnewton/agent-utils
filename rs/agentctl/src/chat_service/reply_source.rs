@@ -658,7 +658,7 @@ impl ReplySourceWatch {
             service_log(format_args!("agentctl: CAPTURE MISS: {line}"));
             owner.push(if forced.is_some() && !miss.key.is_empty() {
                 format!(
-                    "[chat-bridge WARNING] {agent} printed a reply to your message (reply ID \
+                    "[agentctl chat bridge] WARNING: {agent} printed a reply to your message (reply ID \
                      {}) {} min ago, but command-only replies are forced, so printed blocks \
                      are not captured and it was not posted. {agent} has been asked to send \
                      it with the chat reply command.",
@@ -749,7 +749,7 @@ impl ReplySourceWatch {
                             .map_or(10, |seconds| seconds / 60)
                     ));
                     owner.push(format!(
-                        "[chat-bridge WARNING] {agent} sent the same reply repeatedly in one \
+                        "[agentctl chat bridge] WARNING: {agent} sent the same reply repeatedly in one \
                          thread, so further copies of that one reply are held back for up to \
                          {} minutes; different replies still go out. Ask {agent} to look at \
                          it if this is not expected.",

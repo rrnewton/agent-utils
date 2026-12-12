@@ -9105,13 +9105,11 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             .map_err(|error| fail(error.to_string()))?;
         // #2817: the watcher alarm posts through the bridge in the
         // bridge's voice: tagged, ERROR level, italic.
-        let text = crate::chat_runtime::bridge_post_text(
-            crate::chat_runtime::BridgeLevel::Error,
-            text,
-        );
+        let text =
+            crate::chat_runtime::bridge_post_text(crate::chat_runtime::BridgeLevel::Error, text);
         let receipt =
             crate::chat_service::publish(bridge, &channel, None, &request_id, &text, None)
-            .map_err(|error| fail(format!("owner alarm {alarm_id} not posted: {error}")))?;
+                .map_err(|error| fail(format!("owner alarm {alarm_id} not posted: {error}")))?;
         Ok(format!(
             "posted to {channel} as {}",
             receipt["receipt"]["message_id"].as_str().unwrap_or("?")
@@ -12435,14 +12433,15 @@ mod tests {
     /// an italic body, keeping its watch-agents origin in the text.
     #[test]
     fn the_watcher_owner_alarm_posts_with_the_bridge_tag() {
-        let fixture = std::env::temp_dir().join(format!(
-            "agentctl-watch-alarm-tag-{}",
-            std::process::id()
-        ));
+        let fixture =
+            std::env::temp_dir().join(format!("agentctl-watch-alarm-tag-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&fixture);
         std::fs::create_dir_all(&fixture).expect("fixture");
-        std::fs::set_permissions(&fixture, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .expect("private fixture");
+        std::fs::set_permissions(
+            &fixture,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("private fixture");
         let helper = fixture.join("helper");
         std::fs::copy(
             std::fs::canonicalize("/bin/sh").expect("canonical shell"),
@@ -12492,6 +12491,7 @@ mod tests {
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize bridge state");
@@ -12505,7 +12505,10 @@ mod tests {
         let outcome = notifier
             .owner_alarm("[agentctl watch-agents] jammed", "alarm-1")
             .expect("owner alarm posts");
-        assert!(outcome.contains("spaces/example/messages/alarm"), "{outcome}");
+        assert!(
+            outcome.contains("spaces/example/messages/alarm"),
+            "{outcome}"
+        );
         let wire = std::fs::read_to_string(&record).expect("wire record");
         let frame: serde_json::Value = serde_json::from_str(&wire).expect("wire frame");
         assert_eq!(

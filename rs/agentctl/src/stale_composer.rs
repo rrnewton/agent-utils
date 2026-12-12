@@ -907,7 +907,10 @@ mod tests {
         let long = "x".repeat(MAX_NOTICE_BYTES * 2);
         let notice = notice_text(Duration::from_secs(30 * 60), &long);
         assert!(notice.len() <= MAX_NOTICE_BYTES, "{}", notice.len());
-        assert!(notice.starts_with("[agentctl chat bridge] WARNING: _"), "{notice:.80}");
+        assert!(
+            notice.starts_with("[agentctl chat bridge] WARNING: _"),
+            "{notice:.80}"
+        );
     }
 
     fn expected_notice(text: &str) -> String {

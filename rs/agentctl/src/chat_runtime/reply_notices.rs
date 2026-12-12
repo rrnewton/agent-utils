@@ -346,7 +346,10 @@ this, putting the file's path in place of {placeholder}:\n{command}\n{close}"
 its command, putting the file's path in place of {placeholder}:\n{lines}\n{close}"
             )
         };
-        if offered.len() <= MAX_REPLY_NOTICE_PROMPT_BYTES {
+        // The composed prompt also carries the bridge tag (#2817).
+        if offered.len()
+            <= MAX_REPLY_NOTICE_PROMPT_BYTES - super::BRIDGE_TAG.len() - "NOTICE: ".len()
+        {
             offered
         } else {
             generic

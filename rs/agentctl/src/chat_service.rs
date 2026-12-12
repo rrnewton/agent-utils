@@ -15131,9 +15131,16 @@ arrive after it; chat provider worker panicked"
     }
 
     fn bang_expected_sends(expected: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        // The wire body is the stored body tagged at the send (#2817);
+        // the enumeration tests pin that wording exactly.
         expected
             .iter()
-            .map(|(id, body)| (id.clone(), body.clone()))
+            .map(|(id, body)| {
+                (
+                    id.clone(),
+                    chat_runtime::bridge_post_text(chat_runtime::BridgeLevel::Notice, body),
+                )
+            })
             .collect()
     }
 
@@ -15440,7 +15447,10 @@ arrive after it; chat provider worker panicked"
         );
         assert_eq!(
             bang_recorded_sends(&fixture.log),
-            vec![(operation_id, body.clone())],
+            vec![(
+                operation_id,
+                format!("[agentctl chat bridge] NOTICE: _{body}_"),
+            )],
             "the regenerated notice posts once under its deterministic ID"
         );
         assert!(bang_stored_posts(&fixture.root).is_empty());
@@ -18810,7 +18820,10 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect("held");
         assert_eq!(held.len(), 1, "{held:?}");
         let notice = reply_source::held_notice(&state, &held, now);
-        assert!(notice.starts_with("[agentctl chat bridge] NOTICE:"), "{notice}");
+        assert!(
+            notice.starts_with("[agentctl chat bridge] NOTICE:"),
+            "{notice}"
+        );
         assert!(notice.contains("\"the deploy is done\""), "{notice}");
         assert!(notice.contains(" chat held --bridge-state "), "{notice}");
         let handle = held[0].handle();
@@ -18925,7 +18938,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert!(
             roots.posts[0]
                 .1
-                .starts_with("[agentctl chat bridge] WARNING: _")
+                .starts_with("[agentctl chat bridge] WARNING: coordinator")
                 && roots.posts[0].1.contains("with a table"),
             "{}",
             roots.posts[0].1
@@ -19669,7 +19682,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert!(
             roots.posts[0]
                 .1
-                .starts_with("[agentctl chat bridge] WARNING: _")
+                .starts_with("[agentctl chat bridge] WARNING: coordinator")
                 && roots.posts[0].1.contains("nothing was posted"),
             "{}",
             roots.posts[0].1
@@ -20086,7 +20099,9 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.updates.len(), 1, "{:?}", roots.updates);
         assert_eq!(roots.updates[0].0, "spaces/example/messages/post-1");
         assert!(
-            roots.updates[0].1.starts_with("[agentctl chat bridge] WARNING:"),
+            roots.updates[0]
+                .1
+                .starts_with("[agentctl chat bridge] WARNING:"),
             "{}",
             roots.updates[0].1
         );
@@ -20110,8 +20125,12 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.updates[1].0, "spaces/example/messages/post-1");
         // #1160: the warning text survives; the resolution is appended under it.
         assert!(
-            roots.updates[1].1.starts_with("[agentctl chat bridge] WARNING:")
-                && roots.updates[1].1.contains("\n[agentctl chat bridge] NOTICE: Resolved ")
+            roots.updates[1]
+                .1
+                .starts_with("[agentctl chat bridge] WARNING:")
+                && roots.updates[1]
+                    .1
+                    .contains("\n[agentctl chat bridge] NOTICE: Resolved ")
                 && roots.updates[1].1.contains(" ET: "),
             "{}",
             roots.updates[1].1
@@ -20172,7 +20191,9 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         assert_agentctl_tagged(&roots.posts[0].1, "alarm episode warning", "WARNING");
         assert!(
-            roots.posts[0].1.starts_with("[agentctl chat bridge] WARNING: _"),
+            roots.posts[0]
+                .1
+                .starts_with("[agentctl chat bridge] WARNING: _"),
             "{}",
             roots.posts[0].1
         );
@@ -20202,7 +20223,9 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.updates.len(), 2, "{:?}", roots.updates);
         assert_agentctl_tagged(&roots.updates[1].1, "alarm resolved rewrite", "WARNING");
         assert!(
-            roots.updates[1].1.contains("\n[agentctl chat bridge] NOTICE: Resolved "),
+            roots.updates[1]
+                .1
+                .contains("\n[agentctl chat bridge] NOTICE: Resolved "),
             "{}",
             roots.updates[1].1
         );
@@ -20220,10 +20243,16 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         let mut alarm = owner_alarm::OwnerAlarm::new(owner_alarm::DEFAULT_AFTER);
         let silence = owner_alarm::Silence::default();
         let seeded = [entry("old", 60_000, "PROBABLE MISROUTE, quarantined")];
-        assert!(alarm.due(&seeded, "coordinator", 120_000, false, &silence).is_empty());
+        assert!(alarm
+            .due(&seeded, "coordinator", 120_000, false, &silence)
+            .is_empty());
         let entries = [
             entry("old", 60_000, "PROBABLE MISROUTE, quarantined"),
-            entry("new", 600_000, "PROBABLE MISROUTE, quarantined: target shows it"),
+            entry(
+                "new",
+                600_000,
+                "PROBABLE MISROUTE, quarantined: target shows it",
+            ),
             entry(
                 "maybe",
                 600_000,
@@ -20334,7 +20363,9 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         // Italics: the request's prose line is italic and its code fence is
         // left exactly as built.
         assert!(
-            approvals[0].1.starts_with("[agentctl chat bridge] NOTICE: _coordinator wants to run:"),
+            approvals[0]
+                .1
+                .starts_with("[agentctl chat bridge] NOTICE: _coordinator wants to run:"),
             "{}",
             approvals[0].1
         );
@@ -20474,8 +20505,12 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         // #1160: the reposted message carries the warning plus its resolution.
         assert!(
-            roots.posts[1].1.starts_with("[agentctl chat bridge] WARNING:")
-                && roots.posts[1].1.contains("\n[agentctl chat bridge] NOTICE: Resolved ")
+            roots.posts[1]
+                .1
+                .starts_with("[agentctl chat bridge] WARNING:")
+                && roots.posts[1]
+                    .1
+                    .contains("\n[agentctl chat bridge] NOTICE: Resolved ")
                 && roots.posts[1].1.contains(" ET: "),
             "{}",
             roots.posts[1].1
@@ -20499,7 +20534,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.posts[0].0, "spaces/example");
         assert_eq!(
             roots.posts[0].1,
-            "(still waiting) worker wants to run: Bash - reply `approve a3` or `deny a3`; no answer in 2 min denies it.\n```\ngit push origin main\n```"
+            "[agentctl chat bridge] NOTICE: _(still waiting) worker wants to run: Bash - reply `approve a3` or `deny a3`; no answer in 2 min denies it._\n```\ngit push origin main\n```"
         );
         let events = crate::headless::events::directory(&manager.agent_directory("worker"));
         let mut writer =
@@ -20540,8 +20575,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(
             bodies,
             vec![
-                "worker wants to run: Bash (reason: Refused unless a human agrees: deletes files) - reply `approve a9` or `deny a9`; no answer in 10 min denies it.\n```\nrm -rf build\n```",
-                "worker: a9 approved in chat - Bash `rm -rf build`",
+                "[agentctl chat bridge] NOTICE: _worker wants to run: Bash (reason: Refused unless a human agrees: deletes files) - reply `approve a9` or `deny a9`; no answer in 10 min denies it._\n```\nrm -rf build\n```",
+                "[agentctl chat bridge] NOTICE: _worker: a9 approved in chat - Bash `rm -rf build`_",
             ]
         );
         // A prompt the harness withdrew within the delay is never posted, nor its outcome.
@@ -20599,7 +20634,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.posts.len(), 4, "{:?}", roots.posts);
         assert_eq!(
             roots.posts[3].1,
-            "worker: `approve a9` was not taken: approval a9 is not waiting"
+            "[agentctl chat bridge] WARNING: _worker: `approve a9` was not taken: approval a9 is not waiting_"
         );
         // Without an outbound helper nothing is posted, and nothing fails.
         writer
@@ -26433,7 +26468,9 @@ printf '%s\n' "$request" >> "$1" || exit 4
             .lock()
             .expect("runs")
             .iter()
-            .filter(|prompt| prompt.starts_with("Chat reply reminder"))
+            .filter(|prompt| {
+                prompt.starts_with("[agentctl chat bridge] NOTICE: Chat reply reminder")
+            })
             .cloned()
             .collect()
     }
@@ -26464,7 +26501,7 @@ printf '%s\n' "$request" >> "$1" || exit 4
         let record_at_typing = Arc::new(Mutex::new(None::<String>));
         let noted = Arc::clone(&record_at_typing);
         *fixture.client.on_run.lock().expect("run hook") = Some(Box::new(move |text: &str| {
-            if text.starts_with("Chat reply reminder") {
+            if text.starts_with("[agentctl chat bridge] NOTICE: Chat reply reminder") {
                 *noted.lock().expect("record at typing") = fs::read_to_string(&record_path).ok();
             }
         }));
