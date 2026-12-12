@@ -1092,10 +1092,12 @@ pinned is not. State additions are optional fields, with no new kind.
 
 ### Lifecycle-lock ranks (#2834)
 
-Harness-neutral Rust manager code, so no cell diverges by harness
+Harness-neutral manager code, so no cell diverges by harness
 (`lock_exclusive_ranked_all` in `rs/agent-queue/src/fsio.rs`, the operation
 ranks in `rs/agentctl/src/subagents.rs`, waiter records in
-`rs/agentctl/src/lock_wait.rs`). Urgent covers the chat bridge and repoint,
+`rs/agentctl/src/lock_wait.rs`; Python ordinary deference in
+`py/agentctl/agent.py` and `py/agentctl/registry_layout.py`). In Rust, urgent
+covers the chat bridge and repoint,
 interactive `send --urgent`, and a headless send whose urgent flag is set —
 including the handoff request of `turnover --interrupt`, which sets that flag
 for the request, so the request waits urgent and the rise ends with that send;
@@ -1109,11 +1111,12 @@ current ranked participants after registration on every gate of the waiter's
 set and before the 300 s deference cap, across a layout migration too, with
 no order inside one rank: a waiter that resolved layout 1 is registered on
 the layout-2 gates as well, and when the move went first it already holds the
-layout-2 lock. Try-only record locks and layout migration are ordinary
-participants in the same one acquisition. This ranks the lock only: the
-headless wrapper's own urgent order and backlog are later slices of #2834,
-and the Python edition does not defer to the gates yet (see
-[The Python edition](#the-python-edition)).
+layout-2 lock. Rust try-only record locks and layout migration in either
+edition are ordinary participants in the same one acquisition, and so is
+every Python lifecycle lock, so the guarantee is complete for both current
+editions within those bounds (see [The Python edition](#the-python-edition)
+for its ordinary-only shape). This ranks the lock only: the headless
+wrapper's own urgent order and backlog are later slices of #2834.
 
 - **Claude Code, Codex, Muse, Unknown TUI**: supported — the same manager
   lock, whatever screen the send then types into.
@@ -1566,12 +1569,18 @@ The two smallest divergences, kept as rows so they cannot hide:
 The Python edition (`py/agentctl/`) still ships and is kept in
 differential lockstep for the interactive core, but it is not identical:
 
-- Lifecycle-lock ranks (#2834) are **Rust-only so far**: a Python lifecycle
-  lock or layout migration does not defer to either gate, so a current
-  Python send can race a registered Rust waiter and the guarantee is not
-  complete for both editions. Slice B adds Python ordinary deference in the
-  same one acquisition only; Python gains no urgent or watcher sender. The
-  watcher companion and the waiter `rank` key need no Python reader.
+- Lifecycle-lock ranks (#2834) are **ordinary only** here: every Python
+  lifecycle lock and layout migration defers to both gates in the same one
+  acquisition as Rust — both layouts' gates checked across both lock
+  attempts, no lock held while sleeping, a move that went first leaving the
+  layout-2 lock held, and the same 300 s continuous deference cap — so the
+  guarantee is complete for both current editions within its bounds. Python
+  has no urgent or watcher sender, no waiter record, no drain yield, and no
+  main-lock deadline: a contended lock polls every 10 ms with no total
+  bound, and a holder never yields between probes. Its counted, reentrant
+  holds stay (#1723): a set already held whole checks no gate, and a partly
+  held set checks the whole gate set. The waiter `rank` key needs no Python
+  reader.
 - Multi-agent chat bang commands (`!who`, `!@NAME`, `!end`) are
   **Rust-only**; Python chat remains a single-coordinator bridge. The
   bind guard's chat commands (`chat open-thread` restriction, `chat

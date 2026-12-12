@@ -8905,9 +8905,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Wait for an agent's lifecycle lock at `rank` (#2834
     /// agentctl-delivery-lag): while this manager waits registered, lower
-    /// ranked Rust waiters stop competing for the lock before the deference
-    /// cap, across a layout migration too, because a layout-1 set registers
-    /// on both layouts' gates in one acquisition.
+    /// ranked waiters -- Python ordinary work included -- stop competing
+    /// for the lock before the deference cap, across a layout migration
+    /// too, because a layout-1 set registers on both layouts' gates in
+    /// one acquisition.
     /// Every managed send
     /// holds the lock from enqueue until its delivery is confirmed, and
     /// without a rank a chat bridge's request for a busy coordinator could

@@ -3403,31 +3403,36 @@ class ManagedAgents:
         name = self._resolve_alias(name)
         registry_layout.prepare_locks(self.registry)
         # Locks live outside agent directories, so stop/reuse cannot replace a held inode. The
-        # lock follows the agent's directory (#593 registry-agents-subdir): a layout-1 agent is
-        # locked first where older builds lock it, so they still exclude each other, and then
-        # where layout 2 locks it, so an operation that moves it between layouts still excludes
-        # every new build. A migration that moved the agent while this waited makes the lock
-        # stale, so it is taken again.
+        # lock follows the agent's directory (#593 registry-agents-subdir). A layout-1 agent is
+        # locked where older builds lock it, so they still exclude each other, and where
+        # layout 2 locks it, so an operation that moves it between layouts still excludes
+        # every new build -- both locks in one ordinary acquisition (#2834
+        # agentctl-delivery-lag), checking both layouts' urgent and watcher gates at once
+        # and holding neither lock while it sleeps. This edition has no urgent or watcher
+        # sender, no waiter record, and no deadline here: the wait is 10 ms
+        # polling with no total bound (the 300 s cap bounds deference only), and a holder
+        # never yields between probes, which the guarantee allows -- it binds new waiters,
+        # not holders. A migration that moved the agent while this waited therefore
+        # leaves the layout-2 lock already held, with no retake a lower waiter could
+        # slip into; only a set no
+        # lock of which still guards the agent is taken again. A set this thread already
+        # holds whole is one more counted hold, gates unchecked (#1723), so a nested hold
+        # never defers to the ranked waiter waiting for the outer one.
         for _ in range(8):
             location = registry_layout.locate(self.registry, name)
-            held = (registry_layout.LEGACY, registry_layout.CURRENT) if location == registry_layout.LEGACY \
-                else (registry_layout.CURRENT,)
-            held_flocks: list[tuple[int, bool]] = []
+            files: list[registry_layout._LifecycleLockFiles] = []
             try:
-                for which in held:
-                    path, _rank = registry_layout.lock_paths(self.registry, name, which)
-                    descriptor = agent._open_private_lock(str(path), "agent lifecycle lock")
-                    took = agent._acquire_flock(descriptor)
-                    held_flocks.append((descriptor, took))
-                first, _rank = registry_layout.lock_paths(self.registry, name, location)
-                if not registry_layout.lock_still_current(self.registry, name, location, held_flocks[0][0], first):
+                files = registry_layout._open_lifecycle_locks(self.registry, name, location)
+                if not registry_layout._acquire_lifecycle_locks(files, counted=True):
                     continue
+                current = registry_layout._current_lifecycle_locks(self.registry, name, files)
+                if current is None:
+                    continue
+                files = current
                 yield
                 return
             finally:
-                for descriptor, took in reversed(held_flocks):
-                    agent._release_flock(descriptor, took)
-                    os.close(descriptor)
+                registry_layout._close_lifecycle_locks(files, counted=True)
         raise AgentDeliveryError(
             f"agent {name!r} kept moving between registry layouts while its lifecycle lock was taken"
         )

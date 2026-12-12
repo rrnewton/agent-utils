@@ -425,16 +425,18 @@ the tripwires in place.
 #### Lifecycle lock ranks
 
 Senders to one agent wait for its lifecycle lock at three ranks, by operation
-rather than by process (#2834 agentctl-delivery-lag, Rust edition). Urgent
-covers the chat bridge and a chat repoint, interactive `send --urgent`, and a
-headless send whose urgent flag is set — including the handoff request of
-`turnover --interrupt`, which sets that flag for the request, so the request
-waits urgent rather than as ordinary lifecycle work and the rise ends with
-that send. Watcher covers only the urgent watch-agents notices that must not
-wait behind the jam they report. Ordinary covers everything else: child-done,
-batch, and status watcher notices, watcher drains, compact, restore, drains,
-lifecycle work apart from that request, and plain sends, including
-`--deliver-while-working` without `--urgent`. A console line takes no
+rather than by process (#2834 agentctl-delivery-lag). In the Rust edition,
+urgent covers the chat bridge and a chat repoint, interactive `send --urgent`,
+and a headless send whose urgent flag is set — including the handoff request
+of `turnover --interrupt`, which sets that flag for the request, so the
+request waits urgent rather than as ordinary lifecycle work and the rise ends
+with that send. Watcher covers only the urgent watch-agents notices that must
+not wait behind the jam they report. Ordinary covers everything else:
+child-done, batch, and status watcher notices, watcher drains, compact,
+restore, drains, lifecycle work apart from that request, and plain sends,
+including `--deliver-while-working` without `--urgent` — and every Python
+lifecycle lock and layout migration, because the Python edition has no urgent
+or watcher sender. A console line takes no
 lifecycle lock, so it has no rank. So, within the bounds below, a peer STOP
 no longer waits behind a watcher notice for the lock, and a watcher notice
 no longer waits behind ordinary sends. This ranks
@@ -458,25 +460,32 @@ inside the rule, not an exception to it: a waiter that resolved layout 1 is
 registered on the layout-2 gates too, so neither the migration nor ordinary
 work that resolves layout 2 after the move can pass it before the cap, and
 when the move went first the waiter already holds the layout-2 lock, so there
-is no retake to slip into. A drain yields between probes only to a ranked
-waiter at or above its own rank, a try-only session follow or bind makes the
-same one ordinary attempt on the whole set and is retried at a later scan, and
-layout migration waits as ordinary work within its own `--wait`, removing the
-layout-1 watcher companion with the other layout-1 locks.
+is no retake to slip into. A Rust drain yields between probes only to a ranked
+waiter at or above its own rank, a Rust try-only session follow or bind makes
+the same one ordinary attempt on the whole set and is retried at a later scan,
+and layout migration in either edition waits as ordinary work within its own
+`--wait`, removing the layout-1 watcher companion with the other layout-1
+locks. A Python holder never yields between probes, which the guarantee
+allows: it binds new waiters, not holders. An ordinary rename is the one
+stall worth naming, in either edition: holding the chat-binding lock and the
+first agent's lifecycle lock, it can defer on the second agent's gates until
+the 300 s cap if a ranked waiter is registered there.
 
-A waiter record and every lock report name the waiter's `rank` (`urgent`,
+A Rust waiter record and every lock report name the waiter's `rank` (`urgent`,
 `watcher`, or `ordinary`); `priority` stays true only for urgent, and an
 older record with no `rank` reads as urgent when its `priority` is true. The
-Python edition does not defer to the gates yet, so the guarantee is not
-complete for both editions and a current Python send can race a ranked
-waiter. On the same files, mixed Rust builds are weaker in the same named
-ways: an old ordinary
-sender defers to a new urgent waiter apart from its old race and cap, an old
-watcher or chat priority sender shares the urgent gate and can race a new
-urgent waiter while a new watcher defers to it, and an old ordinary sender
-ignores the watcher gate. A program that flocks the lifecycle file directly
-stays outside the guarantee. Upgrade every bridge, watcher, and sender that
-shares a registry to get the whole rule.
+guarantee is complete for both current editions within those bounds. Python
+deference is ordinary only, and it adds no waiter record and no deadline to
+the main lock: a contended Python lifecycle lock polls every 10 ms with no
+total bound (the cap bounds deference only), where it once blocked in the
+kernel. On the same files, mixed
+builds are weaker in the same named ways: an old ordinary Rust sender defers
+to a new urgent waiter apart from its old race and cap, an old watcher or chat
+priority sender shares the urgent gate and can race a new urgent waiter while
+a new watcher defers to it, an old ordinary sender ignores the watcher gate,
+and an old Python build can race everyone. A program that flocks the lifecycle
+file directly stays outside the guarantee. Upgrade every bridge, watcher, and
+sender that shares a registry to get the whole rule.
 
 Workers run in the directory given by `--cwd` (default: the current directory).
 They share its files and credentials. Separate Git worktrees are an operator

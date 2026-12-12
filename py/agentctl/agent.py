@@ -1989,6 +1989,158 @@ def _flock_key(descriptor: int) -> tuple[int, int, int]:
     return threading.get_ident(), held.st_dev, held.st_ino
 
 
+# Longest an ordinary waiter defers to a registered urgent or watcher
+# waiter without a break before it tries the locks anyway (#2834
+# agentctl-delivery-lag, the Rust edition's PRIORITY_DEFERENCE).
+_PRIORITY_DEFERENCE_SECONDS = 300.0
+
+
+def _unlock_flocks(descriptors: Sequence[int]) -> None:
+    for descriptor in descriptors:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+def _hold_ordinary_gates(locks: Sequence[tuple[int, int, int]]) -> list[int] | None:
+    """Hold every urgent gate, then every watcher gate, exclusive, each
+    rank's gates in the set's order; ``None`` when one is held, with any
+    gate taken first let go again (#2834)."""
+    held: list[int] = []
+    try:
+        for gate in ([urgent for _lock, urgent, _watcher in locks]
+                     + [watcher for _lock, _urgent, watcher in locks]):
+            # Named before the flock, so an interruption between taking
+            # it and recording it still lets the cleanup below unlock it
+            # (unlocking a gate this descriptor does not hold is a no-op).
+            held.append(gate)
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _unlock_flocks(held)
+        return None
+    except BaseException:
+        _unlock_flocks(held)
+        raise
+    return held
+
+
+def _try_ordinary_locks(locks: Sequence[tuple[int, int, int]],
+                        keys: Sequence[tuple[int, int, int]],
+                        already_held: Sequence[bool], *, counted: bool) -> list[bool] | None:
+    """Try every lock exclusive in the set's order, without waiting: which
+    locks this call took, or ``None`` when one is held, with any lock taken
+    first let go again, so no attempt holds one lock while it waits or
+    defers on another (#2834)."""
+    taken: list[int] = []
+    taken_keys: set[tuple[int, int, int]] = set()
+    took: list[bool] = []
+    try:
+        for (descriptor, _urgent, _watcher), key, already in zip(locks, keys, already_held):
+            if already or (counted and key in taken_keys):
+                # This thread already holds the file (or has just taken
+                # the same inode under another name of the set): one more
+                # counted hold, never a flock against itself (#1723).
+                took.append(False)
+                continue
+            taken.append(descriptor)
+            taken_keys.add(key)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            took.append(True)
+    except BlockingIOError:
+        _unlock_flocks(taken)
+        return None
+    except BaseException:
+        _unlock_flocks(taken)
+        raise
+    return took
+
+
+def _acquire_ordinary_flocks(locks: Sequence[tuple[int, int, int]], *, counted: bool,
+                             deadline: float | None = None,
+                             deference: float = _PRIORITY_DEFERENCE_SECONDS,
+                             sleep: Callable[[float], None] = time.sleep,
+                             monotonic: Callable[[], float] = time.monotonic) -> list[bool] | None:
+    """Take every lock of `locks` -- ``(lock, urgent gate, watcher gate)``
+    descriptors -- in one ordinary-rank acquisition (#2834
+    agentctl-delivery-lag): which locks this call took, or ``None`` when
+    `deadline` (a monotonic time) passed with a lock or a gate still held.
+
+    This is the ordinary rank of the Rust edition's ranked acquisition;
+    Python has no urgent or watcher sender, so it never registers on a
+    gate of its own. An attempt before the cap below holds every urgent
+    gate and then every watcher gate exclusive across its non-blocking
+    attempts on the locks, so no registered urgent or watcher waiter on a
+    lock in the set exists at the instant of an attempt on it; a failed
+    attempt releases the gates and any lock it took before sleeping 10 ms,
+    so nobody holds one
+    lock while waiting or deferring on another, and the gates are let go
+    as soon as the locks are held. A waiter that has deferred for
+    `deference` seconds without a break -- the cap resets on any poll
+    that obtains every gate, even one whose lock was then busy, and is
+    sticky across later gate refusals until such a poll -- tries the
+    locks with no gates held anyway, so a stopped gate holder cannot hold
+    ordinary work off free locks for ever. No first-in-first-out order is
+    promised inside the rank. The attempt comes first and the deadline
+    check after it, the sleep untruncated, so a deadline already past is
+    exactly one attempt and an attempt just after the deadline can still
+    succeed.
+
+    With `counted`, the holds are this thread's counted, reentrant holds
+    (#1723), counted only on success and all at once. A set whose every
+    lock this thread already holds skips the gates entirely: checking
+    them would defer to the very ranked waiter waiting for this holder,
+    and the guarantee binds new waiters, not holders. A set only some of
+    whose locks are already held checks the whole gate set and skips
+    flocking the held locks, so it can stall to the cap but never on
+    itself. Gates never enter the counted holds, and another thread
+    still contends normally. Without `counted` nothing is registered and
+    nothing is reentrant, as layout migration needs: a thread already
+    holding a lock of the set finds it busy. An error other than a held
+    gate or lock releases any partial gates and locks and propagates,
+    with no hold counted."""
+    if not locks:
+        return []
+    keys = [_flock_key(descriptor) for descriptor, _urgent, _watcher in locks]
+    deferring_since: float | None = None
+    while True:
+        if counted:
+            with _HELD_FLOCKS_GUARD:
+                already_held = [key in _HELD_FLOCKS for key in keys]
+        else:
+            already_held = [False] * len(locks)
+        if counted and all(already_held):
+            took = [False] * len(locks)
+        else:
+            gates = _hold_ordinary_gates(locks)
+            if gates is not None:
+                deferring_since = None
+                turn = True
+            else:
+                gates = []
+                now = monotonic()
+                if deferring_since is None:
+                    deferring_since = now
+                turn = now - deferring_since >= deference
+            if not turn:
+                took = None
+            else:
+                try:
+                    took = _try_ordinary_locks(locks, keys, already_held, counted=counted)
+                finally:
+                    _unlock_flocks(gates)
+            if took is None:
+                if deadline is not None and monotonic() >= deadline:
+                    return None
+                sleep(0.01)
+                continue
+        if counted:
+            with _HELD_FLOCKS_GUARD:
+                for key in keys:
+                    _HELD_FLOCKS[key] = _HELD_FLOCKS.get(key, 0) + 1
+        return took
+
+
 def _lock_target(
     name: str, purpose: str, wait: Callable[[int, str], None] = _flock_exclusive
 ) -> _TargetLock:

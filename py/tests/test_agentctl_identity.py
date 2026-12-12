@@ -1069,8 +1069,12 @@ def test_a_layout_one_chat_binding_agent_never_shares_the_registry_lock(
     assert not (manager.registry / "chat-binding").exists()
     assert (manager.registry / ".chat_binding.lock").exists()
     assert (manager.registry / ".chat-binding.lock").exists()
+    # The ordinary acquisition opened the agent's gates too (#2834), so
+    # its lock and both companions are the layout-1 residue.
     assert registry_layout.legacy_lock_files(manager.registry) == [
-        ("chat-binding", manager.registry / ".chat-binding.lock")]
+        ("chat-binding", manager.registry / ".chat-binding.lock"),
+        ("chat-binding", manager.registry / ".chat-binding.rank.lock"),
+        ("chat-binding", manager.registry / ".chat-binding.watcher.lock")]
 
     second = tmp_path / "second"
     second.mkdir()

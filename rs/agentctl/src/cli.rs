@@ -2669,7 +2669,7 @@ enum ChatCommand {
     Init(ChatInit),
     /// Inspect durable bridge state without contacting Herdr or a provider
     #[command(
-        after_help = "Example:\n  agentctl --registry ~/project/.agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n\nBesides the bridge's own records, delivery_alarm.agent_lock says who holds the bridged agent's\nlifecycle lock in --registry (from /proc/locks) and which senders are waiting for it, longest first,\nand each stalled request that has not reached the agent's queue gets waiting_on, one sentence\nnaming the holder and the waiters. Every managed send holds that lock until its delivery is\nconfirmed, so a request can wait behind other agents' messages; the bridge's own sends wait at\nurgent rank, ahead of watcher and ordinary Rust waiters once registered on every gate of\nits set, across a layout migration too (a waiter that deferred 300 s tries anyway, and\nolder or plain flock users stay outside). Each waiter names its rank.\nPass the registry the bridge runs with."
+        after_help = "Example:\n  agentctl --registry ~/project/.agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n\nBesides the bridge's own records, delivery_alarm.agent_lock says who holds the bridged agent's\nlifecycle lock in --registry (from /proc/locks) and which senders are waiting for it, longest first,\nand each stalled request that has not reached the agent's queue gets waiting_on, one sentence\nnaming the holder and the waiters. Every managed send holds that lock until its delivery is\nconfirmed, so a request can wait behind other agents' messages; the bridge's own sends wait at\nurgent rank, ahead of watcher waiters and ordinary waiters in either edition once\nregistered on every gate of its set, across a layout migration too (a waiter that\ndeferred 300 s tries anyway, and older or plain flock users stay outside). Each waiter names its rank.\nPass the registry the bridge runs with."
     )]
     Status(ChatState),
     /// Grant explicit senders temporary permission to message the bridge
@@ -2803,14 +2803,14 @@ enum ChatCommand {
     )]
     Unbind(ChatUnbind),
     /// Run one bounded delivery, terminal-capture, and outbound recovery pass; its sends wait for
-    /// the agent's lifecycle lock at urgent rank, ahead of watcher and ordinary Rust waiters
-    /// once registered on every gate of its set, across a layout migration too, apart from
-    /// the 300 s deference cap
+    /// the agent's lifecycle lock at urgent rank, ahead of watcher waiters and ordinary
+    /// waiters in either edition once registered on every gate of its set, across a layout
+    /// migration too, apart from the 300 s deference cap
     Tick(ChatOperate),
     /// Run event-driven provider and Herdr subscriptions until SIGINT or SIGTERM; the bridge's
-    /// sends wait for the agent's lifecycle lock at urgent rank, ahead of watcher and ordinary
-    /// Rust waiters once registered on every gate of its set, across a layout migration
-    /// too, apart from the 300 s deference cap
+    /// sends wait for the agent's lifecycle lock at urgent rank, ahead of watcher waiters
+    /// and ordinary waiters in either edition once registered on every gate of its set,
+    /// across a layout migration too, apart from the 300 s deference cap
     #[command(
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat run --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat run --bridge-state ~/.local/state/agentctl/chat --command-only-replies\n\nOnly one bridge may serve a channel: chat run holds a lock for each configured channel while it\nruns, and refuses to start, naming the live bridge, when another chat run on this host already\nholds one. The locks live in /run/user/UID/agentctl/chat-channels/ (or\n/tmp/agentctl-UID/chat-channels/ without a user runtime directory); AGENTCTL_CHAT_CHANNEL_LOCK_DIR\nnames another directory.\n\n--command-only-replies restarts the bridge safely while transcript capture is distrusted: prompts\ngive only the `agentctl chat reply` command and nothing is captured from the transcript or screen,\nincluding at startup; replies sent with `chat reply` still post. It does not stop replies already\nstored and waiting to send, which still go out: quarantine stored duplicates first (`chat status`,\n`chat inspect`, `chat held`). The bridge configuration key `command_only_replies: true` forces\nthe same mode for every run, and a repoint keeps the forced mode."
     )]

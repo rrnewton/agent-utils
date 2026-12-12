@@ -9,14 +9,16 @@ however many agents have come and gone (layout 2)::
       .identity.lock, .coordinator.lock, .restore.lock, .chat_binding.lock fixed, registry-wide
       agents/<name>/            one directory per active agent
       agents/agent.json         the layout tripwire; never an agent
-      locks/<name>.lock         the agent's lifecycle lock
-      locks/<name>.rank.lock    its rank companion, for ranked waiters
-      locks/<name>.viewer.lock  its headless-viewer lock (#2791)
+      locks/<name>.lock           the agent's lifecycle lock
+      locks/<name>.rank.lock      its urgent gate, for ranked waiters (#2834)
+      locks/<name>.watcher.lock   its watcher gate (#2834)
+      locks/<name>.viewer.lock    its headless-viewer lock (#2791)
       archive/<name>-<token>/   retired agents
       .progress/, .waiting/, .renames/, .revives/, .inbox/                 other collections
 
 Layout 1, written by every build before this module, kept each agent directory at
-``REGISTRY/<name>/`` and its locks at ``REGISTRY/.<name>.lock`` and ``.<name>.rank.lock``. Readers
+``REGISTRY/<name>/`` and its locks at ``REGISTRY/.<name>.lock`` and ``.<name>.rank.lock``, with
+``.<name>.watcher.lock`` beside them since the lifecycle-lock ranks (#2834). Readers
 accept both until :data:`LEGACY_SUPPORT_ENDS`; new agents are always created in layout 2, and
 ``agentctl migrate-layout`` (also run automatically by commands that write) moves the rest.
 
@@ -24,15 +26,20 @@ The rules, shared by every agentctl edition:
 
 * An agent lives in exactly one layout; a name with a directory in both is refused.
 * Locks follow the directory: a layout-1 agent is locked where older builds lock it, so old and
-  new builds still exclude each other; a caller re-locates the agent after taking its lock. The
+  new builds still exclude each other; a caller re-locates the agent after taking its lock. Every
+  current participant takes its locks in one acquisition -- both layouts' locks for a layout-1
+  agent, the layout-2 lock alone otherwise -- with the gates of the whole set checked or
+  registered on at once and no lock held while it sleeps, so a move that went first leaves the
+  layout-2 lock already held (#2834). This edition's work is all ordinary rank. The
   headless-viewer lock is newer than layout 1 and has no layout-1 form, so it is always in
-  ``locks/``, for a layout-1 agent too.
+  ``locks/``, for a layout-1 agent too, and never in that set.
 * ``agents/agent.json`` holds a JSON string, which every layout-1 build refuses as an unreadable
   record of an agent named ``agents``, and ``.renames/upgrade-agentctl-registry-layout-2``, which
   such a build refuses as an unexpected rename-journal entry before it starts, adopts, or loads
   any agent: old builds fail closed instead of misreading the registry.
 * Migration moves one agent at a time by one no-replace rename, holding the agent's old and new
-  lifecycle locks and the identity lock. An agent another process uses, whose record names paths
+  lifecycle locks -- taken in that one ordinary acquisition, within one wait -- and the identity
+  lock. An agent another process uses, whose record names paths
   inside its directory, or whose lock is busy, stays where it is. The lock files inside the
   agent's directory are taken without waiting and held through the rename (#2636), so whether
   one is held never depends on reading ``/proc/locks``, and no one takes one mid-move.
@@ -47,7 +54,9 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from agentctl import agent
 from agentctl.errors import AgentDeliveryError
@@ -178,12 +187,25 @@ def directory(registry: Path, name: str) -> Path:
     return directory_at(registry, name, locate(registry, name))
 
 
-def lock_paths(registry: Path, name: str, location: str) -> tuple[Path, Path]:
-    """The lifecycle lock and rank lock of agent ``name`` at ``location``."""
+class LockPaths(NamedTuple):
+    """One agent's lifecycle lock and the two gates that rank its waiters
+    (#2834). The urgent gate keeps the old rank companion's name, so older
+    builds meet it where they always did. An agent name holds no dot, so no
+    agent's lock can alias another's gate."""
+
+    lifecycle: Path
+    urgent_gate: Path
+    watcher_gate: Path
+
+
+def lock_paths(registry: Path, name: str, location: str) -> LockPaths:
+    """The lifecycle lock and rank gates of agent ``name`` at ``location``."""
     if location == CURRENT:
         locks = locks_directory(registry)
-        return locks / f"{name}.lock", locks / f"{name}.rank.lock"
-    return registry / f".{name}.lock", registry / f".{name}.rank.lock"
+        return LockPaths(locks / f"{name}.lock", locks / f"{name}.rank.lock",
+                         locks / f"{name}.watcher.lock")
+    return LockPaths(registry / f".{name}.lock", registry / f".{name}.rank.lock",
+                     registry / f".{name}.watcher.lock")
 
 
 def _entries(path: Path) -> list[str]:
@@ -224,15 +246,20 @@ def names(registry: Path) -> list[str]:
 
 
 def legacy_lock_files(registry: Path) -> list[tuple[str, Path]]:
-    """``(agent, path)`` of every layout-1 lock file left in the top level, sorted by path."""
+    """``(agent, path)`` of every layout-1 lock file left in the top level, sorted by path:
+    ``.<name>.lock``, ``.<name>.rank.lock``, and ``.<name>.watcher.lock``, except the bare
+    :data:`FIXED_LOCK_STEMS` locks, whose gate companions are agents' locks and are listed."""
     found = []
     for entry in _entries(registry):
         if not (entry.startswith(".") and entry.endswith(".lock")):
             continue
         stem = entry[1:-len(".lock")]
-        rank = stem.endswith(".rank")
-        agent_name = stem[:-len(".rank")] if rank else stem
-        if is_agent_name(agent_name) and (rank or agent_name not in FIXED_LOCK_STEMS):
+        agent_name, gate = stem, False
+        for suffix in (".rank", ".watcher"):
+            if stem.endswith(suffix):
+                agent_name, gate = stem[:-len(suffix)], True
+                break
+        if is_agent_name(agent_name) and (gate or agent_name not in FIXED_LOCK_STEMS):
             found.append((agent_name, registry / entry))
     return sorted(found, key=lambda item: str(item[1]))
 
@@ -339,6 +366,146 @@ def _lock_within(descriptor: int, wait: float) -> bool:
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.02)
+
+
+@dataclass
+class _LifecycleLockFiles:
+    """One layout's opened lifecycle lock and rank gates, in the set
+    :func:`_open_lifecycle_locks` names for one acquisition (#2834).
+    ``took`` is ``None`` until the set is held, then whether this call
+    took the flock itself; a gate descriptor is -1 once closed."""
+
+    location: str
+    path: Path
+    lock: int
+    urgent_gate: int
+    watcher_gate: int
+    took: bool | None = None
+
+
+def _close_lifecycle_gates(file: _LifecycleLockFiles) -> None:
+    # Explicitly unlocked before closing, never by close alone (#2604):
+    # a lock released by close alone stays held until any child another
+    # thread forked meanwhile execs.
+    for gate in (file.urgent_gate, file.watcher_gate):
+        if gate >= 0:
+            agent._unlock_flocks([gate])
+            os.close(gate)
+    file.urgent_gate = file.watcher_gate = -1
+
+
+def _close_lifecycle_locks(files: list[_LifecycleLockFiles], *, counted: bool) -> None:
+    """Release and close every file of a set, latest first, emptying it.
+    Only a held lock is released: releasing one this call never took
+    would count down an outer hold of the same file (#1723)."""
+    while files:
+        file = files.pop()
+        try:
+            if file.took is not None:
+                if counted:
+                    agent._release_flock(file.lock, file.took)
+                else:
+                    agent._unlock_flocks([file.lock])
+        finally:
+            _close_lifecycle_gates(file)
+            os.close(file.lock)
+
+
+def _open_lifecycle_locks(registry: Path, name: str, location: str) -> list[_LifecycleLockFiles]:
+    """The lifecycle locks an agent at ``location`` is taken through, opened
+    in lock order: a layout-1 agent through its layout-1 lock, the one
+    older builds take, and then its layout-2 lock; a layout-2 agent
+    (an absent one included) through that lock alone. Every current
+    participant takes the set in one acquisition, so a layout-1 waiter
+    checks both layouts' gates at once instead of meeting the layout-2
+    gates only after the layout-1 lock (#2834). It creates the lock and
+    gate files, never ``locks/`` itself, and owns every descriptor from
+    the moment it is opened, so a later file's failure leaks none."""
+    locations = (LEGACY, CURRENT) if location == LEGACY else (CURRENT,)
+    files: list[_LifecycleLockFiles] = []
+    try:
+        for which in locations:
+            paths = lock_paths(registry, name, which)
+            opened: list[int] = []
+            try:
+                for path, purpose in ((paths.lifecycle, "agent lifecycle lock"),
+                                      (paths.urgent_gate, "agent lifecycle rank lock"),
+                                      (paths.watcher_gate, "agent lifecycle watcher lock")):
+                    opened.append(agent._open_private_lock(str(path), purpose))
+            except BaseException:
+                for descriptor in opened:
+                    os.close(descriptor)
+                raise
+            files.append(_LifecycleLockFiles(which, paths.lifecycle, opened[0], opened[1], opened[2]))
+    except BaseException:
+        _close_lifecycle_locks(files, counted=False)
+        raise
+    return files
+
+
+def _acquire_lifecycle_locks(files: list[_LifecycleLockFiles], *, counted: bool,
+                             deadline: float | None = None) -> bool:
+    """Take the whole set in one ordinary acquisition (#2834; see
+    ``agent._acquire_ordinary_flocks``): ``True`` when every lock is held,
+    ``False`` when `deadline` passed with a lock or a gate still held.
+    The gate descriptors close either way, as the Rust set's drop."""
+    try:
+        took = agent._acquire_ordinary_flocks(
+            [(file.lock, file.urgent_gate, file.watcher_gate) for file in files],
+            counted=counted, deadline=deadline)
+    finally:
+        for file in files:
+            _close_lifecycle_gates(file)
+    if took is None:
+        return False
+    for file, one in zip(files, took):
+        file.took = one
+    return True
+
+
+def _current_lifecycle_locks(registry: Path, name: str,
+                             files: list[_LifecycleLockFiles]) -> list[_LifecycleLockFiles] | None:
+    """The counted locks of ``files`` that still guard ``name``, or ``None``
+    when none of the set does and the caller must start again. A set whose
+    first lock is still current is kept whole. A layout-1 set whose agent
+    a migration moved meanwhile already holds the layout-2 lock, so only
+    the stale layout-1 lock is let go: retaking the current lock would
+    reopen exactly the window one acquisition closed, for a lower waiter
+    to pass a ranked waiter whose gates the acquisition has just released
+    (#2834). An error in the check lets the whole set go and propagates."""
+    def still(file: _LifecycleLockFiles) -> bool:
+        return lock_still_current(registry, name, file.location, file.lock, file.path)
+
+    try:
+        start = 0 if still(files[0]) else 1 if len(files) > 1 and still(files[1]) else None
+    except BaseException:
+        _close_lifecycle_locks(files, counted=True)
+        raise
+    if start is None:
+        _close_lifecycle_locks(files, counted=True)
+        return None
+    _close_lifecycle_locks(files[:start], counted=True)
+    return files[start:]
+
+
+def _lifecycle_locks_within(registry: Path, name: str, wait: float) -> list[_LifecycleLockFiles] | None:
+    """Both of a layout-1 agent's lifecycle locks in one ordinary
+    acquisition within ``wait`` (#2834): the files, held exclusive in lock
+    order, or ``None`` when a lock or a gate stayed busy for the whole
+    wait. One deadline, taken after the set is opened, covers both locks
+    together, and the ranked wait's own 300 s deference cap still applies
+    inside a longer wait. Nothing is counted or reentrant, so a thread
+    already holding the lock finds it busy rather than moving the agent
+    under its own outer hold."""
+    files = _open_lifecycle_locks(registry, name, LEGACY)
+    try:
+        if _acquire_lifecycle_locks(files, counted=False, deadline=time.monotonic() + wait):
+            return files
+    except BaseException:
+        _close_lifecycle_locks(files, counted=False)
+        raise
+    _close_lifecycle_locks(files, counted=False)
+    return None
 
 
 def _comm(pid: int) -> str:
@@ -610,6 +777,7 @@ def _remove_lock_file(path: Path, held: int | None) -> bool | str:
         return True
     finally:
         if opened >= 0:
+            agent._unlock_flocks([opened])
             os.close(opened)
 
 
@@ -629,20 +797,25 @@ def _move_agent(registry: Path, name: str, wait: float,
     # positively an agent, whatever a future caller hands us.
     if not (legacy / "agent.json").is_file():
         return "no agent record; not positively identified as a legacy agent directory"
-    legacy_lock_path, legacy_rank_path = lock_paths(registry, name, LEGACY)
-    current_lock_path, _ = lock_paths(registry, name, CURRENT)
+    legacy_paths = lock_paths(registry, name, LEGACY)
+    legacy_lock_path = legacy_paths.lifecycle
+    # The ranked attempt creates a gate that was absent; only a file that
+    # was there before the move counts as removed below, so an applied
+    # migration reports what its dry run promised (#2834).
+    legacy_existed = {path for path in legacy_paths if os.path.lexists(path)}
     descriptors: list[int] = []
+    locks: list[_LifecycleLockFiles] = []
     # The agent directory's own lock files, held from the in-use check until the move is done.
     inside: list[int] = []
     try:
-        legacy_lock = agent._open_private_lock(str(legacy_lock_path), "agent lifecycle lock")
-        descriptors.append(legacy_lock)
-        if not _lock_within(legacy_lock, wait):
+        # Both locks in one ordinary acquisition, so the move neither races
+        # a waiter registered on either layout's gates nor holds the legacy
+        # lock while it defers on the current one (#2834).
+        held = _lifecycle_locks_within(registry, name, wait)
+        if held is None:
             return "its lifecycle lock is busy"
-        current_lock = agent._open_private_lock(str(current_lock_path), "agent lifecycle lock")
-        descriptors.append(current_lock)
-        if not _lock_within(current_lock, wait):
-            return "its lifecycle lock is busy"
+        locks = held
+        legacy_lock = locks[0].lock
         # Layout 1 gave an agent named `identity` the registry identity lock as its own lock,
         # which this process already holds.
         if legacy_lock_path != registry / ".identity.lock":
@@ -676,20 +849,28 @@ def _move_agent(registry: Path, name: str, wait: float,
             raise AgentDeliveryError(f"cannot move agent directory {legacy} to {current}: {exc}") from exc
         os.fsync(destination)
         os.fsync(source)
-        for path, held in ((legacy_rank_path, None), (legacy_lock_path, legacy_lock)):
+        # The layout-1 locks guard nothing now, watcher gate first. The
+        # designation lock shares the name of agent `coordinator`'s
+        # layout-1 lock and stays, like the identity and restore locks; a
+        # gate a registered waiter holds shared refuses the removal
+        # try-lock and is reported kept.
+        for path, held_lock in ((legacy_paths.watcher_gate, None), (legacy_paths.urgent_gate, None),
+                                (legacy_lock_path, legacy_lock)):
             if _is_fixed_lock(path):
                 continue
-            outcome = _remove_lock_file(path, held)
-            if outcome is True:
+            outcome = _remove_lock_file(path, held_lock)
+            if outcome is True and path in legacy_existed:
                 removed.append(str(path))
             elif isinstance(outcome, str):
                 kept.append({"path": str(path), "reason": outcome})
         return None
     finally:
-        # The agent's own lock files first, then the lifecycle and identity locks, each unlocked
-        # before it closes (the directory descriptors hold no lock; unlocking them is a no-op).
+        # The agent's own lock files first, then the identity lock and the
+        # lifecycle locks, each unlocked before it closes (the directory
+        # descriptors hold no lock; unlocking them is a no-op).
         _release_locks(inside)
         _release_locks(descriptors)
+        _close_lifecycle_locks(locks, counted=False)
 
 
 def _layout_of(legacy: int, current: int, legacy_locks: int) -> str:
@@ -850,7 +1031,7 @@ def auto_migrate(registry: Path, environment: Callable[[str], str | None] = os.e
 
 __all__ = [
     "AGENTS", "AUTO_MIGRATE_VARIABLE", "CURRENT", "FIXED_LOCK_STEMS", "LEGACY", "LEGACY_SUPPORT_ENDS",
-    "ALIASES", "BRIDGES", "LOCKS", "REMOVAL_ISSUE", "RENAMES_TRIPWIRE", "RENAMES_TRIPWIRE_TEXT", "RESERVED_NAMES", "TRIPWIRE", "TRIPWIRE_TEXT", "agents_directory", "alias_path", "aliases_directory",
+    "ALIASES", "BRIDGES", "LOCKS", "LockPaths", "REMOVAL_ISSUE", "RENAMES_TRIPWIRE", "RENAMES_TRIPWIRE_TEXT", "RESERVED_NAMES", "TRIPWIRE", "TRIPWIRE_TEXT", "agents_directory", "alias_path", "aliases_directory",
     "auto_migrate", "current_directory", "current_names", "directory", "directory_at", "is_agent_name",
     "is_tripwire", "legacy_directory", "nested_agents_registry", "legacy_lock_files", "legacy_names", "locate", "lock_paths",
     "lock_still_current", "locks_directory", "migrate", "names", "notice", "prepare", "prepare_locks", "record_directories", "stray_names",

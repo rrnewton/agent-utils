@@ -3681,7 +3681,7 @@ def test_auto_migration_can_be_turned_off_and_a_stale_lock_is_retaken(tmp_path: 
     _layout_one(registry, "alpha")
     assert registry_layout.auto_migrate(
         registry, lambda name: "0" if name == "AGENTCTL_LAYOUT_AUTO_MIGRATE" else None) is None
-    path, _rank = registry_layout.lock_paths(registry, "alpha", registry_layout.LEGACY)
+    path = registry_layout.lock_paths(registry, "alpha", registry_layout.LEGACY).lifecycle
     descriptor = agent._open_private_lock(str(path), "test lock")
     try:
         assert registry_layout.lock_still_current(registry, "alpha", registry_layout.LEGACY, descriptor, path)
@@ -3921,6 +3921,624 @@ def test_layout_migration_refuses_agents_subdirectory_of_layout2_registry(tmp_pa
     assert not (agents / "agents").exists()
     assert registry_layout.auto_migrate(agents) is None or "could not move" in (registry_layout.auto_migrate(agents) or "")
     assert (agents / "lane-a").is_dir()
+
+
+# Python ordinary lifecycle-lock deference (#2834 agentctl-delivery-lag,
+# Slice B). Direct flock fixtures only, no Rust binary: a registered
+# ranked waiter is a shared hold on its gate, and every wait is
+# synchronised by the parked sleep that probes gate and lock state and
+# then changes it, never by an elapsed-time verdict.
+
+
+def _flock_free(path: Path) -> bool:
+    descriptor = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def _hold_flock(path: Path, operation: int) -> int:
+    descriptor = agent._open_private_lock(str(path), "test lock")
+    fcntl.flock(descriptor, operation)
+    return descriptor
+
+
+def _let_flock_go(descriptor: int) -> None:
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+    os.close(descriptor)
+
+
+def _counted_sleeps(hook: Callable[[int], None]) -> tuple[list[float], Callable[[float], None]]:
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        hook(len(sleeps))
+
+    return sleeps, sleep
+
+
+def _parked_ordinary_sleeps(monkeypatch: pytest.MonkeyPatch,
+                            hook: Callable[[int], None]) -> list[float]:
+    """The real ordinary acquisition, with its sleep parked on `hook`."""
+    original = agent._acquire_ordinary_flocks
+    sleeps, sleep = _counted_sleeps(hook)
+
+    def acquire(locks: Sequence[tuple[int, int, int]], *, counted: bool,
+                deadline: float | None = None) -> list[bool] | None:
+        return original(locks, counted=counted, deadline=deadline, sleep=sleep)
+
+    monkeypatch.setattr(agent, "_acquire_ordinary_flocks", acquire)
+    return sleeps
+
+
+def _ordinary_descriptors(root: Path, count: int) -> tuple[list[tuple[Path, Path, Path]],
+                                                           list[tuple[int, int, int]]]:
+    root.mkdir(mode=0o700, parents=True)
+    paths = [(root / f"{index}.lock", root / f"{index}.rank.lock", root / f"{index}.watcher.lock")
+             for index in range(count)]
+    return paths, [(agent._open_private_lock(str(lock), "test lock"),
+                    agent._open_private_lock(str(urgent), "test lock"),
+                    agent._open_private_lock(str(watcher), "test lock"))
+                   for lock, urgent, watcher in paths]
+
+
+def _close_descriptors(sets: Sequence[tuple[int, int, int]]) -> None:
+    for descriptors in sets:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
+def test_ordinary_acquisition_tries_urgent_gates_then_watcher_gates_then_locks(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _paths, sets = _ordinary_descriptors(tmp_path / "set", 2)
+    (legacy, legacy_urgent, legacy_watcher), (current, current_urgent, current_watcher) = sets
+    original = fcntl.flock
+    calls: list[tuple[int, int]] = []
+
+    def recorded(descriptor: int, operation: int) -> None:
+        calls.append((descriptor, operation))
+        original(descriptor, operation)
+
+    monkeypatch.setattr(fcntl, "flock", recorded)
+    try:
+        assert agent._acquire_ordinary_flocks(sets, counted=False) == [True, True]
+        # Not per-layout pairs, and no gate let go before the lock
+        # attempts it guards: every urgent gate, every watcher gate, the
+        # locks in set order, and only then the gates.
+        attempt = fcntl.LOCK_EX | fcntl.LOCK_NB
+        assert calls == [(descriptor, attempt) for descriptor in (
+            legacy_urgent, current_urgent, legacy_watcher, current_watcher, legacy, current
+        )] + [(descriptor, fcntl.LOCK_UN) for descriptor in (
+            legacy_urgent, current_urgent, legacy_watcher, current_watcher)]
+    finally:
+        monkeypatch.undo()
+        agent._unlock_flocks([legacy, current])
+        _close_descriptors(sets)
+
+
+def test_ordinary_acquisition_error_releases_partial_holds_and_counts_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths, sets = _ordinary_descriptors(tmp_path / "set", 2)
+    original = fcntl.flock
+
+    def planted(descriptor: int, operation: int) -> None:
+        if descriptor == sets[1][0] and operation & fcntl.LOCK_EX:
+            raise OSError("planted lock failure")
+        original(descriptor, operation)
+
+    monkeypatch.setattr(fcntl, "flock", planted)
+    try:
+        with pytest.raises(OSError, match="planted lock failure"):
+            agent._acquire_ordinary_flocks(sets, counted=True)
+        assert all(_flock_free(path) for one in paths for path in one)
+        monkeypatch.undo()
+        # Nothing was counted either: the same set is taken for real, not
+        # answered as a nested hold of a lock nobody holds.
+        assert agent._acquire_ordinary_flocks(sets, counted=True) == [True, True]
+        assert not _flock_free(paths[0][0]) and not _flock_free(paths[1][0])
+        for lock, _urgent, _watcher in sets:
+            agent._release_flock(lock, True)
+    finally:
+        monkeypatch.undo()
+        _close_descriptors(sets)
+
+
+def test_ordinary_deference_cap_is_sticky_and_resets_on_a_free_gate_poll(tmp_path: Path) -> None:
+    assert agent._PRIORITY_DEFERENCE_SECONDS == 300.0
+    # Sticky: the cap is reached while the lock is busy, and the next
+    # gate-refusal poll tries the lock again instead of deferring anew.
+    paths, sets = _ordinary_descriptors(tmp_path / "sticky", 1)
+    lock, urgent, _watcher = paths[0]
+    gate = _hold_flock(urgent, fcntl.LOCK_SH)
+    blocker: list[int] = []
+    clock = [0.0]
+
+    def sticky(count: int) -> None:
+        if count == 1:
+            assert _flock_free(lock)  # deferred before the cap, lock free
+            blocker.append(_hold_flock(lock, fcntl.LOCK_EX))
+            clock[0] = 5.0
+        elif count == 2:
+            _let_flock_go(blocker.pop())
+        else:
+            raise AssertionError(f"unexpected sleep {count}")
+
+    sleeps, sleep = _counted_sleeps(sticky)
+    try:
+        assert agent._acquire_ordinary_flocks(
+            sets, counted=False, deference=5.0, sleep=sleep,
+            monotonic=lambda: clock[0]) == [True]
+        # Taken at the cap with no gates held: the shared gate is still
+        # there, and it alone would have refused an exclusive gate.
+        assert sleeps == [0.01, 0.01] and not _flock_free(lock) and not _flock_free(urgent)
+        agent._unlock_flocks([sets[0][0]])
+    finally:
+        _let_flock_go(gate)
+        _close_descriptors(sets)
+
+    # Reset: a poll that obtains every gate clears the cap even when its
+    # lock is then busy, so a busy lock with free gates consumes none of
+    # it and a later registered waiter is deferred to in full.
+    paths, sets = _ordinary_descriptors(tmp_path / "reset", 1)
+    lock, urgent, _watcher = paths[0]
+    holders = [_hold_flock(urgent, fcntl.LOCK_SH)]
+    clock = [0.0]
+
+    def reset(count: int) -> None:
+        if count == 1:
+            assert _flock_free(lock)
+            _let_flock_go(holders.pop())
+            holders.append(_hold_flock(lock, fcntl.LOCK_EX))
+            clock[0] = 100.0  # long past the cap, but the gates are free
+        elif count == 2:
+            _let_flock_go(holders.pop())
+            holders.append(_hold_flock(urgent, fcntl.LOCK_SH))
+        elif count == 3:
+            assert _flock_free(lock)  # reset, so this waiter defers again
+            _let_flock_go(holders.pop())
+        else:
+            raise AssertionError(f"unexpected sleep {count}")
+
+    sleeps, sleep = _counted_sleeps(reset)
+    try:
+        assert agent._acquire_ordinary_flocks(
+            sets, counted=False, deference=5.0, sleep=sleep,
+            monotonic=lambda: clock[0]) == [True]
+        assert sleeps == [0.01, 0.01, 0.01] and not _flock_free(lock)
+        agent._unlock_flocks([sets[0][0]])
+    finally:
+        _close_descriptors(sets)
+
+
+def test_ordinary_deadline_attempts_first(tmp_path: Path) -> None:
+    def unexpected(_count: int) -> None:
+        raise AssertionError("a deadline already past is exactly one attempt")
+
+    _sleeps, sleep = _counted_sleeps(unexpected)
+    paths, sets = _ordinary_descriptors(tmp_path / "deadline", 1)
+    lock, urgent, _watcher = paths[0]
+    try:
+        # A deadline already past: free succeeds, a held gate or a held
+        # lock is busy, and none of them sleeps.
+        assert agent._acquire_ordinary_flocks(
+            sets, counted=False, deadline=0.0, sleep=sleep, monotonic=lambda: 0.0) == [True]
+        agent._unlock_flocks([sets[0][0]])
+        for path, operation in ((urgent, fcntl.LOCK_SH), (lock, fcntl.LOCK_EX)):
+            held = _hold_flock(path, operation)
+            try:
+                assert agent._acquire_ordinary_flocks(
+                    sets, counted=False, deadline=0.0, sleep=sleep,
+                    monotonic=lambda: 0.0) is None
+            finally:
+                _let_flock_go(held)
+        # The sleep is untruncated and the attempt comes before the
+        # check, so an attempt just after the deadline can still succeed
+        # -- and one that finds the lock busy then gives up, unslept.
+        for freed in (True, False):
+            blocker = [_hold_flock(lock, fcntl.LOCK_EX)]
+            clock = [0.0]
+
+            def overshoot(count: int, blocker: list[int] = blocker, clock: list[float] = clock,
+                          freed: bool = freed) -> None:
+                assert count == 1
+                clock[0] = 6.0
+                if freed:
+                    _let_flock_go(blocker.pop())
+
+            sleeps, parked = _counted_sleeps(overshoot)
+            outcome = agent._acquire_ordinary_flocks(
+                sets, counted=False, deadline=5.0, sleep=parked, monotonic=lambda: clock[0])
+            assert outcome == ([True] if freed else None) and sleeps == [0.01]
+            if freed:
+                agent._unlock_flocks([sets[0][0]])
+            else:
+                _let_flock_go(blocker.pop())
+    finally:
+        _close_descriptors(sets)
+
+
+def test_python_lifecycle_lock_is_ordinary_in_both_layouts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+
+    def unexpected(count: int) -> None:
+        raise AssertionError(f"a free lock slept {count} time(s)")
+
+    _parked_ordinary_sleeps(monkeypatch, unexpected)
+    # Layout 2 alone, an absent agent included: taken at once, the gates
+    # created and free while the body runs, the lock held.
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    with manager._lock("alpha"):
+        assert all(path.is_file() for path in current)
+        assert not _flock_free(current.lifecycle)
+        assert _flock_free(current.urgent_gate) and _flock_free(current.watcher_gate)
+    assert _flock_free(current.lifecycle)
+    # Layout 1: both locks held, all four gates free.
+    _layout_one(manager.registry, "beta")
+    legacy = registry_layout.lock_paths(manager.registry, "beta", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(manager.registry, "beta", registry_layout.CURRENT)
+    with manager._lock("beta"):
+        assert all(path.is_file() for path in (*legacy, *current))
+        assert not _flock_free(legacy.lifecycle) and not _flock_free(current.lifecycle)
+        assert all(_flock_free(gate) for gate in (
+            legacy.urgent_gate, legacy.watcher_gate, current.urgent_gate, current.watcher_gate))
+    assert _flock_free(legacy.lifecycle) and _flock_free(current.lifecycle)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3],
+                         ids=["legacy-urgent", "current-urgent", "legacy-watcher", "current-watcher"])
+def test_each_gate_alone_defers_a_layout_one_python_lock(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    _layout_one(manager.registry, "alpha")
+    registry_layout.prepare_locks(manager.registry)
+    legacy = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    gates = [legacy.urgent_gate, current.urgent_gate, legacy.watcher_gate, current.watcher_gate]
+    waiter = [_hold_flock(gates[index], fcntl.LOCK_SH)]
+
+    def parked(count: int) -> None:
+        assert count == 1
+        # A free lifecycle lock, waited on: the failed attempt left no
+        # gate and no lock held, only the waiter's own shared gate.
+        assert _flock_free(legacy.lifecycle) and _flock_free(current.lifecycle)
+        assert [_flock_free(gate) for gate in gates] == [one != index for one in range(4)]
+        _let_flock_go(waiter.pop())
+
+    sleeps = _parked_ordinary_sleeps(monkeypatch, parked)
+    with manager._lock("alpha"):
+        assert not _flock_free(legacy.lifecycle) and not _flock_free(current.lifecycle)
+    assert sleeps == [0.01]
+
+
+def test_a_busy_second_lock_leaves_no_partial_python_hold(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    _layout_one(manager.registry, "alpha")
+    registry_layout.prepare_locks(manager.registry)
+    legacy = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    blocker = [_hold_flock(current.lifecycle, fcntl.LOCK_EX)]
+
+    def parked(count: int) -> None:
+        assert count == 1
+        # The first lock was let go before sleeping, and the gates with it.
+        assert _flock_free(legacy.lifecycle) and not _flock_free(current.lifecycle)
+        assert all(_flock_free(gate) for gate in (
+            legacy.urgent_gate, legacy.watcher_gate, current.urgent_gate, current.watcher_gate))
+        _let_flock_go(blocker.pop())
+
+    sleeps = _parked_ordinary_sleeps(monkeypatch, parked)
+    with manager._lock("alpha"):
+        assert not _flock_free(legacy.lifecycle) and not _flock_free(current.lifecycle)
+    assert sleeps == [0.01]
+
+
+def test_a_nested_python_lock_never_defers_to_its_own_waiter(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    _layout_one(manager.registry, "alpha", "identity")
+
+    def unexpected(count: int) -> None:
+        raise AssertionError(f"a nested hold slept {count} time(s)")
+
+    _parked_ordinary_sleeps(monkeypatch, unexpected)
+    legacy = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    with manager._lock("alpha"):
+        # A ranked waiter registers behind the outer hold. The nested
+        # hold is the holder, not a new waiter: it checks no gate, so it
+        # neither stalls to the cap nor flocks against itself.
+        waiter = _hold_flock(current.urgent_gate, fcntl.LOCK_SH)
+        try:
+            with manager._lock("alpha"):
+                assert not _flock_free(legacy.lifecycle) and not _flock_free(current.lifecycle)
+            # The inner exit keeps the locks; only the outer one frees them.
+            assert not _flock_free(legacy.lifecycle) and not _flock_free(current.lifecycle)
+        finally:
+            _let_flock_go(waiter)
+    assert _flock_free(legacy.lifecycle) and _flock_free(current.lifecycle)
+    # A layout-1 `identity` agent's lock is the registry identity lock,
+    # so the identity transaction nested under it stays reentrant.
+    with manager._lock("identity"), manager._identity_transaction():
+        assert not _flock_free(manager.registry / ".identity.lock")
+
+
+def test_a_partly_held_python_set_checks_the_gates_and_skips_the_held_lock(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    _layout_one(manager.registry, "identity")
+    registry_layout.prepare_locks(manager.registry)
+    current = registry_layout.lock_paths(manager.registry, "identity", registry_layout.CURRENT)
+    with manager._identity_transaction():
+        # The legacy lock is already this thread's, the current one is
+        # not, so the whole gate set is checked: a registered watcher
+        # defers the set, and the held lock is never flocked again.
+        waiter = [_hold_flock(current.watcher_gate, fcntl.LOCK_SH)]
+
+        def parked(count: int) -> None:
+            assert count == 1
+            assert not _flock_free(manager.registry / ".identity.lock")
+            assert _flock_free(current.lifecycle)
+            _let_flock_go(waiter.pop())
+
+        sleeps = _parked_ordinary_sleeps(monkeypatch, parked)
+        with manager._lock("identity"):
+            assert not _flock_free(current.lifecycle)
+        assert sleeps == [0.01]
+        # The lifecycle exit frees only what it took.
+        assert _flock_free(current.lifecycle)
+        assert not _flock_free(manager.registry / ".identity.lock")
+    assert _flock_free(manager.registry / ".identity.lock")
+
+
+def test_a_move_that_went_first_leaves_the_layout_two_lock_held(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    _layout_one(manager.registry, "alpha")
+    legacy = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    blocker = [_hold_flock(legacy.lifecycle, fcntl.LOCK_EX)]
+
+    def parked(count: int) -> None:
+        assert count == 1
+        _let_flock_go(blocker.pop())
+        report = registry_layout.migrate(manager.registry, apply=True, wait=0)
+        assert report["moved"] == ["alpha"]
+
+    sleeps = _parked_ordinary_sleeps(monkeypatch, parked)
+    with manager._lock("alpha"):
+        assert registry_layout.locate(manager.registry, "alpha") == registry_layout.CURRENT
+        assert not _flock_free(current.lifecycle)
+        assert _flock_free(current.urgent_gate) and _flock_free(current.watcher_gate)
+        assert not legacy.lifecycle.exists()
+    assert sleeps == [0.01] and _flock_free(current.lifecycle)
+
+    # No retake, proved on the set itself: the kept lock is the very
+    # descriptor the acquisition took, still held, and only the stale
+    # legacy lock is let go. A competitor never gets a window.
+    registry = tmp_path / "unit"
+    _layout_one(registry, "alpha")
+    registry_layout.prepare(registry)
+    legacy = registry_layout.lock_paths(registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(registry, "alpha", registry_layout.CURRENT)
+    files = registry_layout._open_lifecycle_locks(registry, "alpha", registry_layout.LEGACY)
+    assert registry_layout._acquire_lifecycle_locks(files, counted=True)
+    (registry / "alpha").rename(registry / "agents" / "alpha")
+    kept = registry_layout._current_lifecycle_locks(registry, "alpha", files)
+    assert kept is not None and [file.lock for file in kept] == [files[1].lock]
+    assert not _flock_free(current.lifecycle) and _flock_free(legacy.lifecycle)
+    registry_layout._close_lifecycle_locks(kept, counted=True)
+    assert _flock_free(current.lifecycle)
+    # An error in the still-current check lets the whole set go.
+    files = registry_layout._open_lifecycle_locks(registry, "alpha", registry_layout.CURRENT)
+    assert registry_layout._acquire_lifecycle_locks(files, counted=True)
+    _layout_one(registry, "alpha")
+    with pytest.raises(AgentDeliveryError, match="both registry layouts"):
+        registry_layout._current_lifecycle_locks(registry, "alpha", files)
+    assert files == [] and _flock_free(current.lifecycle)
+
+
+def test_a_set_no_lock_of_which_is_current_is_taken_again(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.registry.mkdir(mode=0o700, parents=True)
+    registry_layout.prepare_locks(manager.registry)
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    blocker = [_hold_flock(current.lifecycle, fcntl.LOCK_EX)]
+
+    def parked(count: int) -> None:
+        assert count == 1
+        _let_flock_go(blocker.pop())
+        # The opened lock is unlinked and a fresh file takes its path:
+        # the acquisition holds an inode the path no longer names.
+        current.lifecycle.unlink()
+        os.close(agent._open_private_lock(str(current.lifecycle), "test lock"))
+
+    sleeps = _parked_ordinary_sleeps(monkeypatch, parked)
+    with manager._lock("alpha"):
+        assert not _flock_free(current.lifecycle)
+    assert sleeps == [0.01]
+
+
+def test_opening_a_lifecycle_set_leaks_no_descriptor(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = tmp_path / "registry"
+    _layout_one(registry, "alpha")
+    registry_layout.prepare_locks(registry)
+    original = agent._open_private_lock
+    opened: list[int] = []
+
+    def planted(path: str, purpose: str) -> int:
+        if len(opened) == 4:
+            raise AgentDeliveryError("planted lock open failure")
+        opened.append(original(path, purpose))
+        return opened[-1]
+
+    monkeypatch.setattr(agent, "_open_private_lock", planted)
+    with pytest.raises(AgentDeliveryError, match="planted lock open failure"):
+        registry_layout._open_lifecycle_locks(registry, "alpha", registry_layout.LEGACY)
+    assert len(opened) == 4
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3],
+                         ids=["legacy-urgent", "current-urgent", "legacy-watcher", "current-watcher"])
+def test_each_gate_alone_leaves_a_migrating_agent_where_it_is(tmp_path: Path, index: int) -> None:
+    registry = tmp_path / "registry"
+    _layout_one(registry, "alpha")
+    registry_layout.prepare(registry)
+    legacy = registry_layout.lock_paths(registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(registry, "alpha", registry_layout.CURRENT)
+    gates = [legacy.urgent_gate, current.urgent_gate, legacy.watcher_gate, current.watcher_gate]
+    waiter = _hold_flock(gates[index], fcntl.LOCK_SH)
+    try:
+        report = registry_layout.migrate(registry, apply=True, wait=0)
+        assert report["moved"] == []
+        assert report["left"] == [{"name": "alpha", "reason": "its lifecycle lock is busy"}]
+        assert (registry / "alpha/agent.json").is_file()
+        assert _flock_free(legacy.lifecycle) and _flock_free(current.lifecycle)
+        assert [_flock_free(gate) for gate in gates] == [one != index for one in range(4)]
+    finally:
+        _let_flock_go(waiter)
+    assert registry_layout.migrate(registry, apply=True, wait=0)["moved"] == ["alpha"]
+
+
+def test_migration_waits_with_no_partial_hold_and_is_not_reentrant(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = tmp_path / "registry"
+    _layout_one(registry, "alpha")
+    registry_layout.prepare(registry)
+    legacy = registry_layout.lock_paths(registry, "alpha", registry_layout.LEGACY)
+    current = registry_layout.lock_paths(registry, "alpha", registry_layout.CURRENT)
+    blocker = [_hold_flock(current.lifecycle, fcntl.LOCK_EX)]
+
+    def parked(count: int) -> None:
+        assert count == 1
+        # One acquisition within the one --wait: the legacy lock is not
+        # held while the current one is waited on, and no gate is either.
+        assert _flock_free(legacy.lifecycle)
+        assert all(_flock_free(gate) for gate in (
+            legacy.urgent_gate, legacy.watcher_gate, current.urgent_gate, current.watcher_gate))
+        _let_flock_go(blocker.pop())
+
+    sleeps = _parked_ordinary_sleeps(monkeypatch, parked)
+    assert registry_layout.migrate(registry, apply=True, wait=10)["moved"] == ["alpha"]
+    assert sleeps == [0.01]
+
+    # Non-reentrant: a thread already holding the lifecycle lock finds
+    # it busy within the wait, and does not rename under its own hold.
+    (tmp_path / "held").mkdir()
+    manager, _fake = setup(tmp_path / "held", monkeypatch)
+    _layout_one(manager.registry, "alpha")
+    with manager._lock("alpha"):
+        report = registry_layout.migrate(manager.registry, apply=True, wait=0)
+    assert report["moved"] == []
+    assert report["left"] == [{"name": "alpha", "reason": "its lifecycle lock is busy"}]
+    assert (manager.registry / "alpha/agent.json").is_file()
+
+
+def test_migration_counts_a_watcher_companion_that_was_there(tmp_path: Path) -> None:
+    registry = tmp_path / "registry"
+    _layout_one(registry, "alpha", "identity")
+    for watcher in (".alpha.watcher.lock", ".identity.watcher.lock"):
+        os.close(agent._open_private_lock(str(registry / watcher), "test lock"))
+    dry = registry_layout.migrate(registry, apply=False, wait=0)
+    # Alpha's three, and the identity agent's two gates: its bare lock is
+    # the registry's fixed identity lock, in no count.
+    assert dry["would_remove_lock_files"] == 5
+    report = registry_layout.migrate(registry, apply=True, wait=0)
+    assert report["moved"] == ["alpha", "identity"] and report["removed_lock_files"] == 5
+    assert (registry / ".identity.lock").is_file()
+    assert registry_layout.legacy_lock_files(registry) == []
+    for name in ("alpha", "identity"):
+        assert all(path.is_file() for path in
+                   registry_layout.lock_paths(registry, name, registry_layout.CURRENT))
+    # A companion the ranked attempt itself created is removed and not
+    # counted, which the idle-agents case above pins at 5, dry and apply.
+
+
+def test_a_watcher_only_residue_and_fixed_stem_gates_are_swept(tmp_path: Path) -> None:
+    registry = tmp_path / "registry"
+    registry.mkdir(mode=0o700)
+    for lock in (".gone.watcher.lock", ".identity.rank.lock", ".identity.watcher.lock",
+                 ".coordinator.watcher.lock", ".identity.lock", ".coordinator.lock",
+                 ".restore.lock"):
+        os.close(agent._open_private_lock(str(registry / lock), "test lock"))
+    assert registry_layout.legacy_lock_files(registry) == [
+        ("coordinator", registry / ".coordinator.watcher.lock"),
+        ("gone", registry / ".gone.watcher.lock"),
+        ("identity", registry / ".identity.rank.lock"),
+        ("identity", registry / ".identity.watcher.lock"),
+    ]
+    # The watcher-only residue makes the automatic migration run on the
+    # next write, and the sweep takes every gate, no bare fixed lock.
+    assert registry_layout.auto_migrate(registry, lambda _name: None) is None
+    assert registry_layout.legacy_lock_files(registry) == []
+    assert sorted(path.name for path in registry.iterdir()) == [
+        ".coordinator.lock", ".identity.lock", ".restore.lock"]
+
+
+def test_an_interrupted_python_lock_cleans_up_and_another_thread_contends(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.registry.mkdir(mode=0o700, parents=True)
+    registry_layout.prepare_locks(manager.registry)
+    current = registry_layout.lock_paths(manager.registry, "alpha", registry_layout.CURRENT)
+    waiter = _hold_flock(current.urgent_gate, fcntl.LOCK_SH)
+
+    def interrupted(count: int) -> None:
+        assert count == 1
+        raise KeyboardInterrupt
+
+    _parked_ordinary_sleeps(monkeypatch, interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt), manager._lock("alpha"):
+            raise AssertionError("an interrupted wait entered the body")
+        assert _flock_free(current.lifecycle) and _flock_free(current.watcher_gate)
+    finally:
+        _let_flock_go(waiter)
+    monkeypatch.undo()
+    # No count or descriptor was left behind, and counted holds are this
+    # thread's only: another thread finds the held lock busy at once.
+    paths, sets = _ordinary_descriptors(tmp_path / "thread", 1)
+    try:
+        assert agent._acquire_ordinary_flocks(sets, counted=True) == [True]
+        outcome: list[list[bool] | None] = []
+
+        def contend() -> None:
+            # Fresh descriptors: a flock belongs to the open file
+            # description, so the holder's own would simply re-lock.
+            theirs = [(agent._open_private_lock(str(paths[0][0]), "test lock"),
+                       agent._open_private_lock(str(paths[0][1]), "test lock"),
+                       agent._open_private_lock(str(paths[0][2]), "test lock"))]
+            try:
+                outcome.append(agent._acquire_ordinary_flocks(
+                    theirs, counted=True, deadline=0.0, monotonic=lambda: 0.0,
+                    sleep=lambda _seconds: (_ for _ in ()).throw(
+                        AssertionError("a past deadline slept"))))
+            finally:
+                _close_descriptors(theirs)
+
+        other = threading.Thread(target=contend)
+        other.start()
+        other.join(5)
+        assert not other.is_alive() and outcome == [None]
+        assert not _flock_free(paths[0][0])
+        agent._release_flock(sets[0][0], True)
+    finally:
+        _close_descriptors(sets)
+    with manager._lock("alpha"):
+        assert not _flock_free(current.lifecycle)
 
 
 def test_revive_refuses_a_hand_edited_non_listed_override(
