@@ -11,7 +11,9 @@ goes as typed, Escape closes only the popup, and the pick survives a reload in i
 The popup stands in the top layer: opening and closing it moves the row being read by
 nothing, at phone and desk widths.
 
-All waits are on drawn state, never on elapsed time.
+Waits are on drawn or server-recorded state, never on elapsed time:
+the box clears when a send is queued, not when its post lands, so a
+wire assertion first waits for the fake server to record that post.
 """
 
 from __future__ import annotations
@@ -118,6 +120,13 @@ def until(page: Page, script: str, what: str) -> None:
     check(bool(page.evaluate(script)), what)
 
 
+def until_posted(page: Page, api: MentionCompleteApi, count: int, what: str) -> None:
+    deadline = time.monotonic() + STATE_S
+    while time.monotonic() < deadline and len(api.posted_texts()) < count:
+        page.wait_for_timeout(25)
+    check(len(api.posted_texts()) >= count, f"{what}: posted {api.posted_texts()}")
+
+
 POPUP_OPEN = "() => { const p = document.getElementById('mention-popup'); return p && !p.hidden && p.children.length > 0; }"
 POPUP_SHUT = "() => { const p = document.getElementById('mention-popup'); return !p || p.hidden; }"
 
@@ -192,6 +201,7 @@ def walk(page: Page, api: MentionCompleteApi, label: str, touch: bool) -> str:
     page.keyboard.press("Enter")
     until(page, f"() => document.querySelector('#discord-log a.mention[href=\"{PROFILE}\"]') !== null",
           f"{label}: the sent mention did not draw as a link")
+    until_posted(page, api, 1, f"{label}: the picked send never landed")
     check(api.posted_texts() == [f"hi <@{ADA_ID}>"],
           f"{label}: the wire carried {api.posted_texts()}, not the real mention")
     mention = page.locator(f'#discord-log a.mention[href="{PROFILE}"]').last
@@ -213,6 +223,7 @@ def walk(page: Page, api: MentionCompleteApi, label: str, touch: bool) -> str:
     page.keyboard.press("Enter")
     until(page, "() => document.getElementById('channel-compose-text').value === ''",
           f"{label}: the silent send did not clear the box")
+    until_posted(page, api, 2, f"{label}: the silent send never landed")
     check(api.posted_texts()[-1] == f"hi <@{CY_ID}>",
           f"{label}: the wire carried {api.posted_texts()}, not one real mention")
     check(api.posted_texts()[-1].count(f"<@{CY_ID}>") == 1, f"{label}: not exactly one mention")
@@ -225,6 +236,7 @@ def walk(page: Page, api: MentionCompleteApi, label: str, touch: bool) -> str:
     page.keyboard.press("Enter")
     until(page, "() => document.getElementById('channel-compose-text').value === ''",
           f"{label}: the unpicked send did not clear the box")
+    until_posted(page, api, 3, f"{label}: the unpicked send never landed")
     check(api.posted_texts()[-1] == "hi @Nobody",
           f"{label}: an unpicked name was rewritten: {api.posted_texts()}")
 
@@ -251,6 +263,7 @@ def walk(page: Page, api: MentionCompleteApi, label: str, touch: bool) -> str:
     page.keyboard.press("Enter")
     until(page, "() => document.getElementById('channel-compose-text').value === ''",
           f"{label}: the restored send did not clear the box")
+    until_posted(page, api, 4, f"{label}: the restored send never landed")
     check(api.posted_texts()[-1] == f"<@{BO_ID}>",
           f"{label}: the restored draft lost its pick: {api.posted_texts()}")
     return "popup ranks and narrows, Enter picks without sending, the wire carries <@id> and draws the named link, unpicked words go as typed, Escape stays in the box, and the pick survives a reload"
