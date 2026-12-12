@@ -935,10 +935,6 @@ def test_harness_that_left_its_session_is_refused(fake_runner_state: Path) -> No
         stranger.wait(timeout=5)
 
 
-@pytest.mark.load_quarantine(
-    issue="#2539",
-    reason="#2539: disabled from gating under rule 346 until it is condition-based; a fixed 5 s communicate() after the finish marker timed out under host load",
-)
 def test_stop_marker_preserves_active_turn_grace_period(fake_runner_state: Path) -> None:
     rec = _install_agy_agent(fake_runner_state, "grace")
     with lib.registry_lock() as agents:
@@ -954,17 +950,22 @@ def test_stop_marker_preserves_active_turn_grace_period(fake_runner_state: Path)
     runner = _runner_process(fake_runner_state, rec.name, executable)
     try:
         _wait_for(Path(str(executable) + ".ready"), runner)
+        # STOP lands while the harness holds .ready with no .finish;
+        # the finished answer below is the grace verdict (#2539).
         lib.stop_path(rec.name).touch()
-        time.sleep(0.15)
+        deadline = time.monotonic() + _HANG_TIMEOUT_S
+        while "===STOP SEEN" not in lib.transcript_path(rec.name).read_text():
+            assert runner.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
         assert runner.poll() is None
         Path(str(executable) + ".finish").touch()
-        stdout, stderr = runner.communicate(timeout=5)
+        stdout, stderr = runner.communicate(timeout=_HANG_TIMEOUT_S)
         assert runner.returncode == 0, (stdout, stderr)
         assert lib.last_message_path(rec.name).read_text() == "finished within grace"
     finally:
         if runner.poll() is None:
             lib.terminate_runner(lib.read_registry()[rec.name], grace=0)
-        runner.communicate(timeout=5)
+        runner.communicate(timeout=_HANG_TIMEOUT_S)
 
 
 def test_failed_codex_turn_does_not_reuse_previous_answer(fake_runner_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:

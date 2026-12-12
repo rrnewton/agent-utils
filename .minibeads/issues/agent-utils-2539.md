@@ -39,3 +39,5 @@ This breaks the owner's hot-machine rule (rule 346: no wall-clock budgets in gat
 # Notes
 
 Filed by `cl-rule346` at the lead coordinator's request (2026-11-28; number pre-assigned), from the nightly main-tip gate on 0dbaf822. Related: #1403 (the agentctl load-quarantine mechanism), #2499 and #1252 (the other wall-clock tests disabled from the same gate).
+
+[spacecraft-preview] 2026-12-12: quarantine removed, hang backstop, no sleep. Passes load about 45; hot runs remain, open.

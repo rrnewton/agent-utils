@@ -113,9 +113,13 @@ def _owned_harness(name: str, proc: subprocess.Popen[str]) -> Iterator[threading
         deadline = time.monotonic() + lib.TURN_TIMEOUT_S
         exited_at: Optional[float] = None
         swept = False
+        stop_noted = False
         while not finished.wait(0.05):
             # STOP permits the active turn to finish during the caller's grace
             # period; SIGTERM requests interruption after that period expires.
+            if not stop_noted and lib.stop_path(name).exists():
+                stop_noted = True
+                _append(name, f"===STOP SEEN {lib.now_iso()} active turn keeps its grace===")
             if _STOP_REQUESTED:
                 _kill_harness(proc)
                 return
