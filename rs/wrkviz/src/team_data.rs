@@ -468,7 +468,7 @@ fn turn_usage(value: Option<&Value>) -> Result<Option<TurnUsage>, String> {
         return Ok(None);
     }
     let item = as_object(value, "turn.usage")?;
-    Ok(Some(TurnUsage {
+    let usage = TurnUsage {
         input_tokens: int_of(item.get("input_tokens"), "turn.usage.input_tokens")?,
         output_tokens: int_of(item.get("output_tokens"), "turn.usage.output_tokens")?,
         cache_read_tokens: int_of(
@@ -479,7 +479,19 @@ fn turn_usage(value: Option<&Value>) -> Result<Option<TurnUsage>, String> {
             item.get("cache_creation_tokens"),
             "turn.usage.cache_creation_tokens",
         )?,
-    }))
+    };
+    if [
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_creation_tokens,
+    ]
+    .iter()
+    .any(|count| *count < 0)
+    {
+        return Err("token counts must be non-negative".to_string());
+    }
+    Ok(Some(usage))
 }
 
 /// An event as JSON.

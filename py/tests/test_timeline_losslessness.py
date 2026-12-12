@@ -762,6 +762,47 @@ def test_a_counter_bearing_token_count_row_still_requires_thread_usage(
     assert tally.unverified == 1
 
 
+def test_unusable_or_turnless_token_count_rows_do_not_require_thread_usage(
+    tmp_path: Path,
+) -> None:
+    """Ingest stores none of these rows, so the audit must not demand counters.
+
+    The valid row arrives after the root turn completed (no current turn to
+    hold it); the rest carry a ``last_token_usage`` object ingest rejects:
+    empty, non-integer, boolean, negative, or a negative cache counter.
+    The rule stays ``partial``, so deletion remains blocked.
+    """
+
+    def token(ts: float, last: dict[str, object]) -> bytes:
+        return _line(ts, "event_msg", {"type": "token_count",
+                                       "info": {"last_token_usage": last}})
+
+    archive = _ingest(
+        tmp_path,
+        extra=b"".join((
+            token(1_004, {"input_tokens": 100, "output_tokens": 25}),
+            _line(1_005, "event_msg",
+                  {"type": "task_started", "turn_id": "bad-turn", "started_at": 1_005}),
+            token(1_006, {}),
+            token(1_007, {"input_tokens": "100", "output_tokens": 25}),
+            token(1_008, {"input_tokens": True, "output_tokens": 25}),
+            token(1_009, {"input_tokens": -1, "output_tokens": 25}),
+            token(1_010, {"input_tokens": 100, "output_tokens": 25,
+                          "cached_input_tokens": -1}),
+            _line(1_011, "event_msg", {"type": "turn_aborted", "turn_id": "bad-turn"}),
+        )),
+    )
+    assert all(turn.usage is None for turn in load_archived_team(archive, "codex-test").turns)
+
+    report = audit_codex_losslessness(archive, "codex-test")
+
+    assert report.sound
+    assert report.unverified_rows == 0
+    (tally,) = [item for item in report.tallies if item.name == "token-count"]
+    assert tally.rows == 6
+    assert tally.unverified == 0
+
+
 def test_the_cwd_redaction_is_declared_rather_than_counted_as_a_loss(tmp_path: Path) -> None:
     """A policy redaction and a silent drop look identical in a diff; only one is acceptable."""
 

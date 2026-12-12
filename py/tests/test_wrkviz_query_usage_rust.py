@@ -3,8 +3,8 @@
 The archive is built once by the Python edition from a synthetic Codex sessions
 tree whose turns carry models and normalized token counters (including a
 rate-limit-only repeat row that must not double-count). Every query spelling
-below must produce byte-identical stdout and the same exit code in both
-editions. Fixtures only; no live sessions tree.
+below must produce byte-identical stdout and stderr and the same exit code in
+both editions. Fixtures only; no live sessions tree.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ def _check(args: list[str]) -> subprocess.CompletedProcess[str]:
     result = _cli(args, rust=True)
     assert result.returncode == oracle.returncode, (result.stderr, oracle.stderr)
     assert result.stdout == oracle.stdout
+    assert result.stderr == oracle.stderr
     return oracle
 
 
@@ -267,3 +268,42 @@ def test_usage_rejects_a_repeated_team_in_both_editions(archive: Path) -> None:
     assert oracle.stdout == result.stdout == ""
     assert oracle.stderr == result.stderr
     assert "usage query team selection contains duplicates" in oracle.stderr
+
+
+def test_usage_jsonl_is_one_compact_line(archive: Path) -> None:
+    """`--format jsonl` is one JSON object per line, not pretty JSON."""
+    oracle = _check(["query", "--output", str(archive), "--format", "jsonl", "usage"])
+    assert oracle.stdout.count("\n") == 1
+    assert json.loads(oracle.stdout)["groups"]
+    pretty = _check(["query", "--output", str(archive), "--format", "json", "usage"])
+    assert json.loads(oracle.stdout) == json.loads(pretty.stdout)
+    assert pretty.stdout.count("\n") > 1
+
+
+def test_usage_error_order_matches_python(archive: Path) -> None:
+    """Argparse names the missing --output before unknown args; --by before dates."""
+    missing = _check(["query", "usage", "--bogus"])
+    assert missing.returncode == 2
+    assert "the following arguments are required: --output" in missing.stderr
+    bad_by = _check(["query", "--output", str(archive), "usage",
+                     "--by", "bogus", "--since", "26-01-05"])
+    assert bad_by.returncode == 2
+    assert "--by names unknown field(s): bogus" in bad_by.stderr
+
+
+def test_usage_rejects_negative_stored_counters(archive: Path, tmp_path: Path) -> None:
+    """A crafted negative counter refuses in both editions, never totals negative."""
+    sys.path.insert(0, str(AU_ROOT / "py"))
+    from wrkviz.build_store import team_build_root
+
+    shutil.copytree(archive.parent, tmp_path / "negative")
+    copied = tmp_path / "negative" / archive.name
+    raw_path = team_build_root(copied, "usage-team") / "raw" / "team.json"
+    stored = json.loads(raw_path.read_text(encoding="utf-8"))
+    (held,) = [turn for turn in stored["turns"] if "usage" in turn]
+    held["usage"]["input_tokens"] = -1
+    raw_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    bad = _check(["query", "--output", str(copied), "--format", "text", "usage"])
+    assert bad.returncode == 2
+    assert "token counts must be non-negative" in bad.stderr

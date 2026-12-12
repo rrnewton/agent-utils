@@ -4,7 +4,7 @@
 //! counters). It never reads event text or transcript content, so the output is safe
 //! to paste into reports: group keys and integer counts only, with named gaps.
 
-use crate::json::dump_canonical;
+use crate::json::{dump_canonical, dump_oneline};
 use crate::pipeline::load_archived_team;
 use crate::team_data::{TeamData, TurnUsage};
 use chrono::{NaiveDate, TimeZone};
@@ -299,7 +299,8 @@ fn title(field: &str) -> String {
 /// Render a usage report, as `format_usage` does in the Python edition.
 pub fn format_usage(report: &UsageReport, format: &str) -> Result<String, String> {
     match format {
-        "json" | "jsonl" => Ok(dump_canonical(&report.to_mapping())),
+        "json" => Ok(dump_canonical(&report.to_mapping())),
+        "jsonl" => Ok(format!("{}\n", dump_oneline(&report.to_mapping()))),
         "markdown" => {
             let headers: Vec<String> = report
                 .by

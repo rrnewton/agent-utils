@@ -75,6 +75,7 @@ from wrkviz.codex import (
     _complete_prefix,
     _complete_records,
     _content,
+    _integer,
     _mapping,
     _record_payload,
     _string,
@@ -490,8 +491,9 @@ _CODEX_RULES: tuple[VendorRule, ...] = (
             "double-count. The rate-limit state in the same row is still not held, which is "
             "why this is `partial` rather than `record`. The check is per-thread because the "
             "row itself carries no turn id: it proves a turn of this thread holds counters, "
-            "not that this row's counters are the ones held; a counter-less row (no "
-            "`info.last_token_usage` object) requires no counters"
+            "not that this row's counters are the ones held; a row ingest stores nothing "
+            "for (no usable `info.last_token_usage` counters, or no current turn) "
+            "requires no counters"
         ),
     ),
     VendorRule(
@@ -979,13 +981,25 @@ def _verify(
     line: int,
     payload: Mapping[str, object],
     index: _ArchiveIndex,
+    has_current_turn: bool = False,
 ) -> str | None:
     if rule.verification == "none":
         return None
     if rule.verification == "turn-usage":
-        if not isinstance(_mapping(payload.get("info")).get("last_token_usage"), dict):
-            # Counter-less rate-limit row (info null/absent, or no last usage):
-            # ingest stores nothing for it, so no counters were lost.
+        last = _mapping(_mapping(payload.get("info")).get("last_token_usage"))
+        raw_input = _integer(last.get("input_tokens"))
+        raw_output = _integer(last.get("output_tokens"))
+        cached = _integer(last.get("cached_input_tokens")) or 0
+        written = _integer(last.get("cache_write_input_tokens")) or 0
+        if (
+            not has_current_turn
+            or raw_input is None
+            or raw_output is None
+            or min(raw_input, raw_output, cached, written) < 0
+        ):
+            # Rows ingest stores nothing for: counter-less or
+            # malformed last_token_usage, or no current turn to hold it.
+            # The rule stays partial, so deletion is still blocked.
             return None
         if context.thread_id in index.turn_usage_threads:
             return None
@@ -1224,6 +1238,23 @@ def audit_codex_losslessness(archive: Path, team_slug: str) -> LosslessnessRepor
                 output_call = _string(output_payload.get("call_id"))
                 if output_call is not None:
                     last_output_line[output_call] = record.line
+        # Token rows ingest could attach, replaying only its current-turn
+        # state over the canonical rows (raw ids suffice: scoping is injective).
+        token_lines_with_turn: set[int] = set()
+        current_turn: str | None = None
+        for record in canonical:
+            top = _string(record.value.get("type"))
+            row = _record_payload(record)
+            row_type = _string(row.get("type"))
+            if top == "turn_context" or (top == "event_msg" and row_type == "task_started"):
+                turn_id = _string(row.get("turn_id"))
+                if turn_id is not None:
+                    current_turn = turn_id
+            elif top == "event_msg" and row_type in ("task_complete", "turn_aborted"):
+                if _string(row.get("turn_id")) == current_turn:
+                    current_turn = None
+            elif top == "event_msg" and row_type == "token_count" and current_turn is not None:
+                token_lines_with_turn.add(record.line)
         for record in records:
             vendor_rows += 1
             row_bytes = len(record.raw)
@@ -1281,7 +1312,10 @@ def audit_codex_losslessness(archive: Path, team_slug: str) -> LosslessnessRepor
             accumulator = tallies.setdefault(rule.name, _Accumulator())
             accumulator.rows += 1
             accumulator.vendor_bytes += row_bytes
-            failure = _verify(rule, context, record.line, payload, index)
+            failure = _verify(
+                rule, context, record.line, payload, index,
+                record.line in token_lines_with_turn,
+            )
             if failure is None:
                 continue
             finding = RowFinding(

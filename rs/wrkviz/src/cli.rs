@@ -4772,19 +4772,21 @@ fn run_query_usage(output: &str, format: &str, args: &[String], output_missing: 
         }
         index += 1;
     }
-    if extras.iter().any(|arg| arg != "--") {
-        eprintln!(
-            "usage: wrkviz [-h] [--version] [--userguide]\n              {{quickstart,ingest-project,ingest,ingest-claude,ingest-claude-history,ingest-muse,ingest-orc,summarize,summarize-project,build,extract-transcripts,export,refresh,github-metadata,refresh-claude,refresh-orc,serve,inspect,gc,migrate-build-state,migrate-snapshots,audit-glossary,audit-losslessness,query,responsiveness,discover-agents}}\n              ...\nwrkviz: error: unrecognized arguments: {}",
-            extras.join(" ")
-        );
-        return 2;
-    }
+    // Argparse order: required --output before unrecognized arguments
+    // (missing-value and help errors in the parse loop above still win).
     if output_missing {
         return argparse_error(
             QUERY_USAGE,
             "wrkviz query",
             "the following arguments are required: --output",
         );
+    }
+    if extras.iter().any(|arg| arg != "--") {
+        eprintln!(
+            "usage: wrkviz [-h] [--version] [--userguide]\n              {{quickstart,ingest-project,ingest,ingest-claude,ingest-claude-history,ingest-muse,ingest-orc,summarize,summarize-project,build,extract-transcripts,export,refresh,github-metadata,refresh-claude,refresh-orc,serve,inspect,gc,migrate-build-state,migrate-snapshots,audit-glossary,audit-losslessness,query,responsiveness,discover-agents}}\n              ...\nwrkviz: error: unrecognized arguments: {}",
+            extras.join(" ")
+        );
+        return 2;
     }
     let parse_day = |value: &Option<String>, flag: &str| -> Result<Option<chrono::NaiveDate>, u8> {
         // Exactly YYYY-MM-DD (length 10, ASCII digits and dashes), matching the
@@ -4815,6 +4817,14 @@ fn run_query_usage(output: &str, format: &str, args: &[String], output_missing: 
             }
         }
     };
+    // Python evaluates parse_by before the dates.
+    let by_fields = match crate::usage_query::parse_by(&by) {
+        Ok(fields) => fields,
+        Err(error) => {
+            eprintln!("wrkviz: {error}");
+            return 2;
+        }
+    };
     let since_day = match parse_day(&since, "--since") {
         Ok(day) => day,
         Err(code) => return code,
@@ -4822,13 +4832,6 @@ fn run_query_usage(output: &str, format: &str, args: &[String], output_missing: 
     let until_day = match parse_day(&until, "--until") {
         Ok(day) => day,
         Err(code) => return code,
-    };
-    let by_fields = match crate::usage_query::parse_by(&by) {
-        Ok(fields) => fields,
-        Err(error) => {
-            eprintln!("wrkviz: {error}");
-            return 2;
-        }
     };
     let root = cli_path(output);
     match crate::usage_query::archive_usage(&root, &teams, &by_fields, since_day, until_day) {

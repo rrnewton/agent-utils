@@ -137,6 +137,11 @@ def _root_bytes() -> bytes:
             _line(1_003.6, "event_msg",
                   {"type": "token_count", "info": None,
                    "rate_limits": {"limit_id": "fixture"}}),
+            # Unusable counters ingest rejects, despite the object shape.
+            _line(1_003.65, "event_msg",
+                  {"type": "token_count",
+                   "info": {"last_token_usage": {"input_tokens": -1,
+                                                  "output_tokens": 25}}}),
             _line(1_003.7, "event_msg", {
                 "type": "patch_apply_end", "call_id": "exec-9",
                 "stdout": "applied", "changes": {"a.py": {"type": "add"}},
@@ -160,6 +165,11 @@ def _root_bytes() -> bytes:
                   {"type": "task_started", "turn_id": "root-turn-2", "started_at": 1_006}),
             _line(1_007, "event_msg",
                   {"type": "turn_aborted", "turn_id": "root-turn-2"}),
+            # Valid counters with no current turn to hold them.
+            _line(1_008, "event_msg",
+                  {"type": "token_count",
+                   "info": {"last_token_usage": {"input_tokens": 100,
+                                                  "output_tokens": 25}}}),
         )
     )
 
@@ -271,10 +281,10 @@ def test_audit_losslessness_text_and_json(tmp_path: Path, rust_wrkviz: Path) -> 
     (team,) = report["teams"]
     assert report["sound"] is True and report["lossless"] is False
     assert team["covered"] is True and team["vendor_files"] == 3
-    # One item-completed-command plus both counter-less token-count rows.
-    assert team["absent_rows"] > 0 and team["partial_rows"] == 3
+    # One item-completed-command plus four token-count rows ingest stored nothing for.
+    assert team["absent_rows"] > 0 and team["partial_rows"] == 5
     (tokens,) = [rule for rule in team["rules"] if rule["rule"] == "token-count"]
-    assert tokens["rows"] == 2 and tokens["unverified"] == 0
+    assert tokens["rows"] == 4 and tokens["unverified"] == 0
     assert team["unaccounted_rows"] == 0 and team["unverified_rows"] == 0
     # Sound but lossy: the deletion gate refuses.
     _both(["--output", str(archive), "--require-lossless"], expect=1)

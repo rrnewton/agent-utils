@@ -430,8 +430,9 @@ const CODEX_RULES: &[VendorRule] = &[
              double-count. The rate-limit state in the same row is still not held, which is \
              why this is `partial` rather than `record`. The check is per-thread because the \
              row itself carries no turn id: it proves a turn of this thread holds counters, \
-             not that this row's counters are the ones held; a counter-less row (no \
-             `info.last_token_usage` object) requires no counters",
+             not that this row's counters are the ones held; a row ingest stores nothing \
+             for (no usable `info.last_token_usage` counters, or no current turn) \
+             requires no counters",
         )
     },
     VendorRule {
@@ -1066,17 +1067,31 @@ fn verify(
     line: i64,
     payload: &Map<String, Value>,
     index: &ArchiveIndex,
+    has_current_turn: bool,
 ) -> Verdict {
     match item.verification {
         Verification::None => Verdict::Ok,
         Verification::TurnUsage => {
-            let carries_counters = payload
+            let last = payload
                 .get("info")
                 .and_then(Value::as_object)
                 .and_then(|info| info.get("last_token_usage"))
-                .is_some_and(Value::is_object);
-            if !carries_counters {
-                // Counter-less rate-limit row: ingest stores nothing for it.
+                .and_then(Value::as_object);
+            let count = |name: &str| last.and_then(|held| held.get(name)).and_then(Value::as_i64);
+            let usable = match (count("input_tokens"), count("output_tokens")) {
+                (Some(input), Some(output)) => [
+                    input,
+                    output,
+                    count("cached_input_tokens").unwrap_or(0),
+                    count("cache_write_input_tokens").unwrap_or(0),
+                ]
+                .iter()
+                .all(|value| *value >= 0),
+                _ => false,
+            };
+            if !has_current_turn || !usable {
+                // Rows ingest stores nothing for: counter-less
+                // or malformed last_token_usage, or no current turn.
                 Verdict::Ok
             } else if index.turn_usage_threads.contains(&context.thread_id) {
                 Verdict::Ok
@@ -1456,6 +1471,30 @@ pub fn audit_codex_losslessness(
                 }
             }
         }
+        // Token rows ingest could attach, replaying only its current-turn
+        // state over the canonical rows (raw ids suffice: scoping is injective).
+        let mut token_lines_with_turn: HashSet<i64> = HashSet::new();
+        let mut current_turn: Option<String> = None;
+        for record in &canonical {
+            let row = record.payload();
+            let row_type = str_of(row.get("type"));
+            match (record.kind(), row_type.as_deref()) {
+                (Some("turn_context"), _) | (Some("event_msg"), Some("task_started")) => {
+                    if let Some(turn) = str_of(row.get("turn_id")) {
+                        current_turn = Some(turn);
+                    }
+                }
+                (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
+                    if str_of(row.get("turn_id")) == current_turn {
+                        current_turn = None;
+                    }
+                }
+                (Some("event_msg"), Some("token_count")) if current_turn.is_some() => {
+                    token_lines_with_turn.insert(record.line);
+                }
+                _ => {}
+            }
+        }
         for record in &records {
             vendor_rows += 1;
             let row_bytes = record.raw.len() as i64;
@@ -1522,7 +1561,14 @@ pub fn audit_codex_losslessness(
             let accumulator = tallies.entry(item.name.to_string()).or_default();
             accumulator.rows += 1;
             accumulator.vendor_bytes += row_bytes;
-            match verify(item, &context, record.line, &payload, &index) {
+            match verify(
+                item,
+                &context,
+                record.line,
+                &payload,
+                &index,
+                token_lines_with_turn.contains(&record.line),
+            ) {
                 Verdict::Ok => {}
                 Verdict::Deferred(held) => {
                     deferred.push(DeferredCheck {

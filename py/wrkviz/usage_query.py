@@ -8,6 +8,7 @@ coverage block that names every gap instead of folding it into a zero.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -310,7 +311,7 @@ def format_usage(report: UsageReport, output_format: str) -> str:
     if output_format == "json":
         return canonical_json(report.to_mapping())
     if output_format == "jsonl":
-        return canonical_json(report.to_mapping())
+        return json.dumps(report.to_mapping(), ensure_ascii=False, sort_keys=True) + "\n"
     if output_format == "markdown":
         return _format_usage_markdown(report)
     if output_format == "text":
