@@ -28,7 +28,7 @@ use super::refresh::RefreshOptions;
 use super::snapshot::{self, BuildOptions, Snapshot};
 
 /// Binaries that mark a unit as a daemon of this codebase the snapshot cannot
-/// move (it carries only agentctl and its Slack plugin): discovered and
+/// move (it carries only agentctl and its chat plugins): discovered and
 /// reported, never refreshed by turnover.
 const OTHER_BINARIES: [&str; 6] = [
     "tick-hub",
@@ -370,7 +370,7 @@ fn sha8(commit: Option<&str>) -> String {
 }
 
 /// Paths whose change can change what a service runs, per kind.
-fn affecting_paths(kind: Kind) -> Vec<&'static str> {
+pub(super) fn affecting_paths(kind: Kind) -> Vec<&'static str> {
     let mut paths = vec![
         "rs/agentctl",
         "rs/agent-queue",
@@ -384,6 +384,7 @@ fn affecting_paths(kind: Kind) -> Vec<&'static str> {
             "rs/chat-subscription",
             "rs/chat-subscription-plugin",
             "rs/chat-subscription-slack",
+            "rs/chat-subscription-discord",
         ]);
     }
     paths

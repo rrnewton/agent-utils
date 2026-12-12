@@ -16,8 +16,9 @@ use super::prune::{prune, PruneOptions};
 use super::refresh::{definition, refresh, RefreshOptions, DROP_IN};
 use super::snapshot::{self, Snapshot};
 use super::turnover::{
-    move_global_binary, notify_env_problem, notify_message, notify_recipient, scheduled_outcome,
-    turnover, warn_agent_behind_bridge, ScheduledOutcome, TurnoverOptions, TIMER_NOTIFY_AGENT,
+    affecting_paths, move_global_binary, notify_env_problem, notify_message, notify_recipient,
+    scheduled_outcome, turnover, warn_agent_behind_bridge, ScheduledOutcome, TurnoverOptions,
+    TIMER_NOTIFY_AGENT,
 };
 use super::unit::{quote_word, shell_words, split_words, ExecCommand, UnitText};
 
@@ -117,6 +118,8 @@ struct Fake {
     children_unknown: Cell<bool>,
     /// What `transient_units` reports (#2441).
     transient_fields: RefCell<Vec<BTreeMap<String, String>>>,
+    /// `file_sha256` cannot hash anything.
+    hash_fails: Cell<bool>,
 }
 
 /// `path` with any symbolic link among its directories replaced by its target, leaving the
@@ -177,6 +180,7 @@ impl Fake {
             children: RefCell::default(),
             children_unknown: Cell::new(false),
             transient_fields: RefCell::default(),
+            hash_fails: Cell::new(false),
         }
     }
 
@@ -576,6 +580,9 @@ impl Host for Fake {
     }
 
     fn file_sha256(&self, path: &Path) -> Option<String> {
+        if self.hash_fails.get() {
+            return None;
+        }
         fs::read(path)
             .ok()
             .map(|bytes| format!("fake-{}", bytes.len()))
@@ -804,19 +811,18 @@ fn make_snapshot_at(host: &dyn Host, root: &Path, work: &Path, commit: &str) -> 
         "agentctl",
         "agentctl-slack-outbound",
         "agentctl-slack-plugin",
+        "agentctl-discord-outbound",
+        "agentctl-discord-plugin",
     ] {
         fs::write(release.join(name), format!("#!/bin/sh\necho {name}\n")).unwrap();
     }
-    let manifest = fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-slack/manifest.json"),
-    )
-    .unwrap();
+    let manifests = TestManifests::current();
     snapshot::install_snapshot(
         host,
         root,
         commit,
         &release,
-        &manifest,
+        &manifests.as_ref(),
         &json!({"test": true}),
     )
     .expect("snapshot")
@@ -936,6 +942,9 @@ fn snapshot_is_complete_private_and_selected_as_newest() {
         (snapshot::OUTBOUND, 0o500),
         (snapshot::PLUGIN, 0o500),
         (snapshot::MANIFEST, 0o400),
+        (snapshot::DISCORD_OUTBOUND, 0o500),
+        (snapshot::DISCORD_PLUGIN, 0o500),
+        (snapshot::DISCORD_MANIFEST, 0o400),
         ("snapshot.json", 0o400),
     ] {
         let metadata = fs::metadata(snapshot.path.join(relative)).unwrap();
@@ -943,6 +952,22 @@ fn snapshot_is_complete_private_and_selected_as_newest() {
     }
     assert_eq!(snapshot.document["commit"], NEW);
     assert!(snapshot.sha256(snapshot::PLUGIN).is_some());
+    for relative in [
+        snapshot::DISCORD_OUTBOUND,
+        snapshot::DISCORD_PLUGIN,
+        snapshot::DISCORD_MANIFEST,
+    ] {
+        assert!(snapshot.sha256(relative).is_some(), "{relative}");
+    }
+    let inventory = crate::plugins::discover_at(snapshot.home());
+    assert!(inventory.refused.is_empty(), "{:?}", inventory.refused);
+    let mut names: Vec<&str> = inventory
+        .discovered
+        .iter()
+        .map(|plugin| plugin.name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["discord", "slack"]);
     assert_eq!(snapshot::select(&world.root, None).unwrap().commit, NEW);
     assert_eq!(
         snapshot::select(&world.root, Some(&NEW[..9]))
@@ -982,7 +1007,10 @@ fn a_snapshot_whose_binary_reports_another_commit_is_not_installed() {
         &temporary.0.join("root"),
         OLD,
         &release,
-        b"{}",
+        &snapshot::PluginManifests {
+            slack: b"{}",
+            discord: None,
+        },
         &json!({}),
     )
     .unwrap_err();
@@ -1002,15 +1030,274 @@ fn fake_release(work: &Path) -> PathBuf {
         "agentctl",
         "agentctl-slack-outbound",
         "agentctl-slack-plugin",
+        "agentctl-discord-outbound",
+        "agentctl-discord-plugin",
     ] {
         fs::write(release.join(name), format!("#!/bin/sh\necho {name}\n")).unwrap();
     }
     release
 }
 
-fn slack_manifest() -> Vec<u8> {
-    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-slack/manifest.json"))
-        .unwrap()
+struct TestManifests {
+    slack: Vec<u8>,
+    discord: Option<Vec<u8>>,
+}
+
+impl TestManifests {
+    fn current() -> Self {
+        let read = |package: &str| {
+            fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../{package}/manifest.json")),
+            )
+            .unwrap()
+        };
+        Self {
+            slack: read("chat-subscription-slack"),
+            discord: Some(read("chat-subscription-discord")),
+        }
+    }
+
+    fn as_ref(&self) -> snapshot::PluginManifests<'_> {
+        snapshot::PluginManifests {
+            slack: &self.slack,
+            discord: self.discord.as_deref(),
+        }
+    }
+}
+
+#[test]
+fn a_revision_without_discord_still_installs_a_slack_only_snapshot() {
+    let temporary = temporary("slack-only-snapshot");
+    let fake = Fake::new(temporary.0.join("drop-ins"));
+    let release = fake_release(&temporary.0);
+    for name in ["agentctl-discord-outbound", "agentctl-discord-plugin"] {
+        fs::remove_file(release.join(name)).unwrap();
+    }
+    let mut manifests = TestManifests::current();
+    manifests.discord = None;
+    let installed = snapshot::install_snapshot(
+        &fake,
+        &temporary.0.join("root"),
+        NEW,
+        &release,
+        &manifests.as_ref(),
+        &json!({"test": true}),
+    )
+    .expect("older revision");
+    assert!(installed.path.join(snapshot::PLUGIN).is_file());
+    for relative in [
+        snapshot::DISCORD_OUTBOUND,
+        snapshot::DISCORD_PLUGIN,
+        snapshot::DISCORD_MANIFEST,
+    ] {
+        assert!(!installed.path.join(relative).exists(), "{relative}");
+        assert!(installed.sha256(relative).is_none(), "{relative}");
+    }
+}
+
+#[test]
+fn a_refused_discord_manifest_is_not_installed() {
+    let temporary = temporary("refused-discord");
+    let fake = Fake::new(temporary.0.join("drop-ins"));
+    let release = fake_release(&temporary.0);
+    let mut manifests = TestManifests::current();
+    manifests.discord = Some(b"{}".to_vec());
+    let root = temporary.0.join("root");
+    let error = snapshot::install_snapshot(
+        &fake,
+        &root,
+        NEW,
+        &release,
+        &manifests.as_ref(),
+        &json!({"test": true}),
+    )
+    .unwrap_err();
+    assert!(error.contains("discord"), "{error}");
+    assert!(snapshot::list(&root).is_empty());
+}
+
+#[test]
+fn a_slack_only_snapshot_is_not_reused_for_a_revision_with_discord() {
+    // An older builder landed a complete Slack-only snapshot of a commit
+    // that already carried Discord. Installing that revision again must
+    // not reuse it, and must not change it in place either.
+    let temporary = temporary("stale-slack-only");
+    let fake = Fake::new(temporary.0.join("drop-ins"));
+    let release = fake_release(&temporary.0);
+    let root = temporary.0.join("root");
+    let mut manifests = TestManifests::current();
+    let discord = manifests.discord.take();
+    let installed = snapshot::install_snapshot(
+        &fake,
+        &root,
+        NEW,
+        &release,
+        &manifests.as_ref(),
+        &json!({"test": true}),
+    )
+    .expect("the old builder's snapshot");
+    manifests.discord = discord;
+    let before = fs::read(installed.path.join("snapshot.json")).unwrap();
+    let error = snapshot::install_snapshot(
+        &fake,
+        &root,
+        NEW,
+        &release,
+        &manifests.as_ref(),
+        &json!({"test": true}),
+    )
+    .unwrap_err();
+    assert!(error.contains(snapshot::DISCORD_PLUGIN), "{error}");
+    assert!(error.contains(snapshot::DISCORD_OUTBOUND), "{error}");
+    assert!(error.contains("remove"), "{error}");
+    assert!(error.contains("newer commit"), "{error}");
+    assert_eq!(
+        fs::read(installed.path.join("snapshot.json")).unwrap(),
+        before
+    );
+    assert!(!installed.path.join(snapshot::DISCORD_PLUGIN).exists());
+}
+
+#[test]
+fn a_snapshot_file_that_cannot_be_hashed_is_not_installed() {
+    let temporary = temporary("unhashable-snapshot");
+    let fake = Fake::new(temporary.0.join("drop-ins"));
+    fake.hash_fails.set(true);
+    let release = fake_release(&temporary.0);
+    let manifests = TestManifests::current();
+    let root = temporary.0.join("root");
+    let error = snapshot::install_snapshot(
+        &fake,
+        &root,
+        NEW,
+        &release,
+        &manifests.as_ref(),
+        &json!({"test": true}),
+    )
+    .unwrap_err();
+    assert!(error.contains("cannot hash"), "{error}");
+    assert!(snapshot::list(&root).is_empty());
+    assert_eq!(
+        fs::read_dir(snapshot::snapshots_dir(&root))
+            .unwrap()
+            .count(),
+        0,
+        "the staging directory is removed"
+    );
+}
+
+#[test]
+fn build_refuses_an_old_slack_only_snapshot_only_when_the_revision_has_discord() {
+    // The revision itself decides: its tree carries the Discord manifest
+    // or it does not. A bogus cargo proves neither answer starts a build.
+    let temporary = temporary("build-stale-slack-only");
+    let checkout = temporary.0.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(args)
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "user.email")
+            .env("GIT_CONFIG_VALUE_0", "services@test")
+            .env("GIT_CONFIG_KEY_1", "user.name")
+            .env("GIT_CONFIG_VALUE_1", "services")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let root = temporary.0.join("root");
+    // A complete Slack-only snapshot as the older builder wrote it.
+    let slack_only = |commit: &str| {
+        let destination = snapshot::snapshots_dir(&root).join(&commit[..12]);
+        fs::create_dir_all(destination.join("bin")).unwrap();
+        fs::create_dir_all(destination.join("home/plugins/slack")).unwrap();
+        let files: serde_json::Map<String, Value> = [
+            snapshot::AGENTCTL,
+            snapshot::OUTBOUND,
+            snapshot::PLUGIN,
+            snapshot::MANIFEST,
+        ]
+        .into_iter()
+        .map(|relative| {
+            fs::write(destination.join(relative), "old build\n").unwrap();
+            (
+                relative.to_owned(),
+                json!({"sha256": "fake-10", "bytes": 10}),
+            )
+        })
+        .collect();
+        fs::write(
+            destination.join("snapshot.json"),
+            json!({
+                "schema": snapshot::SNAPSHOT_SCHEMA,
+                "commit": commit,
+                "built_at": 1_800_000_000_u64,
+                "source": {"test": true},
+                "files": files,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        destination
+    };
+    let fake = Fake::new(temporary.0.join("drop-ins"));
+    let build = |revision: &str| {
+        snapshot::build(
+            &fake,
+            &snapshot::BuildOptions {
+                root: root.clone(),
+                checkout: checkout.clone(),
+                revision: revision.to_owned(),
+                cargo: temporary.0.join("no-such-cargo"),
+                work_dir: temporary.0.clone(),
+                keep_work: false,
+            },
+        )
+    };
+    git(&["init", "--quiet"]);
+    fs::write(checkout.join("README.md"), "before Discord\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let old = git(&["rev-parse", "HEAD"]);
+    slack_only(&old);
+    let (reused, built) = build(&old).expect("a revision without Discord keeps its snapshot");
+    assert_eq!(reused.commit, old);
+    assert!(!built);
+
+    let manifest = checkout.join("rs/chat-subscription-discord/manifest.json");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-discord/manifest.json"),
+        &manifest,
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "two"]);
+    let new = git(&["rev-parse", "HEAD"]);
+    let destination = slack_only(&new);
+    let before = fs::read(destination.join("snapshot.json")).unwrap();
+    let error = build("HEAD").unwrap_err();
+    assert!(error.contains(&new), "{error}");
+    assert!(error.contains(snapshot::DISCORD_PLUGIN), "{error}");
+    assert!(error.contains(snapshot::DISCORD_MANIFEST), "{error}");
+    assert!(error.contains(snapshot::DISCORD_OUTBOUND), "{error}");
+    assert!(error.contains("remove"), "{error}");
+    assert!(error.contains("build again"), "{error}");
+    assert_eq!(fs::read(destination.join("snapshot.json")).unwrap(), before);
+    assert_eq!(snapshot::list(&root).len(), 2);
+}
+
+#[test]
+fn a_discord_only_change_affects_bridges_not_watchers() {
+    assert!(affecting_paths(Kind::Bridge).contains(&"rs/chat-subscription-discord"));
+    assert!(!affecting_paths(Kind::Watcher).contains(&"rs/chat-subscription-discord"));
 }
 
 #[test]
@@ -1024,12 +1311,13 @@ fn an_incomplete_snapshot_leftover_is_moved_aside_and_does_not_block() {
     fs::create_dir_all(destination.join("bin")).unwrap();
     fs::write(destination.join("bin/agentctl"), "half-built\n").unwrap();
     let release = fake_release(&temporary.0);
+    let manifests = TestManifests::current();
     let installed = snapshot::install_snapshot(
         &fake,
         &root,
         NEW,
         &release,
-        &slack_manifest(),
+        &manifests.as_ref(),
         &json!({"test": true}),
     )
     .expect("incomplete leftover must not block the build");
@@ -1137,12 +1425,13 @@ fn two_concurrent_builders_share_one_complete_snapshot() {
             let root = root.clone();
             let release = release.clone();
             std::thread::spawn(move || {
+                let manifests = TestManifests::current();
                 snapshot::install_snapshot(
                     &*host,
                     &root,
                     NEW,
                     &release,
-                    &slack_manifest(),
+                    &manifests.as_ref(),
                     &json!({"test": true}),
                 )
             })
@@ -1196,6 +1485,224 @@ fn list_reports_binary_commit_and_snapshot_state() {
         "{text}"
     );
     assert!(text.contains("plugins   /state/home-old"), "{text}");
+}
+
+/// A bridge running the old binary, configured for `name`, whose plugin
+/// and outbound helper are copies of the world snapshot's files for that
+/// plugin. Its plugin home also holds a different plugin of the other
+/// kind, so a comparison against the wrong files cannot pass by accident.
+/// Returns (plugin home, outbound).
+fn add_configured_bridge(world: &World, name: &str) -> (PathBuf, PathBuf) {
+    let (plugin, manifest, outbound_file, other, other_manifest) = match name {
+        "discord" => (
+            snapshot::DISCORD_PLUGIN,
+            snapshot::DISCORD_MANIFEST,
+            snapshot::DISCORD_OUTBOUND,
+            "slack",
+            snapshot::MANIFEST,
+        ),
+        "slack" => (
+            snapshot::PLUGIN,
+            snapshot::MANIFEST,
+            snapshot::OUTBOUND,
+            "discord",
+            snapshot::DISCORD_MANIFEST,
+        ),
+        _ => panic!("no fixture bridge for {name}"),
+    };
+    let base = world._temporary.0.join(format!("{name}-bridge"));
+    let state = base.join("state");
+    let home = base.join("home");
+    let outbound = base.join(format!("agentctl-{name}-outbound"));
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(home.join(format!("plugins/{name}"))).unwrap();
+    fs::create_dir_all(home.join(format!("plugins/{other}"))).unwrap();
+    let plugin_path = home.join(format!("plugins/{name}/agentctl-{name}-plugin"));
+    fs::copy(world.snapshot.path.join(plugin), &plugin_path).unwrap();
+    fs::copy(
+        world.snapshot.path.join(manifest),
+        home.join(format!("plugins/{name}/manifest.json")),
+    )
+    .unwrap();
+    fs::write(
+        home.join(format!("plugins/{other}/agentctl-{other}-plugin")),
+        "different\n",
+    )
+    .unwrap();
+    fs::copy(
+        world.snapshot.path.join(other_manifest),
+        home.join(format!("plugins/{other}/manifest.json")),
+    )
+    .unwrap();
+    fs::copy(world.snapshot.path.join(outbound_file), &outbound).unwrap();
+    for path in [&plugin_path, &outbound] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        state.join("bridge.json"),
+        json!({
+            "version": 1,
+            "config": {
+                "subscription_plugin": name,
+                "outbound_command": {"executable": outbound},
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let registry = world.registry.to_string_lossy().into_owned();
+    let state_text = state.to_string_lossy().into_owned();
+    world
+        .fake
+        .systemd_run(&transient_args(
+            &format!("{name}-bridge.service"),
+            &format!("{name} chat bridge"),
+            &[
+                "Restart=on-failure",
+                &format!(
+                    "Environment=\"AGENTCTL_HOME={}\" \"PATH=/usr/bin:/bin\" \"HOME=/home/u\"",
+                    home.display()
+                ),
+            ],
+            &[
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "exec /state/bin/agentctl-old --registry {registry} chat run --bridge-state {state_text}"
+                ),
+            ],
+        ))
+        .unwrap();
+    (home, outbound)
+}
+
+fn add_discord_bridge(world: &World) -> (PathBuf, PathBuf) {
+    add_configured_bridge(world, "discord")
+}
+
+#[test]
+fn list_compares_a_discord_bridge_with_the_snapshots_discord_files() {
+    let world = world();
+    let (home, outbound) = add_discord_bridge(&world);
+    add_configured_bridge(&world, "slack");
+    let row = |document: &Value, unit: &str| {
+        document["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["unit"] == unit)
+            .unwrap_or_else(|| panic!("no row for {unit}: {document}"))
+            .clone()
+    };
+    let (document, text) = super::list(&world.fake, &Tables, &world.registry, &world.root).unwrap();
+    let discord = row(&document, "discord-bridge.service");
+    assert_eq!(discord["subscription_plugin"], "discord");
+    assert_eq!(
+        discord["plugin_sha256"],
+        world.snapshot.sha256(snapshot::DISCORD_PLUGIN).unwrap()
+    );
+    assert_eq!(
+        discord["outbound_sha256"],
+        world.snapshot.sha256(snapshot::DISCORD_OUTBOUND).unwrap()
+    );
+    assert_eq!(discord["newest_snapshot"]["plugin_matches"], true);
+    assert_eq!(discord["newest_snapshot"]["outbound_matches"], true);
+    assert!(text.contains("(discord)"), "{text}");
+    // A Slack bridge in the same list still compares with the Slack files.
+    let slack = row(&document, "slack-bridge.service");
+    assert_eq!(slack["subscription_plugin"], "slack");
+    assert_eq!(
+        slack["plugin_sha256"],
+        world.snapshot.sha256(snapshot::PLUGIN).unwrap()
+    );
+    assert_eq!(
+        slack["outbound_sha256"],
+        world.snapshot.sha256(snapshot::OUTBOUND).unwrap()
+    );
+    assert_eq!(slack["newest_snapshot"]["plugin_matches"], true);
+    assert_eq!(slack["newest_snapshot"]["outbound_matches"], true);
+    // The world bridge's state cannot be read, so its plugin is unknown
+    // rather than assumed to be Slack.
+    let unknown = row(&document, "bridge.service");
+    assert_eq!(unknown["subscription_plugin"], Value::Null);
+    assert_eq!(unknown["newest_snapshot"]["plugin_matches"], Value::Null);
+    assert_eq!(unknown["newest_snapshot"]["outbound_matches"], Value::Null);
+
+    fs::write(
+        home.join("plugins/discord/agentctl-discord-plugin"),
+        "a changed Discord plugin, longer than the snapshot's own file\n",
+    )
+    .unwrap();
+    fs::write(
+        &outbound,
+        "a changed Discord outbound helper, longer than the snapshot's\n",
+    )
+    .unwrap();
+    let (document, text) = super::list(&world.fake, &Tables, &world.registry, &world.root).unwrap();
+    let discord = row(&document, "discord-bridge.service");
+    assert_eq!(discord["newest_snapshot"]["plugin_matches"], false);
+    assert_eq!(discord["newest_snapshot"]["outbound_matches"], false);
+    assert!(
+        text.contains("its discord plugin does not match the snapshot's"),
+        "{text}"
+    );
+    assert!(!text.contains("its slack plugin does not match"), "{text}");
+}
+
+#[test]
+fn refresh_refuses_a_discord_bridge_onto_a_slack_only_snapshot_before_stopping_it() {
+    let world = world();
+    add_discord_bridge(&world);
+    let release = fake_release(&world._temporary.0.join("slack-only-work"));
+    let mut manifests = TestManifests::current();
+    manifests.discord = None;
+    let slack_only = snapshot::install_snapshot(
+        &world.fake,
+        &world.root,
+        THIRD,
+        &release,
+        &manifests.as_ref(),
+        &json!({"test": true}),
+    )
+    .expect("Slack-only snapshot");
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let calls = world.fake.calls();
+    let text = world.fake.service_text("discord-bridge.service");
+    let pid = world.fake.pid("discord-bridge.service");
+    for dry_run in [true, false] {
+        let mut only = options(&world);
+        only.only = vec!["discord-bridge.service".to_owned()];
+        only.snapshot = slack_only.clone();
+        only.dry_run = dry_run;
+        let report = refresh(&world.fake, &services, &only).unwrap();
+        assert_eq!(report.exit_code, 1, "{}", report.text);
+        let row = row_for(&report, "discord-bridge.service");
+        assert_eq!(row["action"], "refused", "{}", report.text);
+        let reason = row["reason"].as_str().unwrap();
+        assert!(reason.contains("discord"), "{reason}");
+        assert!(reason.contains("does not contain"), "{reason}");
+        assert!(
+            reason.contains(&slack_only.path.to_string_lossy().into_owned()),
+            "{reason}"
+        );
+        // No check unit, stop, start, or reload: nothing was touched.
+        assert_eq!(world.fake.calls(), calls);
+        assert_eq!(world.fake.service_text("discord-bridge.service"), text);
+        assert_eq!(world.fake.pid("discord-bridge.service"), pid);
+    }
+    // The same bridge moves onto a snapshot that carries Discord.
+    let mut only = options(&world);
+    only.only = vec!["discord-bridge.service".to_owned()];
+    let report = refresh(&world.fake, &services, &only).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(
+        row_for(&report, "discord-bridge.service")["action"],
+        "refreshed"
+    );
+    assert!(world
+        .fake
+        .service_text("discord-bridge.service")
+        .contains(&world.snapshot.home().to_string_lossy().into_owned()));
 }
 
 #[test]

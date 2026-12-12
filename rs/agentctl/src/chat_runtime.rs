@@ -39,6 +39,7 @@ pub(crate) mod gap_reconcile;
 mod grants;
 mod held_replies;
 mod observe;
+mod provider_fatal;
 mod raw;
 mod rejections;
 mod reply_notices;
@@ -58,6 +59,9 @@ pub use rejections::RejectionSaves;
 pub use repoint::{RepointOutcome, RepointRequest, UncertainRequest};
 pub use retire::{RetireOutcome, RetireRequest, OLDEST_TOMBSTONE_DRAINER};
 
+pub(crate) use provider_fatal::{provider_fatal_state, PROVIDER_FATAL_FILE};
+#[cfg(test)]
+pub(crate) use provider_fatal::{record_provider_fatal, ProviderFatalState};
 pub(crate) use reply_notices::{compose_notice, PendingNotice};
 #[cfg(test)]
 pub(crate) use reply_reminders::REPLY_REMINDER_FILE;
@@ -11312,6 +11316,8 @@ impl BridgeState {
         status["relay_alarms"] = relay_alarms;
         // The provider gap the bridge kept running through, for a day (#2440 D5).
         status["gap_reconcile"] = self.gap_reconcile_status(now_millis);
+        // The non-retryable provider failure no restarter may retry, while it holds.
+        status["provider_fatal"] = provider_fatal::provider_fatal_status(&self.root);
         status["repoint"] = self.repoint_status_locked();
         // How the last prompt asked for replies (#896 chat-receipt-needs-evidence).
         status["reply_path"] = self.recorded_reply_path().unwrap_or(Value::Null);
@@ -11637,9 +11643,11 @@ impl BridgeState {
         })
     }
 
-    /// Record that a provider generation subscribed, which ends any subscription failure.
+    /// Record that a provider generation subscribed, which ends any subscription failure
+    /// and takes off a fatal latch a changed configuration left behind.
     pub(crate) fn note_subscription_up(&self) -> Result<()> {
-        self.update_provider_health(|record| record.subscription = None)
+        self.update_provider_health(|record| record.subscription = None)?;
+        self.clear_provider_fatal()
     }
 
     /// Read `service-health.json`: the default record when it does not exist yet. The caller

@@ -1,11 +1,22 @@
-//! The Discord Gateway **doorbell**: a WebSocket connection that only says "a channel you
-//! subscribe to has a new post", so the REST poll runs at once instead of at its next interval.
+//! The Discord Gateway **doorbell**: a WebSocket connection that only says "a channel or
+//! native thread you subscribe to has a new post", so the REST poll runs at once instead of
+//! at its next interval.
+//!
+//! A thread is its own channel, and a message payload names no parent. The plugin therefore
+//! shares the thread ids its REST listing found ([`KnownThreads`]), and this connection adds
+//! threads named by `GUILD_CREATE`, `THREAD_CREATE`, `THREAD_UPDATE` and `THREAD_LIST_SYNC`
+//! when their parent is subscribed. That covers a thread that existed before a resumed
+//! restart (REST seeding) and one created while connected (the thread event).
 //!
 //! The gateway never carries a message into the bridge. Every post still comes from the REST
 //! listing after the committed cursor ([`crate::plugin`]), so exactness, ordering, the cursor and
-//! the dedupe rules are the REST path's, unchanged. A dropped or missed gateway event costs only
-//! latency: while the gateway is connected the plugin still sweeps every channel over REST every
-//! `sweep_seconds`, and while it is not connected the plugin polls every `poll_seconds` as before.
+//! the dedupe rules are the REST path's, unchanged. A dropped or missed gateway event usually
+//! costs only latency: while the gateway is connected the plugin still sweeps every channel over
+//! REST every `sweep_seconds`, and while it is not connected it polls every `poll_seconds`.
+//! The exceptions are REST's own: a thread archived before the next listing can lose an unseen
+//! post (only active threads are listed), and one 100-message page per poll may not cover a
+//! larger gap. The endpoint is the configured URL; `GET /gateway/bot`, its session-start limit
+//! and shards are not read.
 //!
 //! Guards, each tested in `tests/gateway.rs`:
 //!
@@ -24,6 +35,11 @@
 //!   subscription rather than run on a misconfigured bot.
 //! * **Zombie connections.** A heartbeat that was not acknowledged before the next one is due
 //!   ends the connection, which then resumes.
+//! * **Paced reconnects.** One delay covers every way a connection can end short of stopping:
+//!   a refused session, a reconnect asked for before HELLO, a rate-limit close and a network
+//!   failure all wait it out, and it doubles each time a connection ends without READY or
+//!   RESUMED. Only a session that actually connected starts it over, so a server that keeps
+//!   refusing is met ever more slowly instead of twice a second.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -62,6 +78,31 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 /// How often the sequence number is written back while connected.
 const PERSIST_EVERY: Duration = Duration::from_secs(30);
 const DAY: u64 = 24 * 60 * 60;
+/// First wait before reconnecting: short, so the reconnect Discord asks a healthy session
+/// for (op 7) resumes promptly.
+const RECONNECT_MIN: Duration = Duration::from_millis(500);
+/// Longest wait before reconnecting. The REST poll carries the bridge meanwhile.
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
+
+/// Native thread ids whose parent is a subscribed channel, shared between the plugin's
+/// REST listing and the gateway thread. Thread delete and archive events remove ids
+/// here, and a complete REST listing removes ids known before it that are no longer
+/// active (keeping any the gateway learned during it), so the set stays bounded by
+/// the active threads plus at most one listing's concurrent arrivals. A stale id
+/// meanwhile costs at most one extra REST poll.
+pub type KnownThreads = Arc<Mutex<HashSet<Snowflake>>>;
+
+/// A new empty [`KnownThreads`] set.
+#[must_use]
+pub fn known_threads() -> KnownThreads {
+    Arc::new(Mutex::new(HashSet::new()))
+}
+
+fn lock_threads(threads: &KnownThreads) -> std::sync::MutexGuard<'_, HashSet<Snowflake>> {
+    threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// What the doorbell needs.
 #[derive(Clone)]
@@ -74,6 +115,8 @@ pub struct GatewaySettings {
     pub bot: Snowflake,
     /// Channels whose posts ring the doorbell.
     pub channels: HashSet<Snowflake>,
+    /// Native threads of those channels, shared with the plugin (see [`KnownThreads`]).
+    pub threads: KnownThreads,
     /// Directory for the lock and session files (created 0700 if missing).
     pub state_dir: PathBuf,
     /// Most IDENTIFYs allowed in any 24 hours before the gateway stops for good.
@@ -350,14 +393,45 @@ enum Ended {
     Fatal(FatalKind, String),
     /// The handle was dropped.
     Stopped,
-    /// A network or protocol failure; reconnect (resuming) after a backoff.
+    /// A network or protocol failure; reconnect (resuming) after the same backoff.
     Transient(String),
+}
+
+/// The wait before each reconnect, whichever way the connection ended.
+///
+/// One delay for both endings, because they can alternate: a refused session, then a refused
+/// socket, then a refused session again would keep two separate delays short for ever. It
+/// doubles after each connection that never connected and starts over only after one that
+/// saw READY or RESUMED, so the first reconnect of a healthy session stays prompt while a
+/// run of op 9 refusals, pre-HELLO op 7s or rate-limit closes (4008) before READY
+/// is paced ever more slowly, up to [`RECONNECT_MAX`]. A session that connected and is then
+/// refused at once therefore also starts over; the IDENTIFY budget is the bound on that.
+struct ReconnectBackoff {
+    next: Duration,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            next: RECONNECT_MIN,
+        }
+    }
+
+    /// The wait before reconnecting after a connection that did or did not connect.
+    fn wait_after(&mut self, connected: bool) -> Duration {
+        if connected {
+            self.next = RECONNECT_MIN;
+        }
+        let wait = self.next;
+        self.next = (self.next * 2).min(RECONNECT_MAX);
+        wait
+    }
 }
 
 fn run(settings: &GatewaySettings, ring: &Ring, stop: &AtomicBool, status: &GatewayStatus) {
     let path = session_path(&settings.state_dir, settings.bot);
     let mut session = Session::load(&path);
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = ReconnectBackoff::new();
     while !stop.load(Ordering::SeqCst) {
         if !session.resumable() {
             let now = unix_now();
@@ -379,6 +453,9 @@ fn run(settings: &GatewaySettings, ring: &Ring, stop: &AtomicBool, status: &Gate
             }
         }
         let ended = connection(settings, ring, stop, status, &mut session, &path);
+        // Read before it is cleared: this thread alone sets it, at READY or RESUMED, so it
+        // says exactly whether the connection that just ended ever connected.
+        let connected = status.connected();
         status.connected.store(false, Ordering::SeqCst);
         match ended {
             Ended::Stopped => {
@@ -396,17 +473,25 @@ fn run(settings: &GatewaySettings, ring: &Ring, stop: &AtomicBool, status: &Gate
                     session.forget();
                 }
                 session.save(&path);
-                backoff = Duration::from_secs(1);
-                pause(stop, Duration::from_millis(500));
+                let delay = backoff.wait_after(connected);
+                eprintln!(
+                    "agentctl-discord-plugin: gateway reconnecting in {delay:?} \
+                     ({})",
+                    if connected {
+                        "the session had connected"
+                    } else {
+                        "the session never connected"
+                    }
+                );
+                pause(stop, delay);
             }
             Ended::Transient(why) => {
                 session.save(&path);
+                let delay = backoff.wait_after(connected);
                 eprintln!(
-                    "agentctl-discord-plugin: gateway connection lost ({why}); reconnecting in {} s",
-                    backoff.as_secs()
+                    "agentctl-discord-plugin: gateway connection lost ({why}); reconnecting in {delay:?}"
                 );
-                pause(stop, backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+                pause(stop, delay);
             }
         }
     }
@@ -557,6 +642,35 @@ fn close_verdict(code: u16, reason: &str) -> Ended {
     }
 }
 
+fn snowflake_at(value: &Value, pointer: &str) -> Option<Snowflake> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .and_then(Snowflake::parse)
+}
+
+/// Learn one thread channel object. Returns true when it is a live thread of a
+/// subscribed parent. An archived thread is removed and returns false.
+fn learn_thread(settings: &GatewaySettings, thread: &Value) -> bool {
+    let Some(id) = snowflake_at(thread, "/id") else {
+        return false;
+    };
+    let archived = thread
+        .pointer("/thread_metadata/archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if archived {
+        lock_threads(&settings.threads).remove(&id);
+        return false;
+    }
+    if snowflake_at(thread, "/parent_id").is_some_and(|parent| settings.channels.contains(&parent))
+    {
+        lock_threads(&settings.threads).insert(id);
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_lines)]
 fn connection(
     settings: &GatewaySettings,
@@ -568,7 +682,8 @@ fn connection(
 ) -> Ended {
     let resuming = session.resumable();
     let url = match (&session.resume_url, resuming) {
-        (Some(resume), true) => with_query(resume),
+        // The persisted resume URL gets the same scheme guard as the configured one.
+        (Some(resume), true) if check_url(resume).is_ok() => with_query(resume),
         _ => settings.url.clone(),
     };
     let mut socket = match connect(&url) {
@@ -587,6 +702,16 @@ fn connection(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let frame: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+                // Op 7 may arrive before or instead of HELLO (official Gateway docs);
+                // op 9 names whether the session may be resumed.
+                match frame.get("op").and_then(Value::as_u64) {
+                    Some(7) => return Ended::Reconnect { resume: resuming },
+                    Some(9) => {
+                        let resumable = frame.get("d").and_then(Value::as_bool).unwrap_or(false);
+                        return Ended::Reconnect { resume: resumable };
+                    }
+                    _ => {}
+                }
                 if frame.get("op").and_then(Value::as_u64) == Some(10) {
                     let millis = frame
                         .pointer("/d/heartbeat_interval")
@@ -698,12 +823,35 @@ fn connection(
                         ring();
                     }
                     "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
-                        let channel = frame
-                            .pointer("/d/channel_id")
-                            .and_then(Value::as_str)
-                            .and_then(Snowflake::parse);
-                        if channel.is_some_and(|channel| settings.channels.contains(&channel)) {
+                        // An edit rings too, but REST after the cursor cannot return an
+                        // already-cursored edit: the bridge has no edit event, so this
+                        // only catches a post first seen in its edited form.
+                        let channel = snowflake_at(&frame, "/d/channel_id");
+                        if channel.is_some_and(|channel| {
+                            settings.channels.contains(&channel)
+                                || lock_threads(&settings.threads).contains(&channel)
+                        }) {
                             ring();
+                        }
+                    }
+                    "THREAD_CREATE" | "THREAD_UPDATE" => {
+                        // Ring as well as learn: the opening post may already be in
+                        // REST, and an unarchived thread may hold unseen posts.
+                        if frame.get("d").is_some_and(|d| learn_thread(settings, d)) {
+                            ring();
+                        }
+                    }
+                    "THREAD_DELETE" => {
+                        if let Some(id) = snowflake_at(&frame, "/d/id") {
+                            lock_threads(&settings.threads).remove(&id);
+                        }
+                    }
+                    "GUILD_CREATE" | "THREAD_LIST_SYNC" => {
+                        if let Some(threads) = frame.pointer("/d/threads").and_then(Value::as_array)
+                        {
+                            for thread in threads {
+                                learn_thread(settings, thread);
+                            }
                         }
                     }
                     _ => {}
@@ -722,5 +870,37 @@ fn connection(
             Some(11) => acknowledged = true,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reconnect_delay_grows_until_a_session_connects() {
+        let mut backoff = ReconnectBackoff::new();
+        // However each connection ended, one that never connected doubles the next wait.
+        let waits: Vec<Duration> = (0..9).map(|_| backoff.wait_after(false)).collect();
+        assert_eq!(
+            waits,
+            [
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(32),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            ],
+            "the wait grows to its bound and stays there"
+        );
+        // READY or RESUMED is the only thing that starts it over, so that session's own
+        // reconnect is prompt again, and a refusal after it grows from there.
+        assert_eq!(backoff.wait_after(true), Duration::from_millis(500));
+        assert_eq!(backoff.wait_after(false), Duration::from_secs(1));
+        assert_eq!(backoff.wait_after(true), Duration::from_millis(500));
     }
 }

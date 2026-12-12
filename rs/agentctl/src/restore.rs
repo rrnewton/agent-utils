@@ -16,7 +16,9 @@
 //!    registry that names it (for example a chat bridge's).
 //! 6. Revive every other dead agent one at a time with a startup delay; promote a live
 //!    `launch_failed` record; record every refusal with its reason.
-//! 7. `systemctl --user reset-failed` and `start` each configured unit (the chat bridge).
+//! 7. `systemctl --user reset-failed` and `start` each configured unit (the chat bridge),
+//!    except a bridge whose provider refused its configuration as non-retryable: that
+//!    latch in its state directory is reported, never restarted into the refusal.
 //! 8. Queue one deterministic recovery notice for the coordinator, once per boot.
 //!
 //! A live harness is skipped and a published revive is never repeated, so a rerun only does
@@ -5673,6 +5675,17 @@ pub fn restore<A: ManagedApi + ?Sized>(
             units.push(json!({"unit": unit, "action": "start", "dry_run": true}));
             continue;
         }
+        // A boot is not a fix: a bridge whose provider refused its configuration
+        // as non-retryable stays latched across it, and the report says why.
+        if let Some(refusal) = unit_provider_fatal(host, registry, unit) {
+            units.push(json!({
+                "unit": unit,
+                "action": "skipped",
+                "provider_fatal": true,
+                "detail": refusal,
+            }));
+            continue;
+        }
         let _ = systemctl(host, "reset-failed", unit);
         let started = systemctl(host, "start", unit);
         units.push(json!({
@@ -5998,6 +6011,97 @@ fn show(
 /// A unit's `ActiveState`, or why it could not be checked.
 fn active_state(host: &dyn Host, unit: &str) -> std::result::Result<String, String> {
     show(host, unit, &["ActiveState"]).map(|state| state["ActiveState"].clone())
+}
+
+/// The bridge state a unit's `ExecStart` runs `chat run` on, as `systemctl show`
+/// prints it (`{ path=... ; argv[]=... ; ignore_errors=... }`), or `None` when it
+/// names none this can read. The effective command is what `show` answers, so a
+/// drop-in that replaced it and a `systemd-run` transient with no unit file are
+/// read the same way as an installed unit, and a `sh -c` wrapper around the binary
+/// is read through, as [`exec_start_binary`] reads one. `--bridge-state`, the legacy
+/// `--state` inside `chat run`, and `--bridge NAME` against the command's own
+/// `--registry` (else `registry`) are the forms `chat run` takes.
+///
+/// `show` joins an argv with spaces and quotes nothing, so a path with a space or a
+/// variable in it, a relative path, and a wrapper that builds the command are not
+/// read. That costs only this recognition: the bridge reads its own latch before it
+/// opens its state, so a unit started anyway refuses without contacting the provider.
+fn exec_start_bridge_state(exec_start: &str, registry: &Path) -> Option<PathBuf> {
+    let tokens: Vec<&str> = exec_start
+        .split_whitespace()
+        .map(|token| {
+            token
+                .strip_prefix("argv[]=")
+                .unwrap_or(token)
+                .trim_matches(['"', '\''])
+        })
+        .collect();
+    let run = tokens.windows(2).position(|pair| pair == ["chat", "run"])? + 2;
+    let value = |index: usize| {
+        tokens
+            .get(index)
+            .map(|token| token.trim_end_matches(';'))
+            .filter(|token| !token.is_empty())
+    };
+    let registry = tokens
+        .iter()
+        .enumerate()
+        .find_map(|(index, token)| match *token {
+            "--registry" => value(index + 1),
+            token => token.strip_prefix("--registry="),
+        })
+        .filter(|path| Path::new(path).is_absolute())
+        .map_or_else(|| registry.to_path_buf(), PathBuf::from);
+    let state = |path: &str| {
+        Path::new(path)
+            .is_absolute()
+            .then(|| crate::chat_lookup::follow_own_link(Path::new(path)))
+    };
+    let mut index = run;
+    while let Some(token) = tokens.get(index) {
+        if *token == ";" || token.starts_with("ignore_errors=") {
+            break;
+        }
+        let found = match *token {
+            "--bridge-state" | "--state" => value(index + 1).and_then(state),
+            "--bridge" => value(index + 1)
+                .filter(|name| crate::chat_lookup::is_bridge_name(name))
+                .map(|name| crate::chat_lookup::named_state(&registry, name)),
+            token => token
+                .strip_prefix("--bridge-state=")
+                .or_else(|| token.strip_prefix("--state="))
+                .map(|path| path.trim_end_matches(';'))
+                .and_then(state)
+                .or_else(|| {
+                    token
+                        .strip_prefix("--bridge=")
+                        .map(|name| name.trim_end_matches(';'))
+                        .filter(|name| crate::chat_lookup::is_bridge_name(name))
+                        .map(|name| crate::chat_lookup::named_state(&registry, name))
+                }),
+        };
+        if found.is_some() {
+            return found;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Why `unit` must not be started, when it runs a chat bridge whose provider refused
+/// its configuration as non-retryable and latched that verdict in the bridge state:
+/// the refusal `chat run` itself prints, recovery included. `None` for every other
+/// unit, a clear latch, and a `systemctl` that could not answer — an ordinary unit
+/// is never left down because a latch could not be ruled out, and a bridge started
+/// on a guess still refuses in `chat run` before it contacts the provider.
+///
+/// This is what stops the loop a start limit could not: the watch's `reset-failed`
+/// flushes that limit, and a transient or drop-in unit may have none, so each pass
+/// repeated a refused provider start.
+pub(crate) fn unit_provider_fatal(host: &dyn Host, registry: &Path, unit: &str) -> Option<String> {
+    let exec_start = show(host, unit, &["ExecStart"]).ok()?;
+    let state = exec_start_bridge_state(exec_start.get("ExecStart")?, registry)?;
+    crate::chat_runtime::provider_fatal_state(&state).refusal(&state)
 }
 
 /// A check that may not get an answer: `Ok(None)` healthy, `Ok(Some(problem))` a problem the
@@ -6347,6 +6451,24 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                 }
                 Ok(now) => now,
             };
+            // A chat bridge whose provider refused its configuration as
+            // non-retryable is reported, never repaired: reset-failed would flush
+            // the start limit and start would repeat the refused provider start,
+            // once a pass, for a configuration error only an operator can fix. It
+            // stays a failing finding, so the coordinator is told on the usual
+            // hourly terms, and a check-only pass says why it is down too.
+            if let Some(refusal) = unit_provider_fatal(host, registry, unit) {
+                let mut row = finding(
+                    "unit",
+                    unit,
+                    false,
+                    format!("not active ({state}); not started: {refusal}"),
+                    Value::Null,
+                );
+                row["provider_fatal"] = json!(true);
+                findings.push(row);
+                continue;
+            }
             if options.check_only {
                 findings.push(finding(
                     "unit",
@@ -9168,6 +9290,48 @@ mod tests {
     }
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_units_bridge_state_is_read_from_its_effective_command() {
+        let registry = Path::new("/work/team/.agentctl");
+        let state = |exec: &str| exec_start_bridge_state(exec, registry);
+        // The installed unit, a drop-in's replacement command, and a transient all
+        // answer this shape; the shell wrapper and its redirection are read through.
+        for exec in [
+            "{ path=/opt/agentctl ; argv[]=/opt/agentctl --registry /work/team/.agentctl \
+             chat run --bridge-state /work/team/.agentctl/bridges/coord ; ignore_errors=no ; }",
+            "{ path=/bin/sh ; argv[]=/bin/sh -c exec /opt/agentctl chat run \
+             --bridge-state=/work/team/.agentctl/bridges/coord 2>>/tmp/log ; ignore_errors=no ; }",
+            "{ path=/opt/agentctl ; argv[]=/opt/agentctl --registry /work/team/.agentctl \
+             chat run --state /work/team/.agentctl/bridges/coord ; ignore_errors=no ; }",
+            "{ path=/opt/agentctl ; argv[]=/opt/agentctl --registry /work/team/.agentctl \
+             chat run --bridge coord ; ignore_errors=no ; }",
+        ] {
+            assert_eq!(
+                state(exec).as_deref(),
+                Some(Path::new("/work/team/.agentctl/bridges/coord")),
+                "{exec}"
+            );
+        }
+        // Another registry's bridge is that registry's, not the watch's.
+        assert_eq!(
+            state("{ argv[]=/opt/agentctl --registry=/other/.agentctl chat run --bridge coord ; }")
+                .as_deref(),
+            Some(Path::new("/other/.agentctl/bridges/coord"))
+        );
+        // Not a bridge, a bridge state show cannot spell, and a --state that names
+        // the registry: ordinary repair, and chat run's own latch still refuses.
+        for exec in [
+            "{ path=/usr/bin/herdr ; argv[]=/usr/bin/herdr server ; ignore_errors=no ; }",
+            "{ argv[]=/opt/agentctl --registry /work/team/.agentctl watch ; }",
+            "{ argv[]=/opt/agentctl chat run --bridge-state relative/state ; }",
+            "{ argv[]=/opt/agentctl chat run --bridge-state ${HOME}/state ; }",
+            "{ argv[]=/opt/agentctl --state /work/team/.agentctl watch ; }",
+            "",
+        ] {
+            assert_eq!(state(exec), None, "{exec}");
+        }
+    }
 
     #[test]
     fn eden_rows_salvage_complete_objects_from_truncated_output() {

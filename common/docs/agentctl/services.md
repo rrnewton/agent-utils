@@ -15,8 +15,9 @@ instead run for days as systemd user units:
 
 Each loads its binary once and is restarted by systemd after a crash, so the
 file it was started from must not change underneath it. A bridge also starts
-helpers, the Slack plugin (found through `AGENTCTL_HOME`) and the outbound
-helper (named in its `bridge.json`), which must come from the same build.
+helpers, the chat plugin it configures (found through `AGENTCTL_HOME`) and the
+outbound helper (named in its `bridge.json`), which must come from the same
+build.
 
 Moving such a service to a new build by hand takes a clean build from a
 commit, a versioned copy of the binaries, a plugin home with its manifest, a
@@ -85,8 +86,10 @@ For each service: the unit, its kind, whether it is active and its main
 process, whether it is transient (made with `systemd-run`) or a unit file, the
 binary and the commit it prints on `--version`, the process running now (called
 out when it is not the unit's binary: replaced on disk, or the unit changed
-without a restart), the agent of a headless wrapper, the plugin home
-(`AGENTCTL_HOME`, else `~/.agentctl`), the outbound helper from `bridge.json`,
+without a restart), the agent of a headless wrapper, a bridge's configured
+subscription plugin (`config.subscription_plugin` in `bridge.json`) and plugin
+home (`AGENTCTL_HOME`, else `~/.agentctl`), the outbound helper from
+`bridge.json`,
 the state directories (the bridge state, the watcher's `--state-dir` or its
 default, the headless agent's registry directory), the log redirection of a
 `sh -c` script, and how it compares with the newest snapshot:
@@ -96,9 +99,13 @@ default, the headless agent's registry directory), the log redirection of a
 - **same commit, not run from it**: a hand-built copy of the same commit;
 - **not on the newest snapshot**: `refresh` would move it.
 
-It also says when a bridge's Slack plugin or outbound helper differs from the
-snapshot's (by SHA-256). `--json` prints the whole report (schema
-`agentctl-services-list/v1`). `list` reads systemd, `/proc`, and files, and
+It also says when a bridge's configured plugin or outbound helper does not
+match the same plugin's snapshot files (by SHA-256), so a Discord bridge is
+compared with the Discord plugin and helper, never the Slack ones. A bridge
+whose state cannot be read reports `subscription_plugin`, `plugin_matches`,
+and `outbound_matches` as null rather than assuming Slack. `--json` prints
+the whole report (schema `agentctl-services-list/v1`). `list` reads systemd,
+`/proc`, and files, and
 runs each service binary's `--version`; it changes nothing.
 
 ## services build
@@ -111,28 +118,49 @@ agentctl services build --from ~/team/agent-utils --revision origin/main
 1. Resolves `--revision` (default `HEAD`) in the checkout given by `--from`
    (default `$AGENT_UTILS_CHECKOUT`, else the checkout containing the current
    directory) to a full commit. A complete snapshot of that commit is reused
-   (`"built": false`).
+   (`"built": false`), unless the commit's tree carries the Discord manifest
+   and the snapshot lacks any Discord file or its record: that snapshot is
+   refused before the archive or cargo run, below.
 2. Extracts that commit with `git archive | tar -x` into a fresh directory
    under `--work-dir` (default: the system temporary directory). Uncommitted
    edits and untracked files never reach a snapshot.
 3. Runs `cargo build --release --locked -p agentctl -p chat-subscription-slack
-   --bins` there, with a fresh target directory, `CARGO_INCREMENTAL=0`, and
+   -p chat-subscription-discord --bins` there (without the Discord package for
+   a revision from before it existed), with a fresh target directory,
+   `CARGO_INCREMENTAL=0`, and
    `AGENTCTL_SOURCE_COMMIT` set, so the binary prints its commit on
    `--version`. Cargo's progress goes to standard error.
-4. Stages the snapshot under a dot name: `bin/agentctl` and
-   `bin/agentctl-slack-outbound` (mode 0500), and a plugin home
-   `home/plugins/slack/` with `agentctl-slack-plugin` (0500) and the package's
-   `manifest.json` (0400), in private directories.
+4. Stages the snapshot under a dot name: `bin/agentctl`,
+   `bin/agentctl-slack-outbound`, and `bin/agentctl-discord-outbound` (mode
+   0500), and a plugin home with `home/plugins/slack/` and
+   `home/plugins/discord/`, each holding its plugin (0500) and the package's
+   `manifest.json` (0400), in private directories. An older revision without
+   the Discord package stages the Slack files only. Discovery is
+   manifest-only, so shipping both enables neither: a bridge launches only
+   the plugin its own configuration names.
 5. Checks it: the staged agentctl must print the commit, and plugin discovery
    must accept the plugin home.
 6. Writes `snapshot.json` (schema `agentctl-services-snapshot/v1`: commit,
    build time, source checkout and revision, cargo version, and each file's
-   SHA-256 and size), then renames the directory into place.
+   SHA-256 and size), then renames the directory into place. A staged file
+   that cannot be hashed or measured fails the build; no file is recorded
+   with a null hash or size.
 
 A failure removes the staged directory and exits 75; the temporary directory
 is removed unless `--keep-work`. A snapshot is never changed after it is
 written, so a running service's binary is never replaced under it. Remove old
 snapshots by hand once no service runs them (`services list` shows which do).
+
+That rule decides the one stale case. An older builder may have written a
+complete Slack-only snapshot of a commit that already carried Discord, so
+reuse would keep that commit without Discord forever. The build asks Git
+whether the commit's tree holds `rs/chat-subscription-discord/manifest.json`
+and refuses such a snapshot, naming the missing or unrecorded Discord files;
+a revision from before Discord still reuses its Slack-only snapshot. Nothing
+is completed or replaced in place. Move every service off the stale snapshot
+first, and once no unit, services link, pin, or rollback record needs it
+(`services prune` reports what needs each snapshot), remove its directory by
+hand and run the build again, or build a newer commit.
 
 ## services refresh
 
@@ -150,10 +178,20 @@ the first failure stops the run: later services are reported as not attempted.
 
 **What changes.** Only the agentctl binary, and for a bridge `AGENTCTL_HOME`,
 which points at the snapshot's plugin home so the bridge starts the matching
-Slack plugin. Every other argument, environment variable, working directory,
+chat plugin. Every other argument, environment variable, working directory,
 restart policy, and log redirection stays as it was. The outbound helper is
 part of the bridge's own configuration (`bridge.json`, with checksums of its
-own), so refresh leaves it; `list` reports when it differs from the snapshot's.
+own), so refresh leaves it; `list` reports when it does not match the
+snapshot's.
+
+A bridge move is refused in plan validation when plugin discovery in the
+snapshot's home does not safely discover the subscription plugin its
+`bridge.json` configures. A Slack-only snapshot therefore never stops a
+Discord bridge, in a dry run or a real one, and the reason names the plugin
+and what the snapshot carries. A service with no planned move (already
+current, without `--force`) is not checked. A bridge whose state cannot be
+read names no plugin to check, so its preflight, health check, and rollback
+remain the guard.
 
 **Before a unit changes**, the run directory `ROOT/refreshes/STAMP-COMMIT12/`
 gets `UNIT.before` (its `systemctl cat`) and the unit's rollback commands,

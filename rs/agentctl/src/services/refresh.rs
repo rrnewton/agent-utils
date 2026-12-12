@@ -355,6 +355,52 @@ fn edited(
     text
 }
 
+/// Why `snapshot` cannot run a bridge, when its plugin home does not
+/// safely discover the subscription plugin the bridge configures. The
+/// same discovery the bridge itself launches through decides, so a
+/// Slack-only snapshot refuses a Discord bridge before its unit is
+/// stopped, and a damaged manifest refuses too. A bridge whose state
+/// cannot be read names no plugin to check; its preflight, health check,
+/// and rollback remain the guard, as before.
+fn missing_configured_plugin(
+    host: &dyn Host,
+    service: &Service,
+    snapshot: &Snapshot,
+) -> Option<String> {
+    if service.kind != Kind::Bridge {
+        return None;
+    }
+    let name = super::configured_subscription_plugin(host, service)?;
+    let inventory = crate::plugins::discover_at(snapshot.home());
+    if inventory
+        .discovered
+        .iter()
+        .any(|plugin| plugin.name == name)
+    {
+        return None;
+    }
+    let carries = if inventory.discovered.is_empty() {
+        "no plugins".to_owned()
+    } else {
+        inventory
+            .discovered
+            .iter()
+            .map(|plugin| plugin.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let refused = inventory
+        .refused
+        .iter()
+        .find(|refusal| refusal.entry == name)
+        .map(|refusal| format!("; plugin discovery refuses it: {}", refusal.detail))
+        .unwrap_or_default();
+    Some(format!(
+        "the snapshot at {} does not contain the bridge's configured subscription plugin {name} (it carries {carries}{refused}), so the snapshot's AGENTCTL_HOME would leave it unable to start; refresh it onto a snapshot that carries {name}",
+        snapshot.path.display()
+    ))
+}
+
 /// Plan moving `service` onto `snapshot`; `Ok(None)` when it already runs it.
 pub fn plan(
     service: &Service,
@@ -1310,13 +1356,25 @@ pub fn refresh(
             rows.push(entry);
             continue;
         }
-        let plan = match plan(
+        // A move onto a snapshot without the bridge's configured plugin
+        // is refused in the same validation as the plan: before a dry
+        // run reports it, and before any check unit, stop, or write. A
+        // service with no planned move is not checked.
+        let planned = plan(
             service,
             snapshot,
             &options.drop_in_dir,
             &options.links_dir,
             options.force,
-        ) {
+        )
+        .and_then(|plan| match &plan {
+            Some(_) => match missing_configured_plugin(host, service, snapshot) {
+                Some(reason) => Err(reason),
+                None => Ok(plan),
+            },
+            None => Ok(plan),
+        });
+        let plan = match planned {
             Ok(Some(plan)) => plan,
             Ok(None) => {
                 entry["action"] = json!("current");

@@ -497,7 +497,7 @@ impl LiveProvider {
                     },
                     Instant::now,
                     &log,
-                    &|error| {
+                    &|error, _| {
                         worker_failures
                             .lock()
                             .expect("provider failures")
