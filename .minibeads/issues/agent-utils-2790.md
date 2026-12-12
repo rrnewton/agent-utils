@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-12-04T14:37:00-05:00
-updated_at: 2026-12-04T21:41:00-05:00
+updated_at: 2026-12-12T13:36:00-08:00
 ---
 
 # Description
@@ -85,3 +85,5 @@ Raised 2026-12-04 from the liaison's question. P1 on the liaison's ruling the sa
 2026-12-04: design by cl-hostslot. Cold review d1 asked for the mount-identity fixes. Delta review d2 found that an automatic proof of absence would need every process's mount namespace, which the no-/proc-scans rule rules out, so the liaison moved removal of the 4 records to #2803. Delta review d3 asked for `GIT_OPTIONAL_LOCKS=0` in the rename guard. The liaison approved revision 4.
 
 2026-12-04 (the liaison, during implementation): D2 and D4 report one absent kind instead of "absent here" and "out of view". Telling them apart needs the removal routes' mount proof, which exists only in the Python edition, while status and doctor run the Rust edition; the distinction is display-only in this change, so the proof stays with #2803's manual step.
+
+2026-12-12: M0 code implemented in both editions (D1 rename guard, D2 derived nested rows, D4 hold counts; D5 heartbeat unchanged), with the changed status and doctor counts announced in the changelog and user guide. This issue stays open: M1-M4 are operator migration steps, and the live-host acceptance and no-tree-moved criteria are theirs to show.

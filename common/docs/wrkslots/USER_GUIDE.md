@@ -1808,7 +1808,23 @@ indeterminate owner is refused, with `--reopen` too, unless the successor is tha
 
 Unregistered nested linked worktrees inside the slot (for example under a checkout's `ignored/`)
 do not refuse a transfer: they are listed as warnings in the output and in the event, ownership
-does not touch them, and removal still refuses them. A released, unremoved generation is not
+does not touch them, and removal still refuses them. Renaming the agent is stricter: a blocking
+untracked or ignored directory is tolerated only when a descriptor-relative walk on one mount
+finds registered linked worktrees of the slot's repository and empty directories, status
+diagnostics refuse, and every commit since the recorded head must be in a remote-tracking ref or
+patch-equivalent on the landed ref. The guard's Git calls take no optional locks.
+
+Status and doctor counts reflect that ownership. For an agent slot whose recorded owner is alive
+and whose liveness command itself answers the bound rc 1 -- not a validation run, re-anchor
+evidence or a batch authority, and whatever the heartbeat age -- a nested registration whose path
+is a real directory is a `nested_worktrees` row (path, branch or detached HEAD, depth), not a
+`git-registration-without-row` inconsistency. An ENOENT path is counted as
+`nested-registration-absent`: absent from this view only, never proven gone outside it, and never
+a reason to remove anything. A symlink, file or unreadable path keeps
+`git-registration-without-row`. The census and acting commands are unchanged, as are dead-owner
+slots. `hold` never refuses over registration bookkeeping: it warns per registration and prints
+`hold: N nested registrations (P present, A absent)`, appending `, O not a directory` inside the
+parentheses when a symlink, file or error occurs. Heartbeat still refuses an absent registration. A released, unremoved generation is not
 transferred plainly; a coordinator may rebind it to a live lane, which starts a new generation,
 may rename the agent, and records who authorized it:
 

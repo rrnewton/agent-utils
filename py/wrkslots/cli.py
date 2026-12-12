@@ -120798,7 +120798,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "identity proof) and exact recover command; a live actor reads IN-PROGRESS, a dead "
             "one INTERRUPTED. The JSON form carries them under interrupted_journals, the "
             "documented warning field watchers alert on; the exit stays 0 for a readable "
-            "roster (2 for a partial scan). A diagnosis never authorizes deletion."
+            "roster (2 for a partial scan). A live-owned slot's present nested registrations "
+            "are nested_worktrees rows, not inconsistencies, and an ENOENT one is "
+            "nested-registration-absent (#2790). A diagnosis never authorizes deletion."
         ),
         formatter_class=_HelpFormatter,
     )
@@ -120846,7 +120848,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "doctor",
         description=(
             "read-only: list every registry/storage disagreement at once "
-            "instead of refusing at the first; authorizes nothing"
+            "instead of refusing at the first; a live-owned slot's present nested "
+            "registrations are nested_worktrees rows and an ENOENT one is "
+            "nested-registration-absent (#2790); authorizes nothing"
         ),
         help="list every registry/storage disagreement at once (read-only)",
     )
@@ -122173,7 +122177,12 @@ usage or audit gate unknown, 3 fail-closed refusal.
 
     hold = subparsers.add_parser(
         "hold",
-        description="protect one active slot from cache cleanup and removal",
+        description=(
+            "protect one active slot from cache cleanup and removal; nested "
+            "registration bookkeeping never refuses a hold, which warns and "
+            "prints 'hold: N nested registrations (P present, A absent)', plus "
+            "', O not a directory' when that class occurs (#2790)"
+        ),
         help="protect a slot from cache cleanup and removal",
     )
     hold.add_argument("slot")
