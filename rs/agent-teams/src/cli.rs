@@ -863,6 +863,32 @@ fn cmd_check(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
 /// file's entries on other hosts. Answers the owner's "which team-lead
 /// coordinators are active here, in what directories, and how do I
 /// message one" without scanning harnesses.
+/// A local mirror path resolves through its own origin (#637), bounded.
+fn resolve_mirror_origin(origin: &str) -> String {
+    let mut current = origin.to_string();
+    for _ in 0..8 {
+        let path = Path::new(&current);
+        if !path.is_absolute() || !path.exists() {
+            break;
+        }
+        let Ok(out) = std::process::Command::new("git")
+            .args(["-C", &current, "remote", "get-url", "origin"])
+            .output()
+        else {
+            break;
+        };
+        if !out.status.success() {
+            break;
+        }
+        let next = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if next.is_empty() || next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
 fn cmd_coordinators(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     // A missing/unreadable teams file lists nothing remotely; the local
     // index below is the primary source anyway.
@@ -887,7 +913,7 @@ fn cmd_coordinators(globals: &Globals, args: &[String]) -> Result<i32, DataError
                 "coordinator": entry.name,
                 "registry": entry.registry.to_string_lossy(),
                 "harness_cwd": entry.harness_cwd.to_string_lossy(),
-                "repo_origins": entry.repo_origins,
+                "repo_origins": entry.repo_origins.iter().map(|x| resolve_mirror_origin(x)).collect::<Vec<_>>(),
                 "where": globals.host,
                 "live": crate::hostindex::live(entry),
             })
@@ -4657,5 +4683,36 @@ mod hook_tests {
         assert!(output.contains("after failure body"), "{output:?}");
         assert!(output.contains("could not be recorded"), "{output:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+    #[test]
+    fn mirror_origin_resolves_to_upstream() {
+        let root = std::env::temp_dir().join(format!("agent-teams-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::process::Command::new("git")
+            .args(["init", "-q", root.to_str().unwrap()])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                root.to_str().unwrap(),
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(
+            resolve_mirror_origin(root.to_str().unwrap()),
+            "https://example.invalid/repo.git"
+        );
+        assert_eq!(resolve_mirror_origin("https://x/y"), "https://x/y");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
