@@ -206,10 +206,18 @@ pub fn wait_ready<A: HerdrApi + ?Sized>(
         target,
         prompt_tail,
         timeout,
-        Duration::from_millis(250),
-        2,
-        Duration::from_secs(5),
+        WaitTiming {
+            poll_interval: Duration::from_millis(250),
+            required_consecutive: 2,
+            startup_window: Duration::from_secs(5),
+        },
     )
+}
+
+struct WaitTiming {
+    poll_interval: Duration,
+    required_consecutive: usize,
+    startup_window: Duration,
 }
 
 fn wait_ready_with<A: HerdrApi + ?Sized>(
@@ -218,23 +226,25 @@ fn wait_ready_with<A: HerdrApi + ?Sized>(
     target: &Target,
     prompt_tail: Option<&str>,
     timeout: f64,
-    poll_interval: Duration,
-    required_consecutive: usize,
-    startup_window: Duration,
+    timing: WaitTiming,
 ) -> Result<Readiness> {
+    let WaitTiming {
+        poll_interval,
+        required_consecutive,
+        startup_window,
+    } = timing;
     let start = Instant::now();
     let deadline = start.checked_add(seconds_duration(timeout));
     // #2554: no rendered output is still starting; a rendered pane keeps
     // the caller's timeout exactly.
     let startup_deadline = start.checked_add(seconds_duration(timeout).max(startup_window));
-    let mut starting = false;
     let mut saw_starting = false;
     let mut consecutive = 0;
     let mut readings = 0;
-    let last = loop {
+    let (last, starting) = loop {
         let reading = assess(client, &target.pane_id, config, prompt_tail, 4)?;
         readings += 1;
-        starting = reading.prompt.reason == "pane has no rendered output yet";
+        let starting = reading.prompt.reason == "pane has no rendered output yet";
         saw_starting |= starting;
         if reading.ready && !starting {
             consecutive += 1;
@@ -257,7 +267,7 @@ fn wait_ready_with<A: HerdrApi + ?Sized>(
             && consecutive == 0
             && deadline.is_some_and(|value| Instant::now() >= value)
         {
-            break reading;
+            break (reading, starting);
         }
         thread::sleep(poll_interval);
     };
@@ -1137,9 +1147,11 @@ mod tests {
             &target(),
             Some("$ "),
             0.0,
-            Duration::ZERO,
-            2,
-            Duration::from_secs(5),
+            WaitTiming {
+                poll_interval: Duration::ZERO,
+                required_consecutive: 2,
+                startup_window: Duration::from_secs(5),
+            },
         )
         .expect("fresh pane confirms");
         assert!(ready.ready);
@@ -1149,9 +1161,11 @@ mod tests {
             &target(),
             Some("$ "),
             0.0,
-            Duration::ZERO,
-            2,
-            Duration::from_secs(5),
+            WaitTiming {
+                poll_interval: Duration::ZERO,
+                required_consecutive: 2,
+                startup_window: Duration::from_secs(5),
+            },
         );
         assert!(rendered_busy.is_err(), "rendered busy keeps zero timeout");
         let empty = wait_ready_with(
@@ -1160,9 +1174,11 @@ mod tests {
             &target(),
             Some("$ "),
             0.0,
-            Duration::from_millis(5),
-            2,
-            Duration::from_millis(20),
+            WaitTiming {
+                poll_interval: Duration::from_millis(5),
+                required_consecutive: 2,
+                startup_window: Duration::from_millis(20),
+            },
         );
         assert!(empty.is_err());
     }
