@@ -26414,6 +26414,156 @@ def _parse_commit_objects(text: str, refuse: Callable[[str], Refusal]) -> list[s
     return commits
 
 
+def _is_ssh_remote_url(url: str) -> bool:
+    """Whether ``url`` is an SSH URL or the SCP-like host:path spelling."""
+
+    scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.+)$", url)
+    if scheme is not None:
+        return scheme.group(1).lower() in ("ssh", "git+ssh", "ssh+git")
+    if "://" in url or "\\" in url:
+        return False
+    authority, colon, path = url.partition(":")
+    return bool(colon and authority and path and "/" not in authority)
+
+
+def _redacted_remote_url(url: str) -> str:
+    """``url`` for stderr, with userinfo, query, and fragment redacted."""
+
+    cuts = [(url.index(marker), marker) for marker in ("?", "#") if marker in url]
+    suffix = ""
+    if cuts:
+        cut, marker = min(cuts)
+        url, suffix = url[:cut], f"{marker}<redacted>"
+    if "://" in url:
+        scheme, separator, rest = url.partition("://")
+        authority, slash, path = rest.partition("/")
+        if "@" in authority:
+            authority = f"<redacted>@{authority.rsplit('@', 1)[1]}"
+        url = f"{scheme}{separator}{authority}{slash}{path}"
+    else:
+        authority, colon, path = url.partition(":")
+        if colon and "/" not in authority and "@" in authority:
+            authority = f"<redacted>@{authority.rsplit('@', 1)[1]}"
+        url = f"{authority}{colon}{path}"
+    return "".join(
+        f"\\x{ord(char):02x}" if _control_character(char) else char
+        for char in url + suffix
+    )
+
+
+def _caller_rewrite_rejection(recorded_url: str, expanded_url: str) -> str | None:
+    """Why a caller rewrite may not be used, or None when it may (#1609).
+
+    Only an HTTPS spelling of the same normalized repository (#2728)
+    passes. Userinfo, a query or fragment, spaces or controls, an
+    alias or local path, and plain HTTP all fail closed, as do a
+    non-443 port, a percent escape, and a dot segment, which a
+    transport could read as another repository than the literal text.
+    """
+
+    if (
+        _control_character(expanded_url) is not None
+        or any(char.isspace() for char in expanded_url)
+        or "\\" in expanded_url
+        or "%" in expanded_url
+    ):
+        return "it holds a space, control character, backslash, or percent escape"
+    if "?" in expanded_url or "#" in expanded_url:
+        return "it holds a query or fragment"
+    match = re.match(r"^https://(.+)$", expanded_url, re.IGNORECASE)
+    if match is None:
+        return "it is not an HTTPS URL"
+    authority, slash, path = match.group(1).partition("/")
+    if not slash or not path or any(part in (".", "..") for part in path.split("/")):
+        return "it names no plain repository path"
+    if "@" in authority:
+        return "it holds userinfo"
+    host, colon, port = authority.partition(":")
+    if not host or ":" in port or (colon and port != "443"):
+        return "it names no host, or a port other than 443"
+    normalized = _normalize_repository_url(expanded_url)
+    recorded = _normalize_repository_url(recorded_url)
+    if not normalized.startswith("repo://") or not recorded.startswith("repo://"):
+        return "the recorded or rewritten URL is an alias or local path"
+    if normalized.endswith("/"):
+        return "it names no repository"
+    if normalized != recorded:
+        return "it names a different repository"
+    return None
+
+
+def _caller_rewrite_transport_url(checkout: Path, recorded_url: str) -> str:
+    """The URL create and unpushed may probe for ``recorded_url`` (#1609).
+
+    Git expands an SSH or SCP authority under the caller configuration
+    without network, so a global insteadOf rule and one carried in
+    GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT are both seen. Other
+    GIT_* variables are stripped. An accepted same-repository HTTPS
+    URL is passed explicitly to the isolated listing and fetch, whose
+    child still receives no caller Git config. Any other rewrite is
+    named on stderr and ignored, leaving the recorded URL in use.
+    """
+
+    if not _is_ssh_remote_url(recorded_url):
+        return recorded_url
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_") or key.startswith("GIT_CONFIG_")
+    }
+    env.update(
+        {"LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    )
+    completed: subprocess.CompletedProcess[bytes] | None
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(checkout), "ls-remote", "--get-url", "--", recorded_url],
+            capture_output=True,
+            check=False,
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        completed = None
+    lines: list[str] = []
+    if completed is not None and completed.returncode == 0:
+        try:
+            # Strict UTF-8, whatever the caller's locale, as in Rust: a
+            # rewrite holding other bytes is an expansion failure below.
+            lines = completed.stdout.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            lines = []
+    if len(lines) != 1 or not lines[0]:
+        print(
+            "wrkslots: caller insteadOf rewrite ignored for "
+            f"{_redacted_remote_url(recorded_url)}: Git could not expand it "
+            "under the caller configuration; probing the recorded URL (#1609)",
+            file=sys.stderr,
+        )
+        return recorded_url
+    expanded_url = lines[0]
+    if expanded_url == recorded_url:
+        return recorded_url
+    rejection = _caller_rewrite_rejection(recorded_url, expanded_url)
+    if rejection is not None:
+        print(
+            "wrkslots: caller insteadOf rewrite ignored: "
+            f"{_redacted_remote_url(recorded_url)} -> "
+            f"{_redacted_remote_url(expanded_url)} ({rejection}); "
+            "probing the recorded URL (#1609)",
+            file=sys.stderr,
+        )
+        return recorded_url
+    print(
+        "wrkslots: caller insteadOf rewrite applied: "
+        f"{_redacted_remote_url(recorded_url)} -> "
+        f"{_redacted_remote_url(expanded_url)}; the recorded URL and "
+        "digest are unchanged (#1609)",
+        file=sys.stderr,
+    )
+    return expanded_url
+
+
 class _GitVcs:
     """The small Git boundary used by slot operations."""
 
@@ -28618,7 +28768,14 @@ class _GitVcs:
         authority: _RemoteAuthority,
         *,
         ssh_command: str | None = None,
+        honour_caller_rewrite: bool = False,
     ) -> None:
+        """Fetch ``remote`` at its recorded authority into tracking refs.
+
+        Only create and unpushed set ``honour_caller_rewrite`` (#1609).
+        Every other caller keeps the exact recorded URL.
+        """
+
         _validate_remote(remote)
         _validate_full_ref(landed_ref, "landed ref")
         if _REMOTE_PROOF_SCOPE.get():
@@ -28653,9 +28810,17 @@ class _GitVcs:
                 if ssh_command is None
                 else {**object_env, "GIT_SSH_COMMAND": ssh_command}
             )
+            # #1609: the isolated remote has just rechecked the recorded
+            # authority. An opted-in caller may now name one accepted
+            # HTTPS spelling of it; the authority itself never changes.
+            transport_url = (
+                _caller_rewrite_transport_url(checkout, authority.url)
+                if honour_caller_rewrite
+                else authority.url
+            )
             advertised = self._ls_remote_inventory(
                 isolated,
-                authority.url,
+                transport_url,
                 heads_only=True,
                 env_overrides=network_env,
             )
@@ -28672,7 +28837,7 @@ class _GitVcs:
                         "--no-recurse-submodules",
                         "--stdin",
                         "--",
-                        authority.url,
+                        transport_url,
                     ],
                     input_text="".join(
                         f"+{ref}:{ref}\n" for ref in sorted(advertised)
@@ -28697,6 +28862,10 @@ class _GitVcs:
                 tracking = prefix + ref.removeprefix(heads_prefix)
                 _validate_full_ref(tracking, "remote-tracking ref")
                 fetched[tracking] = head
+            if transport_url != authority.url:
+                # A rewrite is transport only. The recorded authority
+                # must still hold before any fetched ref is adopted.
+                self.assert_remote_authority(checkout, remote, authority)
             if foreign_store is not None:
                 _adopt_fetched_objects(isolated, foreign_store)
                 inventories = _FETCHED_TRACKING.get()
@@ -53279,6 +53448,7 @@ def _create_plan(config: Config, args: argparse.Namespace, vcs: _GitVcs) -> tupl
             vcs.fetch_remote(
                 repository, remote, landed_ref, remote_authority,
                 ssh_command=_remote_ssh_command(config, remote),
+                honour_caller_rewrite=True,
             )
         vcs.assert_remote_authority(repository, remote, remote_authority)
         start = vcs.verify_ref(
@@ -73836,6 +74006,7 @@ def _cmd_unpushed_scan(args: argparse.Namespace) -> int:
                 vcs.fetch_remote(
                     path, checkout.remote, checkout.landed_ref, remote_authority,
                     ssh_command=_remote_ssh_command(config, checkout.remote),
+                    honour_caller_rewrite=True,
                 )
                 vcs.assert_remote_authority(path, checkout.remote, remote_authority)
                 containing = vcs.remote_refs_containing(path, checkout.remote, head)

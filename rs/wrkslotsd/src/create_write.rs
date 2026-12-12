@@ -1324,17 +1324,33 @@ fn create_slot_inner(
         let url_sha = format!("{:x}", Sha256::digest(url.as_bytes()));
         // #1929: --offline-reason skips the create-time remote fetch.
         if offline_reason.is_none() && (slot_type != "validate" || !starts.contains_key(name)) {
-            git_ssh(
-                &repository,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--no-auto-maintenance",
+            // #1609: only an applied caller rewrite routes create
+            // through the shared isolated fetch. An exact or ignored
+            // rewrite keeps this fetch of the recorded remote.
+            let transport_url =
+                crate::finish_write::caller_rewrite_transport_url(&repository, &url);
+            if transport_url != url {
+                crate::finish_write::fetch_remote_with_caller_rewrite(
+                    &repository,
                     remote,
-                    &format!("+refs/heads/*:refs/remotes/{remote}/*"),
-                ],
-                cfg.ssh_command(remote).as_deref(),
-            )?;
+                    &landed_ref,
+                    &url,
+                    &transport_url,
+                    cfg.ssh_command(remote).as_deref(),
+                )?;
+            } else {
+                git_ssh(
+                    &repository,
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        "--no-auto-maintenance",
+                        remote,
+                        &format!("+refs/heads/*:refs/remotes/{remote}/*"),
+                    ],
+                    cfg.ssh_command(remote).as_deref(),
+                )?;
+            }
         }
         let start_ref = starts
             .get(name)

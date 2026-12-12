@@ -18,7 +18,8 @@ use crate::active_state::{load_cfg, Cfg};
 use crate::config_validate::validate_name;
 use crate::ensure_states::refuse_partial_state_allow_seals;
 use crate::finish_write::{
-    fetch_remote, remote_authority, stored_path, stored_repository_path, verify_existing_worktree,
+    fetch_remote_honouring_caller_rewrite, remote_authority, stored_path, stored_repository_path,
+    verify_existing_worktree,
 };
 use crate::hold_write::{active_document, validate_global};
 
@@ -303,7 +304,7 @@ pub(crate) fn unpushed(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            fetch_remote(
+            fetch_remote_honouring_caller_rewrite(
                 &path,
                 &remote,
                 &landed_ref,

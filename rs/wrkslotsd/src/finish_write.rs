@@ -6,9 +6,9 @@
 //! worktree identity, branch, unfinished operations, ordinary
 //! history and index, cache policy, clean status, remote
 //! authority, fetch, containment, and landed ancestry), and the
-//! single `handoff-recorded` active-state event. The remote fetch
-//! updates the checkout's tracking refs in place to the advertised
-//! inventory rather than through an isolated repository, and
+//! single `handoff-recorded` active-state event. Its exact remote
+//! fetch updates the checkout's tracking refs in place to the
+//! advertised inventory rather than through an isolated repository, and
 //! slot-image records stay with the Python edition: their presence
 //! refuses here. Fixture registries only until the edition cutover
 //! (see `ensure_states::require_fixture`).
@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::active_state::{landed_ref_for_remote, load_cfg, slot_directory, Cfg};
 use crate::canonical::canonical_sha256;
-use crate::config_validate::{load_config, validate_name};
+use crate::config_validate::{load_config, normalize_repository_url, validate_name};
 use crate::ensure_states::{
     append_event, atomic_write_json, ensure_event_log, refuse_partial_state_allow_seals,
     require_fixture, utc_now,
@@ -425,9 +425,19 @@ fn git_run_paced_ssh(
     dev_null_dir: bool,
     ssh_command: Option<&str>,
 ) -> Result<GitOutput> {
+    git_run_paced_env(repo, args, dev_null_dir, ssh_command, None)
+}
+
+fn git_run_paced_env(
+    repo: &Path,
+    args: &[&str],
+    dev_null_dir: bool,
+    ssh_command: Option<&str>,
+    object_directory: Option<&Path>,
+) -> Result<GitOutput> {
     let deadline = Instant::now() + Duration::from_secs(CREDENTIAL_PACING_WAIT_SECONDS);
     loop {
-        let output = git_run_env(repo, args, dev_null_dir, ssh_command)?;
+        let output = git_run_env(repo, args, dev_null_dir, ssh_command, object_directory)?;
         if output.code == 0
             || !network_operation(args)
             || !credential_pacing_refused(&format!("{}\n{}", output.stderr, output.stdout))
@@ -447,7 +457,7 @@ fn git_run_paced_ssh(
 }
 
 fn git_run(repo: &Path, args: &[&str], dev_null_dir: bool) -> Result<GitOutput> {
-    git_run_env(repo, args, dev_null_dir, None)
+    git_run_env(repo, args, dev_null_dir, None, None)
 }
 
 fn git_run_env(
@@ -455,6 +465,7 @@ fn git_run_env(
     args: &[&str],
     dev_null_dir: bool,
     ssh_command: Option<&str>,
+    object_directory: Option<&Path>,
 ) -> Result<GitOutput> {
     let mut command = Command::new("git");
     if let Some(common) = filesystem_common(repo) {
@@ -487,6 +498,11 @@ fn git_run_env(
     if let Some(ssh) = ssh_command {
         command.env("GIT_SSH_COMMAND", ssh);
     }
+    // #1609: an isolated repository may write the checkout's own
+    // object store while reading none of the checkout's config.
+    if let Some(objects) = object_directory {
+        command.env("GIT_OBJECT_DIRECTORY", objects);
+    }
     if dev_null_dir {
         command.env("GIT_DIR", "/dev/null");
     }
@@ -505,25 +521,18 @@ pub(crate) fn git_with_ssh(
     args: &[&str],
     ssh_command: Option<&str>,
 ) -> Result<String> {
-    let output = git_run_paced_ssh(repo, args, false, ssh_command)?;
-    if output.code != 0 {
-        let detail = output.stderr.trim();
-        return Err(format!(
-            "Git refused in {}: git {}{}",
-            repo.display(),
-            args.join(" "),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
-        ));
-    }
-    Ok(output.stdout)
+    git_checked(
+        repo,
+        args,
+        git_run_paced_ssh(repo, args, false, ssh_command)?,
+    )
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = git_run_paced(repo, args, false)?;
+    git_checked(repo, args, git_run_paced(repo, args, false)?)
+}
+
+fn git_checked(repo: &Path, args: &[&str], output: GitOutput) -> Result<String> {
     if output.code != 0 {
         let detail = output.stderr.trim();
         return Err(format!(
@@ -1227,6 +1236,15 @@ pub(crate) fn remote_authority(checkout: &Path, remote: &str) -> Result<(String,
 }
 
 fn git_stdin(repo: &Path, args: &[&str], input: &str) -> Result<String> {
+    git_stdin_env(repo, args, input, None)
+}
+
+fn git_stdin_env(
+    repo: &Path,
+    args: &[&str],
+    input: &str,
+    object_directory: Option<&Path>,
+) -> Result<String> {
     use std::io::Write as _;
     let mut command = Command::new("git");
     command
@@ -1253,6 +1271,9 @@ fn git_stdin(repo: &Path, args: &[&str], input: &str) -> Result<String> {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
+    if let Some(objects) = object_directory {
+        command.env("GIT_OBJECT_DIRECTORY", objects);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -1350,11 +1371,535 @@ pub(crate) fn remote_refs_containing(
         .collect())
 }
 
+fn control_character(character: char) -> bool {
+    matches!(
+        character,
+        '\0'..='\x1f' | '\x7f'..='\u{9f}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Whether `url` is an SSH URL or the SCP-like host:path spelling.
+fn is_ssh_remote_url(url: &str) -> bool {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        return !rest.is_empty()
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "ssh" | "git+ssh" | "ssh+git"
+            );
+    }
+    if url.contains('\\') {
+        return false;
+    }
+    match url.split_once(':') {
+        Some((authority, path)) => {
+            !authority.is_empty() && !path.is_empty() && !authority.contains('/')
+        }
+        None => false,
+    }
+}
+
+/// `url` for stderr, with userinfo, query, and fragment redacted.
+fn redacted_remote_url(url: &str) -> String {
+    let cut = ['?', '#']
+        .iter()
+        .filter_map(|marker| url.find(*marker).map(|index| (index, *marker)))
+        .min();
+    let (url, suffix) = match cut {
+        Some((index, marker)) => (&url[..index], format!("{marker}<redacted>")),
+        None => (url, String::new()),
+    };
+    let redact_authority = |authority: &str| match authority.rsplit_once('@') {
+        Some((_, host)) => format!("<redacted>@{host}"),
+        None => authority.to_string(),
+    };
+    let shown = if let Some((scheme, rest)) = url.split_once("://") {
+        match rest.split_once('/') {
+            Some((authority, path)) => {
+                format!("{scheme}://{}/{path}", redact_authority(authority))
+            }
+            None => format!("{scheme}://{}", redact_authority(rest)),
+        }
+    } else {
+        match url.split_once(':') {
+            Some((authority, path)) if !authority.contains('/') => {
+                format!("{}:{path}", redact_authority(authority))
+            }
+            _ => url.to_string(),
+        }
+    };
+    format!("{shown}{suffix}")
+        .chars()
+        .map(|character| {
+            if control_character(character) {
+                format!("\\x{:02x}", character as u32)
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Why a caller rewrite may not be used, or None when it may (#1609).
+///
+/// Only an HTTPS spelling of the same normalized repository (#2728)
+/// passes. Userinfo, a query or fragment, spaces or controls, an
+/// alias or local path, and plain HTTP all fail closed, as do a
+/// non-443 port, a percent escape, and a dot segment, which a
+/// transport could read as another repository than the literal text.
+fn caller_rewrite_rejection(recorded_url: &str, expanded_url: &str) -> Option<&'static str> {
+    if expanded_url
+        .chars()
+        .any(|character| control_character(character) || character.is_whitespace())
+        || expanded_url.contains('\\')
+        || expanded_url.contains('%')
+    {
+        return Some("it holds a space, control character, backslash, or percent escape");
+    }
+    if expanded_url.contains('?') || expanded_url.contains('#') {
+        return Some("it holds a query or fragment");
+    }
+    let rest = match expanded_url.get(..8) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("https://") && expanded_url.len() > 8 => {
+            &expanded_url[8..]
+        }
+        _ => return Some("it is not an HTTPS URL"),
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => return Some("it names no plain repository path"),
+    };
+    if path.is_empty() || path.split('/').any(|part| matches!(part, "." | "..")) {
+        return Some("it names no plain repository path");
+    }
+    if authority.contains('@') {
+        return Some("it holds userinfo");
+    }
+    let bad_authority = match authority.split_once(':') {
+        Some((host, port)) => host.is_empty() || port.contains(':') || port != "443",
+        None => authority.is_empty(),
+    };
+    if bad_authority {
+        return Some("it names no host, or a port other than 443");
+    }
+    let normalized = normalize_repository_url(expanded_url);
+    let recorded = normalize_repository_url(recorded_url);
+    if !normalized.starts_with("repo://") || !recorded.starts_with("repo://") {
+        return Some("the recorded or rewritten URL is an alias or local path");
+    }
+    if normalized.ends_with('/') {
+        return Some("it names no repository");
+    }
+    if normalized != recorded {
+        return Some("it names a different repository");
+    }
+    None
+}
+
+/// Git's own expansion of `recorded_url` under the caller
+/// configuration, or None when Git fails, times out, or prints
+/// anything but one non-empty line. No network is touched.
+fn expand_caller_rewrite(checkout: &Path, recorded_url: &str) -> Option<String> {
+    use std::io::Read as _;
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(checkout)
+        .args(["ls-remote", "--get-url", "--", recorded_url])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (key, value) in std::env::vars() {
+        if !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG_") {
+            command.env(key, value);
+        }
+    }
+    command
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut child = command.spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    if !status?.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(bytes).ok()?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    match lines.as_slice() {
+        [line] if !line.is_empty() => Some((*line).to_string()),
+        _ => None,
+    }
+}
+
+/// The URL create and unpushed may probe for `recorded_url` (#1609).
+///
+/// Git expands an SSH or SCP authority under the caller configuration
+/// without network, so a global insteadOf rule and one carried in
+/// GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT are both seen. Other
+/// GIT_* variables are stripped. An accepted same-repository HTTPS
+/// URL is passed explicitly to the isolated listing and fetch, whose
+/// child still receives no caller Git config and reads no
+/// checkout-local config. Any other rewrite is named on stderr
+/// and ignored, leaving the recorded URL in use.
+pub(crate) fn caller_rewrite_transport_url(checkout: &Path, recorded_url: &str) -> String {
+    if !is_ssh_remote_url(recorded_url) {
+        return recorded_url.to_string();
+    }
+    let Some(expanded_url) = expand_caller_rewrite(checkout, recorded_url) else {
+        eprintln!(
+            "wrkslots: caller insteadOf rewrite ignored for {}: Git could not \
+             expand it under the caller configuration; probing the recorded \
+             URL (#1609)",
+            redacted_remote_url(recorded_url)
+        );
+        return recorded_url.to_string();
+    };
+    if expanded_url == recorded_url {
+        return recorded_url.to_string();
+    }
+    if let Some(rejection) = caller_rewrite_rejection(recorded_url, &expanded_url) {
+        eprintln!(
+            "wrkslots: caller insteadOf rewrite ignored: {} -> {} ({rejection}); \
+             probing the recorded URL (#1609)",
+            redacted_remote_url(recorded_url),
+            redacted_remote_url(&expanded_url)
+        );
+        return recorded_url.to_string();
+    }
+    eprintln!(
+        "wrkslots: caller insteadOf rewrite applied: {} -> {}; the recorded \
+         URL and digest are unchanged (#1609)",
+        redacted_remote_url(recorded_url),
+        redacted_remote_url(&expanded_url)
+    );
+    expanded_url
+}
+
+/// How one fetch may name its transport (#1609). Only create and
+/// unpushed opt in; every other caller keeps the exact recorded URL.
+enum CallerRewrite<'a> {
+    Exact,
+    Honour,
+    Applied(&'a str),
+}
+
+fn assert_recorded_remote_authority(checkout: &Path, remote: &str, url: &str) -> Result<()> {
+    if remote_authority(checkout, remote)?.1 != url {
+        return Err(format!(
+            "remote {remote:?} changed after authority was captured; preserve the checkout and restore its recorded remote"
+        ));
+    }
+    Ok(())
+}
+
+/// Fetch `remote` at its exact recorded URL into tracking refs.
 pub(crate) fn fetch_remote(
     checkout: &Path,
     remote: &str,
     landed_ref: &str,
     url: &str,
+    ssh_command: Option<&str>,
+) -> Result<()> {
+    fetch_remote_rewrite(
+        checkout,
+        remote,
+        landed_ref,
+        url,
+        CallerRewrite::Exact,
+        ssh_command,
+    )
+}
+
+/// Fetch `remote`, honouring one accepted caller rewrite (#1609).
+/// Unpushed is the caller; create resolves first, because only an
+/// applied rewrite routes its fetch through here.
+pub(crate) fn fetch_remote_honouring_caller_rewrite(
+    checkout: &Path,
+    remote: &str,
+    landed_ref: &str,
+    url: &str,
+    ssh_command: Option<&str>,
+) -> Result<()> {
+    fetch_remote_rewrite(
+        checkout,
+        remote,
+        landed_ref,
+        url,
+        CallerRewrite::Honour,
+        ssh_command,
+    )
+}
+
+/// Fetch `remote` through a rewrite already applied by
+/// [`caller_rewrite_transport_url`] (#1609). The URL is validated
+/// again here, so no caller can name another transport.
+pub(crate) fn fetch_remote_with_caller_rewrite(
+    checkout: &Path,
+    remote: &str,
+    landed_ref: &str,
+    url: &str,
+    transport_url: &str,
+    ssh_command: Option<&str>,
+) -> Result<()> {
+    fetch_remote_rewrite(
+        checkout,
+        remote,
+        landed_ref,
+        url,
+        CallerRewrite::Applied(transport_url),
+        ssh_command,
+    )
+}
+
+const FINISH_FETCH_SCRATCH: &str = "refs/wrkslotsd-finish-fetch/";
+
+/// Fetch depth meaning complete history, as in the Python edition:
+/// Git itself sends it for `--unshallow`. Any depth makes the fetch a
+/// deepening one, which Git never satisfies from objects already
+/// present locally, and a shallow remote answers it by naming its
+/// history boundaries in the fetching repository's shallow file.
+const GIT_COMPLETE_HISTORY_DEPTH: &str = "--depth=2147483647";
+
+/// Whether `checkout`'s object store may lack objects its commits
+/// reach (#1609), mirroring the Python `_is_promisor_object_store`.
+///
+/// A partial clone records its promisor remote in its configuration
+/// and keeps what that remote sent in packs marked by a `.promisor`
+/// file; either one counts, so a store holding promisor packs counts
+/// even when its configuration was edited afterwards.
+fn is_promisor_object_store(checkout: &Path, common: &Path) -> Result<bool> {
+    let pack = common.join("objects").join("pack");
+    if pack.is_dir() && !pack.is_symlink() {
+        let entries = std::fs::read_dir(&pack).map_err(|error| {
+            format!("cannot determine whether the repository is a partial clone: {error}")
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!("cannot determine whether the repository is a partial clone: {error}")
+            })?;
+            if entry.file_name().to_string_lossy().ends_with(".promisor") {
+                return Ok(true);
+            }
+        }
+    }
+    let result = git_run(
+        checkout,
+        &[
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ],
+        false,
+    )?;
+    if !matches!(result.code, 0 | 1) {
+        return Err(format!(
+            "cannot determine whether the repository is a partial clone: {}",
+            result.stderr.trim()
+        ));
+    }
+    for entry in result.stdout.split('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        let key = key.to_ascii_lowercase();
+        if key == "extensions.partialclone" && !value.is_empty() {
+            return Ok(true);
+        }
+        if key.ends_with(".promisor")
+            && matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "yes" | "on" | "1"
+            )
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Name each tip already present as a commit by a have-ref in the
+/// scratch repository (#1609), as the Python isolated fetch does, so
+/// Git negotiates from those commits instead of downloading the
+/// whole history. Sharing the object directory alone advertises
+/// nothing: an absent or non-commit tip is simply not named.
+fn seed_have_refs(
+    repo: &Path,
+    objects: &Path,
+    tips: std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let tips: std::collections::BTreeSet<String> =
+        tips.into_iter().filter(|tip| is_sha(tip)).collect();
+    if tips.is_empty() {
+        return Ok(());
+    }
+    let present = git_stdin_env(
+        repo,
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        &tips
+            .iter()
+            .map(|tip| format!("{tip}\n"))
+            .collect::<String>(),
+        Some(objects),
+    )?;
+    let mut commits: Vec<String> = Vec::new();
+    for line in present.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() == 2 && fields[1] == "commit" && tips.contains(fields[0]) {
+            commits.push(fields[0].to_string());
+        }
+    }
+    if !commits.is_empty() {
+        git_stdin_env(
+            repo,
+            &["update-ref", "--stdin"],
+            &commits
+                .iter()
+                .enumerate()
+                .map(|(index, tip)| format!("update refs/wrkslots-have/{index} {tip}\n"))
+                .collect::<String>(),
+            Some(objects),
+        )?;
+    }
+    Ok(())
+}
+
+/// Fetch one accepted rewrite through a scratch bare repository
+/// (#1609), returning its scratch-namespace inventory.
+///
+/// Nulling the global and system config does not isolate a fetch run
+/// in the checkout: its own `.git/config`, `config.worktree`, and
+/// includes still apply, so a local insteadOf rule could redirect
+/// the accepted HTTPS URL a second time, and no `-c` wildcard
+/// disables `url.*.insteadOf`. The scratch repository has no such
+/// config and no template, and the child receives no caller Git
+/// config. Its object directory is the checkout's, as in the Python
+/// edition, so the caller can adopt the verified heads without a
+/// second transport. Its fetched refs are only the scratch
+/// namespace, and it is removed whether the fetch succeeds or not.
+/// Credential pacing and the per-remote SSH command keep the shared
+/// runner.
+///
+/// The existing tracking tips and each advertised tip already
+/// present are first named by have-refs (see [`seed_have_refs`]), so
+/// a moved head negotiates from them instead of downloading the
+/// whole history on every create or unpushed. A shallow or
+/// promisor/partial store is not seeded: haves would claim the
+/// ancestry, trees, or blobs it lacks, and the remote may answer
+/// deltas against missing bases. The Python containment proof
+/// fetches such a store commits only, but this fetch adopts tracking
+/// refs that create then checks out, so it retains the unseeded fetch
+/// and the trees arrive with the heads. Either way the fetch asks
+/// for complete history and refuses a shallow remote, as in the
+/// Python edition, rather than adopting heads whose older history
+/// that remote may not hold.
+fn fetch_rewritten_scratch_inventory(
+    checkout: &Path,
+    remote: &str,
+    transport_url: &str,
+    advertised: &BTreeMap<String, String>,
+    ssh_command: Option<&str>,
+) -> Result<BTreeMap<String, String>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let common = common_directory(checkout)?;
+    let objects = common.join("objects");
+    let shallow = common.join("shallow");
+    let incomplete =
+        shallow.exists() || shallow.is_symlink() || is_promisor_object_store(checkout, &common)?;
+    let tips: std::collections::BTreeSet<String> = if incomplete {
+        std::collections::BTreeSet::new()
+    } else {
+        advertised
+            .values()
+            .cloned()
+            .chain(ref_inventory(checkout, &format!("refs/remotes/{remote}/"))?.into_values())
+            .collect()
+    };
+    let temporary = std::env::temp_dir();
+    std::fs::create_dir_all(&temporary)
+        .map_err(|error| format!("cannot create rewritten fetch scratch: {error}"))?;
+    let scratch = loop {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = temporary.join(format!(
+            "wrkslotsd-rewritten-fetch-{}-{sequence}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("cannot create rewritten fetch scratch: {error}"));
+            }
+        }
+    };
+    let result = (|| -> Result<BTreeMap<String, String>> {
+        git(
+            &scratch,
+            &["init", "--bare", "--template=", "--", "repo.git"],
+        )?;
+        let repo = scratch.join("repo.git");
+        seed_have_refs(&repo, &objects, tips)?;
+        let refspec = format!("+refs/heads/*:{FINISH_FETCH_SCRATCH}*");
+        let args = [
+            "fetch",
+            GIT_COMPLETE_HISTORY_DEPTH,
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--force",
+            "--no-recurse-submodules",
+            transport_url,
+            &refspec,
+        ];
+        git_checked(
+            &repo,
+            &args,
+            git_run_paced_env(&repo, &args, false, ssh_command, Some(&objects))?,
+        )?;
+        let fetched_shallow = repo.join("shallow");
+        if fetched_shallow.exists() || fetched_shallow.is_symlink() {
+            return Err(format!(
+                "the remote is a shallow repository: it reported history \
+                 boundaries below the {} ref(s) fetched, so it may lack \
+                 commits those refs descend from and cannot show that it \
+                 holds one. No tracking ref was adopted. remedy: give that \
+                 remote complete history, for example with git fetch \
+                 --unshallow there, then rerun (#1609)",
+                advertised.len()
+            ));
+        }
+        ref_inventory(&repo, FINISH_FETCH_SCRATCH)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+fn fetch_remote_rewrite(
+    checkout: &Path,
+    remote: &str,
+    landed_ref: &str,
+    url: &str,
+    rewrite: CallerRewrite<'_>,
     ssh_command: Option<&str>,
 ) -> Result<()> {
     let prefix = format!("refs/remotes/{remote}/");
@@ -1368,9 +1913,38 @@ pub(crate) fn fetch_remote(
                 .to_string(),
         );
     }
+    // #1609: an opted-in caller may name one accepted HTTPS spelling
+    // of the recorded authority; the authority itself never changes.
+    // It is rechecked before the rewrite is resolved or used, and
+    // again after the fetch, before any fetched ref is adopted.
+    let transport_url = match rewrite {
+        CallerRewrite::Exact => url.to_string(),
+        CallerRewrite::Honour => {
+            assert_recorded_remote_authority(checkout, remote, url)?;
+            caller_rewrite_transport_url(checkout, url)
+        }
+        CallerRewrite::Applied(transport_url) => {
+            assert_recorded_remote_authority(checkout, remote, url)?;
+            transport_url.to_string()
+        }
+    };
+    if transport_url != url {
+        if let Some(rejection) = caller_rewrite_rejection(url, &transport_url) {
+            return Err(format!(
+                "caller insteadOf rewrite refused: {} -> {} ({rejection}) (#1609)",
+                redacted_remote_url(url),
+                redacted_remote_url(&transport_url)
+            ));
+        }
+        if !is_ssh_remote_url(url) {
+            return Err(
+                "caller insteadOf rewrite refused: the recorded URL is not SSH (#1609)".to_string(),
+            );
+        }
+    }
     let listed = git_run_paced_ssh(
         checkout,
-        &["ls-remote", "--refs", "--heads", "--", url],
+        &["ls-remote", "--refs", "--heads", "--", &transport_url],
         true,
         ssh_command,
     )?;
@@ -1378,7 +1952,7 @@ pub(crate) fn fetch_remote(
         return Err(format!(
             "Git refused in {}: git ls-remote --refs --heads -- {}: {}",
             checkout.display(),
-            url,
+            transport_url,
             listed.stderr.trim()
         ));
     }
@@ -1436,10 +2010,18 @@ pub(crate) fn fetch_remote(
                         "--no-auto-maintenance",
                         "--force",
                         "--no-recurse-submodules",
-                        url,
+                        &transport_url,
                         "+refs/heads/*:refs/wrkslotsd-foreign-fetch/*",
                     ])
-                    .env_clear()
+                    .env_clear();
+                // #1609: proxy and other non-Git variables reach this
+                // fetch too; caller Git config does not.
+                for (key, value) in std::env::vars() {
+                    if !key.starts_with("GIT_") {
+                        command.env(key, value);
+                    }
+                }
+                command
                     .env("LC_ALL", "C")
                     .env("GIT_CONFIG_NOSYSTEM", "1")
                     .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1488,6 +2070,11 @@ pub(crate) fn fetch_remote(
         })();
         let _ = std::fs::remove_dir_all(&scratch);
         result?;
+        if transport_url != url {
+            // A rewrite is transport only. The recorded authority
+            // must still hold before any fetched ref is adopted.
+            assert_recorded_remote_authority(checkout, remote, url)?;
+        }
         FETCHED_TRACKING.with(|inventories| {
             inventories.borrow_mut().insert(
                 (
@@ -1501,33 +2088,47 @@ pub(crate) fn fetch_remote(
     }
     // Fetch into a scratch namespace first: a failed or raced fetch
     // must not move the checkout's tracking refs. They change only in
-    // one verified update-ref transaction against the old values.
-    const SCRATCH: &str = "refs/wrkslotsd-finish-fetch/";
-    let scratch_inventory = |checkout: &Path| ref_inventory(checkout, SCRATCH);
+    // one verified update-ref transaction against the old values. An
+    // accepted rewrite fetches that namespace in a scratch bare
+    // repository instead, so checkout-local config cannot redirect
+    // it a second time (#1609); an exact fetch keeps the checkout.
+    let scratch_inventory = |checkout: &Path| ref_inventory(checkout, FINISH_FETCH_SCRATCH);
     if !advertised.is_empty() {
         let fetched = (|| -> Result<()> {
-            git_with_ssh(
-                checkout,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--no-auto-maintenance",
-                    "--force",
-                    "--no-recurse-submodules",
-                    url,
-                    &format!("+refs/heads/*:{SCRATCH}*"),
-                ],
-                ssh_command,
-            )?;
-            let transferred = scratch_inventory(checkout)?;
+            let transferred = if transport_url != url {
+                fetch_rewritten_scratch_inventory(
+                    checkout,
+                    remote,
+                    &transport_url,
+                    &advertised,
+                    ssh_command,
+                )?
+            } else {
+                git_with_ssh(
+                    checkout,
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--no-auto-maintenance",
+                        "--force",
+                        "--no-recurse-submodules",
+                        &transport_url,
+                        &format!("+refs/heads/*:{FINISH_FETCH_SCRATCH}*"),
+                    ],
+                    ssh_command,
+                )?;
+                scratch_inventory(checkout)?
+            };
             let transferred_expected: BTreeMap<String, String> = transferred
                 .iter()
                 .map(|(reference, head)| {
                     (
                         format!(
                             "{prefix}{}",
-                            reference.strip_prefix(SCRATCH).unwrap_or(reference)
+                            reference
+                                .strip_prefix(FINISH_FETCH_SCRATCH)
+                                .unwrap_or(reference)
                         ),
                         head.clone(),
                     )
@@ -1542,6 +2143,16 @@ pub(crate) fn fetch_remote(
             Ok(())
         })();
         if let Err(error) = fetched {
+            for reference in scratch_inventory(checkout).unwrap_or_default().keys() {
+                let _ = git(checkout, &["update-ref", "-d", reference]);
+            }
+            return Err(error);
+        }
+    }
+    if transport_url != url {
+        // A rewrite is transport only. The recorded authority
+        // must still hold before any fetched ref is adopted.
+        if let Err(error) = assert_recorded_remote_authority(checkout, remote, url) {
             for reference in scratch_inventory(checkout).unwrap_or_default().keys() {
                 let _ = git(checkout, &["update-ref", "-d", reference]);
             }
@@ -3649,4 +4260,665 @@ pub(crate) fn finish_slot(
             "discard_bundles": bundle_paths,
         },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECORDED: &str = "git@authority.invalid:org/repository.git";
+    const REWRITTEN: &str = "https://authority.invalid/org/repository.git";
+
+    #[test]
+    fn caller_rewrite_validation_fails_closed_1609() {
+        // #1609: accepted spellings and every unsafe class, without
+        // network; the same table the other edition is held to.
+        for (recorded, target) in [
+            (RECORDED, REWRITTEN),
+            (RECORDED, "https://AUTHORITY.INVALID/org/repository.git"),
+            (
+                "ssh://git@authority.invalid/org/repository.git",
+                "https://authority.invalid:443/org/repository/",
+            ),
+            (
+                "git+ssh://git@authority.invalid/org/repository.git",
+                REWRITTEN,
+            ),
+            (
+                "ssh://git@ssh.github.com:443/org/repository.git",
+                "https://github.com/org/repository.git",
+            ),
+        ] {
+            assert_eq!(caller_rewrite_rejection(recorded, target), None, "{target}");
+        }
+        for target in [
+            "https://authority.invalid/other/repository.git",
+            "https://other.invalid/org/repository.git",
+            "https://authority.invalid/Org/repository.git",
+            "http://authority.invalid/org/repository.git",
+            "file:///tmp/remote.git",
+            "/tmp/remote.git",
+            "https://alias/org/repository.git",
+            "https://user:secret@authority.invalid/org/repository.git",
+            "https://authority.invalid/org/repository.git?token=secret",
+            "https://authority.invalid/org/repository.git#fragment",
+            "https://authority.invalid/org/repository .git",
+            "https://authority.invalid/org/\x1brepository.git",
+            "https://authority.invalid/org\\repository.git",
+            "https://authority.invalid/org/%2e%2e/repository.git",
+            "https://authority.invalid/org/../org/repository.git",
+            "https://authority.invalid:22/org/repository.git",
+            "https://authority.invalid:8443/org/repository.git",
+            "https://authority.invalid:/org/repository.git",
+            "https://authority.invalid",
+            "https:///org/repository.git",
+            "ssh://git@authority.invalid/org/repository.git",
+        ] {
+            assert!(
+                caller_rewrite_rejection(RECORDED, target).is_some(),
+                "{target:?}"
+            );
+        }
+        assert!(caller_rewrite_rejection(
+            "git@alias:org/repository.git",
+            "https://alias.invalid/org/repository.git"
+        )
+        .is_some());
+        assert!(caller_rewrite_rejection(
+            "ssh://git@authority.invalid:2222/org/repository.git",
+            REWRITTEN
+        )
+        .is_some());
+
+        for url in [
+            RECORDED,
+            "alias:org/repository.git",
+            "ssh://git@authority.invalid/org/repository.git",
+            "ssh+git://git@authority.invalid/org/repository.git",
+        ] {
+            assert!(is_ssh_remote_url(url), "{url}");
+        }
+        for url in [
+            REWRITTEN,
+            "git://authority.invalid/org/repository.git",
+            "file:///tmp/remote.git",
+            "/tmp/remote:remote.git",
+            "./remote:remote.git",
+            "remote.git",
+            "C:\\remote.git",
+            "",
+        ] {
+            assert!(!is_ssh_remote_url(url), "{url}");
+        }
+
+        assert_eq!(
+            redacted_remote_url(
+                "https://user:SECRET@authority.invalid/org/repository.git?token=Q#F"
+            ),
+            "https://<redacted>@authority.invalid/org/repository.git?<redacted>"
+        );
+        let shown = redacted_remote_url("https://authority.invalid/org/\x1brepository.git");
+        assert!(
+            !shown.contains('\x1b') && shown.contains("\\x1b"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn applied_rewrite_fetch_refuses_another_transport_1609() {
+        // The applied-rewrite entry validates again, before any
+        // listing: neither another repository nor a respelling of a
+        // non-SSH authority can be named through it.
+        let checkout =
+            std::env::temp_dir().join(format!("wrkslotsd-1609-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&checkout);
+        std::fs::create_dir_all(&checkout).expect("checkout");
+        git(&checkout, &["init", "-q", "-b", "main"]).expect("init");
+        git(&checkout, &["remote", "add", "origin", RECORDED]).expect("origin");
+        let refused = fetch_remote_with_caller_rewrite(
+            &checkout,
+            "origin",
+            "refs/remotes/origin/main",
+            RECORDED,
+            "https://authority.invalid/other/repository.git",
+            None,
+        )
+        .expect_err("another repository is refused");
+        assert!(refused.contains("different repository"), "{refused}");
+        git(&checkout, &["remote", "set-url", "origin", REWRITTEN]).expect("https origin");
+        let refused = fetch_remote_with_caller_rewrite(
+            &checkout,
+            "origin",
+            "refs/remotes/origin/main",
+            REWRITTEN,
+            "https://authority.invalid/org/repository",
+            None,
+        )
+        .expect_err("a non-SSH authority is refused");
+        assert!(refused.contains("not SSH"), "{refused}");
+        let _ = std::fs::remove_dir_all(&checkout);
+    }
+
+    #[test]
+    fn rewritten_fetch_ignores_a_local_second_hop_1609() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // #1609: authority capture and the caller resolver each apply
+        // insteadOf only once, so a global SSH-to-HTTPS rule is
+        // accepted even when the checkout's own config maps that
+        // HTTPS spelling on to another repository. The fetch must
+        // not contact that local second hop. The accepted URL is
+        // served by a real Git remote helper over a local bare
+        // repository; the second hop names a different one, whose
+        // inventory a checkout-local fetch would refuse. The checkout
+        // already tracks the older head, so the scratch fetch must
+        // also offer it as a have instead of downloading the whole
+        // history again. The fetch runs in a child test process,
+        // because its HOME and PATH must not be changed for tests
+        // running beside this one.
+        if let Some(base) = std::env::var_os("WRKSLOTS_1609_SECOND_HOP") {
+            fetch_remote_honouring_caller_rewrite(
+                &PathBuf::from(base).join("checkout"),
+                "origin",
+                "refs/remotes/origin/main",
+                RECORDED,
+                None,
+            )
+            .expect("rewritten fetch");
+            return;
+        }
+
+        fn seed(base: &Path, name: &str, text: &str) -> PathBuf {
+            let path = base.join(name);
+            std::fs::create_dir_all(&path).expect("seed");
+            git(&path, &["init", "-q", "-b", "main"]).expect("init seed");
+            git(&path, &["config", "user.name", "Wrkslots Test"]).expect("name");
+            git(&path, &["config", "user.email", "wrkslots@example.invalid"]).expect("email");
+            std::fs::write(path.join("file.txt"), text).expect("file");
+            git(&path, &["add", "file.txt"]).expect("add");
+            git(&path, &["commit", "-q", "-m", name]).expect("commit");
+            path
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("wrkslotsd-1609-second-hop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let good_seed = seed(&base, "good-seed", "one\n");
+        git(&good_seed, &["branch", "side"]).expect("side branch");
+        let side_tip = git(&good_seed, &["rev-parse", "side"])
+            .expect("side tip")
+            .trim()
+            .to_string();
+        std::fs::write(good_seed.join("file.txt"), "two\n").expect("second file");
+        git(&good_seed, &["commit", "-q", "-a", "-m", "two"]).expect("second commit");
+        let good_tip = git(&good_seed, &["rev-parse", "HEAD"])
+            .expect("good tip")
+            .trim()
+            .to_string();
+        let good = base.join("good.git");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--",
+                &good_seed.to_string_lossy(),
+                &good.to_string_lossy(),
+            ],
+        )
+        .expect("good remote");
+        let evil_seed = seed(&base, "evil-seed", "evil\n");
+        let evil_root = base.join("evil");
+        let evil = evil_root.join("org/repository.git");
+        std::fs::create_dir_all(evil.parent().expect("evil parent")).expect("evil parent");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--",
+                &evil_seed.to_string_lossy(),
+                &evil.to_string_lossy(),
+            ],
+        )
+        .expect("evil remote");
+
+        let checkout = base.join("checkout");
+        std::fs::create_dir_all(&checkout).expect("checkout");
+        git(&checkout, &["init", "-q", "-b", "main"]).expect("init checkout");
+        git(&checkout, &["remote", "add", "origin", RECORDED]).expect("origin");
+        git(
+            &checkout,
+            &[
+                "config",
+                &format!("url.{}/.insteadOf", evil_root.display()),
+                "https://authority.invalid/",
+            ],
+        )
+        .expect("local second hop");
+        // The checkout holds every commit but the moved main head,
+        // tracking both branches at the older tip.
+        git(
+            &checkout,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                &good.to_string_lossy(),
+                "+refs/heads/side:refs/remotes/origin/main",
+                "+refs/heads/side:refs/remotes/origin/side",
+            ],
+        )
+        .expect("preload checkout");
+        // The case is reachable only if the local rule is live and
+        // the recorded authority is still the SSH spelling.
+        assert_eq!(
+            git(&checkout, &["ls-remote", "--get-url", "--", REWRITTEN])
+                .expect("local expansion")
+                .trim(),
+            evil.display().to_string()
+        );
+        assert_eq!(
+            remote_authority(&checkout, "origin").expect("authority").1,
+            RECORDED
+        );
+        let home = base.join("caller-home");
+        std::fs::create_dir_all(&home).expect("caller home");
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[url \"https://authority.invalid/\"]\n\tinsteadOf = git@authority.invalid:\n",
+        )
+        .expect("caller config");
+
+        let path = std::env::var_os("PATH").expect("PATH");
+        let real_git = std::env::split_paths(&path)
+            .map(|directory| directory.join("git"))
+            .find(|candidate| {
+                std::fs::metadata(candidate)
+                    .map(|metadata| {
+                        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                    })
+                    .unwrap_or(false)
+            })
+            .expect("git on PATH");
+        let exec_path = Command::new(&real_git)
+            .arg("--exec-path")
+            .output()
+            .expect("git exec path");
+        assert!(exec_path.status.success());
+        let upload_pack = PathBuf::from(
+            String::from_utf8(exec_path.stdout)
+                .expect("exec path")
+                .trim(),
+        )
+        .join("git-upload-pack");
+        let tools = base.join("tools");
+        std::fs::create_dir_all(&tools).expect("tools");
+        let script = |name: &str, text: &str| {
+            let path = tools.join(name);
+            std::fs::write(&path, text).expect("script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable script");
+        };
+        script(
+            "git",
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+             case \"$arg\" in\n\
+             fetch|ls-remote) GIT_EXEC_PATH=$WRKSLOTS_1609_TOOLS; export GIT_EXEC_PATH ;;\n\
+             esac\n\
+             done\n\
+             exec \"$WRKSLOTS_1609_REAL_GIT\" \"$@\"\n",
+        );
+        script(
+            "git-remote-https",
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$2\" >> \"$WRKSLOTS_1609_HELPER_LOG\"\n\
+             IFS= read -r line\n\
+             [ \"$line\" = capabilities ] || exit 1\n\
+             printf 'connect\\n\\n'\n\
+             IFS= read -r line\n\
+             [ \"$line\" = 'connect git-upload-pack' ] || exit 1\n\
+             printf '\\n'\n\
+             unset GIT_OBJECT_DIRECTORY\n\
+             tee -a \"$WRKSLOTS_1609_PACKET_LOG\" | \
+             exec \"$WRKSLOTS_1609_UPLOAD_PACK\" \"$WRKSLOTS_1609_REMOTE\"\n",
+        );
+        let helper_log = base.join("helper-calls.txt");
+        let packet_log = base.join("packets.txt");
+        let mut child = Command::new(std::env::current_exe().expect("test binary"));
+        child
+            .args([
+                "--exact",
+                "finish_write::tests::rewritten_fetch_ignores_a_local_second_hop_1609",
+                "--nocapture",
+            ])
+            .env("WRKSLOTS_1609_SECOND_HOP", &base)
+            .env("WRKSLOTS_1609_TOOLS", &tools)
+            .env("WRKSLOTS_1609_REAL_GIT", &real_git)
+            .env("WRKSLOTS_1609_UPLOAD_PACK", &upload_pack)
+            .env("WRKSLOTS_1609_REMOTE", &good)
+            .env("WRKSLOTS_1609_HELPER_LOG", &helper_log)
+            .env("WRKSLOTS_1609_PACKET_LOG", &packet_log)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(tools.clone()).chain(std::env::split_paths(&path)),
+                )
+                .expect("child PATH"),
+            );
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                child.env_remove(&key);
+            }
+        }
+        // The caller config under test is the global one above.
+        child.env("GIT_CONFIG_NOSYSTEM", "1");
+        let output = child.output().expect("child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        assert!(
+            stderr.contains("caller insteadOf rewrite applied"),
+            "{stdout}\n{stderr}"
+        );
+
+        // The listing and the fetch both contacted the accepted URL,
+        // and its heads and objects were adopted.
+        assert_eq!(
+            std::fs::read_to_string(&helper_log).expect("helper log"),
+            format!("{REWRITTEN}\n{REWRITTEN}\n")
+        );
+        // Sharing the object directory alone negotiates nothing:
+        // the packets the client sent must offer the tracked older
+        // tip as a have, so only the moved head travels.
+        let packets = std::fs::read(&packet_log).expect("packet log");
+        let have = format!("have {side_tip}");
+        assert!(
+            packets
+                .windows(have.len())
+                .any(|window| window == have.as_bytes()),
+            "no have for the tracked tip in {}",
+            String::from_utf8_lossy(&packets)
+        );
+        assert_eq!(
+            git(&checkout, &["rev-parse", "refs/remotes/origin/main"])
+                .expect("tracking main")
+                .trim(),
+            good_tip
+        );
+        assert_eq!(
+            git(&checkout, &["rev-parse", "refs/remotes/origin/side"])
+                .expect("tracking side")
+                .trim(),
+            side_tip
+        );
+        git(
+            &checkout,
+            &["cat-file", "-e", &format!("{good_tip}^{{commit}}")],
+        )
+        .expect("fetched object");
+        assert_eq!(
+            git(&checkout, &["for-each-ref", "refs/wrkslotsd-finish-fetch/"])
+                .expect("scratch refs"),
+            ""
+        );
+        assert_eq!(
+            remote_authority(&checkout, "origin").expect("authority").1,
+            RECORDED
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn promisor_object_store_detection_1609() {
+        // #1609: either record of a partial clone counts, as in the
+        // Python edition; an explicit false or empty one does not.
+        let base =
+            std::env::temp_dir().join(format!("wrkslotsd-1609-promisor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        git(&base, &["init", "-q", "-b", "main"]).expect("init");
+        let common = common_directory(&base).expect("common");
+        let promisor = || is_promisor_object_store(&base, &common).expect("promisor");
+        assert!(!promisor());
+        git(&base, &["config", "remote.origin.promisor", "false"]).expect("false");
+        git(&base, &["config", "extensions.partialclone", ""]).expect("empty");
+        assert!(!promisor());
+        git(&base, &["config", "remote.origin.promisor", "yes"]).expect("yes");
+        assert!(promisor());
+        git(&base, &["config", "remote.origin.promisor", "false"]).expect("false again");
+        git(&base, &["config", "extensions.partialclone", "origin"]).expect("extension");
+        assert!(promisor());
+        git(&base, &["config", "extensions.partialclone", ""]).expect("empty again");
+        assert!(!promisor());
+        std::fs::write(common.join("objects/pack/kept.promisor"), "").expect("pack marker");
+        assert!(promisor());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rewritten_fetch_negotiates_and_keeps_incomplete_stores_unseeded_1609() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // #1609: a moved head must travel alone when the store is
+        // complete, offered both the tracked older tip and an
+        // advertised tip no tracking ref names. A shallow or
+        // promisor store claims neither, so its heads and trees
+        // arrive unseeded, and a shallow remote is refused. The
+        // transport is a real upload-pack behind the SSH command,
+        // recording the packets sent and every byte received.
+        fn rev(path: &Path, spec: &str) -> String {
+            git(path, &["rev-parse", spec])
+                .expect("rev-parse")
+                .trim()
+                .to_string()
+        }
+        fn holds(path: &Path, spec: &str) -> bool {
+            Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(["cat-file", "-e", spec])
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("cat-file")
+                .success()
+        }
+        fn contains(bytes: &[u8], needle: &str) -> bool {
+            bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        }
+        fn transport(base: &Path, name: &str, remote: &Path) -> (String, PathBuf, PathBuf) {
+            let packets = base.join(format!("{name}-packets"));
+            let received = base.join(format!("{name}-received"));
+            let script = base.join(format!("{name}-ssh"));
+            for path in [&packets, &received, &script, remote] {
+                assert!(!path.display().to_string().contains('\''));
+            }
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_DIR\n\
+                     tee -a '{}' | git upload-pack '{}' | tee -a '{}'\n",
+                    packets.display(),
+                    remote.display(),
+                    received.display()
+                ),
+            )
+            .expect("transport script");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("executable transport");
+            (format!("'{}'", script.display()), packets, received)
+        }
+        fn clone_at(base: &Path, url: &str, name: &str, extra: &[&str]) -> PathBuf {
+            let path = base.join(name);
+            let mut args: Vec<String> = vec!["clone".to_string(), "-q".to_string()];
+            args.extend(extra.iter().map(|arg| arg.to_string()));
+            args.push(url.to_string());
+            args.push(path.to_string_lossy().into_owned());
+            git(base, &args.iter().map(String::as_str).collect::<Vec<_>>()).expect("clone");
+            path
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("wrkslotsd-1609-haves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let seed = base.join("seed");
+        std::fs::create_dir_all(&seed).expect("seed");
+        git(&seed, &["init", "-q", "-b", "main"]).expect("init seed");
+        git(&seed, &["config", "user.name", "Wrkslots Test"]).expect("name");
+        git(&seed, &["config", "user.email", "wrkslots@example.invalid"]).expect("email");
+        // Incompressible enough that the whole history is far larger
+        // than the one small commit that later moves main.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for index in 0..5 {
+            let mut text = String::new();
+            for _ in 0..8000 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                text.push_str(&format!("{state:016x}\n"));
+            }
+            std::fs::write(seed.join("file.txt"), text).expect("file");
+            git(&seed, &["add", "file.txt"]).expect("add");
+            git(&seed, &["commit", "-q", "-m", &format!("c{index}")]).expect("commit");
+        }
+        let old_main = rev(&seed, "HEAD");
+        git(&seed, &["checkout", "-q", "-b", "known", "HEAD~2"]).expect("known branch");
+        std::fs::write(seed.join("known.txt"), "known\n").expect("known file");
+        git(&seed, &["add", "known.txt"]).expect("add known");
+        git(&seed, &["commit", "-q", "-m", "known"]).expect("known commit");
+        let known_tip = rev(&seed, "HEAD");
+        git(&seed, &["checkout", "-q", "main"]).expect("main again");
+        let remote = base.join("remote.git");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--",
+                &seed.to_string_lossy(),
+                &remote.to_string_lossy(),
+            ],
+        )
+        .expect("remote");
+        git(&remote, &["config", "uploadpack.allowFilter", "true"]).expect("allow filter");
+        let url = format!("file://{}", remote.display());
+        let normal = clone_at(&base, &url, "normal", &[]);
+        // Known stays in the store, named by no tracking ref: only
+        // the advertised inventory can offer it.
+        git(&normal, &["update-ref", "-d", "refs/remotes/origin/known"])
+            .expect("drop known tracking");
+        let shallow_source = clone_at(&base, &url, "shallow-source", &["--depth=2"]);
+        assert!(shallow_source.join(".git/shallow").exists());
+        let partial = clone_at(&base, &url, "partial", &["--filter=tree:0"]);
+        assert!(
+            is_promisor_object_store(&partial, &common_directory(&partial).expect("common"))
+                .expect("promisor")
+        );
+        assert!(!holds(&partial, &format!("{known_tip}^{{tree}}")));
+        let shallow_victim = clone_at(&base, &url, "shallow-victim", &[]);
+
+        std::fs::write(seed.join("new.txt"), "new\n").expect("new file");
+        git(&seed, &["add", "new.txt"]).expect("add new");
+        git(&seed, &["commit", "-q", "-m", "moved"]).expect("moved commit");
+        let new_main = rev(&seed, "HEAD");
+        git(&seed, &["push", "-q", &remote.to_string_lossy(), "main"]).expect("push moved");
+        let advertised: BTreeMap<String, String> = [
+            ("refs/heads/known".to_string(), known_tip.clone()),
+            ("refs/heads/main".to_string(), new_main.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let expected: BTreeMap<String, String> = [
+            (format!("{FINISH_FETCH_SCRATCH}known"), known_tip.clone()),
+            (format!("{FINISH_FETCH_SCRATCH}main"), new_main.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let fetch = |checkout: &Path, ssh: &str| {
+            fetch_rewritten_scratch_inventory(
+                checkout,
+                "origin",
+                "ssh://authority.invalid/org/repository.git",
+                &advertised,
+                Some(ssh),
+            )
+        };
+
+        let (ssh, packets, received) = transport(&base, "normal", &remote);
+        assert_eq!(fetch(&normal, &ssh).expect("normal fetch"), expected);
+        let packets = std::fs::read(&packets).expect("normal packets");
+        for tip in [&old_main, &known_tip] {
+            assert!(
+                contains(&packets, &format!("have {tip}")),
+                "no have for {tip} in {}",
+                String::from_utf8_lossy(&packets)
+            );
+        }
+        let received = std::fs::read(&received).expect("normal received");
+        assert!(
+            received.len() < 60_000,
+            "a moved head received {} bytes, not the incremental pack",
+            received.len()
+        );
+        assert_eq!(
+            git(&normal, &["for-each-ref", "refs/wrkslots-have/"]).expect("have refs"),
+            ""
+        );
+
+        for (name, checkout) in [("partial", &partial), ("shallow-source", &shallow_source)] {
+            let (ssh, packets, _received) = transport(&base, name, &remote);
+            assert_eq!(fetch(checkout, &ssh).expect("unseeded fetch"), expected);
+            let packets = std::fs::read(&packets).expect("unseeded packets");
+            assert!(
+                !contains(&packets, "have "),
+                "{name} offered a have its store cannot back: {}",
+                String::from_utf8_lossy(&packets)
+            );
+            // No lazy fetch may heal these: the trees create checks
+            // out arrived with the heads.
+            assert!(holds(checkout, &format!("{new_main}^{{tree}}")), "{name}");
+            assert!(holds(checkout, &format!("{known_tip}^{{tree}}")), "{name}");
+        }
+
+        let shallow_remote = base.join("shallow.git");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--depth=2",
+                &url,
+                &shallow_remote.to_string_lossy(),
+            ],
+        )
+        .expect("shallow remote");
+        let (ssh, _packets, _received) = transport(&base, "shallow-remote", &shallow_remote);
+        let refused = fetch(&shallow_victim, &ssh).expect_err("shallow remote refused");
+        assert!(
+            refused.contains("the remote is a shallow repository")
+                && refused.contains("No tracking ref was adopted"),
+            "{refused}"
+        );
+        assert_eq!(rev(&shallow_victim, "refs/remotes/origin/main"), old_main);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
