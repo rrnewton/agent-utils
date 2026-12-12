@@ -8593,7 +8593,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Wait for an agent's lifecycle lock at `rank` (#2834
     /// agentctl-delivery-lag): while this manager waits registered, lower
-    /// ranked Rust waiters stop competing for the lock. Every managed send
+    /// ranked Rust waiters on the same lock files stop competing for the lock
+    /// before the deference cap; a stale layout-1 waiter can still be passed
+    /// during a layout migration, before it registers on the layout-2 gates.
+    /// Every managed send
     /// holds the lock from enqueue until its delivery is confirmed, and
     /// without a rank a chat bridge's request for a busy coordinator could
     /// lose the race to fifteen agent messages in a row (#556
@@ -8601,12 +8604,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     ///
     /// The rank belongs to the operation, not to the process. Urgent covers
     /// the chat bridge, a chat repoint, an interactive `send --urgent`, and a
-    /// headless send whose urgent flag is set; the last two raise their own
-    /// rank for the send, so no caller sets it here for them. Watcher covers
-    /// only the watch-agents urgent notices (`notify_urgent` and
+    /// headless send whose urgent flag is set — including the handoff request
+    /// of `turnover --interrupt`, which sets that flag for the request; the
+    /// urgent sends raise their own rank for the send, so no caller sets it
+    /// here for them, and the rise ends with the send. Watcher covers only the
+    /// watch-agents urgent notices (`notify_urgent` and
     /// `notify_urgent_expiring`): child-done, batch, and status notices,
-    /// watcher drains, compact, restore, drains, and lifecycle work keep the
-    /// ordinary default. A console line takes no lifecycle lock, so it gets
+    /// watcher drains, compact, restore, drains, and lifecycle work apart from
+    /// that request keep the ordinary default. A console line takes no lifecycle lock, so it gets
     /// no rank. Raising a manager never lowers a rank it already holds.
     #[must_use]
     pub fn with_lock_rank(self, rank: LockRank) -> Self {

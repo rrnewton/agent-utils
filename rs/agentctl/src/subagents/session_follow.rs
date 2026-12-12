@@ -147,10 +147,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// locks it) and the registry's identity lock, taken without waiting: an observer never
     /// waits behind a sender or an identity writer. `what` names the caller in a refusal.
     /// The lifecycle attempt is an ordinary ranked participant (#2834): it
-    /// defers when either gate is held, whatever rank this manager holds, so
-    /// a session follow or bind never races a registered urgent or watcher
-    /// waiter for a lock that has just freed. Its caller retries at a later
-    /// scan. The registry identity lock has no ranks and stays a plain try.
+    /// defers when either gate of a lock it tries is held, whatever rank this
+    /// manager holds, so a session follow or bind never races a registered
+    /// urgent or watcher waiter on the same files for a lock that has just
+    /// freed. A stale layout-1 waiter can still be passed during a layout
+    /// migration, before it registers on the layout-2 gates. Its caller
+    /// retries at a later scan. The registry identity lock has no ranks and stays a plain try.
     pub(super) fn try_record_locks(&self, agent_name: &str, what: &str) -> Result<HeldLocks> {
         let location = agent_queue::registry::locate(&self.registry, agent_name)
             .map_err(|error| fail(error.to_string()))?;

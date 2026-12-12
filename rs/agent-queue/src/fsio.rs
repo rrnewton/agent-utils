@@ -444,14 +444,18 @@ fn hold_higher_gates<'a>(
 /// ordinary attempt both gates, always tried in urgent, then watcher order —
 /// and a failed attempt releases them before sleeping. Holding the gates
 /// across the attempt closes the check-then-act race a check released first
-/// leaves open: no registered higher waiter exists at the instant of a lower
-/// attempt, so a higher waiter that registers before the lock frees cannot be
-/// passed by a ranked lower waiter. An urgent waiter may try the lock before
-/// its shared gate is registered, while a lower attempt holds that gate for
-/// an instant; a watcher's registration is retried each poll the same way,
-/// and it attempts only under the urgent gate, or at the cap below. The guarantee starts at
-/// successful gate registration, and no first-in-first-out order is promised
-/// inside one rank: same-rank waiters race by polling.
+/// leaves open: no registered higher waiter on these files exists at the
+/// instant of a lower attempt, so a higher waiter that registers before the
+/// lock frees cannot be passed by a ranked lower waiter on the same files. An
+/// urgent waiter may try the lock before its shared gate is registered, while
+/// a lower attempt holds that gate for an instant; a watcher's registration is
+/// retried each poll the same way, and it attempts only under the urgent gate,
+/// or at the cap below. The guarantee starts at successful gate registration,
+/// covers only participants contending for the same lock and gate files, and
+/// promises no first-in-first-out order inside one rank: same-rank waiters
+/// race by polling. A caller that changes which files name one lock — a
+/// registry layout migration — can therefore pass a waiter still registered
+/// on the old files.
 ///
 /// Plain [`lock_exclusive`] waiters and programs that flock the lock file
 /// directly are outside the guarantee, as is any participant that knows only
@@ -462,7 +466,7 @@ fn hold_higher_gates<'a>(
 /// while it waits (a stopped or stuck process holding a gate) must not hold
 /// them off a free lock for ever, so a waiter that has deferred for
 /// [`PRIORITY_DEFERENCE`] without a break tries the lock again anyway. The
-/// cap is the one explicit exception to the rank rule above.
+/// cap is the one explicit exception to the rank rule on the same files.
 pub fn lock_exclusive_ranked(
     lock: &File,
     path: &Path,
@@ -575,7 +579,8 @@ fn lock_exclusive_ranked_with_deference(
 /// `lock` is now held exclusive, `false` when the lock or either gate is
 /// held. Both gates are held exclusive across the attempt, in urgent, then
 /// watcher order, so a try-only caller defers to a registered urgent or
-/// watcher waiter instead of racing it for a lock that has just freed
+/// watcher waiter on these files instead of racing it for a lock that has
+/// just freed
 /// (#2834 agentctl-delivery-lag). There is no deference cap here: a try-only
 /// caller is retried by its own caller, and each retry is a fresh attempt.
 pub fn try_lock_exclusive_ordinary(

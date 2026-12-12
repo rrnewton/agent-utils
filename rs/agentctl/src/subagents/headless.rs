@@ -1784,7 +1784,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         receipt: &dyn Fn(&str),
     ) -> Result<QueueResult> {
         // #2834: the urgent flag alone raises the lifecycle-lock rank, as an
-        // interactive urgent send does. `deliver_now` without it
+        // interactive urgent send does. `turnover --interrupt` sets it for its
+        // handoff request, so that request waits urgent and the guard ends the
+        // rise with the send. `deliver_now` without it
         // (--deliver-while-working) keeps the manager's rank, and the managed
         // internal senders below never reach this path: a watcher notice
         // waits at watcher rank however urgent its queue item is, and the

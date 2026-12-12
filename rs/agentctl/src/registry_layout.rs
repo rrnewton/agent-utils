@@ -21,8 +21,14 @@
 //!
 //! **Lock files.** The migration waits for each lifecycle lock as ordinary
 //! ranked work within its own wait (#2834 agentctl-delivery-lag), so a
-//! registered urgent or watcher waiter is never raced; the identity lock has
-//! no ranks. After an agent moves, its layout-1 lock files are deleted while they are held,
+//! registered urgent or watcher waiter on the files an attempt tries is not
+//! raced on those files before the deference cap. This is the rank rule's
+//! named exception all the same:
+//! a waiter that resolved layout 1 first has not registered on the layout-2
+//! gates until it takes the legacy lock, so the migration, or a lower-ranked
+//! participant that resolves layout 2 after the move, can pass that stale
+//! waiter; its stale lock is then detected and retaken, so exclusion holds.
+//! The identity lock has no ranks. After an agent moves, its layout-1 lock files are deleted while they are held,
 //! the watcher companion with the rest, and so are layout-1 lock files no agent uses any more.
 //! Only files that were there before the move count as removed. A lock file someone holds is kept. The
 //! registry-wide `.coordinator.lock` is always kept: layout 1 also used it for an agent named

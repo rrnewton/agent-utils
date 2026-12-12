@@ -379,8 +379,9 @@ that off. Reads, dry runs, and the chat and inbox services never migrate.
 An agent stays where it is, and is listed under `left`, while another process
 works in its directory or holds a lock file there (a headless wrapper, a
 drain), while its record names a path inside that directory (a turn runner's
-runtime home), or while its lock or a rank gate stays busy for `--wait` seconds (default 10);
-a later run moves it. The migration takes each lock file in the agent's
+runtime home), or when the migration's ordinary-rank attempts cannot take
+either lifecycle lock within `--wait` seconds (default 10); a later run moves
+it. The migration takes each lock file in the agent's
 directory itself, without waiting, and holds them all through the move: a
 headless wrapper or a drain that starts meanwhile is refused (a wrapper exits
 75) instead of running in a directory that is moving. Before it moves an
@@ -424,38 +425,49 @@ the tripwires in place.
 Senders to one agent wait for its lifecycle lock at three ranks, by operation
 rather than by process (#2834 agentctl-delivery-lag, Rust edition). Urgent
 covers the chat bridge and a chat repoint, interactive `send --urgent`, and a
-headless send whose urgent flag is set. Watcher covers only the urgent
-watch-agents notices that must not wait behind the jam they report. Ordinary
-covers everything else: child-done, batch, and status watcher notices,
-watcher drains, compact, restore, drains, lifecycle work, and plain sends,
-including `--deliver-while-working` without `--urgent`. A console line takes
-no lifecycle lock, so it has no rank. So a peer STOP no longer waits behind a
-watcher notice for the lock, and a watcher notice no longer waits behind
-ordinary sends. This ranks the lock only; what an agent reads next is the
-queue's own order.
+headless send whose urgent flag is set — including the handoff request of
+`turnover --interrupt`, which sets that flag for the request, so the request
+waits urgent rather than as ordinary lifecycle work and the rise ends with
+that send. Watcher covers only the urgent watch-agents notices that must not
+wait behind the jam they report. Ordinary covers everything else: child-done,
+batch, and status watcher notices, watcher drains, compact, restore, drains,
+lifecycle work apart from that request, and plain sends, including
+`--deliver-while-working` without `--urgent`. A console line takes no
+lifecycle lock, so it has no rank. So, on the same lock files and within the
+bounds below, a peer STOP no longer waits behind a watcher notice for the
+lock, and a watcher notice no longer waits behind ordinary sends. This ranks
+the lock only; what an agent reads next is the queue's own order.
 
 `NAME.rank.lock` is the urgent gate, under its old name, and
 `NAME.watcher.lock` is the watcher gate. A ranked waiter holds its own gate
 shared while it waits. A watcher attempt holds the urgent gate exclusive
 across its lock attempt, and an ordinary attempt holds both gates exclusive
 across its attempt, always tried in urgent, then watcher order, so no
-registered higher waiter exists at the instant of a lower attempt. The
-guarantee covers current ranked participants, after gate registration, and
-before a deference cap of 300 s: a waiter that has deferred that long without
-a break tries the lock anyway, so a stopped gate holder cannot hold lower
-work off a free lock for ever. No first-in-first-out order is promised inside
-one rank. A drain yields between probes only to a ranked waiter at or above
-its own rank, a try-only session follow or bind defers when either gate is
-held and is retried at a later scan, and layout migration waits as ordinary
-work within its own `--wait`, removing the legacy watcher companion with the
-other legacy locks.
+registered higher waiter on those files exists at the instant of a lower
+attempt. The guarantee covers current ranked participants contending for the
+same lifecycle-lock and gate files, after gate registration, and before a
+deference cap of 300 s: a waiter that has deferred that long without a break
+tries the lock anyway, so a stopped gate holder cannot hold lower work off a
+free lock for ever. No first-in-first-out order is promised inside one rank.
+Layout migration is the named exception. A registered urgent or watcher
+waiter that resolved layout 1 first has not registered on the layout-2 gates
+until it takes the legacy lock, so a migration that moves the agent meanwhile,
+or a lower-ranked participant that resolves layout 2 after the move, can take
+the layout-2 lock before the stale waiter registers there or retakes the
+current lock. That loses rank order, not exclusion: the stale lock is detected
+and retaken before the waiter's work runs. A drain yields between probes only
+to a ranked waiter at or above its own rank, a try-only session follow or bind
+defers when either gate of a lock it tries is held and is retried at a
+later scan, and layout migration waits as ordinary work within its own
+`--wait`, removing the legacy watcher companion with the other legacy locks.
 
 A waiter record and every lock report name the waiter's `rank` (`urgent`,
 `watcher`, or `ordinary`); `priority` stays true only for urgent, and an
 older record with no `rank` reads as urgent when its `priority` is true. The
 Python edition does not defer to the gates yet, so the guarantee is not
 complete for both editions and a current Python send can race a ranked
-waiter. Mixed Rust builds are weaker in the same named ways: an old ordinary
+waiter. On the same files, mixed Rust builds are weaker in the same named
+ways: an old ordinary
 sender defers to a new urgent waiter apart from its old race and cap, an old
 watcher or chat priority sender shares the urgent gate and can race a new
 urgent waiter while a new watcher defers to it, and an old ordinary sender
@@ -1330,9 +1342,12 @@ timeout (default 900 seconds) the command exits 75 and changes nothing. Rerun
 it to wait again, pass `--no-ask` for a handoff assembled from the event log,
 queue and working tree, or pass `--abort`.
 
-Then the wrapper stops at a turn boundary (`--interrupt` ends a running turn
-instead), the record switches to a new session ID, the handoff is queued as the
-new session's first input, and the wrapper starts again (through its systemd
+With `--interrupt`, the handoff request is a headless send whose urgent flag
+is set, so it waits for the lifecycle lock at urgent rank (see Lifecycle lock
+ranks). Then the wrapper stops at a turn boundary (`--interrupt` ends a
+running turn instead), the record switches to a new session ID, the handoff
+is queued as the new session's first input, and the wrapper starts again
+(through its systemd
 unit when it ran in one). The name, record token, queue and slot stay the
 same, and messages sent meanwhile are never refused. While the record holds the
 turnover mark, `status` reports `turning-over`, `stop` refuses, and a wrapper
@@ -2394,7 +2409,7 @@ be killed.
 #### The owner's requests held, and prompts quarantined as misroutes
 
 Two conditions are about delivery rather than about an agent's screen, and both
-are sent as priority notices, ahead of ordinary sends, to the coordinator:
+are sent at watcher lock rank to the coordinator:
 
 - An owner (chat-bridge) request waiting undelivered in any registered agent's
   queue, the coordinator's included, past `--owner-stuck-minutes` (default 5;

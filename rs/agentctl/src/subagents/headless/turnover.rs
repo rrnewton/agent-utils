@@ -47,7 +47,9 @@ pub struct TurnoverOptions {
     pub handoff_timeout: Duration,
     /// How long to wait for a running turn to end before the wrapper stops.
     pub wait: Duration,
-    /// Deliver the handoff request mid-turn, and interrupt a running turn before the stop.
+    /// Deliver the handoff request mid-turn as a headless send whose urgent
+    /// flag is set, so it waits at urgent lock rank (#2834), and interrupt a
+    /// running turn before the stop.
     pub interrupt: bool,
     /// Use this file as the handoff instead of asking the agent.
     pub handoff_file: Option<PathBuf>,

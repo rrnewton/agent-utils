@@ -23,7 +23,8 @@
 //! `REGISTRY/.<name>.rank.lock`, and (since #2834 agentctl-delivery-lag)
 //! `REGISTRY/.<name>.watcher.lock`, beside the fixed items. The rank file keeps
 //! its old name and is the urgent gate, so an older ordinary sender still
-//! defers to a new urgent waiter, apart from its own race and cap; the watcher
+//! defers to a new urgent waiter on the same files, apart from its own race
+//! and cap; the watcher
 //! companion is new, and older builds ignore it. Readers accept both layouts until
 //! [`LEGACY_SUPPORT_ENDS`]; new agents are always created in layout 2, and the registry owner's
 //! layout migration (also run automatically by commands that change an agent) moves the rest.
