@@ -19,6 +19,8 @@
 
 /// Command-line interface.
 pub mod cli;
+/// Host and per-job container executors.
+pub mod executor;
 /// Queue server and its locked transactions.
 pub mod server;
 /// Pull worker.

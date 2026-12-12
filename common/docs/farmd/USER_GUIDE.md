@@ -4,16 +4,18 @@
 the box decides admission. This is slice 1 of #3008 job-farm-prototype
 (plan: `ai_docs/plans/2026-12-12-job-farm-prototype.md`): one binary, a
 durable file-per-record queue, token authentication on a loopback-only
-listener, and no root, container runtime, second machine, or real
-validation. Remote execution is intentional code execution. A job never
-carries a command, environment, or secret — it names a worker-configured
-profile — but a profile that runs a submitted commit executes that commit's
-code as the worker's user, as a host process. That is an accident boundary,
-not a security boundary. Untrusted code and unowned boxes are out of scope
-until per-job container isolation exists.
+listener, no root, and no second machine or real validation yet. Remote
+execution is intentional code execution. A job never carries a command,
+environment, or secret — it names a worker-configured profile. A host
+profile executes a submitted commit as the worker's user: an accident
+boundary, not a security boundary. A container profile runs one ephemeral
+digest-pinned container per attempt (below); that is isolation from the
+host filesystem and network, not yet a claim about untrusted code or
+unowned boxes, which also need enrollment, revocation, and result
+validation. Design: `ai_docs/plans/2026-12-12-job-farm-containers-wan.md`.
 
-Dependencies: a Rust build of this tree, and `git` on workers that run
-bundle jobs. No database, HTTP framework, async runtime, or system package.
+Dependencies: a Rust build of this tree, `git` on workers that run
+bundle jobs, and a rootless container runtime only for container profiles. No database, HTTP framework, async runtime, or system package.
 
 ## Commands and defaults
 
@@ -84,6 +86,10 @@ Run `farmd help <command>` for each command's exact options.
   refusal is one synchronous could-not-run report with no lease, log,
   directory, or spawn, and the poll then sleeps, so a buggy or relayed
   endpoint can neither erase live accounting nor spin refusals.
+- `doctor [--config FILE]` is discovery only — no job, pull, or container:
+  per profile executor (or host plus Podman/Docker on `PATH`) it prints
+  version, rootless, storage root and driver, architecture, pinned-image
+  presence, and missing capabilities by name.
 - `submit` needs `--idempotency-key` and `--profile`; `--class` defaults to
   `ci` (also `benchmark`, `batch`, `backfill`), `--cpus 1`,
   `--memory-bytes 0`, `--disk-bytes 0`, `--timeout-secs 3600`,
@@ -98,6 +104,33 @@ Run `farmd help <command>` for each command's exact options.
 - Client commands take `--server` (default `127.0.0.1:7411`),
   `--server-key`, and `--token-file`. A submitter sees and cancels only its own jobs; admin sees
   all; a worker acts only on its current fenced attempt.
+
+## Container profiles
+
+A profile may carry `executor`: `{"kind": "podman", "image":
+"name@sha256:<64 hex>", "pids": 512, "binary": ..., "storage_root": ...}`
+(`host` is the default; `docker` shares the CLI shape and is unproven
+live; `oci-runner`, a deterministic OCI runner with an explicit `binary`,
+is doctor/inspect only because its limits are not enforced, and its jobs
+refuse as `oci-runner-unenforced-limits`). Digest only — a tag refuses at
+config load (`image-not-digest-pinned`); `argv[0]` is an absolute
+in-container path and becomes the entrypoint; `{work}` is `/work`,
+`{checkout}` is `/checkout`. The supervisor stays outside: per attempt,
+one ephemeral container, `--pull=never`, no network, read-only root, all
+capabilities dropped, no new privileges, the job's declared CPUs and
+memory (at least 1 and 8 MiB), the profile pids limit, a bounded tmpfs
+`/tmp`, and exactly two mounts — work writable, verified checkout
+read-only. No runtime socket, token, state directory, or host home.
+Preflight refuses by name (`runtime-absent`, `runtime-rootful`,
+`image-absent`, `image-arch-mismatch`) as could-not-run, never a pull, a
+tag, or a host fallback: farmd never pulls or prunes, so registry
+credentials stay in the runtime's auth store and the store is the
+operator's. Cancel, timeout, and fencing stop only the container ID the
+runtime recorded for that attempt (grace, kill, remove, proof in the
+reason); a dead worker's recorded containers are removed by its successor
+on the same state directory before it claims. Disk is not an enforced
+quota, advertisements do not yet carry runtime health, and one worker
+owns a state directory.
 
 ## State and scheduling
 
@@ -161,10 +194,9 @@ as `stale-generation` and recorded on the job. An expired lease requeues
 while attempts remain, else ends `could_not_run` with the history; under a
 cancellation tombstone it aborts instead. Setup or checkout verification
 failure is a could-not-run attempt, never a test failure; a nonzero exit is
-`failed`; a timeout stops the job's own proven process group (SIGTERM,
-grace, SIGKILL) and fails naming the timeout, not retried. Cancelling a
+`failed`; a timeout stops the job's own proven process group or recorded container and fails naming the timeout, not retried. Cancelling a
 queued job ends it `cancelled`; a running worker learns on renewal, stops
-its group, and reports `aborted` with proof of what was signalled.
+its group or recorded container, and reports `aborted` with proof of what was signalled.
 
 The child's log is drained into a local file capped at the server cap plus
 one byte (the rest discarded as it arrives), with bounded drain shutdown
@@ -198,7 +230,7 @@ Named gaps: static worker capacity/profiles are advertised, not bound at
 enrollment (running work is server-derived; a leaked worker token can
 still lie about static capacity); bulk blobs are held in RAM under their
 per-verb caps and two bulk permits rather than streamed; declared
-checkout/CPU/memory limits are not enforced; custody is the proven process
+host-profile checkout/CPU/memory limits are not enforced (container CPU/memory/pids are; disk is not); host custody is the proven process
 group plus a parent-death signal on the leader and bounded log-drain
 shutdown — a flooding `setsid` descendant cannot hang collection or leak
 the slot, but it and a killed worker's tree survive until the cgroup
@@ -206,8 +238,9 @@ work; a persistent local flooder can deny the pre-auth pool; credits have no per
 ACL beyond the active-job quota; `queue` shows worker records to any
 submitter; wall-clock steps move leases.
 
-Not slice 1, and not smuggled in as flags: a second machine, SSH transport,
-TLS, containers, the local governor (the veto file stands in for local
+Not yet, and not smuggled in as flags: a second machine, SSH transport,
+TLS, HTCondor, Docker live, deterministic-runner jobs, network tiers for
+profiles, the local governor (the veto file stands in for local
 admission; the scrubbed, staleness-bounded governor is a later input), gate
 or hub integration, real validation, runner populations, step-level
 distribution, Windows, unowned boxes, high availability. A full bundle of a

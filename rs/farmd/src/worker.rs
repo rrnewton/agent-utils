@@ -1,8 +1,9 @@
 //! Pull worker: dials out only, claims only when the local veto file is
 //! absent (slice 1's stand-in for local admission; no farm lease overrides
 //! it), and runs worker-configured profile argv with no shell in the job's
-//! own proven process group. Host processes, trusted code only: this is an
-//! accident boundary, not a security boundary or container isolation.
+//! own proven process group. Host profiles are trusted code only, an
+//! accident boundary; container profiles run one ephemeral digest-pinned
+//! container per attempt (see `executor`).
 
 use crate::*;
 use serde::Deserialize;
@@ -33,6 +34,9 @@ pub struct Profile {
     pub argv: Vec<String>,
     /// Classes allowed.
     pub classes: Vec<String>,
+    /// Host (default) or a digest-pinned per-job container.
+    #[serde(default)]
+    pub executor: executor::Executor,
 }
 
 /// Strict worker configuration; unknown fields refuse.
@@ -128,6 +132,7 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
                 rest = &rest[end + 1..];
             }
         }
+        p.executor.validate(name, &p.argv)?;
     }
     Ok(cfg)
 }
@@ -324,6 +329,7 @@ pub fn run(
         token,
         cfg,
     };
+    executor::reap_recorded(&ctx.cfg.state_dir);
     prune_attempts(&ctx.cfg, &[]);
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     loop {
@@ -892,7 +898,7 @@ fn capped_log(
 
 /// Stop a job's group, proven its own at spawn: grace, then kill. Never
 /// any other group. `setsid` descendants are outside it by design.
-fn stop_group(child: &mut Child, pid: i32) -> String {
+pub(crate) fn stop_group(child: &mut Child, pid: i32) -> String {
     unsafe { libc::kill(-pid, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_millis(500);
     while Instant::now() < deadline && unsafe { libc::kill(-pid, 0) } == 0 {
@@ -904,6 +910,14 @@ fn stop_group(child: &mut Child, pid: i32) -> String {
     let gone = unsafe { libc::kill(-pid, 0) } == -1
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     format!("signalled own process group {pid} SIGTERM then SIGKILL; group gone: {gone}")
+}
+
+/// Stop an attempt by its custody: recorded container, or proven group.
+fn stop_attempt(c: &Option<executor::Container>, child: &mut Child, pid: i32) -> String {
+    match c {
+        Some(c) => c.stop(child, pid),
+        None => stop_group(child, pid),
+    }
 }
 
 fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
@@ -976,15 +990,6 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
         Err(e) => return fail_setup(&mut log, format!("pre-spawn lease check: {e}")),
     }
     *lease.phase.lock().unwrap() = "running".into();
-    let argv: Vec<String> = profile
-        .argv
-        .iter()
-        .map(|a| {
-            a.replace("{checkout}", &checkout.to_string_lossy())
-                .replace("{work}", &work.to_string_lossy())
-                .replace("{job_id}", &job.id)
-        })
-        .collect();
     let (log_file, log_stop, drain) = match capped_log(&log_path, grant.log_cap) {
         Ok(v) => v,
         Err(e) => return fail_setup(&mut log, e),
@@ -999,9 +1004,43 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
             return fail_setup(&mut log, format!("clone job log pipe: {e}"));
         }
     };
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .current_dir(&work)
+    // Preflight and plan: a broken runtime, absent pinned image, or
+    // unenforced limits are could-not-run by name, never a host fallback.
+    let plan = match executor::plan(
+        &profile.executor,
+        &profile.argv,
+        job,
+        &attempt,
+        &work,
+        &checkout,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            log_stop.store(true, Ordering::SeqCst);
+            let _ = drain.join();
+            return fail_setup(&mut log, e);
+        }
+    };
+    if lease.cancelled.load(Ordering::SeqCst) || lease.stale.load(Ordering::SeqCst) {
+        // Cancelled or fenced during runtime preflight: spawn nothing.
+        log_stop.store(true, Ordering::SeqCst);
+        let _ = drain.join();
+        if lease.stale.load(Ordering::SeqCst) {
+            lease.stop_renewal();
+            return;
+        }
+        return report(
+            ctx,
+            &lease,
+            "aborted",
+            "cancelled before spawn",
+            None,
+            vec![],
+        );
+    }
+    let container = plan.container;
+    let mut cmd = plan.program;
+    cmd.current_dir(&work)
         .stdin(Stdio::null())
         .stdout(log_stdout)
         .stderr(log_file)
@@ -1035,10 +1074,12 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
         if let Ok(Some(status)) = child.try_wait() {
             let code = status.code().map(|c| c as i64);
             // Background members do not outlive the attempt or its slot.
-            let leftover = if unsafe { libc::kill(-pid, 0) } == 0 {
-                format!("; stopped remaining group: {}", stop_group(&mut child, pid))
-            } else {
-                String::new()
+            let leftover = match &container {
+                Some(c) => format!("; {}", c.finish()),
+                None if unsafe { libc::kill(-pid, 0) } == 0 => {
+                    format!("; stopped remaining group: {}", stop_group(&mut child, pid))
+                }
+                None => String::new(),
             };
             break if status.success() {
                 ("succeeded", format!("exit {code:?}{leftover}"), code)
@@ -1052,18 +1093,18 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile) {
         }
         if lease.stale.load(Ordering::SeqCst) {
             // Fenced out: another attempt owns the job. Stop ours, say nothing.
-            let _ = stop_group(&mut child, pid);
+            let _ = stop_attempt(&container, &mut child, pid);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
             lease.stop_renewal();
             return;
         }
         if lease.cancelled.load(Ordering::SeqCst) {
-            let proof = stop_group(&mut child, pid);
+            let proof = stop_attempt(&container, &mut child, pid);
             break ("aborted", format!("cancelled; {proof}"), None);
         }
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
-            let proof = stop_group(&mut child, pid);
+            let proof = stop_attempt(&container, &mut child, pid);
             break (
                 "failed",
                 format!("timeout: {}s exceeded; {proof}", job.spec.timeout_secs),

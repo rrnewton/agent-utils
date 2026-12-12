@@ -1,0 +1,609 @@
+//! Per-job container proof (#3008 job-farm-prototype): a locally built
+//! scratch image (no pull, isolated Podman storage) run by pinned digest
+//! through a real farm, custody on cancel/timeout, named negatives, a
+//! fake-Docker CLI contract (Docker is unproven live), and doctor.
+//! Skips by name where Podman or a C compiler is absent.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_farmd");
+static N: AtomicU64 = AtomicU64::new(0);
+
+struct Farm {
+    dir: PathBuf,
+    server: Option<Child>,
+    addr: String,
+    key: String,
+    tokens: BTreeMap<String, String>,
+    workers: Vec<Child>,
+}
+impl Drop for Farm {
+    fn drop(&mut self) {
+        for c in &mut self.workers {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(c) = &mut self.server {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        // Rootless overlay files carry mapped uids; unshare removes them.
+        let _ = Command::new("podman")
+            .args(["unshare", "rm", "-rf"])
+            .arg(&self.dir)
+            .env_remove("CONTAINERS_STORAGE_CONF")
+            .env_remove("CONTAINERS_CONF_OVERRIDE")
+            .status();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+fn wait_until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "hang backstop: {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+impl Farm {
+    fn new(name: &str) -> Farm {
+        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let dir = Path::new(&base).join(format!(
+            "farmd-box-{}-{name}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut farm = Farm {
+            dir,
+            server: None,
+            addr: String::new(),
+            key: String::new(),
+            tokens: BTreeMap::new(),
+            workers: vec![],
+        };
+        for (id, role) in [("me", "submitter"), ("w1", "worker")] {
+            let out = Command::new(BIN)
+                .args(["token", "mint", "--state"])
+                .arg(farm.dir.join("state"))
+                .args(["--id", id, "--role", role])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let token = String::from_utf8(out.stdout).unwrap().trim().to_string();
+            let f = farm.dir.join(format!("{id}.token"));
+            std::fs::write(&f, &token).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+            farm.tokens.insert(id.into(), token);
+        }
+        let err = std::fs::File::create(farm.dir.join("server.err")).unwrap();
+        let mut child = Command::new(BIN)
+            .args(["serve", "--state"])
+            .arg(farm.dir.join("state"))
+            .args(["--listen", "127.0.0.1:0", "--lease-ms", "8000"])
+            .stdout(Stdio::piped())
+            .stderr(err)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        farm.addr = v["listening"].as_str().unwrap().into();
+        farm.key = v["server_key"].as_str().unwrap().into();
+        farm.server = Some(child);
+        farm
+    }
+    fn call(&self, verb: &str, body: Value) -> Value {
+        farmd::request(
+            &self.addr,
+            &self.key,
+            Some(&self.tokens["me"]),
+            verb,
+            body,
+            &[],
+        )
+        .unwrap()
+        .0
+    }
+    fn config(&self, profiles: Value) -> PathBuf {
+        let cfg = json!({"state_dir": self.dir.join("w1-state"), "slots": 2, "cpus": 8,
+            "memory_bytes": 8_000_000_000u64, "disk_bytes": 20_000_000_000u64,
+            "poll_ms": 50, "renew_ms": 100, "profiles": profiles});
+        let f = self.dir.join("w1.json");
+        std::fs::write(&f, cfg.to_string()).unwrap();
+        f
+    }
+    fn worker(&mut self, profiles: Value) {
+        let f = self.config(profiles);
+        let err = std::fs::File::create(self.dir.join("w1.err")).unwrap();
+        self.workers.push(
+            Command::new(BIN)
+                .args(["worker", "--config"])
+                .arg(&f)
+                .args([
+                    "--server",
+                    &self.addr,
+                    "--server-key",
+                    &self.key,
+                    "--token-file",
+                ])
+                .arg(self.dir.join("w1.token"))
+                .stderr(err)
+                .spawn()
+                .unwrap(),
+        );
+    }
+    fn submit(&self, key: &str, profile: &str, timeout: u64) -> String {
+        self.call(
+            "submit",
+            json!({"idempotency_key": key, "label": key, "class": "ci", "profile": profile,
+                "input": {"kind": "none"},
+                "resources": {"cpus": 1, "memory_bytes": 67_108_864u64, "disk_bytes": 0, "exclusive": false},
+                "requirements": [], "timeout_secs": timeout, "max_attempts": 1, "outputs": ["out.txt"]}),
+        )["job"]["id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+    fn wait_state(&self, id: &str, states: &[&str]) -> Value {
+        wait_until(&format!("{id} in {states:?}"), || {
+            let s = self.call("status", json!({"job_id": id}));
+            states.contains(&s["job"]["state"].as_str()?).then_some(s)
+        })
+    }
+}
+fn profile(argv: Vec<String>, executor: Value) -> Value {
+    json!({"argv": argv, "classes": ["ci"], "executor": executor})
+}
+fn run(cmd: &mut Command) -> std::process::Output {
+    cmd.env_remove("CONTAINERS_STORAGE_CONF")
+        .env_remove("CONTAINERS_CONF_OVERRIDE")
+        .output()
+        .unwrap()
+}
+
+const GUEST: &str = r#"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <net/if.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "long")) {
+        FILE *f = fopen("/work/started", "w"); fputs("1", f); fclose(f);
+        for (;;) sleep(60);
+    }
+    char ifs[256] = "";
+    struct if_nameindex *ix = if_nameindex();
+    if (ix) { for (int i = 0; ix[i].if_index; i++) { strcat(ifs, ix[i].if_name); strcat(ifs, ","); } }
+    FILE *ro = fopen("/checkout/escape", "w");
+    FILE *f = fopen("/work/out.txt", "w");
+    fprintf(f, "planted=%d socket=%d checkout_writable=%d ifs=%s\n",
+        access(argv[2], F_OK) == 0, access(argv[3], F_OK) == 0, ro != 0, ifs);
+    fclose(f); puts("guest-log"); return 0;
+}
+"#;
+
+/// Build a scratch image locally; None (with the reason printed) where
+/// Podman, a compiler, or rootless builds are unavailable. No pull.
+fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
+    let ctx = dir.join("ctx");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::write(dir.join("guest.c"), GUEST).unwrap();
+    let cc = run(Command::new("cc")
+        .args(["-O2", "-o"])
+        .arg(ctx.join("guest"))
+        .arg(dir.join("guest.c")));
+    if !cc.status.success() {
+        eprintln!(
+            "SKIP container proof: cc: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        return None;
+    }
+    // Dynamically linked guest plus its loader and libc, at host paths.
+    let ldd = run(Command::new("ldd").arg(ctx.join("guest")));
+    for word in String::from_utf8_lossy(&ldd.stdout).split_whitespace() {
+        if word.starts_with('/') {
+            let dst = ctx.join(word.trim_start_matches('/'));
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::copy(word, &dst).unwrap();
+        }
+    }
+    std::fs::write(ctx.join("Containerfile"), "FROM scratch\nCOPY . /\n").unwrap();
+    let podman = |args: &[&str]| {
+        let mut c = Command::new("podman");
+        c.arg("--root")
+            .arg(storage.join("root"))
+            .arg("--runroot")
+            .arg(storage.join("run"))
+            .args(args);
+        run(&mut c)
+    };
+    let b = {
+        let mut c = Command::new("podman");
+        c.arg("--root")
+            .arg(storage.join("root"))
+            .arg("--runroot")
+            .arg(storage.join("run"))
+            .args(["build", "-q", "-t", "localhost/farmd-guest"])
+            .arg(&ctx);
+        run(&mut c)
+    };
+    if !b.status.success() {
+        eprintln!(
+            "SKIP container proof: podman build: {}",
+            String::from_utf8_lossy(&b.stderr)
+        );
+        return None;
+    }
+    let d = podman(&[
+        "image",
+        "inspect",
+        "localhost/farmd-guest",
+        "--format",
+        "{{.Digest}}",
+    ]);
+    let digest = String::from_utf8(d.stdout).unwrap().trim().to_string();
+    assert!(digest.starts_with("sha256:"), "{digest}");
+    Some(format!("localhost/farmd-guest@{digest}"))
+}
+
+fn containers_left(storage: &Path) -> String {
+    let mut c = Command::new("podman");
+    c.arg("--root")
+        .arg(storage.join("root"))
+        .arg("--runroot")
+        .arg(storage.join("run"))
+        .args(["ps", "-a", "--format", "{{.ID}} {{.Image}}"]);
+    String::from_utf8(run(&mut c).stdout)
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn podman_job_custody_and_negatives() {
+    if Command::new("podman").arg("--version").output().is_err() {
+        eprintln!("SKIP container proof: no podman");
+        return;
+    }
+    let mut farm = Farm::new("podman");
+    let storage = farm.dir.join("storage");
+    let Some(image) = scratch_image(&farm.dir, &storage) else {
+        return;
+    };
+    let planted = farm.dir.join("planted-secret.txt");
+    std::fs::write(&planted, "host only").unwrap();
+    let sock = farm.dir.join("runtime.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let ex =
+        |img: &str| json!({"kind": "podman", "image": img, "pids": 32, "storage_root": storage});
+    let argv = |mode: &str| {
+        vec![
+            "/guest".into(),
+            mode.into(),
+            planted.to_string_lossy().into_owned(),
+            sock.to_string_lossy().into_owned(),
+        ]
+    };
+    let missing = format!("localhost/absent@sha256:{}", "0".repeat(64));
+    // A deterministic OCI runner stand-in: inspect works, jobs refuse.
+    let oci = farm.dir.join("oci-runner");
+    std::fs::write(
+        &oci,
+        "#!/bin/sh\necho 'reference: pinned'\necho 'digest: sha256:x'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&oci, std::fs::Permissions::from_mode(0o755)).unwrap();
+    farm.worker(json!({
+        "boxed": profile(argv("quick"), ex(&image)),
+        "long": profile(argv("long"), ex(&image)),
+        "missing": profile(argv("quick"), ex(&missing)),
+        "absent": profile(argv("quick"), json!({"kind": "podman", "image": image,
+            "binary": "/nonexistent/podman", "storage_root": storage})),
+        "ocirunner": profile(argv("quick"), json!({"kind": "oci-runner", "image": image,
+            "binary": oci.to_string_lossy()})),
+    }));
+
+    let id = farm.submit("boxed", "boxed", 60);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+    let art = &s["job"]["artifacts"][0];
+    assert_eq!(art["path"], "out.txt");
+    let (_, bytes) = farmd::request(
+        &farm.addr,
+        &farm.key,
+        Some(&farm.tokens["me"]),
+        "get-blob",
+        json!({"job_id": id, "sha256": art["sha256"]}),
+        &[],
+    )
+    .unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert_eq!(farmd::sha256_hex(&bytes), art["sha256"].as_str().unwrap());
+    assert!(
+        text.contains("planted=0 socket=0 checkout_writable=0"),
+        "{text}"
+    );
+    assert!(!text.contains("eth"), "network interface present: {text}");
+    assert!(
+        s["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("gone: true"),
+        "{s}"
+    );
+    assert_eq!(containers_left(&storage), "");
+
+    for (key, why) in [
+        ("missing", "image-absent"),
+        ("absent", "runtime-absent"),
+        ("ocirunner", "oci-runner-unenforced-limits"),
+    ] {
+        let id = farm.submit(key, key, 60);
+        let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
+        assert_eq!(s["job"]["state"], "could_not_run", "{key}: {s}");
+        assert!(
+            s["job"]["result_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains(why)
+                || s.to_string().contains(why),
+            "{key} want {why}: {s}"
+        );
+    }
+
+    // Timeout and cancel each remove the recorded container.
+    let id = farm.submit("timeout", "long", 3);
+    let s = farm.wait_state(&id, &["failed"]);
+    assert!(
+        s["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("timeout"),
+        "{s}"
+    );
+    assert!(
+        s["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("gone: true"),
+        "{s}"
+    );
+    assert_eq!(containers_left(&storage), "");
+
+    let id = farm.submit("cancel", "long", 600);
+    wait_until("long container started", || {
+        let attempts = farm.dir.join("w1-state/attempts");
+        std::fs::read_dir(attempts)
+            .ok()?
+            .flatten()
+            .any(|e| {
+                e.path().join("work/started").exists()
+                    && e.file_name().to_string_lossy().starts_with(&id)
+            })
+            .then_some(())
+    });
+    farm.call("cancel", json!({"job_id": id}));
+    let s = farm.wait_state(&id, &["aborted"]);
+    assert!(
+        s["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("recorded container"),
+        "{s}"
+    );
+    assert!(
+        s["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("gone: true"),
+        "{s}"
+    );
+    assert_eq!(containers_left(&storage), "");
+    println!("podman proof image {image} output {text:?}");
+}
+
+/// A fake Docker CLI recording every argv: the contract farmd speaks,
+/// not evidence about Docker. Rootless only when `rootless`.
+fn fake_docker(dir: &Path, name: &str, rootless: bool, image: &str) -> (PathBuf, PathBuf) {
+    let log = dir.join(format!("{name}.log"));
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+a = sys.argv[1:]
+open({log:?}, "a").write(json.dumps(a) + "\n")
+if a[:1] == ["info"]:
+    print(json.dumps({{"ServerVersion": "0-fake", "Architecture": "x86_64",
+        "DockerRootDir": "/fake", "Driver": "overlay2",
+        "SecurityOptions": {opts}}}))
+elif a[:2] == ["image", "inspect"]:
+    print(json.dumps([{{"Id": "sha256:" + "b"*64, "Architecture": "amd64", "Os": "linux",
+        "Size": 123, "RepoDigests": [{image:?}]}}]))
+elif a[:1] == ["run"]:
+    cid = a[a.index("--cidfile") + 1]
+    open(cid, "w").write("c" * 64)
+    work = [x for x in a if x.endswith(":/work:rw")][0][:-len(":/work:rw")]
+    open(work + "/out.txt", "w").write("fake docker\n")
+    print("fake-log")
+elif a[:2] == ["container", "inspect"]:
+    sys.exit(1)
+"#,
+        log = log.to_string_lossy(),
+        opts = if rootless {
+            r#"["name=rootless"]"#
+        } else {
+            "[]"
+        },
+        image = image
+    );
+    let p = dir.join(name);
+    std::fs::write(&p, script).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (p, log)
+}
+
+#[test]
+fn docker_fake_cli_contract_and_doctor() {
+    // amd64 fake; on another arch the preflight rightly refuses.
+    if std::env::consts::ARCH != "x86_64" {
+        eprintln!("SKIP fake docker: arch {}", std::env::consts::ARCH);
+        return;
+    }
+    let mut farm = Farm::new("docker");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_docker(&farm.dir, "docker", true, &image);
+    let (rootful, _) = fake_docker(&farm.dir, "docker-rootful", false, &image);
+    let profiles = json!({
+        "boxed": profile(vec!["/guest".into(), "{work}".into(), "{checkout}".into()],
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy(), "pids": 64})),
+        "rootful": profile(vec!["/guest".into()],
+            json!({"kind": "docker", "image": image, "binary": rootful.to_string_lossy()})),
+        "plain": profile(vec!["/bin/true".into()], json!({"kind": "host"})),
+    });
+    // Doctor before any worker: discovery, named gaps, no container.
+    let cfg = farm.config(profiles.clone());
+    let out = Command::new(BIN)
+        .args(["doctor", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    for want in [
+        "executor docker",
+        "rootless=true",
+        "storage=/fake",
+        "unproven live",
+        "runtime-rootful",
+        "present",
+        "executor host",
+        "never pulls",
+    ] {
+        assert!(text.contains(want), "doctor missing {want:?}:\n{text}");
+    }
+    farm.worker(profiles);
+    let id = farm.submit("boxed", "boxed", 60);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+    let calls: Vec<Vec<String>> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let run = calls.iter().find(|c| c[0] == "run").expect("run call");
+    let joined = run.join(" ");
+    for want in [
+        "--pull=never",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "no-new-privileges",
+        "--cpus=1",
+        "--memory=67108864",
+        "--pids-limit=64",
+        ":/work:rw",
+        ":/checkout:ro",
+        "--entrypoint /guest",
+        "/work /checkout",
+    ] {
+        assert!(joined.contains(want), "run argv missing {want:?}: {joined}");
+    }
+    for banned in [
+        "sock",
+        "--privileged",
+        "token",
+        "--network=host",
+        "--pid=host",
+    ] {
+        assert!(
+            !joined.contains(banned),
+            "run argv carries {banned:?}: {joined}"
+        );
+    }
+    assert!(
+        calls
+            .iter()
+            .any(|c| c[0] == "rm" && c.contains(&"c".repeat(64))),
+        "recorded ID never removed: {calls:?}"
+    );
+    let id = farm.submit("rootful", "rootful", 60);
+    let s = farm.wait_state(&id, &["could_not_run", "succeeded"]);
+    assert_eq!(s["job"]["state"], "could_not_run", "{s}");
+    assert!(s.to_string().contains("runtime-rootful"), "{s}");
+}
+
+#[test]
+fn container_config_refusals() {
+    let farm = Farm::new("config");
+    let d = "a".repeat(64);
+    for (name, ex, argv, why) in [
+        (
+            "tag",
+            json!({"kind": "podman", "image": "localhost/x:latest"}),
+            "/g",
+            "image-not-digest-pinned",
+        ),
+        (
+            "tagdigest",
+            json!({"kind": "podman", "image": format!("localhost/x:v1@sha256:{d}")}),
+            "/g",
+            "image-not-digest-pinned",
+        ),
+        (
+            "relative",
+            json!({"kind": "podman", "image": format!("localhost/x@sha256:{d}")}),
+            "guest",
+            "absolute",
+        ),
+        (
+            "ocinobin",
+            json!({"kind": "oci-runner", "image": format!("localhost/x@sha256:{d}")}),
+            "/g",
+            "explicit binary",
+        ),
+        (
+            "dockerstore",
+            json!({"kind": "docker", "image": format!("localhost/x@sha256:{d}"), "storage_root": "/x"}),
+            "/g",
+            "podman only",
+        ),
+        ("unknown", json!({"kind": "vm"}), "/g", "unknown executor"),
+        (
+            "hostimage",
+            json!({"kind": "host", "image": format!("localhost/x@sha256:{d}")}),
+            "/g",
+            "no image",
+        ),
+        (
+            "pids",
+            json!({"kind": "podman", "image": format!("localhost/x@sha256:{d}"), "pids": 0}),
+            "/g",
+            "pids 0",
+        ),
+    ] {
+        let f = farm.config(json!({"p": profile(vec![argv.into()], ex)}));
+        let e = farmd::worker::load_config(&f).unwrap_err();
+        assert!(e.contains(why), "{name}: {e} want {why}");
+    }
+    // The old config shape (no executor) still loads as host.
+    let f = farm.config(json!({"p": {"argv": ["/bin/true"], "classes": ["ci"]}}));
+    assert_eq!(
+        farmd::worker::load_config(&f).unwrap().profiles["p"]
+            .executor
+            .kind,
+        "host"
+    );
+}

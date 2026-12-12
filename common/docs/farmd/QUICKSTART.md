@@ -4,7 +4,7 @@ Work stays on the box that wanted it, even when another box is idle. `farmd`
 is the slice 1 answer in miniature: a queue server plus pull workers that
 only dial out and claim a whole run only when the local box says yes, with
 fenced leases, durable logs, and declared artifacts back. It is a loopback
-prototype — no root, no container, no second machine, no TLS — that proves
+prototype — no root, no second machine, no TLS — that proves
 the queue, claim, and evidence contracts before any of those are attempted.
 Jobs name a worker-configured profile, never a command, and the code they
 run is trusted: submit rights are trust in commit authors, not a sandbox.
@@ -66,4 +66,8 @@ farmd submit ... --bundle run.bundle \
 - Killing a worker mid-job lets its lease expire and another worker retry;
   a report from the dead attempt's fencing generation is rejected and
   recorded.
+- A profile may run in one ephemeral digest-pinned container per attempt
+  (`executor` in the worker config; no network or socket, only `/work` and
+  `/checkout`); `farmd doctor --config w1.json` reports the runtime and
+  every gap without starting anything. farmd never pulls an image.
 - `farmd userguide` has every default, verb, refusal, and non-claim.

@@ -306,6 +306,15 @@ entirely, Docker live, deterministic-runner jobs, disk quotas, network
 tiers beyond loopback, the governor, presence, benchmark, population,
 Windows, donors, and cold-cache cost.
 
+Result, 2026-12-12, focused crate tests only: the Podman job succeeded
+by pinned digest with `planted=0 socket=0 checkout_writable=0 ifs=lo,`,
+its output hashed, cancel and timeout each left no container in the
+isolated store, and the negatives refused by name; doctor reported
+Podman 5.8.5 rootless and inspected the same image under the
+deterministic runner, which also ran it manually and still refuses farm
+jobs. `cargo test -p farmd`: 2 unit, 30 acceptance, 3 container tests
+passed; clippy `-D warnings` clean. No registry, proxy, or broad gate.
+
 ## Decisions needing the owner
 
 1. Does the host executor tier survive, for trusted own code with warm
