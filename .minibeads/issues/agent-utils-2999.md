@@ -64,7 +64,22 @@ is why it is its own issue.
   possible exception is a traversal-depth limit the tool itself enforces
   (`find`/`bfs -maxdepth`, `rg --max-depth`, proved per tool; not `du`'s
   reporting depth) at or under a configured limit, and with no limit
-  configured there is no exception.
+  configured there is no exception. Its precedence is stated, not
+  emergent: an effective depth at or under the limit is the fleet's
+  consent to that bounded traversal, so it passes the root against
+  every protected root -- properly above one, at or under one, and
+  overlapping ones alike -- and an allowed or own root is then
+  neither needed nor consulted; past the limit, or with none
+  configured, ordinary precedence decides, so depth never narrows a
+  pass an allowed root already gives. It supplies neither a root nor
+  a cwd, though: a default or relative root with no usable cwd still
+  blocks and a dynamic root stays a residual. The effective depth is
+  the tool's own, checked against GNU `find` and `rg`: the last
+  occurrence wins, in any position the tool takes it globally (a
+  `find` expression included), `rg`'s `-d` and `--maxdepth` counting
+  as the same option, so a small depth before a large one is no
+  exception and a dynamic or invalid last one is none either, rather
+  than an earlier literal being revived; `bfs` is proved before coding.
 - A missing root is per tool, never "the cwd" by assumption: `find`/`bfs`
   and `du` default to the cwd, `grep -r` with no operand walks the cwd
   even when piped, and `rg` with no path reads a piped or redirected
@@ -74,7 +89,21 @@ is why it is its own issue.
   relative pathname (checked against the real tools: a directory so
   named is judged, a missing one walks nothing), `bfs` and `ugrep`
   are proved before coding, and an option value such as `du
-  --files0-from=-` is that option's grammar, not an operand. The cwd
+  --files0-from=-` is that option's grammar, not an operand.
+  `du --files0-from=F` (a GNU abbreviation, attached or separate, the
+  last one winning -- checked against GNU `du`) takes its roots from
+  `F`, so it has no default cwd root and `F` itself is no root, and an
+  operand beside it is GNU's error, which walks nothing. A literal
+  regular `F` is read under a fixed size and record bound and its
+  NUL-terminated records judged as the roots they are (a final
+  unterminated record counts, an empty one walks nothing, a `-`
+  record is a literal pathname, and a relative record is relative to
+  the cwd, not to `F`); past the bound, a non-UTF-8 record, `F` as `-`
+  (roots on stdin the hook cannot see) or a dynamic `F` blocks rather
+  than passing unjudged, while a missing, non-regular or unreadable
+  `F` is `du`'s own error and walks nothing. The file can of course
+  change between hook and tool; that is the accident guard's named
+  limit, not a race it claims to win. The cwd
   is the hook input's, resolved for relative roots too, and a default
   or relative root with no usable cwd blocks rather than passing
   unjudged. A `cd` earlier in the same command moves it only where
@@ -88,7 +117,21 @@ is why it is its own issue.
   a stat proves neither success nor failure, so none is guessed at.
   Subshells and pipeline components are scoped and leak no `cd` to
   the parent; an unknown cwd blocks a default or relative root, while
-  an absolute root is still judged.
+  an absolute root is still judged. `cd` is not the only spelling
+  that moves it (checked against the real Bash): `builtin cd` and
+  `command cd`, `--` and `command -p` included, move the shell just
+  as `cd` does, as do `builtin`/`command` `pushd` and `popd`, while
+  `command -v`/`-V` runs nothing and an external `env cd` moves no
+  shell; cd's own `-L`/`-P`/`-e`/`--` are options, not the target.
+  `pushd DIR` for a literal target no `CDPATH` can move is a `cd` for
+  every rule above, proved and failed paths included; `pushd -n` and
+  `popd -n` change the stack and not the cwd. Everything else that
+  can move it -- `popd`, a bare `pushd`, a `+N`/`-N` rotation -- reads
+  a directory stack the scan was not given and does not model, even
+  where an earlier `pushd` in the same command looks as if it settles
+  it (an inherited stack, a `-n`, a failed push and a conditional
+  each break that), so its success path is unknown and its failed
+  `||` path the old cwd, exactly as a dynamic `cd`.
 - File or directory is not lexical: a literal root is stat'ed (metadata
   only) at hook time. An existing regular file is no walk for any of
   these tools and passes; a directory is judged; a root that does not
@@ -117,12 +160,24 @@ is why it is its own issue.
   tested both ways: an allowed and an own ancestor of a protected root
   refuse at the ancestor, at the protected root and under it, an
   allowed root equal to it and a configured subtree pass there, and
-  overlapping protected roots need each exemption.
+  overlapping protected roots need each exemption. Depth precedence
+  is tested at an ancestor, at and under overlapping protected roots
+  with no allowed root, past the limit under an allowed one, with no
+  limit configured, with an unknown cwd, and with repeated depths
+  both ways (small then large, large then small, a dynamic last one,
+  `rg -d`/`--maxdepth`, a `find` depth after its expression).
 - A default root is tested per tool against the hook cwd, piped stdin
   and an explicit `-` included (stdin for `grep`/`rg`, a literal
   directory so named and a missing one for `find`/`du`), with no cwd
   and every `cd` shape above: proved `&&` and failed `||`, sequential,
-  conditional, rejoined, dynamic and subshell forms. A relative
+  conditional, rejoined, dynamic and subshell forms, and the other
+  spellings that move it: `builtin`/`command` (and `--`/`-p`) `cd`,
+  `pushd` and `popd`, `command -v` and `env cd` moving nothing,
+  `pushd DIR` proved and failed, `-n` changing no cwd, and `popd`, a
+  bare or rotating `pushd` unknown. `du --files0-from` is tested with
+  a protected and an allowed record, a relative and a `-` record, an
+  abbreviation and a repeated option, no default root in a protected
+  cwd, an operand beside it, `-`, a dynamic and a missing file. A relative
   root, several roots with one protected, and a pattern that looks like
   a path are covered. An existing single file (for `rg`, `grep -r`,
   `find` and `du` alike), a nonexistent root, quoted discussion of these
