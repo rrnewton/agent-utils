@@ -644,6 +644,17 @@ queue, claim, and lease code is replaced by pool config and a submit
 wrapper; job records, profiles, bundles, evidence, and verdicts carry over,
 and the acceptance tests above become the wrapper's contract tests.
 
+Container and wide-area design, coverage of #401 farmd row by row, and the
+updated spike content: `2026-12-12-job-farm-containers-wan.md`. The spike
+checks below stand with that note's amendments: check 1 records runtime
+support (Podman supported or merely CLI-compatible), check 2 tries the
+supported container universe before a slot container and forbids a mounted
+runtime socket in the passing shape, check 5 names the one limit authority
+and proves a planted host file and socket invisible, a tag refused, and
+cancel removing the recorded container, and check 8 prices rootless
+signing-key custody. A shape that passes only rootful or socket-mounted
+fails the owner's rules.
+
 ## After slice 1, in gate order
 
 1. **SSH transport and a second machine.** `serve --stdio` behind a forced
