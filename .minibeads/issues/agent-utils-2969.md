@@ -1,6 +1,6 @@
 ---
 title: 'muse-trust-prompt-false-positive: transcript prose containing "workspace trust" blocks all delivery'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:
@@ -72,3 +72,5 @@ composer exists.
   the pane "waiting: hooks trust"; the real hooks dialog (no
   composer) still does.
 - Approval-marker union test updated; existing trust tests pass.
+
+Verified on main: dialog evidence landed in 7d74b41e6; trust tests Rust 25 Python 25 pass.
