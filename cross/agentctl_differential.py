@@ -2828,7 +2828,11 @@ def _muse_adoption(harness: Harness, report: Report) -> None:
 
 
 def _muse14_status(harness: Harness, report: Report) -> None:
-    """Muse 1.4 frames read as idle, staged or working alike; a paused goal reads idle and takes input."""
+    """Muse 1.4 frames read as idle, staged or working alike; a paused goal reads idle and takes input.
+
+    A headerless frame with no progress row is idle proof even when Herdr
+    says working (#2838): the busy-headerless case is that disagreement.
+    """
     case = harness.case("primary-muse14-status", {
         "harness": "muse", "custom_reported": True, "report_custom_session": True,
         "foreground_argv_mode": "missing",
@@ -2852,7 +2856,7 @@ def _muse14_status(harness: Harness, report: Report) -> None:
     headed_staged = "Muse Code 1.4.0\n" + staged.replace("YOLO", "Auto-review")
     frames = (("idle", "done", idle, "idle"), ("staged", "done", staged, "staged"),
               ("paused", "done", paused, "idle"), ("echo", "done", "Goal (paused)\n" + idle, "idle"),
-              ("busy-headerless", "working", paused, "working"), ("busy-headed", "working", headed, "idle"),
+              ("busy-headerless", "working", paused, "idle"), ("busy-headed", "working", headed, "idle"),
               ("headed-paused", "done", headed, "idle"), ("headed-staged", "idle", headed_staged, "staged"))
     for label, status, screen, expected in frames:
         _change(case, {"status": status, "screen": screen})
