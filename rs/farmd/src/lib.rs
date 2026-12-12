@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Wire schema name.
 pub const WIRE: &str = "farmd/wire/v1";
@@ -42,8 +42,11 @@ pub const HEADER_CAP: u64 = 64 * 1024;
 pub const BLOB_CAP: u64 = 512 * 1024 * 1024;
 /// Largest request JSON body (carried after the header, never inside it).
 pub const REQUEST_BODY_CAP: u64 = 256 * 1024;
-/// Largest response JSON body (one bounded queue page fits easily).
-pub const RESPONSE_BODY_CAP: u64 = 32 * 1024 * 1024;
+/// Largest response JSON body any verb may carry (per-verb caps are
+/// tighter; one byte-bounded queue page fits easily).
+pub const RESPONSE_BODY_CAP: u64 = 16 * 1024 * 1024;
+/// Serialized byte budget for one queue page, jobs and workers together.
+pub const QUEUE_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// Largest single log chunk a worker may send.
 pub const LOG_CHUNK_CAP: u64 = 1024 * 1024;
 /// Job classes.
@@ -387,10 +390,23 @@ pub struct TokenRecord {
 fn bad(what: &str) -> String {
     format!("corrupt-record: {what}")
 }
-fn bounded(s: &str, max: usize) -> bool {
+pub(crate) fn bounded(s: &str, max: usize) -> bool {
     s.len() <= max && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
 }
-fn unique(v: &[String]) -> bool {
+/// Replace control characters (git stderr carries escapes and carriage
+/// returns) so a genuine reason survives the record validator.
+pub(crate) fn clean_text(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+pub(crate) fn unique(v: &[String]) -> bool {
     let mut s: Vec<&String> = v.iter().collect();
     s.sort();
     s.windows(2).all(|w| w[0] != w[1])
@@ -467,6 +483,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
     if j.schema != JOB_SCHEMA
         || !safe_id(&j.id)
         || j.sequence == 0
+        || j.sequence >= u64::MAX - 1
         || !safe_id(&j.submitter)
         || !sha256_id(&j.body_sha256)
         || !states.contains(&j.state.as_str())
@@ -501,6 +518,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         let last = i + 1 == j.attempts.len();
         if !safe_id(&a.worker)
             || a.generation <= prev
+            || a.generation >= u64::MAX - 1
             || a.reason.as_deref().is_some_and(|s| !bounded(s, 4096))
             || a.outcome.as_deref().is_some_and(|o| !outcomes.contains(&o))
             // Only the live attempt of a running job may lack an outcome.
@@ -831,6 +849,48 @@ pub(crate) struct ServerAuth {
     pub signature: String,
 }
 
+/// A socket with an overall deadline: every read/write gets only the
+/// time remaining, so dripping a byte per timeout cannot extend it.
+pub(crate) struct DeadlineStream {
+    pub(crate) stream: TcpStream,
+    pub(crate) deadline: Instant,
+}
+impl DeadlineStream {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "overall deadline"))
+    }
+}
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?)).ok();
+        self.stream.read(buf)
+    }
+}
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?)).ok();
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Response body/blob caps by verb: a claim can never carry a blob, and
+/// only a download may carry bulk bytes back.
+fn response_caps(verb: &str) -> (u64, u64) {
+    match verb {
+        "queue" => (RESPONSE_BODY_CAP, 0),
+        "get-blob" => (HEADER_CAP, BLOB_CAP),
+        "get-log" => (HEADER_CAP, 65 << 20),
+        "status" | "submit" | "claim" | "cancel" | "report" | "upload" => (4 << 20, 0),
+        _ => (HEADER_CAP, 0),
+    }
+}
+
 /// One request per connection. The server first signs a fresh client nonce
 /// with its Ed25519 identity and the client verifies it against the pinned
 /// `server_key`: a squatted port receives no token and no command. This is
@@ -847,6 +907,38 @@ pub fn request(
     body: serde_json::Value,
     blob: &[u8],
 ) -> Result<(serde_json::Value, Vec<u8>), String> {
+    // Generous verb defaults; the worker passes lease-sized deadlines
+    // for renewals and reports through `request_with_deadline`.
+    let secs = match verb {
+        "get-blob" | "get-log" | "submit" | "upload" => 600,
+        "queue" => 120,
+        "append-log" => 60,
+        _ => 30,
+    };
+    request_with_deadline(
+        addr,
+        server_key,
+        token,
+        verb,
+        body,
+        blob,
+        Duration::from_secs(secs),
+    )
+}
+
+/// [`request`] under one overall deadline covering connect, proof,
+/// write, and response: a dripping endpoint cannot hold a caller (a
+/// lease renewal included) past it.
+pub fn request_with_deadline(
+    addr: &str,
+    server_key: &str,
+    token: Option<&str>,
+    verb: &str,
+    body: serde_json::Value,
+    blob: &[u8],
+    overall: Duration,
+) -> Result<(serde_json::Value, Vec<u8>), String> {
+    let deadline = Instant::now() + overall;
     let addr: SocketAddr = addr
         .parse()
         .map_err(|e| format!("bad-server: {addr} is not a numeric socket address: {e}"))?;
@@ -859,10 +951,13 @@ pub fn request(
         &unhex::<32>(server_key).ok_or("bad-server-key: want 64 lowercase hex")?,
     )
     .map_err(|e| format!("bad-server-key: {e}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or("overall deadline before connect")?;
+    let stream = TcpStream::connect_timeout(&addr, remaining.min(Duration::from_secs(10)))
         .map_err(|e| format!("connect {addr}: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
+    let mut r = BufReader::new(DeadlineStream { stream, deadline });
     let mut nonce = [0u8; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut nonce))
@@ -872,19 +967,17 @@ pub fn request(
         challenge: hex(&nonce),
     })
     .unwrap();
-    stream
+    r.get_mut()
         .write_all(format!("{hello}\n").as_bytes())
         .map_err(|e| format!("write challenge: {e}"))?;
-    let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let auth: ServerAuth = serde_json::from_str(read_header_line(&mut r)?.trim())
         .map_err(|e| format!("server-auth: malformed proof: {e}"))?;
     let signature = unhex::<64>(&auth.signature)
         .map(|b| ed25519_dalek::Signature::from_bytes(&b))
         .filter(|_| auth.schema == WIRE)
         .ok_or("server-auth: bad proof")?;
-    use ed25519_dalek::Verifier as _;
     pinned
-        .verify(&auth_message(&nonce), &signature)
+        .verify_strict(&auth_message(&nonce), &signature)
         .map_err(|_| "server-auth: signature does not match the pinned server key".to_string())?;
     let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let header = RequestHeader {
@@ -896,6 +989,7 @@ pub fn request(
         blob_sha256: (!blob.is_empty()).then(|| sha256_hex(blob)),
     };
     let line = serde_json::to_string(&header).map_err(|e| e.to_string())?;
+    let stream = r.get_mut();
     stream
         .write_all(line.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
@@ -904,16 +998,23 @@ pub fn request(
         .map_err(|e| format!("write request: {e}"))?;
     let resp: ResponseHeader = serde_json::from_str(read_header_line(&mut r)?.trim())
         .map_err(|e| format!("malformed response: {e}"))?;
-    if resp.schema != WIRE || resp.body_len > RESPONSE_BODY_CAP {
+    let (body_cap, blob_cap) = response_caps(verb);
+    if resp.schema != WIRE || resp.body_len > body_cap {
         return Err(format!(
-            "malformed response: schema {:?} body_len {}",
+            "malformed response: schema {:?} body_len {} over {verb} cap {body_cap}",
             resp.schema, resp.body_len
+        ));
+    }
+    if resp.blob_len > blob_cap {
+        return Err(format!(
+            "blob-too-large: {} bytes over cap {blob_cap} for {verb}",
+            resp.blob_len
         ));
     }
     let body: serde_json::Value =
         serde_json::from_slice(&read_exact_chunked(&mut r, resp.body_len)?)
             .map_err(|e| format!("malformed response body: {e}"))?;
-    let bytes = read_blob_cap(&mut r, resp.blob_len, &resp.blob_sha256, BLOB_CAP)?;
+    let bytes = read_blob_cap(&mut r, resp.blob_len, &resp.blob_sha256, blob_cap)?;
     if resp.ok {
         Ok((body, bytes))
     } else {

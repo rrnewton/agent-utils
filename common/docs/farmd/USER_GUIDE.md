@@ -31,18 +31,34 @@ Run `farmd help <command>` for each command's exact options.
   `--server-key HEX` (required): each connection opens with a fresh client
   nonce the server signs, verified before any token or command is sent, so
   a squatted port collects nothing. Challenge alone is not channel binding:
-  an attacker who can independently reach the genuine server could relay
-  it (in a dropped-tunnel topology the squatter cannot reach the loopback
-  server); the durable fix is SSH stdio or TLS.
+  the server is an unauthenticated signing oracle, and an attacker who can
+  independently reach it can relay a victim's nonce, then sit in the
+  plaintext connection and steal the token. A dropped tunnel does not by
+  itself prevent that — on a shared fleet the squatter usually has their
+  own account and SSH route to the server host, whose loopback accepts
+  every local user. Any tunnel use is therefore conditional on the server
+  host being unreachable to other users of the remote box (or both boxes
+  being effectively single-user), with `ExitOnForwardFailure=yes`, a
+  non-empty `allowed_submitters`, and acceptance that a remote local user
+  can still deny service at the tunnel endpoint and use the signing
+  oracle. If remote users can reach the origin, tunnel use waits for SSH
+  forced-command stdio or TLS, which is also the durable fix.
 - `serve --state DIR` listens on `127.0.0.1:7411` by default and refuses any
   non-loopback address as `non-loopback-listen`. Options, with defaults:
   `--lease-ms 15000`, `--protected-after-ms 1800000` (30 minutes),
   `--log-cap-bytes 8388608` (8 MiB), `--artifact-cap-bytes 67108864`
   (64 MiB), repeatable `--class-credit class=ms` (ci 7200000, benchmark
   3600000, batch 600000, backfill 0), `--connection-deadline-ms 30000`
-  (overall, per read and per write), `--worker-stale-ms 60000`, quotas
+  (overall per transfer, pool wait,
+  transaction-lock wait, and response write; the proof-and-header phase
+  gets a lease-sized slice of it and the post-response drain at most
+  250 ms), `--worker-stale-ms 60000`, quotas
   `--max-queued-jobs 1000`, `--max-active-per-submitter 500`,
-  `--max-state-bytes 68719476736` (blobs+logs), `--retain-terminal-jobs
+  `--max-state-bytes 68719476736` (committed blobs+logs, truncation
+  markers included; GC of orphans and crash temps runs before each quota
+  decision, records are bounded by counts rather than these bytes, and
+  in-flight staging is bounded by the connection pools and per-verb caps
+  instead), `--retain-terminal-jobs
   1000` (older records/logs and orphan blobs are deleted, idempotency with
   them), `--attempt-grace-ms 3600000` past a job's timeout. Zero or
   huge configuration refuses as `bad-config`; a state root is created
@@ -58,7 +74,10 @@ Run `farmd help <command>` for each command's exact options.
   name to `argv` and allowed `classes`. Placeholders are `{checkout}`,
   `{work}`, `{job_id}` only. The worker polls and advertises itself even
   when vetoed or full — so `queue --explain` can say so — but claims only
-  with a free slot, no exclusive job running, and no veto file.
+  with a free slot, no exclusive job running, and no veto file — and veto
+  and slots are re-decided locally, atomically with the worker's own
+  accounting, for every job a server hands it, so a buggy or relayed
+  endpoint gets a could-not-run report and no spawn.
 - `submit` needs `--idempotency-key` and `--profile`; `--class` defaults to
   `ci` (also `benchmark`, `batch`, `backfill`), `--cpus 1`,
   `--memory-bytes 0`, `--disk-bytes 0`, `--timeout-secs 3600`,
@@ -78,16 +97,29 @@ Run `farmd help <command>` for each command's exact options.
 
 Under the state root, one collection per directory: `jobs/<id>.json`,
 `blobs/<sha256>`, `logs/<id>.log`, `workers/<id>.json`, `tokens/<id>.json`,
-plus one lock. Records publish by exclusive write-temp, fsync, rename,
+`staging/` for in-flight blobs, plus the locks and identity. Records publish by exclusive write-temp, fsync, rename,
 directory fsync, and are revalidated semantically (schema, ids, state and
 attempt shape, outputs, object ids, duplicates) at state load, worker
-claim, and client collect — not merely parsed. Connections are read
-concurrently under an overall deadline, authenticated and capped per verb
-from the header before any body or blob, then each verb is one locked
-transaction under a file lock `handle` itself takes (mint too), over
-records reloaded from disk; a slow client occupies only its own thread,
-and at most two bulk (>1 MiB blob) connections run at once so renewals
-never queue behind a transfer. Clients too refuse any non-loopback or DNS `--server`.
+claim, and client collect — not merely parsed — and again before every
+record the server itself saves, so a bad exit code, control character, or
+duplicate output is refused at the write boundary instead of bricking the
+next load. Connections are read concurrently under overall deadlines,
+authenticated and capped per verb from the header before any body or blob,
+then each verb is one locked transaction under a file lock `handle` itself
+takes (mint too), re-authenticating under it, over records reloaded from
+disk. Pools are separate: 128 pre-auth connections on a short deadline
+(excess shed at once), then 32 lease verbs (renew/report), 32 other
+small verbs, and 2 bulk
+connections — downloads included, permits held through the response — so
+an authenticated renewal does not queue behind a transfer. That is not a
+denial-of-service proof: a persistent local flooder can still refill the
+pre-auth pool, and record reloads, GC/quota directory scans, and log
+chunks of at most 1 MiB still happen inside the transaction. Bundle and
+artifact bytes are staged and fsynced outside the lock and published by
+rename; downloads are authorised inside it and read after it. Clients
+carry one overall deadline per request (lease-sized for worker renewals
+and reports, the setup bound for a bundle fetch) and per-verb response
+caps, and refuse any non-loopback or DNS `--server`.
 Restart recovery is reading the records back:
 queued jobs stay queued, running jobs live or expire by their leases.
 
@@ -105,8 +137,9 @@ statically fit may take disjoint work. Worker records older than the
 staleness bound govern neither submit refusal nor explanations, and an
 advertisement must be internally consistent and is bounded by the server's
 own running attempts. Otherwise jobs order by
-submission time minus class credit, then sequence. No quotas or usage
-accounting until a second submitter is real.
+submission time minus class credit, then sequence. The quotas above are
+real but coarse: no per-submitter bytes or usage accounting, and the
+queued count is checked at submit, so requeues can pass it.
 
 ## Leases, logs, artifacts, failure
 
@@ -125,9 +158,12 @@ queued job ends it `cancelled`; a running worker learns on renewal, stops
 its group, and reports `aborted` with proof of what was signalled.
 
 The child's log is drained into a local file capped at the server cap plus
-one byte (the rest discarded as it arrives) and appends in chunks by
-expected offset, with an explicit truncation marker; a wrong offset
-refuses. Artifacts are size-checked from metadata before any read. Git
+one byte (the rest discarded as it arrives), with bounded drain shutdown
+after the attempt ends, and appends in chunks by expected offset, with an
+explicit truncation marker; a wrong offset refuses, and a failed final
+log push fails the job rather than succeeding on an incomplete log.
+Reports retry transient failures with the lease renewed between attempts.
+The worker keeps the newest 20 finished attempt directories. Artifacts are size-checked from metadata before any read. Git
 runs with no operator environment or config, under the setup bound. The server log is the current or last
 attempt's — a fresh claim resets log and artifacts, while attempt history
 keeps the reasons. Declared outputs that exist upload individually under
@@ -139,8 +175,10 @@ on the worker.
 One request per connection: a small single-line strict JSON header
 (`farmd/wire/v1`, at most 64 KiB, verb, token, body/blob lengths and blob
 SHA-256), then the JSON body, then raw blob bytes; the response has the
-same framing, so no record rides inside a header. `queue` paginates
-(`offset`/`limit`, at most 100) and the CLI aggregates every page. Verbs: `submit`,
+same framing, so no record rides inside a header. `queue` paginates at
+most 100 rows and 8 MiB of serialized rows per page; the CLI follows
+sequence/worker cursors (a raw `offset` page remains), so a maximal record
+cannot pass the client cap and a pruned record skips nothing. Verbs: `submit`,
 `claim`, `renew`, `append-log`, `upload`, `get-blob`, `get-log`, `report`,
 `cancel`, `status`, `queue`. Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
@@ -150,17 +188,19 @@ transaction (an expired-lease sweep may still run).
 Named gaps: static worker capacity/profiles are advertised, not bound at
 enrollment (running work is server-derived; a leaked worker token can
 still lie about static capacity); bulk blobs are held in RAM under their
-per-verb caps rather than streamed to disk; declared checkout/CPU/memory
-limits are not enforced; custody is the proven process group plus a
-parent-death signal on the leader — `setsid` descendants and a killed
-worker's tree need the cgroup work; credits have no per-submitter class
+per-verb caps and two bulk permits rather than streamed; declared
+checkout/CPU/memory limits are not enforced; custody is the proven process
+group plus a parent-death signal on the leader and bounded log-drain
+shutdown — a flooding `setsid` descendant cannot hang collection or leak
+the slot, but it and a killed worker's tree survive until the cgroup
+work; a persistent local flooder can deny the pre-auth pool; credits have no per-submitter class
 ACL beyond the active-job quota; `queue` shows worker records to any
 submitter; wall-clock steps move leases.
 
 Not slice 1, and not smuggled in as flags: a second machine, SSH transport,
 TLS, containers, the local governor (the veto file stands in for local
 admission; the scrubbed, staleness-bounded governor is a later input), gate
-or hub integration, real validation, runner populations, quotas, step-level
+or hub integration, real validation, runner populations, step-level
 distribution, Windows, unowned boxes, high availability. A full bundle of a
 large repository is knowingly wasteful; origin fetch or warm clones are a
 named gate before real validation. See RELATED_WORK.md for why this exists

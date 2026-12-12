@@ -156,6 +156,23 @@ impl Ctx {
             blob,
         )
     }
+    fn call_deadline(
+        &self,
+        verb: &str,
+        body: serde_json::Value,
+        blob: &[u8],
+        overall: Duration,
+    ) -> Result<(serde_json::Value, Vec<u8>), String> {
+        request_with_deadline(
+            &self.addr,
+            &self.server_key,
+            Some(&self.token),
+            verb,
+            body,
+            blob,
+            overall,
+        )
+    }
 }
 
 type Running = Vec<((String, u64), Resources)>;
@@ -167,6 +184,35 @@ struct Grant {
     lease_ms: u64,
     log_cap: u64,
     artifact_cap: u64,
+}
+
+/// Worker retention: the newest 20 finished attempt directories, plus
+/// every running one; bundles and checkouts do not accumulate forever.
+fn prune_attempts(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) {
+    let dir = cfg.state_dir.join("attempts");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let live: Vec<String> = running
+        .iter()
+        .map(|((id, g), _)| format!("{id}-g{g}"))
+        .collect();
+    let mut done: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| !live.contains(&e.file_name().to_string_lossy().into_owned()))
+        .map(|e| {
+            (
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH),
+                e.path(),
+            )
+        })
+        .collect();
+    done.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    for (_, path) in done.into_iter().skip(20) {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
 
 /// Poll, claim, and run forever. A server that is down starts nothing new;
@@ -185,10 +231,11 @@ pub fn run(
         token,
         cfg,
     };
+    prune_attempts(&ctx.cfg, &[]);
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     loop {
         let ad = advertise(&ctx.cfg, &running.lock().unwrap());
-        match ctx.call("claim", json!({"ad": ad}), &[]) {
+        match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
                 let claimed = (|| -> Result<(Job, Grant), String> {
                     let job: Job =
@@ -213,17 +260,41 @@ pub fn run(
                 })();
                 match claimed {
                     Ok((job, grant)) => {
-                        running.lock().unwrap().push((
-                            (job.id.clone(), grant.generation),
-                            job.spec.resources.clone(),
-                        ));
+                        // Admission is decided here, atomically with the
+                        // accounting: a buggy or relayed server that hands
+                        // a vetoed or full worker a job anyway gets a
+                        // could-not-run report and no spawn. No farm lease
+                        // overrides the veto or the slot count.
+                        let refusal = {
+                            let mut r = running.lock().unwrap();
+                            if ctx.cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
+                                Some("vetoed here: the local veto stands".to_string())
+                            } else if r.len() as u64 >= ctx.cfg.slots {
+                                Some(format!(
+                                    "no free slot here: {} of {} running",
+                                    r.len(),
+                                    ctx.cfg.slots
+                                ))
+                            } else {
+                                r.push((
+                                    (job.id.clone(), grant.generation),
+                                    job.spec.resources.clone(),
+                                ));
+                                None
+                            }
+                        };
                         let (c, r) = (ctx.clone(), running.clone());
                         std::thread::spawn(move || {
                             let key = (job.id.clone(), grant.generation);
-                            execute(&c, &job, grant, &r);
+                            execute(&c, &job, grant, &r, refusal);
                             // By job and generation: a reclaimed attempt of
                             // the same job keeps its own accounting.
-                            r.lock().unwrap().retain(|(x, _)| x != &key);
+                            let snapshot = {
+                                let mut r = r.lock().unwrap();
+                                r.retain(|(x, _)| x != &key);
+                                r.clone()
+                            };
+                            prune_attempts(&c.cfg, &snapshot);
                         });
                         continue; // fill other free slots before sleeping
                     }
@@ -372,10 +443,13 @@ fn prepare(
     if Instant::now() >= deadline {
         return Err("setup-timeout: before input fetch".into());
     }
-    let (_, bundle) = ctx.call(
+    let (_, bundle) = ctx.call_deadline(
         "get-blob",
         json!({"job_id": job.id, "sha256": sha, "generation": generation}),
         &[],
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("setup-timeout: before input fetch")?,
     )?;
     if sha256_hex(&bundle) != sha {
         return Err(format!(
@@ -423,7 +497,14 @@ struct LogSync {
 
 impl LogSync {
     /// Send the unsynced suffix in bounded chunks, never rereading the log.
-    fn push(&mut self, ctx: &Ctx, job: &Job, generation: u64) -> Result<(), String> {
+    fn push(
+        &mut self,
+        ctx: &Ctx,
+        job: &Job,
+        generation: u64,
+        budget: Duration,
+    ) -> Result<(), String> {
+        let until = Instant::now() + budget;
         let Ok(mut f) = std::fs::File::open(&self.path) else {
             return Ok(());
         };
@@ -434,10 +515,14 @@ impl LogSync {
             f.seek(SeekFrom::Start(self.local))
                 .and_then(|_| f.read_exact(&mut chunk))
                 .map_err(|e| e.to_string())?;
-            let (body, _) = ctx.call(
+            let (body, _) = ctx.call_deadline(
                 "append-log",
                 json!({"job_id": job.id, "generation": generation, "offset": self.server}),
                 &chunk,
+                until
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or("append-log past its budget")?,
             )?;
             self.local += n;
             self.server = body["log_bytes"].as_u64().unwrap_or(self.server);
@@ -459,6 +544,7 @@ struct Lease {
     phase: Mutex<String>,
     gate: Mutex<()>,
     interval: Duration,
+    lease_ms: u64,
 }
 
 impl Lease {
@@ -474,6 +560,7 @@ impl Lease {
             phase: Mutex::new("setup".into()),
             gate: Mutex::new(()),
             interval,
+            lease_ms: grant.lease_ms,
         });
         let l = lease.clone();
         std::thread::spawn(move || {
@@ -494,17 +581,23 @@ impl Lease {
         lease
     }
 
+    /// A lease-sized overall deadline for renewals and reports.
+    fn deadline(&self) -> Duration {
+        Duration::from_millis((self.lease_ms * 2 / 3).clamp(250, 10_000))
+    }
+
     /// One renewal, updating cancellation/fencing. Returns cancellation.
     fn renew(&self, ctx: &Ctx) -> Result<bool, String> {
         let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if self.stop.load(Ordering::SeqCst) {
             return Ok(self.cancelled.load(Ordering::SeqCst));
         }
-        match ctx.call(
+        match ctx.call_deadline(
             "renew",
             json!({"job_id": self.job_id, "generation": self.generation,
                    "progress": self.phase.lock().unwrap().clone()}),
             &[],
+            self.deadline(),
         ) {
             Ok((body, _)) => {
                 let c = body["cancel_requested"].as_bool() == Some(true);
@@ -529,16 +622,40 @@ fn report(
     exit: Option<i64>,
     missing: Vec<String>,
 ) {
-    let _g = lease.gate.lock().unwrap_or_else(|e| e.into_inner());
-    lease.stop.store(true, Ordering::SeqCst);
-    if let Err(e) = ctx.call(
-        "report",
-        json!({"job_id": lease.job_id, "generation": lease.generation, "outcome": outcome,
-               "reason": truncate_str(reason, 4000), "exit_code": exit, "missing_outputs": missing}),
-        &[],
-    ) {
-        eprintln!("farmd worker: report {}: {e}", lease.job_id);
+    // Transient failures retry with the lease renewed between attempts,
+    // so one dropped response does not become a duplicate execution.
+    // The gate still serialises each attempt against renewal.
+    for attempt in 0..4 {
+        let result = {
+            let _g = lease.gate.lock().unwrap_or_else(|e| e.into_inner());
+            ctx.call_deadline(
+                "report",
+                json!({"job_id": lease.job_id, "generation": lease.generation, "outcome": outcome,
+                       "reason": truncate_str(&clean_text(reason), 4000), "exit_code": exit,
+                       "missing_outputs": missing}),
+                &[],
+                lease.deadline(),
+            )
+        };
+        match result {
+            Ok(_) => break,
+            Err(e) if e.starts_with("stale-generation") || e.starts_with("bad-") => {
+                eprintln!("farmd worker: report {}: {e}", lease.job_id);
+                break;
+            }
+            Err(e) => {
+                eprintln!(
+                    "farmd worker: report {} attempt {attempt}: {e}",
+                    lease.job_id
+                );
+                if attempt < 3 {
+                    let _ = lease.renew(ctx);
+                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+                }
+            }
+        }
     }
+    lease.stop.store(true, Ordering::SeqCst);
 }
 
 /// The child's stdout/stderr pipe, drained into the local log up to the
@@ -568,7 +685,18 @@ fn capped_log(
         };
         let mut left = cap + 1;
         let mut buf = [0u8; 8192];
+        // Bounded shutdown: after stop, drain what is already buffered
+        // for a short grace only. A flooding setsid descendant (outside
+        // the proven group; cgroup custody is the named gap) can neither
+        // hang collection nor leak the slot, though it survives.
+        let mut stop_since: Option<Instant> = None;
         loop {
+            if s.load(Ordering::SeqCst) {
+                let since = *stop_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_millis(500) {
+                    break;
+                }
+            }
             match read.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -606,7 +734,13 @@ fn stop_group(child: &mut Child, pid: i32) -> String {
     format!("signalled own process group {pid} SIGTERM then SIGKILL; group gone: {gone}")
 }
 
-fn execute(ctx: &Ctx, job: &Job, grant: Grant, running: &Arc<Mutex<Running>>) {
+fn execute(
+    ctx: &Ctx,
+    job: &Job,
+    grant: Grant,
+    running: &Arc<Mutex<Running>>,
+    refusal: Option<String>,
+) {
     let generation = grant.generation;
     let lease = Lease::start(ctx.clone(), job.id.clone(), grant);
     let attempt = ctx
@@ -638,9 +772,12 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, running: &Arc<Mutex<Running>>) {
             &log.path,
             format!("[farmd could-not-run] {}\n", truncate_str(&e, 4000)),
         );
-        let _ = log.push(ctx, job, generation);
+        let _ = log.push(ctx, job, generation, Duration::from_secs(30));
         report(ctx, &lease, "could_not_run", &e, None, vec![]);
     };
+    if let Some(e) = refusal {
+        return fail_setup(&mut log, e);
+    }
     // Recheck everything local, not just profile: the farm's placement
     // never overrides this box's submitters, labels, or capacity.
     let others: Vec<Resources> = running
@@ -775,7 +912,7 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, running: &Arc<Mutex<Running>>) {
         return fail_setup(&mut log, "child is not its own process group".into());
     }
     let (start, mut next_log) = (Instant::now(), Instant::now() + lease.interval);
-    let (outcome, mut reason, exit) = loop {
+    let (mut outcome, mut reason, exit) = loop {
         if let Ok(Some(status)) = child.try_wait() {
             let code = status.code().map(|c| c as i64);
             // Background members do not outlive the attempt or its slot.
@@ -816,7 +953,8 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, running: &Arc<Mutex<Running>>) {
         }
         if Instant::now() >= next_log {
             next_log = Instant::now() + lease.interval;
-            let _ = log.push(ctx, job, generation);
+            // Bounded, so a slow path cannot delay timeout/cancel.
+            let _ = log.push(ctx, job, generation, Duration::from_secs(2));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -827,7 +965,13 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, running: &Arc<Mutex<Running>>) {
         lease.stop.store(true, Ordering::SeqCst);
         return;
     }
-    let _ = log.push(ctx, job, generation);
+    if let Err(e) = log.push(ctx, job, generation, Duration::from_secs(60)) {
+        // No success on an incomplete log.
+        reason = format!("{reason}; final log push failed: {e}");
+        if outcome == "succeeded" {
+            outcome = "failed";
+        }
+    }
     let mut missing = vec![];
     let mut left = grant.artifact_cap;
     let work_real = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());

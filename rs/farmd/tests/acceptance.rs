@@ -4,11 +4,13 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_farmd");
@@ -1522,4 +1524,937 @@ fn background_members_and_symlink_outputs_do_not_escape() {
     let done = f.wait_state(&id, &["succeeded", "failed"]);
     assert_eq!(done["job"]["missing_outputs"], json!(["out.txt"]), "{done}");
     assert!(done["job"]["artifacts"].as_array().unwrap().is_empty());
+}
+
+/// A raw connection past the server proof, for withholding bytes a real
+/// client would send.
+fn raw_proven(addr: &str) -> (std::net::TcpStream, BufReader<std::net::TcpStream>) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let c = json!({"schema": "farmd/wire/v1", "challenge": "0".repeat(64)});
+    s.write_all(format!("{c}\n").as_bytes()).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut proof = String::new();
+    r.read_line(&mut proof).unwrap();
+    assert!(proof.contains("signature"), "{proof}");
+    (s, r)
+}
+
+fn raw_header(s: &mut std::net::TcpStream, token: &str, verb: &str, body: &Value, blob: &[u8]) {
+    let h = json!({"schema": "farmd/wire/v1", "verb": verb, "token": token,
+        "body_len": body.to_string().len(), "blob_len": blob.len(),
+        "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(blob)) }});
+    s.write_all(format!("{h}\n").as_bytes()).unwrap();
+}
+
+type StubHandler = Box<dyn FnMut(&str, &Value, &[u8]) -> Result<(Value, Vec<u8>), String> + Send>;
+
+/// A hostile-but-pinned endpoint: it signs correctly (as a relay would
+/// arrange) and then says whatever the handler says.
+struct Stub {
+    addr: String,
+    key: String,
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn stub(handler: StubHandler) -> Stub {
+    use ed25519_dalek::Signer as _;
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let key: String = signing
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let records = seen.clone();
+    let handler = Arc::new(Mutex::new(handler));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let (signing, records, handler) = (signing.clone(), records.clone(), handler.clone());
+            std::thread::spawn(move || {
+                s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let c: Value = serde_json::from_str(line.trim()).unwrap();
+                let nonce: Vec<u8> = (0..32)
+                    .map(|i| {
+                        u8::from_str_radix(&c["challenge"].as_str().unwrap()[2 * i..2 * i + 2], 16)
+                            .unwrap()
+                    })
+                    .collect();
+                let mut msg = b"farmd/wire/v1 server-auth\n".to_vec();
+                msg.extend_from_slice(&nonce);
+                let sig: String = signing
+                    .sign(&msg)
+                    .to_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let _ = s.write_all(
+                    format!("{}\n", json!({"schema": "farmd/wire/v1", "signature": sig}))
+                        .as_bytes(),
+                );
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let h: Value = serde_json::from_str(line.trim()).unwrap();
+                let mut body = vec![0u8; h["body_len"].as_u64().unwrap() as usize];
+                r.read_exact(&mut body).unwrap();
+                let mut blob = vec![0u8; h["blob_len"].as_u64().unwrap() as usize];
+                r.read_exact(&mut blob).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let verb = h["verb"].as_str().unwrap().to_string();
+                records.lock().unwrap().push((verb.clone(), body.clone()));
+                let result = handler.lock().unwrap()(&verb, &body, &blob);
+                let (ok, error, body, blob) = match result {
+                    Ok((b, b2)) => (true, Value::Null, b, b2),
+                    Err(e) => (false, json!(e), json!({}), vec![]),
+                };
+                let body = body.to_string();
+                let resp = json!({"schema": "farmd/wire/v1", "ok": ok, "error": error,
+                    "body_len": body.len(), "blob_len": blob.len(),
+                    "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(&blob)) }});
+                let _ = s.write_all(format!("{resp}\n{body}").as_bytes());
+                let _ = s.write_all(&blob);
+            });
+        }
+    });
+    Stub { addr, key, seen }
+}
+
+fn running_job(id: &str, profile: &str) -> Value {
+    json!({"schema": "farmd/job/v1", "id": id, "sequence": 1, "submitter": "me",
+        "body_sha256": "0".repeat(64), "spec": spec(id, profile), "state": "running",
+        "submitted_ms": 1, "updated_ms": 1,
+        "attempts": [{"worker": "w1", "generation": 1, "lease_expires_ms": 9999999999999u64,
+                      "started_ms": 1, "outcome": null, "reason": null}],
+        "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
+        "artifacts": [], "missing_outputs": [], "stale_rejections": [],
+        "result_reason": null, "exit_code": null, "progress": null})
+}
+
+fn grant(job: Value) -> Value {
+    json!({"job": job, "generation": 1, "lease_ms": 30000,
+           "log_cap_bytes": 1048576, "artifact_cap_bytes": 1048576})
+}
+
+/// Start a worker (slots, profiles, pre-existing veto) against a stub.
+fn stub_worker(
+    f: &mut Farm,
+    st: &Stub,
+    slots: u64,
+    vetoed: bool,
+    profiles: Vec<(&str, Vec<String>)>,
+) {
+    let veto = f.dir.join("stub.veto");
+    if vetoed {
+        std::fs::write(&veto, "no").unwrap();
+    }
+    let profiles: BTreeMap<&str, Value> = profiles
+        .into_iter()
+        .map(|(n, a)| (n, json!({"argv": a, "classes": ["ci"]})))
+        .collect();
+    let cfg = json!({"state_dir": f.dir.join("stub-state"), "slots": slots, "cpus": 8,
+        "memory_bytes": 8000000000u64, "disk_bytes": 20000000000u64, "labels": ["linux"],
+        "veto_file": veto, "poll_ms": 50, "renew_ms": 100, "profiles": profiles});
+    let path = f.dir.join("stub.json");
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    let err = std::fs::File::create(f.dir.join("stub.err")).unwrap();
+    let child = Command::new(BIN)
+        .args(["worker", "--config"])
+        .arg(&path)
+        .args([
+            "--server",
+            &st.addr,
+            "--server-key",
+            &st.key,
+            "--token-file",
+        ])
+        .arg(f.dir.join("w1.token"))
+        .stderr(err)
+        .spawn()
+        .unwrap();
+    f.workers.push(("stub".into(), child));
+}
+
+fn stub_verb(verb: &str, body: &Value, blob: &[u8]) -> Option<Result<(Value, Vec<u8>), String>> {
+    Some(Ok(match verb {
+        "renew" => (
+            json!({"cancel_requested": false, "lease_expires_ms": 1}),
+            vec![],
+        ),
+        "append-log" => (
+            json!({"log_bytes": body["offset"].as_u64().unwrap_or(0) + blob.len() as u64,
+                   "truncated": false}),
+            vec![],
+        ),
+        "upload" | "report" => (json!({}), vec![]),
+        _ => return None,
+    }))
+}
+
+#[test]
+fn relayed_claim_cannot_override_veto_slots_or_collect_id() {
+    // Veto: a pinned endpoint that hands a vetoed worker a job anyway
+    // gets a could-not-run report, and nothing spawns.
+    let mut f = Farm::new("relayveto", &[]);
+    let sentinel = f.dir.join("ran");
+    let s = f.script(
+        "run.sh",
+        &format!("touch {}; printf ok > \"$2/out.txt\"", sentinel.display()),
+    );
+    let mut claims = 0;
+    let st = stub(Box::new(move |verb, body, blob| {
+        if let Some(r) = stub_verb(verb, body, blob) {
+            return r;
+        }
+        claims += 1;
+        Ok((
+            if claims == 1 {
+                grant(running_job("job-veto", "check"))
+            } else {
+                json!({"job": null, "why": "none"})
+            },
+            vec![],
+        ))
+    }));
+    stub_worker(&mut f, &st, 1, true, vec![("check", argv(&s, "w1"))]);
+    let report = wait_until("veto report", || {
+        st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(v, _)| v == "report")
+            .map(|(_, b)| b.clone())
+    });
+    assert_eq!(report["outcome"], "could_not_run", "{report}");
+    assert!(
+        report["reason"].as_str().unwrap().contains("veto"),
+        "{report}"
+    );
+    assert!(!sentinel.exists(), "vetoed worker spawned the profile");
+    f.kill_worker("stub");
+
+    // Slots: a second job for a one-slot worker already running one.
+    let mut g = Farm::new("relayslots", &[]);
+    let sentinel = g.dir.join("extra-ran");
+    let long = g.script("long.sh", "sleep 3; printf ok > \"$2/out.txt\"");
+    let extra = g.script(
+        "extra.sh",
+        &format!("touch {}; printf ok > \"$2/out.txt\"", sentinel.display()),
+    );
+    let mut claims = 0;
+    let st = stub(Box::new(move |verb, body, blob| {
+        if let Some(r) = stub_verb(verb, body, blob) {
+            return r;
+        }
+        claims += 1;
+        Ok((
+            match claims {
+                1 => grant(running_job("job-long", "long")),
+                2 => grant(running_job("job-extra", "extra")),
+                _ => json!({"job": null, "why": "none"}),
+            },
+            vec![],
+        ))
+    }));
+    stub_worker(
+        &mut g,
+        &st,
+        1,
+        false,
+        vec![("long", argv(&long, "w1")), ("extra", argv(&extra, "w1"))],
+    );
+    let report = wait_until("slots report", || {
+        st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(v, b)| v == "report" && b["job_id"] == "job-extra")
+            .map(|(_, b)| b.clone())
+    });
+    assert_eq!(report["outcome"], "could_not_run", "{report}");
+    assert!(
+        report["reason"].as_str().unwrap().contains("slot"),
+        "{report}"
+    );
+    assert!(!sentinel.exists(), "one-slot worker ran a second job");
+    g.kill_worker("stub");
+
+    // Collect: a record for another job is refused before any write, and
+    // a small verb may not carry a bulk blob back.
+    let st = stub(Box::new(|verb, _, _| match verb {
+        "status" => Ok((json!({"job": running_job("job-other", "check")}), vec![])),
+        "queue" => Ok((json!({"jobs": []}), vec![b'x'; 2 << 20])),
+        _ => Ok((json!({}), vec![])),
+    }));
+    let out = g.dir.join("collected");
+    let o = g.cli(&[
+        "collect",
+        "--job",
+        "job-wanted",
+        "--out",
+        out.to_str().unwrap(),
+        "--server",
+        &st.addr,
+        "--server-key",
+        &st.key,
+        "--token-file",
+        g.dir.join("me.token").to_str().unwrap(),
+    ]);
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("record-id-mismatch"),
+        "{o:?}"
+    );
+    assert!(!out.exists());
+    let e = farmd::request(&st.addr, &st.key, Some("t"), "queue", json!({}), &[]).unwrap_err();
+    assert!(e.contains("blob-too-large"), "{e}");
+}
+
+#[test]
+fn own_writes_stay_valid_and_quota_covers_logs_gc_and_temps() {
+    let f = Farm::new("ownwrites", &["--lease-ms", "30000"]);
+    f.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = f.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    // Every field the loader rejects is refused at the write boundary;
+    // none of them bricks the farm for the next verb.
+    let e = f
+        .call(
+            "w1",
+            "renew",
+            json!({"job_id": id, "generation": gen, "progress": "a\u{1}b"}),
+            &[],
+        )
+        .unwrap_err();
+    assert!(e.starts_with("bad-progress"), "{e}");
+    for (body, name) in [
+        (
+            json!({"job_id": id, "generation": gen, "outcome": "succeeded",
+                   "reason": "ok", "exit_code": 99999}),
+            "bad-exit-code",
+        ),
+        (
+            json!({"job_id": id, "generation": gen, "outcome": "succeeded",
+                   "reason": "x\u{1b}[31my"}),
+            "bad-reason",
+        ),
+        (
+            json!({"job_id": id, "generation": gen, "outcome": "succeeded",
+                   "reason": "ok", "missing_outputs": ["out.txt", "out.txt"]}),
+            "bad-report",
+        ),
+    ] {
+        let e = f.call("w1", "report", body, &[]).unwrap_err();
+        assert!(e.starts_with(name), "{name}: {e}");
+        assert_eq!(f.status(&id)["job"]["state"], "running", "farm bricked");
+    }
+    f.call(
+        "w1",
+        "report",
+        json!({"job_id": id, "generation": gen, "outcome": "succeeded",
+               "reason": "exit 0", "exit_code": 0}),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(f.status(&id)["job"]["state"], "succeeded");
+
+    // Logs count against the state quota; GC (orphans and crash temps)
+    // runs before the quota decision, not after it.
+    let g = Farm::new(
+        "logquota",
+        &["--lease-ms", "30000", "--max-state-bytes", "2000"],
+    );
+    g.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = g.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = g.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    let e = g
+        .call(
+            "w1",
+            "append-log",
+            json!({"job_id": id, "generation": gen, "offset": 0}),
+            &vec![b'x'; 50_000],
+        )
+        .unwrap_err();
+    assert!(e.starts_with("quota:"), "{e}");
+    g.call(
+        "w1",
+        "append-log",
+        json!({"job_id": id, "generation": gen, "offset": 0}),
+        &[b'x'; 100],
+    )
+    .unwrap();
+    let orphan = g.dir.join(format!("state/blobs/{}", "a".repeat(64)));
+    let temps = [
+        g.dir.join("state/blobs/.tmp-crash"),
+        g.dir.join("state/logs/.tmp-crash"),
+    ];
+    std::fs::write(&orphan, vec![b'o'; 10_000]).unwrap();
+    for t in &temps {
+        std::fs::write(t, vec![b't'; 10_000]).unwrap();
+    }
+    g.call(
+        "w1",
+        "upload",
+        json!({"job_id": id, "generation": gen, "path": "out.txt"}),
+        &vec![b'y'; 500],
+    )
+    .unwrap();
+    assert!(!orphan.exists() && temps.iter().all(|t| !t.exists()));
+
+    // A reclaim clears artifacts; their blobs must not wedge the quota.
+    let h = Farm::new(
+        "reclaimquota",
+        &["--lease-ms", "400", "--max-state-bytes", "1000"],
+    );
+    h.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = h.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = h.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    h.call(
+        "w1",
+        "upload",
+        json!({"job_id": id, "generation": gen, "path": "out.txt"}),
+        &vec![b'a'; 800],
+    )
+    .unwrap();
+    h.wait_state(&id, &["queued"]);
+    let gen = h.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    h.call(
+        "w1",
+        "upload",
+        json!({"job_id": id, "generation": gen, "path": "out.txt"}),
+        &vec![b'b'; 800],
+    )
+    .unwrap();
+}
+
+#[test]
+fn drain_and_preauth_drips_cannot_hold_the_farm() {
+    let f = Farm::new("drips", &["--connection-deadline-ms", "10000"]);
+    // Post-response drain: dripping a byte per inactivity window after a
+    // refusal still gets the socket closed on the overall deadline.
+    let mut s = std::net::TcpStream::connect(&f.addr).unwrap();
+    s.write_all(b"nope\n").unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    assert!(line.contains("malformed-challenge"), "{line}");
+    let mut body = [0u8; 2];
+    r.read_exact(&mut body).unwrap();
+    // The write side is already half-closed, so EOF proves nothing:
+    // the slot is free only when the socket itself refuses more drips.
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mut drip, flag) = (s.try_clone().unwrap(), stop.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dripper = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !flag.load(Ordering::SeqCst) {
+            if drip.write_all(b"x").is_err() {
+                let _ = tx.send(start.elapsed());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let closed = rx.recv_timeout(Duration::from_secs(3));
+    stop.store(true, Ordering::SeqCst);
+    dripper.join().unwrap();
+    assert!(
+        closed.is_ok_and(|d| d < Duration::from_secs(3)),
+        "drain held the slot past 3s of dripping"
+    );
+    // Forty unauthenticated partial challenges (past the old 32-slot
+    // pool) leave a legitimate client its own way in.
+    let mut drips = Vec::new();
+    for _ in 0..40 {
+        let mut s = std::net::TcpStream::connect(&f.addr).unwrap();
+        s.write_all(b"{").unwrap();
+        drips.push(s);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    f.call("me", "queue", json!({}), &[]).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "pre-auth drips wedged the farm for {:?}",
+        start.elapsed()
+    );
+    drop(drips);
+    // Thirty-two authenticated small connections withholding their
+    // bodies fill that pool, not the lease pool a renewal needs.
+    f.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let id = f.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let (mut s, _r) = raw_proven(&f.addr);
+        raw_header(&mut s, &f.tokens["me"], "queue", &json!({}), &[]);
+        held.push(s);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    f.call("w1", "renew", json!({"job_id": id, "generation": gen}), &[])
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "renewal queued behind small verbs"
+    );
+    drop(held);
+}
+
+#[test]
+fn downloads_take_bulk_permits_and_revocation_reaches_the_transaction() {
+    let f = Farm::new(
+        "bulkdl",
+        &["--lease-ms", "30000", "--connection-deadline-ms", "10000"],
+    );
+    let mut s = spec("j", "check");
+    s["input"] = json!({"kind": "git-bundle", "commit": "0".repeat(40), "tree": "0".repeat(40)});
+    let job = f.submit(s, &vec![b'b'; 1000])["job"].clone();
+    let (id, sha) = (
+        job["id"].as_str().unwrap().to_string(),
+        job["spec"]["input"]["blob_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    // Two get-blob connections withholding their bodies hold both bulk
+    // permits; a third download queues, a small verb does not.
+    let body = json!({"job_id": id, "sha256": sha});
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (mut s, _r) = raw_proven(&f.addr);
+        raw_header(&mut s, &f.tokens["me"], "get-blob", &body, &[]);
+        held.push(s);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (addr, key, token, b) = (
+        f.addr.clone(),
+        f.key.clone(),
+        f.tokens["me"].clone(),
+        body.clone(),
+    );
+    std::thread::spawn(move || {
+        let _ = tx.send(farmd::request(
+            &addr,
+            &key,
+            Some(&token),
+            "get-blob",
+            b,
+            &[],
+        ));
+    });
+    let start = Instant::now();
+    f.call("me", "queue", json!({}), &[]).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "small verb queued"
+    );
+    assert!(
+        rx.recv_timeout(Duration::from_millis(700)).is_err(),
+        "third download ran beside two bulk permits"
+    );
+    drop(held.pop());
+    let got = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("download after a permit freed")
+        .unwrap();
+    assert_eq!(got.1.len(), 1000);
+    drop(held);
+
+    // A token revoked while the blob is still arriving does not transact.
+    let blob = vec![b'z'; 100_000];
+    let mut s2 = spec("revoked", "check");
+    s2["input"] = json!({"kind": "git-bundle", "commit": "0".repeat(40), "tree": "0".repeat(40)});
+    let (mut s, mut r) = raw_proven(&f.addr);
+    raw_header(&mut s, &f.tokens["me"], "submit", &s2, &blob);
+    s.write_all(s2.to_string().as_bytes()).unwrap();
+    s.write_all(&blob[..1000]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::remove_file(f.dir.join("state/tokens/me.json")).unwrap();
+    s.write_all(&blob[1000..]).unwrap();
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    assert!(line.contains("bad-token"), "{line}");
+}
+
+#[test]
+fn bulk_bytes_move_outside_the_transaction_lock() {
+    let f = Farm::new("bulklock", &["--connection-deadline-ms", "10000"]);
+    // With the transaction lock held by someone else, a bundle is still
+    // received and staged whole; only the short publish waits.
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(f.dir.join("state/transaction.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (addr, key, token) = (f.addr.clone(), f.key.clone(), f.tokens["me"].clone());
+    std::thread::spawn(move || {
+        let mut s = spec("big", "check");
+        s["input"] =
+            json!({"kind": "git-bundle", "commit": "0".repeat(40), "tree": "0".repeat(40)});
+        let _ = tx.send(farmd::request(
+            &addr,
+            &key,
+            Some(&token),
+            "submit",
+            s,
+            &vec![b'b'; 4 << 20],
+        ));
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let staged = loop {
+        let n = std::fs::read_dir(f.dir.join("state/staging"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .max()
+            .unwrap_or(0);
+        if n >= 4 << 20 || Instant::now() > deadline {
+            break n;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    let job = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("submit after unlock")
+        .unwrap()
+        .0["job"]
+        .clone();
+    assert_eq!(staged, 4 << 20, "bundle not staged outside the lock");
+
+    // A download stuck opening its blob (a FIFO with no writer yet)
+    // holds no lock: the queue answers, then the writer completes it.
+    let sha = job["spec"]["input"]["blob_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = job["id"].as_str().unwrap().to_string();
+    let path = f.dir.join(format!("state/blobs/{sha}"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (addr, key, token) = (f.addr.clone(), f.key.clone(), f.tokens["me"].clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(farmd::request(
+            &addr,
+            &key,
+            Some(&token),
+            "get-blob",
+            json!({"job_id": id, "sha256": sha}),
+            &[],
+        ));
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    let start = Instant::now();
+    let queued = f.call("me", "queue", json!({}), &[]);
+    let elapsed = start.elapsed();
+    std::fs::write(&path, b"fifo-bytes").unwrap();
+    let got = rx.recv_timeout(Duration::from_secs(10)).expect("download");
+    assert!(
+        queued.is_ok() && elapsed < Duration::from_secs(3),
+        "download held the lock: {queued:?} after {elapsed:?}"
+    );
+    assert_eq!(got.unwrap().1, b"fifo-bytes");
+}
+
+#[test]
+fn queue_pages_are_byte_bounded_cursors() {
+    // Cursor, not offset: a record pruned between pages skips nothing.
+    let f = Farm::new("cursor", &[]);
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            f.submit(spec(&format!("j{i}"), "check"), &[])["job"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let page = f
+        .call(
+            "me",
+            "queue",
+            json!({"limit": 2, "after_sequence": 0, "after_worker": ""}),
+            &[],
+        )
+        .unwrap()
+        .0;
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 2, "{page}");
+    let next = page["next_after_sequence"].as_u64().expect("cursor");
+    std::fs::remove_file(f.dir.join(format!("state/jobs/{}.json", ids[0]))).unwrap();
+    let page = f
+        .call(
+            "me",
+            "queue",
+            json!({"limit": 2, "after_sequence": next, "after_worker": ""}),
+            &[],
+        )
+        .unwrap()
+        .0;
+    let got: Vec<&str> = page["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["job"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, vec![ids[2].as_str()], "{page}");
+
+    // Bytes, not just count: maximal valid records (escaped quotes
+    // everywhere a bound allows) whose hundredth page would pass the
+    // client response cap still list whole through the CLI.
+    let g = Farm::new("bigpages", &[]);
+    let q = |n: usize| "\"".repeat(n);
+    let outputs: Vec<String> = (0..64)
+        .map(|i| format!("{}/{}/{}-{i:02}", q(200), q(200), q(100)))
+        .collect();
+    for n in 1..=64u64 {
+        let job = json!({"schema": "farmd/job/v1", "id": format!("job-{n:06}"),
+            "sequence": n, "submitter": "me", "body_sha256": "0".repeat(64),
+            "spec": {"idempotency_key": format!("k{n}"), "label": q(256), "class": "ci",
+                "profile": "check", "input": {"kind": "none"},
+                "resources": {"cpus": 1, "memory_bytes": 0, "disk_bytes": 0, "exclusive": false},
+                "requirements": (0..32).map(|i| format!("{}-{i}", q(120))).collect::<Vec<_>>(),
+                "timeout_secs": 60, "max_attempts": 20, "outputs": outputs},
+            "state": "queued", "submitted_ms": 1, "updated_ms": 1,
+            "attempts": (1..=20).map(|i| json!({"worker": "w1", "generation": i,
+                "lease_expires_ms": 1, "started_ms": 1, "outcome": "could_not_run",
+                "reason": q(4096)})).collect::<Vec<_>>(),
+            "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
+            "artifacts": outputs.iter().map(|p| json!({"path": p,
+                "sha256": "0".repeat(64), "bytes": 0})).collect::<Vec<_>>(),
+            "missing_outputs": outputs,
+            "stale_rejections": vec![q(1024); 100],
+            "result_reason": q(4096), "exit_code": null, "progress": q(512)});
+        std::fs::write(
+            g.dir.join(format!("state/jobs/job-{n:06}.json")),
+            job.to_string(),
+        )
+        .unwrap();
+    }
+    let out = g.cli(&[
+        "queue",
+        "--server",
+        &g.addr,
+        "--server-key",
+        &g.key,
+        "--token-file",
+        g.dir.join("me.token").to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let all: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(all["jobs"].as_array().unwrap().len(), 64);
+}
+
+#[test]
+fn setsid_log_flooder_cannot_hold_the_slot() {
+    let mut f = Farm::new(
+        "setsid",
+        &["--lease-ms", "5000", "--log-cap-bytes", "65536"],
+    );
+    let pid_file = f.dir.join("flood.pid");
+    let s = f.script(
+        "flood.sh",
+        &format!(
+            "setsid dd if=/dev/zero bs=65536 status=none & echo $! > {}; \
+             printf ok > \"$2/out.txt\"",
+            pid_file.display()
+        ),
+    );
+    let quick = f.script("quick.sh", QUICK);
+    f.worker(
+        "w1",
+        1,
+        vec![("flood", argv(&s, "w1")), ("check", argv(&quick, "w1"))],
+    );
+    f.wait_workers(1);
+    let id = f.submit(spec("j", "flood"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Bounded log-drain shutdown, not cgroup custody: the setsid writer
+    // itself survives (the test kills it), but neither collection nor
+    // the slot waits for it.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let done = loop {
+        let s = f.status(&id);
+        if s["job"]["state"] != "running" && s["job"]["state"] != "queued" {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = pid.trim().parse::<i32>() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    let done = done.expect("setsid flooder held collection past 12s");
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    let id = f.submit(spec("next", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        f.wait_state(&id, &["succeeded"])["job"]["state"],
+        "succeeded"
+    );
+}
+
+#[test]
+fn client_overall_deadline_report_retry_log_failure_and_retention() {
+    // A squatter dripping the proof a byte per inactivity window is cut
+    // off by the caller's overall deadline, not a per-read timeout.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(s.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        while s.write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let f = Farm::new("clientdl", &[]);
+    let start = Instant::now();
+    let e = farmd::request_with_deadline(
+        &addr,
+        &f.key,
+        Some("t"),
+        "renew",
+        json!({}),
+        &[],
+        Duration::from_millis(500),
+    )
+    .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(3) && e.contains("deadline"),
+        "{e} after {:?}",
+        start.elapsed()
+    );
+    drop(f);
+
+    // One transient report refusal is retried, not lost to lease expiry.
+    let mut g = Farm::new("reportretry", &[]);
+    let s = g.script("q.sh", QUICK);
+    let (mut claims, mut reports) = (0, 0);
+    let st = stub(Box::new(move |verb, body, blob| {
+        if verb == "report" {
+            reports += 1;
+            return if reports == 1 {
+                Err("busy: try again".into())
+            } else {
+                Ok((json!({}), vec![]))
+            };
+        }
+        if let Some(r) = stub_verb(verb, body, blob) {
+            return r;
+        }
+        claims += 1;
+        Ok((
+            if claims == 1 {
+                grant(running_job("job-retry", "check"))
+            } else {
+                json!({"job": null, "why": "none"})
+            },
+            vec![],
+        ))
+    }));
+    stub_worker(&mut g, &st, 1, false, vec![("check", argv(&s, "w1"))]);
+    wait_until("report retried", || {
+        (st.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(v, _)| v == "report")
+            .count()
+            >= 2)
+            .then_some(())
+    });
+    g.kill_worker("stub");
+
+    // A quota-refused final log is a failure naming the push, never a
+    // success with a silently incomplete log; old attempt directories
+    // are pruned at worker start.
+    let mut h = Farm::new(
+        "logfail",
+        &["--lease-ms", "5000", "--max-state-bytes", "10"],
+    );
+    let attempts = h.dir.join("w1-state/attempts");
+    std::fs::create_dir_all(&attempts).unwrap();
+    std::fs::set_permissions(
+        h.dir.join("w1-state"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    for i in 0..25 {
+        std::fs::create_dir_all(attempts.join(format!("old-{i}"))).unwrap();
+    }
+    let s = h.script(
+        "q.sh",
+        "echo a-log-line-longer-than-the-quota; printf ok > \"$2/out.txt\"",
+    );
+    h.worker("w1", 1, vec![("check", argv(&s, "w1"))]);
+    h.wait_workers(1);
+    assert!(std::fs::read_dir(&attempts).unwrap().count() <= 20);
+    let id = h.submit(spec("j", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = h.wait_state(&id, &["failed", "succeeded"]);
+    assert_eq!(done["job"]["state"], "failed", "{done}");
+    assert!(
+        done["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("final log push failed"),
+        "{done}"
+    );
 }

@@ -243,15 +243,42 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "queue" => {
             let o = parse_opts(rest, &CLIENT, &["explain"])?;
-            // The wire paginates; the CLI shows the whole queue.
-            let (mut jobs, mut workers, mut offset) = (vec![], vec![], 0u64);
-            loop {
-                let (page, _) = call(&o, "queue", json!({"offset": offset, "limit": 100}), &[])?;
-                jobs.extend(page["jobs"].as_array().cloned().unwrap_or_default());
-                workers.extend(page["workers"].as_array().cloned().unwrap_or_default());
-                match page["next_offset"].as_u64() {
-                    Some(n) if n > offset => offset = n,
-                    _ => break,
+            // The wire paginates by byte-bounded cursors; the CLI shows
+            // the whole queue, skipping nothing a prune moved.
+            let (mut jobs, mut workers) = (vec![], vec![]);
+            let (mut after, mut after_worker) = (0u64, String::new());
+            let (mut jobs_done, mut workers_done) = (false, false);
+            while !jobs_done || !workers_done {
+                let (page, _) = call(
+                    &o,
+                    "queue",
+                    json!({"limit": 100,
+                           "after_sequence": if jobs_done { u64::MAX } else { after },
+                           "after_worker": after_worker}),
+                    &[],
+                )?;
+                let (page_jobs, page_workers) = (
+                    page["jobs"].as_array().cloned().unwrap_or_default(),
+                    page["workers"].as_array().cloned().unwrap_or_default(),
+                );
+                if page_jobs.is_empty()
+                    && page_workers.is_empty()
+                    && (page["next_after_sequence"].is_number()
+                        || page["next_after_worker"].is_string())
+                {
+                    return Err("queue page made no progress".into());
+                }
+                jobs.extend(page_jobs);
+                workers.extend(page_workers);
+                match page["next_after_sequence"].as_u64() {
+                    Some(n) if n > after && !jobs_done => after = n,
+                    _ => jobs_done = true,
+                }
+                match page["next_after_worker"].as_str() {
+                    // Unchanged means the job rows took the byte budget;
+                    // the job cursor still progressed this page.
+                    Some(w) => after_worker = w.to_string(),
+                    None => workers_done = true,
                 }
             }
             print(&json!({"jobs": jobs, "workers": workers}));
@@ -357,6 +384,9 @@ fn collect(rest: &[String]) -> Result<(), String> {
     let (body, _) = call(&o, "status", json!({"job_id": id}), &[])?;
     let job: Job = serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
     validate_job(&job)?; // record paths are about to drive writes
+    if job.id != id {
+        return Err(format!("record-id-mismatch: asked {id}, got {}", job.id));
+    }
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     std::fs::write(
         out.join("job.json"),

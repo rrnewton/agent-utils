@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 fn dirs(state: &Path) -> Result<(), String> {
     secure_state_root(state)?;
-    for d in ["jobs", "blobs", "logs", "workers", "tokens"] {
+    for d in ["jobs", "blobs", "logs", "workers", "tokens", "staging"] {
         std::fs::create_dir_all(state.join(d)).map_err(|e| format!("mkdir {d}: {e}"))?;
     }
     Ok(())
@@ -115,6 +115,10 @@ fn token_records(state: &Path) -> Result<Vec<TokenRecord>, String> {
 /// claim/sequence/fencing are safe under any transport, not just this TCP
 /// loop. A file lock: stdio-per-connection would take the same one.
 fn txn_lock(state: &Path) -> Result<std::fs::File, String> {
+    txn_lock_wait(state, Duration::from_secs(30))
+}
+
+fn txn_lock_wait(state: &Path, wait: Duration) -> Result<std::fs::File, String> {
     dirs(state)?;
     let f = std::fs::OpenOptions::new()
         .create(true)
@@ -122,10 +126,20 @@ fn txn_lock(state: &Path) -> Result<std::fs::File, String> {
         .truncate(false)
         .open(state.join("transaction.lock"))
         .map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("transaction lock".into());
+    // A bounded wait, never an indefinite queue behind another holder.
+    let deadline = Instant::now() + wait;
+    loop {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(f);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "transaction-lock-timeout: not free within {}ms",
+                wait.as_millis()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(f)
 }
 
 /// The server's Ed25519 identity, created mode 600 in the state on first
@@ -172,6 +186,9 @@ pub fn identity(state: &Path) -> Result<String, String> {
 }
 
 fn save_job(state: &Path, j: &Job) -> Result<(), String> {
+    // Closed under our own writes: nothing reaches disk that the loader
+    // would refuse, whatever a verb forgot to check.
+    validate_job(j)?;
     atomic_write(
         &state.join("jobs").join(format!("{}.json", j.id)),
         serde_json::to_string_pretty(j).unwrap().as_bytes(),
@@ -308,7 +325,10 @@ fn bulk_bytes(state: &Path) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-fn gc_blobs(state: &Path, all: &[Job]) {
+/// Under the transaction lock only: unreferenced blobs, crash-left
+/// record/blob/log temps (lock holders are their only writers), and
+/// staging old enough to be no live connection's.
+fn gc_state(state: &Path, all: &[Job]) {
     let keep: std::collections::BTreeSet<&str> = all
         .iter()
         .flat_map(|j| {
@@ -320,10 +340,20 @@ fn gc_blobs(state: &Path, all: &[Job]) {
                 .chain(j.artifacts.iter().map(|a| a.sha256.as_str()))
         })
         .collect();
-    if let Ok(entries) = std::fs::read_dir(state.join("blobs")) {
+    for d in ["jobs", "blobs", "logs", "workers", "tokens", "staging"] {
+        let Ok(entries) = std::fs::read_dir(state.join(d)) else {
+            continue;
+        };
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if sha256_id(&name) && !keep.contains(name.as_str()) {
+            let stale_stage = d == "staging"
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(3600)));
+            if name.starts_with(".tmp-") && d != "staging"
+                || stale_stage
+                || (d == "blobs" && sha256_id(&name) && !keep.contains(name.as_str()))
+            {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -350,11 +380,20 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
         }
     }
     *all = kept;
-    gc_blobs(&cfg.state, all);
+    gc_state(&cfg.state, all);
     Ok(())
 }
 
-fn quota(cfg: &ServerConfig, state: &Path, adding: u64, sha: Option<&str>) -> Result<(), String> {
+fn quota(
+    cfg: &ServerConfig,
+    state: &Path,
+    all: &[Job],
+    adding: u64,
+    sha: Option<&str>,
+) -> Result<(), String> {
+    // GC before the decision: a claim-cleared orphan or crash temp must
+    // not refuse every later upload with no path to collection.
+    gc_state(state, all);
     if sha.is_some_and(|h| state.join("blobs").join(h).exists()) {
         return Ok(());
     }
@@ -392,7 +431,7 @@ fn current_fit(ad: &Advertisement, j: &Job) -> bool {
 }
 
 fn fresh(cfg: &ServerConfig, w: &WorkerRecord, now: u64) -> bool {
-    now.saturating_sub(w.last_seen_ms) <= cfg.worker_stale_ms
+    w.last_seen_ms <= now && now - w.last_seen_ms <= cfg.worker_stale_ms
 }
 
 fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
@@ -458,6 +497,13 @@ struct QueueBody {
     offset: u64,
     #[serde(default = "queue_limit")]
     limit: u64,
+    /// Cursor: jobs with a greater sequence (the CLI's paging; `offset`
+    /// remains for a single raw page).
+    #[serde(default)]
+    after_sequence: Option<u64>,
+    /// Cursor: workers with a greater id (empty means from the start).
+    #[serde(default)]
+    after_worker: Option<String>,
 }
 fn queue_limit() -> u64 {
     50
@@ -568,7 +614,7 @@ fn fenced(
     Err(msg)
 }
 
-fn validate_submit(spec: &mut SubmitBody, blob: &[u8]) -> Result<(), String> {
+fn validate_submit(spec: &mut SubmitBody, blob: &Incoming) -> Result<(), String> {
     if !safe_id(&spec.idempotency_key) || !safe_id(&spec.profile) {
         return Err("bad-id: idempotency_key and profile must be safe ids".into());
     }
@@ -601,22 +647,135 @@ fn validate_submit(spec: &mut SubmitBody, blob: &[u8]) -> Result<(), String> {
             if blob.is_empty() || !full_oid(c) || !full_oid(t) {
                 return Err(format!("bad-input: git-bundle needs bundle bytes and full commit/tree ids, got commit {c:?} tree {t:?} {} bytes", blob.len()));
             }
-            spec.input.blob_sha256 = Some(sha256_hex(blob));
+            spec.input.blob_sha256 = Some(blob.sha256());
         }
         k => return Err(format!("bad-input: kind {k} (none|git-bundle)")),
     }
     validate_spec(spec, true).map_err(|e| e.replacen("corrupt-record", "bad-spec", 1))
 }
 
-/// One locked transaction for an already-authenticated caller: sweep
+/// Incoming blob bytes. A submit/upload blob is written and fsynced to
+/// `staging/` before the transaction lock; the transaction only renames
+/// it into `blobs/`, so bulk disk work never serialises renewals. The
+/// staging file is removed on drop unless published.
+enum Incoming {
+    Bytes(Vec<u8>),
+    Staged {
+        path: PathBuf,
+        sha: String,
+        len: u64,
+    },
+}
+impl Incoming {
+    fn len(&self) -> u64 {
+        match self {
+            Incoming::Bytes(b) => b.len() as u64,
+            Incoming::Staged { len, .. } => *len,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn sha256(&self) -> String {
+        match self {
+            Incoming::Bytes(b) => sha256_hex(b),
+            Incoming::Staged { sha, .. } => sha.clone(),
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Incoming::Bytes(b) => b,
+            Incoming::Staged { .. } => &[],
+        }
+    }
+    /// Publish into the content-addressed blob store (a rename when
+    /// staged). Always replaces: the submitted bytes were hash-checked
+    /// on the wire, so a resubmission heals a tampered stored blob.
+    fn publish(&self, state: &Path, sha: &str) -> Result<(), String> {
+        let dest = state.join("blobs").join(sha);
+        match self {
+            Incoming::Bytes(b) => atomic_write(&dest, b),
+            Incoming::Staged { path, .. } => {
+                std::fs::rename(path, &dest).map_err(|e| format!("publish blob: {e}"))?;
+                if let Ok(d) = std::fs::File::open(state.join("blobs")) {
+                    let _ = d.sync_all();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if let Incoming::Staged { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn stage_blob(state: &Path, bytes: Vec<u8>, sha: String) -> Result<Incoming, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    dirs(state)?;
+    let path = state.join("staging").join(format!(
+        "stage-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let len = bytes.len() as u64;
+    atomic_write(&path, &bytes)?;
+    Ok(Incoming::Staged { path, sha, len })
+}
+
+/// A response blob. Downloads are authorised inside the transaction and
+/// read after it: a blob by path (content-addressed), a log through the
+/// file opened under the lock, for exactly the record's bytes, so a
+/// reclaim cannot substitute a new attempt's log.
+enum Outgoing {
+    Bytes(Vec<u8>),
+    Blob(PathBuf, String),
+    Log(std::fs::File, u64),
+}
+fn no_blob() -> Outgoing {
+    Outgoing::Bytes(vec![])
+}
+impl Outgoing {
+    fn materialize(self) -> Result<Vec<u8>, String> {
+        use std::io::Read as _;
+        match self {
+            Outgoing::Bytes(b) => Ok(b),
+            Outgoing::Blob(path, sha) => {
+                let mut b = Vec::new();
+                std::fs::File::open(&path)
+                    .and_then(|f| f.take(BLOB_CAP + 1).read_to_end(&mut b))
+                    .map_err(|e| format!("blob-missing: {sha}: {e}"))?;
+                if b.len() as u64 > BLOB_CAP {
+                    return Err(format!("blob-too-large: {sha} over cap {BLOB_CAP}"));
+                }
+                Ok(b)
+            }
+            Outgoing::Log(f, len) => {
+                let mut b = Vec::new();
+                f.take(len)
+                    .read_to_end(&mut b)
+                    .map_err(|e| format!("read log: {e}"))?;
+                Ok(b)
+            }
+        }
+    }
+}
+
+/// One locked transaction (caller re-authenticated inside): sweep
 /// expired leases, then run the verb.
-fn handle(
-    cfg: &ServerConfig,
-    who: TokenRecord,
-    req: Request,
-    blob: Vec<u8>,
-) -> Result<(Value, Vec<u8>), String> {
-    let _lock = txn_lock(&cfg.state)?;
+fn handle(cfg: &ServerConfig, req: Request, blob: Incoming) -> Result<(Value, Outgoing), String> {
+    let _lock = txn_lock_wait(
+        &cfg.state,
+        Duration::from_millis(cfg.connection_deadline_ms),
+    )?;
+    // Re-authenticated under the lock: a token revoked while its blob
+    // was arriving or staging does not transact.
+    let who = authenticate(&cfg.state, &req.token)?;
     let now = now_ms();
     let mut all = jobs(&cfg.state)?;
     sweep(cfg, &mut all, now)?;
@@ -634,7 +793,7 @@ fn handle(
                 .find(|j| j.submitter == who.id && j.spec.idempotency_key == spec.idempotency_key)
             {
                 if j.body_sha256 == body_sha256 {
-                    return Ok((json!({"job": j, "duplicate": true}), vec![]));
+                    return Ok((json!({"job": j, "duplicate": true}), no_blob()));
                 }
                 return Err(format!(
                     "idempotency-conflict: key {} already names {} with a different body",
@@ -655,7 +814,8 @@ fn handle(
             quota(
                 cfg,
                 state,
-                blob.len() as u64,
+                &all,
+                blob.len(),
                 spec.input.blob_sha256.as_deref(),
             )?;
             let workers: Vec<&WorkerRecord> =
@@ -678,9 +838,15 @@ fn handle(
                 ));
             }
             if let Some(sha) = &spec.input.blob_sha256 {
-                atomic_write(&state.join("blobs").join(sha), &blob)?;
+                blob.publish(state, sha)?;
             }
-            let sequence = all.iter().map(|j| j.sequence).max().unwrap_or(0) + 1;
+            let sequence = all
+                .iter()
+                .map(|j| j.sequence)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("corrupt-record: sequence overflow")?;
             let job = Job {
                 schema: JOB_SCHEMA.into(),
                 id: format!("job-{sequence:06}"),
@@ -705,7 +871,7 @@ fn handle(
             save_job(state, &job)?;
             Ok((
                 json!({"job": job, "duplicate": false, "workers_registered": workers.len()}),
-                vec![],
+                no_blob(),
             ))
         }
         "claim" => {
@@ -769,7 +935,7 @@ fn handle(
                 )?;
             }
             if !ad.can_claim {
-                return Ok((json!({"job": null, "why": why}), vec![]));
+                return Ok((json!({"job": null, "why": why}), no_blob()));
             }
             let mut eligible: Vec<usize> = (0..all.len())
                 .filter(|&i| all[i].state == "queued" && current_fit(&ad, &all[i]))
@@ -786,7 +952,7 @@ fn handle(
             }) {
                 return Ok((
                     json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
-                    vec![],
+                    no_blob(),
                 ));
             }
             let aged: Vec<usize> = eligible
@@ -809,10 +975,17 @@ fn handle(
                 eligible.first().copied()
             };
             let Some(i) = pick else {
-                return Ok((json!({"job": null, "why": "nothing eligible"}), vec![]));
+                return Ok((json!({"job": null, "why": "nothing eligible"}), no_blob()));
             };
             let j = &mut all[i];
-            let generation = j.attempts.iter().map(|a| a.generation).max().unwrap_or(0) + 1;
+            let generation = j
+                .attempts
+                .iter()
+                .map(|a| a.generation)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("corrupt-record: generation overflow")?;
             j.attempts.push(Attempt {
                 worker: who.id.clone(),
                 generation,
@@ -830,10 +1003,9 @@ fn handle(
             j.progress = None;
             atomic_write(&state.join("logs").join(format!("{}.log", j.id)), b"")?;
             save_job(state, j)?;
-            Ok((
-                json!({"job": j, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap}),
-                vec![],
-            ))
+            let out = json!({"job": j, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap});
+            gc_state(state, &all); // cleared artifacts leave no quota wedge
+            Ok((out, no_blob()))
         }
         _ => handle_rest(cfg, &who, &mut all, &workers, now, req, blob),
     }
@@ -846,15 +1018,15 @@ fn handle_rest(
     workers: &[WorkerRecord],
     now: u64,
     req: Request,
-    blob: Vec<u8>,
-) -> Result<(Value, Vec<u8>), String> {
+    blob: Incoming,
+) -> Result<(Value, Outgoing), String> {
     let state = &cfg.state;
     match req.verb.as_str() {
         "renew" => {
             role(who, "renew", &["worker"])?;
             let b: RenewBody = parse(req.body, "renew")?;
-            if b.progress.as_deref().is_some_and(|p| p.len() > 512) {
-                return Err("bad-progress: over 512 bytes".into());
+            if b.progress.as_deref().is_some_and(|p| !bounded(p, 512)) {
+                return Err("bad-progress: over 512 bytes or control characters".into());
             }
             let i = find(all, &b.job_id)?;
             let j = &mut all[i];
@@ -865,38 +1037,41 @@ fn handle_rest(
             save_job(state, j)?;
             Ok((
                 json!({"cancel_requested": j.cancel_requested, "lease_expires_ms": now.saturating_add(cfg.lease_ms)}),
-                vec![],
+                no_blob(),
             ))
         }
         "append-log" => {
             role(who, "append-log", &["worker"])?;
             let b: AppendLogBody = parse(req.body, "append-log")?;
             let i = find(all, &b.job_id)?;
-            let j = &mut all[i];
-            fenced(state, j, who, b.generation, "append-log")?;
-            if b.offset != j.log_bytes {
+            fenced(state, &mut all[i], who, b.generation, "append-log")?;
+            if b.offset != all[i].log_bytes {
                 return Err(format!(
                     "wrong-offset: {} log is {} bytes, chunk claims offset {}",
-                    j.id, j.log_bytes, b.offset
+                    all[i].id, all[i].log_bytes, b.offset
                 ));
             }
-            if !j.log_truncated {
-                let path = state.join("logs").join(format!("{}.log", j.id));
-                let room = cfg.log_cap.saturating_sub(j.log_bytes) as usize;
-                let mut add = blob[..blob.len().min(room)].to_vec();
-                if blob.len() > room {
+            if !all[i].log_truncated {
+                let room = cfg.log_cap.saturating_sub(all[i].log_bytes) as usize;
+                let bytes = blob.bytes();
+                let mut add = bytes[..bytes.len().min(room)].to_vec();
+                let truncated = bytes.len() > room;
+                if truncated {
                     add.extend_from_slice(
                         format!("\n[farmd: log truncated at {} bytes]\n", cfg.log_cap).as_bytes(),
                     );
-                    j.log_truncated = true;
                 }
+                // Logs are state bulk too, marker included.
+                quota(cfg, state, all, add.len() as u64, None)?;
+                let j = &mut all[i];
+                j.log_truncated = truncated;
                 // Append, reconciling the file to the record first: a crash
                 // between log and record cannot duplicate a chunk on retry.
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)
                     .truncate(false)
                     .write(true)
-                    .open(&path)
+                    .open(state.join("logs").join(format!("{}.log", j.id)))
                     .map_err(|e| e.to_string())?;
                 use std::io::{Seek, SeekFrom};
                 f.set_len(j.log_bytes)
@@ -909,29 +1084,28 @@ fn handle_rest(
                 save_job(state, j)?;
             }
             Ok((
-                json!({"log_bytes": j.log_bytes, "truncated": j.log_truncated}),
-                vec![],
+                json!({"log_bytes": all[i].log_bytes, "truncated": all[i].log_truncated}),
+                no_blob(),
             ))
         }
         "upload" => {
             role(who, "upload", &["worker"])?;
             let b: UploadBody = parse(req.body, "upload")?;
             let i = find(all, &b.job_id)?;
-            let j = &mut all[i];
-            fenced(state, j, who, b.generation, "upload")?;
-            if !j.spec.outputs.contains(&b.path) {
+            fenced(state, &mut all[i], who, b.generation, "upload")?;
+            if !all[i].spec.outputs.contains(&b.path) {
                 return Err(format!(
                     "undeclared-output: {:?} not in {:?}",
-                    b.path, j.spec.outputs
+                    b.path, all[i].spec.outputs
                 ));
             }
-            let others: u64 = j
+            let others: u64 = all[i]
                 .artifacts
                 .iter()
                 .filter(|a| a.path != b.path)
                 .map(|a| a.bytes)
                 .sum();
-            if others.saturating_add(blob.len() as u64) > cfg.artifact_cap {
+            if others.saturating_add(blob.len()) > cfg.artifact_cap {
                 return Err(format!(
                     "artifact-cap: {} + {} bytes over cap {}",
                     others,
@@ -939,20 +1113,21 @@ fn handle_rest(
                     cfg.artifact_cap
                 ));
             }
-            let sha = sha256_hex(&blob);
-            quota(cfg, state, blob.len() as u64, Some(&sha))?;
-            atomic_write(&state.join("blobs").join(&sha), &blob)?;
+            let sha = blob.sha256();
+            quota(cfg, state, all, blob.len(), Some(&sha))?;
+            blob.publish(state, &sha)?;
+            let j = &mut all[i];
             j.artifacts.retain(|a| a.path != b.path);
             j.artifacts.push(Artifact {
                 path: b.path,
                 sha256: sha,
-                bytes: blob.len() as u64,
+                bytes: blob.len(),
             });
             j.updated_ms = now;
             save_job(state, j)?;
             let out = json!({"job": j});
-            gc_blobs(state, all); // a replaced output leaves no orphan
-            Ok((out, vec![]))
+            gc_state(state, all); // a replaced output leaves no orphan
+            Ok((out, no_blob()))
         }
         "report" => {
             role(who, "report", &["worker"])?;
@@ -963,8 +1138,14 @@ fn handle_rest(
             ) {
                 return Err(format!("bad-outcome: {}", b.outcome));
             }
-            if b.reason.len() > 4096 {
-                return Err("bad-reason: over 4096 bytes".into());
+            if !bounded(&b.reason, 4096) {
+                return Err("bad-reason: over 4096 bytes or control characters".into());
+            }
+            if b.exit_code.is_some_and(|c| !(-256..=256).contains(&c)) {
+                return Err(format!(
+                    "bad-exit-code: {:?} outside -256..=256",
+                    b.exit_code
+                ));
             }
             let i = find(all, &b.job_id)?;
             if b.missing_outputs
@@ -972,6 +1153,9 @@ fn handle_rest(
                 .any(|o| !all[i].spec.outputs.contains(o))
             {
                 return Err("bad-report: missing_outputs not declared".into());
+            }
+            if !unique(&b.missing_outputs) {
+                return Err("bad-report: duplicate missing_outputs".into());
             }
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "report")?;
@@ -1005,7 +1189,7 @@ fn handle_rest(
             j.missing_outputs = b.missing_outputs;
             j.updated_ms = now;
             save_job(state, j)?;
-            Ok((json!({"job": j}), vec![]))
+            Ok((json!({"job": j}), no_blob()))
         }
         _ => handle_read(cfg, who, all, workers, now, req),
     }
@@ -1018,7 +1202,7 @@ fn handle_read(
     workers: &[WorkerRecord],
     now: u64,
     req: Request,
-) -> Result<(Value, Vec<u8>), String> {
+) -> Result<(Value, Outgoing), String> {
     let state = &cfg.state;
     match req.verb.as_str() {
         "cancel" => {
@@ -1037,7 +1221,7 @@ fn handle_read(
             }
             j.updated_ms = now;
             save_job(state, j)?;
-            Ok((json!({"job": j}), vec![]))
+            Ok((json!({"job": j}), no_blob()))
         }
         "status" => {
             let b: IdBody = parse(req.body, "status")?;
@@ -1045,51 +1229,101 @@ fn handle_read(
             own(who, j)?;
             Ok((
                 json!({"job": j, "explain": explain(cfg, j, all, workers, now)}),
-                vec![],
+                no_blob(),
             ))
         }
         "queue" => {
             role(who, "queue", &["submitter", "admin"])?;
             let b: QueueBody = parse(req.body, "queue")?;
-            if !(1..=100).contains(&b.limit) || b.offset > 1_000_000 {
+            if !(1..=100).contains(&b.limit)
+                || b.offset > 1_000_000
+                || b.after_worker
+                    .as_deref()
+                    .is_some_and(|w| !w.is_empty() && !safe_id(w))
+            {
                 return Err(format!("bad-queue-limit: {} (1..=100)", b.limit));
             }
             let visible: Vec<&Job> = all
                 .iter()
                 .filter(|j| who.role == "admin" || j.submitter == who.id)
                 .collect();
+            // Byte-bounded as well as count-bounded, and cursors rather
+            // than offsets for the CLI: a maximal record cannot push a
+            // page past the client cap, and a record pruned between
+            // pages skips and duplicates nothing. At least one row of a
+            // non-empty collection always fits, so paging progresses.
             let (off, lim) = (b.offset as usize, b.limit as usize);
-            let rows: Vec<Value> = visible
-                .iter()
-                .skip(off)
-                .take(lim)
-                .map(|j| json!({"job": j, "explain": explain(cfg, j, all, workers, now)}))
-                .collect();
-            let worker_page: Vec<&WorkerRecord> = workers.iter().skip(off).take(lim).collect();
-            let total = visible.len().max(workers.len());
-            let next = (off + lim < total).then_some((off + lim) as u64);
+            let job_rest: Vec<&Job> = match b.after_sequence {
+                Some(a) => visible.iter().copied().filter(|j| j.sequence > a).collect(),
+                None => visible.iter().copied().skip(off).collect(),
+            };
+            let worker_rest: Vec<&WorkerRecord> = match &b.after_worker {
+                Some(a) => workers.iter().filter(|w| &w.id > a).collect(),
+                None => workers.iter().skip(off).collect(),
+            };
+            let mut used = 0u64;
+            let mut rows: Vec<Value> = Vec::new();
+            let mut last_sequence = None;
+            for j in job_rest.iter().take(lim) {
+                let row = json!({"job": j, "explain": explain(cfg, j, all, workers, now)});
+                let n = serde_json::to_vec(&row).unwrap().len() as u64 + 1;
+                if !rows.is_empty() && used + n > QUEUE_PAGE_BYTES {
+                    break;
+                }
+                used += n;
+                last_sequence = Some(j.sequence);
+                rows.push(row);
+            }
+            let mut worker_page: Vec<&WorkerRecord> = Vec::new();
+            for w in worker_rest.iter().take(lim) {
+                let n = serde_json::to_vec(w).unwrap().len() as u64 + 1;
+                if (!worker_page.is_empty() || !rows.is_empty()) && used + n > QUEUE_PAGE_BYTES {
+                    break;
+                }
+                used += n;
+                worker_page.push(w);
+            }
+            let next_after_sequence =
+                (job_rest.len() > rows.len()).then(|| last_sequence.unwrap_or(0));
+            let next_after_worker = (worker_rest.len() > worker_page.len()).then(|| {
+                worker_page
+                    .last()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_else(|| b.after_worker.clone().unwrap_or_default())
+            });
+            let taken = rows.len().max(worker_page.len());
+            let next = (next_after_sequence.is_some() || next_after_worker.is_some())
+                .then_some((off + taken.max(1)) as u64);
             Ok((
                 json!({"jobs": rows, "workers": worker_page, "jobs_total": visible.len(),
-                       "workers_total": workers.len(), "offset": b.offset, "next_offset": next}),
-                vec![],
+                       "workers_total": workers.len(), "offset": b.offset,
+                       "next_offset": next, "next_after_sequence": next_after_sequence,
+                       "next_after_worker": next_after_worker}),
+                no_blob(),
             ))
         }
         "get-log" => {
             let b: GetLogBody = parse(req.body, "get-log")?;
             let j = &all[find(all, &b.job_id)?];
             own(who, j)?;
-            let bytes =
-                std::fs::read(state.join("logs").join(format!("{}.log", j.id))).unwrap_or_default();
-            if b.offset as usize > bytes.len() {
+            if b.offset > j.log_bytes {
                 return Err(format!(
                     "wrong-offset: log is {} bytes, asked from {}",
-                    bytes.len(),
-                    b.offset
+                    j.log_bytes, b.offset
                 ));
             }
+            // Opened under the lock, read after it (see Outgoing::Log).
+            let out = match std::fs::File::open(state.join("logs").join(format!("{}.log", j.id))) {
+                Ok(mut f) => {
+                    use std::io::{Seek, SeekFrom};
+                    let _ = f.seek(SeekFrom::Start(b.offset));
+                    Outgoing::Log(f, j.log_bytes - b.offset)
+                }
+                Err(_) => no_blob(),
+            };
             Ok((
-                json!({"log_bytes": bytes.len(), "truncated": j.log_truncated}),
-                bytes[b.offset as usize..].to_vec(),
+                json!({"log_bytes": j.log_bytes, "truncated": j.log_truncated}),
+                out,
             ))
         }
         "get-blob" => {
@@ -1121,43 +1355,13 @@ fn handle_read(
                     return Err("blob-not-yours: job does not reference it".into());
                 }
             }
-            // Served as stored: the worker verifies against the record hash,
-            // so a tampered blob is caught where it would be executed.
-            let bytes = std::fs::read(state.join("blobs").join(&b.sha256))
-                .map_err(|e| format!("blob-missing: {}: {e}", b.sha256))?;
-            Ok((json!({"sha256": b.sha256}), bytes))
+            // Served as stored, read after the lock: the worker verifies
+            // against the record hash, so a tampered blob is caught where
+            // it would be executed.
+            let path = state.join("blobs").join(&b.sha256);
+            Ok((json!({"sha256": b.sha256}), Outgoing::Blob(path, b.sha256)))
         }
         v => Err(format!("unknown-verb: {v}")),
-    }
-}
-
-/// A socket with an overall deadline: every read/write gets only the time
-/// remaining, so dripping a byte per timeout cannot extend it.
-struct Conn {
-    stream: TcpStream,
-    deadline: Instant,
-}
-impl Conn {
-    fn remaining(&self) -> std::io::Result<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "connection deadline"))
-    }
-}
-impl std::io::Read for Conn {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?)).ok();
-        self.stream.read(buf)
-    }
-}
-impl Write for Conn {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?)).ok();
-        self.stream.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
     }
 }
 
@@ -1175,6 +1379,7 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
 }
 
 type Sem = Arc<(Mutex<usize>, Condvar)>;
+/// A pool slot, returned on drop — a panicking connection leaks none.
 struct Permit(Option<Sem>);
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -1184,20 +1389,59 @@ impl Drop for Permit {
         }
     }
 }
-fn acquire(sem: &Sem, max: usize) -> Permit {
+fn try_acquire(sem: &Sem, max: usize) -> Option<Permit> {
+    let mut n = sem.0.lock().unwrap_or_else(|e| e.into_inner());
+    (*n < max).then(|| {
+        *n += 1;
+        Permit(Some(sem.clone()))
+    })
+}
+fn acquire_until(sem: &Sem, max: usize, deadline: Instant) -> Result<Permit, String> {
     let mut n = sem.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n >= max {
-        n = sem.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or("busy: connection pool not free within the connection deadline")?;
+        n = sem
+            .1
+            .wait_timeout(n, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
     *n += 1;
-    Permit(Some(sem.clone()))
+    Ok(Permit(Some(sem.clone())))
 }
 
-fn connection(cfg: &ServerConfig, key: &ed25519_dalek::SigningKey, bulk: &Sem, stream: TcpStream) {
-    let mut r = BufReader::new(Conn {
+/// Connection pools. Pre-auth connections (128, short deadline, shed
+/// past that rather than queued in the backlog) never consume the
+/// authenticated pools: 32 lease verbs (renew/report, worker tokens
+/// only), 32 other small verbs, 2 bulk — downloads included.
+/// A persistent local flooder can still fill the pre-auth pool; bounded
+/// concurrency names that denial, it does not abolish it.
+struct Pools {
+    bulk: Sem,
+    small: Sem,
+    lease: Sem,
+}
+
+fn connection(
+    cfg: &ServerConfig,
+    key: &ed25519_dalek::SigningKey,
+    pools: &Pools,
+    stream: TcpStream,
+    preauth: Permit,
+) {
+    // Proof and header get a lease-sized slice, not the transfer bound.
+    let preauth_ms = cfg
+        .connection_deadline_ms
+        .min((cfg.lease_ms / 3).clamp(1000, 5000));
+    let mut r = BufReader::new(DeadlineStream {
         stream,
-        deadline: Instant::now() + Duration::from_millis(cfg.connection_deadline_ms),
+        deadline: Instant::now() + Duration::from_millis(preauth_ms),
     });
+    let mut preauth = Some(preauth);
+    let mut permit: Option<Permit> = None;
     let result = (|| -> Result<(Value, Vec<u8>), String> {
         // Prove the pinned identity before the client sends anything else.
         let c: Challenge = serde_json::from_str(read_header_line(&mut r)?.trim())
@@ -1244,12 +1488,31 @@ fn connection(cfg: &ServerConfig, key: &ed25519_dalek::SigningKey, bulk: &Sem, s
                 h.blob_len, h.verb
             ));
         }
-        // Bulk bytes are held in RAM (capped per verb), so at most two bulk
-        // connections at once; renewals and small verbs never queue behind.
-        let _bulk = (h.blob_len > 1 << 20).then(|| acquire(bulk, 2));
+        // Authenticated: leave the pre-auth pool for a class pool, with
+        // a bounded wait. Bulk is by bytes moved either way — a download
+        // holds as much RAM as an upload — so get-blob/get-log take one
+        // of the two bulk permits, held through the response write;
+        // small verbs have their own reserved pool.
+        drop(preauth.take());
+        let bulk = h.blob_len > 1 << 20 || matches!(h.verb.as_str(), "get-blob" | "get-log");
+        let wait = Instant::now() + Duration::from_millis(cfg.connection_deadline_ms);
+        permit = Some(if bulk {
+            acquire_until(&pools.bulk, 2, wait)?
+        } else if matches!(h.verb.as_str(), "renew" | "report") {
+            acquire_until(&pools.lease, 32, wait)?
+        } else {
+            acquire_until(&pools.small, 32, wait)?
+        });
+        r.get_mut().deadline = Instant::now() + Duration::from_millis(cfg.connection_deadline_ms);
         let body: Value = serde_json::from_slice(&read_exact_chunked(&mut r, h.body_len)?)
             .map_err(|e| format!("malformed-body: {e}"))?;
-        let blob = read_blob_cap(&mut r, h.blob_len, &h.blob_sha256, blob_cap)?;
+        let bytes = read_blob_cap(&mut r, h.blob_len, &h.blob_sha256, blob_cap)?;
+        // Stage a submit/upload blob to disk here, outside the lock.
+        let blob = if matches!(h.verb.as_str(), "submit" | "upload") && !bytes.is_empty() {
+            stage_blob(&cfg.state, bytes, h.blob_sha256.clone().unwrap_or_default())?
+        } else {
+            Incoming::Bytes(bytes)
+        };
         let req = Request {
             schema: h.schema,
             verb: h.verb,
@@ -1258,7 +1521,8 @@ fn connection(cfg: &ServerConfig, key: &ed25519_dalek::SigningKey, bulk: &Sem, s
             blob_len: h.blob_len,
             blob_sha256: h.blob_sha256,
         };
-        handle(cfg, who, req, blob)
+        let (body, out) = handle(cfg, req, blob)?;
+        Ok((body, out.materialize()?))
     })();
     let (ok, error, body, blob) = match result {
         Ok((b, blob)) => (true, None, b, blob),
@@ -1279,16 +1543,17 @@ fn connection(cfg: &ServerConfig, key: &ed25519_dalek::SigningKey, bulk: &Sem, s
     let _ = conn.write_all(b"\n");
     let _ = conn.write_all(&body);
     let _ = conn.write_all(&blob);
-    // Half-close and briefly drain an early refusal's unread bytes, so the
-    // response is not lost to a reset. This thread only; others proceed.
+    drop(blob);
+    drop(permit);
+    // Half-close and drain an early refusal's unread bytes, so the
+    // response is not lost to a reset — under one short overall
+    // deadline, so a drip per inactivity window holds nothing.
     let _ = conn.stream.shutdown(std::net::Shutdown::Write);
-    conn.stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .ok();
+    conn.deadline = Instant::now() + Duration::from_millis(cfg.connection_deadline_ms.min(250));
     let mut sink = [0u8; 8192];
     let mut drained = 0;
     while drained < 1 << 20 {
-        match std::io::Read::read(&mut conn.stream, &mut sink) {
+        match std::io::Read::read(&mut conn, &mut sink) {
             Ok(0) | Err(_) => break,
             Ok(n) => drained += n,
         }
@@ -1330,28 +1595,31 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
         json!({"listening": listener.local_addr().unwrap().to_string(), "state": cfg.state.display().to_string(), "server_key": hex(key.verifying_key().as_bytes())})
     );
     std::io::stdout().flush().ok();
-    // Bounded concurrency outside the transaction lock: a slow client
-    // occupies only its own thread, until its overall deadline.
+    // Crash-left staging is no live connection's once the server lock
+    // is ours.
+    if let Ok(entries) = std::fs::read_dir(cfg.state.join("staging")) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    // Bounded pools outside the transaction lock (see Pools): excess
+    // pre-auth connections are shed at once, not queued in the backlog
+    // where they would hold legitimate clients behind them.
     let cfg = Arc::new(cfg);
-    let live = Arc::new((Mutex::new(0usize), Condvar::new()));
-    let bulk: Sem = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let sem = || Arc::new((Mutex::new(0usize), Condvar::new()));
+    let preauth: Sem = sem();
+    let pools = Arc::new(Pools {
+        bulk: sem(),
+        small: sem(),
+        lease: sem(),
+    });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        {
-            let (n, cv) = &*live;
-            let mut n = n.lock().unwrap_or_else(|e| e.into_inner());
-            while *n >= 32 {
-                n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
-            }
-            *n += 1;
-        }
-        let (cfg, key, live, bulk) = (cfg.clone(), key.clone(), live.clone(), bulk.clone());
-        std::thread::spawn(move || {
-            connection(&cfg, &key, &bulk, stream);
-            let (n, cv) = &*live;
-            *n.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-            cv.notify_one();
-        });
+        let Some(permit) = try_acquire(&preauth, 128) else {
+            continue; // shed: dropping the socket is the refusal
+        };
+        let (cfg, key, pools) = (cfg.clone(), key.clone(), pools.clone());
+        std::thread::spawn(move || connection(&cfg, &key, &pools, stream, permit));
     }
     Ok(())
 }
