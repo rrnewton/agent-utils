@@ -172,12 +172,37 @@ disk token, refreshing a pool snapshot, provisioning, launching — happens
 outside the lock, bracketed by durable intent records (below). Callers
 likewise call the ledger before taking their own locks, never while holding
 the gate admission lock, an image admission lock, or a wrkslots create lock,
-and revalidate their own identity once they hold them. That last rule moves
-the wrkslots create hook earlier than a first sketch had it: identity and
-operation id are computed unlocked, the grant is obtained, then the locked
-commit revalidates identity unchanged before journaling
-(`py/wrkslots/cli.py:56396`); a create that loses that race cancels an
-unprovisioned grant, which is a defined release path, not an orphan.
+and revalidate their own identity once they hold them. That last rule fixes
+the wrkslots create sequence exactly, claim included:
+
+1. Unlocked, compute identity, create `operation_id`, and the intended
+   subvolume and bind paths, which are deterministic from the identity.
+2. Obtain the grant from the ledger. No wrkslots lock is held.
+3. Take the provisioning claim in the ledger (below): compare-and-swap,
+   fencing generations, and the write-ahead intent naming that identity and
+   those paths, fsynced before `ledger.lock` drops. The claim is taken
+   *before* the create lock, never under it, so intent precedes every side
+   effect without nesting either lock in the other.
+4. Take the wrkslots create lock and revalidate, against the intent:
+   identity and slot generation unchanged, paths still the ones that
+   identity resolves to, no conflicting active record or journal
+   (`py/wrkslots/cli.py:56396`).
+5. On any mismatch, write nothing, drop the create lock, and only then call
+   the ledger: `abort-claim` releases the claim only when each token still
+   reads unprovisioned in the substrate — true by construction here, since
+   no journal was written, but proven through the tokens anyway. It then
+   cancels the tokens and the grant when the identity itself was lost, or
+   keeps both and returns the grant to `granted` on a transient path or
+   journal conflict. An abort whose proof fails leaves the intent counting
+   for the reconciler; it is never dropped.
+6. On a match, write the journal under the create lock, citing claim and
+   fencing generations. From here there is no abort path: failures are
+   provisioning failures or a fence refusal (below), resolved against the
+   journal, never a quiet cancel.
+
+Every other foreign lock follows the same shape: claim in the ledger first,
+drop it, take the foreign lock, revalidate the intent, and abort only
+outside that lock and only before the first side effect.
 
 What cannot be reused from the gate is the lifetime model either. A gate
 ticket is a live process polling for itself, and death is release. A lane
@@ -223,7 +248,12 @@ database; shadow mode measures lock hold time so that day is visible first.
 
 ### One writer, versioned protocol
 
-Only the host-installed ledger command writes the root. Callers (wrkslots
+Only the host-installed ledger command writes the root, with one named
+exception: `spool/`, where a bounded shadow hook that could not reach the
+ledger drops one observation file ("Shadow mode" gives the ingestion
+protocol). Clients may create a new spool file by atomic rename and nothing
+else — never read, modify, or delete a record, in `spool/` or anywhere —
+so the exception is an inbox, not a second writer of state. Callers (wrkslots
 create and run, agentctl preflight and its unslotted paths, the gate, the
 scratch tool) invoke it with a JSON request carrying a protocol version and
 read a JSON answer. There is one scheduler, at one version, and an unknown
@@ -394,6 +424,20 @@ grant's component bytes increase, with the request id in its history. A
 queued delta therefore never inflates a sum, and a refused one changes
 nothing.
 
+A token id and an operation id are different identities, and conflating them
+breaks exactly here. A **token id** names one component's sidecar for the
+component's whole life: minted when the component is first committed,
+stored once on the component, and reused by every later delta, because a
+raise grows the existing sidecar rather than minting a second one beside it.
+An **operation id**, derived from (request id, role, pool), names one commit
+attempt's durable intent and is what `reserve` and `raise` are idempotent
+on, so replaying a crashed commit re-presents the same operation against
+the same token and is answered with the first outcome. A `raise` therefore
+carries the existing token id, the operation id, and `from_bytes` and
+`to_bytes` — the component's total, never a bare delta a replay could apply
+twice — and the substrate refuses a `from_bytes` that is not the sidecar's
+current size under a different operation id.
+
 Quotas count granted and committing bytes per owner and pool, plus lane count
 for lane grants only; run, scratch, and cache grants spend bytes but not lane
 count, and a standing cache spends its service owner's quota, not a
@@ -430,16 +474,23 @@ drains; the status says so instead of fabricating a fit. A running legacy lane
 imports a runtime component at its configured cap, or at measured cgroup usage
 plus the stated margin where it has none, so enforced memory never starts by
 ignoring the lanes already there; it takes real caps only at its next restart.
+Counting it is not bounding it, though: an uncapped legacy runtime is inside
+the budget arithmetic at face value and outside the deterministic ceiling
+guarantee (below) until that restart or its drain, and status names every
+such component so the exclusion is visible rather than implied.
 
 ## Disk authority: tokens, encumbrances, reconciliation
 
 For an enforced image, #2814 wrkslots-image-reservations is the authority and
 this ledger is a client of it. The interface #2814
 wrkslots-image-reservations must expose, each operation under its own image
-admission lock and idempotent on a caller-supplied token id, is: `snapshot`
-(N, metadata reserve, encumbrances by class, token list, image identity and
-generation, attestation time), `reserve` and `raise` (write or grow the
-sidecar, or refuse with the authoritative sum), `cancel-unprovisioned`
+admission lock and idempotent on a caller-supplied operation id, is:
+`snapshot` (N, metadata reserve, encumbrances by class and by item identity,
+token list with each token's provisioned or unprovisioned state, image
+identity and a generation that advances on every authoritative sum,
+attestation time), `reserve` and `raise` (write or grow the sidecar under a
+caller-supplied ceiling, below, or refuse with the authoritative sum; either
+outcome returns the post-operation snapshot), `cancel-unprovisioned`
 (remove a token only on proof no subvolume was created), and
 `release-proof` (subvolume deleted, qgroup gone from or zero in sysfs,
 sidecar removed). On an enforced pool, #2814 wrkslots-image-reservations
@@ -466,31 +517,55 @@ estimate; a commit never is.
 **Commit** is where the two sums meet, and it is the only place they have to:
 
 1. In the ledger lock, the pass selects a request, writes it `committing`
-   with its intended token list — token ids derived from (request id, role,
-   pool), bytes, target grant — and fsyncs. From here its disk and memory
-   bytes count, so no concurrent pass can sell them.
+   with its intended token list, and fsyncs. Each entry names the operation
+   id derived from (request id, role, pool), the target grant, and the
+   ceiling of step 2; a new component also names a token id minted here and
+   stored nowhere else until it lands on the grant, while a delta names its
+   component's existing token id with `from_bytes` and `to_bytes`. From here
+   its disk and memory bytes count, so no concurrent pass can sell them.
 2. Outside the lock, in canonical pool order, `reserve` or `raise` each
-   token. #2814 wrkslots-image-reservations judges each against its own full
-   sum under its own lock, extent attestation included (below). Another
-   process committing against the same image serializes there, not here.
-3. All tokens held: retake the ledger lock, compare-and-swap the request to
-   `applied`, write or update the grant with the token ids, fsync, and only
-   then answer GRANT. An answered grant therefore already owns its sidecars;
-   provisioning can still fail mechanically, but never for want of bytes.
-4. Any token refused — encumbrance drift, a direct owner operation, a paused
-   image: `cancel-unprovisioned` the tokens already taken, install the
-   authoritative snapshot the refusal carried, and return the request to
-   `queued` with the refusal as its blocking reason. Nothing was answered, so
-   nothing is revoked. A cancel that cannot be proven leaves the request
-   committing and counting, for the reconciler; it is never dropped.
+   token, **passing the ledger's ceiling into the authoritative operation**:
+   `ledger_ceiling_bytes = min(cap_bytes, N) - unsold_reserve_bytes`, from
+   the snapshot selection used, with `unsold_reserve_bytes` named separately.
+   This is the step a first sketch omitted, and without it the two sums do
+   not meet at all: #2814 wrkslots-image-reservations judging only its own
+   sum against N would let encumbrance drift since the snapshot spend the
+   headroom between `cap_bytes` and N, or the unsold reserve itself, and
+   answer a sidecar this ledger had already promised nobody. Under its own
+   lock the substrate recomputes its full current sum — every token
+   including this one at its new size, current encumbrances, current
+   metadata reserve, extent attestation included (below) — and refuses
+   unless that sum is at most `min(ledger_ceiling_bytes, current N -
+   unsold_reserve_bytes)`, so a shrunk image cannot be committed against a
+   stale N either, and a pool already over its ceiling refuses every
+   positive operation until it drains. Another process committing against
+   the same image serializes there, not here.
+3. All tokens held: retake the ledger lock, install each returned snapshot
+   if its generation is newer, compare-and-swap the request to `applied`,
+   write or update the grant — a new component gains its token id, a delta's
+   component keeps the token id it had and gains bytes and a history entry
+   naming request and operation — fsync, and only then answer GRANT. An
+   answered grant therefore already owns its sidecars; provisioning can
+   still fail mechanically, but never for want of bytes.
+4. Any token refused — encumbrance drift against the ceiling, a direct owner
+   operation, a paused image: `cancel-unprovisioned` the *new* tokens already
+   taken, install the authoritative snapshot the refusal carried, and return
+   the request to `queued` with the refusal as its blocking reason. A grown
+   sidecar is never a compensation target, and never needs to be: a
+   `disk-delta` is one role on one pool, so its raise is the only disk
+   operation in its commit and either happened or did not. Nothing was
+   answered, so nothing is revoked. A cancel that cannot be proven leaves
+   the request committing and counting, for the reconciler; it is never
+   dropped.
 5. A crash anywhere leaves a committing request with its intent list. A
    retry under the same idempotency key, or the reconciler, drives it
    forward: query each token, acquire the missing, and finish at step 3, or
    meet a refusal and finish at step 4. Committing has no expiry that deletes
    it; age only raises its report.
 
-One request commits at a time per pass, and a request refused at commit is
-not retried inside the same pass epoch, so drift cannot spin the lock.
+One request commits at a time, which is a statement about serialisation, not
+a cap of one grant per pass; the loop that commits several in one pass, and
+what it recomputes between them, is defined with the algorithm below.
 
 **Reconciliation** per pool is exact, and every mismatch has one outcome:
 token and grant component agree on id, bytes, and image identity, the normal
@@ -528,6 +603,57 @@ idle beside a fitting queue. Snapshot refresh for enforced disk pools the
 queue touches happens before the lock; selection happens in the lock; token
 commit happens after it, per the protocol above.
 
+**The pass is a loop, and one iteration commits at most one request.** That
+reconciles committing one at a time with granting every admissible backfill
+request: serially, recomputing between grants, never from one stale
+selection. A pass is one epoch, bounded at its first locking to the
+sequence numbers then present — a request submitted while the lock is dropped
+for a disk commit belongs to its own submitter's pass, so arrivals cannot
+extend an epoch forever — and it remembers, for the epoch only, the requests
+whose commit was refused or left unproven. Each iteration, under
+`ledger.lock`:
+
+1. **Void other-boot runtime first.** Every runtime component — reserved,
+   launching, attached, or held for provisioning — whose boot id is not the
+   current one returns to none, fsynced, before any sum is computed and
+   before any replacement runtime is admitted; disk components are untouched.
+   This is every pass, not reconciler work: the first pass after a reboot is
+   usually a restore asking for runtime, and it must not sum, or queue
+   behind, scopes a reboot already disproved, nor wait for a timer. The
+   reconciler reports the same transition and resolves what the reboot left
+   orphaned; it is never the only thing that performs it.
+2. Settle the queue (the config-generation sweep and queue expiry below),
+   then recompute everything from durable records and the installed
+   snapshots: sums, free bytes, quotas, protection eligibility, and memory
+   headroom re-read in-lock. Nothing is carried across iterations except the
+   epoch cutoff and attempted set, so a concurrent pass's grant, an installed
+   snapshot, or a release that landed while the lock was dropped is simply
+   what the next iteration sees.
+3. Select at most one request, in the order "Fairness" defines: walk
+   protection-eligible requests by sequence number, accumulating the
+   protected set, and stop at the first admissible one that overlaps no
+   protected request and was not attempted this epoch; if the walk completes
+   with none, the protected set is final for this iteration and the first
+   admissible backfill request in effective-time order is selected. A request
+   attempted this epoch is never re-selected in it; if it is otherwise
+   protection-eligible it is treated as blocked and protected, so its surplus
+   is held rather than re-sold to the backfill behind it.
+4. No selection ends the epoch. A memory-only selection applies inside the
+   lock and the loop recomputes without dropping it — no foreign work is
+   involved. A disk selection is written `committing`, the lock drops, tokens
+   commit per the protocol above, and the lock is retaken to install the
+   returned snapshots and record exactly one outcome: `applied`, back to
+   `queued` on a proven refusal, or still `committing` and counting on an
+   unproven cancel. The last two join the attempted set, and the loop
+   recomputes under that same locking: an answered refusal's snapshot may
+   pause a pool or shrink its free bytes, and disjoint or still-fitting
+   requests grant against the new numbers in the same epoch.
+
+Every iteration applies one request, attempts one, or ends the epoch, and the
+cutoff makes the queue it can touch finite, so the loop terminates and drift
+cannot spin it. A crash loses only the epoch's memory; durable records are
+exactly as the last completed iteration left them.
+
 For each enforced pool, `free = sellable - sum(committing and granted
 components)`. Memory sellable is `budget - unlaned reserve`; disk sellable
 is defined above and can be negative. Granted-but-unclaimed, provisioning,
@@ -538,7 +664,8 @@ pool — legacy import, a shrunk budget or cap, encumbrance growth — grants no
 positive component until it drains to sellable; existing grants are never
 revoked to restore an invariant on paper.
 
-A pass first settles the queue against the current config generation. A
+Settling the queue, step 2 of each iteration, is against the current config
+generation. A
 queued request whose profile, project, role, or pool no longer exists, whose
 bytes now exceed a whole pool or its owner's whole quota, or whose pool left
 enforcement is transitioned to `refused` in the lock, naming the generation
@@ -555,8 +682,14 @@ names each condition that failed:
    over budget. This is the deterministic condition.
 2. **Headroom, memory only.** `requested <= MemAvailable - unallocated -
    unused unlaned reserve - floor_bytes`. `unallocated` is the sum over
-   runtime components of granted minus cgroup `memory.current` (reserved,
-   launching, or unreadable counts in full). Unused unlaned reserve is
+   runtime components of `max(0, granted - cgroup memory.current)`, clamped
+   per component, never in aggregate (reserved, launching, or unreadable
+   counts in full). The clamp is load-bearing: an uncapped legacy lane can
+   read well past its imported face value, and an unclamped negative term
+   would *add* its excess to everyone else's headroom, selling bytes the
+   excess is already using. Clamped, that lane contributes zero unallocated
+   and its excess is visible only where it belongs, already gone from
+   `MemAvailable`. Unused unlaned reserve is
    `max(0, reserve - unlaned slice memory.current)`, the full reserve when
    that slice is unreadable: bytes already used by unlaned work have already
    left `MemAvailable`, and the unused remainder must still be there when
@@ -676,10 +809,12 @@ protected one.
   sequence number alone — oldest means smallest sequence number, assigned
   in-lock at submission, never effective time and never renewal time. A
   request overlapping any pool of an already protected request is skipped
-  for this pass; a request that meets budget, headroom, and quota — quota
-  already counting any disjoint protected request of the same owner — grants;
-  any other becomes protected. The set is therefore pairwise pool-disjoint, at most one
-  protected request per pool, recomputed from durable records every pass
+  for this iteration; a request that meets budget, headroom, and quota —
+  quota already counting any disjoint protected request of the same owner —
+  is the iteration's selection, and the walk stops there, to be recomputed
+  against that grant in the next iteration; any other becomes protected. The
+  set is therefore pairwise pool-disjoint, at most one protected request per
+  pool, recomputed from durable records every iteration
   rather than stored as a flag that can go stale. In practice every lane
   request touches memory, so lanes protect one at a time, while a disk-only
   scratch request and a memory-only restart can protect simultaneously.
@@ -697,9 +832,11 @@ protected one.
   backfills only true surplus. The mechanism has precedent in the gate's
   deferral bypass (`scripts/gate.py:4015`); deciding protection first, and
   binding every other request to it, is what that bypass lacks.
-- **Backfill.** After the protected set, the pass walks the remaining queue in
-  effective-time order and grants every admissible request, skipping blocked
-  ones, each grant recomputed against the grants before it.
+- **Backfill.** Once an iteration's protection walk selects nothing, that
+  iteration selects the first admissible remaining request in effective-time
+  order, skipping blocked ones. Granting every admissible backfill request
+  is the loop doing this repeatedly, one commit per iteration, each
+  recomputed in full against the grants, refusals, and snapshots before it.
 - **Per-owner quotas.** An owner is the requesting coordinator or service,
   required on every request. A request larger than the owner's whole quota
   refuses; one blocked by its owner's current holdings queues unprotected and
@@ -709,10 +846,20 @@ protected one.
   custody-checked operation, never a side effect of admission.
 
 Starvation is then bounded by construction, under assumptions stated instead
-of smuggled: the request keeps its queue lease renewed; its pools unpause;
-sellable bytes eventually cover its need plus whatever never releases; enough
-granted components eventually release or reach a reclaim rung; and physical
-headroom eventually covers its memory need at some pass. Its wait is then at
+of smuggled, and stated temporally, because "eventually covers" satisfied at
+some earlier pass — before the request aged into protection, or while a pool
+was paused — proves nothing at all. What the model may assume is about the
+period *after* the request is protected: its queue lease keeps being renewed
+and passes keep running; from some point it stays continuously eligible and
+protected, its pools unpaused and not over budget, quota-clear, and sellable
+bytes persistently covering its need plus whatever never releases, not
+shrinking back below that line; enough granted components release or reach a
+reclaim rung, and released bytes stay released so protection can accumulate
+them; and the joint condition — a pass running, budget free, and physical
+headroom covering its memory need, all at once — recurs, since each conjunct
+recurring separately need never coincide. Its disk substrate must likewise
+be available at such a pass and accept a commit its own sum admits (below).
+Its wait is then at
 most its protection threshold, plus the protected requests that overlapped it
 ahead of it, plus the time for enough holders to release and headroom to
 clear, and no arrival after protection can extend it. Where the assumptions
@@ -746,17 +893,53 @@ out, and the write-ahead intent persisted and fsynced before the lock drops.
 The intent names everything recovery will need to find or disprove the side
 effect: operation id, token ids, intended subvolume and bind paths, canonical
 slice, deterministic scope unit name carrying the grant and incarnation ids,
-a random incarnation id, boot id, and the claim deadline. A caller holding a
-stale fencing generation is refused by the ledger and by wrkslots alike, and
-a new claim on the same component is issued only after the old intent is
-proven absent or adopted and the generation bumped. There is no path on which
-a scope or subvolume exists that no durable record predicted.
+a random incarnation id, boot id, and the claim deadline. There is no path on
+which a scope or subvolume exists that no durable record predicted.
+
+**The fence is enforced where the side effect happens, not only where the
+claim was issued.** A generation bumped in the ledger stops nothing by
+itself: a stale caller paused just short of creating a subvolume or scope,
+resuming after its intent was proven absent and a new claim issued, would
+create the very thing the proof disproved, and asking the ledger again
+immediately beforehand only narrows that window — the caller can pause
+between the answer and the syscall, and no-nesting forbids holding
+`ledger.lock` across either. So wrkslots keeps, per (grant, component), a
+durable fence register in its own `fences/` directory and a side-effect lock
+in `locks/`, and the check and the creation are one critical section:
+
+- **Superseding a claim** is three steps, in order. The ledger
+  compare-and-swaps the expired claim to a fencing state and bumps the
+  generation, issuing no new claim yet. Outside the ledger lock, the fence
+  installer takes the component side-effect lock — and, for disk, the image
+  admission lock inside it — writes the bumped generation into the register
+  if it is higher, fsyncs file and directory, and only then, still holding
+  those locks, proves the old side effect absent or finds it for adoption.
+  The proof goes back to the ledger, which only now issues a new claim, at
+  the bumped generation.
+- **Creating or deleting** takes the same locks in the same order — create
+  lock first where one is held, then component, then image; the fence
+  installer takes no create lock, so the order has no cycle — and refuses by
+  name if the claim's generation is below the register. Otherwise it raises
+  the register to its own generation and holds the component lock through
+  the act itself: the subvolume creation under the image lock, the scope
+  creation call, the deletion, and the durable local record of it. A runtime
+  claim also re-checks the boot id inside that lock, so an intent retried
+  after a reboot creates nothing.
+
+Either the stale caller holds the component lock first, in which case its
+side effect completes before the fence can be installed and the absence proof
+finds it, or the fence lands first and the stale caller is refused before it
+acts. There is no interleaving in which absence is proven and the stale
+creation still happens. A fence refusal performs no side effect and changes
+no ledger state; the caller drops its locks and reports a generation the
+ledger already superseded.
 
 The incarnation id is one random value shared by the grant intent, the #2814
 wrkslots-image-reservations sidecar, and its write-ahead launch record. Order
 is ledger intent first, then the wrkslots launch record — written after
 placement is computed and before any scope join, citing the claim and fencing
-generation — then the scope. A launch record whose claim the ledger does not
+generation — then the scope, the last two inside the component side-effect
+lock above, after the fence check. A launch record whose claim the ledger does not
 know, or an intent with no launch record past its deadline, is a reconciler
 finding that pauses the grant, never a state either side papers over.
 
@@ -801,7 +984,8 @@ finding that pauses the grant, never a state either side papers over.
   not when the harness dies, because background children can retain it.
 - **Reboot** is detected by boot id. Runtime components from another boot are
   void by construction — the one proof of absence a reboot gives for free —
-  and return to none; disk is untouched; restore re-requests runtime per
+  and the first step of every pass returns them to none, above, before any
+  sum or replacement; disk is untouched; restore re-requests runtime per
   lane, in queue order, instead of reviving everything at once and discovering
   the sum afterwards.
 - **Crash of the ledger or a caller** needs no special case beyond the above:
@@ -817,8 +1001,8 @@ of a pane is not proof a grant is free, because failed launches retain records
 (`rs/agentctl/src/subagents.rs:12508`). It never reaps a held, live-owner, or
 unverifiable lane. Its automatic actions are exactly the proven ones: drive
 committing requests forward, expire unclaimed grants, unclaimed runtime, and
-queue leases, adopt or disprove launching intents, void other-boot runtime,
-complete releases that hold a `release-proof`, compact old archive, and
+queue leases, adopt or disprove launching intents through the fence protocol
+above, complete releases that hold a `release-proof`, compact old archive, and
 orphan what it cannot verify.
 
 ## Disk: the hard-cap reality
@@ -897,6 +1081,16 @@ cache — and the cost is accepted openly, because a burst limit is exactly wher
 "guaranteed" quietly becomes "usually". If shadow data shows the cost is large,
 a later design can split request from limit with the numbers in hand; it may
 not do so by drift.
+
+The guarantee has a stated edge while legacy lanes drain. A capped component
+and the unlaned slice are bounded by their `MemoryMax`; an uncapped legacy
+runtime has none, so it is excluded from the deterministic ceiling guarantee
+until its next restart takes real caps or it drains, however faithfully its
+face value is counted in the budget sum and however carefully the clamped
+headroom arithmetic keeps its excess from being re-sold. It can still grow
+into physical memory a capped neighbour was promised, which is why status
+names such components and no availability claim for the pool is made while
+any remain — the arithmetic is enforced, the ceiling is not yet.
 
 **The OOM victim is decided by hierarchy, not hope.** `memory.oom.group=1` on a
 run scope proves nothing about a lane-slice OOM, where badness can pick the
@@ -1007,9 +1201,9 @@ provisioning critical path and out of the ledger lock.
 
 Version zero changes nothing, and it tracks reality, not an alternate history.
 The two models are kept apart on purpose. For each real create, start, revive,
-run, or gate decision the hook first records the **counterfactual**: what the
-pass would have answered — grant, queue, or refuse, with numbers — given the
-actual occupancy at that moment. Then, if the work actually starts, its
+run, or gate decision the hook first records the **counterfactual**, defined
+below: grant, queue, refuse, or unverifiable, with numbers, given the actual
+occupancy at that moment. Then, if the work actually starts, its
 components are **force-recorded as actual shadow occupancy even when the
 counterfactual queued or refused it and even when the sum goes over budget**;
 if the work never starts, nothing is occupied. A shadow component therefore
@@ -1025,6 +1219,57 @@ the unit tests, and controlled drills on disposable enforced pools, because a
 shadow that cannot delay anything cannot observe a queue forming, and the
 report must not claim it did.
 
+**The counterfactual is a defined hypothetical, not the pass run on records
+the pass excludes.** Shadow components have no queue state and are excluded
+from every enforced sum, and admissibility above is defined only over
+enforced pools, so the shadow sum needs its own definition. For one shadow
+pool, at the moment the hook calls, in the ledger lock and before any
+enforced component of the same request is decided:
+
+- **Hypothetical occupancy** is the live forced shadow components on that
+  pool at face value — expanded profile bytes for work a hook saw start, the
+  actual new ceiling where a hook saw a grow, imported face value for what
+  predates the hooks — with no committing or queued term, because shadow has
+  neither.
+- **Hypothetical sellable** for memory is `budget - unlaned reserve`. For
+  disk it comes from the latest installed pool snapshot, whose age and source
+  the answer names; a bounded hook never refreshes one, the timer and
+  reconciler do, outside the lock. A substrate snapshot gives the enforced
+  formula unchanged, `min(cap, N) - metadata reserve - encumbrances - unsold
+  reserve`. Before a substrate exists an inventory snapshot — qgroups,
+  sidecars, and caches by item identity, from the independent inventory —
+  gives only a cap-only upper bound, `cap - encumbrances - unsold reserve`
+  with metadata unknown, labelled as such; cap-only decisions count toward
+  coverage and latency and toward none of a disk pool's exit counts below.
+  The two sources are separate snapshot records, never overwriting each
+  other, and a substrate snapshot is used whenever one is fresh.
+- **Encumbrances are the unattributed remainder.** A shadow lane's real
+  qgroup or sidecar is in the snapshot and its component is in the occupancy,
+  so snapshot items attributed by identity to a live shadow component are
+  excluded from encumbrances at install time, exactly as ledger tokens are
+  on an enforced pool. A snapshot whose items cannot be attributed, a stale
+  snapshot past the same 15 minutes, none at all, or an unreadable pool makes
+  the counterfactual `unverifiable` by name — a fourth answer shadow needs
+  and enforcement does not, never silently a grant or a queue.
+- **The answers.** Refuse when the request exceeds the pool ceiling before
+  encumbrances and occupancy, or its owner's whole quota, or cannot be
+  understood, as enforced. Otherwise grant when its bytes fit hypothetical
+  free bytes and its owner's hypothetical quota — live shadow occupancy on
+  that pool, plus lane count over live lane grants — and, for memory, the
+  same clamped headroom condition computed over shadow runtime. Otherwise
+  queue, which here means precisely *would queue now*: it could fit a drained
+  pool and quota but not the current free bytes, headroom, or over-budget
+  sum. There is no position, no protected surplus subtracted, no backfill
+  order, no lease, and tier is recorded but unused, because no queue exists
+  to hold any of them; a report that read a shadow queue as evidence about
+  starvation would be inventing the mechanism under test.
+
+A request is judged per shadow pool, and the combined shadow answer is
+refuse if any pool refuses, else unverifiable if any is, else queue if any
+queues, else grant. In a mixed stage that answer sits beside the real
+enforced one and influences nothing: work the enforced pools queue does not
+start and occupies no shadow bytes, whatever its shadow counterfactual said.
+
 Hooks are bounded and fail open, in shadow only. A hook calls the ledger with a
 250 ms trylock and a 2 second total timeout; on timeout, lock contention, or
 any ledger error it drops one small atomic file in `spool/` and returns success,
@@ -1034,6 +1279,25 @@ week starts: hook wall time is timed monotonically around the call, and the bar
 is p99 under one second and no call over the 2 second bound, reported with the
 sample count. Enforcement hooks fail closed instead, which is part of what the
 stage change means.
+
+`spool/` is the one client-writable directory, and ingestion is idempotent.
+Each observation carries an observation id derived from the client's
+operation id and the event (counterfactual, started, ended), the event time,
+and a hash of its payload; the hook writes it by atomic rename to a file
+named for that id and touches nothing else. The ledger ingests a bounded
+batch at the start of every invocation, in its lock: an id already in
+`idempotency/` with the same hash is a duplicate and changes nothing, the
+same id with a different hash is quarantined and reported, and a spool file
+is removed only after the observation and its idempotency tombstone are
+fsynced, so a crash mid-ingestion replays rather than loses or double-counts.
+A malformed spool file blocks no enforced decision; it is quarantined by
+name. What a spooled observation cannot do is reconstruct its moment: the
+occupancy and snapshot it should have been judged against are gone, so its
+counterfactual is recorded `unverifiable-spooled`, counts toward coverage
+and toward no exit count, and only its actual occupancy is applied, at its
+event time, if the work is still live or inventory confirms it ran. A spool
+backlog past one batch makes new shadow counterfactuals unverifiable too,
+since the occupancy they would sum is known to be incomplete.
 
 Peaks are sampled, and the sampler's limits are part of the record. Qgroup
 referenced is a current counter with no peak, so a user timer samples qgroups
@@ -1089,8 +1353,11 @@ A week is a minimum, not a deadline. Enforcement for a pool requires all of:
 The scheduler and state machine are small enough to model, and the properties
 below are stated to be checkable, in TLA+ or an equivalent, against interleaved
 submit, renew, commit, claim, release, expire, config-change, crash, and reboot
-actions, with the #2814 wrkslots-image-reservations token sum as a second actor
-that can refuse, drift its encumbrances, and return deleting bytes late.
+actions — a caller may pause between any two of its steps, including just
+short of a subvolume or scope creation — with the #2814
+wrkslots-image-reservations token sum as a second actor that can refuse, drift
+its encumbrances, shrink N, be unavailable, fail to prove a cancel, and return
+deleting bytes late, and the wrkslots fence registers as state of their own.
 Crashes are modelled as losing any suffix of un-fsynced writes; the design
 fsyncs before answering, so an answered grant is never in that suffix. Shadow
 occupancy is outside every safety property below by construction.
@@ -1099,9 +1366,15 @@ Safety:
 
 1. No new enforced grant or delta makes a pool's committing-plus-granted sum
    exceed sellable at its commit; for memory that sum plus the unlaned reserve
-   is at most the budget, and for disk the token sum plus encumbrances and
-   metadata is at most `min(cap, N)` in the #2814
-   wrkslots-image-reservations sum at the same instant. A sum already over
+   is at most the budget, headroom is computed with unallocated clamped per
+   component, and the ceiling half of the property ranges over capped
+   components and the unlaned slice only, an uncapped legacy runtime being
+   counted at face value and guaranteed nothing until restart or drain. For
+   disk, at the instant of each authoritative `reserve` or `raise`, the token
+   sum at its new sizes plus current encumbrances, current metadata reserve,
+   **and the unsold reserve** is at most `min(cap, current N)` under the
+   ceiling the intent carried — encumbrance drift since selection can refuse
+   a commit, never enlarge one. A sum already over
    sellable — legacy import, shrunk budget or cap, encumbrance growth — is an
    over-budget state that grants no positive component until it drains, not a
    state the model assumes away or a grant anyone revokes.
@@ -1109,9 +1382,14 @@ Safety:
    resizes a grant silently, and config edits affect only future grants and
    the queued-request sweep.
 3. At most one non-terminal grant exists per identity, at most one pending
-   delta per (grant, role), at most one runtime component per grant is
-   reserved, launching, or attached, and at most one live claim per component,
-   at the current fencing generation.
+   delta per (grant, role), at most one token per component for the
+   component's whole life — a delta grows it under a new operation id, and
+   replaying an operation never applies it twice — at most one runtime
+   component per grant is reserved, launching, or attached, and at most one
+   live claim per component, at the current fencing generation. No side
+   effect is performed under a generation below its component's fence
+   register, and no absence proof is followed by the creation it disproved,
+   however long the stale caller paused.
 4. A disk component reaches released or cancelled by exactly one of: an
    unprovisioned token cancel on proof no storage was created; a journal
    rollback ending in `release-proof`; a custody record plus `release-proof`
@@ -1121,8 +1399,9 @@ Safety:
 5. Runtime launching or attached implies a fsynced intent naming its unit and
    incarnation, written before the scope could exist; runtime returns to none
    only on proof of absence or emptiness, adoption failure with that proof, or
-   a boot change. Attached implies the current boot, and reboot makes every
-   runtime component none.
+   a boot change. Attached implies the current boot, and the first iteration
+   of every pass voids every other-boot runtime component before any sum is
+   computed or replacement admitted, with no reconciler run in between.
 6. A refused or malformed request changes no grant; a corrupt live record
    blocks new grants and changes nothing else; a paused pool blocks only
    requests that touch it.
@@ -1134,13 +1413,21 @@ Safety:
    any crash the grant exists with the answered bytes, or a committing request
    with its full intent list does and no answer was given.
 9. Terminal records leave the live scan in their terminal transition, and no
-   archived record, corrupt or not, can block a pass.
+   archived record, corrupt or not, can block a pass. Shadow and `spool/`
+   change no enforced answer: ingesting an observation twice is ingesting it
+   once, and a malformed or backlogged spool makes shadow counterfactuals
+   unverifiable, never enforced decisions wrong.
 
-Liveness, under the assumptions named in "Fairness" — leases renewed, pools
-unpaused, sellable eventually covering need plus never-reclaimable, enough
-holders releasing or reaching a reclaim rung, headroom eventually covering the
-memory need at some pass, the reconciler running periodically, and arrivals
-finite in any bounded interval:
+Liveness, under the temporal assumptions named in "Fairness" — never a bare
+"eventually" an earlier pass could have satisfied: leases kept renewed and
+passes kept running; after protection, eligibility continuous, sellable
+persistently covering need plus never-reclaimable, enough holders releasing
+or reaching a reclaim rung and staying released, and the joint pass, budget,
+and headroom condition recurring, with the disk substrate available and
+accepting an admitted commit at such a pass; the reconciler running
+periodically; and
+arrivals finite in any bounded interval. Property 11 needs assumptions of its
+own, stated with it:
 
 10. Every queued request eventually grants, cancels, expires unrenewed, or is
     refused by the config-generation sweep naming the changed key; in
@@ -1148,10 +1435,17 @@ finite in any bounded interval:
     headroom clears, whatever arrives later. A request flagged
     `blocked-by-permanent` is outside this property until a person changes a
     budget or a custody state, and says so in every answer.
-11. Every committing request eventually applies or returns to queued; every
-    unclaimed grant and unclaimed runtime eventually releases; every launching
-    intent is eventually adopted or disproven; every orphan is eventually
-    reported.
+11. Provided each touched substrate is eventually available and its
+    `reserve`, `raise`, `cancel-unprovisioned`, and `release-proof` operations
+    eventually succeed or refuse with proof, and systemd and wrkslots state
+    are eventually readable: every committing request eventually applies or
+    returns to queued, every unclaimed grant and unclaimed runtime eventually
+    releases, and every launching intent is eventually adopted or disproven.
+    Without those assumptions there is no unconditional completion to claim,
+    by design — an unproven commit or launching intent keeps counting and
+    keeps being reported, for as long as the proof is unavailable, because
+    re-selling its bytes is the one outcome safety forbids. Every orphan is
+    eventually reported under the reconciler assumption alone.
 
 Properties 1, 7, 8, and 10 are the ones prose most often gets wrong — two sums,
 a tier credit against protection, a crash inside commit, and headroom against
@@ -1173,13 +1467,24 @@ There is no stage in which an old gate keeps running unenforced beside enforced
 memory, and a design that needs that stage has chosen the old gate over the
 guarantee.
 
-Stages are monotonic in version one: absent (shadow), `memory`, then
-`memory+disk` per project. The single source of truth is each pool's
+Stages are monotonic in version one: absent (shadow), `memory`, then disk
+**pool by pool**, and the fence value says which pools, because a bare
+`memory+disk` checked against the lane pool alone leaves a dedicated
+evidence, cache, or scratch pool in no stage at all. A project's value is
+`memory`, or `memory+disk[<pool>,...]` naming, sorted, exactly the enforced
+disk pools mapped to that project in any role. Roles on one image are one
+pool and change together; a dedicated evidence or cache image is its own
+pool, may enforce before or after the lane pool, and until it does its
+components are shadow beside enforced lane tokens, which the mixed-stage
+rules already cover. The single source of truth is each pool's
 `enforcement` in the host config; a new client asks the ledger to validate the
-fence value it read against the pools — `memory` exactly when the memory pool
-is enforced and this project's disk pools are shadow, `memory+disk` exactly
-when its lane disk pool is enforced too — and a mismatch refuses by name rather
-than letting two files disagree quietly.
+fence value it read against the pools as a set equality — `memory` exactly
+when the memory pool is enforced and this project's disk pools are all
+shadow, the bracketed list exactly the enforced ones, no pool enforced whose
+writing surface is unfenced (below) — and a mismatch refuses by name rather
+than letting two files disagree quietly. Disk enforcement before memory is
+not a stage: the list only ever grows under `memory`, and rollback unwinds it
+in reverse.
 
 - **Gate:** `resource_ledger = "memory"` as a top-level key in the blackout
   config file, and it stays `"memory"`: disk enforcement is per project and the
@@ -1196,16 +1501,24 @@ than letting two files disagree quietly.
   tool below.
 - **Wrkslots:** a non-ignorable project config key carrying the same stage
   string, the mechanism #2814 wrkslots-image-reservations already designs for
-  its reservation image, deployed build-before-key, per project — so one project
-  can reach `memory+disk` while another stays at `memory`, which the host-wide
-  gate key cannot express and does not need to, the gate having no disk decision
-  of its own. Old editions must refuse naming the key; whether every deployed
-  edition and both language editions actually do is an experiment, not an
-  assumption. `memory` is set on every project the host serves, since the
-  memory pool is host-wide and an unfenced project would mint grantless lanes;
-  only the step to `memory+disk` is per project, and it is set together with
-  the #2814 wrkslots-image-reservations reservation-image key, never one
-  without the other.
+  its reservation image, deployed build-before-key, per project — so one
+  project's pool list can grow while another stays at `memory`, which the
+  host-wide gate key cannot express and does not need to, the gate having no
+  disk decision of its own. Old editions must refuse naming the key, whatever
+  its value; whether every deployed edition and both language editions
+  actually do is an experiment, not an assumption. `memory` is set on every
+  project the host serves, since the memory pool is host-wide and an unfenced
+  project would mint grantless lanes; only the pool list is per project, and
+  a pool joins it together with that image's #2814
+  wrkslots-image-reservations reservation-image key, never one without the
+  other.
+- **Scratch and any standalone cache service:** their own surfaces, not
+  passengers on the wrkslots key. A dedicated scratch pool enforces only
+  behind a non-ignorable key in the #2940 scratch-ttl-reservations tool's own
+  config, with the same old-reader experiment; until that experiment passes
+  the pool stays shadow however ready its substrate is, and the ledger
+  refuses a host config that enforces it. A cache written only through
+  wrkslots rides the project fence; one with its own writer needs its own.
 - **Agentctl:** no config fence of its own is claimed. Memory enforcement
   requires the host-installed agentctl that preflights slotted launches and
   places unslotted and headless ones under the unlaned slice; slotted starts
@@ -1215,22 +1528,27 @@ than letting two files disagree quietly.
 
 What each stage permits, exactly:
 
-| Work | Absent (shadow) | `memory` | `memory+disk` (per project) |
+| Work | Absent (shadow) | `memory` | `memory+disk[pools]` (per project) |
 |---|---|---|---|
 | Old gate or old wrkslots, fresh start | today's behaviour | refuses, naming the key | refuses |
-| New client, new lane | shadow hooks, today's caps | memory granted or queued, caps on; disk shadow | tokens committed before grant |
-| New client, restart or run | shadow hooks | runtime granted or queued | as `memory`, plus run disk tokens |
+| New client, new lane | shadow hooks, today's caps | memory granted or queued, caps on; disk shadow | tokens for listed pools committed before grant, unlisted pools shadow |
+| New client, restart or run | shadow hooks | runtime granted or queued | as `memory`, plus run tokens for listed pools |
+| Scratch or standalone cache | today | today, pool shadow | only behind its own surface fence, above |
 | Grantless sanctioned work | today | unlaned slice only | unlaned slice only |
 
 And the cases a fence is usually hand-waved past:
 
 - **Running** work is never killed or resized by setting a fence; it finishes,
   counted as legacy or forced occupancy until it does.
-- **Queued and deferred** gate tickets loaded their config before the key
-  existed, so they are drained first, mechanically: set the existing admission
-  hold to stop new starts, wait for `queue/` and `deferred/` to empty, write the
-  fence key, release the hold. A ticket found queued after that procedure is a
-  failed migration, reported, not admitted on trust.
+- **Queued, deferred, and invisible** gate processes loaded their config
+  before the key existed. The invisible ones are the trap in the obvious
+  drain: the gate loads the blackout file, fence included, *before* it waits
+  on the admission hold (`scripts/gate.py:4459`, `scripts/gate.py:4476`), and
+  a hold-waiter sits in neither `queue/` nor `deferred/` — so holding, waiting
+  for those directories to empty, writing the key, and releasing the hold
+  waves through exactly the old processes that arrived during the drain,
+  fence unread. Any procedure that enumerates only ticket files is wrong;
+  the one below enumerates processes.
 - **Rerun and nested** gates are fresh processes that load the blackout file
   first, so an old checkout refuses both; a new rerun or nested phase runs
   inside its parent grant and buys no host bytes, and a nested claim with no
@@ -1243,21 +1561,70 @@ And the cases a fence is usually hand-waved past:
   inventory as a scope the ledger does not own, and excluded from the guarantee
   by name.
 
-Migration order: deploy the ledger and new clients with the fence absent; run
-shadow and meet its exit criteria; import existing lanes as legacy grants;
-drain the gate queue by the hold procedure; set `memory`; then, per project and
-only behind its substrate proofs and token interface, `memory+disk`; shrink the
-unlaned reserve as legacy paths take grants. Caps are part of the stage change,
-never a slice of their own that alters real lanes before shadow exit: before
-enforcement, canonical slices are exercised without limits or weights and grant-derived
-caps run only on disposable lanes. Existing lanes are never moved or resized by
-migration; they finish, and new lanes are born granted, the same drain rule as
-#2814 wrkslots-image-reservations.
+**Every stage change is one quiesced operator procedure**, because legacy
+import, a pool's enforcement, and a fence write are three files and the gaps
+between them are where an uncounted lane is born. Its scope is the host for
+`memory`, and one project plus the pool's writing surface for a disk pool —
+where old fresh starts already refuse on the memory key, and what quiesce
+still has to stop is in-flight new clients. In order:
 
-Rollback is removing the fence key and the pools' enforcement, in that order,
-per surface, leaving records readable and tokens owned. A rollback never
-deletes grant records, sidecars, or lane storage, and re-enforcement re-runs
-reconciliation before it grants anything.
+1. **Quiesce.** The ledger records a migration quiesce for the scope, which
+   new clients check before any create, run, launch, or scratch write and
+   refuse by name; timers and sanctioned launchers for the scope are stopped.
+   For `memory`, and any pool gate-started runs draw on, set the gate
+   admission hold with an end well past the procedure and watch it: a hold
+   that expires before the fence is written aborts the procedure, to be
+   restarted from the scan, because whatever it was holding is loose.
+2. **Drain files, then processes.** `queue/` and `deferred/` empty by
+   finishing or owner cancellation — the hold stops new starts, not tickets
+   already past it — while admitted running work finishes untouched. Then
+   inventory same-uid processes by (pid, starttime) and entry point: gate,
+   wrkslots, agentctl, the scratch tool. Each in-scope process is classified
+   admitted and running, in-flight (a create, run, or launch, waited out,
+   never killed mid-provisioning), or pre-admission, hold-waiters included
+   (terminated by the operator, or left to its own wait timeout — it cannot
+   simply be waited out while the hold stands, and terminating it ends a
+   waiter, not work). An unclassifiable in-scope process aborts the procedure. Repeat
+   the scan until only admitted and running processes remain. A deliberately
+   disguised binary is the outside writer already excluded by name; this scan
+   is for sanctioned paths, and says so.
+3. **Import under quiesce.** Only now, when nothing in scope can start, import
+   or refresh that pool's legacy grants and reconcile its snapshot, so the
+   inventory cannot be stale by one lane. A disk pool whose legacy bytes are
+   merely measured and uncapped does not enforce until they are capped or
+   drained; running lanes are counted at fixed face value or the pool waits.
+4. **Fence, then enforcement, then validate.** Write the fence value (with the
+   image's reservation key, for a disk pool), then the pool's enforcement,
+   then validate the set equality above. New clients are quiesced throughout,
+   so no client observes the interval; an old client starting now loads the
+   fence and refuses before it can wait on anything.
+5. **Final scan, then release.** Any in-scope process that started before the
+   fence write and is not admitted and running aborts the change inside the
+   quiesce, by the rollback order below. Otherwise release the hold and the
+   quiesce, last. A ticket or lane found afterwards that no grant explains is
+   a failed migration, reported, not admitted on trust.
+
+Migration order is then: deploy the ledger and new clients with the fence
+absent; run shadow and meet its exit criteria; `memory` by the procedure;
+then each disk pool by the procedure, only behind its substrate proofs, token
+interface, and surface fence; shrink the unlaned reserve as legacy paths take
+grants. Caps are part of the stage change, never a slice of their own that
+alters real lanes before shadow exit: before enforcement, canonical slices
+are exercised without limits or weights and grant-derived caps run only on
+disposable lanes. Existing lanes are never moved or resized by migration;
+they finish, and new lanes are born granted, the same drain rule as #2814
+wrkslots-image-reservations.
+
+Rollback runs the same quiesce and process scan, then unwinds in the order
+that never opens an old-client window: **enforcement off first**, pool by pool
+and disk before memory, then the fence value updated or removed, then the
+final scan, then the hold and quiesce released. Removing the fence first
+would admit old clients beside a pool still marked enforced, which is the one
+state both directions exist to prevent; after this order, old clients return
+only to a pool that is shadow again, on purpose. A rollback never deletes
+grant records, sidecars, or lane storage, tokens stay owned and counted as
+shadow occupancy, and re-enforcement re-runs the whole procedure, import and
+reconciliation included, before it grants anything.
 
 ## Open questions, with owners and probes
 
@@ -1265,9 +1632,10 @@ reconciliation before it grants anything.
 |---|---|---|
 | Profile and pool sizes | host owner | Slice 0 sampler: qgroup referenced at a stated cadence, cgroup peaks at scope stop, cache bytes, per lane kind, with denominators |
 | This user's share of a shared host | host owner | Owner-set budget table; the ledger cannot see other users |
-| Disk substrate proofs and token interface | wrkslots maintainer | #2814 wrkslots-image-reservations M0 under an owner root word, plus snapshot, reserve, raise, cancel-unprovisioned, release-proof |
-| Gate fence holes | gate maintainer | Old-checkout fixture: stage key, queued and deferred ticket, rerun, nested phase, config-path override |
+| Disk substrate proofs and token interface | wrkslots maintainer | #2814 wrkslots-image-reservations M0 under an owner root word, plus snapshot, ceiling-carrying reserve and raise, cancel-unprovisioned, release-proof, fence registers |
+| Gate fence holes | gate maintainer | Old-checkout fixture: stage key, queued and deferred ticket, invisible hold-waiter, rerun, nested phase, config-path override |
 | Wrkslots fence, both editions | wrkslots maintainer | Old-reader fixtures for the stage key, Python and Rust |
+| Scratch fence | scratch maintainer | Old-reader fixture for a non-ignorable key in its own config; the pool stays shadow until it passes |
 | Canonical slices, child caps, overhead | wrkslots maintainer | Disposable lanes: weights comparable, limits read back, manager restart, run scope dies and harness survives |
 | Memory OOM and escape behaviour | ledger maintainer | Disposable scopes: `oom.group` victim, tmpfs charge, runtime-limit loss, same-uid escape |
 | Unlaned hooks | agentctl and gate maintainers | Unslotted and headless placement under the unlaned slice, before memory may leave shadow |
@@ -1294,8 +1662,13 @@ independent and may proceed in parallel.
    sweep, committing against a fake token substrate, claims and intents,
    archive and idempotency, status, audit; no hooks, no enforcement, no real
    sizes — config-driven throughout. Tests: concurrent submits cannot
-   overcommit; crash at every transition including inside commit; token refusal
-   and encumbrance drift return a request to queued; corrupt live record blocks
+   overcommit; crash at every transition including inside commit; encumbrance
+   drift after selection refuses at the passed ceiling, spending neither
+   `cap_bytes` headroom nor the unsold reserve, and returns a request to
+   queued; one pass grants several backfill requests serially and a refused
+   commit is not retried in its epoch; a delta grows its component's one token
+   and a replayed operation applies once; an uncapped legacy lane past face
+   value adds no headroom; corrupt live record blocks
    by name and corrupt archive blocks nothing; fresh urgent cannot spend a
    protected request's surplus; quota-plus-budget is never protected; a paused
    pool blocks no disjoint pool; an unrenewed queue lease expires; budget shrink
@@ -1307,7 +1680,11 @@ independent and may proceed in parallel.
    integration, adoption and proof of absence, boot id, restore queueing,
    canonical slices without limits or weights, timer, report before action. Nothing here
    refuses or caps real work yet. Tests: crash after scope creation adopts or
-   holds, never re-sells; reboot voids runtime and keeps disk; lengthy
+   holds, never re-sells; a stale caller paused before creation is refused by
+   the fence register after absence was proven, and one holding the component
+   lock first is found by that proof; identity lost between claim and create
+   lock aborts cleanly; the first pass after a reboot voids other-boot runtime
+   before summing, with no reconciler run; reboot keeps disk; lengthy
    provisioning keeps its runtime; unverifiable lane never reaped; sidecar with
    no grant becomes an encumbrance, missing sidecar pauses its pool only.
 3. **Shadow hooks, inventory, and report.** Create, start, revive, run, gate,
@@ -1315,7 +1692,11 @@ independent and may proceed in parallel.
    occupancy; independent inventory; sampler; controlled contention drills on
    disposable pools; daily report with denominators and the exit criteria above.
    Tests: a shadow timeout or lock contention never fails or delays real work
-   past its bound; work the counterfactual refused still occupies; bypass paths
+   past its bound; work the counterfactual refused still occupies; an
+   attributed qgroup is not counted as both occupancy and encumbrance, a stale
+   or cap-only snapshot is labelled and counts toward no disk exit, and a
+   shadow queue carries no position or protection; a duplicated spool file
+   ingests once and a spooled counterfactual is unverifiable; bypass paths
    named by inventory; report categories exhaustive on synthetic histories.
 4. **Substrate commit, disposable only.** The #2814
    wrkslots-image-reservations token interface consumed end to end, caches inside
@@ -1327,16 +1708,21 @@ independent and may proceed in parallel.
    across projects stay separate; readback mismatch refuses; the run scope OOMs
    while its harness and a neighbour proceed; evidence allowance spent refuses
    artifacts but records the failure.
-5. **Enforcement and fence, per stage.** Only for pools that met shadow exit:
-   legacy import, hold-and-drain, `memory` host-wide with caps and the unlaned
-   slice live, then `memory+disk` per project behind its proofs. Tests: old gate
-   and old wrkslots refuse fresh, rerun, and nested starts; queued and deferred
-   drained before the key; stage and pool mismatch refuses; env override read
-   past by new code and named for old; rollback leaves records, tokens, and
-   storage intact.
+5. **Enforcement and fence, per stage.** Only for pools that met shadow exit,
+   each by the quiesced procedure: `memory` host-wide with caps and the
+   unlaned slice live, then disk pools one at a time behind their proofs and
+   surface fences. Tests: old gate and old wrkslots refuse fresh, rerun, and
+   nested starts; an invisible hold-waiter and an in-flight create are caught
+   by the process scan, and an expired hold aborts; legacy import under
+   quiesce misses no lane started in the gaps; a dedicated evidence pool
+   enforces beside a shadow lane pool and the fence list is a set equality;
+   stage and pool mismatch refuses; env override read past by new code and
+   named for old; rollback turns enforcement off before the fence moves and
+   leaves records, tokens, and storage intact.
 6. **Reclaim, scratch, and evidence policy.** Ordered reclaim with dry run and
    claimed deletions; #2940 scratch-ttl-reservations draws on a pool once its
-   substrate implements the token interface; failure policy honoured. Tests:
+   substrate implements the token interface and its own fence experiment
+   passes; failure policy honoured. Tests:
    identical plans from identical state; custody proof at every work-holding
    rung; target met stops the walk; live and held lanes untouchable.
 7. **Retire the old checks.** Gate host memory floor for granted work,
