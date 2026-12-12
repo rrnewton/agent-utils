@@ -667,10 +667,11 @@ agentctl checks the two agree and passes no effort flag.
 
 agentctl adds session-only settings that trust the launch directory
 (`--settings {"trustedWorkspaces":[CWD]}`, never written to agy's settings
-file), unless the argv already passes `--settings`. agy mints each new
-conversation's id itself; agentctl reads it from the conversation files the
-running process holds, so `--resume`, `restart` and `revive` replay it with
-`--conversation ID`.
+file), unless the argv already passes `--settings`. For `start --slot`
+that directory is the resolved slot, not the directory the caller stood in.
+agy mints each new conversation's id itself; agentctl reads it from the
+conversation files the running process holds, so `--resume`, `restart` and
+`revive` replay it with `--conversation ID`.
 
 `agentctl skill install` installs the bundled `agentctl` skill for Codex,
 Claude, and Muse. A byte-identical installation is left unchanged. Divergent

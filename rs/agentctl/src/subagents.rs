@@ -1245,6 +1245,48 @@ pub fn harness_arguments(
     Ok(arguments)
 }
 
+// One start's harness arguments from its structured vector, with the
+// harness's session-only folder trust for `launch_cwd` when that directory
+// is known (#3009 agentctl-agy-slot-trust). A slot start resolves the slot
+// after the vector is first composed and validated, so that first pass
+// passes `None` and the launch rebuilds through here once the directory
+// the agent actually works in is known — before a root relay line is built
+// from the arguments. Trust joins the structured vector, never the finished
+// one, so an adapter's trailing subcommand stays last.
+fn start_launch_arguments(
+    options: &StartOptions,
+    native_session: Option<&NativeSession>,
+    structured_arguments: &[String],
+    launch_cwd: Option<&Path>,
+) -> Result<Vec<String>> {
+    let mut structured_arguments = structured_arguments.to_vec();
+    // A harness with its own folder-trust screen trusts this launch's
+    // directory for the session only, so an unattended start never parks
+    // on it.
+    if let (Some(cwd), Some(adapter)) = (launch_cwd, crate::harness::adapter(&options.harness)) {
+        let trust = adapter.workspace_trust_arguments(cwd, &structured_arguments);
+        structured_arguments.extend(trust);
+    }
+    let mut arguments = harness_arguments(
+        &options.harness,
+        options.model.as_deref(),
+        options.resume.as_deref(),
+        &structured_arguments,
+    )?;
+    if options.harness == "claude" && options.resume.is_none() {
+        let mut assigned_arguments = vec![
+            "--session-id".to_owned(),
+            native_session
+                .expect("assigned Claude session")
+                .value
+                .clone(),
+        ];
+        assigned_arguments.extend(arguments);
+        arguments = assigned_arguments;
+    }
+    Ok(arguments)
+}
+
 /// Validate literal `KEY=VALUE` entries for a newly created terminal.
 pub fn environment_entries(values: &[String]) -> Result<Vec<String>> {
     let mut entries = Vec::with_capacity(values.len());
@@ -12782,12 +12824,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 &cwd,
             )?;
         }
-        // A harness with its own folder-trust screen trusts this launch's directory for the
-        // session only, so an unattended start never parks on it.
-        if let Some(adapter) = crate::harness::adapter(&options.harness) {
-            let trust = adapter.workspace_trust_arguments(&cwd, &structured_arguments);
-            structured_arguments.extend(trust);
-        }
+        // Folder trust is not rendered yet (#3009): a slot start does not
+        // work in `cwd`, and the slot is resolved below.
         // #1158: a launch that can park on an in-TUI question says so at once,
         // while someone is still watching the start.
         if let Some(warning) =
@@ -12818,24 +12856,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             )),
             None => None,
         };
-        let mut arguments = harness_arguments(
-            &options.harness,
-            options.model.as_deref(),
-            options.resume.as_deref(),
+        // Composed and validated now, so a bad harness or argument refuses
+        // before any slot work; the launch vector itself is built with
+        // folder trust once the launch directory is known below (#3009).
+        let _ = start_launch_arguments(
+            &options,
+            native_session.as_ref(),
             &structured_arguments,
+            None,
         )?;
-        if options.harness == "claude" && options.resume.is_none() {
-            let mut assigned_arguments = vec![
-                "--session-id".to_owned(),
-                native_session
-                    .as_ref()
-                    .expect("assigned Claude session")
-                    .value
-                    .clone(),
-            ];
-            assigned_arguments.extend(arguments);
-            arguments = assigned_arguments;
-        }
+        let mut arguments;
         // Muse ultra is env-gated (#1216): an explicit ultra effort carries the gate,
         // as the muse-ultra profile does, unless the caller already set it.
         if options.harness == "muse"
@@ -12967,6 +12997,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             Some((wrkslots, recorded_project.clone(), launch.slot.clone()));
                     }
                 }
+                // The slot is the launch directory, whatever directory the
+                // caller stood in (#3009); trust it before the relay line
+                // below is built from the arguments.
+                arguments = start_launch_arguments(
+                    &options,
+                    native_session.as_ref(),
+                    &structured_arguments,
+                    Some(&slot_path),
+                )?;
                 if isolation == "root" {
                     // sudo stays the pane's foreground process under root isolation, so Herdr
                     // cannot start the harness; the boxed harness line runs in the pane
@@ -12995,7 +13034,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     (slot_path, Some(line))
                 }
             }
-            None => (cwd, None),
+            None => {
+                arguments = start_launch_arguments(
+                    &options,
+                    native_session.as_ref(),
+                    &structured_arguments,
+                    Some(&cwd),
+                )?;
+                (cwd, None)
+            }
         };
         // Record the boxed form of the arguments, so status and revive replay
         // what actually ran (#1583: the box replaces the harness sandbox).
@@ -25975,6 +26022,93 @@ fi
             fs::canonicalize(lines[0]).unwrap(),
             fs::canonicalize(&project).unwrap()
         );
+    }
+
+    #[test]
+    fn a_slot_start_trusts_the_slot_not_the_callers_directory() {
+        // #3009 agentctl-agy-slot-trust: `start --slot` without `--cwd`
+        // passes the caller's directory (the CLI's `.` default) as the
+        // initial cwd and resolves the slot only later, so session-only
+        // folder trust rendered from the initial cwd trusted the caller
+        // and agy still parked on its trust screen in the slot. The fake
+        // Herdr reports every pane at the fixture root, so the slot is
+        // there and the caller stands in the project below it.
+        let fixture = Fixture::new();
+        let caller = fixture.root.join("project");
+        fs::create_dir_all(&caller).unwrap();
+        let executable = fake_wrkslots(&fixture.root, &fixture.root, "ok");
+        let status = fixture
+            .manager()
+            .start_with_reasoning_effort(
+                "worker",
+                &caller,
+                "high",
+                StartOptions {
+                    workspace_id: Some("workspace".to_owned()),
+                    harness: "agy".to_owned(),
+                    model: Some("gemini-4-neon-high".to_owned()),
+                    slot: Some(SlotLaunch {
+                        slot: "s1".to_owned(),
+                        isolation: Some("cgroup".to_owned()),
+                        executable: Some(executable),
+                        ..SlotLaunch::default()
+                    }),
+                    harness_args: vec!["--dangerously-skip-permissions".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let slot = fs::canonicalize(&fixture.root).unwrap();
+        assert_eq!(status["cwd"], json!(slot.display().to_string()));
+        let expected = vec![
+            "--model".to_owned(),
+            "gemini-4-neon-high".to_owned(),
+            "--dangerously-skip-permissions".to_owned(),
+            "--settings".to_owned(),
+            json!({"trustedWorkspaces": [slot.display().to_string()]}).to_string(),
+        ];
+        assert_eq!(
+            fixture.manager().load("worker").unwrap().arguments,
+            expected
+        );
+        let launches = fixture.client.launches.lock().unwrap();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches.values().next().unwrap().1, expected);
+        drop(launches);
+
+        // Without a slot the launch directory is the caller's own, and a
+        // caller's `--settings` still wins over the rendered trust.
+        for (extra, trusted) in [
+            (Vec::new(), true),
+            (vec!["--settings={}".to_owned()], false),
+        ] {
+            let plain = Fixture::new();
+            let mut harness_args = vec!["--dangerously-skip-permissions".to_owned()];
+            harness_args.extend(extra);
+            plain
+                .manager()
+                .start(
+                    "worker",
+                    &plain.root,
+                    StartOptions {
+                        workspace_id: Some("workspace".to_owned()),
+                        harness: "agy".to_owned(),
+                        harness_args,
+                        ..StartOptions::default()
+                    },
+                )
+                .unwrap();
+            let arguments = plain.manager().load("worker").unwrap().arguments;
+            let root = fs::canonicalize(&plain.root).unwrap();
+            if trusted {
+                assert_eq!(
+                    arguments.last().unwrap(),
+                    &json!({"trustedWorkspaces": [root.display().to_string()]}).to_string()
+                );
+            } else {
+                assert_eq!(arguments.last().unwrap(), "--settings={}");
+            }
+        }
     }
 
     #[test]
