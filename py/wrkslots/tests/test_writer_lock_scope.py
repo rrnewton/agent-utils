@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -108,7 +109,9 @@ class _Ledger:
         # Count through whichever probe seam this code has: the
         # three-state probe, or the boolean form it replaced. Either
         # way the counts judge where probing runs, not which name it has.
-        probe = getattr(cli, "_mount_point_probe", None)
+        probe: Callable[[Path], str] | None = getattr(
+            cli, "_mount_point_probe", None
+        )
         if probe is not None:
 
             def counted_probe(point: Path) -> str:
@@ -319,7 +322,8 @@ def test_warming_completes_while_a_writer_holds_the_exclusive_lock(
         )
         # The verdict is the parse counter's event, not the wait bound:
         # every settled file is parsed while this test still holds the
-        # exclusive locks, so the warming took no lock of its own.
+        # exclusive locks, so the warming took no registry lock (its
+        # memory permit is not one).
         warmed = ledger.settled_parsed.wait(60)
         parses_at_release = len(ledger.parses)
 
@@ -626,3 +630,239 @@ def test_prewarm_discovery_failure_is_swallowed(
     monkeypatch.setattr(cli, "_discover_dead_mounts", broken)
     # No raise is the verdict: the failure is swallowed.
     cli._prewarm_dead_mount_discovery(config, states, "slot01")
+
+
+# --- The bounded warming permits (#2835) ---------------------------------
+#
+# Warming moves the fleet parse from serial to parallel, and the mutation
+# memo keeps it: the issue's synthetic measurement extrapolates 5.446 GiB
+# for one warmed process at 103,842 events, so a 200-writer herd exceeds
+# the measured host. A writer therefore takes one of a small set of flock
+# permits before warming and keeps it while its memo lives; on expiry it
+# skips warming with a printed note and proceeds cold, never refused.
+
+
+def _hold_permit(control: Path, index: int) -> int:
+    directory = control / cli._WRITER_WARMING_PERMIT_DIRECTORY
+    directory.mkdir(exist_ok=True)
+    fd = os.open(
+        directory / f"permit-{index:02d}.lock",
+        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+        0o600,
+    )
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def _drop_permit(fd: int) -> None:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+
+
+def test_warming_permit_count_follows_the_measurement_and_memtotal() -> None:
+    gib = 1 << 30
+    # The issue measurement itself: 103,842 events at 27,000 bytes each
+    # estimates the recorded 5.446 GiB warmed process.
+    measured = cli._warmed_process_estimate_bytes(103_842, 103_842 * 27_000)
+    assert abs(measured / gib - 5.446) < 0.001
+    # The measured host (MemTotal 1,010.415 GiB) is capped, not given the
+    # 45 permits its quarter-memory budget alone would allow.
+    assert cli._warming_permit_count_for(int(1010.415 * gib), measured) == (
+        cli._WRITER_WARMING_PERMIT_CAP
+    )
+    # The 75% host reserve binds on ordinary hosts, and the budget
+    # first pays for the one writer that may parse cold under the
+    # locks beside the permit holders.
+    assert cli._warming_permit_count_for(256 * gib, measured) == 10
+    assert cli._warming_permit_count_for(128 * gib, measured) == 4
+    # The heavy floor (64 GiB minimum) binds before the reserve here:
+    # an 80 GiB host budgets 16 GiB, not the reserve's 20 GiB, which
+    # after the cold writer leaves one permit, not two.
+    assert cli._warming_permit_count_for(80 * gib, measured) == 1
+    # A host at or below the floor still gets one permit, never zero.
+    assert cli._warming_permit_count_for(64 * gib, measured) == 1
+    assert cli._warming_permit_count_for(16 * gib, measured) == 1
+    assert cli._warming_permit_count_for(0, measured) == 1
+    # A smaller registry warms more writers at once; the same event count
+    # at twice the measured event size warms fewer (bytes are charged,
+    # not just files).
+    smaller = cli._warmed_process_estimate_bytes(25_000, 25_000 * 27_000)
+    assert cli._warming_permit_count_for(256 * gib, smaller) == (
+        cli._WRITER_WARMING_PERMIT_CAP
+    )
+    fatter = cli._warmed_process_estimate_bytes(103_842, 103_842 * 54_000)
+    assert cli._warming_permit_count_for(256 * gib, fatter) == 4
+
+
+def test_warming_census_counts_event_files_and_falls_back_conservatively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control = tmp_path / "control"
+    for machine, sizes in (("a", [10, 20]), ("b", [7])):
+        directory = control / f"EVENTS.{machine}"
+        directory.mkdir(parents=True)
+        for index, size in enumerate(sizes, start=1):
+            (directory / f"{index:020d}.json").write_bytes(b"x" * size)
+    # An in-flight atomic write and non-event control entries are not
+    # warmed history.
+    (control / "EVENTS.a" / f"{3:020d}.json.tmp.1").write_bytes(b"x" * 99)
+    (control / "ACTIVE.a.json").write_text("{}")
+    assert cli._warming_event_census(control) == (3, 37)
+
+    # Unknowns are one permit, never a guess: an unexpected event-log
+    # entry, a census past its named bound, and no readable MemTotal.
+    monkeypatch.setattr(cli, "_host_mem_total_bytes", lambda: 256 << 30)
+    assert cli._warming_permit_count(control) == cli._WRITER_WARMING_PERMIT_CAP
+    (control / "EVENTS.a" / "stray").write_text("x")
+    assert cli._warming_event_census(control) is None
+    assert cli._warming_permit_count(control) == 1
+    (control / "EVENTS.a" / "stray").unlink()
+    monkeypatch.setattr(cli, "_WRITER_WARMING_CENSUS_EVENTS_LIMIT", 2)
+    assert cli._warming_event_census(control) is None
+    monkeypatch.setattr(cli, "_WRITER_WARMING_CENSUS_EVENTS_LIMIT", 1 << 18)
+    monkeypatch.setattr(cli, "_host_mem_total_bytes", lambda: None)
+    assert cli._warming_permit_count(control) == 1
+
+
+def test_warming_permit_wait_wakes_on_any_release_and_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+    monkeypatch.setattr(cli, "_warming_permit_count", lambda _control: 2)
+    held = [_hold_permit(control, 0), _hold_permit(control, 1)]
+    baseline = sum(
+        thread.name == "wrkslots-warming-permit" for thread in threading.enumerate()
+    )
+    outcome: dict[str, tuple[int | None, str | None]] = {}
+
+    def acquire() -> None:
+        outcome["result"] = cli._acquire_warming_permit(control, 60.0)
+
+    thread = threading.Thread(target=acquire)
+    thread.start()
+    # Both permit flocks are being waited on in the kernel (one named
+    # helper each), not polled: only then release the second permit, so
+    # a waiter blocked on the first permit alone would never return.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        waiting = sum(
+            item.name == "wrkslots-warming-permit" for item in threading.enumerate()
+        )
+        if waiting >= baseline + 2:
+            break
+        time.sleep(0.005)
+    _drop_permit(held[1])
+    thread.join(60)
+    assert not thread.is_alive()
+    fd, failure = outcome["result"]
+    assert failure is None
+    assert isinstance(fd, int)
+    # The permits live in their own subdirectory, never the control top
+    # level a registry identity inventories.
+    permits = control / cli._WRITER_WARMING_PERMIT_DIRECTORY
+    assert sorted(path.name for path in permits.iterdir()) == [
+        "permit-00.lock",
+        "permit-01.lock",
+    ]
+    assert _flock_held(permits / "permit-01.lock")
+    cli._release_warming_permit(fd)
+
+    # Every permit held past the bound is an expiry, not a refusal.
+    held[1] = _hold_permit(control, 1)
+    try:
+        fd, failure = cli._acquire_warming_permit(control, 0.05)
+        assert fd is None
+        assert failure is not None and "no warming permit" in failure
+    finally:
+        for item in held:
+            _drop_permit(item)
+
+    # An unusable permit directory is unavailable, also never a refusal.
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    (blocked / cli._WRITER_WARMING_PERMIT_DIRECTORY).write_text("not a directory")
+    fd, failure = cli._acquire_warming_permit(blocked, 60.0)
+    assert fd is None
+    assert failure is not None
+
+
+def test_permit_expiry_skips_warming_with_a_note_and_proceeds_cold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    settled = _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+    monkeypatch.setattr(cli, "_warming_permit_count", lambda _control: 1)
+    held = _hold_permit(control_directory(project), 0)
+    try:
+        # An explicit zero lock wait bounds the permit wait too, so the
+        # one held permit expires at once for both commands.
+        argv = _write_handoff_argv(project, _handoff_source(tmp_path))
+        argv[2:2] = ["--wait-lock", "0"]
+        assert cli.main(argv) == 0
+        err = capsys.readouterr().err
+        assert "NOTE:" in err and "warming permit" in err
+        assert "proceeding cold" in err
+        # No lock-free validation ran; the locked one parsed the settled
+        # history itself, exactly as the command did before warming.
+        assert not [
+            held_lock for held_lock, _flag in ledger.validations if not held_lock
+        ]
+        assert ledger.settled_under_lock(settled) == settled
+        config = cli._load_config(str(project), "testhost")
+        assert cli._handoff_sidecar_path(config, "slot01", 1).is_file()
+
+        ledger.validations.clear()
+        argv = _release_argv(project)
+        argv[2:2] = ["--wait-lock", "0"]
+        assert cli.main(argv) == 0
+        err = capsys.readouterr().err
+        assert "NOTE:" in err and "proceeding cold" in err
+        assert not [
+            held_lock for held_lock, _flag in ledger.validations if not held_lock
+        ]
+        kinds = [event["kind"] for event in cli._load_events(config)]
+        assert "owner-released" in kinds
+    finally:
+        _drop_permit(held)
+
+
+def test_warming_permit_is_held_while_the_memo_lives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Releasing at the end of warming would bound nothing (#2835).
+
+    The parsed history stays in the mutation memo through the lock queue
+    and the locked section, so the permit must still be held when the
+    locked validation runs, and free once the command's memo scope ends.
+    """
+
+    project = _project_with_slots(tmp_path)
+    _settle(monkeypatch, project)
+    monkeypatch.setattr(cli, "_warming_permit_count", lambda _control: 1)
+    permit = (
+        control_directory(project)
+        / cli._WRITER_WARMING_PERMIT_DIRECTORY
+        / "permit-00.lock"
+    )
+    seen: list[tuple[bool, bool]] = []
+    validate_once = cli._validate_global_state_once
+
+    def recording(
+        config: cli.Config, *, require_repository: bool = True
+    ) -> tuple[list[cli.ActiveState], list[cli.ArchiveState]]:
+        seen.append((_exclusive_held(project), _flock_held(permit)))
+        return validate_once(config, require_repository=require_repository)
+
+    monkeypatch.setattr(cli, "_validate_global_state_once", recording)
+    assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 0, (
+        capsys.readouterr().err
+    )
+
+    # The lock-free warming and at least one locked validation, every
+    # one of them under the permit; the memo scope then dropped it.
+    assert seen[0] == (False, True)
+    assert any(held_lock for held_lock, _permit in seen)
+    assert all(held_permit for _lock, held_permit in seen)
+    assert not _flock_held(permit)

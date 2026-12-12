@@ -8235,10 +8235,15 @@ def _lock_path(subject: Path) -> Path:
 #: adopted config lock is (1) or (2), already held by the coordinator
 #: before this process starts, so adopting it cannot invert the order.
 #: Mutation locks drop (1)+(2) after the config check (#2833) and
-#: therefore hold nothing but (3) while they queue at (4).
+#: therefore hold nothing but (3) while they queue at (4). Before all
+#: of them a warming writer may take one writer-warming permit (#2835):
+#: it is held while the command's event memo lives, and no path inside
+#: any lock above ever waits for one, so a permit holder queueing for
+#: the mutation locks cannot deadlock the holder of those locks.
 LOCK_ORDER_CHECK_ENV = "WRKSLOTS_LOCK_ORDER_CHECK"
 
 _LOCK_ORDER_RANKS = {
+    "warming-permit": -1,
     "project-root": 0,
     "config.lock": 1,
     "ACTIVE.global.intent": 2,
@@ -9157,7 +9162,11 @@ def _remaining_lock_wait(deadline: float) -> float:
 # - mutation locks (#2833): project-root and config.lock only for
 #   the check, then nothing held while queueing at the intent
 #   turnstile, then ACTIVE.global and ACTIVE.<machine>, with the
-#   configuration SHA re-checked under them before the body runs.
+#   configuration SHA re-checked under them before the body runs;
+# - writer-warming permits (#2835): at most one, taken before any
+#   lock above and held while the event memo lives; nothing inside
+#   a lock waits for a permit, and a command carrying a coordinator
+#   config-lock claim tries one without waiting.
 # A party that releases the config locks before queueing therefore
 # holds no lock a party on the old order can wait for, and takes the
 # remaining locks in the same relative order the old order uses, so
@@ -12608,6 +12617,11 @@ class _EventMemo:
     #: mutations rely on. Read-only scans set both (see _bound_event_retention).
     bytes_limit: int | None = None
     chain_limit: int | None = None
+    #: Writer-warming permit descriptors by control directory (#2835).
+    #: The permit bounds the history this memo retains, so it shares
+    #: the memo's life exactly: taken before warming, dropped only
+    #: when the scope drops the memo.
+    warming_permits: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 _ACTIVE_EVENT_MEMO: list[_EventMemo] = []
@@ -12624,6 +12638,9 @@ def _event_memo_scope() -> Iterator[_EventMemo]:
         yield memo
     finally:
         _ACTIVE_EVENT_MEMO.remove(memo)
+        for permit in memo.warming_permits.values():
+            _release_warming_permit(permit)
+        memo.warming_permits.clear()
 
 
 def _event_memo_clock_ns() -> int:
@@ -17080,8 +17097,307 @@ def _prewarm_registry_read(read: Callable[[], object]) -> None:
         return
 
 
+# Writer-warming permits (#2835). Warming moves the fleet parse from
+# serial to parallel, and the mutation memo has no byte cap, so every
+# warmed writer keeps its parsed history while it queues. The issue's
+# bounded synthetic measurement (10,000 and 25,000 record-shaped events
+# of 27,000 bytes, slope 54.6888 KiB of peak RSS per event over a
+# 31,876 KiB intercept) extrapolates 5.446 GiB for one warmed process
+# at 103,842 events: a 200-writer herd is 1,089 GiB, past the measured
+# host's MemTotal. A writer therefore holds one of a small set of flock
+# permits from before warming until its event memo is dropped.
+#
+# The count is derived, never configured: the warming budget is what
+# MemTotal leaves after a 75% host reserve (the agents, builds and
+# caches the slots exist for) and after the shared heavy memory floor
+# (#2062: at least 64 GiB and at least 10% of MemTotal, named here
+# because the installed package cannot import scripts/memory_floor.py),
+# whichever leaves less. MemTotal, not MemAvailable: the permit set
+# must be the same set for every writer in a herd, and available memory
+# moves with the herd itself. The budget first pays for the one
+# writer that may be parsing cold under the mutation locks beside
+# the permit holders. At the measured registry that is 10 permits
+# on a 256 GiB host and 4 on a 128 GiB one; the cap keeps a
+# tebibyte host from warming a deeper queue than the mutation locks
+# can drain (and than parsing in parallel can usefully use). One
+# permit is the floor however small the host or large the registry,
+# and also the whole answer when the census or MemTotal cannot be
+# read: an unknown is conservative, never a guess. Permits are per
+# control directory, so two registries on one host budget separately;
+# the reserve and the cap are what keep that from being the herd again.
+_WRITER_WARMING_PERMIT_DIRECTORY = "warming-permits"
+_WRITER_WARMING_PERMIT_CAP = 16
+_WRITER_WARMING_HOST_RESERVE_PERCENT = 75
+_WRITER_WARMING_HEAVY_FLOOR_MIN_BYTES = 64 << 30
+_WRITER_WARMING_HEAVY_FLOOR_PERCENT = 10
+#: The permit wait a command's own --wait-lock is capped at: a herd
+#: that has not recycled a permit in fifteen minutes is not draining,
+#: and proceeding cold beats queueing behind it.
+_WRITER_WARMING_PERMIT_WAIT_CAP_SECONDS = 900.0
+_WRITER_WARMING_RSS_INTERCEPT_KIB = 31_876
+_WRITER_WARMING_RSS_KIB_PER_EVENT = 54.6888
+_WRITER_WARMING_MEASURED_EVENT_BYTES = 27_000
+#: Census bounds: past either, the registry is past what the
+#: measurement calibrates (and past the memo's own 131,072-entry
+#: limit), so it warms one writer at a time rather than extrapolating.
+_WRITER_WARMING_CENSUS_EVENTS_LIMIT = 1 << 18
+_WRITER_WARMING_CENSUS_BYTES_LIMIT = 16 << 30
+_MEMINFO_PATH = Path("/proc/meminfo")
+
+
+def _warming_event_census(control: Path) -> tuple[int, int] | None:
+    """(event files, event bytes) in every log, lock-free, or None (#2835).
+
+    One listing and one lstat per event file, no content read and no
+    lock -- the registry identity measured about 0.2 s for 78,892
+    files, against the seconds of parsing the permit then admits.
+    Appends racing the census only move the count by the files in
+    flight, which no permit boundary can notice. Anything the strict
+    loader would refuse (a symlinked log, an unexpected entry, a
+    non-regular event), anything unreadable, and a census past its
+    named bounds all answer None: the caller warms one writer at a
+    time and the locked validation still reports the real problem.
+    """
+
+    count = 0
+    total = 0
+    try:
+        with os.scandir(control) as listing:
+            logs = [entry for entry in listing if entry.name.startswith("EVENTS.")]
+        for log in logs:
+            if log.is_symlink() or not log.is_dir(follow_symlinks=False):
+                return None
+            with os.scandir(log.path) as listing:
+                for entry in listing:
+                    if re.fullmatch(r"[0-9]{20}\.json\.tmp\..+", entry.name):
+                        continue
+                    if re.fullmatch(r"[0-9]{20}\.json", entry.name) is None:
+                        return None
+                    status = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(status.st_mode):
+                        return None
+                    count += 1
+                    total += status.st_size
+                    if (
+                        count > _WRITER_WARMING_CENSUS_EVENTS_LIMIT
+                        or total > _WRITER_WARMING_CENSUS_BYTES_LIMIT
+                    ):
+                        return None
+    except OSError:
+        return None
+    return count, total
+
+
+def _warmed_process_estimate_bytes(events: int, event_bytes: int) -> int:
+    """One warmed process's peak RSS, from the #2835 measurement.
+
+    The larger of the measured charge per event and the same charge
+    scaled by file bytes: a registry of smaller events than the
+    measurement's is not charged less per parsed record than was
+    measured, and one of larger events is not charged as if its
+    records were the measured size. A smaller registry therefore
+    warms more writers, a fatter one fewer.
+    """
+
+    per_event = _WRITER_WARMING_RSS_KIB_PER_EVENT * 1024
+    return _WRITER_WARMING_RSS_INTERCEPT_KIB * 1024 + max(
+        math.ceil(events * per_event),
+        math.ceil(event_bytes * per_event / _WRITER_WARMING_MEASURED_EVENT_BYTES),
+    )
+
+
+def _host_mem_total_bytes() -> int | None:
+    """MemTotal from /proc/meminfo, or None when it cannot be read."""
+
+    try:
+        lines = _MEMINFO_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "MemTotal:":
+            try:
+                kib = int(parts[1])
+            except ValueError:
+                return None
+            return kib * 1024 if kib > 0 else None
+    return None
+
+
+def _warming_permit_count_for(mem_total: int, estimate: int) -> int:
+    """Permits a host of ``mem_total`` bytes allows at ``estimate`` each."""
+
+    if mem_total <= 0 or estimate <= 0:
+        return 1
+    floor = max(
+        _WRITER_WARMING_HEAVY_FLOOR_MIN_BYTES,
+        mem_total * _WRITER_WARMING_HEAVY_FLOOR_PERCENT // 100,
+    )
+    budget = min(
+        mem_total - mem_total * _WRITER_WARMING_HOST_RESERVE_PERCENT // 100,
+        max(0, mem_total - floor),
+    )
+    # One estimate of the budget is the cold writer under the locks.
+    return max(1, min(_WRITER_WARMING_PERMIT_CAP, (budget - estimate) // estimate))
+
+
+def _warming_permit_count(control: Path) -> int:
+    """This registry's permit count on this host; one when unknown."""
+
+    mem_total = _host_mem_total_bytes()
+    census = _warming_event_census(control)
+    if mem_total is None or census is None:
+        return 1
+    return _warming_permit_count_for(
+        mem_total, _warmed_process_estimate_bytes(*census)
+    )
+
+
+def _release_warming_permit(fd: int) -> None:
+    """Drop one warming permit: unlock, then close its descriptor."""
+
+    _lock_order_release("warming-permit")
+    try:
+        _flock_release(fd)
+    finally:
+        os.close(fd)
+
+
+def _acquire_warming_permit(
+    control: Path, wait_seconds: float | None
+) -> tuple[int | None, str | None]:
+    """Take one warming permit, waiting in the kernel, or say why not.
+
+    The permits are empty flock files in their own subdirectory of the
+    control directory -- a growing collection never mixes with the
+    registry's fixed files, no registry identity or older reader
+    inventories the directory, and only the flock on an open descriptor
+    counts, so a writer that dies leaves nothing to clean up. A free
+    permit is taken without blocking; otherwise one helper thread
+    blocks in the kernel on each permit, so the waiter wakes on the
+    first release of any of them and nothing polls. Ownership is
+    decided once under a lock, as in ``_flock_blocking``: a helper
+    whose wait was cancelled (another permit won, or the bound
+    expired) unlocks and closes its own descriptor the moment the
+    kernel grants it, so a late acquisition never acts and no
+    descriptor is closed under a thread still waiting on it.
+
+    The wait is the command's own lock wait, capped at
+    ``_WRITER_WARMING_PERMIT_WAIT_CAP_SECONDS``: a caller that will
+    queue fifteen minutes for the mutation locks may queue as long
+    for a permit, and an explicit zero tries once. Every failure --
+    expiry, an unusable permit directory, an unopenable permit --
+    answers ``(None, reason)``; the caller skips warming and proceeds
+    cold. A command is never refused for memory.
+    """
+
+    count = _warming_permit_count(control)
+    directory = control / _WRITER_WARMING_PERMIT_DIRECTORY
+    try:
+        if not directory.is_symlink():
+            directory.mkdir(exist_ok=True)
+    except OSError as exc:
+        return None, f"the warming-permit directory {directory} is unusable: {exc}"
+    if directory.is_symlink() or not directory.is_dir():
+        return None, f"the warming-permit directory {directory} is not a real directory"
+    fds: list[int] = []
+    try:
+        for index in range(count):
+            fds.append(
+                _open_lock_file(
+                    directory / f"permit-{index:02d}.lock", "writer-warming permit"
+                )
+            )
+    except Refusal as exc:
+        for fd in fds:
+            os.close(fd)
+        return None, str(exc)
+
+    def adopted(fd: int) -> tuple[int, None]:
+        try:
+            _lock_order_acquire("warming-permit")
+        except BaseException:
+            _flock_release(fd)
+            os.close(fd)
+            raise
+        return fd, None
+
+    for fd in fds:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            continue
+        except OSError as exc:
+            for item in fds:
+                os.close(item)
+            return None, f"a warming permit in {directory} cannot be locked: {exc}"
+        for item in fds:
+            if item != fd:
+                os.close(item)
+        return adopted(fd)
+
+    requested = _resolved_wait_seconds(wait_seconds)
+    wait = (
+        0.0
+        if math.isnan(requested)
+        else min(_WRITER_WARMING_PERMIT_WAIT_CAP_SECONDS, max(0.0, requested))
+    )
+    expiry = f"no warming permit of {count} became free within {wait:g}s"
+    if wait <= 0:
+        for fd in fds:
+            os.close(fd)
+        return None, expiry
+
+    decision_lock = threading.Lock()
+    decided = threading.Event()
+    stopped = threading.Event()
+    winners: list[int] = []
+    errors: list[int] = []
+
+    def wait_in_kernel(fd: int) -> None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            os.close(fd)
+            with decision_lock:
+                errors.append(fd)
+                if len(errors) == len(fds):
+                    decided.set()
+            return
+        with decision_lock:
+            if stopped.is_set() or winners:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+                return
+            winners.append(fd)
+        decided.set()
+
+    for fd in fds:
+        threading.Thread(
+            target=wait_in_kernel,
+            args=(fd,),
+            name="wrkslots-warming-permit",
+            daemon=True,
+        ).start()
+    decided.wait(wait)
+    with decision_lock:
+        stopped.set()
+        won = winners[0] if winners else None
+        unusable = len(errors) == len(fds)
+    if won is not None:
+        return adopted(won)
+    if unusable:
+        return None, f"no warming permit in {directory} can be locked"
+    return None, expiry
+
+
 def _prewarm_writer_registry(
-    config: Config, *, require_repository: bool
+    config: Config,
+    *,
+    require_repository: bool,
+    wait_seconds: float | None = None,
 ) -> list[ActiveState] | None:
     """Run a writer's fleet validation once before it takes the mutation locks (#2835).
 
@@ -17096,15 +17412,55 @@ def _prewarm_writer_registry(
     `None` means the warming failed and the locked validation will report
     why. The `require_repository` flag must match the locked call's,
     because the replay memo keys on it.
+
+    One warming permit is taken first and kept in the event memo, so
+    it is held through the lock queue and the locked section and
+    dropped with the history it bounds; releasing it here would let
+    the whole herd warm in turns and then queue warmed. Without a
+    permit -- the bounded wait expired, or the permits are unusable --
+    warming is skipped with a printed note and the command proceeds
+    cold, exactly as it did before warming: never refused for memory,
+    at the accepted cost of that command's fleet mount warnings too.
+    A thread already holding a registry lock does not warm at all
+    (nothing inside a lock may wait for a permit), and a command
+    carrying a coordinator config-lock claim tries a permit without
+    waiting, because the holders may be queueing for the very
+    configuration lock its coordinator holds.
     """
 
-    try:
-        states, _archives = _validate_global_state_once(
-            config, require_repository=require_repository
-        )
-    except Exception:  # noqa: BLE001 -- the locked validation repeats and reports it
+    if _holds_registry_lock(config.control):
         return None
-    return states
+    memo = _ACTIVE_EVENT_MEMO[-1] if _ACTIVE_EVENT_MEMO else None
+    key = str(config.control)
+    permit: int | None = None
+    if memo is None or key not in memo.warming_permits:
+        permit, failure = _acquire_warming_permit(
+            config.control,
+            0.0 if _held_config_lock_claim is not None else wait_seconds,
+        )
+        if permit is None:
+            print(
+                f"NOTE: {failure}; skipping registry warming and "
+                "proceeding cold under the state locks",
+                file=sys.stderr,
+            )
+            return None
+        if memo is not None:
+            memo.warming_permits[key] = permit
+            permit = None
+    try:
+        try:
+            states, _archives = _validate_global_state_once(
+                config, require_repository=require_repository
+            )
+        except Exception:  # noqa: BLE001 -- the locked validation repeats and reports it
+            return None
+        return states
+    finally:
+        # Outside a memo scope nothing parsed is retained, so the
+        # permit bounds the warming peak alone and ends with it.
+        if permit is not None:
+            _release_warming_permit(permit)
 
 
 def _prewarm_dead_mount_discovery(
@@ -60701,7 +61057,9 @@ def _cmd_release(args: argparse.Namespace) -> int:
     # Warm the event memo and record the fleet's dead-mount findings
     # before queueing (#2835): the locked validation below still decides,
     # and under the locks only the acted slot's mounts are probed.
-    warmed_states = _prewarm_writer_registry(config, require_repository=True)
+    warmed_states = _prewarm_writer_registry(
+        config, require_repository=True, wait_seconds=args.wait_lock
+    )
     if warmed_states is not None:
         _prewarm_dead_mount_discovery(config, warmed_states, args.slot)
     # Queues without the configuration locks (#2000): the write is an owner-released
@@ -62014,7 +62372,9 @@ def _cmd_write_handoff(args: argparse.Namespace) -> int:
     # before queueing (#2835): the locked validation below still decides,
     # and under the locks only the acted slot's mounts are probed. After
     # the relay if/else, so relayed handoffs warm too.
-    warmed_states = _prewarm_writer_registry(config, require_repository=False)
+    warmed_states = _prewarm_writer_registry(
+        config, require_repository=False, wait_seconds=args.wait_lock
+    )
     if warmed_states is not None:
         _prewarm_dead_mount_discovery(config, warmed_states, args.slot)
     # Queues without the configuration locks (#2000): the sidecar is built only from
@@ -117041,7 +117401,10 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "the deadline (default: 30 seconds for mutations, and for heartbeat "
         "the shorter of 10 seconds and a third of the heartbeat TTL; "
         "retire-pending, finisher and agent-remove batches keep their own "
-        "5-second default when unset; an explicit 0 fails immediately)",
+        "5-second default when unset; an explicit 0 fails immediately). "
+        "write-handoff and release first wait up to this many seconds, "
+        "capped at 900, for a memory-bounded registry-warming permit; "
+        "on expiry they print a note and proceed cold, never refused",
     )
     parser.add_argument(
         "--allow-existing-unregistered-worktrees",
