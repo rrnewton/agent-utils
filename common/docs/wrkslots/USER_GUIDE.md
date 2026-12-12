@@ -1321,19 +1321,25 @@ only when that marker names it, no veto (`<name>.<hex>.veto`, written when a mar
 removed) stands beside it, it is unlocked, and its path is still missing. Anything else goes
 back to `.git/worktrees/`, so the next retirement proves it again. No removal route runs a repository-wide
 `git worktree prune`, which would also drop other slots' unlocked registrations whose paths are
-unavailable at that moment (an unmounted image). `reap-stray-worktrees` retires an absent
-stray's registration the same exact way: only the administrative directory whose `gitdir` names
-the missing path, after the absence, lock and submodule proofs, read back afterwards. A locked
-stray is never unlocked by reap -- wrkslots' own image lock is dropped only behind a slot
-record's deletion proof, which a stray has none of -- and is reported `retained-locked`; any
-other kept entry is reported `retained-registration-kept` with the reason; a registration
-already gone when rechecked is reported `reaped`. Absent-stray retirement runs in the Python
-edition: the other edition refuses absent strays by name (`retained-absent-python-only`), and
-the soak wrapper routes `--apply` to Python. Reap judges absence in the caller's mount view,
-so run it where the slots' mounts are visible, and it refuses `--apply` while a mutation
-journal is outstanding. One known limit remains: per-slot-image registrations carry no lock,
-so another project's unmounted per-slot-image slot sharing the source repository cannot be
-distinguished from a deleted checkout and its registration is retired, as the old prune did.
+unavailable at that moment (an unmounted image). `reap-stray-worktrees` runs no prune either, and
+retires no absent registration at all: a stray has no slot record, so a deleted checkout
+cannot be told from another project's checkout hidden behind storage this registry does not
+record (a per-slot-image registration carries no lock). The absence, lock and submodule
+proofs only name the row -- `retained-absent-unowned` for a proven absent, unlocked,
+unowned registration, with the remedy (restore or mount it, or have the owning project, or
+an operator who can prove the deletion, retire exactly that one); `retained-locked` for a
+locked stray, which is never unlocked by reap; `retained-registration-kept` with the reason
+for any other kept entry; `reaped` only for a registration already gone when rechecked.
+Only a clean, present, unlocked stray at its listed HEAD is removed, after a HEAD rescue
+ref and the guards again, with a plain `git worktree remove` (never `--force`) read back
+afterwards: dirty or untracked work, which the rescue ref does not cover, is
+`retained-dirty` by name with its remedy (commit, stash, or copy it out, then rerun), in
+the dry run as in `--apply`. Ignored paths are regenerable and go with a clean checkout,
+and Git itself refuses a checkout containing submodules. The storage-proof classification
+runs in the Python edition, so the soak wrapper routes `--apply` there; the other edition
+keeps and names absent strays the same way without it. Reap judges absence in the caller's
+mount view, so run it where the slots' mounts are visible, and it refuses `--apply` while a
+mutation journal is outstanding.
 
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 

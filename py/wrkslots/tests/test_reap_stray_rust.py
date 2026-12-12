@@ -141,7 +141,7 @@ def test_reap_stray_rust_refuses_active_record_with_deleted_repository(
 
 def _absent_shape(
     base: Path,
-) -> tuple[Path, Path, Path, Path, Path, Path, Path]:
+) -> tuple[Path, Path, Path, Path, Path, Path, Path, Path]:
     root = _fixture(base)
     rc, _out, err = _python_create(root, fmt="json")
     assert rc == 0, err
@@ -167,7 +167,8 @@ def _absent_shape(
     second_gone = base / "second-gone"
     _git(second, "worktree", "add", "-q", "-b", "second-work", str(second_gone), "HEAD")
     shutil.rmtree(second_gone)
-    return root, slot_checkout, nested, gone, gone_two, foreign, own_locked
+    clean = _stray(base)
+    return root, slot_checkout, nested, gone, gone_two, foreign, own_locked, clean
 
 
 def _outcomes(payload: dict[str, list[dict[str, str]]]) -> dict[str, str]:
@@ -178,14 +179,19 @@ def _outcomes(payload: dict[str, list[dict[str, str]]]) -> dict[str, str]:
     return outcomes
 
 
-def test_reap_absent_stray_rust_refuses_python_serves(tmp_path: Path) -> None:
-    # #2641/#2497 S1: absent stray retirement is Python-served. The
-    # Rust edition refuses absent strays by name and deletes no
-    # admin directory; Python retires exactly the unlocked strays.
-    # Momentarily absent owned and nested registrations and a
-    # second repository's absent registration survive in both.
-    rust_root, rust_slot, rust_nested, *_rust_rest = _absent_shape(tmp_path / "rust")
-    oracle_root, oracle_slot, _o_nested, *_o_rest = _absent_shape(
+def test_reap_absent_stray_kept_by_name_in_both_editions(tmp_path: Path) -> None:
+    # #2641/#2497: neither edition retires an unowned invisible
+    # registration; both name it (Python behind its storage
+    # proofs) and delete no absent admin directory, while the
+    # clean present stray in the same repository is reaped (a
+    # repository-wide prune would have dropped the invisible
+    # unlocked ones with it). Momentarily absent owned and nested
+    # registrations and a second repository's absent registration
+    # survive in both.
+    rust_root, rust_slot, rust_nested, *_rust_rest, rust_clean = _absent_shape(
+        tmp_path / "rust"
+    )
+    oracle_root, oracle_slot, _o_nested, *_o_rest, oracle_clean = _absent_shape(
         tmp_path / "oracle"
     )
     for slot in (rust_slot, oracle_slot):
@@ -202,26 +208,32 @@ def test_reap_absent_stray_rust_refuses_python_serves(tmp_path: Path) -> None:
     assert rc == 1
     assert result.returncode == 1, result.stderr
     rust_payload = json.loads(result.stdout)
-    assert _outcomes(oracle_payload) == {
-        "gone-stray": "reaped",
-        "gone-stray-two": "reaped",
+    wanted = {
+        "gone-stray": "retained-absent-unowned",
+        "gone-stray-two": "retained-absent-unowned",
         "gone-foreign": "retained-locked",
         "gone-own": "retained-locked",
+        "stray": "reaped",
     }
-    assert _outcomes(rust_payload) == {
-        "gone-stray": "retained-absent-python-only",
-        "gone-stray-two": "retained-absent-python-only",
-        "gone-foreign": "retained-absent-python-only",
-        "gone-own": "retained-absent-python-only",
-    }
+    assert _outcomes(oracle_payload) == wanted
+    assert _outcomes(rust_payload) == wanted
+    for payload in (oracle_payload, rust_payload):
+        assert [row["outcome"] for row in payload["stray"]] == ["reaped"]
+        absent = [
+            row for row in payload["retained"]
+            if row["outcome"] == "retained-absent-unowned"
+        ]
+        assert len(absent) == 2
+        assert all("Remedy:" in row["reason"] for row in absent)
     rust_after = _admin_snapshot(tmp_path / "rust" / "upstream-repo")
     for survivor in (rust_slot, rust_nested, *_rust_rest):
         assert str(survivor.resolve()) in rust_after
     oracle_after = _admin_snapshot(tmp_path / "oracle" / "upstream-repo")
-    assert str(_o_rest[0].resolve()) not in oracle_after
-    assert str(_o_rest[1].resolve()) not in oracle_after
-    for survivor in (oracle_slot, _o_nested, _o_rest[2], _o_rest[3]):
+    for survivor in (oracle_slot, _o_nested, *_o_rest):
         assert str(survivor.resolve()) in oracle_after
+    assert not rust_clean.exists() and not oracle_clean.exists()
+    assert str(rust_clean.resolve()) not in rust_after
+    assert str(oracle_clean.resolve()) not in oracle_after
     for base in (tmp_path / "rust", tmp_path / "oracle"):
         assert str((base / "second-gone").resolve()) in _admin_snapshot(
             base / "second-repo"
@@ -230,9 +242,8 @@ def test_reap_absent_stray_rust_refuses_python_serves(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
 def test_reap_absent_stray_rust_unreadable_parent_refuses(tmp_path: Path) -> None:
-    # M1/M4: this edition refuses absent strays before any proof or
-    # delete, so an unreadable parent changes nothing: the row is
-    # refused by name and its admin directory survives.
+    # M1/M4: an unreadable parent is not absence: the row is kept
+    # unproven by name and its admin directory survives.
     rust_root = _fixture(tmp_path / "rust")
     hidden = _absent_worktree(tmp_path / "rust", "locked-parent/hidden-stray")
     locked_parent = tmp_path / "rust" / "locked-parent"
@@ -245,7 +256,8 @@ def test_reap_absent_stray_rust_unreadable_parent_refuses(tmp_path: Path) -> Non
         locked_parent.chmod(0o755)
     assert result.returncode == 1, result.stderr
     payload = json.loads(result.stdout)
-    assert _outcomes(payload) == {"hidden-stray": "retained-absent-python-only"}
+    assert _outcomes(payload) == {"hidden-stray": "retained-registration-kept"}
+    assert "cannot be inspected" in payload["retained"][0]["reason"]
     assert str(hidden.resolve()) in _admin_snapshot(
         tmp_path / "rust" / "upstream-repo"
     )
@@ -256,7 +268,16 @@ def test_reap_stray_rust_fails_closed_on_malformed_active(tmp_path: Path) -> Non
     # never silently empty the owned set and reap live checkouts.
     rust_root = _fixture(tmp_path / "rust")
     stray = _stray(tmp_path / "rust")
-    active = rust_root / "worktrees" / "ACTIVE.node-a.json"
+    control = rust_root / "worktrees"
+    # Coherent shards, so discovery reaches the malformed ACTIVE
+    # itself rather than refusing the shard sets first.
+    (control / "EVENTS.node-a").mkdir(parents=True, exist_ok=True)
+    (control / "ARCHIVED.node-a.json").write_text(
+        json.dumps(
+            {"schema": 2, "machine": "node-a", "revision": 1, "records": []}
+        )
+    )
+    active = control / "ACTIVE.node-a.json"
     active.write_text("{not json\n")
     result = _rust(
         rust_root, tmp_path / "rust" / "upstream-repo", apply=True, fmt="json"
@@ -294,4 +315,32 @@ def test_reap_stray_rust_apply_reaps(tmp_path: Path) -> None:
     result = _rust(rust_root, upstream, apply=True, fmt="json")
     assert result.returncode == 0, result.stderr
     assert '"reaped"' in result.stdout
+    assert not stray.exists()
+
+
+def test_reap_dirty_stray_rust_refused_then_clean_reaps(tmp_path: Path) -> None:
+    # #2641/#2497: dirty/untracked work the HEAD rescue ref does
+    # not cover is refused by name in both modes, never
+    # force-removed; cleaning it (the remedy) then reaps.
+    rust_root = _fixture(tmp_path / "rust")
+    stray = _stray(tmp_path / "rust")
+    upstream = tmp_path / "rust" / "upstream-repo"
+    (stray / "file.txt").write_text("edited\n")
+    (stray / "untracked.txt").write_text("untracked\n")
+    for apply, wanted_rc in ((False, 0), (True, 1)):
+        result = _rust(rust_root, upstream, apply=apply, fmt="json")
+        assert result.returncode == wanted_rc, result.stderr
+        payload = json.loads(result.stdout)
+        assert payload["stray"] == []
+        row = payload["retained"][0]
+        assert row["outcome"] == "retained-dirty"
+        for name in ("file.txt", "untracked.txt", "Remedy:"):
+            assert name in row["reason"]
+        assert (stray / "untracked.txt").read_text() == "untracked\n"
+    assert _git(upstream, "for-each-ref", "refs/rescue/wrkslots/") == ""
+    _git(stray, "reset", "-q", "--hard", "HEAD")
+    (stray / "untracked.txt").unlink()
+    result = _rust(rust_root, upstream, apply=True, fmt="json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["stray"][0]["outcome"] == "reaped"
     assert not stray.exists()

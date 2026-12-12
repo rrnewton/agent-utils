@@ -1,12 +1,14 @@
 //! Stray Git worktree reap (`reap-stray-worktrees`, #775).
 //!
 //! Reports registrations belonging to no slot and no live process;
-//! with apply, preserves a rescue ref and removes each reapable
-//! registration. Absent stray registrations are retired by the
-//! Python edition (the soak wrapper routes --apply there); this
-//! edition refuses them by name and never deletes an admin
-//! directory. No repository-wide prune runs. Live or unpushed work
-//! is retained.
+//! with apply, preserves a rescue ref and removes each clean,
+//! present, unlocked stray with a plain `git worktree remove`.
+//! An unowned absent registration is reported by name and never
+//! retired in either edition (the Python edition, which the soak
+//! wrapper routes --apply to, names the storage proof that kept
+//! it); dirty or untracked work is refused with its remedy, never
+//! force-removed. No repository-wide prune runs. Live or unpushed
+//! work is retained.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -139,6 +141,177 @@ fn worktree_lock_state(
         Some((path, locked, reason)) if path == target => Ok(Some((locked, reason))),
         _ => Ok(None),
     }
+}
+
+/// Why a stray may not be reaped, or None for a clean present
+/// checkout, as in Python's `_stray_retention`: an absent stray
+/// is kept and named (never retired: no slot record owns it, so a
+/// deleted checkout cannot be told from another project's
+/// checkout hidden behind storage this registry does not record);
+/// a present one must be a directory, still registered, unlocked,
+/// still at the listed HEAD, and clean -- no staged, unstaged,
+/// unmerged or untracked path, submodules included. The HEAD
+/// rescue ref covers none of that uncommitted work, so a dirty
+/// stray is refused by name with its remedy, never force-removed.
+fn stray_retention(repository: &Path, path: &Path, head: &str) -> Option<(String, String)> {
+    let kept = "retained-registration-kept".to_string();
+    let locked = |reason: Option<String>| {
+        (
+            "retained-locked".to_string(),
+            format!(
+                "{} is locked in {} ({}); a stray's lock is never dropped",
+                path.display(),
+                repository.display(),
+                reason.as_deref().unwrap_or("no reason given")
+            ),
+        )
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(match worktree_lock_state(repository, path) {
+                Ok(Some((true, reason))) => locked(reason),
+                Ok(Some((false, _))) => (
+                    "retained-absent-unowned".to_string(),
+                    format!(
+                        "{} is absent and unlocked in {}, but no slot record owns it; \
+                         an unowned invisible registration is never retired by reap, \
+                         because a deleted checkout cannot be told from another \
+                         project's checkout hidden behind storage this registry does \
+                         not record. Remedy: restore or mount the checkout, or have \
+                         the owning project -- or an operator who can prove it was \
+                         deleted -- retire exactly this registration; do not run a \
+                         repository-wide prune",
+                        path.display(),
+                        repository.display()
+                    ),
+                ),
+                Ok(None) => (
+                    "reaped".to_string(),
+                    "registration already gone; read back unlisted".to_string(),
+                ),
+                Err(error) => (
+                    kept,
+                    format!("registration kept: its lock state could not be read ({error})"),
+                ),
+            });
+        }
+        Err(error) => {
+            return Some((
+                kept,
+                format!(
+                    "registration kept: path {} cannot be inspected ({error})",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    if !metadata.is_dir() {
+        return Some((
+            kept,
+            format!(
+                "registration kept: path {} is present but is not a directory",
+                path.display()
+            ),
+        ));
+    }
+    match worktree_lock_state(repository, path) {
+        Ok(Some((true, reason))) => return Some(locked(reason)),
+        Ok(Some((false, _))) => {}
+        Ok(None) => {
+            return Some((
+                kept,
+                format!(
+                    "registration kept: Git no longer registers {} in {}",
+                    path.display(),
+                    repository.display()
+                ),
+            ));
+        }
+        Err(error) => {
+            return Some((
+                kept,
+                format!("registration kept: its lock state could not be read ({error})"),
+            ));
+        }
+    }
+    match git(path, &["rev-parse", "--verify", "HEAD"]) {
+        Ok(current) if current.trim() == head => {}
+        Ok(current) => {
+            return Some((
+                kept,
+                format!(
+                    "registration kept: {} is no longer at the listed HEAD {head} ({})",
+                    path.display(),
+                    current.trim()
+                ),
+            ));
+        }
+        Err(error) => {
+            return Some((
+                kept,
+                format!(
+                    "registration kept: {} is no longer at the listed HEAD {head} ({error})",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let status = match git(
+        path,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    ) {
+        Ok(status) => status,
+        Err(error) => {
+            return Some((
+                kept,
+                format!(
+                    "registration kept: the status of {} could not be read ({error})",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let entries: Vec<&str> = status
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if !entries.is_empty() {
+        let mut shown = entries
+            .iter()
+            .take(5)
+            .map(|entry| entry.get(3..).unwrap_or(entry))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if entries.len() > 5 {
+            shown.push_str(", ...");
+        }
+        return Some((
+            "retained-dirty".to_string(),
+            format!(
+                "{} has {} dirty or untracked path(s) ({shown}); the HEAD rescue ref \
+                 does not cover dirty or untracked work, so reap never force-removes \
+                 it. Remedy: commit, stash, or copy that work out (or delete it \
+                 yourself), then rerun reap on the clean checkout",
+                path.display(),
+                entries.len()
+            ),
+        ));
+    }
+    None
 }
 
 pub(crate) fn reap_stray_worktrees(
@@ -402,6 +575,26 @@ pub(crate) fn reap_stray_worktrees(
                 }));
                 continue;
             }
+            if let Some((outcome, reason)) = stray_retention(repository, &path, &head) {
+                if outcome == "reaped" {
+                    // Already gone when rechecked: the dry run has
+                    // nothing to plan, --apply reports the read-back.
+                    if apply {
+                        stray.push(json!({
+                            "repository": row["repository"], "path": row["path"],
+                            "head": row["head"], "branch": row["branch"],
+                            "outcome": outcome, "rescue_ref": "",
+                        }));
+                    }
+                } else {
+                    retained.push(json!({
+                        "repository": row["repository"], "path": row["path"],
+                        "head": row["head"], "branch": row["branch"],
+                        "outcome": outcome, "reason": reason,
+                    }));
+                }
+                continue;
+            }
             if !apply {
                 stray.push(json!({
                     "repository": row["repository"], "path": row["path"],
@@ -453,109 +646,70 @@ pub(crate) fn reap_stray_worktrees(
                     continue;
                 }
             }
-            let path_present = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => Some(metadata.is_dir()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    None
-                }
-                Err(error) => {
+            // The guards again, after the rescue ref; the plain
+            // remove below (never --force) is Git's own second
+            // dirty check.
+            if let Some((outcome, reason)) = stray_retention(repository, &path, &head) {
+                if outcome == "reaped" {
+                    // Already gone when rechecked: the dry run has
+                    // nothing to plan, --apply reports the read-back.
+                    if apply {
+                        stray.push(json!({
+                            "repository": row["repository"], "path": row["path"],
+                            "head": row["head"], "branch": row["branch"],
+                            "outcome": outcome, "rescue_ref": rescue_ref,
+                        }));
+                    }
+                } else {
                     retained.push(json!({
                         "repository": row["repository"], "path": row["path"],
                         "head": row["head"], "branch": row["branch"],
-                        "outcome": "retained-registration-kept",
-                        "reason": format!(
-                            "registration kept: path {} cannot be inspected ({error})",
-                            path.display()
-                        ),
+                        "outcome": outcome, "reason": reason,
                     }));
-                    continue;
                 }
-            };
-            if path_present == Some(true) {
-                match worktree_lock_state(repository, &path) {
-                    Ok(Some((true, reason))) => {
-                        retained.push(json!({
-                            "repository": row["repository"], "path": row["path"],
-                            "head": row["head"], "branch": row["branch"],
-                            "outcome": "retained-locked",
-                            "reason": format!(
-                                "{} is locked in {} ({}); a stray's lock is never dropped",
-                                path.display(),
-                                repository.display(),
-                                reason.as_deref().unwrap_or("no reason given")
-                            ),
-                        }));
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
+                continue;
+            }
+            if live_use(&path).is_some() {
+                retained.push(json!({
+                    "repository": row["repository"], "path": row["path"],
+                    "head": row["head"], "branch": row["branch"],
+                    "outcome": "retained-live", "reason": "a live process began using it",
+                }));
+                continue;
+            }
+            match git(
+                repository,
+                &["worktree", "remove", "--", &path.to_string_lossy()],
+            ) {
+                Ok(_) => {
+                    let forms = path_forms(&path);
+                    let still_listed = listed_worktrees(repository)
+                        .map(|listed| {
+                            listed
+                                .iter()
+                                .any(|listed_path| !path_forms(listed_path).is_disjoint(&forms))
+                        })
+                        .unwrap_or(true);
+                    if still_listed || path.symlink_metadata().is_ok() {
                         retained.push(json!({
                             "repository": row["repository"], "path": row["path"],
                             "head": row["head"], "branch": row["branch"],
                             "outcome": "retained-registration-kept",
-                            "reason": format!(
-                                "registration kept: its lock state could not be read ({error})"
-                            ),
+                            "reason": "registration kept: Git still lists the path after the removal, or the path is still present; read back still registered",
                         }));
-                        continue;
+                    } else {
+                        stray.push(json!({
+                            "repository": row["repository"], "path": row["path"],
+                            "head": row["head"], "branch": row["branch"],
+                            "outcome": "reaped", "rescue_ref": rescue_ref,
+                        }));
                     }
                 }
-                match git(
-                    repository,
-                    &["worktree", "remove", "--force", &path.to_string_lossy()],
-                ) {
-                    Ok(_) => {
-                        let forms = path_forms(&path);
-                        let still_listed = listed_worktrees(repository)
-                            .map(|listed| {
-                                listed
-                                    .iter()
-                                    .any(|listed_path| !path_forms(listed_path).is_disjoint(&forms))
-                            })
-                            .unwrap_or(true);
-                        if still_listed {
-                            retained.push(json!({
-                                "repository": row["repository"], "path": row["path"],
-                                "head": row["head"], "branch": row["branch"],
-                                "outcome": "retained-registration-kept",
-                                "reason": "registration kept: Git still lists the path after the removal; read back still registered",
-                            }));
-                        } else {
-                            stray.push(json!({
-                                "repository": row["repository"], "path": row["path"],
-                                "head": row["head"], "branch": row["branch"],
-                                "outcome": "reaped", "rescue_ref": rescue_ref,
-                            }));
-                        }
-                    }
-                    Err(error) => retained.push(json!({
-                        "repository": row["repository"], "path": row["path"],
-                        "head": row["head"], "branch": row["branch"],
-                        "outcome": "retained-remove-failed", "reason": error,
-                    })),
-                }
-            } else if path_present == Some(false) {
-                retained.push(json!({
+                Err(error) => retained.push(json!({
                     "repository": row["repository"], "path": row["path"],
                     "head": row["head"], "branch": row["branch"],
-                    "outcome": "retained-registration-kept",
-                    "reason": format!(
-                        "registration kept: path {} is present but is not a directory",
-                        path.display()
-                    ),
-                }));
-            } else {
-                retained.push(json!({
-                    "repository": row["repository"], "path": row["path"],
-                    "head": row["head"], "branch": row["branch"],
-                    "outcome": "retained-absent-python-only",
-                    "reason": "absent stray registration retirement is served by the Python edition; run reap-stray-worktrees --apply through the Python edition (the soak wrapper routes it there)",
-                }));
+                    "outcome": "retained-remove-failed", "reason": error,
+                })),
             }
         }
     }

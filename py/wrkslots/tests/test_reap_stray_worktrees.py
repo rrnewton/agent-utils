@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from wrkslots import cli as wrkslots_cli
+from wrkslots import slotimage, worktreesimage
 
 from wrkslots.tests.test_create_text_rust import _fixture, _git, _python_create, _repo
 
@@ -323,9 +324,11 @@ def _absent_worktree(base: Path, name: str, *, lock_reason: str | None = None) -
     return path
 
 
-def test_reap_absent_stray_retires_only_its_own_registration(tmp_path: Path) -> None:
-    # #2641/#2497 S1: an absent stray's registration is retired
-    # exactly. The survivors are registrations reap skips: an ACTIVE
+def test_reap_absent_stray_is_reported_by_name_and_kept(tmp_path: Path) -> None:
+    # #2641/#2497: an unowned invisible unlocked registration is
+    # reported by name and never retired -- a deleted checkout
+    # cannot be told from another project's hidden one. Also
+    # surviving are registrations reap skips: an ACTIVE
     # row's checkout and a nested registration under it, both
     # momentarily absent, plus an absent registration in a second
     # repository reap was not asked about. Locked absent strays
@@ -360,14 +363,28 @@ def test_reap_absent_stray_retires_only_its_own_registration(tmp_path: Path) -> 
     # absent while the reap runs.
     slot_checkout.rename(slot_checkout.with_name("repo-aside"))
     try:
+        dry_rc, dry_out = _run(root, apply=False, fmt="json")
         rc, out = _run(root, apply=True, fmt="json")
     finally:
         slot_checkout.with_name("repo-aside").rename(slot_checkout)
-    assert rc == 1  # the locked entries are retained
+    assert rc == 1  # every absent entry is retained
+    # The dry run plans nothing it would refuse to retire.
+    dry = json.loads(dry_out)
+    assert dry_rc == 0 and dry["stray"] == []
+    assert {row["path"]: row["outcome"] for row in dry["retained"]} == {
+        str(gone): "retained-absent-unowned",
+        str(gone_two): "retained-absent-unowned",
+        str(foreign): "retained-locked",
+        str(own_locked): "retained-locked",
+    }
     payload = json.loads(out)
     reaped = {row["path"]: row["outcome"] for row in payload["stray"]}
     retained = {row["path"]: row for row in payload["retained"]}
-    assert reaped == {str(gone): "reaped", str(gone_two): "reaped"}
+    assert reaped == {}
+    for absent in (gone, gone_two):
+        assert retained[str(absent)]["outcome"] == "retained-absent-unowned"
+        assert str(absent) in retained[str(absent)]["reason"]
+        assert "Remedy:" in retained[str(absent)]["reason"]
     assert retained[str(foreign)]["outcome"] == "retained-locked"
     assert "keep me" in retained[str(foreign)]["reason"]
     assert retained[str(own_locked)]["outcome"] == "retained-locked"
@@ -375,15 +392,12 @@ def test_reap_absent_stray_retires_only_its_own_registration(tmp_path: Path) -> 
     assert str(slot_checkout) not in reaped and str(slot_checkout) not in retained
     assert str(nested) not in reaped and str(nested) not in retained
     after = _admin_snapshot(upstream)
-    for survivor in (slot_checkout, nested, foreign, own_locked):
+    for survivor in (slot_checkout, nested, gone, gone_two, foreign, own_locked):
         assert after[str(survivor.resolve())] == before[str(survivor.resolve())]
-    assert str(gone.resolve()) not in after
-    assert str(gone_two.resolve()) not in after
     assert _admin_snapshot(second) == second_before
     listed = _git(upstream, "worktree", "list", "--porcelain")
-    for survivor in (slot_checkout, nested, foreign, own_locked):
+    for survivor in (slot_checkout, nested, gone, gone_two, foreign, own_locked):
         assert str(survivor) in listed
-    assert str(gone) not in listed and str(gone_two) not in listed
 
 
 def test_reap_apply_refuses_while_a_journal_is_outstanding(tmp_path: Path) -> None:
@@ -432,14 +446,18 @@ def test_stray_absence_proof_is_errno_exact(
     root = _fixture(tmp_path / "case")
     config = wrkslots_cli._load_config(str(root), "node-a")
     target = tmp_path / "case" / "gone-checkout"
-    real_lstat = wrkslots_cli.os.lstat
+    real_lstat = os.lstat
 
-    def denied(path: object, *args: object, **kwargs: object) -> object:
+    def denied(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+    ) -> os.stat_result:
         if str(path) == str(target):
             raise PermissionError(13, "Permission denied", str(path))
-        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+        return real_lstat(path, dir_fd=dir_fd)
 
-    monkeypatch.setattr(wrkslots_cli.os, "lstat", denied)
+    monkeypatch.setattr(os, "lstat", denied)
     unproven = wrkslots_cli._stray_absence_unproven(config, target)
     assert unproven is not None and "cannot be inspected" in unproven
 
@@ -451,9 +469,9 @@ def test_stray_absence_proof_refuses_an_unreadable_mount_table(
     config = wrkslots_cli._load_config(str(root), "node-a")
 
     def unreadable() -> object:
-        raise wrkslots_cli.slotimage.ImageError("no mount table")
+        raise slotimage.ImageError("no mount table")
 
-    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", unreadable)
+    monkeypatch.setattr(slotimage, "mount_table", unreadable)
     unproven = wrkslots_cli._stray_absence_unproven(
         config, tmp_path / "case" / "gone-checkout"
     )
@@ -478,7 +496,7 @@ def _slots_config(root: Path) -> wrkslots_cli.Config:
     config = wrkslots_cli._load_config(str(root), "node-a")
     return dataclasses.replace(
         config,
-        worktrees_image=wrkslots_cli.worktreesimage.WorktreesImageSettings(
+        worktrees_image=worktreesimage.WorktreesImageSettings(
             relative_path="worktrees.img", size_bytes=1 << 30
         ),
     )
@@ -512,10 +530,10 @@ def test_stray_absence_proof_refuses_unmounted_validate_bind(
     root = _fixture(tmp_path / "case")
     config = _slots_config(root)
     target = root / "worktrees" / "validate" / "gone-slot"
-    record = wrkslots_cli.worktreesimage.BindRecord(
+    record = worktreesimage.BindRecord(
         subvolume="gone-slot", mount_id=None, target=str(target)
     )
-    entry = wrkslots_cli.slotimage.MountEntry(
+    entry = slotimage.MountEntry(
         mount_point=root / "worktrees" / ".slots-image",
         fstype="btrfs",
         source="/dev/loop0",
@@ -524,7 +542,7 @@ def test_stray_absence_proof_refuses_unmounted_validate_bind(
         mount_id=42,
     )
     monkeypatch.setattr(
-        wrkslots_cli.worktreesimage,
+        worktreesimage,
         "load_bind_records",
         lambda _control: {"gone-slot": record},
     )
@@ -533,7 +551,7 @@ def test_stray_absence_proof_refuses_unmounted_validate_bind(
         "_configured_image_mount",
         lambda _config, _settings: (entry, ""),
     )
-    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", lambda: [entry])
+    monkeypatch.setattr(slotimage, "mount_table", lambda: [entry])
     unproven = wrkslots_cli._stray_absence_unproven(config, target / "repo")
     assert unproven is not None and "bind record" in unproven
 
@@ -594,14 +612,15 @@ def test_stray_absence_proof_refuses_direct_validate_bind(
     # validate directory; no bind, or a mismatched one, refuses.
     root = _fixture(tmp_path / "case")
     config = _slots_config(root)
+    assert config.worktrees_image is not None
     config = dataclasses.replace(
         config,
         worktrees_image=dataclasses.replace(
             config.worktrees_image,
-            mount_at=wrkslots_cli.worktreesimage.MOUNT_AT_WORKTREES_DIR,
+            mount_at=worktreesimage.MOUNT_AT_WORKTREES_DIR,
         ),
     )
-    entry = wrkslots_cli.slotimage.MountEntry(
+    entry = slotimage.MountEntry(
         mount_point=root / "worktrees" / "slots",
         fstype="btrfs",
         source="/dev/loop0",
@@ -612,7 +631,7 @@ def test_stray_absence_proof_refuses_direct_validate_bind(
     monkeypatch.setattr(
         wrkslots_cli, "_configured_image_mount", lambda _config, _settings: (entry, "")
     )
-    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", lambda: [entry])
+    monkeypatch.setattr(slotimage, "mount_table", lambda: [entry])
     target = root / "worktrees" / "validate" / "gone-slot" / "repo"
     monkeypatch.setattr(
         wrkslots_cli,
@@ -637,14 +656,18 @@ def test_stray_absence_proof_ancestor_unreadable(
     root = _fixture(tmp_path / "case")
     config = wrkslots_cli._load_config(str(root), "node-a")
     target = tmp_path / "case" / "locked-parent" / "gone-checkout"
-    real_lstat = wrkslots_cli.os.lstat
+    real_lstat = os.lstat
 
-    def denied(path: object, *args: object, **kwargs: object) -> object:
+    def denied(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+    ) -> os.stat_result:
         if str(path) == str(target.parent):
             raise PermissionError(13, "Permission denied", str(path))
-        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+        return real_lstat(path, dir_fd=dir_fd)
 
-    monkeypatch.setattr(wrkslots_cli.os, "lstat", denied)
+    monkeypatch.setattr(os, "lstat", denied)
     unproven = wrkslots_cli._stray_absence_unproven(config, target)
     assert unproven is not None and "cannot be inspected" in unproven
 
@@ -659,19 +682,20 @@ def test_reap_absent_stray_inside_project_root(tmp_path: Path) -> None:
     _git(upstream, "worktree", "add", "-q", "-b", "inside-work", str(inside), "HEAD")
     shutil.rmtree(inside)
     rc, out = _run(root, apply=True, fmt="json")
-    assert rc == 0
+    assert rc == 1
     payload = json.loads(out)
-    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
-        str(inside): "reaped"
+    assert payload["stray"] == []
+    assert {row["path"]: row["outcome"] for row in payload["retained"]} == {
+        str(inside): "retained-absent-unowned"
     }
 
 
-def test_absent_stray_post_move_reproof_keeps_registration(
+def test_absent_stray_reproof_keeps_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # MUST-1: the full absence proof re-runs after the admin
-    # directory is moved aside; a refusal there puts it back. Red
-    # on 339cbb190, where recheck was plumbed but never called.
+    # The full absence proof re-runs before an absent stray is
+    # named proven absent; storage that unmounts in the window
+    # keeps it as unproven instead. Nothing is moved either way.
     root = _fixture(tmp_path / "case")
     gone = _absent_worktree(tmp_path / "case", "gone-stray")
     upstream = tmp_path / "case" / "upstream-repo"
@@ -679,18 +703,13 @@ def test_absent_stray_post_move_reproof_keeps_registration(
     real_proof = wrkslots_cli._stray_absence_unproven
     calls = {"count": 0}
 
-    moved_seen: list[bool] = []
-
-    def flaky(config: object, path: object) -> str | None:
+    def flaky(
+        config: wrkslots_cli.Config, path: Path
+    ) -> str | None:
         calls["count"] += 1
-        if calls["count"] >= 3:
-            # The refusing call must be the post-move recheck: the
-            # admin directory has been moved aside by then.
-            moved_seen.append(
-                not (upstream / ".git" / "worktrees" / "gone-stray").exists()
-            )
+        if calls["count"] >= 2:
             return "its absence cannot be seen here (test: storage unmounted)"
-        return real_proof(config, path)  # type: ignore[arg-type]
+        return real_proof(config, path)
 
     monkeypatch.setattr(wrkslots_cli, "_stray_absence_unproven", flaky)
     rc, out = _run(root, apply=True, fmt="json")
@@ -699,11 +718,9 @@ def test_absent_stray_post_move_reproof_keeps_registration(
     assert payload["stray"] == []
     assert payload["retained"][0]["outcome"] == "retained-registration-kept"
     assert "storage unmounted" in payload["retained"][0]["reason"]
-    assert "exact retirement kept" in payload["retained"][0]["reason"]
-    assert moved_seen == [True]
+    assert calls["count"] == 2
     assert _admin_snapshot(upstream) == before
     assert str(gone) in _git(upstream, "worktree", "list", "--porcelain")
-
 
 def test_absent_stray_with_submodule_history_is_retained(tmp_path: Path) -> None:
     # Real inventory: a submodule whose module repository lives in
@@ -778,7 +795,8 @@ def test_absent_stray_with_symlinked_modules_root_is_retained(
 @pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
 def test_reap_absent_stray_under_unreadable_parent_is_kept(tmp_path: Path) -> None:
     # M1: an unreadable path counts as absent no longer. The row is
-    # kept, the other stray still reaps, and the report prints.
+    # kept unproven, the other stray is named absent, and the
+    # report prints.
     root = _fixture(tmp_path / "case")
     gone = _absent_worktree(tmp_path / "case", "gone-stray")
     locked_parent = tmp_path / "case" / "locked-parent"
@@ -790,10 +808,9 @@ def test_reap_absent_stray_under_unreadable_parent_is_kept(tmp_path: Path) -> No
         locked_parent.chmod(0o755)
     assert rc == 1
     payload = json.loads(out)
-    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
-        str(gone): "reaped"
-    }
+    assert payload["stray"] == []
     retained = {row["path"]: row for row in payload["retained"]}
+    assert retained[str(gone)]["outcome"] == "retained-absent-unowned"
     assert retained[str(hidden)]["outcome"] == "retained-registration-kept"
     assert "cannot be inspected" in retained[str(hidden)]["reason"]
     assert str(hidden.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
@@ -805,7 +822,7 @@ def test_reap_report_prints_when_a_later_repository_cannot_list(
     # M1/S4: a mid-command failure after rows were reaped still
     # prints the report naming them, then refuses.
     root = _fixture(tmp_path / "case")
-    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    gone = _stray(tmp_path / "case")
     args = argparse.Namespace(
         project_root=str(root),
         machine="node-a",
@@ -944,4 +961,54 @@ def test_reap_stray_unpushed_is_retained(tmp_path: Path) -> None:
     rc, out = _run(root, apply=True)
     assert rc == 1
     assert "retained-unpushed" in out
+    assert stray.exists()
+
+
+def test_reap_dirty_and_untracked_stray_is_refused_with_remedy(
+    tmp_path: Path,
+) -> None:
+    # #2641/#2497: the HEAD rescue ref covers no uncommitted work,
+    # so a dirty/untracked stray is refused by name in both modes,
+    # never force-removed; the named remedy (clean it) then reaps.
+    root = _fixture(tmp_path / "case")
+    stray = _stray(tmp_path / "case")
+    (stray / "file.txt").write_text("edited\n")
+    (stray / "staged.txt").write_text("staged\n")
+    _git(stray, "add", "staged.txt")
+    (stray / "untracked.txt").write_text("untracked\n")
+    for apply, wanted_rc in ((False, 0), (True, 1)):
+        rc, out = _run(root, apply=apply, fmt="json")
+        assert rc == wanted_rc
+        payload = json.loads(out)
+        assert payload["stray"] == []
+        assert len(payload["retained"]) == 1
+        row = payload["retained"][0]
+        assert row["path"] == str(stray)
+        assert row["outcome"] == "retained-dirty"
+        for name in ("file.txt", "staged.txt", "untracked.txt", "Remedy:"):
+            assert name in row["reason"]
+        assert (stray / "untracked.txt").read_text() == "untracked\n"
+        assert (stray / "file.txt").read_text() == "edited\n"
+    upstream = tmp_path / "case" / "upstream-repo"
+    assert _git(upstream, "for-each-ref", "refs/rescue/wrkslots/") == ""
+    _git(stray, "reset", "-q", "--hard", "HEAD")
+    (stray / "untracked.txt").unlink()
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 0
+    assert json.loads(out)["stray"][0]["outcome"] == "reaped"
+    assert not stray.exists()
+
+
+def test_reap_locked_present_stray_is_retained(tmp_path: Path) -> None:
+    root = _fixture(tmp_path / "case")
+    stray = _stray(tmp_path / "case")
+    upstream = tmp_path / "case" / "upstream-repo"
+    _git(upstream, "worktree", "lock", "--reason", "keep me", str(stray))
+    for apply, wanted_rc in ((False, 0), (True, 1)):
+        rc, out = _run(root, apply=apply, fmt="json")
+        assert rc == wanted_rc
+        payload = json.loads(out)
+        assert payload["stray"] == []
+        assert payload["retained"][0]["outcome"] == "retained-locked"
+        assert "keep me" in payload["retained"][0]["reason"]
     assert stray.exists()
