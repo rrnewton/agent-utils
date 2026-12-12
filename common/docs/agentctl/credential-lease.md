@@ -61,11 +61,49 @@ evidence that a single authority mediates every credential-access path and
 that all alternative holders are fenced. The local journal supplies no
 cross-host certificate and does not authorize designation or retirement.
 
+## Executable local fixture mediator
+
+The Linux library adapter runs in the fixture test executable and accepts one
+bounded binary request on a private Unix socket. It holds a singleton lock and
+persists the bot's highest mediated generation and active grant separately from
+the lease journal. A socket request needs agreement between both journals on
+the held grant. On reopen, the mediator recovers that authority under the lock.
+An intent that lost its grant acknowledgement stays closed to socket requests
+until the supervisor reconciles the lease.
+
+The kernel connection credentials and pidfd identify the original peer.
+The kernel credentials on each request must identify that same process, and
+its current boot, PID start time and executable must match a listed holder
+or helper. Kernels without the required peer pidfd support fail closed.
+A fork that inherits an authorized descriptor still sends under its own
+process identity and is refused. This proof assumes unprivileged peers in
+the mediator's trusted kernel and process namespace. The request vocabulary contains only a
+generation, an operation and a numeric fixture ID. Replies contain only
+a numeric fixture receipt or refusal. There is no credential retrieval,
+arbitrary request forwarding or persistent provider connection in this
+adapter. The provider must finish each operation synchronously inside
+the mediator before a fence can be recorded. The lease still requires
+positive exit of the recorded prior transport and helpers.
+
+The synthetic provider checks a disposable in-memory credential and records
+typed channel and thread effects. The fixture checks those records, including
+after reopen, reverse and rollback. It gives the child processes no raw
+material. This architecture offers no production trust boundary for a
+same-user process that can inspect or modify mediator memory or files,
+invoke a separate provider, or start another copy in a different root.
+Production needs a verified launcher and a credential access boundary
+that excludes those paths. A launcher that can retain or export a bearer
+token outside mediation is unsupported. Keep cutover fenced until that
+access is eliminated or proven revoked by an independent authority. A
+lost IPC result also needs reconciliation against the real provider's
+receipt ledger before replay.
+
 ## Remaining acceptance
 
 Use the provider checklist in [#396 chat-discord-provider](https://github.com/rrnewton/agent-utils/pull/396)
-with a dedicated test bot token, private test channel and isolated registry,
-bridge state and accounts. Its Gateway lock covers the bot in its configured
+with authorized test traffic, access to a dedicated test bot token and private
+test channel, a verified credential and launcher contract, and isolated
+registry, bridge state and accounts. Its Gateway lock covers the bot in its configured
 state directory. The handover needs one credential authority that covers both
 transports, all outbound helpers and every participating host.
 
