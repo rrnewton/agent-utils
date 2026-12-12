@@ -1581,6 +1581,41 @@ def test_suggestion13_supplied_malformed_foreground_argv_still_refuses(argv: obj
         client.process_info("p1")
 
 
+def _proc_child_exists(proc_root: Path, pid: int) -> bool:
+    """Whether a live process names `pid` as parent; entries that vanish
+    mid-scan (ESRCH included, #1090) are skipped, never raised."""
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            parsed = parse_process_stat((entry / "stat").read_bytes())
+        except OSError:
+            continue
+        if parsed is not None and parsed.ppid == pid:
+            return True
+    return False
+
+
+def test_proc_scan_skips_an_entry_that_vanishes_mid_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("111", "222"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "stat").write_bytes(b"placeholder")
+    real = Path.read_bytes
+
+    def vanishing(path: Path) -> bytes:
+        if path.parent.name == "111":
+            raise ProcessLookupError(errno.ESRCH, "No such process")
+        if path.parent.name == "222":
+            return b"222 (sleep) S 99 99 99 " + b"0 " * 16 + b"12345"
+        return real(path)
+
+    monkeypatch.setattr(Path, "read_bytes", vanishing)
+    assert _proc_child_exists(tmp_path, 99)
+    assert not _proc_child_exists(tmp_path, 100)
+
+
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd identity required")
 def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_launch_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -2496,16 +2531,7 @@ def test_real_supported_shell_with_background_descendant_is_not_idle() -> None:
         shell.stdin.write("/usr/bin/sleep 30 & wait\n")
         shell.stdin.flush()
         def child_exists() -> bool:
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    parsed = parse_process_stat((entry / "stat").read_bytes())
-                except (FileNotFoundError, PermissionError):
-                    continue
-                if parsed is not None and parsed.ppid == shell.pid:
-                    return True
-            return False
+            return _proc_child_exists(Path("/proc"), shell.pid)
 
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and not child_exists():

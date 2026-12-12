@@ -881,8 +881,8 @@ def _command_process_identity(pid: int) -> _CommandAnchorIdentity | None:
     """Read one Linux process identity without confusing ')' in comm for syntax."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_bytes()
-    except FileNotFoundError:
-        return None
+    except (FileNotFoundError, ProcessLookupError):
+        return None  # vanished mid-read (#1090)
     parsed = parse_process_stat(raw)
     if parsed is None or parsed.pid != pid:
         raise ValueError("malformed command process identity record")

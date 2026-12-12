@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-launch-proc-scan-flake: the background-descendant test crashes reading /proc of a process that is exiting'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 created_at: 2026-11-08T20:50:00.000000000+00:00
@@ -28,3 +28,5 @@ This is the Python twin of #499 agentctl-fixture-poison-flake and #495 revive-st
 # Notes
 
 Filed by cl-start at the devbig030 coordinator's request.
+
+[spacecraft-preview] Closed. The launch test walker skips any OSError from a vanished entry, proved by a faked ESRCH read; the real shell test passed 10 of 10 beside a running gate. Sweep: other Python agentctl proc walkers already catch OSError, and chat's one-process identity now also treats ProcessLookupError as vanished.
