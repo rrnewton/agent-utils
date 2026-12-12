@@ -1,6 +1,6 @@
 ---
 title: 'herdr-run-refusal-config: a policy refusal should name the config file that judged it'
-status: open
+status: closed
 priority: 2
 issue_type: task
 labels:
@@ -48,3 +48,10 @@ file they had just edited.
   carries it in stderr and the audit detail.
 - Configuration errors are unchanged, and an unsafe path is escaped rather
   than printed raw.
+
+[spacecraft-preview] Closed after verification on main. One admission
+helper per edition serves `check`, `run`, and `net-doctor`. Tests cover a
+discovered file from a subdirectory, an explicit file, built-in defaults,
+JSON reason, run stderr and audit detail, an unchanged configuration
+error, and an escaped unsafe path. Focused evidence: Python 3 passed,
+Rust 1 passed; the differential also pins the wording.
