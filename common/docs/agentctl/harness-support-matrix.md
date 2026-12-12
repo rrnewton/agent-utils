@@ -474,9 +474,10 @@ are the enumerated producer id-and-text shapes (`agent-watch-`,
 status-request, recovery attempt, ladder, draft, and backstop colon
 families, and restore watch alerts); `from` proves nothing, and unknown
 internal work stays peer. Busy urgent `now` inputs go owner, peer, then
-watcher, in queue order inside a rank, each as its own write for now,
-behind an older unexpired urgent input of the same or a higher rank. The
-#2590 fairness backstop counts effective priority, so an aged child-done
+watcher, in queue order inside a rank, each as its own write for now. A
+non-owner urgent input stays behind an older unexpired urgent input of the
+same or a higher rank; an owner urgent input is exempt from that barrier.
+The #2590 fairness backstop counts effective priority, so an aged child-done
 notice can be the released normal; low inputs have no fairness bound.
 Interactive, unknown-TUI, and cloud delivery gain no such rank here.
 

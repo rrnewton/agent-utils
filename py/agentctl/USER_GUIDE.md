@@ -4533,17 +4533,19 @@ future watcher family ranks as peer until it is added.
 While a turn runs, an urgent `now` input goes before normal and low `now`
 inputs: owner urgent first, then peer urgent, then watcher urgent, in
 queue order inside a rank. Each still goes as its own write; an urgent
-input does not yet carry the backlog behind it. A non-owner urgent input
+input does not carry the backlog behind it. A non-owner urgent input
 waits for an older unexpired urgent input of its own or a higher rank, so
-it never jumps a same-rank turn-boundary input, and a normal or low input
-waits for an older one of its own effective priority. The fairness
-backstop stays: after an urgent-only boundary or three mid-turn urgent
-starts, the oldest aged batchable normal input, a child-done notice
-included, goes unless an owner urgent `now` input is pending, and an aged
-slash command or handoff holds non-owner inputs until its boundary. Low
-inputs have no fairness bound. At an idle boundary the combined input
-keeps owner items first by priority, then peer urgent, watcher urgent,
-normal in queue order, and low, with a special item alone as before.
+it never jumps a same-rank turn-boundary input, and a non-owner normal or
+low input waits for an older unexpired one of its own effective priority.
+Owner inputs, normal and low included, are exempt from this older-item
+barrier. The fairness backstop stays: after an urgent-only boundary or
+three mid-turn urgent starts, the oldest aged batchable normal input, a
+child-done notice included, goes unless an owner urgent `now` input is
+pending, and an aged slash command or handoff holds non-owner inputs until
+its boundary. Low inputs have no fairness bound. At an idle boundary the
+combined input keeps owner items first by priority, then peer urgent,
+watcher urgent, normal in queue order, and low, with a special item alone
+as before.
 
 `agentctl interrupt` ends the running turn (`turn N interrupted`) and
 holds delivery for 30 s. Inputs still queued stay queued. An input that
