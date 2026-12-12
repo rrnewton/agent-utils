@@ -423,6 +423,23 @@ fn pane_row(name: &str, verdict: &PaneVerdict) -> Value {
     }
 }
 
+/// The row after a dismiss attempt, judged by the re-read's own
+/// classification (#3012): the heading may stay quoted in the
+/// transcript above an idle or working composer, which passes; only
+/// the strictly classified dialog again is still up.
+fn after_dismiss_row(name: &str, evidence: &str, verdict: &PaneVerdict) -> Value {
+    match verdict {
+        PaneVerdict::Dismiss(_) => row(
+            "pane-at-prompt",
+            "fail",
+            Some(name),
+            format!("{name}: {evidence}; still up after a dismiss attempt"),
+            Some(format!("clear the dialog in {name} by hand")),
+        ),
+        _ => pane_row(name, verdict),
+    }
+}
+
 /// The `watcher-dead-agents` row from watch health (pure): fresh, this
 /// boot, and itself ok. Dead desired agents are `desired-live` rows; this
 /// row proves the watcher that would notice them is running at all.
@@ -672,13 +689,22 @@ pub(crate) fn queued_rows(
 
 /// Classify one interactive pane's visible screen (pure).
 pub(crate) fn classify_pane(harness: Option<&str>, screen: &str) -> PaneVerdict {
-    if screen.contains(TEACH_AUTO_MODE_DIALOG) {
-        return PaneVerdict::Dismiss(format!(
-            "allowlisted dialog {TEACH_AUTO_MODE_DIALOG:?} is up"
-        ));
-    }
     if let Some(adapter) = crate::harness_tui::harness_tui(harness) {
         let view = adapter.classify(screen);
+        // Dismissal is offered only for Claude's strictly classified
+        // dialog (#3012), never a heading substring: another harness,
+        // a quoted heading, or a near miss is judged as the pane it is.
+        if harness == Some("claude")
+            && view.state == TuiState::BlockingQuestion
+            && view
+                .question
+                .as_ref()
+                .is_some_and(|found| found.text == TEACH_AUTO_MODE_DIALOG)
+        {
+            return PaneVerdict::Dismiss(format!(
+                "allowlisted dialog {TEACH_AUTO_MODE_DIALOG:?} is up"
+            ));
+        }
         return match view.state {
             TuiState::IdleComposer => PaneVerdict::Pass("pane at an input prompt".to_owned()),
             TuiState::Working => {
@@ -1075,16 +1101,13 @@ pub(crate) fn verify_team_from_snapshot<A: ManagedApi + ?Sized>(
                             .map_err(|error| error.to_string())
                     });
                 match dismissed {
-                    Ok((_, text)) if !text.contains(TEACH_AUTO_MODE_DIALOG) => {
-                        checks.push(pane_row(name, &classify_pane(harness, &text)));
+                    Ok((_, text)) => {
+                        checks.push(after_dismiss_row(
+                            name,
+                            evidence,
+                            &classify_pane(harness, &text),
+                        ));
                     }
-                    Ok(_) => checks.push(row(
-                        "pane-at-prompt",
-                        "fail",
-                        Some(name),
-                        format!("{name}: {evidence}; still up after a dismiss attempt"),
-                        Some(format!("clear the dialog in {name} by hand")),
-                    )),
                     Err(error) => checks.push(row(
                         "pane-at-prompt",
                         "fail",
@@ -1356,7 +1379,10 @@ mod tests {
 
     #[test]
     fn pane_behind_teach_dialog_is_dismiss_never_pass() {
-        let screen = format!("...\n{TEACH_AUTO_MODE_DIALOG}\n1. Yes\n2. No\n");
+        // The one drawn form Claude's adapter recognises exactly.
+        let screen = format!(
+            "● earlier\n──────\n{TEACH_AUTO_MODE_DIALOG}\nAuto mode can learn this environment.\n❯ 1. Yes, teach auto mode\n  2. Not now\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
+        );
         assert!(matches!(
             classify_pane(Some("claude"), &screen),
             PaneVerdict::Dismiss(_)
@@ -1369,8 +1395,46 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Teach auto mode"));
+        // No substring dismissal (#3012): the same screen is not
+        // Claude's to dismiss on another or unknown harness, a near
+        // miss with no cursor or footer is not offered, and a heading
+        // quoted above an idle or working composer passes as that pane.
+        for harness in [Some("codex"), Some("muse"), None] {
+            assert!(
+                !matches!(classify_pane(harness, &screen), PaneVerdict::Dismiss(_)),
+                "{harness:?}"
+            );
+        }
+        let near_miss = format!("...\n{TEACH_AUTO_MODE_DIALOG}\n1. Yes\n2. No\n");
+        assert!(!matches!(
+            classify_pane(Some("claude"), &near_miss),
+            PaneVerdict::Dismiss(_)
+        ));
+        let idle = format!("{TEACH_AUTO_MODE_DIALOG}\n──────\n❯\n──────\n  ? for shortcuts\n");
+        let working = format!("{TEACH_AUTO_MODE_DIALOG}\n──────\n❯\n──────\n  esc to interrupt\n");
+        for quoted in [&idle, &working] {
+            assert!(
+                matches!(classify_pane(Some("claude"), quoted), PaneVerdict::Pass(_)),
+                "{quoted}"
+            );
+            // And after a dismissal that quoted heading is not still up.
+            assert_eq!(
+                after_dismiss_row(
+                    "lane-a",
+                    "allowlisted dialog is up",
+                    &classify_pane(Some("claude"), quoted),
+                )["status"],
+                "pass"
+            );
+        }
+        let still = after_dismiss_row(
+            "lane-a",
+            "allowlisted dialog is up",
+            &classify_pane(Some("claude"), &screen),
+        );
+        assert_eq!(still["status"], "fail");
+        assert!(still["evidence"].as_str().unwrap().contains("still up"));
     }
-
     #[test]
     fn stranded_notices_row_fails_while_a_notice_is_filed() {
         // #2028: a .stranded-notices file is a raise until re-sent.

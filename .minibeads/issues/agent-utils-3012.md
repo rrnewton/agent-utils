@@ -43,12 +43,18 @@ That design, plus a live capture, is the remaining work.
 # Design
 
 The dialog is recognised strictly in the Claude TUI adapter, both
-editions: its exact heading last on the screen, options numbered `1..n`
-with exactly one cursor and exactly one `Not now`, no composer cursor
-below the heading, and below the last option only blank rows, rules or
-footer hints. A quoted dialog above a composer, a renamed or doubled
-dismissal, a missing cursor, or another form underneath stays
-unrecognised and is only reported.
+editions, bounded to one drawn form: the box under the screen's last
+solid rule, its exact heading the box's first row, a selection footer
+its last, options numbered `1..n` with exactly one cursor and exactly
+one `Not now`, no rule, second question, tab, cursor or transcript
+marker on any non-option row, and only blanks below the last option. A
+heading quoted in the transcript sits above that rule and never titles
+a different live form; a heading in the final box that fails a check is
+unanswerable, never handed to the generic recogniser. Team verify
+offers dismissal only for that Claude-classified dialog (never a
+heading substring on any harness) and judges the post-dismiss re-read
+by classification, so a quoted heading above an idle or working
+composer passes.
 
 Verify answers by pinned question and label, never by a number carried
 across screens: `tui_prompts::answer_label` matches the exact question

@@ -101,6 +101,42 @@ fn teach_auto_mode_dialog_is_dismissed_by_label_not_number() {
             "{broken}"
         );
     }
+    // One drawn form or no key (#3012): a heading quoted above the
+    // rule of a different live form, a second question, a rule or tab
+    // inside the box, a heading that does not head it, no rule, and no
+    // selection footer. None carries a menu word, so the generic form
+    // would read several as the dialog if it were handed them.
+    let footer = "Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+    let options = "❯ 1. Yes, teach auto mode\n  2. Not now\n";
+    for merged in [
+        format!("{TEACH_AUTO_MODE_DIALOG}\n──────\nWhich scope should I use?\n{options}{footer}"),
+        format!("──────\n{TEACH_AUTO_MODE_DIALOG}\nWhich scope should I use?\n{options}{footer}"),
+        format!("──────\n{TEACH_AUTO_MODE_DIALOG}\n╌╌╌╌╌╌\n{options}{footer}"),
+        format!("──────\n{TEACH_AUTO_MODE_DIALOG}\n☐ Scope  ☐ Mode\n{options}{footer}"),
+        format!("──────\nScope\n{TEACH_AUTO_MODE_DIALOG}\n{options}{footer}"),
+        format!("{TEACH_AUTO_MODE_DIALOG}\n{options}{footer}"),
+        format!("──────\n{TEACH_AUTO_MODE_DIALOG}\n{options}"),
+        format!("──────\n{TEACH_AUTO_MODE_DIALOG}\n● earlier output\n{options}{footer}"),
+    ] {
+        assert_ne!(
+            adapter.classify(&merged).question.map(|found| found.text),
+            Some(TEACH_AUTO_MODE_DIALOG.to_owned()),
+            "{merged}"
+        );
+        let terminal = Terminal::new(&merged);
+        assert!(agentctl::tui_prompts::answer_label(
+            &terminal,
+            "pane",
+            adapter,
+            TEACH_AUTO_MODE_DIALOG,
+            TEACH_AUTO_MODE_DISMISSAL,
+            &|_| Ok(()),
+            &Runtime::default(),
+        )
+        .is_err());
+        assert!(terminal.keys.borrow().is_empty(), "no key: {merged}");
+        assert!(terminal.text.borrow().is_empty(), "{merged}");
+    }
     // A pane that changed to another question carrying the same label is
     // refused with no key sent.
     let changed = Terminal::new(

@@ -2046,6 +2046,25 @@ def test_teach_auto_mode_dialog_is_a_strict_question() -> None:
         screen + "──────\n❯\n──────\n",
     ):
         assert adapter.classify(broken).state != State.QUESTION
+    # One drawn form (#3012), as Rust: a heading quoted above the rule
+    # of a different live form, a second question, a rule or tab inside
+    # the box, a heading that does not head it, no rule, and no
+    # selection footer. None carries a menu word, so the generic form
+    # would read several as the dialog if it were handed them.
+    footer = "Enter to select · ↑/↓ to navigate · Esc to cancel\n"
+    options = "❯ 1. Yes, teach auto mode\n  2. Not now\n"
+    for merged in (
+        f"{TEACH_AUTO_MODE_DIALOG}\n──────\nWhich scope should I use?\n{options}{footer}",
+        f"──────\n{TEACH_AUTO_MODE_DIALOG}\nWhich scope should I use?\n{options}{footer}",
+        f"──────\n{TEACH_AUTO_MODE_DIALOG}\n╌╌╌╌╌╌\n{options}{footer}",
+        f"──────\n{TEACH_AUTO_MODE_DIALOG}\n☐ Scope  ☐ Mode\n{options}{footer}",
+        f"──────\nScope\n{TEACH_AUTO_MODE_DIALOG}\n{options}{footer}",
+        f"{TEACH_AUTO_MODE_DIALOG}\n{options}{footer}",
+        f"──────\n{TEACH_AUTO_MODE_DIALOG}\n{options}",
+        f"──────\n{TEACH_AUTO_MODE_DIALOG}\n● earlier output\n{options}{footer}",
+    ):
+        question = adapter.classify(merged).question
+        assert question is None or question.text != TEACH_AUTO_MODE_DIALOG, merged
 
 
 def test_dangerous_permission_answer_requires_confirm_dangerous() -> None:

@@ -4,26 +4,78 @@ use super::{
     TEACH_AUTO_MODE_DIALOG, TEACH_AUTO_MODE_DISMISSAL,
 };
 
-/// The post-restore auto-mode dialog (#3012), when it is the live bottom
-/// of the screen: its exact heading last, numbered options `1..n` with
-/// exactly one cursor and exactly one `Not now`, no composer cursor
-/// below the heading, and below the last option only blank rows, rules
-/// or footer hints. The generic form below cannot take it (its body may
-/// name permissions, which reads as a menu), and anything less certain
-/// -- a quoted dialog above a composer, a renamed dismissal, another
-/// form underneath -- stays unrecognised and is only reported.
-fn teach_auto_mode(rows: &[&str]) -> Option<Question> {
-    let heading = rows
+/// Whether a non-option row is a rule or another form's marker, so the
+/// box holds more than the one dialog it claims to.
+fn second_marker(row: &str) -> bool {
+    let trimmed = row.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = row.to_lowercase();
+    (trimmed.chars().count() >= 3
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '─' | '━' | '═' | '╌' | '┄' | '┈' | '-' | '—' | '_')))
+        || trimmed.ends_with('?')
+        || row.contains(['❯', '☐', '☑', '✔', '●', '⎿'])
+        || [
+            "do you want to proceed",
+            "requires confirmation",
+            "enter to select",
+            "enter to confirm",
+            "esc to cancel",
+            "esc to interrupt",
+            "to navigate",
+            "tab to amend",
+        ]
         .iter()
-        .rposition(|row| row.trim() == TEACH_AUTO_MODE_DIALOG)?;
-    let form = &rows[heading + 1..];
-    if form.len() > 20 {
+        .any(|marker| lower.contains(marker))
+}
+
+/// The post-restore auto-mode dialog (#3012), bounded to one drawn form:
+/// the box under the screen's last solid rule, its exact heading the
+/// box's first row, a selection footer as its last, numbered options
+/// `1..n` with exactly one cursor and exactly one `Not now`, no rule,
+/// second question, tab, cursor or transcript marker on any non-option
+/// row, and only blanks below the last option. A heading quoted in the
+/// transcript sits above that rule, so it can never supply the title
+/// for a different live form below it; the generic form cannot take the
+/// dialog either (its body may name permissions, which reads as a
+/// menu). `None` is no heading in the final box; a heading there that
+/// fails any check is `Some(None)`, reported unanswerable rather than
+/// handed to a looser recogniser that would still read it as the title.
+fn teach_auto_mode(rows: &[&str]) -> Option<Option<Question>> {
+    let end = rows.iter().rposition(|row| !row.trim().is_empty())? + 1;
+    let rows = &rows[..end];
+    let rule = rows.iter().rposition(|row| rule_row(row));
+    let form = &rows[rule.map_or(0, |index| index + 1)..];
+    if !form.iter().any(|row| row.trim() == TEACH_AUTO_MODE_DIALOG) {
         return None;
     }
+    Some(teach_auto_mode_form(form, rule.is_some()))
+}
+
+fn teach_auto_mode_form(form: &[&str], ruled: bool) -> Option<Question> {
+    if !ruled || form.len() > 21 {
+        return None;
+    }
+    let heading = form.iter().position(|row| !row.trim().is_empty())?;
+    if form[heading].trim() != TEACH_AUTO_MODE_DIALOG {
+        return None;
+    }
+    let footer = form.last()?.to_lowercase();
+    if !(footer.contains("enter to select") || footer.contains("enter to confirm"))
+        || !footer.contains("esc to cancel")
+    {
+        return None;
+    }
+    // Between heading and footer: options and their plain body or
+    // description rows, nothing that starts or marks another form.
+    let interior = &form[heading + 1..form.len() - 1];
     let mut options = Vec::new();
     let mut selected = None;
     let mut last_option = None;
-    for (index, row) in form.iter().enumerate() {
+    for (index, row) in interior.iter().enumerate() {
         match option_row(row, '❯') {
             Some((option, is_selected)) => {
                 if is_selected {
@@ -35,7 +87,7 @@ fn teach_auto_mode(rows: &[&str]) -> Option<Question> {
                 options.push(option);
                 last_option = Some(index);
             }
-            None if row.contains('❯') => return None,
+            None if second_marker(row) => return None,
             None => {}
         }
     }
@@ -51,14 +103,9 @@ fn teach_auto_mode(rows: &[&str]) -> Option<Question> {
             .filter(|option| option.text == TEACH_AUTO_MODE_DISMISSAL)
             .count()
             != 1
-        || form[last_option + 1..].iter().any(|row| {
-            let lower = row.to_lowercase();
-            !(row.trim().is_empty()
-                || rule_row(row)
-                || lower.contains("esc to")
-                || lower.contains("enter to")
-                || lower.contains("to navigate"))
-        })
+        || interior[last_option + 1..]
+            .iter()
+            .any(|row| !row.trim().is_empty())
     {
         return None;
     }
@@ -82,8 +129,12 @@ impl HarnessTui for ClaudeTui {
     }
     fn classify(&self, screen: &str) -> View {
         let clean = plain(screen);
-        if let Some(question) = teach_auto_mode(&clean.lines().collect::<Vec<_>>()) {
-            return View::question(question);
+        match teach_auto_mode(&clean.lines().collect::<Vec<_>>()) {
+            Some(Some(question)) => return View::question(question),
+            // The heading heads the final box but the form is not the
+            // dialog exactly: unanswerable, never a generic question.
+            Some(None) => return View::state(State::MenuOrPicker),
+            None => {}
         }
         // A Claude hook confirmation (`Hook PreToolUse:Bash requires
         // confirmation … Do you want to proceed? 1. Yes 2. No`) is an

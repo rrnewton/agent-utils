@@ -16,29 +16,79 @@ from . import (
 )
 
 
-def _teach_auto_mode(rows: list[str]) -> Question | None:
-    """The post-restore auto-mode dialog (#3012), when it is the live
-    bottom of the screen: its exact heading last, numbered options
-    ``1..n`` with exactly one cursor and exactly one ``Not now``, no
-    composer cursor below the heading, and below the last option only
-    blank rows, rules or footer hints. The generic form cannot take it
-    (its body may name permissions, which reads as a menu), and
-    anything less certain -- a quoted dialog above a composer, a
-    renamed dismissal, another form underneath -- stays unrecognised
-    and is only reported."""
-    heading = max(
-        (i for i, row in enumerate(rows) if row.strip() == TEACH_AUTO_MODE_DIALOG),
+def _second_marker(row: str) -> bool:
+    """Whether a non-option row is a rule or another form's marker, so
+    the box holds more than the one dialog it claims to."""
+    trimmed = row.strip()
+    if not trimmed:
+        return False
+    lower = row.lower()
+    return bool(
+        (len(trimmed) >= 3 and set(trimmed) <= set("─━═╌┄┈-—_"))
+        or trimmed.endswith("?")
+        or any(marker in row for marker in "❯☐☑✔●⎿")
+        or any(
+            marker in lower
+            for marker in (
+                "do you want to proceed",
+                "requires confirmation",
+                "enter to select",
+                "enter to confirm",
+                "esc to cancel",
+                "esc to interrupt",
+                "to navigate",
+                "tab to amend",
+            )
+        )
+    )
+
+
+def _teach_auto_mode(rows: list[str]) -> tuple[bool, Question | None]:
+    """The post-restore auto-mode dialog (#3012), bounded to one drawn
+    form: the box under the screen's last solid rule, its exact heading
+    the box's first row, a selection footer as its last, numbered
+    options ``1..n`` with exactly one cursor and exactly one ``Not
+    now``, no rule, second question, tab, cursor or transcript marker
+    on any non-option row, and only blanks below the last option. A
+    heading quoted in the transcript sits above that rule, so it can
+    never supply the title for a different live form below it; the
+    generic form cannot take the dialog either (its body may name
+    permissions, which reads as a menu). ``(False, None)`` is no
+    heading in the final box; a heading there that fails any check is
+    ``(True, None)``, reported unanswerable rather than handed to a
+    looser recogniser that would still read it as the title."""
+    while rows and not rows[-1].strip():
+        rows = rows[:-1]
+    rule = max(
+        (i for i, row in enumerate(rows)
+         if len(row.strip()) >= 3 and set(row.strip()) <= set("─━═")),
         default=None,
     )
-    if heading is None:
+    form = rows[rule + 1:] if rule is not None else rows
+    if not any(row.strip() == TEACH_AUTO_MODE_DIALOG for row in form):
+        return False, None
+    return True, _teach_auto_mode_form(form, rule is not None)
+
+
+def _teach_auto_mode_form(form: list[str], ruled: bool) -> Question | None:
+    if not ruled or len(form) > 21:
         return None
-    form = rows[heading + 1:]
-    if len(form) > 20:
+    heading = next((i for i, row in enumerate(form) if row.strip()), None)
+    if heading is None or form[heading].strip() != TEACH_AUTO_MODE_DIALOG:
         return None
+    footer = form[-1].lower()
+    if not (
+        ("enter to select" in footer or "enter to confirm" in footer)
+        and "esc to cancel" in footer
+    ):
+        return None
+    # Between heading and footer: options and their plain body or
+    # description rows, nothing that starts or marks another form.
+    interior = form[heading + 1:-1]
     options: list[Option] = []
     selected = None
     last_option = None
-    for index, row in enumerate(form):
+    for index, row in enumerate(interior):
         match = re.match(r"^\s*(❯\s*)?(\d+)\.\s+(.+)$", row)
         if match:
             if match[1]:
@@ -47,7 +97,7 @@ def _teach_auto_mode(rows: list[str]) -> Question | None:
                 selected = int(match[2])
             options.append(Option(int(match[2]), match[3].strip()))
             last_option = index
-        elif "❯" in row:
+        elif _second_marker(row):
             return None
     if last_option is None or len(options) < 2 or selected is None:
         return None
@@ -55,16 +105,8 @@ def _teach_auto_mode(rows: list[str]) -> Question | None:
         return None
     if sum(option.text == TEACH_AUTO_MODE_DISMISSAL for option in options) != 1:
         return None
-    for row in form[last_option + 1:]:
-        lower = row.lower()
-        if not (
-            not row.strip()
-            or (len(row.strip()) >= 3 and set(row.strip()) <= set("─━═"))
-            or "esc to" in lower
-            or "enter to" in lower
-            or "to navigate" in lower
-        ):
-            return None
+    if any(row.strip() for row in interior[last_option + 1:]):
+        return None
     return Question(TEACH_AUTO_MODE_DIALOG, tuple(options), selected, total=1)
 
 
@@ -82,9 +124,13 @@ class ClaudeTui:
 
         clean = plain(screen)
         rows = clean.splitlines()
-        dialog = _teach_auto_mode(rows)
+        headed, dialog = _teach_auto_mode(rows)
         if dialog is not None:
             return View(State.QUESTION, dialog)
+        if headed:
+            # The heading heads the final box but the form is not the
+            # dialog exactly: unanswerable, never a generic question.
+            return View(State.MENU)
         # A Claude hook confirmation (``Hook PreToolUse:Bash requires
         # confirmation … Do you want to proceed? 1. Yes 2. No``) is an
         # owner-only decision (#1784): recognize it as a blocking question
