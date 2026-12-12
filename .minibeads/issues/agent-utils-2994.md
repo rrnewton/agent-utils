@@ -113,11 +113,18 @@ false-positive report; it says never to bypass the guard, and never
 echoes the command or a path from it.
 
 The subset is bounded rather than a Bash parser. Quoting is recorded
-per character, so an assignment's name and `=` and a device separator
-are grammar only unquoted; a heredoc delimiter is literal after quote
-removal (`<<$(echo D)` ends at that line and runs no substitution); a
+per character, so an assignment's name and `=` are grammar only
+unquoted, and so is a `|` device alternative (`'a|'/dev/null` is one
+literal argument) -- but a tool's own separators (`=`, a `,`/`:`/`;`
+list, `+`, a curl `@`, a `{`/`(`/`[` in an option) survive quote
+removal into the same argv, so `dd of\=/dev/null` and
+`curl --output'='/dev/null` refuse while fully quoted discussion
+passes; a heredoc delimiter is literal after quote
+removal (`<<$(echo D)` ends at that line and runs no substitution, and
+an ANSI-C `<<$'D\tE'` ends at the decoded line); a
 line continuation inside an operator is removed (`<\<newline>(` is a
-process substitution); digits are a descriptor only with the
+process substitution, and one inside or around a `{fd}` prefix leaves
+its redirection); digits are a descriptor only with the
 redirection attached, the `time` keyword takes one `[-p] [--]`, and a
 wrapper's arguments are argv, not grammar. Where exactness needs
 state the hook is not given, the exotic reading fails closed instead
@@ -143,9 +150,15 @@ does not know), a filler inside a command substitution on a pipe,
 symlinks (file paths are normalised lexically, never resolved),
 dynamically built words, a heredoc inside a command substitution,
 tools other than Bash/Read/Write/Edit,
-and byte-count filler such as `| head -c 0`. A compound's own stdin
+and byte-count filler such as `| head -c 0`. In the other direction,
+a compound's own stdin
 redirection after its close is not tracked, so `cmd | (head -0) <file`
-still refuses.
+still refuses, and a device path in a `case` extglob pattern refuses
+too, multiline included: with extglob on, `case x in a) :;;` then
+`!(b|/dev/null)) cat;; esac` only matches text, but the word scan
+refuses its unquoted alternative before any `case` context could
+excuse it. That is the named cost of scanning words where they sit,
+not a claim the pattern runs anything.
 
 The Python edition parses and reports the key and refuses to launch
 or relaunch it, like `coordinator_lean`, a legacy record with no

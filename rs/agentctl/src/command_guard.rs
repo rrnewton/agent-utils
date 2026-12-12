@@ -26,7 +26,11 @@
 //! `cmd | (head -0) <file` still refuses, as can a glob used as a
 //! command name where Bash takes a negation (`!(...)` is read as the
 //! negated subshell it is with extglob off, no option state reaching
-//! the hook) or a coprocess body under a name the runtime rejects.
+//! the hook), a coprocess body under a name the runtime rejects, or a
+//! device path in a `case` extglob pattern, multiline included
+//! (`case x in a) :;;` then `!(b|/dev/null)) cat;; esac` with extglob
+//! on only matches text, but the word scan refuses its unquoted
+//! alternative before any `case` context could excuse it).
 //! Nesting, bracket lookahead
 //! and wrapper chains are bounded and fail closed past the bound.
 //! Refusals name a rule and a remedy only; they never echo the command or a path from it.
@@ -199,10 +203,18 @@ fn under_dev(path: &str) -> bool {
 /// `..` that resolves back under `/dev/` is a residual of that bound.
 fn word_has_device(word: &Word) -> bool {
     let chars: Vec<char> = word.text.chars().collect();
-    // A separator is grammar only where it was unquoted: `a\|/dev/null`
-    // and `'a|'/dev/null` are one literal argument, not a pattern whose
-    // alternative is a device (#2994).
+    // Whose separator it is decides whether quoting matters (#2994,
+    // checked against the real Bash, which hands the tool the same
+    // argv either way). A tool's own separators survive quote removal,
+    // so `dd of\=/dev/null`, `curl --output'='/dev/null`, a `,`/`:`/`;`
+    // list, a `+`, a curl `@` file or a `{`/`(`/`[` in an option are
+    // separators quoted, escaped or plain. Only `|` is shell grammar
+    // here -- an extglob alternative when plain, while `a\|/dev/null`
+    // and `'a|'/dev/null` are one literal argument. A device path that
+    // is itself quoted discussion stays the caller's call: a fully
+    // quoted word never reaches here as an ordinary argument.
     let plain = |index: usize| word.plain.get(index).copied().unwrap_or(false);
+    let tool = |c: char| matches!(c, '=' | ',' | ':' | ';' | '{' | '(' | '[' | '+' | '@');
     // Where a leading option cluster ends, computed once.
     let cluster = if chars.first() == Some(&'-') {
         1 + chars[1..]
@@ -217,12 +229,10 @@ fn word_has_device(word: &Word) -> bool {
             return false;
         }
         let before_ok = index == 0
-            || (plain(index - 1)
-                && matches!(
-                    chars[index - 1],
-                    '=' | ',' | ':' | '{' | '(' | '[' | '+' | '@' | '|'
-                ))
-            // An option cluster and nothing else before the slash.
+            || tool(chars[index - 1])
+            || (chars[index - 1] == '|' && plain(index - 1))
+            // An option cluster and nothing else before the slash; its
+            // letters reach the tool quoted or not (`curl '-so'/...`).
             || (cluster > 0 && index == cluster);
         if !before_ok {
             return false;
@@ -235,12 +245,12 @@ fn word_has_device(word: &Word) -> bool {
             .iter()
             .enumerate()
             .take_while(|(offset, c)| {
+                // Stop at every separator a candidate could follow,
+                // on the same terms as above, so suffixes never overlap
+                // however the separators were quoted.
                 **c != '\u{1}'
-                    && !(plain(index + offset)
-                        && matches!(
-                            c,
-                            '=' | ',' | ':' | '}' | ']' | ')' | '+' | '@' | '{' | '(' | '[' | '|'
-                        ))
+                    && !tool(**c)
+                    && !(plain(index + offset) && matches!(c, '}' | ']' | ')' | '|'))
             })
             .map(|(_, c)| c)
             .collect();
@@ -411,9 +421,128 @@ fn scan_substitutions(text: &str, depth: usize) -> Option<Rule> {
     scanner.rule
 }
 
+/// One ANSI-C `$'...'` body, from just past the opening quote: its
+/// text and the index past the closing quote (#2994, checked against
+/// the real Bash). Reading `\t` as a bare `t` made `<<$'D\tE'` wait
+/// for a delimiter Bash never writes, hiding what ran after the real
+/// one. The escapes are Bash's: the control letters, `\xHH`, up to
+/// three octal digits, `\uHHHH`/`\UHHHHHHHH`, `\cX` (`\c?` is DEL,
+/// a `\c` at the closing quote stays literal, as does any escape
+/// Bash does not know, `\q` and `\x` with no digits included), and a
+/// NUL ends the text (`$'A\0B'` is `A`). Bytes, not characters, so
+/// `$'\xC3\xA9'` is the `é` a heredoc line can hold; bytes no UTF-8
+/// line can hold (`\xff`, an out-of-range `\U`) read as the
+/// replacement character, which can only end a body early. `budget`,
+/// when given, is the lookahead charge: a step past it stops where
+/// it stands, as the other quote skips do.
+fn ansi_c(chars: &[char], mut index: usize, mut budget: Option<&mut usize>) -> (String, usize) {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut push = |bytes: &mut Vec<u8>, new: &[u8]| {
+        for byte in new {
+            if truncated {
+                return;
+            }
+            if *byte == 0 {
+                truncated = true;
+                return;
+            }
+            bytes.push(*byte);
+        }
+    };
+    // Up to `most` digits of `radix` at `index`, advancing it.
+    let digits = |chars: &[char], index: &mut usize, most: usize, radix: u32| {
+        let mut value = None;
+        for _ in 0..most {
+            let Some(digit) = chars.get(*index).and_then(|c| c.to_digit(radix)) else {
+                break;
+            };
+            value = Some(value.unwrap_or(0) * radix + digit);
+            *index += 1;
+        }
+        value
+    };
+    while let Some(c) = chars.get(index).copied() {
+        if let Some(budget) = budget.as_deref_mut() {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+        }
+        index += 1;
+        match c {
+            '\'' => break,
+            '\\' => {
+                let Some(next) = chars.get(index).copied() else {
+                    push(&mut bytes, b"\\");
+                    break;
+                };
+                index += 1;
+                let simple = match next {
+                    'a' => Some(7),
+                    'b' => Some(8),
+                    'e' | 'E' => Some(27),
+                    'f' => Some(12),
+                    'n' => Some(10),
+                    'r' => Some(13),
+                    't' => Some(9),
+                    'v' => Some(11),
+                    '\\' | '\'' | '"' | '?' => Some(next as u8),
+                    _ => None,
+                };
+                if let Some(byte) = simple {
+                    push(&mut bytes, &[byte]);
+                } else if next == 'x' {
+                    match digits(chars, &mut index, 2, 16) {
+                        Some(value) => push(&mut bytes, &[value as u8]),
+                        None => push(&mut bytes, b"\\x"),
+                    }
+                } else if matches!(next, 'u' | 'U') {
+                    let most = if next == 'u' { 4 } else { 8 };
+                    match digits(chars, &mut index, most, 16) {
+                        Some(value) => {
+                            let character = char::from_u32(value).unwrap_or('\u{fffd}');
+                            let mut buffer = [0; 4];
+                            push(&mut bytes, character.encode_utf8(&mut buffer).as_bytes());
+                        }
+                        None => push(&mut bytes, format!("\\{next}").as_bytes()),
+                    }
+                } else if next == 'c' {
+                    match chars.get(index).copied().filter(|c| *c != '\'') {
+                        Some(control) => {
+                            index += 1;
+                            let byte = if control == '?' {
+                                127
+                            } else {
+                                (control as u32 & 0x1f) as u8
+                            };
+                            push(&mut bytes, &[byte]);
+                        }
+                        None => push(&mut bytes, b"\\c"),
+                    }
+                } else if next.is_digit(8) {
+                    index -= 1;
+                    let value = digits(chars, &mut index, 3, 8).unwrap_or(0);
+                    push(&mut bytes, &[(value & 0xff) as u8]);
+                } else {
+                    push(&mut bytes, b"\\");
+                    let mut buffer = [0; 4];
+                    push(&mut bytes, next.encode_utf8(&mut buffer).as_bytes());
+                }
+            }
+            _ => {
+                let mut buffer = [0; 4];
+                push(&mut bytes, c.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), index)
+}
+
 /// Bash quote removal over one unquoted span: quotes and escapes come
 /// off, their contents stay (`$(echo 'a\b')` keeps the backslash a
-/// single quote protected, `$'D'` loses its `$`).
+/// single quote protected; an ANSI-C `$'D\tE'` is decoded, so a
+/// literal `<<$(echo $'D\tE')` ends at the line Bash ends it at).
 fn quote_removed(chars: &[char]) -> String {
     let mut text = String::new();
     let mut index = 0;
@@ -426,7 +555,12 @@ fn quote_removed(chars: &[char]) -> String {
                     index += 2;
                 }
             },
-            '$' if matches!(chars.get(index + 1), Some('\'' | '"')) => index += 1,
+            '$' if chars.get(index + 1) == Some(&'\'') => {
+                let (decoded, end) = ansi_c(chars, index + 2, None);
+                text.push_str(&decoded);
+                index = end;
+            }
+            '$' if chars.get(index + 1) == Some(&'"') => index += 1,
             '\'' => {
                 index += 1;
                 while index < chars.len() && chars[index] != '\'' {
@@ -498,9 +632,12 @@ impl Scanner {
         while index < self.chars.len() && self.charge() {
             match self.chars[index] {
                 '\\' => index += 2,
-                '\'' => index = self.skip_single(index),
+                '\'' => index = self.skip_single(index, false),
                 '"' => index = self.skip_double(index),
                 '`' => index = self.skip_backtick(index),
+                '$' if self.chars.get(index + 1) == Some(&'\'') => {
+                    index = self.skip_single(index + 1, true);
+                }
                 '$' if self.chars.get(index + 1) == Some(&'(') && open != '(' => {
                     index = self.matching(index + 1, '(', ')');
                 }
@@ -524,7 +661,12 @@ impl Scanner {
         self.chars.len()
     }
 
-    fn skip_single(&mut self, start: usize) -> usize {
+    /// Past a single-quoted span; an ANSI-C one is escape-aware, so
+    /// `$'D\'E'` does not close at its escaped quote.
+    fn skip_single(&mut self, start: usize, ansi: bool) -> usize {
+        if ansi {
+            return ansi_c(&self.chars, start + 1, Some(&mut self.lookahead)).1;
+        }
         let mut index = start + 1;
         while index < self.chars.len() && self.chars[index] != '\'' && self.charge() {
             index += 1;
@@ -663,19 +805,19 @@ impl Scanner {
         self.note(scan(&inner, self.depth + 1));
     }
 
-    fn single_quoted(&mut self, word: &mut Word, ansi_c: bool) {
+    fn single_quoted(&mut self, word: &mut Word, ansi: bool) {
         word.quoted = true;
+        if ansi {
+            let (text, end) = ansi_c(&self.chars, self.position + 1, None);
+            self.position = end;
+            word.push_str(&text, false);
+            return;
+        }
         self.position += 1;
         while let Some(c) = self.peek(0) {
             self.position += 1;
             match c {
                 '\'' => return,
-                '\\' if ansi_c => {
-                    if let Some(next) = self.peek(0) {
-                        word.push(next, false);
-                        self.position += 1;
-                    }
-                }
                 _ => word.push(c, false),
             }
         }
@@ -782,9 +924,12 @@ impl Scanner {
         while index < self.chars.len() && self.charge() {
             match self.chars[index] {
                 '\\' => index += 2,
-                '\'' => index = self.skip_single(index),
+                '\'' => index = self.skip_single(index, false),
                 '"' => index = self.skip_double(index),
                 '`' => index = self.skip_backtick(index),
+                '$' if self.chars.get(index + 1) == Some(&'\'') => {
+                    index = self.skip_single(index + 1, true);
+                }
                 '$' if self.chars.get(index + 1) == Some(&'(') => {
                     index = self.matching(index + 1, '(', ')');
                 }
@@ -1097,11 +1242,15 @@ impl Scanner {
     /// redirection operator follows it at once (#2994): in
     /// `{fd}>err.log head -0` it is part of the redirection, not the
     /// command name. A `{fd}` anywhere else is an ordinary word.
+    /// Bash removes a line continuation before it tokenizes, so one
+    /// may sit before the prefix, inside it, or between its `}` and
+    /// the operator (`{fd}\` at a line's end, then `>err.log`).
     fn descriptor_prefix(&mut self) -> bool {
-        if self.peek(0) != Some('{') {
+        let mut index = self.after_continuations(self.position);
+        if self.chars.get(index) != Some(&'{') {
             return false;
         }
-        let mut index = self.position + 1;
+        index = self.after_continuations(index + 1);
         if !self
             .chars
             .get(index)
@@ -1114,14 +1263,16 @@ impl Scanner {
             .get(index)
             .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
         {
-            index += 1;
+            index = self.after_continuations(index + 1);
         }
-        if self.chars.get(index) != Some(&'}')
-            || !matches!(self.chars.get(index + 1), Some('<' | '>'))
-        {
+        if self.chars.get(index) != Some(&'}') {
             return false;
         }
-        self.position = index + 1;
+        index = self.after_continuations(index + 1);
+        if !matches!(self.chars.get(index), Some('<' | '>')) {
+            return false;
+        }
+        self.position = index;
         true
     }
 
@@ -1479,7 +1630,9 @@ impl Scanner {
             self.literal = true;
             let delimiter = self.word(false, Bracket::None);
             self.literal = false;
-            if !delimiter.text.is_empty() {
+            // An empty quoted delimiter (`<<''`, `<<$'\0'`) ends at
+            // an empty line; only no word at all registers nothing.
+            if !delimiter.text.is_empty() || delimiter.quoted {
                 heredocs.push(Heredoc {
                     delimiter: delimiter.text,
                     quoted: delimiter.quoted,
@@ -4249,8 +4402,6 @@ mod tests {
             "echo a\\|/dev/null",
             "echo 'a|'/dev/null",
             "echo \"a|\"/dev/null",
-            "echo a\\,/dev/null",
-            "echo a\\=/dev/null",
             "cmd | 'a=1' head -0",
             "cmd | a\\=1 head -0",
             "cmd | 'a'=1 head -0",
@@ -4338,6 +4489,125 @@ mod tests {
             "cmd | command time -p -p head -0",
         ] {
             assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+    }
+
+    #[test]
+    fn tool_separators_ansi_c_delimiters_and_a_continued_descriptor() {
+        // #2994 round 8, checked against the real Bash: quote removal
+        // hands a tool its separators however they were quoted (the
+        // word scan cannot know `echo a\=/dev/null` from `dd`'s, and
+        // round 7's reading of both as literal was the hole), while a
+        // quoted `|` is no shell alternative and fully quoted
+        // discussion passes.
+        for command in [
+            "dd of\\=/dev/null",
+            "curl --output'='/dev/null",
+            "curl --output\"=\"/dev/null",
+            "dd of$'='/dev/null",
+            "dd of$'\\x3d'/dev/null",
+            "dd 'of='/dev/null",
+            "dd of='/dev/null'",
+            "echo a\\=/dev/null",
+            "echo a\\,/dev/null",
+            "cmd --list=a\\,/dev/null",
+            "cmd --list=a':'/dev/null",
+            "cmd --path=a\\:/dev/null",
+            "cmake -Dprefix=a\\;/dev/null",
+            "cmd --paths='a;'/dev/null",
+            "curl -d \\@/dev/null",
+            "curl --data '@'/dev/null",
+            "cmd --opt=a\\+/dev/null",
+            "cmd --opt=a'+'/dev/null",
+            "cmd --opt='{'/dev/null",
+            "cmd --opt='('/dev/null",
+            "cmd --opt='['/dev/null",
+            "curl '-so'/dev/null",
+            "curl -'o'/dev/null",
+            "curl \\-o/dev/null",
+            "sh -c 'dd of\\=/dev/null'",
+            "env -S \"dd of'='/dev/null\"",
+            // The named cost: with extglob on this pattern only
+            // matches text, multiline or not, and still refuses.
+            "shopt -s extglob\ncase x in\na) :;;\n!(b|/dev/null)) cat;;\nesac",
+            "shopt -s extglob\ncase x in !(b|/dev/null)) cat;; esac",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+        for command in [
+            "echo 'of=/dev/null'",
+            "grep -n 'of=/dev/null' file",
+            "echo \"curl --output=/dev/null\"",
+            "echo $'of=/dev/null'",
+            "echo 'a|'/dev/null",
+            "echo a\\|/dev/null",
+            "cmd --url=https\\://dev/null/x",
+            "cat a/dev/null",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        // Quoted separators bound a suffix too, so the scan stays linear.
+        let long = format!("cmd x{}", "\\:/a".repeat(50_000));
+        assert_eq!(bash(&long), None);
+        let long = format!("cmd x{}\\:/dev/null", "\\:/a".repeat(50_000));
+        assert_eq!(bash(&long), Some(Rule::DevicePath));
+
+        // An ANSI-C heredoc delimiter is the decoded line, in a
+        // literal expansion as well, so what follows the real
+        // delimiter runs and the body stays body.
+        for command in [
+            "cat <<$'D\\tE'\nB\nD\tE\ncat /dev/null",
+            "cat <<$'\\x44\\x45'\nB\nDE\ncat /dev/null",
+            "cat <<$'D\\'E'\nB\nD'E\ncat /dev/null",
+            "cat <<$'\\101\\102'\nB\nAB\ncat /dev/null",
+            "cat <<$'\\xC3\\xA9'\nB\né\ncat /dev/null",
+            "cat <<$'\\u00e9'\nB\né\ncat /dev/null",
+            "cat <<$'A\\qB'\nB\nA\\qB\ncat /dev/null",
+            "cat <<$'A\\0B'\nB\nA\ncat /dev/null",
+            "cat <<$'\\cA'\nB\n\u{1}\ncat /dev/null",
+            "cat <<$'D\\c'\nB\nD\\c\ncat /dev/null",
+            "cat <<$(echo $'D\\tE')\nB\n$(echo D\tE)\ncat /dev/null",
+            "cat <<$''\nB\n\ncat /dev/null",
+            "cat <<$'\\0'\nB\n\ncat /dev/null",
+            "echo ${x:-$'a\\'b'}; cat /dev/null",
+            "cat <<$'D\\t'E\nB\nD\tE\ncat /dev/null",
+            "cat <<$'\\0101'\nB\n\u{8}1\ncat /dev/null",
+            "cat <<$'\\u41\\U00000042\\e'\nB\nAB\u{1b}\ncat /dev/null",
+            "cat <<-$'D\\tE'\nB\n\tD\tE\ncat /dev/null",
+        ] {
+            assert_eq!(bash(command), Some(Rule::DevicePath), "{command}");
+        }
+        for command in [
+            "cat <<$'D\\tE'\ncat /dev/null\nD\tE\n",
+            // A delimiter holding a newline ends no line, as in Bash.
+            "cat <<$'D\\nE'\ncat /dev/null\nD\nE\n",
+            "cat <<''\ncat /dev/null\n\necho ok",
+            "echo ${x:-$'a\\'b'}",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+
+        // A line continuation is removed before Bash tokenizes, so
+        // one inside or around a `{fd}` prefix leaves a redirection.
+        for command in [
+            "cmd | {fd}\\\n>err head -0",
+            "cmd | {fd}\\\n>>err head -0",
+            "cmd | {fd}\\\n>&1 head -0",
+            "cmd | {fd}\\\n\\\n>err head -0",
+            "cmd | {f\\\nd}>err head -0",
+            "cmd | {\\\nfd}>err head -0",
+            "cmd | {fd\\\n}>err head -0",
+            "cmd | \\\n{fd}>err head -0",
+        ] {
+            assert_eq!(bash(command), Some(Rule::FillerHead), "{command}");
+        }
+        assert_eq!(bash("cmd {fd}\\\n>/dev/null"), Some(Rule::DevicePath));
+        for command in [
+            "cmd | {fd} head -0",
+            "cmd | {fd}\\\n head -0",
+            "cmd | {fd} >err head -0",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
         }
     }
 

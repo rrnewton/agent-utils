@@ -4334,7 +4334,10 @@ This is an accident guard, not a security boundary: variables and
 expansions, `eval`, scripts and other interpreters, a fully quoted or
 relative (`dev/null` after a `cd`, `./dev/null`) device path, another
 wrapper (`ssh`, `su`, `flock -c`, `watch`, a container tool), and
-symlinks can pass. `agentctl status
+symlinks can pass; in the other direction a device path in a `case`
+extglob pattern refuses, multiline included (`case x in a) :;;` then
+`!(b|/dev/null)) cat;; esac` only matches text with extglob on, but
+the word scan refuses its unquoted alternative). `agentctl status
 NAME` shows `command_guard` for a guarded agent. The harness support
 matrix records what a Muse plugin route would cost and what Codex lacks.
 

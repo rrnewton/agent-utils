@@ -1283,7 +1283,9 @@ shell-aware for quotes, comments, escapes, heredocs, substitutions,
 arithmetic and a nested `bash`/`sh -c` behind shell grammar and the
 common wrappers; variables, `eval`, scripts, a relative device path,
 another wrapper, symlinks and the rest of the module's named residuals
-make it an accident guard, not a security boundary. A guard-only launch
+make it an accident guard, not a security boundary (and a device path
+in a `case` extglob pattern, a multiline `!(b|/dev/null))` included,
+refuses although it only matches text). A guard-only launch
 renders `REGISTRY/command-guard-settings/NAME.json`; with
 `coordinator_lean` both hooks share the lean file. A real launch reads
 the operator's `--settings` from the current profile, so restart, revive
