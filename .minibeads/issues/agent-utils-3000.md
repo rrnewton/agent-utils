@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-stop-keep-slot: retire a lane''s process and tab while keeping its slot'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
@@ -106,3 +106,5 @@ One documented coordinator path per case (user guide, skills):
 - Both editions, same result shape and refusals, legacy CLIs included;
   harness support matrix, user guide, coordinator and agentctl skills,
   and stop help carry the exact teardown sequence in the same commit.
+
+Verified on main: keep-slot Rust 7 and Python slot-retire 21 tests pass.
