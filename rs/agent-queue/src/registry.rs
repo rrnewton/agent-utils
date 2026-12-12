@@ -775,6 +775,7 @@ mod tests {
             ".a.rank.lock",
             ".a.watcher.lock",
             ".identity.lock",
+            ".restore.lock",
             // The fixed chat-binding lock, and the layout-1 lock of an
             // agent of nearly that name: only the agent's is listed.
             ".chat_binding.lock",

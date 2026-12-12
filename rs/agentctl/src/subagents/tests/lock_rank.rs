@@ -265,6 +265,153 @@ fn try_only_record_locks_defer_to_either_gate_in_both_layouts() {
 }
 
 #[test]
+fn a_registered_urgent_waiter_is_passed_by_no_ordinary_try_or_sweep() {
+    // #2834 with #2839/#2818 and #2791 in one interleaving. The
+    // dead-binding sweep's plain try-locks are the registry
+    // chat-binding lock and one bridge's state lock, never a
+    // lifecycle lock, so it ends a dead row while the lifecycle
+    // lock is held and an urgent waiter is registered on it. Once
+    // the holder lets go, that registration alone refuses a
+    // try-only record lock and defers an ordinary waiter on a free
+    // lock; the urgent waiter then takes it first however fast the
+    // ordinary one polls. Parked sleep counts and gate state are
+    // the synchronization, as above.
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let bridge = fixture.root.join("bridge");
+    let state =
+        crate::chat_runtime::BridgeState::initialize(&bridge, crate::chat_runtime::tests::config())
+            .unwrap();
+    state
+        .save_thread_bindings(&[crate::chat_runtime::bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/t1".to_owned(),
+            agent_name: "worker".to_owned(),
+            agent_token: "worker-generation".to_owned(),
+            root_message_id: "spaces/example/messages/t1".to_owned(),
+            opened_at_millis: 1_000,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: crate::chat_runtime::bang::parent_notice_id(
+                "spaces/example/threads/t1",
+            ),
+            parent_notified: false,
+            replaced_by: None,
+            replaced_notice_body: None,
+            opened_by: Some("owner-bang".to_owned()),
+            pending_notice: None,
+        }])
+        .unwrap();
+    let holder = fixture
+        .manager()
+        .lock("worker")
+        .expect("first lock is free");
+    let lifecycle = registry.join("locks/worker.lock");
+    let urgent_gate = registry.join("locks/worker.rank.lock");
+    let order = StdMutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let urgent_pace = Paced::parked();
+        let (fixture_ref, order_ref, pace) = (&fixture, &order, urgent_pace.clone());
+        scope.spawn(move || {
+            let _lock = fixture_ref
+                .manager()
+                .with_lock_rank(LockRank::Urgent)
+                .lock_with_runtime("worker", &pace)
+                .unwrap();
+            order_ref.lock().unwrap().push("urgent");
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        urgent_pace.wait_sleeps(1);
+        assert!(flock_held(&urgent_gate), "the urgent waiter registered");
+        assert!(flock_held(&lifecycle), "the holder still holds");
+
+        // One real sweep from another thread, as an owner loop makes
+        // it: it must end the dead row now, not when the lifecycle
+        // holder or the urgent waiter is done.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sweeping, swept) = (state.clone(), registry.clone());
+        let sweep = std::thread::spawn(move || {
+            let result = sweeping
+                .end_dead_bindings(&swept)
+                .map(|sweep| (sweep.ended.len(), sweep.deferred))
+                .map_err(|error| error.to_string());
+            sender.send(result).unwrap();
+        });
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the sweep answers while the lifecycle lock stands")
+                .unwrap(),
+            (1, None)
+        );
+        sweep.join().unwrap();
+        assert!(!state.thread_bindings().unwrap()[0].is_active());
+        assert!(flock_held(&lifecycle), "the sweep took no lifecycle lock");
+
+        drop(holder);
+        assert!(!flock_held(&lifecycle), "the lock is free, the gate is not");
+        let error = fixture
+            .manager()
+            .with_lock_rank(LockRank::Urgent)
+            .try_record_locks("worker", "session bind")
+            .unwrap_err();
+        assert!(error.to_string().contains("lifecycle busy"), "{error}");
+        assert!(!flock_held(&lifecycle), "the try-only attempt took nothing");
+
+        let ordinary_pace = Paced::parked();
+        let (fixture_ref, order_ref, pace) = (&fixture, &order, ordinary_pace.clone());
+        scope.spawn(move || {
+            let _lock = fixture_ref
+                .manager()
+                .with_lock_rank(LockRank::Ordinary)
+                .lock_with_runtime("worker", &pace)
+                .unwrap();
+            order_ref.lock().unwrap().push("ordinary");
+        });
+        ordinary_pace.wait_sleeps(1);
+        assert!(order.lock().unwrap().is_empty(), "ordinary work deferred");
+        assert!(!flock_held(&lifecycle));
+        ordinary_pace.pace(5);
+        urgent_pace.pace(50);
+    });
+    assert_eq!(order.into_inner().unwrap(), ["urgent", "ordinary"]);
+    drop(
+        fixture
+            .manager()
+            .try_record_locks("worker", "session bind")
+            .unwrap(),
+    );
+    drop(fixture.manager().viewer_lock("worker").unwrap());
+    // The real lock files this interleaving made: the fixed
+    // chat-binding and identity locks, and the agent's lifecycle,
+    // urgent and watcher gates, and viewer lock. No hyphenated
+    // fixed lock, and the bridge state lock stays in the bridge.
+    let mut locks = Vec::new();
+    let locks_directory = registry.join("locks");
+    for (prefix, directory) in [("", &registry), ("locks/", &locks_directory)] {
+        for entry in fs::read_dir(directory).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.ends_with(".lock") {
+                locks.push(format!("{prefix}{name}"));
+            }
+        }
+    }
+    locks.sort();
+    assert_eq!(
+        locks,
+        [
+            ".chat_binding.lock",
+            ".identity.lock",
+            "locks/worker.lock",
+            "locks/worker.rank.lock",
+            "locks/worker.viewer.lock",
+            "locks/worker.watcher.lock",
+        ]
+    );
+    assert!(bridge.join(".state.lock").exists());
+}
+
+#[test]
 fn a_ranked_waiter_registered_during_migration_is_not_passed_after_the_move() {
     // #2834: the migration is parked on the identity lock after taking both
     // lifecycle locks, so the ranked waiter below provably resolves layout 1
