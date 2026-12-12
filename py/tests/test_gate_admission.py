@@ -4465,3 +4465,72 @@ def test_known_red_row_hash_names_the_list_it_read(
         ["git", "hash-object", str(path)], capture_output=True, text=True, check=True
     ).stdout.strip()
     assert gate.known_red_decide({"a.step"}).blob == expected
+
+
+def test_repeated_no_result_health_line(tmp_path: Path) -> None:
+    """#2317: two latest NO_RESULT gates alert; a completed run clears."""
+    ledger = tmp_path / "ledger.jsonl"
+    def row(n: int, incomplete: list[str], passed: list[str]) -> str:
+        return json.dumps({"kind": "gate", "verdict": "partial" if incomplete else "pass",
+            "finished_utc": f"2026-12-0{n}T00:00:00Z", "run_id": f"g{n}",
+            "head_sha": f"h{n}", "incomplete_steps": incomplete,
+            "passed_steps": passed, "failed_steps": [], "suite_incomplete": bool(incomplete)})
+    ledger.write_text("\n".join([row(1, ["a.step"], []), row(2, ["a.step"], []),
+                                  row(3, ["b.step"], [])]) + "\n")
+    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
+    out = subprocess.run([PY, str(GATE), "stats"], env=env, capture_output=True, text=True, timeout=60)
+    assert 'HEALTH: repeated-no-result stale age_secs=NA threshold_secs=0 detail="step=a.step gates=g2,g1 heads=h2,h1"' in out.stdout
+    assert "b.step" not in out.stdout
+    with ledger.open("a") as f:
+        f.write(row(4, [], ["a.step"]) + "\n")
+    out = subprocess.run([PY, str(GATE), "stats"], env=env, capture_output=True, text=True, timeout=60)
+    assert "HEALTH:" not in out.stdout
+
+
+def test_no_result_writer_fields(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
+    done = subprocess.run([PY, str(GATE), "--", PY, "-c",
+        "print('[a.step] \u25cc NO_RESULT x (1s, NO_RESULT: killed at a learned memory cap)'); "
+        "print('validate: PARTIAL'); raise SystemExit(3)"],
+        env=env, capture_output=True, text=True, timeout=60)
+    [row] = [json.loads(x) for x in ledger.read_text().splitlines()]
+    assert row["suite_incomplete"] is True and row["run_id"]
+    assert row["incomplete_details"]["a.step"]["reason"] == "learned-cap-oom"
+
+
+def test_invalid_reruns_neither_clear_nor_count_and_journal_counts(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    def row(n: int, kind: str = "gate", verdict: str = "partial",
+            incomplete: tuple[str, ...] = ("a.step",),
+            passed: tuple[str, ...] = ()) -> str:
+        return json.dumps({"kind": kind, "verdict": verdict,
+            "finished_utc": f"2026-12-0{n}T00:00:00Z", "run_id": f"g{n}",
+            "head_sha": f"h{n}", "incomplete_steps": list(incomplete),
+            "passed_steps": list(passed), "failed_steps": []})
+    ledger.write_text("\n".join([
+        row(1), row(2, "exclusive-rerun", "invalid", (), ("a.step",)),
+        row(3), row(4, "exclusive-rerun", "aborted")]) + "\n")
+    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
+    out = subprocess.run([PY, str(GATE), "stats"], env=env, capture_output=True, text=True, timeout=60)
+    assert "gates=g3,g1" in out.stdout, out.stdout
+    # Writer: step_end counts survive bad lines and later events.
+    ledger.write_text("")
+    code = (
+        "import json,os,pathlib; p=pathlib.Path(os.environ['DAGRUN_LOG_DIR']); p.mkdir(parents=True,exist_ok=True); "
+        "(p/'journal.jsonl').write_text('bad\\n'+json.dumps({'event':'step_end','step':'a.step','tests_started':'7','tests_completed':'5'})+'\\n'+json.dumps({'event':'artifact_ready','step':'a.step'})+'\\n'); "
+        "print('[a.step] \u25cc NO_RESULT x (1s, NO_RESULT: killed at a learned memory cap)'); "
+        "print('validate: PARTIAL'); raise SystemExit(3)")
+    subprocess.run([PY, str(GATE), "--", PY, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    [written] = [json.loads(x) for x in ledger.read_text().splitlines()]
+    assert written["incomplete_details"]["a.step"] == {
+        "reason": "learned-cap-oom", "tests_started": 7, "tests_completed": 5}
+
+
+def test_completed_gate_row_is_not_incomplete(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
+    subprocess.run([PY, str(GATE), "--", PY, "-c", "print('[a.step] \u2713 PASS x'); print('validate: OK')"],
+                   env=env, capture_output=True, text=True, timeout=60, check=True)
+    [row] = [json.loads(x) for x in ledger.read_text().splitlines()]
+    assert row["suite_incomplete"] is False and row["incomplete_details"] == {}

@@ -4902,6 +4902,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     passed_steps: set[str] = set()
     failed_steps: set[str] = set()
     incomplete_steps: set[str] = set()
+    incomplete_details: dict[str, str] = {}
     verdict_word: str | None = None
     last_line = ""
     aborted: str | None = None
@@ -4966,6 +4967,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
             match = _INCOMPLETE_STEP.search(line)
             if match:
                 incomplete_steps.add(match.group(1))
+                incomplete_details[match.group(1)] = (
+                    "learned-cap-oom" if "learned memory cap" in line else "other-kill")
             match = _PASSED_STEP.search(line)
             if match:
                 passed_steps.add(match.group(1))
@@ -5032,7 +5035,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
             sys.stdout.flush()
         _record_ledger(args, command, started, finished, rc,
                        passed_steps, failed_steps, verdict_word, pruned, queued_at,
-                       incomplete_steps=incomplete_steps,
+                       incomplete_steps=incomplete_steps, incomplete_details=incomplete_details, run_id=run_id,
                        preflight=preflight, aborted=aborted, rerun_flag=rerun, local_preflight=local_preflight,
                        nested_phase=nested_phase, phase_priority_source=phase_mark_source,
                        priority=priority, priority_reason=priority_reason,
@@ -5242,6 +5245,8 @@ def _record_ledger(
     memory_peak_gib: float | None = None,
     memory_peak_source: str | None = None,
     incomplete_steps: set[str] | None = None,
+    incomplete_details: dict[str, str] | None = None,
+    run_id: str | None = None,
     identity_at_start: tuple[str | None, str | None] | None = None,
     identity_at_end: tuple[str | None, str | None] | None = None,
     base_sha_at_start: str | None = None,
@@ -5277,7 +5282,22 @@ def _record_ledger(
         if kind is None:
             # A shared-class rerun (#1260) is still a rerun in the ledger.
             kind = "exclusive-rerun" if (args.cls == "exclusive" or rerun_flag) else "gate"
+        counts: dict[str, dict[str, int]] = {}
+        if log_path:
+            try:
+                for raw in (Path(log_path) / "journal.jsonl").read_text(errors="replace").splitlines():
+                    try:
+                        event = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("event") == "step_end" and event.get("step"):
+                        counts[str(event["step"])] = {
+                            k: int(event[k]) for k in ("tests_started", "tests_completed")
+                            if str(event.get(k, "")).isdigit()}
+            except (OSError, ValueError):
+                pass
         line = {
+            "run_id": run_id,
             "queued_utc": _utc(queued) if queued is not None else None,
             "wait_s": round(started - queued, 2) if queued is not None else None,
             "started_utc": _utc(started),
@@ -5302,6 +5322,9 @@ def _record_ledger(
             "passed_steps": sorted(passed),
             "failed_steps": sorted(failed_steps),
             "incomplete_steps": sorted(incomplete),
+            "incomplete_details": {x: {"reason": (incomplete_details or {}).get(x, "other-kill"),
+                                       **counts.get(x, {})} for x in sorted(incomplete)},
+            "suite_incomplete": bool(incomplete),
             "known_red_steps": _known_red.known,
             "only_known_red": bool(failed_steps) and not _known_red.unknown,
             "known_red_match": _known_red.match,
@@ -5693,7 +5716,8 @@ def show_stats(args: argparse.Namespace) -> int:
     invalid = [row for row in rows if row.get("verdict") == "invalid"]
     gates = [row for row in rows if row.get("kind") == "gate"
              and row.get("verdict") not in ("aborted", "invalid")]
-    reruns = [row for row in rows if row.get("kind") == "exclusive-rerun"]
+    reruns = [row for row in rows if row.get("kind") == "exclusive-rerun"
+              and row.get("verdict") not in ("aborted", "invalid")]
     passed = sum(1 for row in gates if row.get("verdict") == "pass")
     partial = sum(1 for row in gates if row.get("verdict") == "partial")
     rate = f"{100.0 * (passed + partial) / len(gates):.1f}%" if gates else "n/a"
@@ -5732,6 +5756,38 @@ def show_stats(args: argparse.Namespace) -> int:
               "(#2114; waivable at once, no solo rerun)")
     for step, count in failures.most_common(10):
         print(f"gate stats: failing step {step}: {count}")
+    # #2317: a step whose latest selected gates all ended NO_RESULT.
+    history: dict[str, list[dict[str, object]]] = {}
+    seen_runs: set[str] = set()
+    ordered = []
+    for row in sorted(gates + reruns, key=lambda r: str(r.get("finished_utc", ""))):
+        ident = str(row.get("run_id") or row.get("log_path") or row.get("finished_utc"))
+        if ident not in seen_runs:
+            seen_runs.add(ident); ordered.append(row)
+    for row in ordered:
+        selected: set[str] = set()
+        for key in ("passed_steps", "failed_steps", "incomplete_steps"):
+            value = row.get(key)
+            if isinstance(value, list):
+                selected.update(str(x) for x in value)
+        for step in selected:
+            history.setdefault(step, []).append(row)
+    for step in sorted(history):
+        streak = []
+        for row in reversed(history[step]):
+            # Untyped ledger JSON: preserve membership semantics, including
+            # the TypeError a truthy scalar raised before this narrowing.
+            incomplete = row.get("incomplete_steps") or []
+            if not isinstance(incomplete, (list, str, dict)):
+                raise TypeError("incomplete_steps is not a container")
+            if step in incomplete:
+                streak.append(row)
+            else:
+                break
+        if len(streak) >= 2:
+            ids = ",".join(str(r.get("run_id") or r.get("log_path") or r.get("finished_utc")) for r in streak)
+            heads = ",".join(str(r.get("head_sha", "")) for r in streak)
+            print(f'HEALTH: repeated-no-result stale age_secs=NA threshold_secs=0 detail="step={step} gates={ids} heads={heads}"')
     return 0
 
 

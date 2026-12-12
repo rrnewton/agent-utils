@@ -35,3 +35,5 @@ updated_at: 2026-11-26T17:56:00-05:00
 # Notes
 
 Filed while fixing #2306 (agentctl-python-shards-learned-cap-oom), whose two shards ended NO_RESULT in 97 recorded runs before anyone looked. Related: #1763 (learned-cap NO_RESULT semantics), #2207 (a learned-cap NO_RESULT run exits 3), #2253 (latent agentctl failures hidden by the same NO_RESULT runs).
+
+[spacecraft-preview] Gate half: incomplete_details reason class, suite_incomplete, stats HEALTH streak. Journal step_end counts recorded; landing refusal remains, open.
