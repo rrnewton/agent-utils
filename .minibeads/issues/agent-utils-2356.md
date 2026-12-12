@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-process-children-leader-only: when the task children file exists, process_children reads only the leader thread file and misses children forked by other threads'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 assignee: unassigned
@@ -38,3 +38,5 @@ Reported by the consumer's lead on 2026-11-27 from a reading of an older pinned 
 # Notes
 
 Low priority. No current host is known to be affected. On the host where this was reported, the kernel has no children file, so the parent-pid scan is used. Related: #2227 (the fallback, landed 3973ccbe).
+
+[spacecraft-preview] Closed. Every task children file unioned, exited skipped, other unreadable None.

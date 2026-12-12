@@ -470,12 +470,22 @@ pub fn process_children_at(proc_root: &Path, pid: u32) -> Option<Vec<u32>> {
         .join(pid.to_string())
         .join("children");
     match fs::read_to_string(&children_file) {
-        Ok(text) => {
-            return Some(
-                text.split_whitespace()
-                    .filter_map(|child| child.parse().ok())
-                    .collect(),
-            )
+        Ok(_) => {
+            // Every thread forks into its own file (#2356); union them,
+            // failing closed on any unreadable task but an exited one.
+            let mut children = std::collections::BTreeSet::new();
+            for entry in fs::read_dir(children_file.parent().unwrap().parent().unwrap()).ok()? {
+                let entry = entry.ok()?;
+                match fs::read_to_string(entry.path().join("children")) {
+                    Ok(text) => children.extend(
+                        text.split_whitespace()
+                            .filter_map(|c| c.parse::<u32>().ok()),
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+            return Some(children.into_iter().collect());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return None,
@@ -636,6 +646,21 @@ mod tests {
             fs::write(dir.join("stat"), stat_record(pid, parent)).unwrap();
         }
         assert_eq!(process_children_at(&root, 100), Some(vec![102]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn children_union_every_task_and_fail_closed() {
+        let root = fake_proc("all-tasks");
+        for (taskid, text) in [("100", "102\n"), ("101", "103 102\n")] {
+            let task = root.join(format!("100/task/{taskid}"));
+            fs::create_dir_all(&task).unwrap();
+            fs::write(task.join("children"), text).unwrap();
+        }
+        assert_eq!(process_children_at(&root, 100), Some(vec![102, 103]));
+        fs::remove_file(root.join("100/task/101/children")).unwrap();
+        fs::create_dir(root.join("100/task/101/children")).unwrap();
+        assert_eq!(process_children_at(&root, 100), None);
         let _ = fs::remove_dir_all(&root);
     }
 
