@@ -1,6 +1,6 @@
 ---
 title: 'bind-archived-session-transfer: explicit bind-session cannot reclaim a session from a same-seat archived generation'
-status: closed
+status: open
 priority: 1
 issue_type: bug
 labels:
@@ -74,3 +74,5 @@ Code shape today:
   differentials cover transfer and cross-seat refusal.
 
 Verified on main: transfer landed in b434f501b plus review fixes; archived tests pass both editions.
+
+Review: Cross-seat differential remains missing. This issue stays open.
