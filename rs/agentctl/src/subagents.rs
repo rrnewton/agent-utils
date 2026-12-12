@@ -7807,25 +7807,25 @@ fn wrkslots_executable() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Whether this `slot-blockers` call met a wrkslots too old for it (#3004).
-///
-/// Scoped to the one call agentctl makes -- `--project-root PROJECT
-/// slot-blockers SLOT --json`, captured with `NO_COLOR` -- because the
-/// Rust shape means skew only in that context. Agentctl and wrkslots
-/// are updated independently and wrkslots has no version that
-/// distinguishes a stale copy, so the capability is read from that
-/// call. Old Python has no such subcommand: argparse's exit-2 invalid
-/// choice. A Rust copy predating the command, the Python-CLI
-/// translator, or its `slot-blockers` row never gets that far: clap has
-/// no global `--project-root`, so it refuses the leading word at the
-/// top level, exit 2. The top-level usage line is required beside the
-/// argument, since a current copy can say `unexpected argument
-/// '--project-root'` one level down -- an option-like slot or project
-/// value, under `Usage: wrkslotsd slot-blockers ...` -- and that is a
-/// bad value, not skew. A current copy otherwise gets past its
-/// parser (Python), or refuses at exit 3 (the Rust handler is fixture-only until cutover),
-/// never at exit 2 this way. Matched by substring, never anchored,
-/// because the engine resolver writes its own stderr line first.
+// Whether this `slot-blockers` call met a wrkslots too old for it (#3004).
+//
+// Scoped to the one call agentctl makes -- `--project-root PROJECT
+// slot-blockers SLOT --json`, captured with `NO_COLOR` -- because the
+// Rust shape means skew only in that context. Agentctl and wrkslots
+// are updated independently and wrkslots has no version that
+// distinguishes a stale copy, so the capability is read from that
+// call. Old Python has no such subcommand: argparse's exit-2 invalid
+// choice. A Rust copy predating the command, the Python-CLI
+// translator, or its `slot-blockers` row never gets that far: clap has
+// no global `--project-root`, so it refuses the leading word at the
+// top level, exit 2. The top-level usage line is required beside the
+// argument, since a current copy can say `unexpected argument
+// '--project-root'` one level down -- an option-like slot or project
+// value, under `Usage: wrkslotsd slot-blockers ...` -- and that is a
+// bad value, not skew. A current copy otherwise gets past its
+// parser (Python), or refuses at exit 3 (the Rust handler is fixture-only until cutover),
+// never at exit 2 this way. Matched by substring, never anchored,
+// because the engine resolver writes its own stderr line first.
 fn wrkslots_slot_blockers_skew(code: Option<i32>, stderr: &str) -> bool {
     code == Some(2)
         && (stderr.contains("invalid choice: 'slot-blockers'")
