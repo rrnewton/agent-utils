@@ -672,7 +672,7 @@ fn assert_target_clear(
 
 /// Retained registry/storage findings as the Python `create`
 /// reports them: the filesystem and Git censuses merged and sorted
-/// by (machine, slot_type, slot, checkout, kind).
+/// by (machine, slot_type, slot, checkout, kind, detail).
 pub(crate) fn retained_findings(root: Option<&Path>) -> Result<Vec<Value>> {
     let mut findings: Vec<Value> = Vec::new();
     for doc in [

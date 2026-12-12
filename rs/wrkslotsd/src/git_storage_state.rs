@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::active_state::{load_cfg, parse_state_ordered, Cfg};
 use crate::global_state::discover_machines;
-use crate::storage_state::{managed_root, py_repr, slot_root, storage_sort_key};
+use crate::storage_state::{managed_root, py_repr, slot_census_roots, slot_root, storage_sort_key};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -283,12 +283,24 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
     let mut listed_by_common: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     let mut recorded_by_common: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     let mut source_by_common: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    let mut record_by_identity: HashMap<(String, String), String> = HashMap::new();
-    for (machine, slot, slot_type, _) in &records {
-        record_by_identity.insert((slot_type.clone(), slot.clone()), machine.clone());
+    // Keyed by the row's own census root too (#2698): a same-named
+    // directory under the other validate root is not this row.
+    let mut record_by_identity: HashMap<(String, PathBuf, String), String> = HashMap::new();
+    for (machine, slot, slot_type, stored) in &records {
+        let slot_path =
+            crate::active_state::record_value_slot_directory(&cfg, slot, slot_type, stored)
+                .unwrap_or_else(|_| slot_root(&cfg, slot_type).join(slot));
+        if let Some(root) = slot_path.parent() {
+            record_by_identity.insert(
+                (slot_type.clone(), root.to_path_buf(), slot.clone()),
+                machine.clone(),
+            );
+        }
     }
     for (machine, slot, slot_type, stored) in &records {
-        let slot_path = slot_root(&cfg, slot_type).join(slot);
+        let slot_path =
+            crate::active_state::record_value_slot_directory(&cfg, slot, slot_type, stored)
+                .unwrap_or_else(|_| slot_root(&cfg, slot_type).join(slot));
         // An unmounted image is never Git-inspected (the filesystem
         // diagnosis owns the image-not-mounted finding), but its
         // checkouts still join the repository census below, exactly as
@@ -488,10 +500,9 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
             }
         }
     }
-    let mut roots: Vec<(String, PathBuf)> = vec![
-        ("agent".to_string(), slot_root(&cfg, "agent")),
-        ("validate".to_string(), slot_root(&cfg, "validate")),
-    ];
+    let mut roots: Vec<(String, PathBuf)> = slot_census_roots(&cfg);
+    // Stable, deepest first: `worktrees/validate/...` is validate,
+    // not its agent parent.
     roots.sort_by_key(|(_, path)| std::cmp::Reverse(path.components().count()));
     for (common, registered_paths) in &listed_by_common {
         let source = &source_by_common[common];
@@ -513,7 +524,11 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
                 .next()
                 .map(|part| part.as_os_str().to_string_lossy().into_owned());
             let matched_machine = slot.as_ref().and_then(|slot_name| {
-                record_by_identity.get(&(slot_type.clone(), slot_name.clone()))
+                record_by_identity.get(&(
+                    slot_type.clone(),
+                    managed_root_path.clone(),
+                    slot_name.clone(),
+                ))
             });
             let (scope, machine) = match matched_machine {
                 Some(machine) => ("row", Some(machine.as_str())),

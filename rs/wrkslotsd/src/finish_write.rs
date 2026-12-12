@@ -3422,6 +3422,19 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
     } else {
         None
     };
+    // The row's own root resolves it (#2698), as in Python: a legacy
+    // row must not anchor symlink checks at the configured scratch.
+    let owned_cfg;
+    let cfg = if slot_type == "validate" {
+        owned_cfg = {
+            let mut cloned = cfg.clone();
+            cloned.validate_root = recorded_root.clone();
+            cloned
+        };
+        &owned_cfg
+    } else {
+        cfg
+    };
     let slot_dir = match &recorded_root {
         Some(root) if slot_type == "validate" => root.join(slot),
         None if slot_type == "validate" => {

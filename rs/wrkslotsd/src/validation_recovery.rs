@@ -182,10 +182,26 @@ pub(crate) fn validation_recovery_target(
         // Scratch checkout/cargo forms (#2698), mirroring Python.
         if raw != normpath(raw) || raw.split('/').any(|part| part == "..") {
             return Err(format!(
-                "validation recovery path must be a canonical absolute path: {raw:?}"
+                "validation recovery path must be a canonical absolute path: {}",
+                crate::storage_state::py_repr(raw)
             ));
         }
         let target = PathBuf::from(raw);
+        // Gated on a configured root, as Python: unset, an absolute
+        // legacy spelling still refuses as outside both roots.
+        if cfg.validate_root.is_some() && target != cfg.root && target.starts_with(&cfg.root) {
+            // Absolute legacy/ignored forms (#2698): the relative
+            // rules govern, symlink checks run from the project root,
+            // and the journal keeps the project-relative spelling.
+            let relative = target
+                .strip_prefix(&cfg.root)
+                .unwrap_or(&target)
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            return relative_validation_recovery_target(cfg, &relative, target_kind);
+        }
         let legacy_root = crate::storage_state::legacy_validate_slots_directory(cfg);
         let mut slot: Option<(String, String)> = None;
         let mut allowed = false;
@@ -243,8 +259,20 @@ pub(crate) fn validation_recovery_target(
         }
         return Ok((raw.to_string(), target, slot));
     }
+    relative_validation_recovery_target(cfg, raw, target_kind)
+}
+
+/// Relative recovery targets (#2698): these can never name the
+/// outside-project scratch root, so they resolve against the legacy
+/// validate directory and the ignored forms, exactly as before the
+/// configurable root existed.
+fn relative_validation_recovery_target(
+    cfg: &Cfg,
+    raw: &str,
+    target_kind: &str,
+) -> Result<RecoveryTarget> {
     let (relative, target) = relative_inside(&cfg.root, raw, "validation recovery path")?;
-    let validate_root = validate_slots_directory(cfg);
+    let validate_root = crate::storage_state::legacy_validate_slots_directory(cfg);
     let allowed = match target_kind {
         "checkout" => {
             target.parent() == Some(validate_root.as_path())
@@ -2531,7 +2559,9 @@ pub(crate) fn ownerless_validation_journal_with_release(
                 .get("slot_type")
                 .and_then(Value::as_str)
                 .unwrap_or("agent");
-            if let Ok(slot_path) = crate::active_state::slot_directory(cfg, slot, slot_type) {
+            if let Ok(slot_path) =
+                crate::active_state::record_value_slot_directory(cfg, slot, slot_type, record)
+            {
                 if target == slot_path || path_is_within(&target, &slot_path) {
                     return Err(format!("validation path belongs to registered slot {slot}"));
                 }
@@ -3625,6 +3655,30 @@ if case == "targets":
         "frozen": attempt(lambda: target(frozen, "frozen-checkout")),
         "frozen_relative": attempt(lambda: target("validate-fresh-a", "frozen-checkout")),
     }
+elif case == "multiroot":
+    scratch = config.validate_root
+    legacy = root / "worktrees/validate"
+    cases = [
+        ("worktrees/validate/leg01", "checkout"),
+        (str(legacy / "leg01"), "checkout"),
+        ("ignored/validate-fresh-a", "checkout"),
+        (str(root / "ignored/validate/cargo-homes/validate-cargo-a"), "cargo-home"),
+        ("worktrees/validate/validate-cargo-a", "cargo-home"),
+        (str(scratch / "val01"), "checkout"),
+        (str(scratch / "val01/checkout"), "checkout"),
+        (str(scratch / "val01/cargo-home"), "cargo-home"),
+        (str(scratch / "validate-cargo-a"), "cargo-home"),
+        (str(scratch / "val01/checkout"), "frozen-checkout"),
+        ("worktrees/validate/leg01/checkout", "checkout"),
+        (str(legacy / "leg01/checkout"), "checkout"),
+        ("worktrees/validate/cargo-a", "cargo-home"),
+        (f"{scratch}//val01", "checkout"),
+        (f"/{scratch}/val01", "checkout"),
+        (f"/{scratch}/val01/checkout", "frozen-checkout"),
+        ("/elsewhere/val01", "checkout"),
+        (str(scratch / "val01"), "bogus"),
+    ]
+    out = [attempt(lambda r=r, k=k: target(r, k)) for r, k in cases]
 elif case == "repositories":
     out = {
         "inside": attempt(lambda: repository("upstream-repo")),
@@ -4246,6 +4300,162 @@ print(json.dumps(out, sort_keys=True))
             "identity": attempt(open_directory_identity(&root.join("worktrees"), "validation recovery path")),
         });
         assert_eq!(mine, oracle(&root, "records"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configured_root_keeps_legacy_and_scratch_recovery_forms() {
+        let (mut cfg, root) = fixture("multiroot");
+        let scratch = root.with_extension("scratch");
+        std::fs::create_dir_all(&scratch).expect("scratch");
+        // On disk too, so the Python oracle loads the same root.
+        let config_path = root.join(".wrkslots.yml");
+        let mut text = std::fs::read_to_string(&config_path).expect("config");
+        text.push_str(&format!(
+            "validate_root: {}\nmin_wrkslots_version: 0.11.0\n",
+            scratch.display()
+        ));
+        std::fs::write(&config_path, text).expect("config");
+        cfg.validate_root = Some(scratch.clone());
+        // Exact tuples and errors against Python (#2698): the case
+        // list mirrors the driver's "multiroot" list.
+        let legacy_root = root.join("worktrees/validate");
+        let shown = |path: &Path| path.to_string_lossy().into_owned();
+        let cases: Vec<(String, &str)> = vec![
+            ("worktrees/validate/leg01".into(), "checkout"),
+            (shown(&legacy_root.join("leg01")), "checkout"),
+            ("ignored/validate-fresh-a".into(), "checkout"),
+            (
+                shown(&root.join("ignored/validate/cargo-homes/validate-cargo-a")),
+                "cargo-home",
+            ),
+            ("worktrees/validate/validate-cargo-a".into(), "cargo-home"),
+            (shown(&scratch.join("val01")), "checkout"),
+            (shown(&scratch.join("val01/checkout")), "checkout"),
+            (shown(&scratch.join("val01/cargo-home")), "cargo-home"),
+            (shown(&scratch.join("validate-cargo-a")), "cargo-home"),
+            (shown(&scratch.join("val01/checkout")), "frozen-checkout"),
+            ("worktrees/validate/leg01/checkout".into(), "checkout"),
+            (shown(&legacy_root.join("leg01/checkout")), "checkout"),
+            ("worktrees/validate/cargo-a".into(), "cargo-home"),
+            (format!("{}//val01", scratch.display()), "checkout"),
+            (format!("/{}/val01", scratch.display()), "checkout"),
+            (
+                format!("/{}/val01/checkout", scratch.display()),
+                "frozen-checkout",
+            ),
+            ("/elsewhere/val01".into(), "checkout"),
+            (shown(&scratch.join("val01")), "bogus"),
+        ];
+        let mine: Vec<Value> = cases
+            .iter()
+            .map(|(raw, kind)| {
+                attempt(
+                    validation_recovery_target(&cfg, raw, kind)
+                        .map(|(rel, target, slot)| json!([rel, target.to_string_lossy(), slot])),
+                )
+            })
+            .collect();
+        assert_eq!(Value::Array(mine), oracle(&root, "multiroot"));
+        let legacy = validation_recovery_target(&cfg, "worktrees/validate/leg01", "checkout")
+            .expect("relative legacy");
+        assert_eq!(legacy.0, "worktrees/validate/leg01");
+        assert_eq!(
+            legacy.2,
+            Some(("validate".to_string(), "leg01".to_string()))
+        );
+        // Absolute legacy delegates and keeps the relative spelling.
+        assert_eq!(
+            validation_recovery_target(&cfg, &legacy.1.to_string_lossy(), "checkout")
+                .expect("absolute legacy"),
+            legacy
+        );
+        assert_eq!(
+            crate::journal_state::recovery_target(&cfg, "worktrees/validate/leg01", "checkout")
+                .expect("journal legacy"),
+            legacy.1
+        );
+        for (raw, kind) in [
+            ("ignored/validate-fresh-a", "checkout"),
+            ("worktrees/validate/validate-cargo-a", "cargo-home"),
+            (
+                "ignored/validate/cargo-homes/validate-cargo-a",
+                "cargo-home",
+            ),
+        ] {
+            validation_recovery_target(&cfg, raw, kind).expect(raw);
+            validation_recovery_target(&cfg, &root.join(raw).to_string_lossy(), kind).expect(raw);
+        }
+        for (path, kind) in [
+            (scratch.join("val01"), "checkout"),
+            (scratch.join("validate-cargo-a"), "cargo-home"),
+            (scratch.join("val01/checkout"), "checkout"),
+            (scratch.join("val01/cargo-home"), "cargo-home"),
+        ] {
+            let got =
+                validation_recovery_target(&cfg, &path.to_string_lossy(), kind).expect("scratch");
+            assert_eq!(got.0, path.to_string_lossy());
+        }
+        for (raw, kind) in [
+            ("worktrees/validate/leg01/checkout".to_string(), "checkout"),
+            (
+                root.join("worktrees/validate/leg01/checkout")
+                    .to_string_lossy()
+                    .into_owned(),
+                "checkout",
+            ),
+            ("worktrees/validate/cargo-a".to_string(), "cargo-home"),
+            (format!("{}//val01", scratch.display()), "checkout"),
+            ("/elsewhere/val01".to_string(), "checkout"),
+        ] {
+            assert!(
+                validation_recovery_target(&cfg, &raw, kind).is_err(),
+                "{raw}"
+            );
+        }
+        cfg.validate_root = None;
+        for raw in [
+            "/elsewhere/val01".to_string(),
+            // Unset, absolute legacy does not delegate (Python gate).
+            root.join("worktrees/validate/leg01")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            assert!(
+                validation_recovery_target(&cfg, &raw, "checkout")
+                    .expect_err("unset")
+                    .contains("and unset)"),
+                "{raw}"
+            );
+        }
+        cfg.validate_root = Some(scratch);
+        // The registered-legacy overlap guard sees its own slot.
+        std::fs::write(
+            cfg.control.join("ACTIVE.node-a.json"),
+            json!({"slots": [{"slot": "leg01", "slot_type": "validate"}]}).to_string(),
+        )
+        .expect("active");
+        std::fs::write(
+            cfg.control.join("ARCHIVED.node-a.json"),
+            "{\"records\": []}",
+        )
+        .expect("archived");
+        std::fs::create_dir_all(cfg.control.join("EVENTS.node-a")).expect("events");
+        let error = ownerless_validation_journal(
+            &cfg,
+            &Value::Null,
+            "checkout",
+            "worktrees/validate/leg01",
+            None,
+            None,
+            None,
+            &Value::Null,
+        )
+        .expect_err("registered legacy");
+        assert_eq!(error, "validation path belongs to registered slot leg01");
+        if let Some(scratch) = &cfg.validate_root {
+            let _ = std::fs::remove_dir_all(scratch);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

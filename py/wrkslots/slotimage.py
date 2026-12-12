@@ -305,13 +305,17 @@ def _field(raw: Mapping[str, object], key: str, kind: type, path: Path) -> objec
     return value
 
 
-#: Per control directory, the function giving a slot's canonical directory
-#: (``slot_type, slot -> path``). Registered by the configuration loader; an
-#: image record's location is checked against it, never trusted as written.
-_LAYOUTS: dict[Path, Callable[[str, str], Path]] = {}
+#: Per control directory, the function giving a slot's canonical directories
+#: (``slot_type, slot -> path``, or several for a validate slot, which may
+#: live under the legacy or a configured root). Registered by the
+#: configuration loader; an image record's location is checked against it,
+#: never trusted as written.
+_LAYOUTS: dict[Path, Callable[[str, str], Path | Sequence[Path]]] = {}
 
 
-def register_layout(control: Path, slot_directory: Callable[[str, str], Path]) -> None:
+def register_layout(
+    control: Path, slot_directory: Callable[[str, str], Path | Sequence[Path]]
+) -> None:
     """Tell image records where each slot of this control directory may live."""
 
     _LAYOUTS[Path(os.path.abspath(control))] = slot_directory
@@ -334,17 +338,22 @@ def _check_location(directory: Path, slot_type: str, slot: str, location: Path) 
         raise ImageError(f"no slot layout is registered for {control}; load the configuration first")
     if not location.is_absolute() or os.path.normpath(location) != str(location):
         raise ImageError(f"slot image record {record} has a non-canonical location {location}")
-    expected = Path(os.path.abspath(layout(slot_type, slot)))
-    if location == expected:
+    declared = layout(slot_type, slot)
+    expecteds = tuple(
+        Path(os.path.abspath(candidate))
+        for candidate in ((declared,) if isinstance(declared, Path) else declared)
+    )
+    if location in expecteds:
         return
     sibling = re.fullmatch(rf"\.{re.escape(slot)}\.[A-Za-z0-9._-]+", location.name) is not None
-    if sibling and location.parent == expected.parent:
+    if sibling and location.parent in {expected.parent for expected in expecteds}:
         return
     staging = re.fullmatch(rf"\.{re.escape(slot)}\.convert-[0-9a-f]{{8}}", location.name) is not None
     if staging and location.parent == directory.parent:
         return
     raise ImageError(
-        f"slot image record {record} places slot {slot_type}/{slot} at {location}, not at {expected}; "
+        f"slot image record {record} places slot {slot_type}/{slot} at {location}, "
+        f"not at {' or '.join(str(expected) for expected in expecteds)}; "
         "refusing to mount or remove anything there"
     )
 

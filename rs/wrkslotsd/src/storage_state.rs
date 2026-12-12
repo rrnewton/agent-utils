@@ -106,6 +106,34 @@ pub(crate) fn slot_root(cfg: &Cfg, slot_type: &str) -> PathBuf {
     }
 }
 
+/// Every root a slot census enumerates (#2698): agent, then legacy
+/// validate, then the configured validate root when set and distinct.
+/// Order is load-bearing where findings stable-sort without detail.
+/// New-slot creation still uses `slot_root`.
+pub(crate) fn slot_census_roots(cfg: &Cfg) -> Vec<(String, PathBuf)> {
+    let legacy = legacy_validate_slots_directory(cfg);
+    let mut roots = vec![
+        ("agent".to_string(), cfg.worktrees.clone()),
+        ("validate".to_string(), legacy.clone()),
+    ];
+    if let Some(root) = &cfg.validate_root {
+        if *root != legacy {
+            roots.push(("validate".to_string(), root.clone()));
+        }
+    }
+    roots
+}
+
+/// Whether `path` is validation storage itself, never an agent slot
+/// (#2698): any validate census root, or the in-image
+/// `worktrees/validate` directory of the `worktrees/slots` layout.
+pub(crate) fn is_validate_storage_entry(cfg: &Cfg, path: &Path) -> bool {
+    path == cfg.worktrees.join("validate")
+        || slot_census_roots(cfg)
+            .iter()
+            .any(|(slot_type, root)| slot_type == "validate" && root == path)
+}
+
 /// Why an image-backed slot's image is not mounted at `slot_path`, or None.
 ///
 /// Mirrors the Python `_unmounted_slot_image` and `slotimage` record /
@@ -1124,7 +1152,7 @@ pub(crate) fn mount_state(image_file: &Path, mount_point: &Path) -> (String, Str
     }
 }
 
-pub(crate) fn storage_sort_key(value: &Value) -> (String, String, String, String, String) {
+pub(crate) fn storage_sort_key(value: &Value) -> (String, String, String, String, String, String) {
     let text = |key: &str| {
         value
             .get(key)
@@ -1138,6 +1166,9 @@ pub(crate) fn storage_sort_key(value: &Value) -> (String, String, String, String
         text("slot"),
         text("checkout"),
         text("kind"),
+        // Same name in both validation roots: path order (#2698),
+        // as the Python findings sort, not census order.
+        text("detail"),
     )
 }
 
@@ -1147,10 +1178,12 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
     let (cfg, _selected) = load_cfg(root, None)?;
     let machines = discover_machines(&cfg.control)?;
     let mut findings: Vec<Value> = Vec::new();
-    let mut expected: Vec<(String, BTreeSet<String>)> = vec![
-        ("agent".to_string(), BTreeSet::new()),
-        ("validate".to_string(), BTreeSet::new()),
-    ];
+    // Pre-seeded per census root so an empty legacy/scratch root is
+    // still checked, and a row claims its name only under its own root.
+    let mut expected: Vec<(String, PathBuf, BTreeSet<String>)> = slot_census_roots(&cfg)
+        .into_iter()
+        .map(|(slot_type, root)| (slot_type, root, BTreeSet::new()))
+        .collect();
     let mut records: Vec<(String, String, String, Value)> = Vec::new();
     for machine in &machines {
         let (active, order) = parse_state_ordered(root, Some(machine))?;
@@ -1178,18 +1211,14 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
     }
     records.sort_by(|left, right| (&left.0, &left.1, &left.2).cmp(&(&right.0, &right.1, &right.2)));
     for (machine, slot, slot_type, stored) in &records {
-        for (known_type, slots) in expected.iter_mut() {
-            if known_type == slot_type {
+        let slot_path =
+            crate::active_state::record_value_slot_directory(&cfg, slot, slot_type, stored)
+                .unwrap_or_else(|_| slot_root(&cfg, slot_type).join(slot));
+        for (known_type, root, slots) in expected.iter_mut() {
+            if known_type == slot_type && slot_path.parent() == Some(root.as_path()) {
                 slots.insert(slot.clone());
             }
         }
-        let recorded = stored
-            .get("validate_root")
-            .and_then(Value::as_str)
-            .map(std::path::PathBuf::from);
-        let slot_path =
-            crate::active_state::record_slot_directory(&cfg, slot, slot_type, recorded.as_deref())
-                .unwrap_or_else(|_| slot_root(&cfg, slot_type).join(slot));
         let present = slot_path.symlink_metadata().is_ok();
         let safe = slot_path.is_dir()
             && !slot_path
@@ -1367,8 +1396,8 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
             }
         }
     }
-    for (slot_type, wanted) in &expected {
-        let root_path = slot_root(&cfg, slot_type);
+    for (slot_type, root_path, wanted) in &expected {
+        let root_path = root_path.clone();
         if root_path.symlink_metadata().is_err() {
             continue;
         }
@@ -1450,7 +1479,7 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
             if root_path == cfg.control && REPRESENTATION_DIRECTORIES.contains(&name.as_str()) {
                 continue;
             }
-            if slot_type == "agent" && path == slot_root(&cfg, "validate") {
+            if slot_type == "agent" && is_validate_storage_entry(&cfg, &path) {
                 continue;
             }
             actual.insert(name);

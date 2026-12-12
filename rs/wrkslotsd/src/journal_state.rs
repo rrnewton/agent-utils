@@ -749,159 +749,10 @@ fn frozen_directory(cfg: &Cfg) -> PathBuf {
 }
 
 pub(crate) fn recovery_target(cfg: &Cfg, raw_path: &str, target_kind: &str) -> Result<PathBuf> {
-    if target_kind == "frozen-checkout" {
-        if !raw_path.starts_with('/') {
-            return Err(
-                "frozen validation checkout is not an absolute path; pass the exact absolute checkout path and retry"
-                    .to_owned(),
-            );
-        }
-        if raw_path.split('/').any(|part| part == "..") {
-            return Err(
-                "frozen validation checkout path contains '..'; pass its normalized exact absolute path and retry"
-                    .to_owned(),
-            );
-        }
-        let canonical = normpath_absolute(raw_path);
-        if raw_path != canonical {
-            return Err(format!(
-                "frozen validation checkout must use its exact canonical absolute spelling; pass {canonical:?} and retry"
-            ));
-        }
-        let target = PathBuf::from(&canonical);
-        let frozen_root = frozen_directory(cfg);
-        let name = target
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let scratch_frozen = cfg.validate_root.as_ref().is_some_and(|root| {
-            name == "checkout"
-                && target.parent().and_then(|slot| slot.parent()) == Some(root.as_path())
-        });
-        if !scratch_frozen
-            && (target.parent() != Some(frozen_root.as_path())
-                || !name.starts_with("validate-fresh-"))
-        {
-            let scratch_hint = match &cfg.validate_root {
-                Some(root) => format!(" or {}/<slot>/checkout", root.display()),
-                None => String::new(),
-            };
-            return Err(format!(
-                "frozen checkout path is outside both frozen validation roots: {}; preserve it or move it under {}/validate-fresh-*{scratch_hint} before retrying",
-                target.display(),
-                frozen_root.display()
-            ));
-        }
-        if scratch_frozen {
-            let slot = target
-                .parent()
-                .and_then(|slot| slot.file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            validate_name(&slot, "validation recovery path name")?;
-            if let Some(root) = &cfg.validate_root {
-                crate::config_validate::ensure_no_symlink_components(
-                    root,
-                    &target,
-                    "frozen validation recovery path",
-                )?;
-            }
-        } else {
-            validate_name(&name, "validation recovery path name")?;
-            let allowed_root = cfg.root.parent().map(Path::to_path_buf).unwrap_or_default();
-            crate::config_validate::ensure_no_symlink_components(
-                &allowed_root,
-                &target,
-                "frozen validation recovery path",
-            )?;
-        }
-        return Ok(target);
-    }
-    if Path::new(raw_path).is_absolute() {
-        if raw_path != normpath_absolute(raw_path) || raw_path.split('/').any(|part| part == "..") {
-            return Err(format!(
-                "validation recovery path must be a canonical absolute path: {raw_path:?}"
-            ));
-        }
-        let target = PathBuf::from(raw_path);
-        let name = target
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut allowed = false;
-        if let Some(root) = &cfg.validate_root {
-            if target.parent().and_then(|slot_dir| slot_dir.parent()) == Some(root.as_path()) {
-                allowed = (target_kind == "checkout" && name == "checkout")
-                    || (target_kind == "cargo-home" && name == "cargo-home");
-            } else if target.parent() == Some(root.as_path()) {
-                allowed = target_kind == "checkout"
-                    || (target_kind == "cargo-home" && name.starts_with("validate-cargo-"));
-            }
-        }
-        if !matches!(target_kind, "checkout" | "cargo-home") {
-            return Err(format!(
-                "unknown validation recovery target kind {target_kind:?}"
-            ));
-        }
-        if !allowed {
-            let legacy_root = crate::storage_state::legacy_validate_slots_directory(cfg);
-            return Err(format!(
-                "{target_kind} path is outside both validation roots ({} and {}): {}",
-                legacy_root.display(),
-                cfg.validate_root
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "unset".to_string()),
-                target.display()
-            ));
-        }
-        validate_name(&name, "validation recovery path name")?;
-        if let Some(root) = &cfg.validate_root {
-            crate::config_validate::ensure_no_symlink_components(
-                root,
-                &target,
-                "validation recovery path",
-            )?;
-        }
-        return Ok(target);
-    }
-    let (_relative, target) =
-        crate::config_validate::relative_inside(&cfg.root, raw_path, "validation recovery path")?;
-    let validate_root = crate::storage_state::validate_slots_directory_pub(cfg);
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
-    let allowed = match target_kind {
-        "checkout" => {
-            parent == validate_root
-                || (parent == cfg.root.join("ignored") && name.starts_with("validate-fresh-"))
-        }
-        "cargo-home" => {
-            name.starts_with("validate-cargo-")
-                && (parent == validate_root
-                    || parent
-                        == cfg
-                            .root
-                            .join("ignored")
-                            .join("validate")
-                            .join("cargo-homes"))
-        }
-        _ => {
-            return Err(format!(
-                "unknown validation recovery target kind {target_kind:?}"
-            ))
-        }
-    };
-    if !allowed {
-        return Err(format!(
-            "{target_kind} path is outside the exact validation directories: {}",
-            target.display()
-        ));
-    }
-    validate_name(&name, "validation recovery path name")?;
-    Ok(target)
+    // One resolver (#2698): classify-journals and exclusion replay
+    // must accept exactly the legacy/scratch forms recovery does.
+    crate::validation_recovery::validation_recovery_target(cfg, raw_path, target_kind)
+        .map(|(_, target, _)| target)
 }
 
 fn directory_identity(value: &Value, label: &str) -> Result<()> {
@@ -3217,7 +3068,7 @@ fn scoped_operation_completed(
 }
 
 /// The exact ACTIVE row a completed scoped create produced.
-fn completed_create_expected(config: &Value, raw: &Map<String, Value>) -> Result<Value> {
+fn completed_create_expected(cfg: &Cfg, config: &Value, raw: &Map<String, Value>) -> Result<Value> {
     let machine = as_str(
         raw.get("machine").unwrap_or(&Value::Null),
         "create journal.machine",
@@ -3444,6 +3295,16 @@ fn completed_create_expected(config: &Value, raw: &Map<String, Value>) -> Result
         "handoff": Value::Null,
         "checkouts": checkouts,
     });
+    // Destinations pin the root (#2698): stamp it only for a derived
+    // scratch journal, never the current config over a legacy one.
+    let (_, derived_root) =
+        crate::active_state::require_create_journal_slot(cfg, &slot, slot_type, planned, None)?;
+    if let Some(root) = derived_root {
+        expected
+            .as_object_mut()
+            .expect("record object")
+            .insert("validate_root".to_owned(), Value::String(root));
+    }
     if task_scope.is_some() {
         expected.as_object_mut().expect("record object").insert(
             "task_scope".to_owned(),
@@ -3483,7 +3344,7 @@ fn scoped_create_completed(
     if !scoped_operation_completed(cfg, path, raw, "create", events)? {
         return Ok(());
     }
-    let expected = completed_create_expected(config, raw)?;
+    let expected = completed_create_expected(cfg, config, raw)?;
     let matches: Vec<&Value> = records
         .iter()
         .filter(|record| {

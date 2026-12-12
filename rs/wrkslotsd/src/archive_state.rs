@@ -123,6 +123,25 @@ fn archive_from_obj(
             None => cfg.layout.clone(),
             Some(value) => validate_layout(as_str(value, &format!("{label}.layout"))?)?,
         };
+        // Decode and shadow early (#2698), like Python: a bad recorded
+        // root refuses before import, checkout, or unknown-VCS
+        // quarantine handling can soften it.
+        let recorded_root = crate::active_state::decode_recorded_validate_root(
+            mapping.get("validate_root"),
+            &label,
+            &slot_type,
+        )?;
+        let owned_cfg;
+        let cfg = if let Some(root) = &recorded_root {
+            owned_cfg = {
+                let mut cloned = cfg.clone();
+                cloned.validate_root = Some(root.clone());
+                cloned
+            };
+            &owned_cfg
+        } else {
+            cfg
+        };
         let import_source = import_from_obj(
             mapping.get("import_source"),
             &format!("{label}.import_source"),
@@ -242,45 +261,29 @@ fn archive_from_obj(
                 return Err(format!("{label} differs from its historical source row"));
             }
         }
-        // Decode a validate entry under its recorded root (#2698),
-        // like Python: the current root cannot spell its paths after
-        // an unset or change, and the refusal belongs to global load.
-        let recorded_root: Option<PathBuf> = match mapping.get("validate_root") {
-            None | Some(Value::Null) => None,
-            Some(value) => {
-                Some(PathBuf::from(value.as_str().ok_or_else(|| {
-                    format!("{label}.validate_root must be a string")
-                })?))
-            }
-        };
-        let owned_cfg;
-        let cfg = if slot_type == "validate" {
-            if let Some(root) = &recorded_root {
-                owned_cfg = {
-                    let mut cloned = cfg.clone();
-                    cloned.validate_root = Some(root.clone());
-                    cloned
-                };
-                &owned_cfg
-            } else {
-                cfg
-            }
-        } else {
-            cfg
-        };
         for checkout in &checkouts {
-            // Archived rows keep their creation path (#1183): validate may
-            // name worktrees/validate or slots/validate; identity checks stay.
-            let slot_path = slot_directory(cfg, &slot, &slot_type)?;
-            let alt_slot_path = cfg.worktrees.join("validate").join(&slot);
-            let legacy_slot_path =
-                crate::storage_state::legacy_validate_slots_directory(cfg).join(&slot);
-            let mut candidates = vec![slot_path.clone(), alt_slot_path.clone()];
-            if !candidates.contains(&legacy_slot_path) {
-                candidates.push(legacy_slot_path);
-            }
-            if let Some(recorded) = &recorded_root {
-                candidates.insert(0, recorded.join(&slot));
+            // Archived rows keep their creation path (#1183), by type
+            // (#2698): an agent row names only its own slot; validate
+            // may name its recorded, configured/legacy, legacy, or
+            // worktrees/validate slot, deduplicated in that order.
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            let push = |candidates: &mut Vec<PathBuf>, path: PathBuf| {
+                if !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            };
+            if slot_type == "validate" {
+                if let Some(recorded) = &recorded_root {
+                    push(&mut candidates, recorded.join(&slot));
+                }
+                push(&mut candidates, slot_directory(cfg, &slot, &slot_type)?);
+                push(
+                    &mut candidates,
+                    crate::storage_state::legacy_validate_slots_directory(cfg).join(&slot),
+                );
+                push(&mut candidates, cfg.worktrees.join("validate").join(&slot));
+            } else {
+                push(&mut candidates, cfg.worktrees.join(&slot));
             }
             let mut expecteds = Vec::new();
             for candidate in &candidates {
@@ -373,4 +376,89 @@ pub(crate) fn parse_archive(root: Option<&Path>, machine_override: Option<&str>)
         archive_from_obj(&cfg, &value, &selected, &path.to_string_lossy())?;
     document["quarantined_records"] = json!(quarantined);
     Ok(document)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Cfg, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "wrkslotsd-archive-multiroot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("worktrees")).expect("dirs");
+        std::fs::write(root.join("live.py"), "# probe\n").expect("live");
+        std::fs::write(
+            root.join(".wrkslots.yml"),
+            "schema: 2\nmachine: node-a\nworktrees_dir: worktrees\ndefault_remote: origin\ndefault_landed_ref: refs/remotes/origin/main\nheartbeat_ttl_seconds: 60\nliveness_command: live.py\n",
+        )
+        .expect("config");
+        let (cfg, _) = load_cfg(Some(&root), None).expect("cfg");
+        (cfg, root)
+    }
+
+    fn record(path: &str) -> Value {
+        json!({
+            "archive_id": "node-a:slot-a:1:2026-10-26T02:00:00Z",
+            "slot": "slot-a", "agent": "agent-a", "task": "do work",
+            "purpose": "testing", "machine": "node-a", "generation": 1,
+            "created_at": "2026-10-26T00:00:00Z",
+            "finished_at": "2026-10-26T02:00:00Z", "mode": "remove",
+            "actor": "coordinator", "physical_storage": "removed",
+            "validation": ["gate ok"], "limitations": [],
+            "continuation": "none needed",
+            "checkouts": [{
+                "name": "repo", "path": path, "repository": "../upstream-repo",
+                "branch": "suite/work", "start_point": "a".repeat(40),
+                "remote": "origin", "remote_url_sha256": "b".repeat(64),
+                "landed_ref": "refs/remotes/origin/main", "head": "a".repeat(40),
+                "containing_remote_refs": ["refs/remotes/origin/main"], "vcs": "git"
+            }]
+        })
+    }
+
+    fn archive(cfg: &Cfg, record: Value) -> Result<(Value, Vec<Value>)> {
+        archive_from_obj(
+            cfg,
+            &json!({"schema": 2, "machine": "node-a", "revision": 3, "records": [record]}),
+            "node-a",
+            "archive",
+        )
+    }
+
+    #[test]
+    fn candidates_by_type_and_early_recorded_root() {
+        let (cfg, root) = fixture();
+        // An agent archive never claims validate storage.
+        let error = archive(&cfg, record("worktrees/validate/slot-a/repo"))
+            .expect_err("agent under legacy");
+        assert!(error.contains("path escaped its archived slot"), "{error}");
+        let mut agent_root = record("/gone/scratch/slot-a/repo");
+        agent_root["validate_root"] = json!("/gone/scratch");
+        assert!(archive(&cfg, agent_root)
+            .expect_err("agent root")
+            .contains("belongs only on a validate row"));
+        // A recorded root differing from unset config, and gone, decodes.
+        let mut scratch = record("/gone/scratch/slot-a/repo");
+        scratch["slot_type"] = json!("validate");
+        scratch["validate_root"] = json!("/gone/scratch");
+        archive(&cfg, scratch).expect("recorded scratch");
+        let mut legacy = record("worktrees/validate/slot-a/repo");
+        legacy["slot_type"] = json!("validate");
+        legacy["validate_root"] = Value::Null;
+        archive(&cfg, legacy).expect("legacy null");
+        // A bad root refuses early, never quarantines as unknown VCS.
+        let mut bad = record("relative/slot-a/repo");
+        bad["slot_type"] = json!("validate");
+        bad["validate_root"] = json!("relative");
+        bad["checkouts"][0]["vcs"] = json!("hg");
+        let error = archive(&cfg, bad).expect_err("bad root");
+        assert!(
+            error.contains("must be a canonical absolute path"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

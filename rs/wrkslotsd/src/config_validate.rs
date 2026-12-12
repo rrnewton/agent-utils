@@ -1681,7 +1681,8 @@ pub(crate) fn validate_validate_root_guarded(
         || candidate.file_name().is_none()
     {
         return Err(format!(
-            "configuration.validate_root must be a canonical absolute path: {raw:?}"
+            "configuration.validate_root must be a canonical absolute path: {}",
+            crate::storage_state::py_repr(raw)
         ));
     }
     // No symlink in any existing prefix may redirect the root.
@@ -1691,22 +1692,24 @@ pub(crate) fn validate_validate_root_guarded(
         if let Ok(metadata) = std::fs::symlink_metadata(&prefix) {
             if metadata.file_type().is_symlink() {
                 return Err(format!(
-                    "configuration.validate_root must not resolve through a symlink: {raw:?}"
+                    "configuration.validate_root must not resolve through a symlink: {}",
+                    crate::storage_state::py_repr(raw)
                 ));
             }
         }
     }
     if candidate == root || candidate.starts_with(root) {
         return Err(format!(
-            "configuration.validate_root must live outside the project checkout ({}), so validation storage stays on its own filesystem: {raw:?}",
-            root.display()
+            "configuration.validate_root must live outside the project checkout ({}), so validation storage stays on its own filesystem: {}",
+            root.display(), crate::storage_state::py_repr(raw)
         ));
     }
     for other in std::iter::once(root).chain(guarded.iter().map(PathBuf::as_path)) {
         if candidate.as_path() == other || other.starts_with(&candidate) {
             return Err(format!(
-                "configuration.validate_root must not contain {}: {raw:?}",
-                other.display()
+                "configuration.validate_root must not contain {}: {}",
+                other.display(),
+                crate::storage_state::py_repr(raw)
             ));
         }
     }
@@ -1716,8 +1719,9 @@ pub(crate) fn validate_validate_root_guarded(
             || eden.starts_with(&candidate)
         {
             return Err(format!(
-                "configuration.validate_root must not overlap the Eden mount root {}: {raw:?}",
-                eden.display()
+                "configuration.validate_root must not overlap the Eden mount root {}: {}",
+                eden.display(),
+                crate::storage_state::py_repr(raw)
             ));
         }
     }

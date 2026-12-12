@@ -95,13 +95,17 @@ fn create_plan_confined(cfg: &Cfg, path: &Path, journal_slot: &str) -> bool {
         .get("slot_type")
         .and_then(Value::as_str)
         .unwrap_or("agent");
-    let Ok(own) = slot_directory(cfg, journal_slot, slot_type) else {
+    let Some(planned) = raw.get("planned").and_then(Value::as_array) else {
+        return false;
+    };
+    // Destinations pin the base (#2698); an underivable journal
+    // proves no confinement.
+    let Some((own, _)) =
+        crate::active_state::create_journal_slot(cfg, journal_slot, slot_type, planned, None)
+    else {
         return false;
     };
     let Some(own) = resolve_real(&own) else {
-        return false;
-    };
-    let Some(planned) = raw.get("planned").and_then(Value::as_array) else {
         return false;
     };
     for item in planned {
@@ -440,24 +444,14 @@ fn listed_worktrees(repo: &Path) -> Result<BTreeSet<PathBuf>> {
     Ok(set)
 }
 
-fn expected_checkout(
-    cfg: &Cfg,
-    slot: &str,
-    name: &str,
-    slot_type: &str,
-) -> Result<(String, PathBuf)> {
-    let dir = slot_directory(cfg, slot, slot_type)?;
+fn expected_checkout(cfg: &Cfg, slot_path: &Path, name: &str) -> Result<(String, PathBuf)> {
     let destination = if cfg.layout == "flat" {
-        dir.clone()
+        slot_path.to_path_buf()
     } else {
-        dir.join(name)
+        slot_path.join(name)
     };
-    let relative = destination
-        .strip_prefix(&cfg.root)
-        .unwrap_or(&destination)
-        .to_string_lossy()
-        .replace('\\', "/");
-    Ok((relative, destination))
+    let spelling = crate::active_state::stored_spelling(cfg, &destination)?;
+    Ok((spelling, destination))
 }
 
 fn field(value: &Value, key: &str) -> String {
@@ -605,9 +599,12 @@ fn journal_disjoint_from_create(
         .and_then(Value::as_str)
         .or_else(|| raw.get("slot_type").and_then(Value::as_str))
         .unwrap_or("agent");
+    let record_value = record
+        .map(|record| Value::Object(record.clone()))
+        .unwrap_or(Value::Null);
     let (Ok(requested), Ok(other)) = (
         slot_directory(cfg, requested_slot, requested_slot_type),
-        slot_directory(cfg, slot, slot_type),
+        crate::active_state::record_value_slot_directory(cfg, slot, slot_type, &record_value),
     ) else {
         return false;
     };
@@ -616,8 +613,8 @@ fn journal_disjoint_from_create(
     }
     if let Some(fenced) = raw.get("fenced").and_then(Value::as_str) {
         if !fenced.is_empty() {
-            let Ok((_, fenced_path)) =
-                crate::config_validate::relative_inside(&cfg.root, fenced, "finish journal.fenced")
+            let Ok(fenced_path) =
+                crate::finish_write::stored_path(cfg, fenced, "finish journal.fenced")
             else {
                 return false;
             };
@@ -1665,13 +1662,14 @@ fn classify_one(
     if progress > (created.len() * journal_hooks.len()) as i64 {
         return Err("create journal ran hooks for an unrecorded checkout".to_string());
     }
-    let slot_path = slot_directory(cfg, &slot, &slot_type)?;
+    let (slot_path, _) =
+        crate::active_state::require_create_journal_slot(cfg, &slot, &slot_type, &planned, None)?;
     let mut observed: Vec<Value> = Vec::new();
     let mut dirty: Vec<String> = Vec::new();
     let mut expected_entries: BTreeSet<String> = BTreeSet::new();
     for item in &planned {
         let name = field(item, "name");
-        let (expected_path, destination) = expected_checkout(cfg, &slot, &name, &slot_type)?;
+        let (expected_path, destination) = expected_checkout(cfg, &slot_path, &name)?;
         if field(item, "destination") != expected_path {
             return Err(format!(
                 "create journal destination for {name} does not match slot {slot}"
@@ -1810,13 +1808,16 @@ fn classify_one(
             ));
         }
         if cfg.layout == "nested" {
-            let entries: BTreeSet<String> = std::fs::read_dir(&slot_path)
+            let mut entries: BTreeSet<String> = std::fs::read_dir(&slot_path)
                 .map(|rd| {
                     rd.flatten()
                         .map(|e| e.file_name().to_string_lossy().into_owned())
                         .collect()
                 })
                 .unwrap_or_default();
+            if slot_type == "validate" {
+                entries.remove("cargo-home");
+            }
             if entries != expected_entries {
                 return Err(format!(
                     "create journal slot {slot:?} contains unrecorded paths"
@@ -1833,18 +1834,16 @@ fn classify_one(
             if completed && *state_machine == machine && field(record, "slot") == slot {
                 continue;
             }
-            let active_path = slot_directory(
+            let active_type = field(record, "slot_type");
+            let active_path = crate::active_state::record_value_slot_directory(
                 cfg,
                 &field(record, "slot"),
-                {
-                    let t = field(record, "slot_type");
-                    if t.is_empty() {
-                        "agent".to_string()
-                    } else {
-                        t
-                    }
-                }
-                .as_str(),
+                if active_type.is_empty() {
+                    "agent"
+                } else {
+                    &active_type
+                },
+                record,
             )?;
             if within(&slot_path, &active_path) || within(&active_path, &slot_path) {
                 return Err(format!(

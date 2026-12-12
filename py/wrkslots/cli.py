@@ -2228,6 +2228,9 @@ class CacheSlot:
     machine: str
     checkouts: tuple[Checkout, ...]
     state: str = "active"
+    #: The exact slot directory (#2698); never rediscovered by name,
+    #: where a same-name directory in the other root could win.
+    slot_path: Path | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -5143,11 +5146,18 @@ def _same_filesystem(path: Path, anchor: Path) -> bool:
         return False
 
 
-def _cleanup_fs_anchor(config: Config) -> Path:
-    """The configured filesystem a sealed validate target must share."""
+def _cleanup_fs_anchor(config: Config, path: Path) -> Path:
+    """The configured filesystem a sealed validate target must share.
+
+    The validation base containing the target (#2698): a legacy seal
+    must not be judged against a configured root's filesystem.
+    """
 
     if config.worktrees_image is not None:
         return config.worktrees_image.mount_point(config.control, config.worktrees)
+    for base in _validate_bases(config):
+        if _path_is_within(path, base):
+            return base
     return _validate_slots_directory(config)
 
 
@@ -5786,6 +5796,31 @@ def _validate_eden_probe_slice(raw: object) -> str:
 VALIDATE_ROOT_MIN_VERSION = "0.11.0"
 
 
+def _canonical_validate_root(value: str, label: str) -> Path:
+    """One validation root spelling: canonical and absolute (#2698).
+
+    Shared by the configuration, active rows and archives. Rows and
+    archives require only this: they must still decode after the key
+    is unset or changed, when the root may be gone, so the
+    configuration's outside-project, symlink and overlap checks do
+    not apply to them.
+    """
+
+    candidate = Path(value)
+    if (
+        not candidate.is_absolute()
+        # normpath preserves a leading "//" (POSIX), Rust does not.
+        or value.startswith("//")
+        or value != os.path.normpath(value)
+        or ".." in candidate.parts
+        or not candidate.name
+    ):
+        raise StateError(
+            f"{label} must be a canonical absolute path: {value!r}"
+        )
+    return candidate
+
+
 def _validate_validate_root(
     raw: object,
     root: Path,
@@ -5795,17 +5830,7 @@ def _validate_validate_root(
     """The configured validation root: absolute, canonical, outside the project."""
 
     value = _as_str(raw, "configuration.validate_root")
-    candidate = Path(value)
-    if (
-        not candidate.is_absolute()
-        or value != os.path.normpath(value)
-        or ".." in candidate.parts
-        or not candidate.name
-    ):
-        raise StateError(
-            "configuration.validate_root must be a canonical absolute path: "
-            f"{value!r}"
-        )
+    candidate = _canonical_validate_root(value, "configuration.validate_root")
     if Path(os.path.realpath(value)) != candidate:
         raise StateError(
             "configuration.validate_root must not resolve through a symlink: "
@@ -5884,15 +5909,26 @@ def _eden_mount_path(config: Config, slot: str, slot_type: str) -> Path:
     return _eden_mount_root(config) / slot_type / slot
 
 
-def _eden_slot_path(config: Config, mount: Path, checkout: Checkout) -> Path:
+def _eden_slot_path(
+    config: Config,
+    mount: Path,
+    checkout: Checkout,
+    slot_path: Path | None = None,
+) -> Path:
     """The slot directory owning an Eden checkout's daemon state.
 
-    Outside mounts name their slot and type in their last two
-    components; in-slot mounts (current ``checkout`` and the legacy
-    ``<name>`` form) sit directly inside the slot.
+    A caller that holds the record (or a fenced path) passes its
+    exact directory (#2698): an outside validate mount names only
+    slot and type, which cannot tell the legacy root from a
+    configured one, and existence must never disambiguate. Without
+    it, outside mounts resolve by name and in-slot mounts (current
+    ``checkout`` and the legacy ``<name>`` form) sit directly inside
+    the slot.
     """
 
     del checkout
+    if slot_path is not None:
+        return slot_path
     root = _eden_mount_root(config)
     if mount.is_relative_to(root):
         slot_type = mount.parent.name
@@ -6840,9 +6876,15 @@ def _activate_representation(config: Config, *, mount: bool = True) -> None:
     """
 
     global _OWNED_REPRESENTATION_MOUNTS, _STALE_REPRESENTATION_MOUNTS, _DISCARDED_STALE_MOUNTS
-    slotimage.register_layout(
-        config.control, lambda slot_type, slot: _slot_directory(config, slot, slot_type)
-    )
+    def image_candidates(slot_type: str, slot: str) -> Path | tuple[Path, ...]:
+        # Per-slot images survive a configured root (#2698): a legacy
+        # validate image still loads at its legacy location.
+        if slot_type == "validate":
+            _validate_name(slot, "slot")
+            return tuple(base / slot for base in _validate_bases(config))
+        return _slot_directory(config, slot, slot_type)
+
+    slotimage.register_layout(config.control, image_candidates)
     if not slotimage.images_root(config.control).exists():
         _OWNED_REPRESENTATION_MOUNTS = frozenset()
         _STALE_REPRESENTATION_MOUNTS = frozenset()
@@ -12059,17 +12101,7 @@ def _record_from_obj(value: object, label: str) -> ActiveRecord:
     if record.validate_root is not None:
         if record.slot_type != "validate":
             raise StateError(f"{label}.validate_root belongs only on a validate row")
-        candidate = Path(record.validate_root)
-        if (
-            not candidate.is_absolute()
-            or record.validate_root != os.path.normpath(record.validate_root)
-            or ".." in candidate.parts
-            or not candidate.name
-        ):
-            raise StateError(
-                f"{label}.validate_root must be a canonical absolute path: "
-                f"{record.validate_root!r}"
-            )
+        _canonical_validate_root(record.validate_root, f"{label}.validate_root")
     if record.coordinator_recovery_note is not None and record.owner is not None:
         raise StateError(f"{label} has coordinator recovery evidence for a bound owner")
     _assert_task_scope_matches_owner(record.task_scope, record.owner, f"{label}.task_scope")
@@ -12325,13 +12357,18 @@ def _archive_record_from_obj(
         raise StateError(f"{label}.validate_root must be a string")
     if mapping.get("validate_root") is not None and slot_type != "validate":
         raise StateError(f"{label}.validate_root belongs only on a validate row")
+    recorded_root: Path | None = None
     if slot_type == "validate" and isinstance(mapping.get("validate_root"), str):
+        # Canonical absolute only, like an active row (#2698): a
+        # relative, ``..``, trailing-slash or ``/`` root must not
+        # self-certify through candidates built from itself.
+        recorded_root = _canonical_validate_root(
+            str(mapping["validate_root"]), f"{label}.validate_root"
+        )
         # Decode under the row's own root (#2698): after an unset or
         # change the current root cannot spell its paths, and the
         # by-name refusal belongs to global-state validation.
-        config = dataclasses.replace(
-            config, validate_root=Path(str(mapping["validate_root"]))
-        )
+        config = dataclasses.replace(config, validate_root=recorded_root)
     import_source = _import_source_from_obj(
         mapping.get("import_source"), f"{label}.import_source"
     )
@@ -12414,9 +12451,8 @@ def _archive_record_from_obj(
         # An Eden checkout keeps its Eden layout (<slot>/checkout under
         # flat), never the Git one (#1554).
         candidates = _historical_slot_candidates(config, slot, slot_type)
-        recorded = mapping.get("validate_root")
-        if isinstance(recorded, str):
-            candidates = [Path(str(recorded)) / slot, *candidates]
+        if recorded_root is not None:
+            candidates = [recorded_root / slot, *candidates]
         expecteds = {
             _stored_spelling(
                 config,
@@ -17967,7 +18003,7 @@ def _prewarm_dead_mount_discovery(
         if state is None:
             return
         record = _find_record(state, slot)
-        acted = _slot_directory(config, record.slot, record.slot_type)
+        acted = _record_slot_directory(config, record)
         _discover_dead_mounts(config, states, acted)
     except Exception:  # noqa: BLE001 -- the locked report repeats and reports it
         return
@@ -18325,10 +18361,7 @@ def _registry_storage_inconsistencies(
     record_by_slot_identity = {
         (record.slot_type, record.slot): record for record in records
     }
-    expected = {
-        slot_type: {record.slot for record in records if record.slot_type == slot_type}
-        for slot_type in SLOT_TYPES
-    }
+    census_roots = _slot_census_roots(config, records)
     vcs = _GitVcs() if vcs is None else vcs
     listed_by_repository: dict[Path, set[Path]] = {}
     common_by_repository: dict[Path, Path] = {}
@@ -18615,8 +18648,9 @@ def _registry_storage_inconsistencies(
             listed_by_repository[repository]
         )
 
+    # Longest first: the legacy root can sit inside the agent root.
     slot_roots = sorted(
-        _slot_roots(config).items(), key=lambda item: len(item[1].parts), reverse=True
+        census_roots, key=lambda item: len(item[1].parts), reverse=True
     )
     for common, registered_paths in sorted(listed_by_common.items()):
         source = source_by_common[common]
@@ -18626,7 +18660,7 @@ def _registry_storage_inconsistencies(
             managed = next(
                 (
                     (slot_type, root)
-                    for slot_type, root in slot_roots
+                    for slot_type, root, _expected in slot_roots
                     if _path_is_within(registered_path, root)
                 ),
                 None,
@@ -18636,9 +18670,18 @@ def _registry_storage_inconsistencies(
             slot_type, root = managed
             relative = registered_path.relative_to(root)
             slot = relative.parts[0] if relative.parts else None
-            matched_record = (
+            # Only the root the row was recorded under attributes a
+            # registration to it; a same-name impostor in the other
+            # validation root stays a directory finding (#2698).
+            candidate = (
                 record_by_slot_identity.get((slot_type, slot))
                 if slot is not None
+                else None
+            )
+            matched_record = (
+                candidate
+                if candidate is not None
+                and _record_slot_directory(config, candidate).parent == root
                 else None
             )
             note(
@@ -18666,7 +18709,7 @@ def _registry_storage_inconsistencies(
                 machine=None if matched_record is None else matched_record.machine,
             )
 
-    for slot_type, root in _slot_roots(config).items():
+    for slot_type, root, expected in census_roots:
         if not root.exists() and not root.is_symlink():
             continue
         if root.is_symlink() or not root.is_dir():
@@ -18701,7 +18744,7 @@ def _registry_storage_inconsistencies(
                 slot_type=slot_type,
             )
             continue
-        for slot in sorted(actual - expected[slot_type]):
+        for slot in sorted(actual - expected):
             remedy = (
                 f"inspect the directory, then run 'wrkslots register {slot} --help' to "
                 "record a live agent slot"
@@ -18727,6 +18770,8 @@ def _registry_storage_inconsistencies(
                 item.slot or "",
                 item.checkout or "",
                 item.kind,
+                # Same name in both validation roots: path order (#2698).
+                item.detail,
             ),
         )
     )
@@ -19042,6 +19087,9 @@ def _completed_create_record(
             _as_list(raw["created"], "create journal.created")
         )
     )
+    _slot_path, derived_root = _require_create_journal_slot(
+        config, slot, slot_type, planned
+    )
     if len(created) != len(planned):
         raise StateError("completed create journal has an incomplete checkout plan")
     for item, checkout in zip(planned, created, strict=True):
@@ -19126,6 +19174,7 @@ def _completed_create_record(
         handoff=None,
         checkouts=created,
         task_scope=task_scope,
+        validate_root=derived_root,
         harness_checkout_reason=(
             None
             if raw.get("harness_checkout_reason") is None
@@ -19635,14 +19684,18 @@ def _create_journal_items(
             raise StateError(
                 "failed-to-start create hook has invalid completion details"
             )
-    slot_path = _slot_directory(config, slot, slot_type)
+    slot_path, _derived_root = _require_create_journal_slot(
+        config, slot, slot_type, planned
+    )
     created_by_name = {item.name: item for item in created}
     observed: list[Checkout] = []
     dirty: list[str] = []
     expected_entries: set[str] = set()
     vcs = _GitVcs()
     for item in planned:
-        expected_path, destination = _checkout_path(config, slot, item.name, slot_type)
+        expected_path, destination = _checkout_path_for_layout(
+            config, slot, item.name, slot_type, config.layout, slot_path=slot_path
+        )
         if item.destination != expected_path:
             raise StateError(
                 f"create journal destination for {item.name} does not match slot {slot}"
@@ -19906,7 +19959,7 @@ def _journal_disjoint_from_create(
         recorded = record_map.get("validate_root")
         if slot_type == "validate" and isinstance(recorded, str):
             other_path = Path(recorded) / slot
-        elif slot_type == "validate" and recorded is None and "validate_root" not in record_map:
+        elif slot_type == "validate" and recorded is None:
             other_path = _legacy_validate_slots_directory(config) / slot
         else:
             other_path = _slot_directory(
@@ -20132,12 +20185,12 @@ def _create_plan_confined_to_slot(
     if not isinstance(slot_type, str) or slot_type not in SLOT_TYPES:
         return False
     try:
-        own = Path(
-            os.path.realpath(_slot_directory(config, slot, slot_type))
-        )
-        planned = _as_list(raw.get("planned", []), "create journal.planned")
-        for index, item in enumerate(planned):
-            entry = _planned_from_obj(item, f"create journal.planned[{index}]")
+        planned = _raw_create_planned(raw) if "planned" in raw else ()
+        derived = _create_journal_slot(config, slot, slot_type, planned)
+        if derived is None:
+            return False
+        own = Path(os.path.realpath(derived[0]))
+        for entry in planned:
             destination = Path(
                 os.path.realpath(
                     _stored_path(
@@ -20172,9 +20225,13 @@ def _journal_dead_mount(
     if slot_type not in SLOT_TYPES:
         return None
     try:
-        slot_path = _slot_directory(config, slot, slot_type)
-    except Refusal:
+        planned = _raw_create_planned(raw) if slot_type == "validate" else ()
+        derived = _create_journal_slot(config, slot, slot_type, planned)
+    except (Refusal, StateError, KeyError, TypeError, ValueError):
         return None
+    if derived is None:
+        return None
+    slot_path = derived[0]
     for point in _DEAD_MOUNT_FINDINGS.get():
         if _path_is_within(point, slot_path):
             return point
@@ -20678,6 +20735,7 @@ class _QuarantinePlan:
     artifacts: tuple[dict[str, object], ...]
     already_journaled_sequence: int | None
     already_quarantine_path: str | None
+    slot_path: Path
 
 
 def _quarantine_artifacts(
@@ -20690,7 +20748,12 @@ def _quarantine_artifacts(
 ) -> tuple[dict[str, object], ...]:
     """Every partial artifact the journal names, with existence (#1086c)."""
     artifacts: list[dict[str, object]] = []
-    slot_path = _slot_directory(config, slot, slot_type)
+    # Fall back on an unmatched plan (#2698): a genuinely corrupt
+    # journal stays quarantinable.
+    derived = _create_journal_slot(config, slot, slot_type, _raw_create_planned(raw))
+    slot_path = derived[0] if derived is not None else _slot_directory(
+        config, slot, slot_type
+    )
     artifacts.append(
         {
             "kind": "slot-directory",
@@ -20888,7 +20951,10 @@ def _quarantine_plan(config: Config, slot: str) -> _QuarantinePlan:
             "roll it back) instead of quarantining it"
         )
     slot_type = _as_str(raw.get("slot_type", "agent"), "create journal.slot_type")
-    slot_path = _slot_directory(config, slot, slot_type)
+    derived = _create_journal_slot(config, slot, slot_type, _raw_create_planned(raw))
+    slot_path = derived[0] if derived is not None else _slot_directory(
+        config, slot, slot_type
+    )
     planned_paths = [slot_path]
     for index, item in enumerate(
         _as_list(raw["planned"], "create journal.planned")
@@ -20951,6 +21017,7 @@ def _quarantine_plan(config: Config, slot: str) -> _QuarantinePlan:
         ),
         already_journaled_sequence=sequence,
         already_quarantine_path=already_path,
+        slot_path=slot_path,
     )
 
 
@@ -21046,7 +21113,9 @@ def _cmd_quarantine_journal(args: argparse.Namespace) -> int:
     slot = _validate_name(args.slot, "slot")
     _reset_dead_mount_findings()
     plan = _quarantine_plan(config, slot)
-    _report_dead_mounts(config, (), slot=plan.slot, slot_type=plan.slot_type)
+    _report_dead_mounts(
+        config, (), slot=plan.slot, slot_type=plan.slot_type, acted=plan.slot_path
+    )
     if not args.yes:
         payload = _quarantine_payload(plan, action="dry-run", reason=reason)
         if args.format == "json":
@@ -22711,10 +22780,6 @@ def _assert_registry_storage_consistent(
 ) -> RegistryStorageFindings:
     scope_to_target = scope_to_target or target_slot is not None
     records = [record for state in states for record in state.slots]
-    expected_slots = {
-        slot_type: {record.slot for record in records if record.slot_type == slot_type}
-        for slot_type in SLOT_TYPES
-    }
     # ⚠️ ONE ROW'S DEFECT MUST NOT REFUSE ANOTHER SLOT'S COMMAND. This loop
     # raised on the FIRST inconsistent record it reached, so a command naming
     # slot X died on a defect in unrelated slot Y and the message named Y. The
@@ -22770,8 +22835,12 @@ def _assert_registry_storage_consistent(
             if not scope_to_target or record.slot == target_slot:
                 raise
             stale.append(f"{record.slot_type}:{record.slot}")
+    # No dedup (#2698): one orphan name in both validation roots is
+    # two directories. allowed_unregistered_slot still exempts that
+    # name in both for one command; its exact target is proven
+    # independently and the other directory is reflagged next census.
     unexpected: list[str] = []
-    for slot_type, root in _slot_roots(config).items():
+    for slot_type, root, expected_slots in _slot_census_roots(config, records):
         if not root.exists():
             continue
         if root.is_symlink() or not root.is_dir():
@@ -22790,7 +22859,7 @@ def _assert_registry_storage_consistent(
             )
         }
         unexpected.extend(
-            f"{slot_type}:{slot}" for slot in sorted(actual_slots - expected_slots[slot_type])
+            f"{slot_type}:{slot}" for slot in sorted(actual_slots - expected_slots)
         )
     # Only registration findings are used, and they depend on the worktree lists
     # alone, so the per-checkout identity probes are skipped.
@@ -22999,7 +23068,14 @@ def _dead_mount_owner(
 ) -> str | None:
     """The slot a dead mount point belongs to, by directory or by record."""
 
-    for slot_type, root in _slot_roots(config).items():
+    # Longest first (#2698): the legacy root can sit inside the agent
+    # root, whose first component would name slot ``validate``.
+    roots = sorted(
+        (config.worktrees, *_validate_bases(config)),
+        key=lambda root: len(root.parts),
+        reverse=True,
+    )
+    for root in roots:
         if _path_is_within(point, root):
             relative = point.relative_to(root)
             if relative.parts:
@@ -23137,7 +23213,7 @@ def _discover_dead_mounts(
         entries = _read_self_mount_entries()
     except Exception:
         return
-    roots = tuple(_slot_roots(config).values())
+    roots = (config.worktrees, *_validate_bases(config))
     checkouts: list[Path] = []
     for state in states:
         for record in state.slots:
@@ -23181,6 +23257,7 @@ def _report_dead_mounts(
     slot: str,
     slot_type: str,
     probe_scope: _DeadMountProbeScope = "fleet",
+    acted: Path | None = None,
 ) -> None:
     """Report this command's dead FUSE findings; refuse its own slot's (#1802).
 
@@ -23192,7 +23269,8 @@ def _report_dead_mounts(
     (#2835).
     """
 
-    acted = _slot_directory(config, slot, slot_type)
+    if acted is None:
+        acted = _slot_directory(config, slot, slot_type)
     _discover_dead_mounts(config, states, acted, probe_scope=probe_scope)
     reported = _DEAD_MOUNT_REPORTED.get()
     for point in _DEAD_MOUNT_FINDINGS.get():
@@ -23231,6 +23309,7 @@ def _report_dead_for_record(
         slot=record.slot,
         slot_type=record.slot_type,
         probe_scope=probe_scope,
+        acted=_record_slot_directory(config, record),
     )
 
 
@@ -23253,13 +23332,42 @@ def _report_dead_for_journal(
                 _report_dead_for_record(config, states, record)
                 return
     slot_type = raw.get("slot_type")
-    _report_dead_mounts(
-        config,
-        states,
-        slot=slot,
-        slot_type=slot_type
+    resolved_type = (
+        slot_type
         if isinstance(slot_type, str) and slot_type in SLOT_TYPES
-        else "agent",
+        else "agent"
+    )
+    # Best-effort exact path (#2698): the embedded row, else a
+    # create/Eden derivation, else the current directory. A
+    # malformed journal must not raise before strict recovery.
+    acted: Path | None = None
+    embedded = raw.get("record")
+    if isinstance(embedded, Mapping):
+        try:
+            embedded_record = _record_from_obj(embedded, "journal.record")
+            if embedded_record.slot == slot:
+                acted = _record_slot_directory(config, embedded_record)
+                resolved_type = embedded_record.slot_type
+        except (Refusal, StateError, KeyError, TypeError, ValueError):
+            acted = None
+    if acted is None:
+        try:
+            if raw.get("kind") == _CREATE_EDEN_KIND:
+                acted = _parse_eden_create_journal(config, raw).slot_path
+            elif "planned" in raw:
+                derived = _create_journal_slot(
+                    config, slot, resolved_type, _raw_create_planned(raw)
+                )
+                acted = derived[0] if derived is not None else None
+        except (Refusal, StateError, KeyError, TypeError, ValueError):
+            acted = None
+    if acted is None:
+        try:
+            acted = _slot_directory(config, slot, resolved_type)
+        except (Refusal, StateError, KeyError, TypeError, ValueError):
+            return
+    _report_dead_mounts(
+        config, states, slot=slot, slot_type=resolved_type, acted=acted
     )
 
 
@@ -24105,7 +24213,7 @@ def _validation_exclusion_doctor_findings(
     """
 
     anchors = [
-        _validate_slots_directory(config),
+        *_validate_bases(config),
         config.root / "ignored" / "validate" / "cargo-homes",
         _frozen_validation_directory(config),
     ]
@@ -32280,6 +32388,120 @@ def _record_slot_directory(config: Config, record: ActiveRecord) -> Path:
     return _slot_directory(config, record.slot, record.slot_type)
 
 
+def _validate_bases(config: Config) -> tuple[Path, ...]:
+    """Every validation root a reader may meet (#2698): legacy, then configured.
+
+    The census order (``_slot_census_roots``), deduped; derivation
+    from an exact destination does not depend on the order, but one
+    order everywhere keeps listings stable.
+    """
+
+    bases = [_legacy_validate_slots_directory(config)]
+    if config.validate_root is not None:
+        bases.append(config.validate_root)
+    return tuple(dict.fromkeys(bases))
+
+
+def _create_journal_slot(
+    config: Config,
+    slot: str,
+    slot_type: str,
+    planned: Sequence[PlannedCheckout],
+    layout: str | None = None,
+) -> tuple[Path, str | None] | None:
+    """The slot a create journal's destinations pin, and its root (#2698).
+
+    An agent journal uses the ordinary slot directory. A validate
+    journal carries no root field: its destinations already pin
+    legacy versus the configured root, so the one base under which
+    every destination is exactly the stored spelling of its checkout
+    wins, purely lexically -- no filesystem or symlink probe, and
+    never an arbitrary absolute root a journal could use to
+    authorize deletion anywhere. A mixed, empty or unmatched plan
+    (a changed or unset key over a scratch journal) is None. The
+    second item is the ``validate_root`` to stamp: the configured
+    root for a scratch journal, None for legacy or agent.
+    """
+
+    if slot_type != "validate":
+        return _slot_directory(config, slot, slot_type), None
+    _validate_name(slot, "slot")
+    if not planned:
+        return None
+    for base in _validate_bases(config):
+        if all(
+            item.destination
+            == _stored_spelling(
+                config,
+                _checkout_destination(
+                    base / slot, layout or config.layout, item.name
+                ),
+            )
+            for item in planned
+        ):
+            return base / slot, (
+                str(base) if base == config.validate_root else None
+            )
+    return None
+
+
+def _create_journal_destination_error(
+    config: Config, slot: str, name: str, destination: str
+) -> StateError:
+    # The old "create journal destination for ... does not match slot
+    # ..." prefix stays: classification and its tests branch on it.
+    current = config.validate_root if config.validate_root is not None else "unset"
+    return StateError(
+        f"create journal destination for {name} does not match slot {slot} "
+        f"under legacy {_legacy_validate_slots_directory(config)} or "
+        f"configured validate_root {current}: {destination!r}; restore the "
+        "validate_root the journal was created under, or repair the journal"
+    )
+
+
+def _require_create_journal_slot(
+    config: Config,
+    slot: str,
+    slot_type: str,
+    planned: Sequence[PlannedCheckout],
+    layout: str | None = None,
+) -> tuple[Path, str | None]:
+    """``_create_journal_slot``, refusing an unmatched plan by name."""
+
+    derived = _create_journal_slot(config, slot, slot_type, planned, layout)
+    if derived is not None:
+        return derived
+    if not planned:
+        raise StateError("create journal contains no planned checkouts")
+    # Name the first destination no base spells, else the first that
+    # pins a different base from the plan's opening destination.
+    singles = [
+        _create_journal_slot(config, slot, slot_type, (item,), layout)
+        for item in planned
+    ]
+    offending = next(
+        (item for item, single in zip(planned, singles) if single is None),
+        next(
+            (
+                item
+                for item, single in zip(planned, singles)
+                if single != singles[0]
+            ),
+            planned[0],
+        ),
+    )
+    raise _create_journal_destination_error(
+        config, slot, offending.name, offending.destination
+    )
+
+
+def _raw_create_planned(raw: Mapping[str, object]) -> tuple[PlannedCheckout, ...]:
+    return tuple(
+        _planned_from_obj(item, f"create journal.planned[{index}]")
+        for index, item in enumerate(_as_list(raw["planned"], "create journal.planned"))
+    )
+
+
 def _stored_spelling(config: Config, absolute: Path) -> str:
     """The one stored spelling of a managed path (#2698).
 
@@ -32307,7 +32529,15 @@ def _validate_image_directory(config: Config) -> Path:
 
 
 def _is_validate_storage_entry(config: Config, entry: Path) -> bool:
-    return entry in (_validate_slots_directory(config), _validate_image_directory(config))
+    # The legacy root stays storage after a root is configured (#2698):
+    # in the plain layout it is worktrees/validate (also the image
+    # directory's spelling), and in the slots layout it is a sibling
+    # of the agent root, so naming it is exact in every layout.
+    return entry in (
+        _validate_slots_directory(config),
+        _legacy_validate_slots_directory(config),
+        _validate_image_directory(config),
+    )
 
 
 def _is_eden_backing_entry(config: Config, entry: Path) -> bool:
@@ -32326,6 +32556,35 @@ def _slot_roots(config: Config) -> dict[str, Path]:
         "agent": config.worktrees,
         "validate": _validate_slots_directory(config),
     }
+
+
+def _slot_census_roots(
+    config: Config, records: Sequence[ActiveRecord] = ()
+) -> tuple[tuple[str, Path, frozenset[str]], ...]:
+    """(slot type, root, names claimed there) for every censused root (#2698).
+
+    Creation uses ``_slot_roots``, but a census must also see the
+    legacy validation root after a root is configured, with each root
+    claiming only the rows recorded under it. Unset, the legacy root
+    is the configured directory, so this is exactly the old roots. A
+    distinct root a row merely supplies is never added: the recorded
+    roots are already proven against the configuration.
+    """
+
+    roots = [("agent", config.worktrees)] + [
+        ("validate", base) for base in _validate_bases(config)
+    ]
+    expected: dict[tuple[str, Path], set[str]] = {
+        key: set() for key in dict.fromkeys(roots)
+    }
+    for record in records:
+        key = (record.slot_type, _record_slot_directory(config, record).parent)
+        if key in expected:
+            expected[key].add(record.slot)
+    return tuple(
+        (slot_type, root, frozenset(names))
+        for (slot_type, root), names in expected.items()
+    )
 
 
 def _slot_directory(config: Config, slot: str, slot_type: str = "agent") -> Path:
@@ -32386,18 +32645,25 @@ def _checkout_path_for_layout(
     slot_type: str,
     layout: str,
     vcs: str = "git",
+    slot_path: Path | None = None,
 ) -> tuple[str, Path]:
     _validate_name(slot, "slot")
     _validate_name(name, "checkout name")
     _validate_layout(layout)
-    slot_path = _slot_directory(config, slot, slot_type)
+    if slot_path is None:
+        slot_path = _slot_directory(config, slot, slot_type)
     if vcs == "eden":
         # Eden mounts live outside the project (#1730); the stored
         # path is the absolute mount, never a project-relative path.
         destination = _eden_mount_path(config, slot, slot_type)
         return str(destination), destination
     destination = _checkout_destination(slot_path, layout, name, vcs)
-    if slot_type == "validate" and config.validate_root is not None:
+    # Containment, not the key's mere presence (#2698): a legacy
+    # slot under a configured root keeps its project-relative
+    # spelling and project symlink anchor.
+    if config.validate_root is not None and destination.is_relative_to(
+        config.validate_root
+    ):
         # Validation storage outside the project (#2698): the stored
         # path is absolute, like an Eden mount, never project-relative.
         _ensure_no_symlink_components(config.validate_root, destination, "checkout")
@@ -38722,7 +38988,9 @@ def _assert_cache_policy_untracked(
     )
 
 
-def _eden_draft_ledger_path(config: Config, checkout: Checkout) -> Path:
+def _eden_draft_ledger_path(
+    config: Config, checkout: Checkout, slot_path: Path | None = None
+) -> Path:
     """Sidecar holding one Eden checkout's own draft nodes (#1925).
 
     Under the slot's ``.eden-state``: already an allowed slot-dir
@@ -38731,7 +38999,7 @@ def _eden_draft_ledger_path(config: Config, checkout: Checkout) -> Path:
     """
 
     path = _stored_path(config, checkout.path, "checkout path")
-    slot_path = _eden_slot_path(config, path, checkout)
+    slot_path = _eden_slot_path(config, path, checkout, slot_path)
     return slot_path / ".eden-state" / "wrkslots-drafts" / f"{checkout.name}.json"
 
 
@@ -38805,6 +39073,7 @@ def _capture_eden_draft_ledger(
     replace: bool = False,
     clear_error: bool = False,
     current_nodes: tuple[str, ...] | None = None,
+    slot_path: Path | None = None,
 ) -> eden.DraftLedger | None:
     """Union this mount's current draft stack into its ledger.
 
@@ -38826,7 +39095,7 @@ def _capture_eden_draft_ledger(
     """
 
     runner = _accounting_runner(runner)
-    path = _eden_draft_ledger_path(config, checkout)
+    path = _eden_draft_ledger_path(config, checkout, slot_path)
     if not create and not rebuild and not path.exists() and not path.is_symlink():
         return None
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -38987,6 +39256,7 @@ def _eden_scoped_draft_nodes(
     author: str | None = None,
     created_at: str | None = None,
     candidates_since: str | None = None,
+    slot_path: Path | None = None,
 ) -> tuple[str, ...]:
     """This checkout's own draft nodes for finish accounting (#1925).
 
@@ -39020,7 +39290,7 @@ def _eden_scoped_draft_nodes(
     """
 
     runner = _accounting_runner(runner)
-    path = _eden_draft_ledger_path(config, checkout)
+    path = _eden_draft_ledger_path(config, checkout, slot_path)
     existing = _load_eden_draft_ledger(
         path, slot=slot, checkout=checkout, generation=generation
     )
@@ -39036,7 +39306,7 @@ def _eden_scoped_draft_nodes(
     try:
         captured = _capture_eden_draft_ledger(
             config, checkout, slot=slot, generation=generation,
-            runner=runner, create=False,
+            runner=runner, create=False, slot_path=slot_path,
         )
     except eden.EdenError as exc:
         raise Refusal(str(exc)) from exc
@@ -39153,6 +39423,7 @@ def _eden_salvage_draft_nodes(
     slot: str,
     generation: int | None,
     runner: eden.Runner,
+    slot_path: Path | None = None,
 ) -> tuple[str, ...]:
     """Own-draft census for dead-owner Eden salvage (#2824).
 
@@ -39176,7 +39447,7 @@ def _eden_salvage_draft_nodes(
     """
 
     runner = _accounting_runner(runner)
-    path = _eden_draft_ledger_path(config, checkout)
+    path = _eden_draft_ledger_path(config, checkout, slot_path)
     existing = _load_eden_draft_ledger(
         path, slot=slot, checkout=checkout, generation=generation
     )
@@ -39192,7 +39463,7 @@ def _eden_salvage_draft_nodes(
     try:
         captured = _capture_eden_draft_ledger(
             config, checkout, slot=slot, generation=generation,
-            runner=runner, create=False,
+            runner=runner, create=False, slot_path=slot_path,
         )
     except eden.EdenError as exc:
         raise Refusal(str(exc)) from exc
@@ -39249,7 +39520,9 @@ def _sibling_draft_nodes(
                 continue
             try:
                 ledger = _load_eden_draft_ledger(
-                    _eden_draft_ledger_path(config, sibling),
+                    _eden_draft_ledger_path(
+                        config, sibling, _record_slot_directory(config, record)
+                    ),
                     slot=record.slot, checkout=sibling, generation=None,
                 )
             except (StateError, Refusal, OSError):
@@ -39262,7 +39535,10 @@ def _sibling_draft_nodes(
 
 
 def _assert_eden_checkout_safe(
-    config: Config, checkout: Checkout, runner: eden.Runner | None = None
+    config: Config,
+    checkout: Checkout,
+    runner: eden.Runner | None = None,
+    slot_path: Path | None = None,
 ) -> Checkout:
     """Eden analogue of the git safety proof: daemon, revision, clean tree."""
 
@@ -39270,7 +39546,7 @@ def _assert_eden_checkout_safe(
         runner = _eden_runner
 
     path = _stored_path(config, checkout.path, "checkout path")
-    slot_path = _eden_slot_path(config, path, checkout)
+    slot_path = _eden_slot_path(config, path, checkout, slot_path)
     config_dir = str(slot_path / ".eden-state")
     rc, stdout, stderr = runner(["eden", "--config-dir", config_dir, "info", str(path)])
     if rc != 0:
@@ -39568,7 +39844,7 @@ def _enumerate_eden_manifest(
     if runner is None:
         runner = _eden_remove_sl
     mount = _stored_path(config, checkout.path, "checkout path")
-    slot_path = _eden_slot_path(config, mount, checkout)
+    slot_path = _record_slot_directory(config, record)
     config_dir = str(slot_path / ".eden-state")
     rc, stdout, stderr = runner(
         ["eden", "--config-dir", config_dir, "info", str(mount)]
@@ -39738,7 +40014,7 @@ def _enumerate_eden_manifest(
     )
     own_nodes = _eden_salvage_draft_nodes(
         config, checkout, slot=record.slot, generation=record.generation,
-        runner=runner,
+        runner=runner, slot_path=slot_path,
     )
     try:
         accounting = eden.classify_drafts(
@@ -40876,12 +41152,14 @@ def _assert_checkout_safe(
     eden_created_at: str | None = None,
     eden_candidates_since: str | None = None,
     removal_eden: bool = False,
+    eden_slot_path: Path | None = None,
 ) -> Checkout:
     if checkout.vcs == "eden":
         safe = _assert_eden_checkout_safe(
             config,
             checkout,
             runner=_eden_remove_sl if removal_eden else None,
+            slot_path=eden_slot_path,
         )
         if accounting and accounting_sink is not None:
             # Sapling draft accounting (#1702): without this the
@@ -40910,6 +41188,7 @@ def _assert_checkout_safe(
                         ),
                         created_at=eden_created_at,
                         candidates_since=eden_candidates_since,
+                        slot_path=eden_slot_path,
                     )
                     acct_entry = eden.classify_drafts(
                         _accounting_runner(
@@ -47019,7 +47298,11 @@ def _recorded_remote_names_same_repository(
 
 
 def _checkout_remote_unchanged(
-    vcs: _GitVcs, path: Path, checkout: Checkout, config: Config | None = None
+    vcs: _GitVcs,
+    path: Path,
+    checkout: Checkout,
+    config: Config | None = None,
+    slot_path: Path | None = None,
 ) -> bool:
     if checkout.vcs == "eden":
         # Eden rows carry a fixed remote marker; the daemon is the
@@ -47027,7 +47310,9 @@ def _checkout_remote_unchanged(
         # only a daemon answer naming the recorded backing counts
         # as unchanged; anything unsure refuses salvage (#1432).
         slot_path = (
-            _eden_slot_path(config, path, checkout) if config is not None else path.parent
+            _eden_slot_path(config, path, checkout, slot_path)
+            if config is not None
+            else slot_path or path.parent
         )
         config_dir = str(slot_path / ".eden-state")
         rc, out, _err = _eden_runner(
@@ -48610,7 +48895,9 @@ def _salvage_agent_slot(
         drift = _observe_checkout_drift(vcs, checkout, path) if archive_drifted else None
         if drift is not None and drift_refusal is not None:
             raise _drifted_checkout_refusal(checkout, drift, drift_refusal)
-        if drift is None and not _checkout_remote_unchanged(vcs, path, checkout, config):
+        if drift is None and not _checkout_remote_unchanged(
+            vcs, path, checkout, config, _record_slot_directory(config, record)
+        ):
             raise Refusal(
                 f"checkout {checkout.name} remote {checkout.remote} URL changed; restore the "
                 "recorded remote before reclaim so salvage cannot be sent elsewhere"
@@ -49351,7 +49638,9 @@ def _assert_salvage_still_matches(
         drift = _checkout_drift_from_receipt(by_name.get(checkout.name))
         if drift is not None:
             _assert_checkout_drift_unchanged(vcs, checkout, path, drift)
-        elif not _checkout_remote_unchanged(vcs, path, checkout, config):
+        elif not _checkout_remote_unchanged(
+            vcs, path, checkout, config, _record_slot_directory(config, record)
+        ):
             raise Refusal(
                 f"checkout {checkout.name} remote {checkout.remote} URL changed after "
                 "salvage; preserve it and rerun remove"
@@ -49804,19 +50093,27 @@ def _assert_slot_contents_values(
             raise StateError(f"slot {slot} does not have exactly one checkout under flat layout")
         checkout = checkouts[0]
         expected_path, _destination = _checkout_path_for_layout(
-            config, slot, checkout.name, slot_type, layout, vcs=checkout.vcs
+            config,
+            slot,
+            checkout.name,
+            slot_type,
+            layout,
+            vcs=checkout.vcs,
+            slot_path=slot_path,
         )
         if checkout.path != expected_path:
             eden_forms = (
                 {
-                    _checkout_destination(
-                        slot_path, layout, checkout.name, checkout.vcs
-                    )
-                    .relative_to(config.root)
-                    .as_posix(),
-                    _eden_legacy_destination(slot_path, layout, checkout.name)
-                    .relative_to(config.root)
-                    .as_posix(),
+                    _stored_spelling(
+                        config,
+                        _checkout_destination(
+                            slot_path, layout, checkout.name, checkout.vcs
+                        ),
+                    ),
+                    _stored_spelling(
+                        config,
+                        _eden_legacy_destination(slot_path, layout, checkout.name),
+                    ),
                 }
                 if checkout.vcs == "eden"
                 else set()
@@ -51480,6 +51777,7 @@ def _handoff_preconditions(
             eden_created_at=record.created_at,
             eden_candidates_since=eden_candidates_since,
             removal_eden=removal_eden,
+            eden_slot_path=slot_path,
         )
         for item in record.checkouts
     )
@@ -51624,6 +51922,7 @@ def _slot_blockers(
                         None if record.handoff is None else record.handoff.recorded_at
                     ),
                     removal_eden=True,
+                    eden_slot_path=slot_path,
                 )
             )
         except Refusal as exc:
@@ -51888,7 +52187,7 @@ def _reclaim_preconditions(
             else:
                 final.append(
                     _assert_eden_checkout_safe(
-                        config, checkout, runner=_eden_remove_sl
+                        config, checkout, runner=_eden_remove_sl, slot_path=slot_path
                     )
                 )
             continue
@@ -51923,7 +52222,9 @@ def _reclaim_preconditions(
                 )
             vcs.assert_ordinary_history(path)
             vcs.assert_ordinary_index(path)
-        if drift is None and not _checkout_remote_unchanged(vcs, path, checkout, config):
+        if drift is None and not _checkout_remote_unchanged(
+            vcs, path, checkout, config, slot_path
+        ):
             raise Refusal(
                 f"checkout {checkout.name} remote {checkout.remote} URL changed; "
                 "restore the recorded remote before reclaim"
@@ -55773,7 +56074,7 @@ def _eden_backing_doctor_findings(
                     )
                 ):
                     continue
-                for root_path in _slot_roots(config).values():
+                for root_path in (config.worktrees, *_validate_bases(config)):
                     if eden.is_inside(checkout.repository, str(root_path)):
                         finding = _operational_finding(
                             "eden-backing",
@@ -56685,7 +56986,7 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
                 continue
             try:
                 mount = _stored_path(config, checkout.path, "checkout path")
-                slot_path = _eden_slot_path(config, mount, checkout)
+                slot_path = _record_slot_directory(config, record)
             except Refusal as exc:
                 add_row(
                     {
@@ -56700,15 +57001,7 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
                 refused += 1
                 continue
             config_dir = slot_path / ".eden-state"
-            slot_root: str | None = None
-            if mount.is_absolute():
-                roots = _slot_roots(config)
-                root_type = (
-                    mount.parent.name
-                    if mount.parent.name in SLOT_TYPES
-                    else record.slot_type
-                )
-                slot_root = str(roots.get(root_type, config.worktrees))
+            slot_root = str(slot_path.parent) if mount.is_absolute() else None
             problem = eden.eden_state_containment_problem(
                 str(config_dir), str(slot_path), slot_root
             )
@@ -56980,10 +57273,10 @@ def _eden_known_config_dirs(config: Config) -> tuple[str, ...]:
     known: list[str] = []
     for state_dir in sorted(config.worktrees.glob("*/.eden-state")):
         known.append(str(state_dir))
-    validate_dir = _validate_slots_directory(config)
-    if validate_dir.is_dir():
-        for state_dir in sorted(validate_dir.glob("*/.eden-state")):
-            known.append(str(state_dir))
+    for validate_dir in _validate_bases(config):
+        if validate_dir.is_dir():
+            for state_dir in sorted(validate_dir.glob("*/.eden-state")):
+                known.append(str(state_dir))
     return tuple(known)
 
 
@@ -57364,8 +57657,23 @@ def _parse_eden_create_journal(
     requested_rev = eden_raw["requested_rev"]
     if requested_rev is not None and not isinstance(requested_rev, str):
         raise StateError("eden create journal.eden.requested_rev must be a string or null")
-    slot_path = _slot_directory(config, slot, slot_type)
-    if _as_str(eden_raw["slot_path"], "eden create journal.eden.slot_path") != str(slot_path):
+    stored_slot_path = _as_str(
+        eden_raw["slot_path"], "eden create journal.eden.slot_path"
+    )
+    candidates = (
+        tuple(base / slot for base in _validate_bases(config))
+        if slot_type == "validate"
+        else (_slot_directory(config, slot, slot_type),)
+    )
+    slot_path = next(
+        (candidate for candidate in candidates if str(candidate) == stored_slot_path),
+        None,
+    )
+    if slot_path is None:
+        if slot_type == "validate":
+            raise _create_journal_destination_error(
+                config, slot, checkout_name, stored_slot_path
+            )
         raise StateError("eden create journal.eden.slot_path does not match its slot")
     config_dir = str(slot_path / ".eden-state")
     if _as_str(eden_raw["config_dir"], "eden create journal.eden.config_dir") != config_dir:
@@ -57426,7 +57734,8 @@ def _eden_record_matches_journal(
         return False
     checkout = record.checkouts[0]
     return (
-        checkout.vcs == "eden"
+        _record_slot_directory(config, record) == fields.slot_path
+        and checkout.vcs == "eden"
         and checkout.name == fields.checkout_name
         and checkout.repository == fields.backing
         and _stored_path(config, checkout.path, "checkout path") == Path(fields.mount)
@@ -59998,7 +60307,9 @@ def _assert_clean_tree_for_rebind(
             # Sapling store, never a Git repository, so the clean
             # proof is the Eden one (daemon answers, Sapling status
             # clean), exactly as finish judges an Eden checkout.
-            _assert_eden_checkout_safe(config, checkout)
+            _assert_eden_checkout_safe(
+                config, checkout, slot_path=_record_slot_directory(config, record)
+            )
             continue
         vcs.verify_existing_worktree(repository, path)
         branch = vcs.branch(path)
@@ -61525,7 +61836,7 @@ def _capture_eden_drafts_after_touchpoint(
             _capture_eden_draft_ledger(
                 config, checkout, slot=record.slot,
                 generation=record.generation, runner=_eden_runner,
-                create=False,
+                create=False, slot_path=_record_slot_directory(config, record),
             )
         except (eden.EdenError, Refusal, StateError, OSError) as exc:
             print(
@@ -61610,9 +61921,7 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
             )
         record = _find_record(state, args.slot)
         _assert_own_record_paths(config, record)
-        _report_dead_mounts(
-            config, states, slot=record.slot, slot_type=record.slot_type
-        )
+        _report_dead_for_record(config, states, record)
         _assert_owner_auth(record, args.agent, owner, args.expected_generation)
         _assert_validate_batch_seals_disjoint_from_record(
             config, record, action="heartbeat"
@@ -61774,9 +62083,7 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
                 "this slot and leave it; if more work is needed, create a new slot with "
                 "'wrkslots create'"
             )
-        _report_dead_mounts(
-            config, [state], slot=record.slot, slot_type=record.slot_type
-        )
+        _report_dead_for_record(config, [state], record)
         updated = dataclasses.replace(record, heartbeat_at=_utc_now())
         _write_active_state(
             config,
@@ -62133,7 +62440,9 @@ def _gather_capture_judgement(
     config: Config, record: ActiveRecord, checkout: Checkout
 ) -> _CaptureGather:
     mount = str(_stored_path(config, checkout.path, "checkout path"))
-    ledger_path = _eden_draft_ledger_path(config, checkout)
+    ledger_path = _eden_draft_ledger_path(
+        config, checkout, _record_slot_directory(config, record)
+    )
     try:
         existing = _load_eden_draft_ledger(
             ledger_path, slot=record.slot, checkout=checkout, generation=None
@@ -62279,7 +62588,9 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                 raise Refusal(f"the named node is no Sapling commit: {node!r}")
         for checkout in eden_checkouts:
             mount = str(_stored_path(config, checkout.path, "checkout path"))
-            ledger_path = _eden_draft_ledger_path(config, checkout)
+            ledger_path = _eden_draft_ledger_path(
+                config, checkout, _record_slot_directory(config, record)
+            )
             judgement = (
                 bool(args.rebuild) or not ledger_path.exists()
                 or bool(args.none_of_these_are_mine)
@@ -62559,6 +62870,7 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                     # every listed candidate (third cold review).
                     clear_error=full_judgement,
                     current_nodes=gather.stack if gather is not None else None,
+                    slot_path=_record_slot_directory(config, record),
                 )
             except eden.EdenError as exc:
                 raise Refusal(
@@ -66643,12 +66955,12 @@ def _cache_slot_directories(
 
 
 def _cache_slot_root(config: Config, cache_slot: CacheSlot) -> Path | None:
-    """The on-disk root of one cache slot, whichever layout holds it."""
+    """The on-disk root of one cache slot: its exact recorded directory."""
 
-    for root in _slot_roots(config).values():
-        candidate = root / cache_slot.slot
-        if candidate.is_dir() and not candidate.is_symlink():
-            return candidate
+    del config
+    candidate = cache_slot.slot_path
+    if candidate is not None and candidate.is_dir() and not candidate.is_symlink():
+        return candidate
     return None
 
 
@@ -66702,6 +67014,9 @@ def _cache_slot_for_validated_journal(
                 _as_list(raw.get("created"), "cache recovery journal.created")
             )
         )
+        slot_path, _derived_root = _require_create_journal_slot(
+            config, slot, slot_type, _raw_create_planned(raw)
+        )
     elif kind in {"import-existing", "finish"}:
         record = _record_from_obj(raw.get("record"), "cache recovery journal.record")
         slot_type = record.slot_type
@@ -66725,6 +67040,7 @@ def _cache_slot_for_validated_journal(
         checkouts = tuple(
             checkout for checkout in record.checkouts if checkout.name not in removed
         )
+        slot_path = _record_slot_directory(config, record)
     elif kind == "ownerless-agent-remove":
         # The journal's target is a standalone worktree, not a registry
         # slot: report it as its own cache slot so one pending journal
@@ -66749,6 +67065,7 @@ def _cache_slot_for_validated_journal(
             machine=selected_machine,
             checkouts=(ownerless_checkout,) if active is not None else (),
             state=f"{kind}-journal",
+            slot_path=target,
         )
     else:
         raise StateError(f"unsupported cache recovery journal kind {kind!r}")
@@ -66763,7 +67080,7 @@ def _cache_slot_for_validated_journal(
     present: list[Checkout] = []
     for checkout in checkouts:
         expected, destination = _checkout_path_for_layout(
-            config, slot, checkout.name, slot_type, journal_layout
+            config, slot, checkout.name, slot_type, journal_layout, slot_path=slot_path
         )
         if checkout.path != expected:
             raise StateError(
@@ -66785,6 +67102,7 @@ def _cache_slot_for_validated_journal(
         machine=selected_machine,
         checkouts=tuple(present),
         state=f"{kind}-journal",
+        slot_path=slot_path,
     )
 
 
@@ -71819,7 +72137,12 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
         if all_machines:
             foreign_cache_rows = []
         cache_slots = {
-            record.slot: CacheSlot(record.slot, record.machine, record.checkouts)
+            record.slot: CacheSlot(
+                record.slot,
+                record.machine,
+                record.checkouts,
+                slot_path=_record_slot_directory(config, record),
+            )
             for state in states
             if all_machines or state.machine == config.machine
             for record in state.slots
@@ -71871,6 +72194,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 config.machine,
                 (),
                 "unregistered",
+                slot_path=entry,
             )
         unknown = sorted(set(only) - set(cache_slots))
         if unknown:
@@ -72524,7 +72848,9 @@ def _audit_record(
                                 config, submodule, submodule_path, selected_vcs
                             ),
                         )
-            if not _checkout_remote_unchanged(selected_vcs, path, checkout, config):
+            if not _checkout_remote_unchanged(
+                selected_vcs, path, checkout, config, slot_path
+            ):
                 raise Refusal(f"checkout {checkout.name} remote URL changed")
     except Refusal as exc:
         reasons.append(str(exc))
@@ -72729,18 +73055,20 @@ def _non_slot_entry_bytes(path: Path) -> int | None:
 
 def _audit_slot_root_listing(
     config: Config,
-) -> tuple[set[tuple[str, str]], list[tuple[str, Path]]]:
+) -> tuple[set[tuple[str, Path]], list[tuple[str, Path]]]:
     """The slot directories audit considers, and the entries no slot can be (#1113).
 
     A directory whose name does not match NAME_RE (a dot directory such as
     ``.pytest_cache``, or a removal's ``.<slot>.fenced.*`` tree) can never be
     a slot, so it is not reported as an unregistered slot; it is returned
-    separately, with its slot type, so audit can list it once.
+    separately, with its slot type, so audit can list it once. Slot
+    directories carry their path (#2698): one name can sit in both
+    validation roots, and only the recorded root's directory is the row's.
     """
 
-    slots: set[tuple[str, str]] = set()
+    slots: set[tuple[str, Path]] = set()
     others: list[tuple[str, Path]] = []
-    for slot_type, root in _slot_roots(config).items():
+    for slot_type, root, _expected in _slot_census_roots(config):
         if not root.exists():
             continue
         try:
@@ -72759,10 +73087,12 @@ def _audit_slot_root_listing(
                 if NAME_RE.fullmatch(entry.name) is None:
                     others.append((slot_type, entry))
                 else:
-                    slots.add((slot_type, entry.name))
+                    slots.add((slot_type, entry))
         except OSError as exc:
             raise Refusal(f"cannot enumerate worktree slots in {root}: {exc}") from exc
-    return slots, sorted(others, key=lambda item: (item[0], item[1].name))
+    return slots, sorted(
+        others, key=lambda item: (item[0], item[1].name, str(item[1]))
+    )
 
 
 def _share_submodules_inventory(
@@ -73439,7 +73769,10 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         },
     )
     on_disk, non_slot_entries = _audit_slot_root_listing(config)
-    registered = {(record.slot_type, record.slot) for record in records}
+    registered_paths = {
+        (record.slot_type, _record_slot_directory(config, record))
+        for record in records
+    }
     snapshot_on_disk = set(on_disk)
     rows: list[dict[str, object]] = []
     running_agent_count = 0
@@ -73455,8 +73788,12 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         for finding in _registry_storage_inconsistencies(
             config, states, vcs=audit_vcs, verify_row_identity=False
         ):
+            # Row scope only (#2698): a directory-scope impostor in
+            # the other validation root must not extend the same-name
+            # row's reasons.
             if (
                 finding.kind == "git-registration-without-row"
+                and finding.scope == "row"
                 and finding.slot_type is not None
                 and finding.slot is not None
             ):
@@ -73470,7 +73807,7 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
     cache_planned: dict[str, tuple[CacheDirectory, ...]] = {}
     cache_errors: dict[str, str] = {}
     record_cache_subjects: dict[tuple[str, str, int], str] = {}
-    unregistered_cache_subjects: dict[tuple[str, str], str] = {}
+    unregistered_cache_subjects: dict[tuple[str, Path], str] = {}
     plan_targets: list[tuple[str, Sequence[Checkout] | CacheSlot]] = []
     # A validation row is judged by completed validation removal, which is
     # what remove --validate-complete and remove-validate-batch perform:
@@ -73482,9 +73819,20 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         plan_targets.append((subject, record.checkouts))
         if record.slot_type == "validate":
             validation_subjects.add(subject)
-    for slot_type, slot in sorted(on_disk - registered):
-        subject = f"unregistered:{slot_type}:{slot}"
-        unregistered_cache_subjects[(slot_type, slot)] = subject
+    for slot_type, path in sorted(
+        on_disk - registered_paths,
+        key=lambda item: (item[0], item[1].name, str(item[1])),
+    ):
+        slot = path.name
+        # One validate name can sit in both roots, so its cache
+        # subject (which cache state can record) names the path;
+        # the single agent root keeps its name subject (#2698).
+        subject = (
+            f"unregistered:{slot_type}:{path}"
+            if slot_type == "validate"
+            else f"unregistered:{slot_type}:{slot}"
+        )
+        unregistered_cache_subjects[(slot_type, path)] = subject
         if slot_type != "agent":
             cache_planned[subject] = ()
             continue
@@ -73494,7 +73842,9 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
                 subject,
                 journal_slot
                 if journal_slot is not None
-                else CacheSlot(slot, config.machine, (), "unregistered"),
+                else CacheSlot(
+                    slot, config.machine, (), "unregistered", slot_path=path
+                ),
             )
         )
     # Recursive cache globs can reach arbitrarily large ignored trees. Work
@@ -73680,11 +74030,22 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         {"rows": len(records)},
     )
     storage_started = metrics.start()
-    for slot_type, slot in sorted(on_disk - registered):
+    for slot_type, path in sorted(
+        on_disk - registered_paths,
+        key=lambda item: (item[0], item[1].name, str(item[1])),
+    ):
+        slot = path.name
+        # Journals stay name-attributed, so both duplicates block;
+        # a seal names one canonical directory, so only it is sealed.
         journal_slot = journal_slots.get(slot)
-        sealed = seal_by_slot.get((config.machine, slot))
+        sealed_candidate = seal_by_slot.get((config.machine, slot))
+        sealed = (
+            sealed_candidate
+            if sealed_candidate is not None and sealed_candidate[1] == path
+            else None
+        )
         cache_measurement = cache_measurements[
-            unregistered_cache_subjects[(slot_type, slot)]
+            unregistered_cache_subjects[(slot_type, path)]
         ]
         rows.append(
             {
@@ -73732,15 +74093,16 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
                 "cache_bytes": cache_measurement.bytes,
                 "cache_error": cache_measurement.error,
                 "cache_status": cache_measurement.status,
+                "_on_disk_path": str(path),
             }
         )
         if sealed is not None:
             represented_seals.add((config.machine, slot, sealed[0]))
+    represented_names = {record.slot for record in records} | {
+        path.name for _slot_type, path in on_disk
+    }
     for journal_slot in sorted(journal_slots.values(), key=lambda item: item.slot):
-        if any(
-            slot == journal_slot.slot
-            for _slot_type, slot in registered | on_disk
-        ):
+        if journal_slot.slot in represented_names:
             continue
         rows.append(
             {
@@ -73813,7 +74175,7 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         {
             "on_disk_rows": len(on_disk),
             "output_rows": len(rows),
-            "unregistered_rows": len(on_disk - registered),
+            "unregistered_rows": len(on_disk - registered_paths),
         },
     )
     # Revalidate the snapshot under a short lock before publishing (#797):
@@ -73876,8 +74238,9 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         (machine, name): error for machine, name, error in current_seal_errors
     }
     current_on_disk, _current_non_slot = _audit_slot_root_listing(config)
-    current_registered = {
-        (record.slot_type, record.slot) for record in current_record_list
+    current_registered_paths = {
+        (record.slot_type, _record_slot_directory(config, record))
+        for record in current_record_list
     }
     kept_rows: list[dict[str, object]] = []
     kept_slots: set[str] = set()
@@ -73886,6 +74249,13 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         row_machine: object = row.get("machine")
         row_generation: object = row.get("generation")
         row_slot_type: object = row.get("slot_type")
+        row_on_disk_path: object = row.get("_on_disk_path")
+        on_disk_key = (
+            (row_slot_type, Path(row_on_disk_path))
+            if isinstance(row_slot_type, str)
+            and isinstance(row_on_disk_path, str)
+            else None
+        )
         is_seal_error_row = (
             row.get("owner_state") == "validation-batch-seal" and row_generation is None
         )
@@ -73919,11 +74289,11 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
             kept_slots.add(slot)
             continue
         if (
-            isinstance(row_slot_type, str)
-            and (row_slot_type, slot) in snapshot_on_disk
+            on_disk_key is not None
+            and on_disk_key in snapshot_on_disk
             and row.get("record_sha256") is None
         ):
-            if (row_slot_type, slot) not in current_on_disk:
+            if on_disk_key not in current_on_disk:
                 continue
             if (
                 snapshot_journals.get(slot) != current_journals.get(slot)
@@ -73997,13 +74367,21 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
             }
         )
         kept_slots.add(record.slot)
-    for row_slot_type, slot in sorted(
-        current_on_disk - snapshot_on_disk - current_registered
+    # No kept-name skip (#2698): a late impostor of a kept name is a
+    # second directory, not the row already kept.
+    for row_slot_type, path in sorted(
+        current_on_disk - snapshot_on_disk - current_registered_paths,
+        key=lambda item: (item[0], item[1].name, str(item[1])),
     ):
-        if slot in kept_slots:
-            continue
+        slot = path.name
         journal_identity = current_journals.get(slot)
-        late_sealed = current_seal_by_slot.get((config.machine, slot))
+        late_sealed_candidate = current_seal_by_slot.get((config.machine, slot))
+        late_sealed = (
+            late_sealed_candidate
+            if late_sealed_candidate is not None
+            and late_sealed_candidate[1] == str(path)
+            else None
+        )
         if journal_identity is not None:
             reason = (
                 f"interrupted {journal_identity[1].replace('-', ' ')} requires "
@@ -74047,6 +74425,7 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
                 "cache_bytes": 0,
                 "cache_error": None,
                 "cache_status": "complete",
+                "_on_disk_path": str(path),
             }
         )
         kept_slots.add(slot)
@@ -74126,6 +74505,7 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         kept_slots.add(journal_name)
     worktree_count = len(current_on_disk)
     for row in rows:
+        row.pop("_on_disk_path", None)
         # A null cache_bytes is unknown, never zero; a ranker must not read it
         # as an empty cache (#1106).
         row["size_known"] = row["cache_bytes"] is not None
@@ -77660,7 +78040,7 @@ def _repair_checkout_at_slot(
 ) -> Path:
     moved, path = _checkout_at_slot(config, record, checkout, slot_path)
     _repair_registration_at_slot(config, record, checkout, slot_path, vcs)
-    current = _assert_checkout_safe(config, moved, vcs)
+    current = _assert_checkout_safe(config, moved, vcs, eden_slot_path=slot_path)
     if dataclasses.replace(current, path=checkout.path) != checkout:
         raise Refusal(
             f"fenced checkout {checkout.name} changed after finish was prepared; preserve it for inspection"
@@ -78259,7 +78639,7 @@ def _upgrade_legacy_private_cleanup_identity(
                     config, record, checkout, path
                 )
                 current = _assert_checkout_safe(
-                    config, moved, vcs, refresh_remote=False
+                    config, moved, vcs, refresh_remote=False, eden_slot_path=path
                 )
                 if current.head != moved.head:
                     raise Refusal(
@@ -78390,7 +78770,7 @@ def _reestablish_private_cleanup_fence(
             expected_identity,
             cross_boot=cross_boot,
             recorded_fs_id=recorded_fs_id,
-            fs_anchor=_cleanup_fs_anchor(config),
+            fs_anchor=_cleanup_fs_anchor(config, path),
         ):
             raise Refusal(f"interrupted cleanup fence identity changed: {path}")
         return
@@ -78409,7 +78789,7 @@ def _reestablish_private_cleanup_fence(
             expected_identity,
             cross_boot=cross_boot,
             recorded_fs_id=recorded_fs_id,
-            fs_anchor=_cleanup_fs_anchor(config),
+            fs_anchor=_cleanup_fs_anchor(config, path),
         ):
             raise Refusal(f"interrupted cleanup fence identity changed: {path}")
 
@@ -78425,7 +78805,7 @@ def _reestablish_private_cleanup_fence(
         expected_identity,
         cross_boot=cross_boot,
         recorded_fs_id=recorded_fs_id,
-        fs_anchor=_cleanup_fs_anchor(config),
+        fs_anchor=_cleanup_fs_anchor(config, path),
     ):
         raise StateError(f"interrupted cleanup fence changed while resealing: {path}")
 
@@ -79297,7 +79677,7 @@ def _recover_validate_batch_seal_journal(
                 allow_missing=False,
                 cross_boot=_seal_actor_crossed_boot(raw),
                 recorded_fs_id=target.fs_id,
-                fs_anchor=_cleanup_fs_anchor(config),
+                fs_anchor=_cleanup_fs_anchor(config, effective_path),
             )
         except (Refusal, StateError) as exc:
             errors.append(str(exc))
@@ -92442,9 +92822,9 @@ def _abort_create(
     plan: Sequence[PlannedCheckout],
     recorded_created: Sequence[Checkout],
     *,
+    slot_path: Path,
     journal_payload: Mapping[str, object] | None = None,
 ) -> None:
-    slot_path = _slot_directory(config, slot, slot_type)
     vcs = _GitVcs()
     recorded_by_name = {checkout.name: checkout for checkout in recorded_created}
     # #1337: only the checkout whose hook the journal holds at `running`
@@ -93029,10 +93409,13 @@ def _recover_create(
             ).strip()
         ):
             raise StateError("failed-to-start create hook has invalid completion details")
+    slot_path, derived_root = _require_create_journal_slot(
+        config, slot, slot_type, plan
+    )
     planned_by_name = {item.name: item for item in plan}
     for item in plan:
-        expected_destination, _destination = _checkout_path(
-            config, slot, item.name, slot_type
+        expected_destination, _destination = _checkout_path_for_layout(
+            config, slot, item.name, slot_type, config.layout, slot_path=slot_path
         )
         if item.destination != expected_destination:
             raise StateError(
@@ -93140,6 +93523,7 @@ def _recover_create(
             handoff=None,
             checkouts=recorded_created,
             task_scope=task_scope,
+            validate_root=derived_root,
         )
         if len(recorded_created) != len(plan) or _record_to_obj(
             existing_record
@@ -93160,7 +93544,14 @@ def _recover_create(
         return
     if abort_create:
         _abort_create(
-            config, path, slot, slot_type, plan, recorded_created, journal_payload=raw
+            config,
+            path,
+            slot,
+            slot_type,
+            plan,
+            recorded_created,
+            slot_path=slot_path,
+            journal_payload=raw,
         )
         return
     if task_scope is not None:
@@ -93168,7 +93559,6 @@ def _recover_create(
         # ended: hooks that dirty a tree would also make --abort-create refuse.
         _verify_task_scope_before_publication(task_scope, _CREATE_SCOPE_REMEDY)
     _assert_agent_and_slot_free(config, slot, agent, slot_type)
-    slot_path = _slot_directory(config, slot, slot_type)
     if slot_path.exists() and (not slot_path.is_dir() or slot_path.is_symlink()):
         raise Refusal(f"create recovery found an unsafe slot path: {slot_path}")
     if (
@@ -93224,7 +93614,9 @@ def _recover_create(
         updated_journal["created"] = [_checkout_to_obj(value) for value in created]
         _write_journal(config, updated_journal, journal_path=path)
     if config.layout == "nested":
-        actual = {entry.name for entry in slot_path.iterdir()}
+        actual = {entry.name for entry in slot_path.iterdir()} - (
+            {"cargo-home"} if slot_type == "validate" else set()
+        )
         expected = {item.name for item in plan}
         if actual != expected:
             raise Refusal(
@@ -93285,6 +93677,7 @@ def _recover_create(
             handoff=None,
             checkouts=tuple(created),
             task_scope=task_scope,
+            validate_root=derived_root,
         )
         if record.task_scope is not None:
             _verify_task_scope_before_publication(record.task_scope, _CREATE_SCOPE_REMEDY)
@@ -94629,6 +95022,8 @@ def _validation_recovery_target(
                 "absolute path and retry"
             )
         canonical = os.path.normpath(raw)
+        if canonical.startswith("//"):  # normpath preserves it, Rust does not
+            canonical = canonical[1:]
         if raw != canonical:
             raise Refusal(
                 "frozen validation checkout must use its exact canonical absolute spelling; "
@@ -94669,11 +95064,24 @@ def _validation_recovery_target(
             )
         return str(target), target, None
 
+    if Path(raw).is_absolute() and config.validate_root is not None:
+        # An absolute in-project spelling is the legacy target below
+        # (#2698): rewrite it relative so its shape, name, and symlink
+        # checks -- and the journal spelling -- stay the legacy ones.
+        # Gated on a configured root, so unset behaviour is unchanged.
+        if raw.startswith("//") or raw != os.path.normpath(raw) or ".." in Path(raw).parts:
+            raise Refusal(
+                f"validation recovery path must be a canonical absolute path: {raw!r}"
+            )
+        supplied = Path(raw)
+        if supplied != config.root and supplied.is_relative_to(config.root):
+            raw = supplied.relative_to(config.root).as_posix()
+
     if Path(raw).is_absolute():
         # Scratch checkout/cargo forms (#2698): absolute spellings
         # under the configured root. The completed record stays
         # project-relative; only these targets are absolute.
-        if raw != os.path.normpath(raw) or ".." in Path(raw).parts:
+        if raw.startswith("//") or raw != os.path.normpath(raw) or ".." in Path(raw).parts:
             raise Refusal(
                 f"validation recovery path must be a canonical absolute path: {raw!r}"
             )
@@ -94701,9 +95109,10 @@ def _validation_recovery_target(
         if target_kind not in {"checkout", "cargo-home"}:
             raise StateError(f"unknown validation recovery target kind {target_kind!r}")
         if not allowed:
+            scratch = scratch_root if scratch_root is not None else "unset"
             raise Refusal(
                 f"{target_kind} path is outside both validation roots "
-                f"({legacy_root} and {scratch_root}): {target}"
+                f"({legacy_root} and {scratch}): {target}"
             )
         assert scratch_root is not None
         _validate_name(target.name, "validation recovery path name")
@@ -94715,7 +95124,9 @@ def _validation_recovery_target(
         return str(target), target, slot
 
     relative, target = _relative_inside(config.root, raw, "validation recovery path")
-    validate_root = _validate_slots_directory(config)
+    # Relative is always legacy (#2698), in exactly its pre-key
+    # shapes; nested checkout/cargo-home are scratch-only.
+    validate_root = _legacy_validate_slots_directory(config)
     if target_kind == "checkout":
         allowed = target.parent == validate_root or (
             target.parent == config.root / "ignored"
@@ -102149,7 +102560,9 @@ def _assert_ownerless_clone_url(config: Config, target: Path, key: str, url: str
             f"--remote-url {key}={url} is a relative local path; name the remote absolutely"
         )
     forbidden = [target.resolve()] + [
-        root.resolve() for root in _slot_roots(config).values() if root.exists()
+        root.resolve()
+        for root in (config.worktrees, *_validate_bases(config))
+        if root.exists()
     ]
 
     def assert_outside(path: Path, what: str) -> None:
@@ -107014,39 +107427,46 @@ def _assert_absent_validate_rows_storage(
                 )
         rows.append((record, paths))
 
-    validate_root = _validate_slots_directory(config)
-    try:
-        siblings = tuple(validate_root.iterdir()) if validate_root.is_dir() else ()
-    except OSError as exc:
-        raise Refusal(
-            f"cannot enumerate possible fenced validation paths: {exc}",
-            refusal_class="moment",
-        ) from exc
-    records_by_slot = {record.slot: record for record in records}
-    for sibling in siblings:
-        name = sibling.name
-        matched_slot: str | None = None
-        if name.startswith("."):
-            for marker in (".fenced.", ".ownerless-validate."):
-                offset = 1
-                while (index := name.find(marker, offset)) >= 0:
-                    slot = name[1:index]
-                    candidate_record = records_by_slot.get(slot)
-                    suffix = name[index + len(marker) :]
-                    if candidate_record is not None and (
-                        marker == ".ownerless-validate."
-                        or suffix.startswith(f"{candidate_record.generation}.")
-                    ):
-                        matched_slot = slot
-                        break
-                    offset = index + 1
-                if matched_slot is not None:
-                    break
-        if matched_slot is not None:
+    # Fences are siblings of the recorded slot, and one batch can
+    # span both validation roots (#2698); the other root's same-name
+    # directory is a census finding, not this row's fence.
+    by_root: dict[Path, dict[str, ActiveRecord]] = {}
+    for record in records:
+        by_root.setdefault(_record_slot_directory(config, record).parent, {})[
+            record.slot
+        ] = record
+    for validate_root, records_by_slot in by_root.items():
+        try:
+            siblings = tuple(validate_root.iterdir()) if validate_root.is_dir() else ()
+        except OSError as exc:
             raise Refusal(
-                f"validation row {matched_slot} has a possible fenced path: {sibling}",
-                refusal_class="row",
-            )
+                f"cannot enumerate possible fenced validation paths: {exc}",
+                refusal_class="moment",
+            ) from exc
+        for sibling in siblings:
+            name = sibling.name
+            matched_slot: str | None = None
+            if name.startswith("."):
+                for marker in (".fenced.", ".ownerless-validate."):
+                    offset = 1
+                    while (index := name.find(marker, offset)) >= 0:
+                        slot = name[1:index]
+                        candidate_record = records_by_slot.get(slot)
+                        suffix = name[index + len(marker) :]
+                        if candidate_record is not None and (
+                            marker == ".ownerless-validate."
+                            or suffix.startswith(f"{candidate_record.generation}.")
+                        ):
+                            matched_slot = slot
+                            break
+                        offset = index + 1
+                    if matched_slot is not None:
+                        break
+            if matched_slot is not None:
+                raise Refusal(
+                    f"validation row {matched_slot} has a possible fenced path: {sibling}",
+                    refusal_class="row",
+                )
 
     vcs = _GitVcs()
     repositories = {
@@ -107377,7 +107797,7 @@ def _plan_registration_retirement(
 def _absent_validate_fenced_sibling(config: Config, record: ActiveRecord) -> Path | None:
     """A possible fenced path of exactly this row, as the storage check finds one."""
 
-    root = _validate_slots_directory(config)
+    root = _record_slot_directory(config, record).parent
     try:
         names = sorted(os.listdir(root))
     except FileNotFoundError:
@@ -118047,16 +118467,18 @@ def _cmd_recover(
                         )
                         if candidate_raw.get("kind") == "create":
                             try:
-                                create_paths = [
-                                    _slot_directory(
-                                        config,
-                                        selected_slot,
-                                        _as_str(
-                                            candidate_raw.get("slot_type", "agent"),
-                                            "create journal.slot_type",
-                                        ),
-                                    )
-                                ]
+                                derived = _create_journal_slot(
+                                    config,
+                                    selected_slot,
+                                    _as_str(
+                                        candidate_raw.get("slot_type", "agent"),
+                                        "create journal.slot_type",
+                                    ),
+                                    _raw_create_planned(candidate_raw),
+                                )
+                                create_paths = (
+                                    [derived[0]] if derived is not None else []
+                                )
                                 create_paths.extend(
                                     _stored_path(
                                         config,

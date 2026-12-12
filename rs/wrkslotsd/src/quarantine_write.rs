@@ -173,6 +173,25 @@ fn within(candidate: &Path, parent: &Path) -> bool {
     candidate == parent || candidate.starts_with(parent)
 }
 
+/// The journal's derived slot, falling back to the current directory
+/// (#2698) so a genuinely corrupt journal stays quarantinable.
+fn journal_slot_path(
+    cfg: &Cfg,
+    raw: &Map<String, Value>,
+    slot: &str,
+    slot_type: &str,
+) -> Result<PathBuf> {
+    let planned = raw
+        .get("planned")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    match crate::active_state::create_journal_slot(cfg, slot, slot_type, &planned, None) {
+        Some((path, _)) => Ok(path),
+        None => slot_directory(cfg, slot, slot_type),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn artifacts(
     cfg: &Cfg,
@@ -183,7 +202,7 @@ fn artifacts(
     archives: &Archives,
 ) -> Result<Vec<Value>> {
     let mut out: Vec<Value> = Vec::new();
-    let slot_path = slot_directory(cfg, slot, slot_type)?;
+    let slot_path = journal_slot_path(cfg, raw, slot, slot_type)?;
     out.push(json!({
         "kind": "slot-directory",
         "path": slot_path.to_string_lossy(),
@@ -413,7 +432,7 @@ fn build_plan(
             error
         }
     };
-    let slot_path = slot_directory(cfg, slot, &slot_type)?;
+    let slot_path = journal_slot_path(cfg, &raw, slot, &slot_type)?;
     let mut planned_paths: Vec<PathBuf> = vec![slot_path.clone()];
     let planned = as_list(
         raw.get("planned").unwrap_or(&Value::Null),
@@ -440,7 +459,12 @@ fn build_plan(
                     value
                 }
             };
-            let other = slot_directory(cfg, &record_slot, &record_type)?;
+            let other = crate::active_state::record_value_slot_directory(
+                cfg,
+                &record_slot,
+                &record_type,
+                record,
+            )?;
             if planned_paths
                 .iter()
                 .any(|candidate| within(candidate, &other) || within(&other, candidate))

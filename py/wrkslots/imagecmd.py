@@ -2184,13 +2184,13 @@ def _cmd_image_convert(args: argparse.Namespace) -> int:
     from wrkslots import cli
 
     config = _config(args)
-    slot_path = cli._slot_directory(config, args.slot, args.slot_type)
     with cli._mutation_locks(config, args.wait_lock):
         cli._refuse_partial_state(config)
         state = cli._load_active(config)
         record = cli._find_record(state, args.slot)
         if record.slot_type != args.slot_type:
             raise _refuse(f"slot {args.slot!r} is a {record.slot_type} slot, not {args.slot_type}")
+        slot_path = cli._record_slot_directory(config, record)
         current = cli._slot_representation_of(config, args.slot, args.slot_type)
         if current == args.target:
             print(f"{args.slot_type}/{args.slot} is already {args.target}-backed")
@@ -2366,7 +2366,7 @@ def slot_view(
     record = cli._find_record(state, slot)
     if record.slot_type != slot_type:
         raise _refuse(f"slot {slot!r} is a {record.slot_type} slot, not {slot_type}")
-    slot_path = cli._slot_directory(config, slot, slot_type)
+    slot_path = cli._record_slot_directory(config, record)
     try:
         image = slotimage.load(config.control, slot_type, slot)
     except slotimage.ImageError as exc:
@@ -2436,7 +2436,7 @@ def _other_eden_state_dirs(config: "cli.Config", own_slot_path: Path) -> tuple[P
     from wrkslots import cli
 
     found: list[Path] = []
-    for root in cli._slot_roots(config).values():
+    for root in (config.worktrees, *cli._validate_bases(config)):
         try:
             siblings = sorted(root.iterdir())
         except OSError:
@@ -2501,18 +2501,20 @@ def box_view(config: "cli.Config", name: str, scope: str) -> sandbox.SlotView:
         raise _refuse(f"--writable must be one of {', '.join(sandbox.COORDINATOR_SCOPES)}")
     state = cli._load_active(config)
     managed = cli._managed_worktrees_root(config)
-    roots = cli._slot_roots(config)
+    # Both validation bases (#2698): writable already covered the legacy
+    # root through the managed root, but its mounts must propagate too.
+    roots = (config.worktrees, *cli._validate_bases(config))
     if scope == "project":
         primary = config.root
         writable = [config.root]
     else:
         primary = managed
-        writable = [managed, config.control, *roots.values()]
+        writable = [managed, config.control, *roots]
     for directory in _project_git_directories(config, state):
         writable.append(directory)
     # Image slots are mounted at the slot directories, their state images under
     # the control directory: those are the mounts the box must see arrive.
-    propagate = [config.control, *roots.values()]
+    propagate = [config.control, *roots]
     # A root below another writable root is already writable: one bind each.
     unique = [
         path
@@ -2821,7 +2823,7 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
         if args.slot is None:
             raise _refuse("shell-command needs a SLOT, or --box for a coordinator box")
         state = cli._load_active(config)
-        cli._find_record(state, args.slot)
+        record = cli._find_record(state, args.slot)
     if not sandbox.scope_in_place_available():
         # The line must keep the pane's process ID (a multiplexer checks it); the
         # fallback that `wrkslots run` uses without D-Bus cannot.
@@ -2865,7 +2867,7 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
             # slot_path is where the pane lands: the box's working directory.
             payload = {"command": line, "slot_path": str(cwd), "isolation": isolation, "box": args.name}
         else:
-            slot_path = cli._slot_directory(config, args.slot, args.slot_type)
+            slot_path = cli._record_slot_directory(config, record)
             payload = {"command": line, "slot_path": str(slot_path), "isolation": isolation}
         print(json.dumps(payload))
     else:

@@ -1500,88 +1500,105 @@ fn journal_cache_checkouts(cfg: &Cfg, journal: &ValidatedJournal) -> Result<Vec<
         }
         return Ok(present);
     }
-    let (slot_type, mut checkouts, layout): (String, Vec<(String, String, String)>, String) =
-        if kind == "create" {
-            let slot_type = raw
-                .get("slot_type")
-                .and_then(Value::as_str)
-                .unwrap_or("agent")
-                .to_string();
-            let mut parsed = Vec::new();
-            for (index, item) in raw
-                .get("created")
+    let (slot_type, mut checkouts, layout, slot_path): (
+        String,
+        Vec<(String, String, String)>,
+        String,
+        PathBuf,
+    ) = if kind == "create" {
+        let slot_type = raw
+            .get("slot_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent")
+            .to_string();
+        let mut parsed = Vec::new();
+        for (index, item) in raw
+            .get("created")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let checkout =
+                checkout_from_obj(item, &format!("cache recovery journal.created[{index}]"))?;
+            parsed.push((checkout.name, checkout.path, checkout.repository));
+        }
+        // Planned, not possibly-empty created, pins the base (#2698).
+        let planned = raw
+            .get("planned")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let (slot_path, _) = crate::active_state::require_create_journal_slot(
+            cfg, slot, &slot_type, &planned, None,
+        )?;
+        (slot_type, parsed, cfg.layout.clone(), slot_path)
+    } else {
+        let record_value = raw.get("record").cloned().unwrap_or(Value::Null);
+        let record =
+            crate::active_state::record_from_obj(&record_value, "cache recovery journal.record")?;
+        if record.slot != slot || record.machine != journal.machine {
+            return Err(format!(
+                "{kind} journal cache record does not match its shard or slot"
+            ));
+        }
+        assert_record_paths(cfg, &record_value)?;
+        let removed: BTreeSet<String> = if kind == "finish" {
+            raw.get("removed")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default()
                 .iter()
                 .enumerate()
-            {
-                let checkout =
-                    checkout_from_obj(item, &format!("cache recovery journal.created[{index}]"))?;
-                parsed.push((checkout.name, checkout.path, checkout.repository));
-            }
-            (slot_type, parsed, cfg.layout.clone())
-        } else {
-            let record_value = raw.get("record").cloned().unwrap_or(Value::Null);
-            let record = crate::active_state::record_from_obj(
-                &record_value,
-                "cache recovery journal.record",
-            )?;
-            if record.slot != slot || record.machine != journal.machine {
-                return Err(format!(
-                    "{kind} journal cache record does not match its shard or slot"
-                ));
-            }
-            assert_record_paths(cfg, &record_value)?;
-            let removed: BTreeSet<String> = if kind == "finish" {
-                raw.get("removed")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        item.as_str().map(str::to_owned).ok_or_else(|| {
-                            format!("cache recovery journal.removed[{index}] must be a string")
-                        })
+                .map(|(index, item)| {
+                    item.as_str().map(str::to_owned).ok_or_else(|| {
+                        format!("cache recovery journal.removed[{index}] must be a string")
                     })
-                    .collect::<Result<BTreeSet<String>>>()?
-            } else {
-                BTreeSet::new()
-            };
-            let names: BTreeSet<&str> = record
-                .checkouts
-                .iter()
-                .map(|item| item.name.as_str())
-                .collect();
-            if !removed.iter().all(|name| names.contains(name.as_str())) {
-                return Err(
-                    "finish journal cache record names an unknown removed checkout".to_string(),
-                );
-            }
-            let parsed = record
-                .checkouts
-                .iter()
-                .filter(|item| !removed.contains(&item.name))
-                .map(|item| {
-                    (
-                        item.name.clone(),
-                        item.path.clone(),
-                        item.repository.clone(),
-                    )
                 })
-                .collect();
-            let layout = record_value
-                .get("layout")
-                .and_then(Value::as_str)
-                .unwrap_or(&cfg.layout)
-                .to_string();
-            (record.slot_type.clone(), parsed, layout)
+                .collect::<Result<BTreeSet<String>>>()?
+        } else {
+            BTreeSet::new()
         };
+        let names: BTreeSet<&str> = record
+            .checkouts
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        if !removed.iter().all(|name| names.contains(name.as_str())) {
+            return Err(
+                "finish journal cache record names an unknown removed checkout".to_string(),
+            );
+        }
+        let parsed = record
+            .checkouts
+            .iter()
+            .filter(|item| !removed.contains(&item.name))
+            .map(|item| {
+                (
+                    item.name.clone(),
+                    item.path.clone(),
+                    item.repository.clone(),
+                )
+            })
+            .collect();
+        let layout = record_value
+            .get("layout")
+            .and_then(Value::as_str)
+            .unwrap_or(&cfg.layout)
+            .to_string();
+        let recorded = crate::active_state::record_validate_root(cfg, &record);
+        let slot_path = crate::active_state::record_slot_directory(
+            cfg,
+            slot,
+            &record.slot_type,
+            recorded.as_deref(),
+        )?;
+        (record.slot_type.clone(), parsed, layout, slot_path)
+    };
     if layout == "flat" && checkouts.len() > 1 {
         return Err("flat-layout create journal records multiple checkouts".to_string());
     }
-    let slot_path = slot_directory(cfg, slot, &slot_type)?;
     let mut present: Vec<JournalCheckout> = Vec::new();
     for (name, path, repository_raw) in checkouts.drain(..) {
         let destination = if layout == "flat" {
@@ -1589,14 +1606,12 @@ fn journal_cache_checkouts(cfg: &Cfg, journal: &ValidatedJournal) -> Result<Vec<
         } else {
             slot_path.join(&name)
         };
-        if slot_type == "validate" {
-            if let Some(root) = &cfg.validate_root {
+        // The symlink anchor follows the chosen path (#2698).
+        match &cfg.validate_root {
+            Some(root) if slot_type == "validate" && destination.starts_with(root) => {
                 ensure_no_symlink_components(root, &destination, "checkout")?;
-            } else {
-                ensure_no_symlink_components(&cfg.root, &destination, "checkout")?;
             }
-        } else {
-            ensure_no_symlink_components(&cfg.root, &destination, "checkout")?;
+            _ => ensure_no_symlink_components(&cfg.root, &destination, "checkout")?,
         }
         let relative = crate::active_state::stored_spelling(cfg, &destination)?;
         if path != relative {
@@ -6713,7 +6728,8 @@ fn audit_record(
         Some(release) => release_obj(release, void_reason.as_deref()),
         None => Value::Null,
     };
-    let slot_path = slot_directory(cfg, &slot, &slot_type)?;
+    let slot_path =
+        crate::active_state::record_value_slot_directory(cfg, &slot, &slot_type, record)?;
     let slot_absent = !slot_path.exists() && !slot_path.is_symlink();
     let (cache_bytes_value, cache_status, cache_error) = if slot_absent {
         (json!(0), "complete", None)
@@ -7325,6 +7341,98 @@ pub(crate) fn harness_unpushed_state(cfg: &Cfg, record: &Value) -> Value {
     })
 }
 
+/// One on-disk slot directory: (slot type, slot, full path), so
+/// same-named validate directories in both roots stay distinct and
+/// sort by (type, slot, path) (#2698).
+type AuditDir = (String, String, PathBuf);
+type AuditListing = (BTreeSet<AuditDir>, Vec<(String, PathBuf)>);
+
+/// The slot directories audit considers, and the entries no slot can
+/// be (#1113), across every census root (#2698). Absent/non-directory
+/// roots are skipped; real directories only, symlink entries ignored.
+fn audit_slot_root_listing(cfg: &Cfg) -> Result<AuditListing> {
+    let mut on_disk: BTreeSet<AuditDir> = BTreeSet::new();
+    let mut non_slot_entries: Vec<(String, PathBuf)> = Vec::new();
+    for (slot_type, root_path) in crate::storage_state::slot_census_roots(cfg) {
+        if !root_path.is_dir() {
+            continue;
+        }
+        let listing = std::fs::read_dir(&root_path).map_err(|error| {
+            format!(
+                "cannot enumerate worktree slots in {}: {error}",
+                root_path.display()
+            )
+        })?;
+        for entry in listing {
+            let entry =
+                entry.map_err(|error| format!("cannot enumerate worktree slots: {error}"))?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("EVENTS.") {
+                continue;
+            }
+            // Wrkslots storage/locks beside the slots in the nested
+            // layout (Python's `_is_representation_directory`).
+            if root_path == cfg.control
+                && crate::storage_state::REPRESENTATION_DIRECTORIES.contains(&name.as_str())
+            {
+                continue;
+            }
+            // Validation storage itself is not an agent slot.
+            if slot_type == "agent" && crate::storage_state::is_validate_storage_entry(cfg, &path) {
+                continue;
+            }
+            if path.is_dir() && !path.is_symlink() {
+                if crate::config_validate::validate_name(&name, "slot").is_err() {
+                    non_slot_entries.push((slot_type.clone(), path));
+                } else {
+                    on_disk.insert((slot_type.clone(), name, path));
+                }
+            }
+        }
+    }
+    non_slot_entries.sort_by(|a, b| {
+        (&a.0, a.1.file_name(), a.1.to_string_lossy()).cmp(&(
+            &b.0,
+            b.1.file_name(),
+            b.1.to_string_lossy(),
+        ))
+    });
+    Ok((on_disk, non_slot_entries))
+}
+
+/// The directories records claim, each under its own root (#2698).
+fn registered_audit_dirs(cfg: &Cfg, records: &[Value]) -> Result<BTreeSet<AuditDir>> {
+    records
+        .iter()
+        .map(|record| {
+            let slot_type = record
+                .get("slot_type")
+                .and_then(Value::as_str)
+                .unwrap_or("agent")
+                .to_string();
+            let slot = record
+                .get("slot")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let path =
+                crate::active_state::record_value_slot_directory(cfg, &slot, &slot_type, record)?;
+            Ok((slot_type, slot, path))
+        })
+        .collect()
+}
+
+/// (type, slot, path) with the path as a string, as Python sorts it:
+/// `PathBuf` component order can disagree with string order.
+fn sorted_audit_dirs<'a>(dirs: impl Iterator<Item = &'a AuditDir>) -> Vec<AuditDir> {
+    let mut dirs: Vec<AuditDir> = dirs.cloned().collect();
+    dirs.sort_by(|a, b| {
+        (&a.0, &a.1, a.2.to_string_lossy()).cmp(&(&b.0, &b.1, b.2.to_string_lossy()))
+    });
+    dirs
+}
+
 pub(crate) fn parse_audit(
     root: Option<&Path>,
     machine_override: Option<&str>,
@@ -7521,7 +7629,12 @@ pub(crate) fn parse_audit(
     let git_doc = crate::git_storage_state::parse_storage_git(root)?;
     if let Some(findings) = git_doc.get("findings").and_then(Value::as_array) {
         for finding in findings {
-            if finding.get("kind").and_then(Value::as_str) == Some("git-registration-without-row") {
+            // Row scope only (#2698): a same-named directory under
+            // the other validate root is already BLOCKED on its own
+            // and must not attach its registration to the row.
+            if finding.get("kind").and_then(Value::as_str) == Some("git-registration-without-row")
+                && finding.get("scope").and_then(Value::as_str) == Some("row")
+            {
                 let key = (
                     finding
                         .get("slot_type")
@@ -7545,69 +7658,8 @@ pub(crate) fn parse_audit(
         }
     }
     // On-disk slot directories.
-    let validate_root = crate::storage_state::validate_slots_directory_pub(&cfg);
-    let mut on_disk: BTreeSet<(String, String)> = BTreeSet::new();
-    // Directories no slot can be (#1113): listed once, not as slots.
-    let mut non_slot_entries: Vec<(String, PathBuf)> = Vec::new();
-    for (slot_type, root_path) in [
-        ("agent", cfg.worktrees.clone()),
-        ("validate", validate_root.clone()),
-    ] {
-        if !root_path.is_dir() {
-            continue;
-        }
-        let listing = std::fs::read_dir(&root_path).map_err(|error| {
-            format!(
-                "cannot enumerate worktree slots in {}: {error}",
-                root_path.display()
-            )
-        })?;
-        for entry in listing {
-            let entry =
-                entry.map_err(|error| format!("cannot enumerate worktree slots: {error}"))?;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("EVENTS.") {
-                continue;
-            }
-            // Wrkslots storage/locks beside the slots in the nested
-            // layout (Python's `_is_representation_directory`).
-            if root_path == cfg.control
-                && crate::storage_state::REPRESENTATION_DIRECTORIES.contains(&name.as_str())
-            {
-                continue;
-            }
-            // The validate-slots directory itself is not an agent slot.
-            if slot_type == "agent" && path == validate_root {
-                continue;
-            }
-            if path.is_dir() && !path.is_symlink() {
-                if crate::config_validate::validate_name(&name, "slot").is_err() {
-                    non_slot_entries.push((slot_type.to_string(), path));
-                } else {
-                    on_disk.insert((slot_type.to_string(), name));
-                }
-            }
-        }
-    }
-    non_slot_entries.sort_by(|a, b| (&a.0, a.1.file_name()).cmp(&(&b.0, b.1.file_name())));
-    let registered: BTreeSet<(String, String)> = records
-        .iter()
-        .map(|record| {
-            (
-                record
-                    .get("slot_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("agent")
-                    .to_string(),
-                record
-                    .get("slot")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            )
-        })
-        .collect();
+    let (on_disk, non_slot_entries) = audit_slot_root_listing(&cfg)?;
+    let registered = registered_audit_dirs(&cfg, &records)?;
     // Row association is machine-scoped (#873): a foreign journal never
     // attaches to a local row or plans a local cache subject.  The
     // identity maps above keep every journal, as in the Python reader.
@@ -7616,7 +7668,7 @@ pub(crate) fn parse_audit(
         .filter(|(_slot, journal)| all_machines || journal.machine == cfg.machine)
         .map(|(slot, journal)| (slot.clone(), journal.clone()))
         .collect();
-    let snapshot_on_disk: BTreeSet<(String, String)> = on_disk.clone();
+    let snapshot_on_disk: BTreeSet<AuditDir> = on_disk.clone();
     let validation_paths: Vec<PathBuf> = records
         .iter()
         .filter(|record| record.get("slot_type").and_then(Value::as_str) == Some("validate"))
@@ -7626,8 +7678,8 @@ pub(crate) fn parse_audit(
     // Planning targets in the oracle's order: every record, then
     // unregistered agent slots. Each target plans with a fair
     // share of what earlier targets left of the work and wall
-    // allowances. An unregistered validation directory is not a
-    // cache subject.
+    // allowances. An unregistered validation directory plans no
+    // caches, but is still an (empty) census subject below.
     // Target positions follow the oracle: records first, then
     // unregistered agent slots in sorted order; a journal slot
     // plans from its journaled checkouts.
@@ -7636,7 +7688,7 @@ pub(crate) fn parse_audit(
         Journal(String),
     }
     let mut target_actions: Vec<TargetAction> = Vec::new();
-    for (slot_type, slot) in on_disk.difference(&registered) {
+    for (slot_type, slot, _path) in on_disk.difference(&registered) {
         if slot_type != "agent" {
             continue;
         }
@@ -7728,6 +7780,19 @@ pub(crate) fn parse_audit(
             }
         }
     }
+    // Empty subjects, as Python's `cache_planned[subject] = ()`
+    // (#2698): no planning share, but the census subject count and
+    // the persisted `next_subject` rotation include them, keyed by
+    // path because one validate name can sit in both roots.
+    for (slot_type, _slot, path) in on_disk.difference(&registered) {
+        if slot_type != "agent" {
+            census_subjects.push(CensusSubject {
+                key: format!("unregistered:{slot_type}:{}", path.display()),
+                caches: Vec::new(),
+                error: None,
+            });
+        }
+    }
     let registry_revision = {
         use sha2::Digest as _;
         let mut shards = shard_revisions.clone();
@@ -7759,7 +7824,7 @@ pub(crate) fn parse_audit(
                 .get("slot_type")
                 .and_then(Value::as_str)
                 .unwrap_or("agent");
-            slot_directory(&cfg, slot, slot_type).ok()
+            crate::active_state::record_value_slot_directory(&cfg, slot, slot_type, record).ok()
         })
         .collect();
     // Registered rows are judged by a bounded pool (#1200
@@ -7884,7 +7949,9 @@ pub(crate) fn parse_audit(
         )
     };
     let judged = judge_in_pool(records.len(), jobs, judge);
-    let mut rows: Vec<Value> = Vec::new();
+    // Row identity rides along until revalidation finishes (#2698):
+    // only an on-disk unregistered row carries its directory.
+    let mut rows: Vec<(Value, Option<AuditDir>)> = Vec::new();
     let mut running_agent_count: i64 = 0;
     for (record, verdict) in records.iter().zip(judged) {
         let machine = record
@@ -7908,11 +7975,16 @@ pub(crate) fn parse_audit(
         if let Some((generation, _path)) = sealed {
             represented_seals.insert((machine.to_string(), slot.to_string(), *generation));
         }
-        rows.push(row);
+        rows.push((row, None));
     }
-    for (slot_type, slot) in on_disk.difference(&registered) {
+    for dir in sorted_audit_dirs(on_disk.difference(&registered)) {
+        let (slot_type, slot, path) = &dir;
         let journal = row_journals.get(slot);
-        let sealed = seal_by_slot.get(&(selected.clone(), slot.clone()));
+        // Journals stay name-attributed; a seal names one canonical
+        // directory, so only it is sealed (#2698), as Python.
+        let sealed = seal_by_slot
+            .get(&(selected.clone(), slot.clone()))
+            .filter(|(_generation, sealed_path)| sealed_path == path);
         let (reason, owner_state) = if let Some(journal) = journal {
             (
                 format!(
@@ -7937,14 +8009,17 @@ pub(crate) fn parse_audit(
                 "unregistered".to_string(),
             )
         };
-        let (machine_value, generation_value) = if let Some(journal) = journal {
-            (json!(journal.machine), Value::Null)
-        } else if let Some((generation, _path)) = sealed {
-            (json!(selected), json!(generation))
+        // Python: the seal's generation rides along even beside a
+        // journal, whose machine wins.
+        let machine_value = if let Some(journal) = journal {
+            json!(journal.machine)
+        } else if sealed.is_some() {
+            json!(selected)
         } else {
-            (Value::Null, Value::Null)
+            Value::Null
         };
-        // A validation directory is not a cache subject, so the
+        let generation_value = sealed.map_or(Value::Null, |(generation, _)| json!(generation));
+        // A validation directory's census subject is empty, so the
         // oracle's census reports it complete with no bytes. An
         // agent slot's caches were planned as a census subject,
         // from its directory or from its journal.
@@ -7980,49 +8055,55 @@ pub(crate) fn parse_audit(
                 "error",
             )
         };
-        rows.push(json!({
-            "slot": slot,
-            "slot_type": slot_type,
-            "machine": machine_value,
-            "agent": Value::Null,
-            "generation": generation_value,
-            "record_sha256": Value::Null,
-            "verdict": "BLOCKED",
-            "reasons": [reason],
-            "owner_state": owner_state,
-            "liveness_state": "unverifiable",
-            "cache_bytes": cache_bytes,
-            "cache_error": cache_error,
-            "cache_status": cache_status,
-        }));
+        rows.push((
+            json!({
+                "slot": slot,
+                "slot_type": slot_type,
+                "machine": machine_value,
+                "agent": Value::Null,
+                "generation": generation_value,
+                "record_sha256": Value::Null,
+                "verdict": "BLOCKED",
+                "reasons": [reason],
+                "owner_state": owner_state,
+                "liveness_state": "unverifiable",
+                "cache_bytes": cache_bytes,
+                "cache_error": cache_error,
+                "cache_status": cache_status,
+            }),
+            Some(dir.clone()),
+        ));
         if let Some((generation, _path)) = sealed {
             represented_seals.insert((selected.clone(), slot.clone(), *generation));
         }
     }
     for journal in row_journals.values() {
-        let known = registered.iter().any(|(_type, slot)| slot == &journal.slot)
-            || on_disk.iter().any(|(_type, slot)| slot == &journal.slot);
+        let known = registered.iter().any(|dir| dir.1 == journal.slot)
+            || on_disk.iter().any(|dir| dir.1 == journal.slot);
         if known {
             continue;
         }
-        rows.push(json!({
-            "slot": journal.slot,
-            "slot_type": Value::Null,
-            "machine": journal.machine,
-            "agent": Value::Null,
-            "generation": Value::Null,
-            "record_sha256": Value::Null,
-            "verdict": "BLOCKED",
-            "reasons": [format!(
-                "interrupted {} requires wrkslots recover",
-                journal.state.replace('-', " ")
-            )],
-            "owner_state": journal.state,
-            "liveness_state": "unverifiable",
-            "cache_bytes": 0,
-            "cache_error": Value::Null,
-            "cache_status": "complete",
-        }));
+        rows.push((
+            json!({
+                "slot": journal.slot,
+                "slot_type": Value::Null,
+                "machine": journal.machine,
+                "agent": Value::Null,
+                "generation": Value::Null,
+                "record_sha256": Value::Null,
+                "verdict": "BLOCKED",
+                "reasons": [format!(
+                    "interrupted {} requires wrkslots recover",
+                    journal.state.replace('-', " ")
+                )],
+                "owner_state": journal.state,
+                "liveness_state": "unverifiable",
+                "cache_bytes": 0,
+                "cache_error": Value::Null,
+                "cache_status": "complete",
+            }),
+            None,
+        ));
     }
     for target in &seal_targets {
         if represented_seals.contains(&(
@@ -8032,50 +8113,56 @@ pub(crate) fn parse_audit(
         )) {
             continue;
         }
-        rows.push(json!({
-            "slot": target.slot,
-            "slot_type": "validate",
-            "machine": target.machine,
-            "agent": Value::Null,
-            "generation": target.generation,
-            "record_sha256": Value::Null,
-            "verdict": "BLOCKED",
-            "reasons": [format!(
-                "{}; recorded path={}",
-                audit_seal_reason(&cfg.control, &target.machine),
-                target.path.display()
-            )],
-            "owner_state": "validation-batch-seal",
-            "liveness_state": "unverifiable",
-            "cache_bytes": 0,
-            "cache_error": Value::Null,
-            "cache_status": "complete",
-        }));
+        rows.push((
+            json!({
+                "slot": target.slot,
+                "slot_type": "validate",
+                "machine": target.machine,
+                "agent": Value::Null,
+                "generation": target.generation,
+                "record_sha256": Value::Null,
+                "verdict": "BLOCKED",
+                "reasons": [format!(
+                    "{}; recorded path={}",
+                    audit_seal_reason(&cfg.control, &target.machine),
+                    target.path.display()
+                )],
+                "owner_state": "validation-batch-seal",
+                "liveness_state": "unverifiable",
+                "cache_bytes": 0,
+                "cache_error": Value::Null,
+                "cache_status": "complete",
+            }),
+            None,
+        ));
     }
     for (machine, journal_name, error) in &seal_errors {
-        rows.push(json!({
-            "slot": journal_name,
-            "slot_type": "validate",
-            "machine": machine,
-            "agent": Value::Null,
-            "generation": Value::Null,
-            "record_sha256": Value::Null,
-            "verdict": "UNKNOWN",
-            "reasons": [format!(
-                "validation-batch seal evidence is unreadable: {error}"
-            )],
-            "owner_state": "validation-batch-seal",
-            "liveness_state": "unverifiable",
-            "cache_bytes": 0,
-            "cache_error": Value::Null,
-            "cache_status": "complete",
-        }));
+        rows.push((
+            json!({
+                "slot": journal_name,
+                "slot_type": "validate",
+                "machine": machine,
+                "agent": Value::Null,
+                "generation": Value::Null,
+                "record_sha256": Value::Null,
+                "verdict": "UNKNOWN",
+                "reasons": [format!(
+                    "validation-batch seal evidence is unreadable: {error}"
+                )],
+                "owner_state": "validation-batch-seal",
+                "liveness_state": "unverifiable",
+                "cache_bytes": 0,
+                "cache_error": Value::Null,
+                "cache_status": "complete",
+            }),
+            None,
+        ));
     }
     rows.sort_by(|a, b| {
-        a.get("slot")
+        a.0.get("slot")
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .cmp(b.get("slot").and_then(Value::as_str).unwrap_or_default())
+            .cmp(b.0.get("slot").and_then(Value::as_str).unwrap_or_default())
     });
     // Revalidate the snapshot before publishing (#797): planning and
     // census ran outside the state lock, so a registry change in
@@ -8174,63 +8261,8 @@ pub(crate) fn parse_audit(
         .iter()
         .map(|(machine, name, error)| ((machine.clone(), name.clone()), error.clone()))
         .collect();
-    let mut current_on_disk: BTreeSet<(String, String)> = BTreeSet::new();
-    for (slot_type, root_path) in [
-        ("agent", cfg.worktrees.clone()),
-        ("validate", validate_root.clone()),
-    ] {
-        if !root_path.is_dir() {
-            continue;
-        }
-        let listing = std::fs::read_dir(&root_path).map_err(|error| {
-            format!(
-                "cannot enumerate worktree slots in {}: {error}",
-                root_path.display()
-            )
-        })?;
-        for entry in listing {
-            let entry =
-                entry.map_err(|error| format!("cannot enumerate worktree slots: {error}"))?;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("EVENTS.") {
-                continue;
-            }
-            // Wrkslots storage/locks beside the slots in the nested
-            // layout (Python's `_is_representation_directory`).
-            if root_path == cfg.control
-                && crate::storage_state::REPRESENTATION_DIRECTORIES.contains(&name.as_str())
-            {
-                continue;
-            }
-            if slot_type == "agent" && path == validate_root {
-                continue;
-            }
-            if path.is_dir()
-                && !path.is_symlink()
-                && crate::config_validate::validate_name(&name, "slot").is_ok()
-            {
-                current_on_disk.insert((slot_type.to_string(), name));
-            }
-        }
-    }
-    let current_registered: BTreeSet<(String, String)> = current_records_list
-        .iter()
-        .map(|record| {
-            (
-                record
-                    .get("slot_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("agent")
-                    .to_string(),
-                record
-                    .get("slot")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            )
-        })
-        .collect();
+    let (current_on_disk, _current_non_slot) = audit_slot_root_listing(&cfg)?;
+    let current_registered = registered_audit_dirs(&cfg, &current_records_list)?;
     let mark_unknown = |row: &mut Value| {
         if let Some(object) = row.as_object_mut() {
             object.insert("verdict".to_string(), Value::String("UNKNOWN".to_string()));
@@ -8242,9 +8274,9 @@ pub(crate) fn parse_audit(
             }
         }
     };
-    let mut kept_rows: Vec<Value> = Vec::new();
+    let mut kept_rows: Vec<(Value, Option<AuditDir>)> = Vec::new();
     let mut kept_slots: BTreeSet<String> = BTreeSet::new();
-    for mut row in rows {
+    for (mut row, dir) in rows {
         let slot = row
             .get("slot")
             .and_then(Value::as_str)
@@ -8255,10 +8287,6 @@ pub(crate) fn parse_audit(
             .and_then(Value::as_str)
             .map(str::to_string);
         let generation = row.get("generation").and_then(Value::as_i64);
-        let slot_type = row
-            .get("slot_type")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         let is_registered_row = match (&machine, generation) {
             (Some(machine), Some(generation)) => {
                 snapshot_records.contains_key(&(machine.clone(), slot.clone(), generation))
@@ -8277,7 +8305,7 @@ pub(crate) fn parse_audit(
                 mark_unknown(&mut row);
             }
             kept_slots.insert(slot);
-            kept_rows.push(row);
+            kept_rows.push((row, dir));
             continue;
         }
         if row.get("owner_state").and_then(Value::as_str) == Some("validation-batch-seal")
@@ -8288,14 +8316,15 @@ pub(crate) fn parse_audit(
                 mark_unknown(&mut row);
             }
             kept_slots.insert(slot);
-            kept_rows.push(row);
+            kept_rows.push((row, dir));
             continue;
         }
-        if let Some(slot_type) = &slot_type {
-            if snapshot_on_disk.contains(&(slot_type.clone(), slot.clone()))
+        if let Some(audit_dir) = &dir {
+            if snapshot_on_disk.contains(audit_dir)
                 && row.get("record_sha256").is_some_and(Value::is_null)
             {
-                if !current_on_disk.contains(&(slot_type.clone(), slot.clone())) {
+                // Exactly this directory (#2698), not a namesake.
+                if !current_on_disk.contains(audit_dir) {
                     continue;
                 }
                 let seal_stale = match &machine {
@@ -8309,7 +8338,7 @@ pub(crate) fn parse_audit(
                     mark_unknown(&mut row);
                 }
                 kept_slots.insert(slot);
-                kept_rows.push(row);
+                kept_rows.push((row, dir));
                 continue;
             }
         }
@@ -8320,7 +8349,7 @@ pub(crate) fn parse_audit(
                 mark_unknown(&mut row);
             }
             kept_slots.insert(slot);
-            kept_rows.push(row);
+            kept_rows.push((row, dir));
             continue;
         }
         if let (Some(machine), Some(generation)) = (&machine, generation) {
@@ -8330,7 +8359,7 @@ pub(crate) fn parse_audit(
                     mark_unknown(&mut row);
                 }
                 kept_slots.insert(slot);
-                kept_rows.push(row);
+                kept_rows.push((row, dir));
                 continue;
             }
         }
@@ -8343,7 +8372,7 @@ pub(crate) fn parse_audit(
             mark_unknown(&mut row);
         }
         kept_slots.insert(slot);
-        kept_rows.push(row);
+        kept_rows.push((row, dir));
     }
     rows = kept_rows;
     let mut new_records: Vec<&Value> = current_records_list.iter().collect();
@@ -8354,7 +8383,7 @@ pub(crate) fn parse_audit(
             continue;
         }
         let digest = record_digest(record)?;
-        rows.push(json!({
+        rows.push((json!({
             "slot": slot,
             "machine": machine,
             "agent": record.get("agent").cloned().unwrap_or(Value::Null),
@@ -8370,20 +8399,21 @@ pub(crate) fn parse_audit(
             "cache_bytes": 0,
             "cache_error": Value::Null,
             "cache_status": "complete",
-        }));
+        }), None));
         kept_slots.insert(slot);
     }
-    for (slot_type, slot) in current_on_disk
-        .difference(&snapshot_on_disk)
-        .filter(|item| !current_registered.contains(item))
-        .cloned()
-        .collect::<Vec<_>>()
-    {
-        if kept_slots.contains(&slot) {
-            continue;
-        }
-        let journal = current_journals_map.get(&slot);
-        let sealed = current_seal_by_slot.get(&(selected.clone(), slot.clone()));
+    // No kept-name skip (#2698): a late namesake under the other
+    // root is a second directory, not the row already kept.
+    for dir in sorted_audit_dirs(
+        current_on_disk
+            .difference(&snapshot_on_disk)
+            .filter(|item| !current_registered.contains(item)),
+    ) {
+        let (slot_type, slot, path) = &dir;
+        let journal = current_journals_map.get(slot);
+        let sealed = current_seal_by_slot
+            .get(&(selected.clone(), slot.clone()))
+            .filter(|(_generation, sealed_path)| sealed_path == path);
         let (reason, owner_state, machine_value, generation_value) = if let Some(journal) = journal
         {
             (
@@ -8417,22 +8447,25 @@ pub(crate) fn parse_audit(
                 Value::Null,
             )
         };
-        rows.push(json!({
-            "slot": slot,
-            "slot_type": slot_type,
-            "machine": machine_value,
-            "agent": Value::Null,
-            "generation": generation_value,
-            "record_sha256": Value::Null,
-            "verdict": "BLOCKED",
-            "reasons": [reason],
-            "owner_state": owner_state,
-            "liveness_state": "unverifiable",
-            "cache_bytes": 0,
-            "cache_error": Value::Null,
-            "cache_status": "complete",
-        }));
-        kept_slots.insert(slot);
+        rows.push((
+            json!({
+                "slot": slot,
+                "slot_type": slot_type,
+                "machine": machine_value,
+                "agent": Value::Null,
+                "generation": generation_value,
+                "record_sha256": Value::Null,
+                "verdict": "BLOCKED",
+                "reasons": [reason],
+                "owner_state": owner_state,
+                "liveness_state": "unverifiable",
+                "cache_bytes": 0,
+                "cache_error": Value::Null,
+                "cache_status": "complete",
+            }),
+            Some(dir.clone()),
+        ));
+        kept_slots.insert(slot.clone());
     }
     for journal in current_journals_map.values() {
         if !all_machines && journal.machine != cfg.machine {
@@ -8441,24 +8474,27 @@ pub(crate) fn parse_audit(
         if snapshot_journals.contains_key(&journal.slot) || kept_slots.contains(&journal.slot) {
             continue;
         }
-        rows.push(json!({
-            "slot": journal.slot,
-            "slot_type": Value::Null,
-            "machine": journal.machine,
-            "agent": Value::Null,
-            "generation": Value::Null,
-            "record_sha256": Value::Null,
-            "verdict": "BLOCKED",
-            "reasons": [format!(
-                "interrupted {} requires wrkslots recover",
-                journal.state.replace('-', " ")
-            )],
-            "owner_state": journal.state,
-            "liveness_state": "unverifiable",
-            "cache_bytes": 0,
-            "cache_error": Value::Null,
-            "cache_status": "complete",
-        }));
+        rows.push((
+            json!({
+                "slot": journal.slot,
+                "slot_type": Value::Null,
+                "machine": journal.machine,
+                "agent": Value::Null,
+                "generation": Value::Null,
+                "record_sha256": Value::Null,
+                "verdict": "BLOCKED",
+                "reasons": [format!(
+                    "interrupted {} requires wrkslots recover",
+                    journal.state.replace('-', " ")
+                )],
+                "owner_state": journal.state,
+                "liveness_state": "unverifiable",
+                "cache_bytes": 0,
+                "cache_error": Value::Null,
+                "cache_status": "complete",
+            }),
+            None,
+        ));
         kept_slots.insert(journal.slot.clone());
     }
     for target in &current_seal_targets {
@@ -8470,25 +8506,28 @@ pub(crate) fn parse_audit(
         if snapshot_seals.contains_key(&key) || kept_slots.contains(&target.slot) {
             continue;
         }
-        rows.push(json!({
-            "slot": target.slot,
-            "slot_type": "validate",
-            "machine": target.machine,
-            "agent": Value::Null,
-            "generation": target.generation,
-            "record_sha256": Value::Null,
-            "verdict": "BLOCKED",
-            "reasons": [format!(
-                "{}; recorded path={}",
-                audit_seal_reason(&cfg.control, &target.machine),
-                target.path.display()
-            )],
-            "owner_state": "validation-batch-seal",
-            "liveness_state": "unverifiable",
-            "cache_bytes": 0,
-            "cache_error": Value::Null,
-            "cache_status": "complete",
-        }));
+        rows.push((
+            json!({
+                "slot": target.slot,
+                "slot_type": "validate",
+                "machine": target.machine,
+                "agent": Value::Null,
+                "generation": target.generation,
+                "record_sha256": Value::Null,
+                "verdict": "BLOCKED",
+                "reasons": [format!(
+                    "{}; recorded path={}",
+                    audit_seal_reason(&cfg.control, &target.machine),
+                    target.path.display()
+                )],
+                "owner_state": "validation-batch-seal",
+                "liveness_state": "unverifiable",
+                "cache_bytes": 0,
+                "cache_error": Value::Null,
+                "cache_status": "complete",
+            }),
+            None,
+        ));
         kept_slots.insert(target.slot.clone());
     }
     for (machine, journal_name, error) in &current_seal_errors {
@@ -8496,25 +8535,29 @@ pub(crate) fn parse_audit(
         if snapshot_seal_errors.contains_key(&key) || kept_slots.contains(journal_name) {
             continue;
         }
-        rows.push(json!({
-            "slot": journal_name,
-            "slot_type": "validate",
-            "machine": machine,
-            "agent": Value::Null,
-            "generation": Value::Null,
-            "record_sha256": Value::Null,
-            "verdict": "UNKNOWN",
-            "reasons": [format!(
-                "validation-batch seal evidence is unreadable: {error}"
-            )],
-            "owner_state": "validation-batch-seal",
-            "liveness_state": "unverifiable",
-            "cache_bytes": 0,
-            "cache_error": Value::Null,
-            "cache_status": "complete",
-        }));
+        rows.push((
+            json!({
+                "slot": journal_name,
+                "slot_type": "validate",
+                "machine": machine,
+                "agent": Value::Null,
+                "generation": Value::Null,
+                "record_sha256": Value::Null,
+                "verdict": "UNKNOWN",
+                "reasons": [format!(
+                    "validation-batch seal evidence is unreadable: {error}"
+                )],
+                "owner_state": "validation-batch-seal",
+                "liveness_state": "unverifiable",
+                "cache_bytes": 0,
+                "cache_error": Value::Null,
+                "cache_status": "complete",
+            }),
+            None,
+        ));
         kept_slots.insert(journal_name.clone());
     }
+    let mut rows: Vec<Value> = rows.into_iter().map(|(row, _dir)| row).collect();
     for row in &mut rows {
         // A null cache_bytes is unknown, never zero (#1106).
         let size_known = row.get("cache_bytes").is_some_and(|value| !value.is_null());

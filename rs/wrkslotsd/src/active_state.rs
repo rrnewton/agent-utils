@@ -951,37 +951,54 @@ fn assert_import_matches(record: &RecordRec, source: &ImportRec, label: &str) ->
     Ok(())
 }
 
+/// Decode a recorded `validate_root` for an active or archived row
+/// (#2698): absent/null is None; a present root belongs only on a
+/// validate row and must be spelled as one canonical absolute path.
+/// Existence, symlink resolution, placement, and agreement with the
+/// current configuration are deliberately not required here, so an
+/// archive still decodes after its root changed or vanished.
+pub(crate) fn decode_recorded_validate_root(
+    value: Option<&Value>,
+    label: &str,
+    slot_type: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(value) = value else { return Ok(None) };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("{label}.validate_root must be a string"))?;
+    if slot_type != "validate" {
+        return Err(format!(
+            "{label}.validate_root belongs only on a validate row"
+        ));
+    }
+    let candidate = PathBuf::from(text);
+    if !candidate.is_absolute()
+        || text != normpath_absolute(text)
+        || text.split('/').any(|part| part == "..")
+        || candidate.file_name().is_none()
+    {
+        return Err(format!(
+            "{label}.validate_root must be a canonical absolute path: {}",
+            crate::storage_state::py_repr(text)
+        ));
+    }
+    Ok(Some(candidate))
+}
+
 pub(crate) fn record_from_obj(value: &Value, label: &str) -> Result<RecordRec> {
     let raw = as_mapping(value, label)?;
     let mut unknown_fields =
         tolerant_keys(raw, ACTIVE_RECORD_REQUIRED, ACTIVE_RECORD_OPTIONAL, label)?;
-    if let Some(value) = raw.get("validate_root") {
-        if !matches!(value, Value::Null) {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("{label}.validate_root must be a string"))?;
-            if raw
-                .get("slot_type")
-                .and_then(Value::as_str)
-                .unwrap_or("agent")
-                != "validate"
-            {
-                return Err(format!(
-                    "{label}.validate_root belongs only on a validate row"
-                ));
-            }
-            let candidate = PathBuf::from(text);
-            if !candidate.is_absolute()
-                || text != text.replace('\\', "/")
-                || text.split('/').any(|part| part == "..")
-                || candidate.file_name().is_none()
-            {
-                return Err(format!(
-                    "{label}.validate_root must be a canonical absolute path: {text:?}"
-                ));
-            }
-        }
-    }
+    decode_recorded_validate_root(
+        raw.get("validate_root"),
+        label,
+        raw.get("slot_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent"),
+    )?;
     if let Some(value) = raw.get("harness_checkout_reason") {
         if !matches!(value, Value::Null) {
             let reason = as_str(value, &format!("{label}.harness_checkout_reason"))?;
@@ -1103,6 +1120,9 @@ pub(crate) fn record_from_obj(value: &Value, label: &str) -> Result<RecordRec> {
     if import_source.is_none() {
         normalized.remove("import_source");
     }
+    if normalized.get("validate_root").is_some_and(Value::is_null) {
+        normalized.remove("validate_root");
+    }
     let record = RecordRec {
         slot,
         agent,
@@ -1170,6 +1190,137 @@ pub(crate) fn record_slot_directory(
         return Ok(base.join(slot));
     }
     slot_directory(cfg, slot, slot_type)
+}
+
+/// `record_slot_directory` for a record still in JSON form (#2698).
+pub(crate) fn record_value_slot_directory(
+    cfg: &Cfg,
+    slot: &str,
+    slot_type: &str,
+    record: &Value,
+) -> Result<PathBuf> {
+    let recorded = record
+        .get("validate_root")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    record_slot_directory(cfg, slot, slot_type, recorded.as_deref())
+}
+
+/// Validation bases a journal may name, legacy then configured
+/// (#2698), mirroring Python `_validate_bases`.
+pub(crate) fn validate_bases(cfg: &Cfg) -> Vec<PathBuf> {
+    let mut bases = vec![crate::storage_state::legacy_validate_slots_directory(cfg)];
+    if let Some(root) = &cfg.validate_root {
+        if !bases.contains(root) {
+            bases.push(root.clone());
+        }
+    }
+    bases
+}
+
+/// Derive a create journal's slot from its planned destinations
+/// alone (#2698), mirroring Python `_create_journal_slot`. Purely
+/// lexical: a validate journal resolves only when every destination
+/// is exactly the stored spelling under one known base (configured
+/// or legacy), so a changed/unset scratch root, mixed bases, or an
+/// empty plan yields None rather than authorizing an arbitrary root.
+/// The second element stamps the configured root only for scratch.
+pub(crate) fn create_journal_slot(
+    cfg: &Cfg,
+    slot: &str,
+    slot_type: &str,
+    planned: &[Value],
+    layout: Option<&str>,
+) -> Option<(PathBuf, Option<String>)> {
+    if slot_type != "validate" {
+        return slot_directory(cfg, slot, slot_type)
+            .ok()
+            .map(|path| (path, None));
+    }
+    if planned.is_empty() || validate_name(slot, "slot").is_err() {
+        return None;
+    }
+    let layout = layout.unwrap_or(&cfg.layout);
+    let mut matches = validate_bases(cfg).into_iter().filter(|base| {
+        planned.iter().all(|item| {
+            let (Some(name), Some(destination)) = (
+                item.get("name").and_then(Value::as_str),
+                item.get("destination").and_then(Value::as_str),
+            ) else {
+                return false;
+            };
+            let slot_path = base.join(slot);
+            let expected = if layout == "flat" {
+                slot_path
+            } else {
+                slot_path.join(name)
+            };
+            stored_spelling(cfg, &expected).is_ok_and(|spelling| spelling == destination)
+        })
+    });
+    let base = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let recorded = (cfg.validate_root.as_deref() == Some(base.as_path()))
+        .then(|| base.to_string_lossy().into_owned());
+    Some((base.join(slot), recorded))
+}
+
+/// `create_journal_slot`, refusing by name (#2698), mirroring Python
+/// `_require_create_journal_slot`. The refusal names the offending
+/// planned item and keeps the old `does not match slot` substring
+/// classification branches on.
+pub(crate) fn require_create_journal_slot(
+    cfg: &Cfg,
+    slot: &str,
+    slot_type: &str,
+    planned: &[Value],
+    layout: Option<&str>,
+) -> Result<(PathBuf, Option<String>)> {
+    slot_directory(cfg, slot, slot_type)?;
+    if let Some(derived) = create_journal_slot(cfg, slot, slot_type, planned, layout) {
+        return Ok(derived);
+    }
+    if planned.is_empty() {
+        return Err("create journal contains no planned checkouts".to_string());
+    }
+    // Name the first destination no base spells, else the first that
+    // pins a different base from the plan's opening destination.
+    let singles: Vec<Option<(PathBuf, Option<String>)>> = planned
+        .iter()
+        .map(|item| create_journal_slot(cfg, slot, slot_type, std::slice::from_ref(item), layout))
+        .collect();
+    let first = planned
+        .iter()
+        .zip(&singles)
+        .find(|(_, single)| single.is_none())
+        .or_else(|| {
+            planned
+                .iter()
+                .zip(&singles)
+                .find(|(_, single)| *single != &singles[0])
+        })
+        .map(|(item, _)| item)
+        .or_else(|| planned.first());
+    let name = first
+        .and_then(|item| item.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let destination = first
+        .and_then(|item| item.get("destination"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let legacy = crate::storage_state::legacy_validate_slots_directory(cfg);
+    let current = match &cfg.validate_root {
+        Some(root) => root.to_string_lossy().into_owned(),
+        None => "unset".to_string(),
+    };
+    Err(format!(
+        "create journal destination for {name} does not match slot {slot} under legacy {} or configured validate_root {current}: {}; restore the validate_root the journal was created under, or repair the journal",
+        legacy.display(),
+        crate::storage_state::py_repr(destination)
+    ))
 }
 
 pub(crate) fn landed_ref_for_remote(cfg: &Cfg, remote: &str) -> Result<String> {
@@ -2155,5 +2306,124 @@ mod eden_mount_tests {
         let error = stored_repository_parts(&unconfigured, &raw)
             .expect_err("backing path without configuration");
         assert!(error.contains("must name one direct sibling"));
+    }
+
+    #[test]
+    fn create_journal_slot_derives_only_one_known_base() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        let scratch = PathBuf::from("/tmp/wrkslots-test/scratch");
+        let mut config = cfg(root.clone(), None);
+        config.validate_root = Some(scratch.clone());
+        let planned = |destination: &str| vec![json!({"name": "repo", "destination": destination})];
+        assert_eq!(
+            create_journal_slot(
+                &config,
+                "leg01",
+                "validate",
+                &planned("worktrees/validate/leg01/repo"),
+                None
+            ),
+            Some((root.join("worktrees/validate/leg01"), None))
+        );
+        assert_eq!(
+            create_journal_slot(
+                &config,
+                "val01",
+                "validate",
+                &planned("/tmp/wrkslots-test/scratch/val01/repo"),
+                None
+            ),
+            Some((
+                scratch.join("val01"),
+                Some(scratch.to_string_lossy().into_owned())
+            ))
+        );
+        // Flat destinations name the slot itself.
+        assert_eq!(
+            create_journal_slot(
+                &config,
+                "leg01",
+                "validate",
+                &planned("worktrees/validate/leg01"),
+                Some("flat")
+            ),
+            Some((root.join("worktrees/validate/leg01"), None))
+        );
+        let mixed = vec![
+            json!({"name": "repo", "destination": "worktrees/validate/leg01/repo"}),
+            json!({"name": "other", "destination": "/tmp/wrkslots-test/scratch/leg01/other"}),
+        ];
+        assert_eq!(
+            create_journal_slot(&config, "leg01", "validate", &mixed, None),
+            None
+        );
+        assert_eq!(
+            create_journal_slot(&config, "leg01", "validate", &[], None),
+            None
+        );
+        assert_eq!(
+            create_journal_slot(&config, "a1", "agent", &[], None),
+            Some((root.join("worktrees/a1"), None))
+        );
+        // Changed/unset scratch refuses by name, first planned item.
+        let unset = cfg(root, None);
+        assert_eq!(
+            require_create_journal_slot(&unset, "val01", "validate", &planned("/tmp/wrkslots-test/scratch/val01/repo"), None)
+                .expect_err("unset scratch journal"),
+            "create journal destination for repo does not match slot val01 under legacy /tmp/wrkslots-test/project/worktrees/validate or configured validate_root unset: '/tmp/wrkslots-test/scratch/val01/repo'; restore the validate_root the journal was created under, or repair the journal"
+        );
+    }
+
+    #[test]
+    fn census_roots_order_and_recorded_root_decoding() {
+        let root = PathBuf::from("/tmp/wrkslots-test/project");
+        let mut config = cfg(root.clone(), None);
+        config.validate_root = Some(PathBuf::from("/tmp/wrkslots-test/scratch"));
+        assert_eq!(
+            crate::storage_state::slot_census_roots(&config),
+            vec![
+                ("agent".to_string(), root.join("worktrees")),
+                ("validate".to_string(), root.join("worktrees/validate")),
+                (
+                    "validate".to_string(),
+                    PathBuf::from("/tmp/wrkslots-test/scratch")
+                ),
+            ]
+        );
+        assert!(crate::storage_state::is_validate_storage_entry(
+            &config,
+            &root.join("worktrees/validate")
+        ));
+        for bad in ["relative", "", "/", "/a/b/", "/a//b", "/a/./b", "/a/../b"] {
+            let error = decode_recorded_validate_root(Some(&json!(bad)), "row", "validate")
+                .expect_err("noncanonical");
+            assert!(
+                error.starts_with("row.validate_root must be a canonical absolute path: '"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            decode_recorded_validate_root(Some(&Value::Null), "row", "agent").expect("null"),
+            None
+        );
+        assert_eq!(
+            decode_recorded_validate_root(None, "row", "validate").expect("absent"),
+            None
+        );
+        assert!(
+            decode_recorded_validate_root(Some(&json!(5)), "row", "validate")
+                .expect_err("type")
+                .contains("must be a string")
+        );
+        assert!(
+            decode_recorded_validate_root(Some(&json!("/a/b")), "row", "agent")
+                .expect_err("agent")
+                .contains("belongs only on a validate row")
+        );
+        assert_eq!(
+            decode_recorded_validate_root(Some(&json!("/gone/scratch")), "row", "validate")
+                .expect("gone root"),
+            Some(PathBuf::from("/gone/scratch"))
+        );
     }
 }

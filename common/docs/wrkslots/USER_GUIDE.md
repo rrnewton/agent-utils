@@ -271,7 +271,9 @@ Each validate row records its root. A row created before the key was set carries
 resolving under the legacy root, so the key can be set while legacy validations still run; archives
 likewise decode under their recorded root and never pin the configuration. Unsetting or changing
 `validate_root` while an active row references another root refuses by name in both editions,
-including `slot-blockers` — restore the named root, or retire those rows first. Create accepts a
+including `slot-blockers` — restore the named root, or retire those rows first. An interrupted
+create finishes under the root its journal's destinations name, and changing or unsetting the key
+over a scratch journal refuses by name. Create accepts a
 pre-created slot root only when it is an empty, caller-owned, tight-mode directory on the root's own
 filesystem, and a consumer-owned `cargo-home` child is never a storage finding and never blocks
 removal; ownerless cargo-home recovery judges the scratch home by the ordinary rules (a trusted
