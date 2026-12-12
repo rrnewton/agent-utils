@@ -1065,14 +1065,21 @@ fn auto_drain_spawns_bounded_helper() {
         base(true).handover(id1, &make(id1), "rendered"),
         Handover::Accepted
     );
-    let mut seen = String::new();
-    for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(&helper_record) {
-            seen = text;
-            break;
+    // #2708: wait on a complete record, never a wall-clock budget. The
+    // fake helper creates the file before writing it, so an empty or
+    // partial read is not the answer. 600 s is only a hang backstop.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let seen = loop {
+        let text = std::fs::read_to_string(&helper_record).unwrap_or_default();
+        if text.ends_with('\n') && text.starts_with("drain-one") {
+            break text;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hang backstop waiting for the helper record; last read: {text:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
     assert!(
         seen.starts_with("drain-one") && seen.contains(id1),
         "helper spawned with drain-one argv: {seen}"
@@ -1089,14 +1096,21 @@ fn auto_drain_spawns_bounded_helper() {
         "drain argv: {drained}"
     );
 
-    // Disabled: no helper is spawned for a second item.
+    // Disabled: no helper is spawned for a second item. The spawn log is
+    // written synchronously by an enabled handover, so an unchanged log
+    // proves it without sleeping to see whether a helper appears.
     let _ = std::fs::remove_file(&helper_record);
+    let log_before = std::fs::read_to_string(state.join("team-log.jsonl")).unwrap_or_default();
     let id2 = "tm-sim-2222222222222222";
     assert_eq!(
         base(false).handover(id2, &make(id2), "rendered"),
         Handover::Accepted
     );
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        std::fs::read_to_string(state.join("team-log.jsonl")).unwrap_or_default(),
+        log_before,
+        "no auto-drain spawn log when disabled"
+    );
     assert!(!helper_record.exists(), "no helper when disabled");
     unsafe {
         std::env::remove_var("AGENT_TEAMS_SELF_BIN");

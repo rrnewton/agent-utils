@@ -1,6 +1,6 @@
 ---
 title: 'agent-teams-model-harness-wallclock-poll: the auto-drain test gives its helper 5 s of wall clock and reads its record before it is written'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -32,3 +32,12 @@ Two ways the record reads empty: the helper has not run within the 5 s budget; o
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Related: owner rule 346.
+
+[spacecraft-preview] Closed: the test waits for a complete helper line
+under a 600 s hang backstop, and the disabled case checks the synchronous
+spawn log instead of sleeping. The drain record is written by a synchronous
+call, so it needs no wait. Evidence: normal focused pass; three passes in a
+CPUQuota=0.1% scope (14.00, 14.00, 14.98 s) at load about 48. The old
+binary also passed that quota (13.00 s), because the quota throttles its
+poll sleeps too; its red evidence remains the two full gates above, where
+an empty record was taken as the answer.
