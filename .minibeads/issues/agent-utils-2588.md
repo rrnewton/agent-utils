@@ -49,7 +49,10 @@ Same signature seen 2026-12-01 in the sibling coordinator crate's library suite:
   health tests resolve fixtures through `coordinator_show`, so a fixture
   designated `coord` read as missing `coordinator`. The binary is now
   injected, as is the cloud fake (`AGENT_TEAMS_AGENTCLOUDCTL` had the
-  same unsound set_var shape); no agent-teams test sets either variable.
+  same unsound set_var shape); no library test sets either variable.
+  Exception, outside this library suite: the separate `model_harness`
+  integration binary still sets `AGENT_TEAMS_AGENTCTL` under its
+  `FAKE_BIN_ENV_LOCK` (which serialises the writers, not every reader).
 - Fork-inherited descriptors: a just-written fake could exec as ETXTBSY
   (`coordinator show` and the bounded cloud probe now retry only that
   spawn error), and an assembly flock closed without unlocking could stay
