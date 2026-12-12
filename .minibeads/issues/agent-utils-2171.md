@@ -1,6 +1,6 @@
 ---
 title: 'gate-memory-floor-test-wallclock: the memory-floor wait test races subprocess startup against a 1s sleep'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -25,3 +25,8 @@ Wait on a condition, not a duration: observe the gate's own "memory-floor: waiti
 # Notes
 
 Filed by the coordinator (#2171 gate-memory-floor-test-wallclock); the owning lane refines this file as it works.
+
+[spacecraft-preview] Closed after verification. The helper waits for the
+gate's own memory-floor waiting line under a 120 s backstop before memory
+is raised, and fails if it exits first. Focused test passed at load about
+39.
