@@ -369,8 +369,9 @@ config would be a second source of truth that drifts. `cap_bytes` may only
 sell less than the image holds, never more. `substrate` is an opaque
 eligibility label plus a token interface, which is why the scheduler does
 not wait on substrate proofs: a quota image, ext4 per lane, or the scratch
-image either implements reserve, raise, cancel-unprovisioned, release-proof,
-and snapshot behind a named side-effect owner for every enforced role,
+image either implements reserve, raise, close-commit, cancel-unprovisioned,
+release-proof, and snapshot behind a named side-effect owner for every
+enforced role,
 and is enforcement-eligible, or it stays shadow.
 
 A **profile** is the whole contract. A request names a profile, an owner, a
@@ -419,9 +420,10 @@ A request carries: id, ledger-assigned sequence number, idempotency key,
 kind, owner, project, target grant or proposed identity, profile, expanded
 components by role and resolved pool, tier and reason, `queued_at`,
 `queue_expires_at`, config hash and generation, state, record version, and,
-a persisted commit attempt generation, the token id of each new
-component once first minted, and, while committing, the intended token
-list and commit phase. A grant carries: id, kind,
+a persisted commit attempt, the token id of each new
+component once first minted, and, while committing, that attempt's
+ledger-wide commit generation, the intended token list, and commit phase.
+A grant carries: id, kind,
 identity, owner, project, profile and config provenance, components by
 (role, pool) with bytes, token id, and component state, a runtime
 sub-record, claim and fencing fields, write-ahead intents, and a component
@@ -458,26 +460,99 @@ first commit and stored on the request's component, not only in that
 attempt's intent list, so it survives every requeue, lands on the grant
 when a commit applies, and is reused by every later delta, because a raise
 grows the existing sidecar rather than minting a second one beside it.
-Cancelling an unprovisioned sidecar does not burn the id: a later attempt
-may recreate the same token where no live sidecar for it exists. A
-**commit operation id**, derived from (request id, role, pool,
-`commit_attempt`), names one commit attempt and is what `reserve` and
-`raise` are idempotent on. `commit_attempt` is persisted on the request
-from submission and advances only in the locked transition that returns a
-definitively refused attempt to `queued` (below) — never on a crash, a
-retry, or an unproven cancel. Replaying a crashed commit therefore
-re-presents the same operation, with the identical bytes, ceiling, and
-token, and is answered with its first outcome, while a later attempt
-presents a new operation and can inherit neither an earlier refusal nor a
-success whose token that attempt then cancelled. The substrate refuses a
-known operation id carrying a different payload by name, and keeps its
-operation tombstones until a later attempt, cancel, or release for that
-token supersedes them, never by age while they are the latest. A
-`raise` therefore carries the existing token id, the commit operation id,
-and `from_bytes` and `to_bytes` — the component's total, never a bare
-delta a replay could apply twice — and the substrate refuses a
-`from_bytes` that is not the sidecar's current size under a different
-operation id.
+A token id is never reused for another component, and cancelling an
+unprovisioned sidecar in compensation does not burn it: a later attempt of
+the same request may recreate the same token where no live sidecar for it
+exists. A **commit operation id**, derived from (request id, role, pool,
+`commit_attempt`), names one token's part in one commit attempt and is what
+`reserve` and `raise` are idempotent on. `commit_attempt` is persisted on
+the request from submission and advances only in the locked transition that
+returns a definitively refused attempt to `queued` (below) — never on a
+crash, a retry, or an unproven close. An attempt number alone cannot order
+a token's history, though: the delta that raises a token is a different
+request whose attempts start again. Each transition into `committing`
+therefore also takes a **commit generation** from one durable ledger-wide
+counter, advanced and fsynced under the ledger lock before the committing
+request is written, never reset or reused (a crash between the two wastes
+a number, nothing more), and stored on the request for that attempt's whole
+life. Later attempts and later requests against one token thus carry
+strictly higher generations whatever their attempt numbers say. Every
+`reserve`, `raise`, and `close-commit` passes request id, `commit_attempt`,
+commit generation, and operation id as explicit fields; the substrate
+orders by the generation field and never parses an ordering out of an id.
+Replaying a crashed commit re-presents the same operation, with the
+identical bytes, ceiling, and token, and is answered with its first outcome
+while that generation stands open, while a later attempt presents a new
+operation and can inherit neither an earlier refusal nor a success whose
+token that attempt then cancelled. The substrate refuses a known operation
+id carrying a different payload by name. A `raise` carries the existing
+token id, those fields, and `from_bytes` and `to_bytes` — the component's
+total, never a bare delta a replay could apply twice — and the substrate
+refuses a `from_bytes` that is not the sidecar's current size under a
+different operation id.
+
+**Phase in the ledger does not fence a driver who is no longer looking at
+it.** A caller may pause outside the ledger lock just short of a `reserve`
+while a retry or the reconciler drives the same committing request, records
+compensation, cancels, requeues, and completes a later attempt; asking the
+ledger again first would only narrow that window, exactly as with claim
+fences below. There is therefore no exclusive commit claim or lease to
+expire: any number of drivers may drive one attempt, and the fence is
+enforced by the substrate, where the sidecar changes. Per token the
+substrate keeps one durable **commit-fence register** in its own
+`commit-fences/` directory, distinct from a side-effect owner's claim
+register: the highest generation presented or closed, the generation closed
+through, whether the token is retired, and the current generation's
+operation id, payload hash, close disposition, and outcome tombstone. The
+check and the token change are one critical section under the image
+admission lock:
+
+- A `reserve` or `raise` for a retired token, below the highest generation,
+  or at or below the closed-through generation is refused by name as
+  superseded or closed and changes nothing, whether or not any operation
+  tombstone or sidecar still exists. At the open highest generation, the
+  exact operation and payload returns or completes its recorded outcome and
+  a different operation or payload refuses by name. Above it, the register
+  first durably records the new highest generation, operation, and payload;
+  the sidecar a success writes or grows cites generation and operation, and
+  the outcome tombstone — success or definitive refusal — is fsynced before
+  the answer, so a crash before the answer is recovered by replaying that
+  exact operation against register and sidecar, never by applying it twice.
+- `close-commit` closes one token's generation, below. Below the highest
+  generation, or for a retired token, it is superseded and changes nothing,
+  so a stale driver cannot cancel a later attempt's sidecar. At or above
+  it — above, where that token was never presented — it records the
+  generation as highest and closed through, with its operation and the
+  intent's disposition,
+  and in the same locking either cancels a new token's unprovisioned
+  sidecar on proof no storage was created (no sidecar and no storage naming
+  the token is that proof; provisioned or unverifiable proves nothing and
+  is not deleted) or leaves an existing token's sidecar exactly as it
+  stands, never resized or removed. Replaying the same generation,
+  operation, and disposition completes or returns that close, so a crash
+  between fence and cancel is resumable; a different operation or
+  disposition refuses by name.
+- `cancel-unprovisioned` and `release-proof`, which end a grant token
+  rather than one attempt, retire the register in the same locking as the
+  proven sidecar removal, and only on that proof. No generation, however
+  high, recreates a retired token.
+
+Operation tombstones may then be compacted once a later generation, a
+close, or retirement supersedes them, never by age while they are the open
+latest, because the register and not the tombstone is what answers a stale
+driver. The register itself never expires: a paused driver has no stated
+bound, so compaction may change its representation only by preserving every
+token's highest and closed-through generations and retirement. Ledger
+transitions complete the pair: applying, entering `compensating`, and
+requeueing each compare-and-swap on (state, `commit_attempt`, commit
+generation, phase) under the ledger lock, not on the phase a driver
+remembers. A compare-and-swap loser performs no substrate operation on the
+authority of the tuple it lost and answers only from the record it re-reads;
+where
+that record is the same attempt now `compensating`, it may help close that
+exact generation, and where it is applied, requeued, or a later attempt, it
+drives only what the durable record now names, under the ordinary pass
+rules.
 
 Quotas count granted and committing bytes per owner and pool, plus lane count
 for lane grants only; run, scratch, and cache grants spend bytes but not lane
@@ -529,15 +604,19 @@ admission lock and idempotent on a caller-supplied operation id, is:
 `snapshot` (N, metadata reserve, encumbrances by class and by item identity,
 token list with each token's provisioned or unprovisioned state, image
 identity and a generation that advances on every authoritative sum,
-attestation time), `reserve` and `raise` (write or grow the sidecar under a
-caller-supplied ceiling, below, or refuse with the authoritative sum; either
-outcome returns the post-operation snapshot), `cancel-unprovisioned`
-(remove a token only on proof no subvolume was created), and
-`release-proof` (subvolume deleted, qgroup gone from or zero in sysfs,
-sidecar removed). On an enforced pool, #2814 wrkslots-image-reservations
-refuses a tokenless create, raise, or grow of a reservation; growing the
-image itself stays an owner operation that raises N. Ext4 per lane or the
-scratch image becomes eligible by implementing the same five operations with
+attestation time), `reserve` and `raise` (check the token's commit fence,
+then write or grow the sidecar under a caller-supplied ceiling, below, or
+refuse with the authoritative sum; either outcome returns the post-operation
+snapshot), `close-commit` (close one token's commit generation and, for a
+new token, cancel its unprovisioned sidecar on the same proof, above),
+`cancel-unprovisioned` (remove a grant token only on proof no subvolume was
+created, retiring its fence), and `release-proof` (subvolume deleted, qgroup
+gone from or zero in sysfs, sidecar removed and fence retired). On an
+enforced pool, #2814 wrkslots-image-reservations refuses a tokenless create,
+raise, or grow of a reservation; growing the image itself stays an owner
+operation that raises N. Ext4 per lane or the scratch image becomes eligible
+by implementing the same six operations, commit-fence registers included,
+with
 its own proofs, not by resembling a qgroup, and only behind a named
 side-effect owner implementing the fence protocol below.
 
@@ -558,16 +637,19 @@ estimate; a commit never is.
 
 **Commit** is where the two sums meet, and it is the only place they have to:
 
-1. In the ledger lock, the pass selects a request, writes it `committing`
+1. In the ledger lock, the pass selects a request, takes the next commit
+   generation from the durable counter above, writes it `committing`
    in phase `acquiring` with its intended token list, and fsyncs. Each
    entry names the commit operation id derived from (request id, role,
-   pool, the request's persisted `commit_attempt`), the target grant, and
-   the ceiling of step 2; a new component also names its token id, minted
-   and stored on the request's component at the first attempt and reused
-   unchanged at every later one, while a delta names its component's
-   existing token id with `from_bytes` and `to_bytes`. This attempt's
-   bytes, ceiling, and token list are then fixed: a replay presents them
-   exactly, and only a new attempt may be selected against new numbers.
+   pool, the request's persisted `commit_attempt`), the attempt and commit
+   generation explicitly, the target grant, whether its token is new or
+   existing, and the ceiling of step 2; a new component also names its
+   token id, minted and stored on the request's component at the first
+   attempt and reused unchanged at every later one, while a delta names
+   its component's existing token id with `from_bytes` and `to_bytes`. This
+   attempt's bytes, ceiling, generation, and token list are then fixed: a
+   replay presents them exactly, and only a new attempt may be selected
+   against new numbers.
    From here its disk and memory bytes count in every budget sum and, for
    memory, in full in headroom (below), so no concurrent pass can sell
    them either way.
@@ -586,46 +668,71 @@ estimate; a commit never is.
    unless that sum is at most `min(ledger_ceiling_bytes, current N -
    unsold_reserve_bytes)`, so a shrunk image cannot be committed against a
    stale N either, and a pool already over its ceiling refuses every
-   positive operation until it drains. Another process committing against
+   positive operation until it drains. The commit fence is checked first,
+   in that same locking: a superseded, closed, or retired refusal is not a
+   commit refusal for step 4 and starts no compensation — the driver stops
+   driving that tuple, re-reads the request, and proceeds only as the
+   compare-and-swap rule above allows; a record still naming that tuple in
+   `acquiring` is a ledger-substrate mismatch no sanctioned path produces,
+   so the request stays committing and counting, its pool pauses by name,
+   and no driver retries it into a spin. Another process committing against
    the same image serializes there, not here.
 3. All tokens held: retake the ledger lock, install each returned snapshot
-   if its generation is newer, compare-and-swap the request to `applied`,
+   if its generation is newer, compare-and-swap the request on
+   (`committing`, attempt, commit generation, `acquiring`) to `applied` —
+   a loser writes no grant and answers no GRANT from memory —
    write or update the grant — a new component gains its token id, a delta's
    component keeps the token id it had and gains bytes and a history entry
    naming request and operation — fsync, and only then answer GRANT. An
    answered grant therefore already owns its sidecars; provisioning can
    still fail mechanically, but never for want of bytes.
-4. Any token refused — encumbrance drift against the ceiling, a direct
-   owner operation, a paused image: before compensating anything, retake
-   the ledger lock and record the refusal, phase `compensating`, and the
-   *new* tokens already taken, fsynced, installing the authoritative
-   snapshot the refusal carried. Only then, outside the lock,
-   `cancel-unprovisioned` those tokens, each cancel idempotent on
-   (commit operation id, cancel). That ordering is load-bearing: a crash
-   before the phase is durable has cancelled nothing, so replaying the
-   attempt meets the same outcomes, and a crash after it resumes
-   compensation and never re-presents a `reserve` whose first success
-   names a token since cancelled. Once every new token is proven
-   cancelled — at once, where none was taken — one locked transition
-   returns the request to `queued` with the refusal as its blocking
-   reason, clears the intent list, keeps each new component's token id,
-   and advances `commit_attempt`, so the next selection is a new attempt
-   against new numbers under new operation ids and the same tokens. A
-   grown sidecar is never a compensation target, and never needs to be: a
+4. Any token definitively refused — encumbrance drift against the ceiling,
+   a direct owner operation, a paused image, never a fence refusal: before
+   compensating anything, retake the ledger lock and compare-and-swap on
+   (`committing`, attempt, commit generation, `acquiring`) to record the
+   refusal and phase `compensating`, fsynced, installing the authoritative
+   snapshot the refusal carried. A loser closes nothing on its own
+   authority; it re-reads, and only the same tuple now `compensating` lets
+   it help below. Only then, outside the lock, `close-commit` **every**
+   token in the intent list at that generation, in canonical pool order —
+   taken, refused, and never presented alike, a new token cancelled where
+   its sidecar stands and an existing one retained. The tokens already
+   taken are deliberately not the close set, because no driver can know
+   that set while another is paused short of a `reserve`: for each token
+   the image lock serialises the two, so either the paused `reserve` lands
+   first and the close cancels the sidecar it just wrote, or the close
+   lands first and the fence refuses the `reserve` whenever it resumes.
+   That ordering is load-bearing: a crash before the phase is durable has
+   closed nothing, so replaying the attempt meets the same outcomes, and a
+   crash after it resumes compensation, re-presents no positive operation
+   itself, and needs no cooperation from a driver who still might. Once
+   every token carries an exact-generation close proof — a superseded
+   close is no proof — one locked compare-and-swap on (`committing`,
+   attempt, commit generation, `compensating`) returns the request to
+   `queued` with the refusal as its blocking reason, clears the intent
+   list and generation, keeps each new component's token id, and advances
+   `commit_attempt`, so the next selection is a new attempt at a higher
+   generation against new numbers under new operation ids and the same
+   tokens. A grown sidecar is never cancelled, and never needs to be: a
    `disk-delta` is one role on one pool, so its raise is the only disk
-   operation in its commit and either happened or did not, and its proven
-   refusal requeues and advances the attempt the same way. Nothing was
-   answered, so nothing is revoked. A cancel that cannot be proven leaves
-   the request committing in `compensating`, counting and still at the
-   same attempt, for the reconciler; it is never dropped and never
-   requeued on hope.
+   operation in its commit and either happened or did not, and closing its
+   existing token after a proven refusal requeues and advances the attempt
+   the same way, with the fence, not the refusal tombstone, answering a
+   paused driver who re-presents that raise after a later attempt.
+   Nothing was answered, so nothing is revoked. A close that cannot be
+   proven leaves the request committing in `compensating`, counting and
+   still at the same attempt and generation, for the reconciler; it is
+   never dropped and never requeued on hope.
 5. A crash anywhere leaves a committing request with its intent list,
-   attempt, and phase. A retry under the same idempotency key, or the
-   reconciler, drives that attempt forward and no other: in `acquiring`,
-   query each token, re-present the missing operations exactly, and finish
-   at step 3, or meet a refusal and finish at step 4; in `compensating`,
-   prove the cancels and finish at step 4. Committing has no expiry that
-   deletes it; age only raises its report.
+   attempt, commit generation, and phase, and a merely paused driver looks
+   no different. A retry under the same idempotency key, or the reconciler,
+   may therefore drive that attempt forward while the original caller is
+   still alive, and no other: in `acquiring`, query each token, re-present
+   the missing operations exactly, and finish at step 3, or meet a refusal
+   and finish at step 4; in `compensating`, prove the closes and finish at
+   step 4. Whichever driver loses a fence check or a compare-and-swap stops
+   as above. Committing has no expiry that deletes it; age only raises its
+   report.
 
 One request commits at a time **per pass**, which is a statement about a
 pass's serialisation, not a global lock and not a cap of one grant per
@@ -633,14 +740,19 @@ pass. Concurrent passes each have at most one request committing: the
 ledger lock serialises selecting it and writing it `committing`, so each
 pass's disk and memory bytes are durable and counted before the lock
 drops, and a pool's image admission lock serialises the tokens of passes
-that meet on one image. The loop that commits several in one pass, and
+that meet on one image. It is not a claim on the request either: a retry or
+the reconciler may drive the same committing attempt concurrently, under
+the commit fence and compare-and-swaps above. The loop that commits several
+in one pass, and
 what it recomputes between them, is defined with the algorithm below.
 
 **Reconciliation** per pool is exact, and every mismatch has one outcome:
 token and grant component agree on id, bytes, and image identity, the normal
 case; a sidecar with no grant and no committing intent is an encumbrance and
 an orphan report, never a deletion; a committing intent with a token is
-driven forward as above; an active component whose sidecar is missing is
+driven forward as above, a commit fence that refuses the tuple the ledger
+still names in `acquiring` pausing the pool as above; an active component
+whose sidecar is missing is
 unverifiable, keeps counting at face value, and pauses its pool; a bytes
 mismatch counts the larger number in both sums and pauses the pool; an image
 identity mismatch pauses the pool and grants nothing until a person says
@@ -715,8 +827,11 @@ whose commit was refused or left unproven. Each iteration, under
    commit per the protocol above, and the lock is retaken to install the
    returned snapshots and record exactly one outcome: `applied`, back to
    `queued` at the next attempt on a proven refusal, or still
-   `committing` and counting on an unproven cancel. The last two join the
-   attempted set — a new attempt is never a same-epoch retry — and the loop
+   `committing` and counting on an unproven close. Where a concurrent
+   driver recorded it first, the fence or compare-and-swap loser records
+   nothing and takes the outcome from the re-read record. All but an applied
+   outcome join the attempted set — a new attempt is never a same-epoch
+   retry, whoever requeued it — and the loop
    recomputes under that same locking: an answered refusal's snapshot may
    pause a pool or shrink its free bytes, and disjoint or still-fitting
    requests grant against the new numbers in the same epoch.
@@ -1016,7 +1131,7 @@ registers — it calls the owner's fence-install and proof operation
 outside its lock — and a role whose config names no single owner, or whose
 storage sanctioned writers create or delete directly, is not
 enforcement-eligible however ready its token substrate is; implementing
-this protocol is part of eligibility, beside the five token operations.
+this protocol is part of eligibility, beside the six token operations.
 The token substrate may be a different program from the owner, in which
 case its image admission lock sits inside the component lock. Every
 durable local record is a side effect under this rule, not a prelude to
@@ -1157,7 +1272,7 @@ inside a cap, and sharing escapes are closed.
   is precisely the #2814 wrkslots-image-reservations design, consumed here
   through the token interface rather than restated: a disk pool is
   enforcement-eligible only when its substrate has passed that issue's proofs
-  and implements the five token operations.
+  and implements the six token operations.
 - **Simple quotas bound new allocation, not logical footprint.** Extents are
   charged to the first allocator; a reflinked or snapshotted neighbour file
   costs the recipient about nothing until copy-on-write, and the original
@@ -1447,22 +1562,42 @@ terminal for exactly that operation: it is tombstoned even where no
 resolves a pending `started` to history. A `started` that arrives after
 it, in the same batch, a later batch, or directly, is recorded as
 history and never creates live occupancy, so no replay or reordering
-resurrects work that ended. A direct `started`, the caller reporting an
-actual start, applies at once where no `ended` stands. A spooled
-`counterfactual` cannot reconstruct its moment — the occupancy and
-snapshot it should have been judged against are gone — so it is recorded
+resurrects work that ended. "No `ended` stands" cannot be read off the
+tombstones alone, though: an invocation's general batch is bounded, so an
+earlier spooled `ended` may sit uningested beyond it while the tombstones
+say nothing. **Before any `started` applies, direct or pending, its own
+operation is drained first.** In the ledger lock, at application time, the
+ledger ingests spool files naming any of that operation's observation ids,
+up to a second bound of the batch's size — in-lock spool work stays bounded,
+at twice the batch at most — under the duplicate, quarantine, and fsync
+rules above. If any such file remains after that bound, application is
+deferred entire, never made on the partial scan; the files already ingested
+stay ingested, so a later cycle makes progress rather than meeting the same
+backlog forever. Only a completed targeted ingestion lets the `ended`
+tombstone be rechecked and believed. A direct `started`, the caller
+reporting an actual start, then applies at once where no `ended` stands, is
+history where the targeted ingestion found one, and where that ingestion
+could not complete is recorded pending in `observations/` exactly as a
+spooled one is, with no occupancy — the hook still returns success, shadow
+failing open, and the observation is deferred, not lost and not believed.
+A spooled copy of that same `started` found by the targeted ingestion is
+the same observation, not a second one: the direct report applies or
+defers it on the terms above, where a differing payload quarantines as
+above and applies nothing.
+A spooled `counterfactual` cannot reconstruct its moment — the occupancy
+and snapshot it should have been judged against are gone — so it is recorded
 `unverifiable-spooled`, counts toward coverage and toward no exit count.
-A spooled `started` is likewise not applied on the file's say-so:
-ingestion leaves it pending in `observations/`, and the reconciler or timer
-confirms it **outside the lock**, against live state and the independent
-inventory, that work being exactly the foreign walk the lock forbids. It
-then retakes the lock briefly, first ingesting any spool files naming
-that operation's observation ids — deferring where they exceed the
-bound — and rechecking the `ended` tombstone there, at application time
-rather than confirmation time: still live and not ended, the occupancy
-applies with its event time; ran but no longer live, history only; a
-complete inventory finding neither, unconfirmed and reported, no
-occupancy; inventory unavailable or incomplete, still pending. No
+A spooled or deferred `started` is likewise not applied on its own say-so:
+the reconciler or timer confirms it **outside the lock**, against live state
+and the independent inventory, that work being exactly the foreign walk the
+lock forbids. It then retakes the lock briefly and runs the same targeted
+ingestion and `ended` recheck there, at application time rather than
+confirmation time — still pending for a later confirmation cycle, on no
+stale confirmation, where the targeted files exceed the bound: still live
+and not ended, the occupancy applies with its event time; ran but no longer
+live, history only; a complete inventory finding neither, unconfirmed and
+reported, no occupancy; inventory unavailable or incomplete, still
+pending. No
 enforced decision ever waits for that confirmation. A spool backlog past
 one batch makes new shadow counterfactuals unverifiable, and a pending
 `started` does the same for the pools it names, since the occupancy they
@@ -1524,13 +1659,16 @@ below are stated to be checkable, in TLA+ or an equivalent, against interleaved
 submit, renew, commit, refuse and requeue, claim, release, expire,
 config-change, crash, and reboot actions, concurrent passes included — a
 caller may pause between any two of its steps, including just short of a
-journal write or a subvolume or scope creation, and spool observations
-may arrive in any order — with the #2814
-wrkslots-image-reservations token sum as a second actor that can refuse, drift
-its encumbrances, shrink N, be unavailable, fail to prove a cancel, and return
-deleting bytes late, and every side-effect owner's fence registers as
-state of their own. Crashes are modelled as losing any suffix of
-un-fsynced writes; the design fsyncs before answering, so an answered
+`reserve`, `raise`, or `close-commit`, a journal write, or a subvolume or
+scope creation, a retry or the reconciler may drive the same committing
+request meanwhile, and spool observations may arrive in any order, in
+backlogs past the general and targeted bounds, beside direct reports —
+with the #2814 wrkslots-image-reservations token sum as a second actor that
+can refuse, drift its encumbrances, shrink N, be unavailable, fail to prove
+a close, compact superseded operation tombstones, and return deleting bytes
+late, and its per-token commit-fence registers and every side-effect owner's
+fence registers as state of their own. Crashes are modelled as losing any
+suffix of un-fsynced writes; the design fsyncs before answering, so an answered
 grant is never in that suffix. Shadow occupancy is outside every enforced
 sum below by construction; its lifecycle is property 9's alone.
 
@@ -1558,10 +1696,18 @@ Safety:
 3. At most one non-terminal grant exists per identity, at most one pending
    delta per (grant, role), at most one token per component for the
    component's whole life, across requeues as across deltas — each commit
-   attempt presents operation ids of its own against that token, an
-   attempt advances only on a proven refusal, replaying an operation
-   never applies it twice, and no `reserve` is re-presented once its
-   attempt is compensating — at most one runtime component per grant is
+   attempt presents operation ids and a commit generation of its own against
+   that token, later attempts and later requests at strictly higher
+   generations, an attempt advances only on a proven refusal and an
+   exact-generation close of every intent token, replaying an operation
+   never applies it twice, and however many drivers an attempt has and
+   however long one paused, no `reserve` or `raise` takes effect below its
+   token's highest generation, at or below its closed-through generation,
+   or for a retired token, and no stale `close-commit` cancels or resizes a
+   later attempt's sidecar — the register answers after the tombstone is
+   compacted and where the token was never presented, and every ledger
+   commit transition compare-and-swaps on (attempt, generation, phase) —
+   at most one runtime component per grant is
    reserved, launching, or attached, and at most one live claim per
    component, at the current fencing generation. No side effect, durable
    local record included, is performed under a generation below its
@@ -1593,9 +1739,13 @@ Safety:
    archived record, corrupt or not, can block a pass. Shadow and `spool/`
    change no enforced answer and hold the ledger lock for no foreign work:
    ingesting an observation twice is ingesting it once, no spool file
-   replaces another, an `ended` operation's `started` never recreates live
-   occupancy in any arrival order and no `ended` removes a newer
-   operation's, and a malformed, pending, or backlogged spool makes shadow
+   replaces another, no `started` — direct or pending — applies before its
+   operation's targeted spool ingestion completes, an over-bound targeted
+   backlog deferring it with no occupancy, so an `ended` operation's
+   `started` never recreates live occupancy in any arrival order, an
+   uningested `ended` beyond the general batch included, and no `ended`
+   removes a newer operation's, and a malformed, pending, or backlogged
+   spool makes shadow
    counterfactuals unverifiable, never enforced decisions wrong.
 
 Liveness, under the temporal assumptions named in "Fairness" — never a bare
@@ -1621,7 +1771,8 @@ needs assumptions of its own, stated with it:
     indefinitely, naming its blocker in every answer, and granting,
     refusing, or expiring it anyway would be the defect, not the property.
 11. Provided each touched substrate is eventually available and its
-    `reserve`, `raise`, `cancel-unprovisioned`, and `release-proof` operations
+    `reserve`, `raise`, `close-commit`, `cancel-unprovisioned`, and
+    `release-proof` operations
     eventually succeed or refuse with proof, and systemd and every
     side-effect owner's state are eventually readable: every committing
     request eventually applies or returns to queued at its next attempt,
@@ -1853,7 +2004,7 @@ reconciliation included, before it grants anything.
 |---|---|---|
 | Profile and pool sizes | host owner | Slice 0 sampler: qgroup referenced at a stated cadence, cgroup peaks at scope stop, cache bytes, per lane kind, with denominators |
 | This user's share of a shared host | host owner | Owner-set budget table; the ledger cannot see other users |
-| Disk substrate proofs and token interface | wrkslots maintainer | #2814 wrkslots-image-reservations M0 under an owner root word, plus snapshot, ceiling-carrying reserve and raise, cancel-unprovisioned, release-proof, fence registers |
+| Disk substrate proofs and token interface | wrkslots maintainer | #2814 wrkslots-image-reservations M0 under an owner root word, plus snapshot, ceiling-carrying reserve and raise, close-commit, cancel-unprovisioned, release-proof, commit-fence and owner fence registers |
 | Gate fence holes | gate maintainer | Old-checkout fixture: stage key, queued and deferred ticket, invisible hold-waiter, rerun, nested phase, config-path override |
 | Wrkslots fence, both editions | wrkslots maintainer | Old-reader fixtures for the stage key, Python and Rust |
 | Scratch and standalone-cache fences | scratch and cache maintainers | Old-reader fixtures for non-ignorable keys in their own configs, and each as its components' side-effect owner; the pool stays shadow until both pass |
@@ -1880,7 +2031,8 @@ independent and may proceed in parallel.
    denominators.
 1. **Ledger core.** Host config and project mapping, request and grant records,
    the pass with protection decided first, queue leases, config-generation
-   sweep, committing against a fake token substrate, claims and intents,
+   sweep, committing against a fake token substrate implementing all six
+   operations and the commit-fence registers, claims and intents,
    archive and idempotency, status, audit; no hooks, no enforcement, no real
    sizes — config-driven throughout. Tests: concurrent submits cannot
    overcommit; crash at every transition including inside commit; encumbrance
@@ -1891,8 +2043,21 @@ independent and may proceed in parallel.
    a new attempt and operation ids against its same token ids — a refused
    raise, and a partial commit whose new tokens were cancelled, both
    succeeding rather than replaying the first outcome — where a crash in
-   `compensating` resumes the cancels and re-presents no `reserve`, and an
-   unproven cancel neither requeues nor advances the attempt; two
+   `compensating` resumes the closes and re-presents no positive operation
+   itself, and an unproven or superseded close neither requeues nor advances
+   the attempt; a second live driver for every pause point — one paused short
+   of a never-presented token's `reserve` while the other meets a refusal,
+   closes every intent token, requeues, and completes a later attempt, and
+   the variant where the requeued request expires, the superseded tombstones
+   compacted in both, the stale `reserve` at its old bytes and ceiling then
+   refused by the register and recreating nothing, one landing just before
+   the close and cancelled by it, a stale `close-commit` after a later
+   success cancelling nothing, a stale delta `raise` after a later attempt,
+   a delta whose attempt numbers restart admitted by generation over the
+   create that minted its token, no generation recreating a token retired by
+   cancel or release, and the compare-and-swap loser at apply, compensation,
+   and requeue writing no grant or transition of its own and closing only
+   the same tuple re-read as `compensating`; two
    concurrent passes whose disk commits interleave cannot grant against
    one `MemAvailable`, the committing request's memory subtracted in full;
    a delta grows its component's one token and a replayed operation
@@ -1932,10 +2097,16 @@ independent and may proceed in parallel.
    shadow queue carries no position or protection; a duplicated spool file
    ingests once, two differing payloads for one observation both survive
    to quarantine, and a spooled counterfactual is unverifiable; an `ended`
-   ingested before its `started` — same batch, later batch, and direct —
-   resurrects no occupancy and ends no newer operation's, a pending
-   `started` is confirmed outside the lock and rechecked against its
-   `ended` tombstone at application, and no enforced decision waits on
+   before its `started` — same batch, later batch, direct, and uningested
+   beyond the general batch when a direct `started` arrives, the case the
+   targeted ingestion exists for — resurrects no occupancy and ends no newer
+   operation's, a targeted backlog past its bound deferring a direct
+   `started` to pending with no occupancy and a later cycle draining it to
+   history where the `ended` stands or to confirmed occupancy where none
+   does, a pending `started` is confirmed outside the lock and rechecked
+   against its `ended` tombstone only after the same targeted ingestion
+   completes at application, in-lock spool work staying within the two
+   bounds, and no enforced decision waits on
    inventory; bypass paths
    named by inventory; report categories exhaustive on synthetic histories.
 4. **Substrate commit, disposable only.** The #2814
@@ -1944,7 +2115,10 @@ independent and may proceed in parallel.
    slice — all on disposable images and lanes, behind no fence and touching
    no real lane. Tests are that issue's acceptance tests
    plus: shadow-only pool refuses enforcement; extent attestation below N refuses
-   at commit; deleting qgroup counts until `release-proof`; colliding slot names
+   at commit; the slice 1 paused-driver cases against the real substrate,
+   commit fences surviving its restart and tombstone compaction, a close of
+   a never-presented token and a retired token included; deleting qgroup
+   counts until `release-proof`; colliding slot names
    across projects stay separate; readback mismatch refuses; the run scope OOMs
    while its harness and a neighbour proceed; evidence allowance spent refuses
    artifacts but records the failure.
