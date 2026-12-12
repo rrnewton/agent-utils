@@ -5686,6 +5686,13 @@ fn held_kind(reason: &str) -> Option<&'static str> {
         // A prompt left unsent in the editor after its Enter presses holds every later
         // prompt until it leaves (#2804): named, not left silent.
         Some("stranded")
+    } else if reason.contains("last status=unknown") {
+        // Unknown is not a busy pane (#1603 agentctl-orphaned-harness): the
+        // harness may have exited, or may live outside the pane's foreground.
+        // This outranks the drain's own limits, because a slow probe wraps
+        // the unknown wait in its deadline words; the specific refusals above
+        // still win, and working was already silent.
+        Some("unknown-status")
     } else if drain_limit(reason) {
         None
     } else {
@@ -5738,6 +5745,12 @@ fn held_hint(agent: &str, kind: &str, reason: &str) -> String {
              at the pane (`agentctl attach {agent}`): submit or clear the prompt there, and the \
              queue moves. "
         ),
+        "unknown-status" => format!(
+            "{agent}'s pane reports unknown status, so agentctl cannot prove its harness is \
+             ready and types nothing. Run `agentctl doctor` and look at the pane (`agentctl \
+             attach {agent}`) before reviving it: its harness may have exited, or may still be \
+             alive outside the pane's foreground. "
+        ),
         "refused" => format!(
             "every attempt stops before typing for the reason above, a state of {agent}'s pane \
              (a menu, dialog or question in the way, for instance). Look at the pane \
@@ -5750,8 +5763,9 @@ fn held_hint(agent: &str, kind: &str, reason: &str) -> String {
 
 /// Escalate each queue this pass's drain left stale behind a refusal that typed nothing (#834
 /// agentctl-composer-unreadable-escalation): an unreadable composer, a refused recipient check,
-/// or a draft in the way. Such a queue fails silently otherwise: its senders see their messages
-/// accepted, and the agent never sees them. Once per hold (per agent and kind of refusal), the
+/// a draft in the way, or an unknown pane status (#1603 agentctl-orphaned-harness). Such a queue
+/// fails silently otherwise: its senders see their messages accepted, and the agent never sees
+/// them. Once per hold (per agent and kind of refusal), the
 /// coordinator is told, at watcher rank; about the coordinator itself, whose own queue
 /// that notice would wait in, each local agent with a message held there is told instead, with
 /// the first `--notice-fallback` ([`notice_route`], which also skips every queue held this
@@ -9626,6 +9640,62 @@ mod tests {
         );
         let (_, text, _) = &notifier.sent[0];
         assert!(text.contains("sits unsent in cl-strand's editor"), "{text}");
+    }
+
+    #[test]
+    fn a_queue_held_behind_unknown_status_is_reported_once_with_a_doctor_hint() {
+        // #1603 agentctl-orphaned-harness: unknown is not a busy pane, and a
+        // slow probe can wrap it in the drain's deadline words. Past the stale
+        // bound either wording is the same hold, told once; working keeps its
+        // silence under the same wrapper.
+        let unknown = "pane w1:p2 did not become idle/done within 0s; last status=unknown; \
+                       gave up after 10.0s (--ready-timeout), holding no lock while waiting \
+                       for the pane";
+        let deadline_wrapped = format!(
+            "the send deadline passed while waiting for the pane to become ready; the prompt \
+             stays pending, safe to send again (agentctl send --deadline, or \
+             send_deadline_seconds in the registry's settings.json; default 600 s): {unknown}"
+        );
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = HeldProbe {
+            agent: "cl-unknown".to_owned(),
+            oldest_seconds: 300,
+            blocked: Some(deadline_wrapped.clone()),
+            senders: vec![sender("01a", "coordinator", "agentctl")],
+        };
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+        assert_eq!(report["held"], json!([]), "{report}");
+        assert!(notifier.sent.is_empty());
+        probe.oldest_seconds = 660;
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_360.0, &options);
+        assert_eq!(report["held"][0]["kind"], "unknown-status", "{report}");
+        assert_eq!(
+            report["held"][0]["told"],
+            json!(["coordinator"]),
+            "{report}"
+        );
+        assert_eq!(report["queue_drains"][0]["held"], "unknown-status");
+        let (_, text, _) = &notifier.sent[0];
+        assert!(text.contains("`agentctl doctor`"), "{text}");
+        assert!(text.contains("`agentctl attach cl-unknown`"), "{text}");
+        assert!(!text.contains("a menu, dialog"), "{text}");
+        // The same hold without the deadline wrapper is not told again.
+        probe.blocked = Some(unknown.to_owned());
+        probe.oldest_seconds = 7_200;
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 7_000.0, &options);
+        assert_eq!(report["held"][0]["kind"], "unknown-status", "{report}");
+        assert_eq!(report["held"][0]["reported"], true, "{report}");
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        // A working pane is no hold, however the drain wrapped its wait.
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        probe.blocked =
+            Some(deadline_wrapped.replace("last status=unknown", "last status=working"));
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 8_000.0, &options);
+        assert_eq!(report["held"], json!([]), "{report}");
+        assert!(notifier.sent.is_empty());
     }
 
     #[test]
