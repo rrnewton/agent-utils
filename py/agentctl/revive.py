@@ -23,7 +23,7 @@ from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable,
 from agentctl.profiles import LaunchProfile, check_required_env, check_stored_override, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256,
-    _PinnedAgentDirectory, _missing_target, _name, _native_session,
+    _PinnedAgentDirectory, _WorkspaceClient, _missing_target, _name, _native_session,
     _rename_directory_noreplace_at, _slot_shell_command, discovered_slot_project,
     display_token_shapes, expected_token_shape, harness_arguments,
     token_marker, token_matches, wrkslots_executable,
@@ -1680,20 +1680,59 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         except Exception:
             alive = False
 
+    pane = record.pane_id
+
+    def bound() -> None:
+        try:
+            current = manager._load(record.name)
+        except Exception as error:
+            raise AgentDeliveryError(
+                f"{name!r} record changed while waiting to exit pane {pane}: "
+                f"{error}; nothing was restarted") from error
+        if (current.token != record.token or current.pane_id != pane
+                or current.harness != record.harness):
+            raise AgentDeliveryError(
+                f"{name!r} changed while waiting to exit: its record no longer "
+                f"names pane {pane} running {record.harness} under the captured "
+                "generation; nothing was restarted")
+
     def idle() -> tuple[bool, str]:
         # Idle is the verified status `agentctl status` reports (#2838
         # agentctl-model-failure-idle), never the raw Herdr report: a Muse
         # pane whose turn ended on a model failure reads idle from its
         # pinned-process screen proof while Herdr still says working. The
-        # detail names the blocker a refusal reports.
-        pending_dir = Path(manager._queue(name)) / "pending"
-        queued = pending_dir.is_dir() and any(pending_dir.iterdir())
-        if queued:
-            return False, "prompt(s) queued"
+        # proof reads the captured record's exact pane through its
+        # workspace client, never the name: resolving the name again
+        # would route through checked session resolution and scan the
+        # workspace on every poll, and could land on a pane this exit
+        # does not target. The record on disk is re-read around each
+        # proof only to bind it to the capture, so a pane moved or a
+        # generation reused while waiting refuses at once. The detail
+        # names the blocker a refusal reports.
+        bound()
+        queue = Path(manager._queue(record.name))
         try:
-            info = manager._checked(record)
+            queued = sum(
+                len(list((queue / lane).glob("*.json")))
+                for lane in ("inbox", "inbox.v2") if (queue / lane).is_dir())
+        except OSError as error:
+            return False, f"queue unreadable: {error}"
+        if queued:
+            return False, f"{queued} prompt(s) queued"
+        try:
+            info = _WorkspaceClient(
+                manager.client, record, check_prompt=False).pane_info(pane)
         except Exception as error:
             return False, f"pane unreadable: {error}"
+        if info.pane_id != pane:
+            raise AgentDeliveryError(
+                f"{name!r} idle proof came from pane {info.pane_id}, not the "
+                f"exit pane {pane}; nothing was restarted")
+        if info.agent is not None and info.agent != record.harness:
+            raise AgentDeliveryError(
+                f"{name!r} pane {pane} reports {info.agent}, not the captured "
+                f"{record.harness}; nothing was restarted")
+        bound()
         detail = info.status
         if info.reported_status and info.reported_status != info.status:
             detail = f"{info.status} (Herdr reports {info.reported_status})"
@@ -1702,13 +1741,16 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     discarded_queued_input: list[str] = []
     if alive:
         deadline = time.monotonic() + wait_timeout
-        is_idle, detail = idle()
-        if not is_idle and not when_idle:
-            raise AgentDeliveryError(f"{name!r} is not idle with an empty queue (status {detail}); rerun with --when-idle to wait")
-        while not idle()[0]:
+        # One probe per poll: its result decides the wait and names the
+        # last status a deadline refusal reports.
+        poll = idle()
+        if not poll[0] and not when_idle:
+            raise AgentDeliveryError(f"{name!r} is not idle with an empty queue (status {poll[1]}); rerun with --when-idle to wait")
+        while not poll[0]:
             if time.monotonic() >= deadline:
-                raise AgentDeliveryError(f"{name!r} did not become idle (last status {idle()[1]}); nothing was restarted")
+                raise AgentDeliveryError(f"{name!r} did not become idle (last status {poll[1]}); nothing was restarted")
             time.sleep(0.25)
+            poll = idle()
         time.sleep(3)
         stayed, detail = idle()
         if not stayed:
@@ -1719,6 +1761,7 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         queued_screen = manager.client.read(record.pane_id, source="visible", lines=200)
         discarded_queued_input = check_queued_ui_input(
             name, record.harness, queued_screen, discard_queued_input)
+        bound()
         manager.client.send_text(record.pane_id, "/exit")
         manager.client.send_keys(record.pane_id, "Enter")
         time.sleep(0.5)

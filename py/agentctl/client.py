@@ -667,8 +667,21 @@ def _muse_turn_running(transcript: str) -> bool:
 
     The row starts at the left edge and ends with ``esc to interrupt)``, so tool output, a
     quoted capture or an answer that mentions the phrase does not count.
+
+    A trailing ``◆ Queued input`` block does not count toward the window: enough queued
+    items below the progress row would otherwise push it out of the last rows and read a
+    running turn as idle (#2838 agentctl-model-failure-idle). The block alone is not a
+    running turn, since a stale queued block can sit above an idle editor, so only its
+    rows are set aside and the window is read above it.
     """
     rows = [line.rstrip() for line in transcript.splitlines() if line.strip()]
+    headings = [index for index, line in enumerate(rows)
+                if line.startswith("◆ Queued input")]
+    if headings and all(
+        line.strip().startswith(("└", "├")) or line[:1].isspace()
+        for line in rows[headings[-1] + 1:]
+    ):
+        rows = rows[:headings[-1]]
     return any(
         any(line == marker or line.startswith(marker + " ") for marker in _MUSE_PROGRESS_MARKERS)
         and line.endswith("esc to interrupt)")

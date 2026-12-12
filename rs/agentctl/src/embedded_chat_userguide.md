@@ -254,7 +254,7 @@ there is no way to answer, so `!` text is admitted normally instead.)
   Managers carry transitive report counts, persistent lanes carry
   `· pinned`, and disconnected `managed_by` cycles stay nested with a
   back-edge leaf. Status comes from a bounded live probe of only the
-  agents shown: running, idle, stalled, failed, stopped, or unverified.
+  agents shown: running, idle, staged, stalled, failed, stopped, or unverified.
   Record lifecycle is never presented as running. While verified working
   status is untrusted, working lanes read unverified; a transcript turn
   error marks the model `(unavailable)`. Large charts collapse child

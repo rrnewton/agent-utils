@@ -52,6 +52,20 @@ fn recoverable(harness: &str, reports_session: bool) -> (Fixture, AgentRecord) {
     (fixture, record)
 }
 
+/// A live, idle Muse worker with a recorded session, ready to restart.
+fn live_muse_worker() -> (Fixture, AgentRecord) {
+    let (fixture, mut old) = recoverable("muse", false);
+    old.session_agent = Some("muse".to_owned());
+    old.session_value = Some("sess-1".to_owned());
+    fixture.manager().save(&old).unwrap();
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+    (fixture, old)
+}
+
 #[test]
 fn restart_refuses_before_exit_when_the_recorded_cwd_is_gone() {
     let (fixture, mut old) = recoverable("muse", false);
@@ -204,8 +218,107 @@ fn restart_when_idle_exits_a_model_failure_pane_herdr_still_calls_working() {
         .restart("worker", true, Duration::from_secs(1), TIMEOUT)
         .unwrap_err();
     assert!(
-        error.to_string().contains("did not become idle")
-            && error.to_string().contains("working"),
+        error.to_string().contains("did not become idle") && error.to_string().contains("working"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not exit the harness"
+    );
+}
+
+#[test]
+fn restart_refuses_a_live_pane_with_a_queued_prompt() {
+    // #2838 agentctl-model-failure-idle: idle also means an empty
+    // agentctl queue, and the refusal names how much is queued.
+    let (fixture, _old) = live_muse_worker();
+    let queue = fixture.manager().queue("worker").unwrap();
+    agent::enqueue(&queue, "still waiting", Some("m-queued")).unwrap();
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(5), TIMEOUT)
+        .unwrap_err();
+    assert!(error.to_string().contains("1 prompt(s) queued"), "{error}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not exit the harness"
+    );
+}
+
+#[test]
+fn restart_refuses_when_the_record_or_pane_changes_during_the_idle_proof() {
+    // #2838 agentctl-model-failure-idle: the proof is bound to the
+    // captured pane, generation, and harness, so a move, a reused
+    // registration, or another harness in the pane refuses instead of
+    // exiting whatever the capture pointed at.
+    for change in ["pane_id", "token", "harness"] {
+        let (fixture, _old) = live_muse_worker();
+        let path = fixture.root.join("registry/agents/worker/agent.json");
+        let done = Arc::new(AtomicBool::new(false));
+        let changed = Arc::clone(&done);
+        *fixture.client.on_read.lock().unwrap() = Some(Box::new(move || {
+            if changed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let mut document = agent::read_private_json(&path).unwrap();
+            document[change] = json!(match change {
+                "pane_id" => "w9:p9",
+                "token" => "replacement-generation",
+                _ => "claude",
+            });
+            agent::atomic_json(&path, &document).unwrap();
+        }));
+        let error = fixture
+            .manager()
+            .restart("worker", true, Duration::from_secs(5), TIMEOUT)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("changed while waiting to exit")
+                && error.to_string().contains("nothing was exited"),
+            "{change}: {error}"
+        );
+        assert!(
+            !fixture
+                .client
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|run| run.contains("/exit")),
+            "{change}: a refused restart must not exit the harness"
+        );
+    }
+    // The captured pane itself reporting another harness is a reuse too.
+    let (fixture, old) = live_muse_worker();
+    let pane = old.pane_id.clone().unwrap();
+    fixture
+        .client
+        .launches
+        .lock()
+        .unwrap()
+        .get_mut(&pane)
+        .unwrap()
+        .0 = "claude".to_owned();
+    let error = fixture
+        .manager()
+        .restart("worker", true, Duration::from_secs(5), TIMEOUT)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("reports claude, not the captured muse"),
         "{error}"
     );
     assert!(
@@ -5343,6 +5456,12 @@ fn restart_with_profile_environment_relaunches_in_a_fresh_tab_with_it() {
     fixture.client.started.store(true, Ordering::Relaxed);
     fixture.client.custom_alive.store(true, Ordering::Relaxed);
     fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+    // A live Muse pane shows its composer frame; restart's verified
+    // idle proof reads it (#2838 agentctl-model-failure-idle).
+    let rule = "─".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "old transcript\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+    ));
     let result = fixture
         .manager()
         .restart("worker", false, Duration::from_secs(30), TIMEOUT)

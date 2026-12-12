@@ -691,6 +691,31 @@ def test_captured_launch_overrides_frames_carry_the_delivery_proofs() -> None:
     assert client_module.muse_idle_composer(answered)
 
 
+def test_large_queued_block_below_the_progress_row_still_reads_running() -> None:
+    # #2838 agentctl-model-failure-idle: the queued block alone is taller
+    # than the progress window, so a plain last-rows search loses the
+    # running row above it and reads the turn idle.
+    rule = "─" * 80
+    queued = "".join(f"└ queued prompt {index}\n" for index in range(20))
+    running = (
+        "◇ Calling tools (9m 39s · esc to interrupt)\n"
+        "└ (ctrl+b to send to background)\n◆ Queued input · ↑ to edit\n"
+        f"{queued}  wrapped tail of the last prompt\n{rule}\n❯\n{rule}\n"
+        "  model-a-preview · max · /home/user/work · YOLO\n"
+    )
+    assert muse_verified_process_turn_running(running)
+    assert not muse_verified_process_idle_composer(running)
+    # The same stale block with no progress row stays idle, so a restart
+    # can still name and discard its queued input.
+    idle = running.replace(
+        "◇ Calling tools (9m 39s · esc to interrupt)\n"
+        "└ (ctrl+b to send to background)\n",
+        "◆ prior answer\n",
+    )
+    assert not muse_verified_process_turn_running(idle)
+    assert muse_verified_process_idle_composer(idle)
+
+
 def test_captured_headerless_frames_count_pastes_in_code_points() -> None:
     # After a few turns Muse 1.4 has scrolled its versioned header out of the frame, so only
     # the verified-process proofs, which rely on the pinned process instead, can apply.

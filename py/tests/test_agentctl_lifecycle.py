@@ -1917,13 +1917,16 @@ def test_restart_carries_settings_the_profile_gained_after_launch(
     result = manager.restart("worker")
     assert result["action"] == "restarted", result
     assert result["profile_refresh"] == ["argv"], result
+    new = manager.get("worker")
+    assert any(pair == ("--settings", "/private/lane-settings.json")
+               for pair in zip(new.arguments, new.arguments[1:], strict=False))
 
 
-def test_restart_when_idle_exits_a_model_failure_pane_herdr_calls_working(
+def _live_model_failure_pane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # #2838 agentctl-model-failure-idle: the verified status decides
-    # restart idle, so a model-failure pane Herdr reports working exits.
+) -> tuple[ManagedAgents, FakeManagedClient, AgentRecord]:
+    # #2838 agentctl-model-failure-idle: a live Muse pane whose turn
+    # ended on a model failure, while Herdr still reports working.
     manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="muse")
     assert old.pane_id is not None
     process = old.harness_anchor if old.adapter == "herdr" else old.custom_process_identity
@@ -1934,7 +1937,7 @@ def test_restart_when_idle_exits_a_model_failure_pane_herdr_calls_working(
         lambda expected: "alive" if alive["value"] and expected == process else "dead",
         raising=False)
     fake.custom_running = True
-    session = old.native_session.value if old.native_session else "muse-native"
+    session = old.native_session["value"] if old.native_session else "muse-native"
     fake.infos[old.pane_id] = replace(
         fake.infos[old.pane_id], agent="muse", status="working",
         session_agent="muse", session_value=session)
@@ -1949,19 +1952,66 @@ def test_restart_when_idle_exits_a_model_failure_pane_herdr_calls_working(
     monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: screen)
     original_send_text = fake.send_text
 
-    def send_text(pane_id: str, text: str, **kwargs: object) -> None:
-        original_send_text(pane_id, text, **kwargs)
+    def send_text(pane_id: str, text: str, *, expect_terminal: str | None = None) -> None:
+        original_send_text(pane_id, text, expect_terminal=expect_terminal)
         if text == "/exit":
             alive["value"] = False
             fake.custom_running = False
             fake.custom_at_idle_shell = True
 
     monkeypatch.setattr(fake, "send_text", send_text)
+    return manager, fake, old
+
+
+def test_restart_when_idle_exits_a_model_failure_pane_herdr_calls_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The verified status decides restart idle, so the pane exits.
+    manager, _fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
     result = manager.restart("worker", when_idle=True, wait_timeout=5)
     assert result["action"] == "restarted", result
-    new = manager.get("worker")
-    assert any(pair == ("--settings", "/private/lane-settings.json")
-               for pair in zip(new.arguments, new.arguments[1:], strict=False))
+
+
+def test_restart_refuses_a_live_pane_with_a_queued_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838 agentctl-model-failure-idle: idle also means an empty
+    # agentctl queue, in the lanes prompts really wait in.
+    manager, fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
+    agent.enqueue(manager._queue("worker"), "still waiting", message_id="m-queued")
+    with pytest.raises(AgentDeliveryError, match=r"1 prompt\(s\) queued"):
+        manager.restart("worker", wait_timeout=5)
+    assert "/exit" not in fake.submitted
+    assert "/exit" not in fake.staged.values()
+
+
+@pytest.mark.parametrize("change", ["pane", "token"])
+def test_restart_refuses_when_the_record_changes_during_the_idle_proof(
+    change: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838 agentctl-model-failure-idle: the proof is bound to the
+    # captured pane and generation, so a move or a reused registration
+    # refuses instead of exiting whatever the capture pointed at.
+    manager, fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
+    screen = fake.read
+    changed = {"value": False}
+
+    def read(pane_id: str, *, source: str, lines: int) -> str:
+        if not changed["value"]:
+            changed["value"] = True
+            current = manager.get("worker")
+            if change == "pane":
+                current.pane_id = "w9:p9"
+            else:
+                current.token = "replacement-generation"
+            manager._save(current)
+        return screen(pane_id, source=source, lines=lines)
+
+    monkeypatch.setattr(fake, "read", read)
+    with pytest.raises(AgentDeliveryError, match="captured generation"):
+        manager.restart("worker", when_idle=True, wait_timeout=5)
+    assert "/exit" not in fake.submitted
+    assert "/exit" not in fake.staged.values()
 
 
 def test_revive_delivers_three_queued_prompts_in_order_and_archives_none(

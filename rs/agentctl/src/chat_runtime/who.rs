@@ -13,8 +13,8 @@ use super::bang::{near_matches, BangAgent, BangSnapshot};
 ///
 /// #2838 is still open: a withdrawn-model lane can verify as working.
 /// Until its repair lands, working and turn-error lanes read
-/// `unverified`, while idle, stalled, lifecycle-failed, and stopped
-/// keep their designed categories.
+/// `unverified`, while idle, staged, stalled, lifecycle-failed, and
+/// stopped keep their designed categories.
 const VERIFIED_STATUS_TRUSTED: bool = false;
 const MAX_BODY_LINES: usize = 50;
 const MAX_BODY_BYTES: usize = 30_000;
@@ -275,7 +275,11 @@ fn status_category(
                 "unverified"
             }
         }
-        "idle" | "done" | "staged" => "idle",
+        "idle" | "done" => "idle",
+        // A draft in the editor holds input (#2838
+        // agentctl-model-failure-idle makes the headerless proof reach
+        // here), so it is never presented as an idle lane.
+        "staged" => "staged",
         _ => "unverified",
     }
 }
@@ -1200,6 +1204,15 @@ mod tests {
         assert_eq!(
             status_category(&lane, Some(&verified("done")), false),
             "idle"
+        );
+        // A staged draft holds input, so it never reads idle.
+        assert_eq!(
+            status_category(&lane, Some(&verified("staged")), false),
+            "staged"
+        );
+        assert_eq!(
+            status_category(&lane, Some(&verified("staged")), true),
+            "staged"
         );
         assert_eq!(
             status_category(&lane, Some(&verified("blocked")), false),

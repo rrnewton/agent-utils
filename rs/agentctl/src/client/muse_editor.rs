@@ -694,16 +694,35 @@ const PROGRESS_ROWS: usize = 16;
 ///
 /// The row starts at the left edge and ends with `esc to interrupt)`, so tool output, a quoted
 /// capture (indented under `└`) or an answer that mentions the phrase does not count.
+///
+/// A trailing `◆ Queued input` block does not count toward the window: enough queued items
+/// below the progress row would otherwise push it out of the last [`PROGRESS_ROWS`] rows and
+/// read a running turn as idle (#2838 agentctl-model-failure-idle). The block alone is not
+/// a running turn, since a stale queued block can sit above an idle editor, so only its
+/// rows are set aside and the window is read above it.
 fn muse_turn_running(transcript: &str) -> bool {
-    splitlines(transcript)
+    let rows: Vec<&str> = splitlines(transcript)
         .into_iter()
         .map(|line| line.trim_end_matches(is_space))
         .filter(|line| !line.is_empty())
-        .rev()
-        .take(PROGRESS_ROWS)
-        .any(|line| {
-            starts_with_marker(line, &PROGRESS_MARKERS) && line.ends_with("esc to interrupt)")
-        })
+        .collect();
+    let rows = match rows
+        .iter()
+        .rposition(|line| line.starts_with("◆ Queued input"))
+    {
+        Some(start)
+            if rows[start + 1..].iter().all(|line| {
+                let row = strip(line);
+                row.starts_with('└') || row.starts_with('├') || line.starts_with(is_space)
+            }) =>
+        {
+            &rows[..start]
+        }
+        _ => &rows[..],
+    };
+    rows.iter().rev().take(PROGRESS_ROWS).any(|line| {
+        starts_with_marker(line, &PROGRESS_MARKERS) && line.ends_with("esc to interrupt)")
+    })
 }
 
 /// An empty editor below a transcript that does not end in Muse's progress line.
@@ -837,8 +856,7 @@ pub(crate) fn muse_verified_pane_status(_reported_status: &str, screen: &str) ->
     }
     if muse_idle_composer(screen) || muse_verified_process_idle_composer(screen) {
         "idle"
-    } else if muse_verified_process_composer(screen)
-        && !muse_verified_process_turn_running(screen)
+    } else if muse_verified_process_composer(screen) && !muse_verified_process_turn_running(screen)
     {
         "staged"
     } else {
@@ -2023,6 +2041,34 @@ mod tests {
             muse_verified_pane_status("idle", "◆ model failed: model `model-a` does not exist\n"),
             "working"
         );
+    }
+
+    #[test]
+    fn a_large_queued_block_below_the_progress_row_still_reads_working() {
+        // #2838 agentctl-model-failure-idle: the queued block alone is
+        // taller than the progress window, so a plain last-rows search
+        // loses the running row above it and reads the turn idle.
+        let rule = "─".repeat(80);
+        let queued = (0..20)
+            .map(|index| format!("└ queued prompt {index}\n"))
+            .collect::<String>();
+        let running = format!(
+            "◇ Calling tools (9m 39s · esc to interrupt)\n\
+             └ (ctrl+b to send to background)\n◆ Queued input · ↑ to edit\n{queued}  \
+             wrapped tail of the last prompt\n{rule}\n❯\n{rule}\n  \
+             model-a-preview · max · /home/user/work · YOLO\n"
+        );
+        assert_eq!(muse_verified_pane_status("idle", &running), "working");
+        // A draft under the same running turn is working, never staged.
+        let draft = running.replace("❯\n", "❯ half a draft\n");
+        assert_eq!(muse_verified_pane_status("idle", &draft), "working");
+        // The same stale block with no progress row stays idle, so a
+        // restart can still name and discard its queued input.
+        let idle = running.replace(
+            "◇ Calling tools (9m 39s · esc to interrupt)\n└ (ctrl+b to send to background)\n",
+            "◆ prior answer\n",
+        );
+        assert_eq!(muse_verified_pane_status("working", &idle), "idle");
     }
 
     #[test]

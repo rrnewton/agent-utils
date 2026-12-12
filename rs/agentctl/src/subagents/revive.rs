@@ -4373,21 +4373,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Wait for an idle turn with nothing queued, exit the harness in
-    /// `pane` gracefully, and prove the bare shell. Shared by restart
-    /// and the gentle shutdown.
+    /// the captured record's pane gracefully, and prove the bare shell.
+    /// Shared by restart and the gentle shutdown.
     fn exit_to_shell(
         &self,
-        agent_name: &str,
-        pane: &str,
-        harness: &str,
+        record: &AgentRecord,
         when_idle: bool,
         wait_timeout: Duration,
     ) -> Result<()> {
         let mut discarded = Vec::new();
         self.exit_to_shell_stopping(
-            agent_name,
-            pane,
-            harness,
+            record,
             when_idle,
             wait_timeout,
             false,
@@ -4396,65 +4392,108 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn exit_to_shell_stopping(
         &self,
-        agent_name: &str,
-        pane: &str,
-        harness: &str,
+        record: &AgentRecord,
         when_idle: bool,
         wait_timeout: Duration,
         stop_background_tasks: bool,
         discard_queued_input: bool,
         discarded_queued_input: &mut Vec<String>,
     ) -> Result<()> {
+        let agent_name = record.name.as_str();
+        let harness = record.harness.as_str();
+        let Some(pane) = record.pane_id.as_deref() else {
+            return Err(fail(format!(
+                "agent '{agent_name}' has no recorded pane to exit"
+            )));
+        };
         let deadline = std::time::Instant::now() + wait_timeout;
         // Idle is the verified status `agentctl status` reports (#2838
         // agentctl-model-failure-idle), never the raw Herdr report: a Muse
         // pane whose turn ended on a model failure reads idle from its
         // pinned-process screen proof while Herdr still says working, and
-        // restart must agree with status or it waits forever. The detail
+        // restart must agree with status or it waits forever. The proof
+        // reads the captured record's exact pane through its workspace
+        // client, never the name: resolving the name again would route
+        // through checked session resolution and scan the workspace on
+        // every poll, and could land on a pane this exit does not target.
+        // The record on disk is re-read around each proof only to bind it
+        // to the capture, so a pane moved or a generation reused while
+        // waiting refuses at once instead of being exited. The detail
         // names the blocker a refusal reports.
-        let idle = |this: &Self| -> (bool, String) {
+        let bound = |this: &Self| -> Result<()> {
+            let current = this.load(agent_name).map_err(|error| {
+                fail(format!(
+                    "'{agent_name}' record changed while waiting to exit pane {pane}: {error}; nothing was exited"
+                ))
+            })?;
+            if current.token != record.token
+                || current.pane_id.as_deref() != Some(pane)
+                || current.harness != harness
+            {
+                return Err(fail(format!(
+                    "'{agent_name}' changed while waiting to exit: its record no longer names pane {pane} running {harness} under the captured generation; nothing was exited"
+                )));
+            }
+            Ok(())
+        };
+        let idle = |this: &Self| -> Result<(bool, String)> {
+            bound(this)?;
             match this.pending_prompts(agent_name) {
                 Ok(pending) if !pending.is_empty() => {
-                    return (false, format!("{} prompt(s) queued", pending.len()));
+                    return Ok((false, format!("{} prompt(s) queued", pending.len())));
                 }
                 Ok(_) => {}
-                Err(error) => return (false, format!("queue unreadable: {error}")),
+                Err(error) => return Ok((false, format!("queue unreadable: {error}"))),
             }
-            match this.pane_info(agent_name) {
-                Ok(info) => {
-                    let detail = match &info.reported_status {
-                        Some(reported) if reported != &info.status => {
-                            format!("{} (Herdr reports {reported})", info.status)
-                        }
-                        _ => info.status.clone(),
-                    };
-                    (matches!(info.status.as_str(), "idle" | "done"), detail)
+            let client = this.workspace_client(record);
+            let info = match AgentApi::pane_info(&client, pane) {
+                Ok(info) => info,
+                Err(error) => return Ok((false, format!("pane unreadable: {error}"))),
+            };
+            if info.pane_id != pane {
+                return Err(fail(format!(
+                    "'{agent_name}' idle proof came from pane {}, not the exit pane {pane}; nothing was exited",
+                    info.pane_id
+                )));
+            }
+            if let Some(reported) = info.agent.as_deref().filter(|agent| *agent != harness) {
+                return Err(fail(format!(
+                    "'{agent_name}' pane {pane} reports {reported}, not the captured {harness}; nothing was exited"
+                )));
+            }
+            bound(this)?;
+            let detail = match &info.reported_status {
+                Some(reported) if reported != &info.status => {
+                    format!("{} (Herdr reports {reported})", info.status)
                 }
-                Err(error) => (false, format!("pane unreadable: {error}")),
-            }
+                _ => info.status.clone(),
+            };
+            Ok((matches!(info.status.as_str(), "idle" | "done"), detail))
         };
-        let (is_idle, detail) = idle(self);
-        if !is_idle && !when_idle {
+        // One probe per poll: its result decides the wait and names the
+        // last status a deadline refusal reports.
+        let mut poll = idle(self)?;
+        if !poll.0 && !when_idle {
             return Err(fail(format!(
-                "'{agent_name}' is not idle with an empty queue (status {detail}); rerun with --when-idle to wait"
+                "'{agent_name}' is not idle with an empty queue (status {}); rerun with --when-idle to wait",
+                poll.1
             )));
         }
-        let mut detail = detail;
-        while !idle(self).0 {
+        while !poll.0 {
             if std::time::Instant::now() >= deadline {
-                detail = idle(self).1;
                 return Err(fail(format!(
-                    "'{agent_name}' did not become idle within {wait_timeout:?} (last status {detail}); nothing was exited"
+                    "'{agent_name}' did not become idle within {wait_timeout:?} (last status {}); nothing was exited",
+                    poll.1
                 )));
             }
             std::thread::sleep(Duration::from_millis(250));
+            poll = idle(self)?;
         }
         // Idle twice, seconds apart: Herdr status flaps.
         std::thread::sleep(Duration::from_secs(3));
-        let (stayed, detail) = idle(self);
+        let (stayed, detail) = idle(self)?;
         if !stayed {
             return Err(fail(format!(
                 "'{agent_name}' did not stay idle (status {detail}); nothing was exited"
@@ -4473,6 +4512,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             discard_queued_input,
             discarded_queued_input,
         )?;
+        bound(self)?;
         self.client.run(pane, "/exit")?;
         std::thread::sleep(Duration::from_millis(500));
         let screen = self
@@ -4706,9 +4746,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if alive && !resumed_exited {
             write_journal("planned", &discarded_queued_input)?;
             self.exit_to_shell_stopping(
-                agent_name,
-                &pane,
-                &record.harness,
+                &record,
                 when_idle,
                 wait_timeout,
                 stop_background_tasks,
@@ -4936,11 +4974,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .map(|native| native.value)
                 .or_else(|| record.session_value.clone())
                 .or_else(|| record.resume.clone());
-            let Some(pane) = record.pane_id.clone() else {
+            if record.pane_id.is_none() {
                 rows.push(json!({"name": name, "action": "failed", "reason": "no recorded pane", "session": session}));
                 continue;
-            };
-            match self.exit_to_shell(name, &pane, &record.harness, true, wait_timeout) {
+            }
+            match self.exit_to_shell(&record, true, wait_timeout) {
                 Ok(()) => rows.push(json!({"name": name, "action": "exited", "pane_id": record.pane_id, "session": session})),
                 Err(error) => rows.push(json!({"name": name, "action": "failed", "reason": error.to_string(), "pane_id": record.pane_id, "session": session})),
             }

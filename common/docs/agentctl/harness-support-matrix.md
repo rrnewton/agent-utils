@@ -375,7 +375,22 @@ progress in `rs/agentctl/src/work_state.rs` and
   the host's bundled Codex rules never report idle.
 - **Muse**: supported — the running row in any of its three glyphs
   overrules the host's report (`muse_verified_pane_status` in
-  `rs/agentctl/src/client.rs`).
+  `rs/agentctl/src/client/muse_editor.rs`, mirrored in Python). Callers
+  verify the pinned Muse process around the read, so the screen proof
+  decides on its own (#2838 agentctl-model-failure-idle): a headerless
+  frame with an empty editor is idle and one holding a draft is staged,
+  whatever the host reports, which is how a turn that ended on a model
+  failure reads idle while the host still says working. A progress row,
+  including one above a queued-input block taller than the progress
+  window, is working, and a screen with no composer frame stays working
+  in the proof, fail-closed; a disagreeing host report is kept beside
+  the derived status. Restart uses the same verified status, not the
+  raw host report, on the captured record's
+  exact pane, with the pane, generation token, and harness bound on
+  every poll and an empty agentctl queue required, so a move or a reused
+  pane refuses instead of being exited; the Rust gentle shutdown shares
+  that exit. The chat `!who` chart shows a staged draft as staged, never
+  idle.
 - **Unknown TUI**: partial — quiet screen only; no turn timer, no queue
   block, no transcript.
 - **Headless**: supported from the event log instead of a screen

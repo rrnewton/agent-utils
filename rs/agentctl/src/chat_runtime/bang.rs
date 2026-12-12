@@ -16,7 +16,7 @@ use serde_json::Value;
 /// The help text every `!help` (and every unrecognised `!` command) posts.
 pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, never sent to an agent):\n\
 - `!help` — this list\n\
-- `!who` — in a bound thread, the ancestor chain and only that agent's roll-up and nested sub-team; in the channel, everyone as one org chart. `· pinned` marks persistent lanes; managers carry report counts; status is running, idle, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
+- `!who` — in a bound thread, the ancestor chain and only that agent's roll-up and nested sub-team; in the channel, everyone as one org chart. `· pinned` marks persistent lanes; managers carry report counts; status is running, idle, staged, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
 - `!who NAME` — one agent in detail with its sub-team (noted when outside this thread's team); use it to expand a collapsed manager\n\
 - `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME; a new thread for NAME ends its other direct threads, which are told where the new one is (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
