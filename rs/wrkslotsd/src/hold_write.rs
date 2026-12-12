@@ -535,7 +535,17 @@ fn refuse_target_storage_except_nested_census(
             if finding.value.get("kind").and_then(Value::as_str)
                 == Some("git-registration-without-row")
             {
-                warnings.push((detail, finding.registered_path));
+                // Row scope only (#2790, #2698, Python
+                // `_assert_registry_storage_consistent`): the census
+                // attributes a registration to a row only under the
+                // root that row was recorded under, so a same-name
+                // directory-scope namesake in the other validation
+                // root is never counted or recorded as the target's
+                // nested work. A present namesake directory is its
+                // own finding above and still refuses.
+                if finding.value.get("scope").and_then(Value::as_str) == Some("row") {
+                    warnings.push((detail, finding.registered_path));
+                }
             } else {
                 return Err(detail);
             }

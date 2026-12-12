@@ -23137,9 +23137,18 @@ def _assert_registry_storage_consistent(
             and finding.slot is not None
             and finding.slot == target_slot
         ):
-            target_git_registrations.append(
-                _GitRegistration(finding.detail, finding.registered_path)
-            )
+            # Row scope only (#2790, #2698): the census attributes a
+            # registration to a row only under the root that row was
+            # recorded under, so a same-name directory-scope namesake
+            # in the other validation root is retained and reported,
+            # never counted or recorded as the target's nested work.
+            # A present namesake directory still refuses below.
+            if finding.scope == "row":
+                target_git_registrations.append(
+                    _GitRegistration(finding.detail, finding.registered_path)
+                )
+            else:
+                retained_registrations.append(key or finding.detail)
             continue
         if (
             scope_to_target
@@ -23630,7 +23639,8 @@ def _target_git_registrations(
     findings: it reads this record's repositories' worktree lists and the
     managed directories' entry names once, runs no Git probe for any other
     row and inspects no other row's checkouts, so no per-row work runs
-    while the mutation locks are held.
+    while the mutation locks are held. Row scope only (#2698): a
+    same-name namesake in the other validation root is not this record.
     """
 
     findings = _registry_storage_inconsistencies(
@@ -23642,6 +23652,7 @@ def _target_git_registrations(
         _GitRegistration(finding.detail, finding.registered_path)
         for finding in findings
         if finding.kind == "git-registration-without-row"
+        and finding.scope == "row"
         and finding.slot == record.slot
         and finding.slot_type == record.slot_type
     )

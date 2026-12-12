@@ -834,3 +834,53 @@ def test_non_utf8_nested_worktree_crosses_editions(tmp_path: Path) -> None:
     )
     assert back.returncode == 0, back.stderr
     check_status(command(project, "status", "--format", "json"))
+
+
+def test_nested_counts_follow_the_records_validation_root(tmp_path: Path) -> None:
+    """#2790 x #2698: the other validation root's namesake is not this row.
+
+    A legacy validation row holds one present nested worktree while an
+    absent registration sits under the same slot name in the configured
+    root. The census already scopes that impostor to the directory, so
+    hold counts only the row's own registration and the one-record
+    derivation transfer-owner and heartbeat fall back to names only it.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project, slot="leg01", slot_type="validate", branch=None)
+    assert made.returncode == 0, made.stderr
+    scratch = tmp_path / "scratch-root"
+    scratch.mkdir()
+    config_path = project / ".wrkslots.yml"
+    document = dict(wrkslots_cli._read_config(config_path))
+    document["validate_root"] = str(scratch)
+    document["min_wrkslots_version"] = wrkslots_cli.VALIDATE_ROOT_MIN_VERSION
+    wrkslots_cli._write_config(config_path, document)
+    config = wrkslots_cli._load_config(str(project), "testhost")
+    state = wrkslots_cli._load_active(config)
+    record = wrkslots_cli._find_record(state, "leg01")
+    checkout = wrkslots_cli._stored_path(config, record.checkouts[0].path, "checkout path")
+    nested = checkout / "nested-lane"
+    git(repository, "worktree", "add", "-q", "--detach", str(nested), "HEAD")
+    impostor = scratch / "leg01" / "gone"
+    impostor.parent.mkdir()
+    git(repository, "worktree", "add", "-q", "--detach", str(impostor), "HEAD")
+    shutil.rmtree(scratch / "leg01")
+
+    states, _archives = wrkslots_cli._validate_global_state(config)
+    registrations = [
+        finding
+        for finding in wrkslots_cli._registry_storage_inconsistencies(config, states)
+        if finding.kind == "git-registration-without-row"
+    ]
+    assert {(finding.scope, finding.registered_path) for finding in registrations} == {
+        ("row", nested),
+        ("directory", impostor),
+    }
+    assert [
+        item.path for item in wrkslots_cli._target_git_registrations(config, state, record)
+    ] == [nested]
+    held = command(project, "hold", "leg01", "--reason", "legacy row")
+    assert held.returncode == 0, held.stderr
+    assert "hold: 1 nested registrations (1 present, 0 absent)" in held.stderr
+    assert str(impostor) not in held.stderr
