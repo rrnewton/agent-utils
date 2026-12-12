@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-chat-one-thread-per-agent: opening a new thread for an agent ends its other direct threads'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-onethread
@@ -40,3 +40,5 @@ Pre-existing window, unchanged by this fix and named here at the coordinator's r
 Tests live in the existing rs/agentctl/src/chat_runtime.rs test module (no new test file, so no validation manifest change). Focused suites first, then one gate; landing only on the coordinator's word.
 
 [spacecraft-preview] Implementation divergence from the design above, recorded at review: the fix does add persisted fields, because `ended_reason` alone cannot regenerate a notice whose post file never landed (a crash between the binding save and its queueing, as on the `chat open-thread` path) — nothing would record which thread replaced it, and a later config change would mint a different body and operation id. `ThreadBinding` gains two optional fields, `replaced_by` and `replaced_notice_body`, both `serde(default, skip_serializing_if = "Option::is_none")`, set in the same locked save that ends the binding and cleared once the notice sends or is dropped as stale. There is no new record and no post-kind field: the notice is the existing `BangPost`, recognised by its one minted wording and then proved by operation id against its thread's newest binding. The reader-skew note above needs that correction: an older pinned bridge still reads a "replaced" ending as an opaque ended reason, keeps the binding ended, ignores the unknown keys, and posts a queued notice verbatim, and new code on old state is unaffected; but an older bridge that resaves `thread-bindings.json` (any bind, end, auto-unbind, or parent-notice mark) drops the two optional fields, so the regeneration source is lost with that resave. The loss is bounded to the notice: routing and the ended state stand, a notice file already queued still posts (new code proves it by root without the source), and only a notice whose file is lost or corrupt and whose source an older resave dropped cannot be regenerated.
+
+Verified on main: replacement tests pass.
