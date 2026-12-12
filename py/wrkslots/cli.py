@@ -17116,7 +17116,12 @@ def _prewarm_dead_mount_discovery(
     and refuses the acted slot's entries from the locked states. Any
     failure here skips discovery: the locked report still runs, and a
     slot the lock-free states cannot name refuses there as it would have
-    without the warming.
+    without the warming. Accepted gap (#2835): when warming fails, the
+    slot is absent from the warmed states, or discovery fails, fleet
+    discovery never (or only partly) runs, so this command may drop
+    other slots' dead-mount warnings. Safety is intact -- the locked
+    report always probes the acted slot -- and re-admitting fleet
+    probing under the lock would restore the wedged-probe hold.
     """
 
     try:
@@ -17127,9 +17132,9 @@ def _prewarm_dead_mount_discovery(
             return
         record = _find_record(state, slot)
         acted = _slot_directory(config, record.slot, record.slot_type)
+        _discover_dead_mounts(config, states, acted)
     except Exception:  # noqa: BLE001 -- the locked report repeats and reports it
         return
-    _discover_dead_mounts(config, states, acted)
 
 
 def _validate_global_state_once(

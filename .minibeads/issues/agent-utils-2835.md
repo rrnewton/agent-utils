@@ -7,7 +7,7 @@ labels:
 - wrkslots
 - lock-scope
 created_at: 2026-12-05T17:35:00+00:00
-updated_at: 2026-12-05T17:35:00+00:00
+updated_at: 2026-12-12T14:30:00+00:00
 ---
 
 # Description
@@ -61,3 +61,69 @@ Follow-up issues this change deliberately does not cover:
 - Extending the prevalidated tolerate classifier to other slots' handoff events, and converting write-handoff and release to fully prevalidated mutations, stay separate follow-ups. Under a handoff herd the converted shape without the classifier change takes the locks more often, not less.
 
 The memo's files cache clears at 131,072 entries. If a registry's event count exceeds that, warming is partly wasted; the measurement records the count against the limit.
+
+### 2026-12-12 memory measurement: herd exceeds the floor; permit decision needed
+
+[muse] Rebased onto current `origin/main` (`a0dd2fb55`). The one
+write-handoff conflict is resolved with the warming calls after main's
+relay if/else, so relayed handoffs warm too. `_discover_dead_mounts` is
+now inside `_prewarm_dead_mount_discovery`'s try. Accepted warnings
+gap: if warming fails, the slot is absent from the warmed states, or
+discovery fails, fleet discovery never (or only partly) runs, so that
+command may drop other slots' dead-mount warnings. Safety is intact --
+the locked report always probes the acted slot -- and a fleet-scope
+fallback under the lock would restore the wedged-probe hold this issue
+removes.
+
+Measurement (synthetic only, no real registry or log; fixture deleted
+afterwards). A real three-slot fixture (16 events, 31,835 bytes) was
+extended with valid hash-chained `active-state-recorded` events of
+exactly 27,000 bytes each (the #2705
+wrkslots-events-replay-cost-and-compaction mean: 103,842 files, about
+2.8 GB; 103,842 x 27,000 = 2.804 GB), indent-2 JSON as written in
+production, each carrying the real active record plus 13
+record-shaped evidence rows with unique slots, branches and heads and
+a roughly 439-byte note. Structured record shape, not one long string,
+because #2705 attributes the size to later state events. Each arm was
+a fresh clean-environment process that entered an event-memo scope,
+advanced the memo clock past the stability window, ran
+`_prewarm_writer_registry(require_repository=False)` and a second
+`_validate_global_state_once` (the locked-validation reuse shape),
+held the memo, and reported `ru_maxrss`:
+
+- cold (import and config, no warming): 33,972 KiB; base fixture
+  warmed: 33,956 KiB.
+- 10,000 synthetic events (10,016 total, 270,031,835 event bytes):
+  577,484 and 580,044 KiB (mean 578,764 KiB).
+- 25,000 synthetic events (25,016 total, 675,031,835 event bytes):
+  1,399,100 and 1,399,092 KiB (mean 1,399,096 KiB).
+- Slope 54.6888 KiB per 27,000-byte event, intercept 31,876 KiB.
+  Extrapolated to 103,842 events: 5,710,870 KiB = 5.446 GiB for one
+  warmed process; herd 200 = 1,089.262 GiB.
+- `scripts/memory_floor.py check --class heavy --need-gib 1089.262`
+  (defaults, no host floor file): MemTotal 1,010.415 GiB, heavy floor
+  101.041 GiB, MemAvailable 838.163 GiB at the check, margin
+  -352.140 GiB, `never_admissible: true`, exit 78. The product
+  exceeds MemTotal minus the floor (909.374 GiB, about 167 such
+  processes) and MemTotal itself, so this is not a reserve-size
+  quibble. At the check, MemAvailable minus the floor admitted about
+  135.
+- Count against the memo limit: 103,842 is 27,230 below the 131,072
+  files-cache limit, and still growing when #2705 measured it.
+
+Caveats: full RSS per process (shared pages counted each time; the
+whole cold baseline is only about 6.5 GiB across 200, so sharing
+cannot change the verdict). The production payload mix is unknown --
+a long-string-heavy log would parse smaller than this record-shaped
+one, while a real registry's active, archive and path-check derived
+state is larger than this three-slot fixture's. A disposable copy
+could resolve the mix; no real log was read here.
+
+Therefore, by this issue's own criterion, the bounded warming wait is
+needed before landing, and no permit code was written in this pass:
+the permit count and wait bound are a coordinator decision (sizing
+input above: about 5.446 GiB per warmed process at 103,842 events,
+growing about 54.7 KiB per event), the permit locks need their own
+subdirectory, and the named outcome stays skip-warming-with-a-note on
+expiry, never refuse. Not landable until that decision is made or a
+disposable-copy measurement overturns the synthetic one.

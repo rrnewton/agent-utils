@@ -22,6 +22,7 @@ import fcntl
 import io
 import json
 import os
+import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -539,3 +540,89 @@ def test_writer_committed_during_warming_is_seen_under_the_lock(
     assert fired == [0]
     assert rc == 3, err
     assert "is held" in err
+
+
+def test_missing_other_repository_handoff_warms_and_release_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The specified flag scenario, not just the flag ledger (#2835).
+
+    Another slot's repository path is missing. Write-handoff's locked
+    call uses ``require_repository=False``, so its warming must too: a
+    ``True`` warming would fail, be swallowed, and leave every settled
+    parse under the lock. Release requires repositories and refuses.
+    """
+
+    project, _repository, remote = make_project(tmp_path)
+    made = create(project, slot="slot01", agent="codex-1", branch="codex/task1")
+    assert made.returncode == 0, made.stderr
+    other = project / "repo-other"
+    subprocess.run(
+        ["git", "clone", str(remote), str(other)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    made = create(
+        project,
+        slot="slot02",
+        agent="codex-2",
+        branch="codex/task2",
+        repository_name="repo-other",
+    )
+    assert made.returncode == 0, made.stderr
+    settled = _settle(monkeypatch, project)
+    other.rename(tmp_path / "repo-other-gone")
+    ledger = _Ledger(monkeypatch, project)
+
+    assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 0, (
+        capsys.readouterr().err
+    )
+    assert ledger.settled_before_lock(settled) == settled
+    assert ledger.settled_under_lock(settled) == set()
+    config = cli._load_config(str(project), "testhost")
+    assert cli._handoff_sidecar_path(config, "slot01", 1).is_file()
+    events_before = len(_event_paths(project))
+
+    assert cli.main(_release_argv(project)) == 3
+    err = capsys.readouterr().err
+    assert "repo-other" in err
+    assert len(_event_paths(project)) == events_before
+
+
+def test_release_acted_slot_dead_mount_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    _published_handoff(project, _handoff_source(tmp_path))
+    own = checkout(project, "slot01")
+    other = checkout(project, "slot02")
+    _fake_mounts(monkeypatch, tmp_path, [own, other], [own])
+    _settle(monkeypatch, project)
+    events_before = len(_event_paths(project))
+
+    assert cli.main(_release_argv(project)) == 3
+
+    err = capsys.readouterr().err
+    assert f"dead FUSE entry at {own}" in err
+    assert "lies in slot slot01" in err
+    assert len(_event_paths(project)) == events_before
+
+
+def test_prewarm_discovery_failure_is_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_discover_dead_mounts` itself is inside the try, not after it."""
+
+    project = _project_with_slots(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    states, _archives = cli._validate_global_state_once(
+        config, require_repository=False
+    )
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("synthetic discovery failure")
+
+    monkeypatch.setattr(cli, "_discover_dead_mounts", broken)
+    # No raise is the verdict: the failure is swallowed.
+    cli._prewarm_dead_mount_discovery(config, states, "slot01")
