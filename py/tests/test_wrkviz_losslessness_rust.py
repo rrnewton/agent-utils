@@ -132,8 +132,11 @@ def _root_bytes() -> bytes:
                 "type": "item_completed", "turn_id": "root-turn",
                 "item": {"id": "um-1", "type": "UserMessage"},
             }),
+            # Counter-less rate-limit row (#2684): no thread here holds
+            # usage, so requiring it would make the audit unsound.
             _line(1_003.6, "event_msg",
-                  {"type": "token_count", "total_tokens": 42}),
+                  {"type": "token_count", "info": None,
+                   "rate_limits": {"limit_id": "fixture"}}),
             _line(1_003.7, "event_msg", {
                 "type": "patch_apply_end", "call_id": "exec-9",
                 "stdout": "applied", "changes": {"a.py": {"type": "add"}},
@@ -181,7 +184,8 @@ def _child_bytes() -> bytes:
                 "content": [{"type": "output_text", "text": "Child done"}],
             }),
             _line(1_013, "event_msg",
-                  {"type": "token_count", "total_tokens": 7}),
+                  {"type": "token_count", "info": {"last_token_usage": None},
+                   "rate_limits": {"limit_id": "fixture"}}),
         )
     )
 
@@ -267,7 +271,10 @@ def test_audit_losslessness_text_and_json(tmp_path: Path, rust_wrkviz: Path) -> 
     (team,) = report["teams"]
     assert report["sound"] is True and report["lossless"] is False
     assert team["covered"] is True and team["vendor_files"] == 3
-    assert team["absent_rows"] > 0 and team["partial_rows"] == 1
+    # One item-completed-command plus both counter-less token-count rows.
+    assert team["absent_rows"] > 0 and team["partial_rows"] == 3
+    (tokens,) = [rule for rule in team["rules"] if rule["rule"] == "token-count"]
+    assert tokens["rows"] == 2 and tokens["unverified"] == 0
     assert team["unaccounted_rows"] == 0 and team["unverified_rows"] == 0
     # Sound but lossy: the deletion gate refuses.
     _both(["--output", str(archive), "--require-lossless"], expect=1)

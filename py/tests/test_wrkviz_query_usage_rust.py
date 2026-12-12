@@ -185,8 +185,9 @@ def test_usage_orc_relabel_matches_python(archive: Path, tmp_path: Path) -> None
     sys.path.insert(0, str(AU_ROOT / "py"))
     from wrkviz.build_store import team_build_root
 
-    copied = tmp_path / "orc-archive"
-    shutil.copytree(archive, copied)
+    # Copy the whole fixture parent: the build store lives beside the archive.
+    shutil.copytree(archive.parent, tmp_path / "orc")
+    copied = tmp_path / "orc" / archive.name
     raw_path = team_build_root(copied, "usage-team") / "raw" / "team.json"
     stored = json.loads(raw_path.read_text(encoding="utf-8"))
     stored["provider"] = "orc"
@@ -254,3 +255,15 @@ def test_usage_rejects_non_iso_dates_in_both_editions(
         ["query", "--output", str(archive), "usage", "--since", spelling]
     )
     assert bad.returncode == 2
+
+
+def test_usage_rejects_a_repeated_team_in_both_editions(archive: Path) -> None:
+    """`--team a --team a` must refuse, not silently double every counter."""
+    args = ["query", "--output", str(archive), "usage",
+            "--team", "usage-team", "--team", "usage-team"]
+    oracle = _cli(args, rust=False)
+    result = _cli(args, rust=True)
+    assert oracle.returncode == result.returncode == 2
+    assert oracle.stdout == result.stdout == ""
+    assert oracle.stderr == result.stderr
+    assert "usage query team selection contains duplicates" in oracle.stderr

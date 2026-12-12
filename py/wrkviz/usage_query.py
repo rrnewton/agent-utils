@@ -131,8 +131,8 @@ def archive_usage(
     The day bucket and the since/until window use each team's own display timezone;
     `since` is inclusive and `until` is exclusive, matching the other query commands'
     end-time convention. Turns without counters never enter a group: they are counted
-    in coverage under a named gap (`pre-usage-archive` when a whole team has no
-    counters, otherwise `<provider>-no-usage-fields`). A session counts as
+    in coverage under a named gap (`pre-usage-archive` for an unstamped team
+    whose provider can carry counters, otherwise `<provider>-no-usage-fields`). A session counts as
     without usage only when none of its turns in the window carries counters,
     so a mixed session raises `turns_without_usage` but not
     `sessions_without_usage`.
@@ -142,6 +142,8 @@ def archive_usage(
     slugs = tuple(teams) if teams else ingested_team_slugs(root)
     if not slugs:
         raise ValueError(f"no ingested teams found in {root}")
+    if len(set(slugs)) != len(slugs):
+        raise ValueError("usage query team selection contains duplicates")
     totals: dict[tuple[str, ...], tuple[int, TurnUsage]] = {}
     sessions: set[tuple[str, str]] = set()
     sessions_with_usage: set[tuple[str, str]] = set()

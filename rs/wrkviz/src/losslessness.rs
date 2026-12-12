@@ -430,7 +430,8 @@ const CODEX_RULES: &[VendorRule] = &[
              double-count. The rate-limit state in the same row is still not held, which is \
              why this is `partial` rather than `record`. The check is per-thread because the \
              row itself carries no turn id: it proves a turn of this thread holds counters, \
-             not that this row's counters are the ones held",
+             not that this row's counters are the ones held; a counter-less row (no \
+             `info.last_token_usage` object) requires no counters",
         )
     },
     VendorRule {
@@ -1069,7 +1070,15 @@ fn verify(
     match item.verification {
         Verification::None => Verdict::Ok,
         Verification::TurnUsage => {
-            if index.turn_usage_threads.contains(&context.thread_id) {
+            let carries_counters = payload
+                .get("info")
+                .and_then(Value::as_object)
+                .and_then(|info| info.get("last_token_usage"))
+                .is_some_and(Value::is_object);
+            if !carries_counters {
+                // Counter-less rate-limit row: ingest stores nothing for it.
+                Verdict::Ok
+            } else if index.turn_usage_threads.contains(&context.thread_id) {
                 Verdict::Ok
             } else {
                 Verdict::Fail(

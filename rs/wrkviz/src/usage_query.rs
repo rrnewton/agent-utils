@@ -217,6 +217,9 @@ pub fn archive_usage(
     if slugs.is_empty() {
         return Err(format!("no ingested teams found in {}", root.display()));
     }
+    if slugs.iter().collect::<BTreeSet<_>>().len() != slugs.len() {
+        return Err("usage query team selection contains duplicates".to_string());
+    }
     let mut totals: BTreeMap<Vec<String>, (i64, TurnUsage)> = BTreeMap::new();
     let mut sessions: BTreeSet<(String, String)> = BTreeSet::new();
     let mut sessions_with_usage: BTreeSet<(String, String)> = BTreeSet::new();

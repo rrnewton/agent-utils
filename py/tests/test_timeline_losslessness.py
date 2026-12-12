@@ -654,6 +654,114 @@ def test_the_declared_inventory_is_what_still_blocks_deleting_the_snapshots(
     assert tally.vendor_bytes == report.partial_bytes
 
 
+def test_counter_less_token_count_rows_do_not_require_thread_usage(
+    tmp_path: Path,
+) -> None:
+    """An aborted thread with only rate-limit rows lost no counters (#2684 review)."""
+
+    archive = _ingest(
+        tmp_path,
+        extra=b"".join(
+            (
+                _line(
+                    1_004,
+                    "event_msg",
+                    {"type": "task_started", "turn_id": "aborted-turn", "started_at": 1_004},
+                ),
+                _line(
+                    1_005,
+                    "event_msg",
+                    {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {"limit_id": "fixture"},
+                    },
+                ),
+                _line(
+                    1_006,
+                    "event_msg",
+                    {
+                        "type": "token_count",
+                        "info": {"last_token_usage": None},
+                        "rate_limits": {"limit_id": "fixture"},
+                    },
+                ),
+                _line(
+                    1_007,
+                    "event_msg",
+                    {"type": "token_count", "rate_limits": {"limit_id": "fixture"}},
+                ),
+                _line(
+                    1_008,
+                    "event_msg",
+                    {"type": "turn_aborted", "turn_id": "aborted-turn"},
+                ),
+            )
+        ),
+    )
+    assert all(turn.usage is None for turn in load_archived_team(archive, "codex-test").turns)
+
+    report = audit_codex_losslessness(archive, "codex-test")
+
+    assert report.sound
+    assert report.unverified_rows == 0
+    (tally,) = [item for item in report.tallies if item.name == "token-count"]
+    assert tally.rows == 3
+    assert tally.unverified == 0
+
+
+def test_a_counter_bearing_token_count_row_still_requires_thread_usage(
+    tmp_path: Path,
+) -> None:
+    """The counter-less exemption must not blanket-pass rows that carried counters."""
+
+    archive = _ingest(
+        tmp_path,
+        extra=b"".join(
+            (
+                _line(
+                    1_004,
+                    "event_msg",
+                    {"type": "task_started", "turn_id": "usage-turn", "started_at": 1_004},
+                ),
+                _line(
+                    1_005,
+                    "event_msg",
+                    {
+                        "type": "token_count",
+                        "info": {
+                            "last_token_usage": {"input_tokens": 100, "output_tokens": 25},
+                            "total_token_usage": {"total_tokens": 125},
+                        },
+                    },
+                ),
+                _line(
+                    1_006,
+                    "event_msg",
+                    {
+                        "type": "task_complete",
+                        "turn_id": "usage-turn",
+                        "started_at": 1_004,
+                        "completed_at": 1_006,
+                    },
+                ),
+            )
+        ),
+    )
+    team_path = team_build_root(archive, "codex-test") / "raw" / "team.json"
+    document = json.loads(team_path.read_text(encoding="utf-8"))
+    assert any("usage" in turn for turn in document["turns"])
+    for turn in document["turns"]:
+        turn.pop("usage", None)
+    team_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+    report = audit_codex_losslessness(archive, "codex-test")
+
+    assert not report.sound
+    (tally,) = [item for item in report.tallies if item.name == "token-count"]
+    assert tally.unverified == 1
+
+
 def test_the_cwd_redaction_is_declared_rather_than_counted_as_a_loss(tmp_path: Path) -> None:
     """A policy redaction and a silent drop look identical in a diff; only one is acceptable."""
 

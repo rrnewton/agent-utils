@@ -490,7 +490,8 @@ _CODEX_RULES: tuple[VendorRule, ...] = (
             "double-count. The rate-limit state in the same row is still not held, which is "
             "why this is `partial` rather than `record`. The check is per-thread because the "
             "row itself carries no turn id: it proves a turn of this thread holds counters, "
-            "not that this row's counters are the ones held"
+            "not that this row's counters are the ones held; a counter-less row (no "
+            "`info.last_token_usage` object) requires no counters"
         ),
     ),
     VendorRule(
@@ -982,6 +983,10 @@ def _verify(
     if rule.verification == "none":
         return None
     if rule.verification == "turn-usage":
+        if not isinstance(_mapping(payload.get("info")).get("last_token_usage"), dict):
+            # Counter-less rate-limit row (info null/absent, or no last usage):
+            # ingest stores nothing for it, so no counters were lost.
+            return None
         if context.thread_id in index.turn_usage_threads:
             return None
         return "no turn of this thread in raw/team.json holds token counters"
