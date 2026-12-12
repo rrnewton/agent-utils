@@ -3,7 +3,8 @@ import json
 import time
 from pathlib import Path
 
-from agentctl.subagents import _set_aside_archived_queue
+from agentctl.client import HerdrClient
+from agentctl.subagents import ManagedAgents, _set_aside_archived_queue
 
 
 def _queue(root: Path) -> Path:
@@ -48,3 +49,89 @@ def test_inflight_maybe_typed_is_possibly_submitted(tmp_path: Path) -> None:
     failed = json.loads((queue / "failed/half-1.json").read_text())
     assert failed["possibly_submitted"] is True
     assert not (queue / "processed/half-1.json").exists()
+
+
+def test_archive_quarantines_typed_raw_slash_and_every_inflight_typing_mark(tmp_path: Path) -> None:
+    # #2838: the Python stop/archive sweep mirrored neither Rust guard, so a
+    # pending slash command typing may have reached was cancelled stranded
+    # (expired or not) and inflight read only part of the typing stamps.
+    queue = _queue(tmp_path / "queue")
+    raw = {"sender": "lead", "proof": "manager", "sender_token": "g"}
+    # Pending: flag-only and expired, paste-stamped, repended stranded, untyped.
+    _put(queue, "inbox.v2", "raw-flag", "/compact", not_after=1,
+         raw_slash=raw, possibly_submitted=True)
+    _put(queue, "inbox.v2", "raw-stamped", "/compact", raw_slash=raw, paste_started_at=123.0)
+    _put(queue, "inbox.v2", "raw-stranded", "/compact", raw_slash=raw, stranded_at=124.0)
+    _put(queue, "inbox.v2", "raw-untyped", "/compact", raw_slash=raw)
+    # Inflight: every typing mark alone, plus false flags as the untyped control.
+    marks: list[tuple[str, str, object]] = [
+        ("inflight-typing-began", "typing_began", True),
+        ("inflight-paste-started", "paste_started_at", 1.0),
+        ("inflight-paste-written", "paste_written_at", 1.0),
+        ("inflight-key-sent", "key_sent_at", 1.0),
+        ("inflight-prompt-written", "prompt_written_at", 1.0),
+        ("inflight-stranded", "stranded_at", 1.0),
+        ("inflight-second-enter", "second_enter_at", 1.0),
+        ("inflight-typed-as", "typed_as", "half typed"),
+        ("inflight-paste-label", "paste_label", "[Pasted]"),
+        ("inflight-flag", "possibly_submitted", True),
+    ]
+    for mid, key, value in marks:
+        _put(queue, "inflight", mid, "half typed", None, **{key: value})
+    _put(queue, "inflight", "inflight-untyped", "never typed",
+         typing_began=False, possibly_submitted=False)
+
+    items = _set_aside_archived_queue(queue)
+    outcomes = {item["id"]: item["outcome"] for item in items}
+    quarantined: list[tuple[str, str, object]] = [
+        ("raw-flag", "possibly_submitted", True),
+        ("raw-stamped", "paste_started_at", 123.0),
+        ("raw-stranded", "stranded_at", 124.0),
+        *marks,
+    ]
+    for mid, key, value in quarantined:
+        assert outcomes[mid] == "possibly_submitted", mid
+        failed = json.loads((queue / f"failed/{mid}.json").read_text())
+        assert failed[key] == value, (mid, failed)
+        assert failed["possibly_submitted"] is True, (mid, failed)
+        assert failed["delivery_state"] == "failed", (mid, failed)
+        assert "never replayed" in failed["delivery_error"], (mid, failed)
+        assert "cancel_reason" not in failed, (mid, failed)
+        assert not (queue / f"cancelled/{mid}.json").exists(), mid
+        sidecar = json.loads((queue / f"failed/{mid}.json.error").read_text())
+        assert sidecar["outcome"] == "possibly_submitted", (mid, sidecar)
+        assert sidecar["artifact"] == f"{mid}.json", (mid, sidecar)
+        assert sidecar["error"] == failed["delivery_error"], (mid, sidecar)
+    for mid in ("raw-flag", "raw-stamped", "raw-stranded"):
+        assert json.loads((queue / f"failed/{mid}.json").read_text())["raw_slash"] == raw
+        assert not (queue / f"inbox.v2/{mid}.json").exists()
+    assert outcomes["raw-untyped"] == "stranded-archived"
+    assert (queue / "cancelled/raw-untyped.json").exists()
+    assert outcomes["inflight-untyped"] == "stranded-archived"
+    assert (queue / "cancelled/inflight-untyped.json").exists()
+
+
+def test_archive_notice_names_each_outcome_without_inviting_a_resend(tmp_path: Path) -> None:
+    # #2838: one "undelivered, not delivered" verdict for the sweep invited
+    # re-sending a possibly-submitted command beside the stranded items.
+    registry = tmp_path / "registry"
+    lead = registry / "agents" / "lead"
+    lead.mkdir(parents=True)
+    (lead / "agent.json").write_text("{}")
+    (registry / "coordinator.json").write_text(json.dumps({"name": "lead"}))
+    queue = _queue(tmp_path / "archived" / "queue")
+    _put(queue, "inbox.v2", "raw-flag", "/compact", not_after=1,
+         raw_slash={"sender": "lead", "proof": "manager", "sender_token": "g"},
+         possibly_submitted=True)
+    _put(queue, "inbox", "plain", "never typed")
+
+    manager = ManagedAgents(HerdrClient(herdr_bin="absent-herdr"), registry)
+    manager._raise_archived_stranded("worker", queue)
+
+    notices = list((lead / "queue" / "inbox").glob("*.json"))
+    assert len(notices) == 1
+    text = json.loads(notices[0].read_text())["text"]
+    assert "[possibly_submitted] raw-flag" in text
+    assert "[stranded-archived] plain" in text
+    assert "possibly_submitted may have been delivered; do not re-send it under a new id" in text
+    assert "undelivered" not in text and "not delivered" not in text

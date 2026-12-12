@@ -45,7 +45,14 @@ Use the installed command as the authority:
   turn; `status` shows the turn's age and queue, and `send NAME --urgent --file PROMPT` interrupts
   the turn and submits the queued input instead of anyone pressing Escape and Enter by hand; every
   prompt arrives opened with a sender header such as
-  `[from cl-foo via agentctl · reply: agentctl send cl-foo]`, which nothing suppresses)
+  `[from cl-foo via agentctl · reply: agentctl send cl-foo]`, which no text shape suppresses:
+  a message starting with `/` is delivered as attributed text, not run as a harness command)
+- `agentctl send NAME '/compact' --raw-slash` (the compiled edition only; the other edition refuses it) delivers one
+  trimmed slash line bare, idle-gated and proved by the harness's answer, only for a positively
+  proved sender — the designated coordinator, a manager of the target at any depth, or an agent
+  with a live direct report, by process ancestry or the host relay, or the owner console; never
+  the environment or the text. Muse, Claude Code or Codex panes only (#2838
+  agentctl-model-failure-idle); use `agentctl goal` and `compact` for those flows as before
 - `agentctl send --queue-only NAME --file PROMPT` when messaging your coordinator (or any managed
   target where you do not need delivery proof in this turn): it returns at once, the prompt is
   durable in the queue and is delivered when the target is ready, and your own turn never runs a

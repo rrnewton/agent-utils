@@ -3255,3 +3255,37 @@ fn a_headless_input_shows_control_characters_as_a_pane_drain_does() {
         "{combined:?}"
     );
 }
+
+#[test]
+fn a_raw_slash_item_is_filed_never_handed_to_the_harness() {
+    // #2838: a proved bare slash command in a headless queue is not
+    // interpreted as `/compact` (nor batched, nor held in front of the
+    // ordinary prompt behind it).
+    let fixture = Fixture::new("raw-slash", "normal");
+    let handle = fixture.start();
+    fixture.enqueue(
+        "raw-1",
+        "/compact",
+        json!({"raw": true,
+               "raw_slash": {"sender": "lead", "proof": "manager",
+                             "sender_token": "lead-generation"}}),
+    );
+    fixture.enqueue("m1", "hello there", json!({"from": "owner"}));
+    fixture.wait("raw filed and ordinary processed", || {
+        fixture.state("raw-1") == Some(queue::MessageState::Failed)
+            && fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(fixture.queue().join("failed/raw-1.json.error")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["outcome"], "invalid_message", "{sidecar}");
+    assert!(
+        fixture.has_event("error", |data| data["queue_id"] == "raw-1"
+            && data["class"] == "invalid_message")
+    );
+    assert!(!fixture.has_event("input.started", |data| data["queue_id"] == "raw-1"));
+    assert!(!fixture.has_event("assistant.text", |data| data["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("/compact"))));
+    fixture.stop(handle);
+}

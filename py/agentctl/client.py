@@ -1018,8 +1018,8 @@ def _is_bare_slash_command(command: str) -> bool:
     """Whether ``command`` (already normalized) is one bare slash command.
 
     ``/``, an ASCII letter, then ASCII letters, digits, ``_``, ``:`` or ``-``, with no
-    arguments: the same name shape as the sender header's slash command, narrowed to the
-    argument-free form.
+    arguments. This only recognises what a composer already holds; it never decides
+    attribution (#2838).
     """
     if " " in command or not command.startswith("/"):
         return False

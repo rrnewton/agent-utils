@@ -3,10 +3,11 @@
 //! A slot box binds the registry read-only, so send cannot take its
 //! lifecycle lock or enqueue there. The shim frames the send onto the
 //! `systemd-run --pipe` stdin; the host entry proves the sender from
-//! the pipe itself: a live write holder whose nearest registered
-//! harness ancestor is the sender record, inside that record's slot
-//! slice. The host stamps the sender header itself, resolves
-//! relationship targets host-side, and re-asserts the proof under
+//! the pipe itself: its live write holders, whose nearest registered
+//! harness ancestor must name the one sender generation between them,
+//! inside that record's slot slice — an ambiguous pin or holders naming
+//! two generations refuse (#2838). The host stamps the sender header
+//! itself, resolves relationship targets host-side, and re-asserts the proof under
 //! the target delivery lock before enqueue. Cloud targets refuse in
 //! v1. Shim text is data; a forged header in the body stays below
 //! the host header.
@@ -261,6 +262,12 @@ pub struct SendFrame {
     pub max_attempts: u64,
     /// Deliver while working.
     pub deliver_while_working: bool,
+    /// Deliver one trimmed slash line bare (`send --raw-slash`, #2838
+    /// agentctl-model-failure-idle). The host revalidates the text and
+    /// authorizes the proved sender itself; an older shim's frame,
+    /// without the field, is an ordinary send.
+    #[serde(default)]
+    pub raw_slash: bool,
 }
 
 /// The frame's target selector.
@@ -456,18 +463,68 @@ fn append_log(registry: &Path, record: &Value) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// The one sender a proof pipe's valid holders prove, if they prove
+/// one (#2838). Several holders of the one registered generation — the
+/// shim and a process it forked, say — are that sender; holders naming
+/// distinct generations (another agent, or the same name's record moved
+/// on between reads) are ambiguous and refuse, never whichever holder
+/// the `/proc` scan reached first. `claimed_env` is checked against the
+/// settled sender only, so it cannot pick between holders either.
+fn choose_proof(
+    candidates: Vec<RelayProof>,
+    claimed_env: Option<&str>,
+) -> Result<RelayProof, String> {
+    let mut candidates = candidates.into_iter();
+    let Some(proof) = candidates.next() else {
+        return Err(
+            "relay proof refused: no live pipe holder names a registered sender inside its \
+             slot slice; the send was not run"
+                .to_owned(),
+        );
+    };
+    if candidates.any(|other| {
+        other.sender != proof.sender
+            || other.sender_token != proof.sender_token
+            || other.sender_identity != proof.sender_identity
+            || other.slot != proof.slot
+    }) {
+        return Err(
+            "relay proof refused: the proof pipe's holders name more than one registered \
+             sender generation, so the sender is ambiguous; the send was not run"
+                .to_owned(),
+        );
+    }
+    if claimed_env.is_some_and(|claimed| !claimed.is_empty() && claimed != proof.sender) {
+        return Err(
+            "relay proof refused: AGENTCTL_AGENT does not match the proved sender".to_owned(),
+        );
+    }
+    Ok(proof)
+}
+
 fn capture_proof(registry: &Path, claimed_env: Option<&str>) -> Result<RelayProof, String> {
     let client = crate::client::HerdrClient::with_executable("direct", Path::new("herdr"))
         .map_err(|_| "relay Herdr client unavailable".to_owned())?;
     let manager = crate::subagents::ManagedAgents::new(&client, registry)
         .map_err(|_| "relay registry unreadable; the send was not run".to_owned())?;
+    // Every holder is weighed, not the first that names a sender: an
+    // ambiguous holder refuses at once, and distinct valid senders
+    // refuse in `choose_proof`. The `/proc` reads are still not one
+    // atomic snapshot — a holder can exit or a record move between the
+    // pipe scan, the ancestry and the cgroup — so the generation checks
+    // here and the re-assertion under the delivery lock bound that race
+    // rather than removing it.
+    let mut candidates = Vec::new();
     for (pid, start) in pipe_write_holders(0) {
-        let Some(sender) = manager.agent_for_holder_pid(pid) else {
+        // The record the holder's ancestry matched, not a second look
+        // at its name (#2838): a same-name replacement between the two
+        // reads would lend the proof a token and identity that were
+        // never the holder's ancestor, and the re-assertion under the
+        // delivery lock would then confirm the replacement.
+        let Some(sender_record) = manager.agent_for_holder(pid, start)? else {
             continue;
         };
-        let Some(sender_record) = manager.relay_sender_record(&sender) else {
-            continue;
-        };
+        let sender = sender_record.name.clone();
         let Some(identity) = sender_record.identity else {
             continue;
         };
@@ -479,12 +536,7 @@ fn capture_proof(registry: &Path, claimed_env: Option<&str>) -> Result<RelayProo
         if slot.is_none() && slice_slot(&cgroup_path(identity.0 as u32)) != slice {
             continue;
         }
-        if claimed_env.is_some_and(|claimed| !claimed.is_empty() && claimed != sender) {
-            return Err(
-                "relay proof refused: AGENTCTL_AGENT does not match the proved sender".to_owned(),
-            );
-        }
-        return Ok(RelayProof {
+        candidates.push(RelayProof {
             holder_pid: pid,
             holder_start_ticks: start,
             sender,
@@ -493,11 +545,7 @@ fn capture_proof(registry: &Path, claimed_env: Option<&str>) -> Result<RelayProo
             slot,
         });
     }
-    Err(
-        "relay proof refused: no live pipe holder names a registered sender inside its slot \
-         slice; the send was not run"
-            .to_owned(),
-    )
+    choose_proof(candidates, claimed_env)
 }
 
 /// Run one relayed send on the host after proving the sender.
@@ -613,6 +661,9 @@ pub fn host_entry() -> i32 {
     if frame.deliver_while_working {
         argv.push("--deliver-while-working".into());
     }
+    if frame.raw_slash {
+        argv.push("--raw-slash".into());
+    }
     PROOF.with(|slot| *slot.borrow_mut() = Some(proof.clone()));
     let code = crate::cli::main(argv);
     PROOF.with(|slot| *slot.borrow_mut() = None);
@@ -680,12 +731,20 @@ mod tests {
             working_timeout: 30.0,
             max_attempts: 3,
             deliver_while_working: false,
+            raw_slash: true,
         };
         let bytes = encode_frame(&frame).expect("frame");
         let size = u32::from_be_bytes(bytes[..4].try_into().expect("header")) as usize;
         assert_eq!(size + 4, bytes.len());
         let decoded: SendFrame = serde_json::from_slice(&bytes[4..]).expect("decode");
         assert!(matches!(decoded.target, SendTarget::ToManager));
+        assert!(decoded.raw_slash, "the flag is never silently dropped");
+        // A frame from a shim that predates --raw-slash still decodes,
+        // as the ordinary send it was.
+        let mut old: Value = serde_json::from_slice(&bytes[4..]).expect("old frame");
+        old.as_object_mut().expect("object").remove("raw_slash");
+        let decoded: SendFrame = serde_json::from_value(old).expect("decode old");
+        assert!(!decoded.raw_slash);
     }
 
     #[test]
@@ -696,6 +755,52 @@ mod tests {
         );
         assert_eq!(slice_slot("/user.slice/other.slice"), None);
         assert_eq!(slice_slot(""), None);
+    }
+
+    #[test]
+    fn holders_naming_two_generations_prove_nobody() {
+        // #2838: every valid holder is weighed, so scan order and the
+        // claimed environment name alike cannot pick the sender.
+        let proof = |holder_pid: u32, sender: &str, token: &str| RelayProof {
+            holder_pid,
+            holder_start_ticks: u64::from(holder_pid),
+            sender: sender.to_owned(),
+            sender_token: token.to_owned(),
+            sender_identity: (77, 77),
+            slot: Some("lane".to_owned()),
+        };
+        // Two holders of the one generation are that sender.
+        let chosen = choose_proof(
+            vec![proof(11, "lead", "lead-1"), proof(12, "lead", "lead-1")],
+            Some("lead"),
+        )
+        .unwrap();
+        assert_eq!(chosen.sender, "lead");
+        // Another agent, the same name's next generation, and a moved
+        // harness each refuse — in either order, claimed or not.
+        let mut moved = proof(12, "lead", "lead-1");
+        moved.sender_identity = (78, 78);
+        for other in [
+            proof(12, "worker", "worker-1"),
+            proof(12, "lead", "lead-2"),
+            moved,
+        ] {
+            for candidates in [
+                vec![proof(11, "lead", "lead-1"), other.clone()],
+                vec![other, proof(11, "lead", "lead-1")],
+            ] {
+                let error = choose_proof(candidates, Some("lead")).unwrap_err();
+                assert!(error.contains("ambiguous"), "{error}");
+            }
+        }
+        assert!(choose_proof(Vec::new(), None)
+            .unwrap_err()
+            .contains("no live pipe holder"));
+        assert!(
+            choose_proof(vec![proof(11, "lead", "lead-1")], Some("worker"))
+                .unwrap_err()
+                .contains("does not match")
+        );
     }
 
     #[test]

@@ -289,7 +289,7 @@ enum Commands {
     Idle(IdleArgs),
     /// Persist and deliver a prompt when the agent is ready
     #[command(
-        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn` (a leading\n/goal is sent without --end-of-turn), up to 102400 bytes. When --from-session (default:\n$AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses that send,\nso the prompt goes as an attributed `agentcloudctl send-message` from that session instead; it\narrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex or muse\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. No option\nsuppresses it; a one-line harness slash command such as `/compact` is sent as written."
+        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex or muse\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
     )]
     Send(Send),
     /// Deliver queued prompts that are known not to have been submitted
@@ -2165,7 +2165,7 @@ struct Delivery {
     /// Maximum known-safe submission attempts per message
     #[arg(long, default_value = "3", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
     max_attempts: u64,
-    /// Also type into a Claude Code pane that is working (native, or behind a root slot relay), and let Claude Code queue the prompt behind its current turn (default: off, which waits for idle or done up to --ready-timeout). The composer must be empty first and the submission verified; a prompt Claude Code never accepts is taken back out and stays pending. Codex and Muse ordinary follow-ups are delivered while working by default (Muse: pasted into its empty editor, where Enter steers the running turn, proved by the new user turn; a prompt Muse never takes is taken back out and stays pending); slash commands and unsupported harnesses still wait
+    /// Also type into a Claude Code pane that is working (native, or behind a root slot relay), and let Claude Code queue the prompt behind its current turn (default: off, which waits for idle or done up to --ready-timeout). The composer must be empty first and the submission verified; a prompt Claude Code never accepts is taken back out and stays pending. Codex and Muse ordinary follow-ups are delivered while working by default (Muse: pasted into its empty editor, where Enter steers the running turn, proved by the new user turn; a prompt Muse never takes is taken back out and stays pending); unsupported harnesses still wait, and a --raw-slash command is always idle-gated (on send the two flags conflict)
     #[arg(long)]
     deliver_while_working: bool,
 }
@@ -2479,6 +2479,9 @@ struct Send {
     /// Queue the prompt and return at once with outcome pending, without waiting for the agent's pane: for messages that must never block on a mid-turn agent, such as a coordinator's or a restore's. The prompt is durable in the queue; the running `agentctl watch` types it on its next pass (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), as does any later send or `agentctl drain`. The JSON names the recipient (`agent`, `pane`) and `receipt`, the `agentctl receipt NAME ID` command that says where the prompt ended; the running watch-agents tells a registered sender once if it is filed failed. Interactive agents only (headless and cloud sends already return once journaled)
     #[arg(long, conflicts_with_all = ["urgent", "deadline"])]
     queue_only: bool,
+    /// Deliver the prompt as one harness slash command, bare, with no sender header (#2838 agentctl-model-failure-idle): the text must trim to a single slash line (a --file trailing newline is fine; anything else is refused and queues nothing), and the sender must be positively proved — the designated coordinator, a manager of the target at any depth, or an agent with a live direct report (live is the record's lifecycle, running or starting), proved by process ancestry or the host relay, or the owner at a console terminal. The environment and the text never prove anyone, and a proved agent without that standing is refused rather than falling through to the owner. A Muse, Claude Code or Codex pane only (headless, cloud, agy, unknown-harness and root-slot-relay targets are refused before anything is queued); delivery is idle-gated and proved taken by a new harness answer row (an error, unknown-command or intermediate row counts, so delivered never means the command succeeded or completed; the row is recorded as slash_answer), the delivering drain's --working-timeout (default 30 seconds) bounds the typing and answer wait except a /goal with an argument, which keeps the goal flow's fixed wait, and a command that proves nothing is filed possibly-submitted and never typed again. The provenance (sender, proof, and a proved agent's token) is recorded on the queue document. --ttl, --supersede-key, --message-id, --queue-only and --deadline still apply; every target is authorized before any copy is queued and again inside its delivery lock as each copy is sent (an ambiguous caller or an unreadable registry record refuses; authorization is at enqueue only, so a queued command is not reauthorized when a drain types it), and --to-manager/--to-children resolve as usual but carry no header fields (default: off, which delivers slash-shaped text as attributed ordinary text under the sender header)
+    #[arg(long, conflicts_with_all = ["urgent", "deliver_while_working"])]
+    raw_slash: bool,
     #[command(flatten)]
     delivery: Delivery,
 }
@@ -3933,6 +3936,10 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
                 working_timeout: send.delivery.working_timeout,
                 max_attempts: send.delivery.max_attempts,
                 deliver_while_working: send.delivery.deliver_while_working,
+                // The file was read here, in the box; the host
+                // revalidates the line and authorizes the sender its
+                // relay proof names.
+                raw_slash: send.raw_slash,
             };
             return crate::relay::shim(&frame);
         }
@@ -7876,8 +7883,18 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         Failure::Usage("send requires prompt text or --file".to_owned())
                     })?
             };
-            // Every path below delivers the prompt opened with its sender header (#609
-            // sender-header-mandatory); nothing suppresses it.
+            // --raw-slash (#2838 agentctl-model-failure-idle): the one
+            // trimmed slash line, validated from the original text
+            // before any stamping or target is touched, so a --file
+            // trailing newline is fine and anything else queues
+            // nothing.
+            let raw_line = if value.raw_slash {
+                Some(sender_header::validate_raw_slash(&raw_text).map_err(Failure::Usage)?)
+            } else {
+                None
+            };
+            // Every other path below delivers the prompt opened with its sender header (#609
+            // sender-header-mandatory), slash-shaped text included; nothing suppresses it.
             let route = if value.urgent {
                 sender_header::URGENT_ROUTE
             } else {
@@ -7944,12 +7961,86 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     send_waiting = waiting_requests(&args.registry, name);
                 }
             }
+            // A raw slash is preflighted for EVERY target before any
+            // copy is delivered: an interactive pane, and a proved
+            // sender with standing over that target. Any refusal here
+            // queues nothing, so --to-children never starts half a
+            // command. The preflight's provenance is deliberately not
+            // kept: each copy is authorized again inside its target's
+            // delivery lock, and that fresh decision is the one queued
+            // (#2838), so no lock wait can stale it. The owner-console
+            // proof is computed once here; the authorization consults it
+            // only when no registered caller can be proved.
+            if let Some(line) = &raw_line {
+                if let Some(refusal) = interactive_prompt_size(line) {
+                    return Err(refusal);
+                }
+                let owner_console = crate::console::authenticate();
+                for (target, _, _) in &targets {
+                    if manager.is_headless(target)? {
+                        return Err(Failure::Usage(format!(
+                            "--raw-slash applies to interactive pane agents; \
+                             {target:?} is headless, so nothing was queued"
+                        )));
+                    }
+                    if manager.is_cloud(target)? {
+                        return Err(Failure::Usage(format!(
+                            "--raw-slash applies to interactive pane agents; \
+                             {target:?} is an agentcloud agent, so nothing was queued"
+                        )));
+                    }
+                    manager.authorize_raw_slash(target, owner_console.clone())?;
+                }
+            }
             // One delivery through the ordinary per-target path; `value`
             // supplies the delivery options shared by every copy.
             let deliver = |target: &str,
                            text: &str,
-                           message_id: Option<&str>|
+                           message_id: Option<&str>,
+                           raw: bool|
              -> std::result::Result<Value, Failure> {
+                if raw {
+                    // Authorized inside the target's delivery lock
+                    // (#2838), on top of the all-target preflight: the
+                    // manager takes the lock first and only then computes
+                    // the owner-console proof and the registry snapshot,
+                    // so the registry as it stands then decides: a
+                    // target stopped or a standing lost while an earlier
+                    // copy was delivered or this copy waited for the lock
+                    // refuses this copy, a replaced target is judged as
+                    // the generation now registered, and the fresh
+                    // provenance is the one queued.
+                    // The bare line with its provenance, no header
+                    // fields: idle-gated, proved by the harness's
+                    // answer, and refused again by the manager if the
+                    // target stopped being an interactive pane.
+                    let not_after = value.ttl.map(|ttl| {
+                        crate::agent::now_millis().saturating_add((ttl * 1000.0).ceil() as u64)
+                    });
+                    return if value.queue_only {
+                        Ok(json!(manager.queue_identified_raw_slash(
+                            target,
+                            text,
+                            not_after,
+                            value.supersede_key.as_deref(),
+                            message_id,
+                            &crate::console::authenticate,
+                        )?))
+                    } else {
+                        Ok(json!(manager.send_identified_raw_slash(
+                            target,
+                            text,
+                            DrainOptions {
+                                not_after,
+                                deadline: value.deadline.map(Duration::from_secs_f64),
+                                ..value.delivery.options()
+                            },
+                            message_id,
+                            value.supersede_key.as_deref(),
+                            &crate::console::authenticate,
+                        )?))
+                    };
+                }
                 if manager.is_headless(target)? {
                     let not_after = value.ttl.map(|ttl| {
                         crate::agent::now_millis().saturating_add((ttl * 1000.0).ceil() as u64)
@@ -8068,9 +8159,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 let mut recipients = Vec::new();
                 let mut first_error: Option<Failure> = None;
                 for (target, fields, message_id) in &targets {
-                    let stamped =
-                        sender_header::stamp_with_fields(&raw_text, &sender, route, fields);
-                    match deliver(target, &stamped, message_id.as_deref()) {
+                    let body = match &raw_line {
+                        Some(line) => line.clone(),
+                        None => sender_header::stamp_with_fields(&raw_text, &sender, route, fields),
+                    };
+                    match deliver(target, &body, message_id.as_deref(), raw_line.is_some()) {
                         Ok(mut document) => {
                             document["agent"] = json!(target);
                             name_recipient(&manager, target, &mut document);
@@ -8101,28 +8194,32 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 })
             } else {
                 let (target, fields, message_id) = &targets[0];
-                let stamped = sender_header::stamp_with_fields(&raw_text, &sender, route, fields);
-                let mut document = match deliver(target, &stamped, message_id.as_deref()) {
-                    Ok(document) => document,
-                    // A send that did not end delivered still names its recipient and how to
-                    // follow it (#2874 agentctl-send-pending-no-recipient).
-                    Err(Failure::Agent(error)) if error.undelivered().is_some() => {
-                        let message = error.undelivered().expect("checked undelivered");
-                        let mut document = json!({
-                            "outcome": error.outcome().map(QueueOutcome::as_str),
-                            "message_id": message.message_id,
-                            "artifact": message.artifact,
-                            "error": error.to_string(),
-                            "safe_to_retry": error.safe_to_retry(),
-                            "still_queued": error.still_queued(),
-                            "resend": error.resend(),
-                        });
-                        name_recipient(&manager, target, &mut document);
-                        write_json(&document).map_err(Failure::Output)?;
-                        return Ok(error.exit_code());
-                    }
-                    Err(error) => return Err(error),
+                let body = match &raw_line {
+                    Some(line) => line.clone(),
+                    None => sender_header::stamp_with_fields(&raw_text, &sender, route, fields),
                 };
+                let mut document =
+                    match deliver(target, &body, message_id.as_deref(), raw_line.is_some()) {
+                        Ok(document) => document,
+                        // A send that did not end delivered still names its recipient and how to
+                        // follow it (#2874 agentctl-send-pending-no-recipient).
+                        Err(Failure::Agent(error)) if error.undelivered().is_some() => {
+                            let message = error.undelivered().expect("checked undelivered");
+                            let mut document = json!({
+                                "outcome": error.outcome().map(QueueOutcome::as_str),
+                                "message_id": message.message_id,
+                                "artifact": message.artifact,
+                                "error": error.to_string(),
+                                "safe_to_retry": error.safe_to_retry(),
+                                "still_queued": error.still_queued(),
+                                "resend": error.resend(),
+                            });
+                            name_recipient(&manager, target, &mut document);
+                            write_json(&document).map_err(Failure::Output)?;
+                            return Ok(error.exit_code());
+                        }
+                        Err(error) => return Err(error),
+                    };
                 name_recipient(&manager, target, &mut document);
                 if value.to_manager {
                     document["to_manager"] = json!(true);
@@ -10639,6 +10736,55 @@ mod tests {
         assert!(help.contains("--to-manager"), "{help}");
         assert!(help.contains("--to-children"), "{help}");
         assert!(help.contains("skip-level"), "{help}");
+    }
+
+    #[test]
+    fn send_raw_slash_parses_and_conflicts_with_working_delivery() {
+        // #2838 agentctl-model-failure-idle: idle-gated only, so the
+        // two working-delivery flags conflict at parse time; the queue
+        // options still combine.
+        let cli = Cli::try_parse_from([
+            "agentctl",
+            "send",
+            "lane-a",
+            "/compact",
+            "--raw-slash",
+            "--queue-only",
+            "--ttl",
+            "900",
+            "--supersede-key",
+            "compact",
+            "--message-id",
+            "compact-1",
+        ])
+        .unwrap();
+        let Some(Commands::Send(send)) = cli.command else {
+            panic!("send");
+        };
+        assert!(send.raw_slash && send.queue_only);
+        assert!(
+            Cli::try_parse_from(["agentctl", "send", "lane-a", "/compact", "--raw-slash"]).is_ok()
+        );
+        for working in ["--urgent", "--deliver-while-working"] {
+            assert!(
+                Cli::try_parse_from([
+                    "agentctl",
+                    "send",
+                    "lane-a",
+                    "/compact",
+                    "--raw-slash",
+                    working
+                ])
+                .is_err(),
+                "{working}"
+            );
+        }
+        let help = Cli::try_parse_from(["agentctl", "send", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("--raw-slash"), "{help}");
+        assert!(help.contains("attributed"), "{help}");
     }
 
     #[test]

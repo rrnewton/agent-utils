@@ -337,7 +337,7 @@ def parser() -> argparse.ArgumentParser:
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
     status_command.add_argument("--message", metavar="MESSAGE_ID",
         help="print only the definite state of this queued prompt (what the Rust edition's `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
-    send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host.",
+    send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host. Every prompt opens with its sender header: a message starting with / is delivered as attributed text unless sent with --raw-slash by a positively proven sender (the Rust edition only; this edition refuses --raw-slash) (#2838).",
         "agentctl send reviewer 'Please check the cancellation path too'", named=True)
     _message(send)
     _delivery(send)
@@ -347,6 +347,8 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--model", metavar="MODEL", help="model override for this headless turn only")
     send.add_argument("--queue-only", action="store_true",
         help="interactive only: queue the prompt and return at once with outcome pending, without waiting for the agent's pane; the running agentctl watch types it on its next pass (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), as does any later send or drain (default: off)")
+    send.add_argument("--raw-slash", action="store_true",
+        help="deliver one trimmed slash line bare, without the sender header, only for a positively proven sender (the owner console proof, or a coordinator proved by registry identity, never the environment alone or the text), idle-gated and proved taken by a new harness answer row (an error or intermediate row counts, so delivered never means it succeeded or completed); the Rust edition only, so this edition refuses it before relaying, migrating or queueing anything (default: off; slash-shaped text is attributed text) (#2838)")
     drain = command("drain", "Deliver safely pending interactive requests; never replay uncertain submissions.",
         "agentctl drain reviewer --ready-timeout 0", named=True)
     _delivery(drain)
@@ -658,6 +660,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     root = parser()
     args = root.parse_args(arguments)
+    if args.command == "send" and getattr(args, "raw_slash", False):
+        # Rust-only (#2838), refused before registry resolution, the slot
+        # relay (whose frame names only known fields, so the flag would be
+        # silently dropped), layout migration and any queueing: this edition
+        # has no owner-console proof, no slash harness-answer proof and no
+        # inbox.v2 drain. The _RUST_ONLY wording and exit status above.
+        print("agentctl: --raw-slash is implemented only by the Rust edition of agentctl; "
+              "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)", file=sys.stderr)
+        return 2
     # One registry resolution for every command (#1169 slot-registry-discovery).
     # Skill install keeps the raw value: it refuses --registry outright, and its
     # guard compares against the default.

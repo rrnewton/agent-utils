@@ -854,19 +854,24 @@ impl Ancestry {
     }
 
     /// Of `candidates`, the one naming the nearest link, with its index in `candidates`.
+    /// Two candidates naming that same nearest link answer `None`, never
+    /// whichever came first: a tie proves nobody.
     pub fn nearest<'a, I>(&self, candidates: I) -> Option<(usize, &'a ProcessIdentity)>
     where
         I: IntoIterator<Item = &'a ProcessIdentity>,
     {
-        candidates
+        let found: Vec<(usize, usize, &ProcessIdentity)> = candidates
             .into_iter()
             .enumerate()
             .filter_map(|(index, identity)| {
                 self.position(identity)
                     .map(|depth| (depth, index, identity))
             })
-            .min_by_key(|(depth, _, _)| *depth)
-            .map(|(_, index, identity)| (index, identity))
+            .collect();
+        let nearest = found.iter().map(|(depth, _, _)| *depth).min()?;
+        let mut at_nearest = found.iter().filter(|(depth, _, _)| *depth == nearest);
+        let (_, index, identity) = at_nearest.next()?;
+        at_nearest.next().is_none().then_some((*index, *identity))
     }
 }
 
@@ -1450,6 +1455,9 @@ mod tests {
             Some(1)
         );
         assert!(ancestry.nearest(std::slice::from_ref(&sibling)).is_none());
+        // A tie at the nearest link proves nobody, in either order.
+        let tied = [parent, me.clone(), me.clone()];
+        assert!(ancestry.nearest(&tied).is_none());
         let child_ancestry = Ancestry::of(u64::from(child.id())).unwrap();
         assert_eq!(child_ancestry.position(&me), Some(1));
     }

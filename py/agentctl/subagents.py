@@ -3111,7 +3111,7 @@ class ManagedAgents:
             self._raise_archived_stranded(name, destination / "queue")
 
     def _raise_archived_stranded(self, name: str, queue: Path) -> None:
-        """Set aside the archived queue's undelivered items and raise them (#2028 v2)."""
+        """Set aside or quarantine the archived queue's items and raise them (#2028 v2)."""
         items = _set_aside_archived_queue(queue)
         if not items:
             return
@@ -3131,9 +3131,16 @@ class ManagedAgents:
         directory = registry_layout.directory(self.registry, designated)
         if not (directory / "agent.json").exists():
             return
-        lines = [f"stranded by archive of {name}: {len(items)} undelivered item(s) were set aside, not delivered:"]
+        # Per item, never one verdict for the sweep (#2838): a
+        # possibly_submitted item may have been delivered, so the notice
+        # must not raise it "not delivered" beside the stranded ones a
+        # human safely re-sends.
+        lines = [f"stranded by archive of {name}: {len(items)} item(s) were set aside or quarantined, "
+                 "each with its outcome (possibly_submitted may have been delivered; do not "
+                 "re-send it under a new id):"]
         for item in items:
-            lines.append(f"- {item['id']} from {item['sender']} first queued {item['queued_et']}: {item['first_line']}")
+            lines.append(f"- [{item['outcome']}] {item['id']} from {item['sender']} "
+                         f"first queued {item['queued_et']}: {item['first_line']}")
         target = directory / "queue" / "inbox"
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
         notice = {"id": f"stranded-{name}-{int(time.time())}", "text": "\n".join(lines) + "\n",
@@ -10657,13 +10664,43 @@ def _slot_shell_command(
     return line, slot_path, str(effective)
 
 
+# The stamps typing evidence reads, beside ``typing_began`` itself: the
+# Rust ``TYPING_EVIDENCE_KEYS``, key for key (#2838).
+_TYPING_EVIDENCE_KEYS = (
+    "paste_started_at", "paste_written_at", "key_sent_at", "prompt_written_at",
+    "stranded_at", "second_enter_at", "typed_as", "paste_label",
+)
+
+
+def _typing_may_have_reached(document: dict[str, object]) -> bool:
+    """Whether typing may already have reached ``document`` (Rust
+    ``typing_may_have_reached``): ``typing_began``, any typing stamp, or
+    the ``possibly_submitted`` flag alone — an item can carry the flag
+    with no stamp beside it, and lacking the stamps makes it no more
+    expirable as untyped (#2838)."""
+    return (document.get("typing_began") is True
+            or any(key in document for key in _TYPING_EVIDENCE_KEYS)
+            or document.get("possibly_submitted") is True)
+
+
+def _raw_slash_typing_may_have_reached(document: dict[str, object]) -> bool:
+    """Whether ``document`` is a ``raw_slash`` command typing may already
+    have reached (Rust ``raw_slash_typing_may_have_reached``): the guard
+    taken before setting a pending item aside untyped, which would
+    relabel a possibly-submitted command stranded (#2838). A repended
+    stranded paste makes this an ordinary pending state, not a hand edit."""
+    return "raw_slash" in document and _typing_may_have_reached(document)
+
+
 def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
-    """Set aside an archived queue's undelivered items (#2028 v2, Python mirror).
+    """Set aside an archived queue's items (#2028 v2, Python mirror).
 
     Pending items are cancelled stranded-archived (stranded-expired past
-    not_after); inflight items that may have been typed are quarantined
-    failed as possibly_submitted. Nothing is filed processed and nothing
-    is re-enqueued. Returns the raised items for the caller's notice.
+    not_after), except a ``raw_slash`` command typing may already have
+    reached (expired or not), which is quarantined failed as
+    possibly_submitted (#2838); an inflight item typing may already have
+    reached is quarantined the same way. Nothing is filed processed and
+    nothing is re-enqueued. Returns the raised items for the caller's notice.
     """
     import datetime as _dt
     items: list[dict[str, str]] = []
@@ -10686,6 +10723,22 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
                 "first_line": (text.splitlines()[0][:80] if isinstance(text, str) and text else ""),
                 "queued_et": stamp, "outcome": outcome}
 
+    def quarantine(path: Path, document: dict[str, object], error: str) -> None:
+        # The one filing both halves share (#2838, Rust
+        # file_archived_possibly_submitted): the flag and every typing
+        # stamp kept, the ordinary quarantine sidecar beside it, never
+        # the cancelled filing that relabels it untyped.
+        failed = dict(document)
+        failed.update({"possibly_submitted": True, "delivery_state": "failed",
+                       "delivery_error": error, "delivery_failed_at": time.time()})
+        failed_dir = queue / "failed"
+        failed_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        destination = failed_dir / path.name
+        agent._atomic_json(str(destination), failed)
+        agent._failed_metadata(str(destination), outcome="possibly_submitted", error=error)
+        items.append(describe(document, path.stem, "possibly_submitted"))
+        path.unlink(missing_ok=True)
+
     for lane in ("inbox", "inbox.v2"):
         directory = queue / lane
         if not directory.is_dir():
@@ -10696,6 +10749,13 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
             except (OSError, ValueError):
                 continue
             if not isinstance(document, dict):
+                continue
+            # #2838, before expiry: a slash command typing may have
+            # reached is never stranded-archived/-expired "not delivered".
+            if _raw_slash_typing_may_have_reached(document):
+                quarantine(path, document,
+                           "archived while pending; typing may already have reached this raw "
+                           "slash command, never replayed")
                 continue
             not_after = document.get("not_after")
             expired = isinstance(not_after, (int, float)) and not isinstance(not_after, bool) and float(not_after) <= now_ms
@@ -10720,18 +10780,9 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
                 continue
             if not isinstance(document, dict):
                 continue
-            may_have_typed = ("paste_started_at" in document or document.get("possibly_submitted") is True
-                              or "stranded_at" in document or "typed_as" in document)
-            if may_have_typed:
-                failed = dict(document)
-                failed.update({"possibly_submitted": True, "delivery_state": "failed"})
-                failed_dir = queue / "failed"
-                failed_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                agent._atomic_json(str(failed_dir / path.name), failed)
-                agent._atomic_json(f"{failed_dir / path.name}.error",
-                                   {"error": "archived while inflight; may have been typed, never replayed",
-                                    "failed_at": time.time()})
-                items.append(describe(document, path.stem, "possibly_submitted"))
+            if _typing_may_have_reached(document):
+                quarantine(path, document,
+                           "archived while inflight; may have been typed, never replayed")
             else:
                 aside = dict(document)
                 aside.update({"delivery_state": "cancelled", "cancel_reason": "stranded-archived",

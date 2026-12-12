@@ -843,9 +843,11 @@ elif args[:2] == ["pane", "read"]:
         # A goal picker stands only while it is open: after its goal
         # is typed and before a key answers it (#1939: typing over an
         # already-open picker is refused, so the menu this fixture
-        # models opens and closes like Codex's own).
+        # models opens and closes like Codex's own). A closed picker
+        # leaves the ordinary composer, draft and history included,
+        # so an attributed prompt can be observed and taken (#2838).
         if state.get("goal_menu") and not state.get("picker_open"):
-            sys.stdout.write("› Ask Codex to do anything\n  GPT · /work\n")
+            sys.stdout.write(composer_screen())
         else:
             sys.stdout.write(state["screen"])
     elif source == "visible" and verified_composer():
@@ -896,9 +898,12 @@ elif args[:2] == ["pane", "send-keys"]:
         state["custom_submitted"] = True
         if not state.get("custom_clear_without_submit"):
             state.setdefault("submitted", []).append(state["custom_draft"])
-    else:
+    elif state.get("picker_open"):
+        # Only an open picker can be answered: an Enter at the idle
+        # composer (a submission's follow-up key included) confirms
+        # no goal (#2838).
         state["confirmed_goal"] = args[3] == "Enter"
-        if state.get("goal_menu") and args[3] in ("Enter", "Escape"):
+        if args[3] in ("Enter", "Escape"):
             state["picker_open"] = False
 else:
     print("unsupported fake Herdr call: " + repr(args), file=sys.stderr)
@@ -3041,9 +3046,21 @@ def _managed_lifecycle(harness: Harness, report: Report) -> None:
         state = _state(root)
         state["confirmed_goal"] = False
         (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        # The drain answered and closed the picker, so this is an idle
+        # composer, not a goal menu. Slash-shaped ordinary text is now
+        # attributed text in both editions (#2838): it delivers under
+        # the sender header, opens no picker and confirms no goal. A
+        # bare submission would reopen the fixture's picker.
         raw = harness._invoke_one(consumer, root, ("send", "/goal finish this task", "--name", "worker", *common))
-        report.require(f"managed/raw-goal-not-authorized/{label}", raw.returncode == 76 and not _state(root).get("confirmed_goal"),
-                       f"ordinary text incorrectly inherited goal confirmation: {raw!r}")
+        state = _state(root)
+        submitted = state.get("submitted")
+        last = submitted[1] if isinstance(submitted, list) and len(submitted) == 2 else None
+        report.require(f"managed/raw-goal-not-authorized/{label}", raw.returncode == 0
+                       and not state.get("confirmed_goal") and not state.get("picker_open")
+                       and isinstance(submitted, list) and submitted[:1] == ["/goal finish this task"]
+                       and isinstance(last, str) and bool(SENDER_HEADER.match(last))
+                       and last.endswith("\n/goal finish this task"),
+                       f"ordinary text incorrectly inherited goal confirmation: {raw!r} {submitted!r}")
 
 
 def build_report(python_command: Sequence[str], rust_command: Sequence[str]) -> Report:

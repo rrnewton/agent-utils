@@ -1534,3 +1534,541 @@ fn start_managed_by_is_explicit_and_ancestry_disagreement_warns() {
         .take_start_edge_warning()
         .is_some_and(|warning| warning.contains("--managed-by")),);
 }
+
+/// The owner-console proof a raw-slash test passes in, as the CLI
+/// computes it from the console's own authentication.
+fn owner_console_ok() -> std::result::Result<(String, String), String> {
+    Ok(("owner".to_owned(), "/dev/pts/1".to_owned()))
+}
+
+fn owner_console_err() -> std::result::Result<(String, String), String> {
+    Err("console needs a terminal on standard input".to_owned())
+}
+
+#[test]
+fn raw_slash_standing_is_designated_then_manager_then_coordinator_tier() {
+    // #2838 agentctl-model-failure-idle: a designated coordinator
+    // beside boss -> lieutenant -> lane, plus an unmanaged agent.
+    let fixture = Fixture::new();
+    let coordinator = register(&fixture, "coordinator", 88);
+    let boss = register(&fixture, "boss", 99);
+    let lieutenant = register(&fixture, "lieutenant", 77);
+    register(&fixture, "lane", 66);
+    register(&fixture, "loner", 55);
+    let mut manager = fixture.manager();
+    manager.coordinator_set("coordinator").unwrap();
+    manager
+        .manage("lieutenant", ManageAction::By("boss".to_owned()))
+        .unwrap();
+    manager
+        .manage("lane", ManageAction::By("lieutenant".to_owned()))
+        .unwrap();
+
+    manager.caller_ancestry = called_from(&[88]);
+    let proven = manager
+        .authorize_raw_slash("lane", owner_console_err())
+        .unwrap();
+    assert_eq!(proven.sender, "coordinator");
+    assert_eq!(proven.proof, "designated-coordinator");
+    assert_eq!(proven.sender_token.as_deref(), Some(coordinator.as_str()));
+
+    // The boss manages the lane only indirectly, and also has a live
+    // direct report: manager standing wins the precedence.
+    manager.caller_ancestry = called_from(&[99]);
+    let proven = manager
+        .authorize_raw_slash("lane", owner_console_err())
+        .unwrap();
+    assert_eq!(proven.sender, "boss");
+    assert_eq!(proven.proof, "manager");
+    assert_eq!(proven.sender_token.as_deref(), Some(boss.as_str()));
+
+    // The queue reauthorizes inside the delivery lock and queues the
+    // bare line in inbox.v2 under that fresh provenance, recorded.
+    manager
+        .queue_identified_raw_slash(
+            "lane",
+            "/compact",
+            None,
+            None,
+            Some("raw-1"),
+            &owner_console_err,
+        )
+        .unwrap();
+    let queue = manager.queue("lane").unwrap();
+    let item: Value =
+        serde_json::from_slice(&fs::read(queue.join("inbox.v2/raw-1.json")).unwrap()).unwrap();
+    assert_eq!(item["text"], "/compact", "{item}");
+    assert_eq!(item["raw"], true, "{item}");
+    assert_eq!(item["sender_agent"], "boss", "{item}");
+    assert_eq!(
+        item["raw_slash"],
+        json!({"sender": "boss", "proof": "manager", "sender_token": boss}),
+        "{item}"
+    );
+    assert!(!queue.join("inbox/raw-1.json").exists());
+
+    // The lieutenant does not manage the loner, but its live direct
+    // report puts it in the coordinator tier.
+    manager.caller_ancestry = called_from(&[77]);
+    let proven = manager
+        .authorize_raw_slash("loner", owner_console_err())
+        .unwrap();
+    assert_eq!(proven.sender, "lieutenant");
+    assert_eq!(proven.proof, "coordinator-tier");
+    assert_eq!(proven.sender_token.as_deref(), Some(lieutenant.as_str()));
+
+    // A proved worker with no standing refuses, even with the owner
+    // console in hand: a lane never borrows the owner's terminal.
+    manager.caller_ancestry = called_from(&[66]);
+    let error = manager
+        .authorize_raw_slash("loner", owner_console_ok())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no live direct report"),
+        "{error}"
+    );
+}
+
+#[test]
+fn raw_slash_refuses_stale_stopped_and_ambiguous_callers_without_owner_fallthrough() {
+    let fixture = Fixture::new();
+    register(&fixture, "lead", 77);
+    register(&fixture, "child", 66);
+    register(&fixture, "target", 55);
+    let mut manager = fixture.manager();
+    manager
+        .manage("child", ManageAction::By("lead".to_owned()))
+        .unwrap();
+
+    // A stale token (a former generation, or the name reused since a
+    // relay captured it) refuses through the shared snapshot check.
+    let error = manager
+        .authorize_raw_slash_with_proved_caller(
+            "target",
+            Some(("lead".to_owned(), "lead-earlier-generation".to_owned())),
+            owner_console_ok(),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("not its current token"),
+        "{error}"
+    );
+
+    // A stopped direct report is no coordinator tier.
+    let mut child = manager.load("child").unwrap();
+    child.lifecycle = "stopped".to_owned();
+    manager.save(&child).unwrap();
+    manager.caller_ancestry = called_from(&[77]);
+    let error = manager
+        .authorize_raw_slash("target", owner_console_ok())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no live direct report"),
+        "{error}"
+    );
+
+    // A proved but stopped caller refuses as stopped, not as owner.
+    let mut lead = manager.load("lead").unwrap();
+    lead.lifecycle = "stopped".to_owned();
+    manager.save(&lead).unwrap();
+    let error = manager
+        .authorize_raw_slash("target", owner_console_ok())
+        .unwrap_err();
+    assert!(error.to_string().contains("stopped"), "{error}");
+
+    // Two records pinning the same nearest harness prove nobody.
+    let ambiguous = Fixture::new();
+    register(&ambiguous, "one", 77);
+    register(&ambiguous, "two", 77);
+    register(&ambiguous, "target", 55);
+    let mut manager = ambiguous.manager();
+    manager.caller_ancestry = called_from(&[77]);
+    let error = manager
+        .authorize_raw_slash("target", owner_console_ok())
+        .unwrap_err();
+    assert!(error.to_string().contains("ambiguous"), "{error}");
+}
+
+#[test]
+fn raw_slash_without_a_registered_caller_needs_the_owner_console() {
+    let fixture = Fixture::new();
+    register(&fixture, "lane", 66);
+    let mut manager = fixture.manager();
+    // No ancestry pin at any depth. The authorization never reads the
+    // environment, so an AGENTCTL_AGENT naming the lane would prove
+    // nothing either; the tests do not mutate process-global env.
+    manager.caller_ancestry = called_from(&[]);
+    let error = manager
+        .authorize_raw_slash("lane", owner_console_err())
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("proved coordinator"), "{message}");
+    assert!(message.contains("owner console"), "{message}");
+    assert!(message.contains("needs a terminal"), "{message}");
+
+    let proven = manager
+        .authorize_raw_slash("lane", owner_console_ok())
+        .unwrap();
+    assert_eq!(proven.sender, "owner");
+    assert_eq!(proven.proof, "owner-console");
+    assert_eq!(proven.sender_token, None);
+}
+
+#[test]
+fn raw_slash_refuses_an_unprovable_target_before_queueing() {
+    // #2838: eligibility is preflight, not a not-staged refusal repeated
+    // by every drain behind a pending item.
+    let fixture = Fixture::new();
+    register(&fixture, "lane", 66);
+    let mut manager = fixture.manager();
+    manager.caller_ancestry = called_from(&[]);
+    for (harness, adapter, wanted) in [
+        ("agy", "herdr", "agy"),
+        ("unknown", "herdr", "unknown"),
+        ("codex", "herdr-relay", "root slot relay"),
+    ] {
+        let mut record = manager.load("lane").unwrap();
+        record.harness = harness.to_owned();
+        record.adapter = adapter.to_owned();
+        record.launch_spec = None;
+        manager.save(&record).unwrap();
+        let error = manager
+            .authorize_raw_slash("lane", owner_console_ok())
+            .unwrap_err();
+        assert!(error.to_string().contains(wanted), "{harness}: {error}");
+        assert!(
+            error.to_string().contains("nothing was queued"),
+            "{harness}: {error}"
+        );
+    }
+    // The record's own gates ride the same preflight, so a multi-target
+    // send refuses a paused later target before an earlier copy is typed.
+    let mut record = manager.load("lane").unwrap();
+    record.adapter = "herdr".to_owned();
+    record.paused = true;
+    manager.save(&record).unwrap();
+    let error = manager
+        .authorize_raw_slash("lane", owner_console_ok())
+        .unwrap_err();
+    assert!(error.to_string().contains("paused"), "{error}");
+    record.paused = false;
+    record.lifecycle = "stopped".to_owned();
+    manager.save(&record).unwrap();
+    let error = manager
+        .authorize_raw_slash("lane", owner_console_ok())
+        .unwrap_err();
+    assert!(error.to_string().contains("stopped"), "{error}");
+    record.lifecycle = "running".to_owned();
+    record.pane_id = None;
+    manager.save(&record).unwrap();
+    let error = manager
+        .authorize_raw_slash("lane", owner_console_ok())
+        .unwrap_err();
+    assert!(error.to_string().contains("no confirmed pane"), "{error}");
+}
+
+#[test]
+fn a_raw_slash_id_is_never_urgent_and_a_failed_one_is_never_another_command() {
+    // #2838: naming a pending raw slash id on an ordinary urgent send
+    // must not press Escape to free its pane, and a queue-only `/clear`
+    // must not requeue a failed untyped `/compact` under that id.
+    let fixture = Fixture::new();
+    register(&fixture, "lane", 66);
+    let mut manager = fixture.manager();
+    manager.caller_ancestry = called_from(&[]);
+    manager
+        .queue_identified_raw_slash(
+            "lane",
+            "/compact",
+            None,
+            None,
+            Some("raw-1"),
+            &owner_console_ok,
+        )
+        .unwrap();
+    let queue = manager.queue("lane").unwrap();
+    let error = manager
+        .send_urgent(
+            "lane",
+            "an ordinary urgent prompt",
+            DrainOptions::default(),
+            Some("raw-1"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("never urgent"), "{error}");
+    assert!(queue.join("inbox.v2/raw-1.json").exists());
+    assert!(fixture.client.runs.lock().unwrap().is_empty());
+
+    fs::rename(
+        queue.join("inbox.v2/raw-1.json"),
+        queue.join("failed/raw-1.json"),
+    )
+    .unwrap();
+    let error = manager
+        .queue_identified_raw_slash(
+            "lane",
+            "/clear",
+            None,
+            None,
+            Some("raw-1"),
+            &owner_console_ok,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("different item"), "{error}");
+    assert!(queue.join("failed/raw-1.json").exists());
+    assert!(!queue.join("inbox.v2/raw-1.json").exists());
+}
+
+#[test]
+fn raw_slash_refuses_an_edge_token_two_records_answer_to() {
+    // #2838: a former token held twice makes the managed_by edge naming
+    // it ambiguous, whichever record lookup order would reach first.
+    let fixture = Fixture::new();
+    let lead = register(&fixture, "lead", 77);
+    register(&fixture, "child", 66);
+    register(&fixture, "other", 44);
+    register(&fixture, "target", 55);
+    let mut manager = fixture.manager();
+    manager
+        .manage("child", ManageAction::By("lead".to_owned()))
+        .unwrap();
+    let mut other = manager.load("other").unwrap();
+    other
+        .extra
+        .insert("former_tokens".to_owned(), json!([lead]));
+    manager.save(&other).unwrap();
+    manager.caller_ancestry = called_from(&[77]);
+    let error = manager
+        .authorize_raw_slash("target", owner_console_ok())
+        .unwrap_err();
+    assert!(error.to_string().contains("ambiguous"), "{error}");
+}
+
+#[test]
+fn a_relay_holder_pinned_by_two_generations_proves_nobody() {
+    // #2838: a worker and an agent with standing, distinct tokens,
+    // pinning one harness. The local check always refused that tie;
+    // the relay's holder lookup took whichever record came first, so
+    // the same process could authorize through the box.
+    let fixture = Fixture::new();
+    let lead = register(&fixture, "lead", 77);
+    let worker = register(&fixture, "worker", 77);
+    register(&fixture, "child", 66);
+    register(&fixture, "target", 55);
+    assert_ne!(lead, worker);
+    let mut manager = fixture.manager();
+    manager
+        .manage("child", ManageAction::By("lead".to_owned()))
+        .unwrap();
+    let ancestry = called_from(&[77]).unwrap().unwrap();
+    let error = manager.agent_for_holder_ancestry(&ancestry).unwrap_err();
+    assert!(error.contains("ambiguous"), "{error}");
+    // Ordinary ancestry attribution proves nobody either, and a proof
+    // captured before the second pin appeared refuses in the snapshot.
+    manager.caller_ancestry = called_from(&[77]);
+    assert!(manager.caller_edge().is_none());
+    let error = manager
+        .authorize_raw_slash_with_proved_caller(
+            "target",
+            Some(("lead".to_owned(), lead)),
+            owner_console_ok(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("ambiguous"), "{error}");
+
+    // One pin at the nearest harness still proves that agent.
+    let alone = Fixture::new();
+    register(&alone, "lead", 77);
+    register(&alone, "target", 55);
+    assert_eq!(
+        alone
+            .manager()
+            .agent_for_holder_ancestry(&ancestry)
+            .unwrap()
+            .map(|record| record.name),
+        Some("lead".to_owned())
+    );
+}
+
+#[test]
+fn a_relay_holder_proof_keeps_the_record_its_ancestry_matched() {
+    // #2838: capture took the matched name and read the record again,
+    // so a same-name replacement between the two reads lent the proof
+    // a token and identity that were never the holder's ancestor —
+    // and the re-assertion then confirmed the replacement.
+    let fixture = Fixture::new();
+    let lead = register(&fixture, "lead", 77);
+    register(&fixture, "target", 55);
+    let manager = fixture.manager();
+    let ancestry = called_from(&[77]).unwrap().unwrap();
+    let matched = manager
+        .agent_for_holder_ancestry(&ancestry)
+        .unwrap()
+        .expect("the holder's ancestor");
+    assert_eq!(matched.name, "lead");
+    assert_eq!(matched.token, lead);
+    assert_eq!(matched.identity, Some((77, 77)));
+
+    // The name is replaced by another generation, pinning a process
+    // that is no ancestor of the holder.
+    let path = agent_directory(&fixture, "lead").join("agent.json");
+    let mut document = record(&fixture, "lead");
+    document["token"] = json!("replacement-generation");
+    document["harness_identity"] = json!(Fake::harness(88));
+    agent::atomic_json(&path, &document).unwrap();
+
+    let now = manager.relay_sender_record("lead").unwrap();
+    assert_ne!(now, matched, "not vacuous: the name names another record");
+    assert_eq!(matched.token, lead);
+    assert_eq!(matched.identity, Some((77, 77)));
+    assert_eq!(
+        manager.agent_for_holder_ancestry(&ancestry).unwrap(),
+        None,
+        "the replacement was never the holder's ancestor"
+    );
+}
+
+#[test]
+fn raw_slash_refuses_a_registry_snapshot_with_an_unreadable_record() {
+    // #2838: dropped, a malformed record pinning the caller's harness
+    // (or answering to a resolved token) made an ambiguous registry
+    // read as a clean one. Listings may skip it; authorization may not.
+    let fixture = Fixture::new();
+    register(&fixture, "lead", 77);
+    register(&fixture, "child", 66);
+    register(&fixture, "target", 55);
+    let mut manager = fixture.manager();
+    manager
+        .manage("child", ManageAction::By("lead".to_owned()))
+        .unwrap();
+    manager.caller_ancestry = called_from(&[77]);
+    manager
+        .authorize_raw_slash("target", owner_console_err())
+        .unwrap();
+
+    register(&fixture, "broken", 77);
+    let path = agent_directory(&fixture, "broken").join("agent.json");
+    let mut document = record(&fixture, "broken");
+    document["token"] = json!(7);
+    agent::atomic_json(&path, &document).unwrap();
+    let error = manager
+        .authorize_raw_slash("target", owner_console_ok())
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("broken") && message.contains("cannot be read"),
+        "{message}"
+    );
+    assert!(message.contains("nothing was queued"), "{message}");
+
+    fs::write(&path, "{ not json").unwrap();
+    let error = manager
+        .authorize_raw_slash("target", owner_console_ok())
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot be read"), "{error}");
+}
+
+#[test]
+fn raw_slash_authorizes_after_the_delivery_lock_wait_not_before_it() {
+    // #2838: the send is visibly waiting for the target's lifecycle
+    // lock when the registry changes under it, so only an authorization
+    // inside that lock can see the change. Before, eligibility alone
+    // was rechecked there and the stale provenance queued against the
+    // new record.
+    for (case, queue_only, wanted) in [
+        ("revoked", true, "no live direct report"),
+        ("stopped", false, "stopped"),
+        ("replaced", true, "does not manage"),
+    ] {
+        let fixture = Fixture::new();
+        register(&fixture, "lead", 77);
+        register(&fixture, "child", 66);
+        register(&fixture, "lane", 55);
+        let mut manager = fixture.manager();
+        let managed = if case == "revoked" { "child" } else { "lane" };
+        manager
+            .manage(managed, ManageAction::By("lead".to_owned()))
+            .unwrap();
+        manager.caller_ancestry = called_from(&[77]);
+        // The preflight a caller runs first passes, every time.
+        manager
+            .authorize_raw_slash("lane", owner_console_err())
+            .unwrap();
+        let holder = manager.lock("lane").expect("first lock is free");
+        let outcome = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let mut manager = fixture.manager();
+                manager.caller_ancestry = called_from(&[77]);
+                let sent = if queue_only {
+                    manager.queue_identified_raw_slash(
+                        "lane",
+                        "/compact",
+                        None,
+                        None,
+                        Some("raw-lock"),
+                        &owner_console_err,
+                    )
+                } else {
+                    manager.send_identified_raw_slash(
+                        "lane",
+                        "/compact",
+                        DrainOptions::default(),
+                        Some("raw-lock"),
+                        None,
+                        &owner_console_err,
+                    )
+                };
+                sent.map(|_| ()).map_err(|error| error.to_string())
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while crate::lock_wait::contention(&registry(&fixture), "lane")["waiters"]
+                .as_array()
+                .map_or(0, Vec::len)
+                < 1
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                crate::lock_wait::contention(&registry(&fixture), "lane")["waiters"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+                1,
+                "{case}: the send must be waiting for the lock"
+            );
+            match case {
+                "revoked" => {
+                    let mut child = manager.load("child").unwrap();
+                    child.lifecycle = "stopped".to_owned();
+                    manager.save(&child).unwrap();
+                }
+                "stopped" => {
+                    let mut lane = manager.load("lane").unwrap();
+                    lane.lifecycle = "stopped".to_owned();
+                    manager.save(&lane).unwrap();
+                }
+                _ => {
+                    // A new generation under the name, managing nobody
+                    // and managed by nobody.
+                    let mut lane = manager.load("lane").unwrap();
+                    lane.token = "lane-replacement".to_owned();
+                    lane.set_edge(crate::subagents::control::MANAGED_BY, None);
+                    manager.save(&lane).unwrap();
+                }
+            }
+            drop(holder);
+            sender.join().unwrap()
+        });
+        let error = outcome.unwrap_err();
+        assert!(error.contains(wanted), "{case}: {error}");
+        assert!(
+            !manager
+                .queue("lane")
+                .unwrap()
+                .join("inbox.v2/raw-lock.json")
+                .exists(),
+            "{case}: nothing was queued"
+        );
+    }
+}

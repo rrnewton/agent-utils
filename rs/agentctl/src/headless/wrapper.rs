@@ -971,6 +971,38 @@ impl Wrapper {
         let mut items = Vec::new();
         for path in pending_in_queue_order(&self.directories)? {
             let loaded = queue::load_message(&path);
+            // #2838: a proved bare slash command needs an interactive
+            // pane. One found here (a record that changed mode, a copied
+            // queue) is filed, never handed to the harness to interpret
+            // with no idle gate or answer proof, and never held in front
+            // of the items behind it. Re-read under the delivery lock, as
+            // the quarantine below is written under it.
+            if loaded
+                .as_ref()
+                .is_ok_and(|document| document.contains_key("raw_slash"))
+            {
+                let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+                match queue::load_message(&path) {
+                    Ok(document) if document.contains_key("raw_slash") => {
+                        let identifier = queue::message_id_from_path(&path)?;
+                        if let Some((outcome, detail)) = crate::agent::file_headless_raw_slash(
+                            &self.queue_root,
+                            &self.directories,
+                            &path,
+                            &document,
+                        )? {
+                            self.emit(
+                                "error",
+                                Some(&identifier),
+                                json!({"class": outcome, "queue_id": identifier, "message": detail}),
+                            )?;
+                        }
+                        continue;
+                    }
+                    Err(_) if !path.exists() => continue,
+                    _ => {}
+                }
+            }
             // A text that can never be handed over (blank once the text rule is applied) is
             // filed as undeliverable, never held in front of the items behind it (#2804).
             let undeliverable = loaded.as_ref().ok().and_then(|document| {
@@ -2615,6 +2647,9 @@ impl Wrapper {
         let Ok(mut document) = queue::load_message(path) else {
             return Ok(());
         };
+        if document.contains_key("raw_slash") {
+            return Ok(()); // #2838: pending() files it; no approval consumed it
+        }
         document.insert("delivery_state".to_owned(), json!("processed"));
         document.insert("started_at".to_owned(), json!(unix_seconds()));
         document.insert("confirmed_at".to_owned(), json!(unix_seconds()));

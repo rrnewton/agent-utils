@@ -4977,6 +4977,48 @@ def _model_override_edition(harness: Harness, report: Report) -> None:
     )
 
 
+def _raw_slash_edition(harness: Harness, report: Report) -> None:
+    """Slash-shaped `send` text and `--raw-slash` (#2838).
+
+    Both editions deliver a plain slash line as attributed text under the
+    sender header. `--raw-slash` is an intended edition difference: the
+    Python edition refuses it by name with exit status 2 (`_rust_only`),
+    and the Rust edition refuses this differential's unproved caller --
+    no registered harness ancestor in the fixture registry, and standard
+    input is not a terminal, so neither ancestry nor the owner console
+    proves anyone -- queueing and typing nothing. The proved paths need
+    a registry ancestry fixture and are covered by the Rust unit tests.
+    """
+    case = harness.case("raw-slash")
+    if not _start(harness, report, case, "raw-slash/start"):
+        return
+    _pair(harness, report, case, "raw-slash/plain-slash",
+          ("send", "worker", "/compact", "--message-id", "plain-slash", *_COMMON))
+    typed = [_state(root).get("submitted") for root in (case.python_root, case.rust_root)]
+    lasts = [value[-1] if isinstance(value, list) and value and isinstance(value[-1], str) else ""
+             for value in typed]
+    report.require(
+        "raw-slash/plain-slash-attributed",
+        all(SENDER_HEADER.match(last) and last.endswith("\n/compact") for last in lasts)
+        and lasts[0].split("\n", 1)[0] == lasts[1].split("\n", 1)[0],
+        f"plain slash text was not delivered attributed alike: {lasts!r}")
+    rust = _rust_only(harness, report, case, "raw-slash/raw-slash",
+                      ("send", "worker", "/compact", "--raw-slash",
+                       "--message-id", "raw-slash-1", *_COMMON))
+    report.require(
+        "raw-slash/unproved-refused",
+        rust.returncode != 0
+        and "--raw-slash refused" in (rust.stdout + rust.stderr)
+        and "nothing was queued" in (rust.stdout + rust.stderr),
+        f"the Rust edition did not refuse an unproved --raw-slash: {rust!r}")
+    report.require(
+        "raw-slash/nothing-queued-or-typed",
+        all(not list((root / "registry/agents/worker/queue").rglob("raw-slash-1.json"))
+            and _state(root).get("submitted") == before
+            for root, before in zip((case.python_root, case.rust_root), typed, strict=True)),
+        "a refused --raw-slash queued or typed something")
+
+
 def _rename_alias(harness: Harness, report: Report) -> None:
     """`rename --keep-alias`: the old name keeps reaching the same agent (#1777)."""
     common = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry")
@@ -5041,6 +5083,7 @@ def _groups() -> list[tuple[str, object]]:
         ("identity", _identity_and_rename), ("rename-alias", _rename_alias), ("nested-records", nested_records),
         ("invalid-cli", _invalid_cli), ("watch", _watch_services),
         ("model-override", _model_override_edition),
+        ("raw-slash", _raw_slash_edition),
         ("restore", _restore_team), ("mcp", _mcp_stdio),
     ]
 

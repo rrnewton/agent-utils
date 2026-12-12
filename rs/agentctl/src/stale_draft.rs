@@ -448,6 +448,11 @@ fn typed_records(queue: &Path, now: SystemTime, lookback: Duration) -> Vec<Recor
         })
         .collect();
     records.extend(recent_cancelled_digests(queue, now, lookback));
+    // #2838: a raw slash command never vouches for a draft, whatever id
+    // it was queued under (a digest-shaped one bypasses the framing rule
+    // below): a command left in a composer is never Entered by a later
+    // drain, readiness pass or sweep.
+    records.retain(|(_, _, document)| !document.contains_key("raw_slash"));
     records.sort_by(|left, right| right.0.total_cmp(&left.0));
     records
 }
@@ -1911,5 +1916,37 @@ message number {index:02}"
             Draft::Placeholder(1635).describe(),
             "a pasted 1635 characters"
         );
+    }
+
+    #[test]
+    fn a_raw_slash_record_never_vouches_for_a_draft() {
+        // #2838: even under a digest-shaped id, which bypasses framing.
+        let directory = Scratch::new("raw-slash");
+        let queue = directory.0.as_path();
+        let now = SystemTime::now();
+        let at = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        record(
+            queue,
+            "failed",
+            "failed-digest-raw",
+            &json!({"id": "failed-digest-raw", "text": "/compact", "raw": true,
+                    "raw_slash": {"sender": "lead", "proof": "manager",
+                                  "sender_token": "tok"},
+                    "inflight_at": at, "typing_began": true}),
+        );
+        record(
+            queue,
+            "failed",
+            "failed-digest-plain",
+            &json!({"id": "failed-digest-plain", "text": "/clear", "inflight_at": at}),
+        );
+        for vouching in [Vouching::Recent, Vouching::Unproven] {
+            assert!(find(queue, &Draft::Text("/compact".into()), vouching, now).is_none());
+            // The same shape without the marker does vouch: not vacuous.
+            assert!(find(queue, &Draft::Text("/clear".into()), vouching, now).is_some());
+        }
     }
 }

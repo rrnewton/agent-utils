@@ -115,14 +115,31 @@ pub(crate) const PROOF_ASSIGNED: &str = "assigned";
 /// Deepest `managed_by` chain followed before a chain is treated as a cycle.
 const MAX_DEPTH: usize = 64;
 
-/// The relay-proof view of one sender record (#2935).
+/// The relay-proof view of one sender record (#2935), name and
+/// generation together, so a proof never has to look the name up again.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RelaySenderRecord {
+    /// The registered name.
+    pub name: String,
     /// The record token.
     pub token: String,
     /// The acting identity `(pid, start ticks)`, when pinned.
     pub identity: Option<(u64, u64)>,
     /// The record's slot, when launched in one.
     pub slot: Option<String>,
+}
+
+impl RelaySenderRecord {
+    fn of(record: &AgentRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            token: record.token.clone(),
+            identity: record
+                .acting_process()
+                .map(|identity| (identity.pid, identity.starttime_ticks)),
+            slot: record.slot.clone(),
+        }
+    }
 }
 
 /// One edge from an agent record to the agent that created or manages it.
@@ -1581,6 +1598,48 @@ impl From<crate::error::AdapterError> for EnsureError {
     }
 }
 
+/// The record a process ancestry proves, if it proves one.
+enum NearestPinned<'a> {
+    None,
+    One(&'a AgentRecord),
+    /// More than one record pins the nearest harness ancestor.
+    Ambiguous,
+}
+
+/// Of `records`, the one whose pinned acting process is the nearest
+/// ancestor in `ancestry` (same boot, pid and start ticks). Two records
+/// pinning that same nearest process — distinct generations included —
+/// prove nobody: lookup order must never choose between a worker and an
+/// agent with standing that happen to pin one harness. Local ancestry,
+/// the relay's pipe holders and `--raw-slash` all take this one check
+/// (#2838), so no path back to a proved caller is weaker than another.
+fn nearest_pinned<'a>(records: &'a [AgentRecord], ancestry: &Ancestry) -> NearestPinned<'a> {
+    let pins: Vec<(usize, &AgentRecord)> = records
+        .iter()
+        .filter_map(|record| {
+            record
+                .acting_process()
+                .and_then(|identity| ancestry.position(identity))
+                .map(|depth| (depth, record))
+        })
+        .collect();
+    match pins.iter().map(|(depth, _)| *depth).min() {
+        None => NearestPinned::None,
+        Some(nearest) => {
+            let mut at_nearest = pins
+                .iter()
+                .filter(|(depth, _)| *depth == nearest)
+                .map(|(_, record)| *record);
+            let record = at_nearest.next().expect("the minimum depth has a pin");
+            if at_nearest.next().is_some() {
+                NearestPinned::Ambiguous
+            } else {
+                NearestPinned::One(record)
+            }
+        }
+    }
+}
+
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Every record of the registry this build can read, by name.
     fn readable_records(&self) -> Result<Vec<AgentRecord>> {
@@ -1622,12 +1681,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     fn edge_for_ancestry(&self, ancestry: &Ancestry) -> Option<Edge> {
         let records = self.readable_records().ok()?;
-        let anchored: Vec<(&AgentRecord, &CustomProcessIdentity)> = records
-            .iter()
-            .filter_map(|record| record.acting_process().map(|identity| (record, identity)))
-            .collect();
-        let (index, _) = ancestry.nearest(anchored.iter().map(|(_, identity)| *identity))?;
-        let record = anchored[index].0;
+        // Ambiguous proves nobody here too, not whichever record lookup
+        // order reached first (#2838).
+        let NearestPinned::One(record) = nearest_pinned(&records, ancestry) else {
+            return None;
+        };
         Some(Edge {
             unknown: Default::default(),
             agent: record.name.clone(),
@@ -1637,22 +1695,59 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
-    /// The registered agent a relay proof-pipe holder acts for (#2935).
-    pub(crate) fn agent_for_holder_pid(&self, pid: u32) -> Option<String> {
-        let ancestry = Ancestry::of(u64::from(pid)).ok()?;
-        self.edge_for_ancestry(&ancestry).map(|edge| edge.agent)
+    /// The registered agent a relay proof-pipe holder acts for (#2935),
+    /// by the same nearest-pin check a local caller takes. The holder is
+    /// a process generation, not a bare pid: an ancestry whose first link
+    /// is not the generation the pipe scan saw (the holder exited and its
+    /// pid was reused between the two reads) proves nobody. An ambiguous
+    /// holder is an error, never a skip, so another holder cannot speak
+    /// past it (#2838). The record the ancestry matched is what returns,
+    /// never its name alone: looking the name up again could hand the
+    /// proof a same-name replacement's token and identity, a generation
+    /// that was never the holder's ancestor.
+    pub(crate) fn agent_for_holder(
+        &self,
+        pid: u32,
+        start_ticks: u64,
+    ) -> std::result::Result<Option<RelaySenderRecord>, String> {
+        let Some(ancestry) = Ancestry::of(u64::from(pid)).ok() else {
+            return Ok(None);
+        };
+        if ancestry
+            .links
+            .first()
+            .is_none_or(|link| link.pid != u64::from(pid) || link.starttime_ticks != start_ticks)
+        {
+            return Ok(None);
+        }
+        self.agent_for_holder_ancestry(&ancestry)
     }
 
-    /// The relay-proof view of one record.
+    /// [`Self::agent_for_holder`] over an ancestry already read.
+    pub(crate) fn agent_for_holder_ancestry(
+        &self,
+        ancestry: &Ancestry,
+    ) -> std::result::Result<Option<RelaySenderRecord>, String> {
+        let Some(records) = self.readable_records().ok() else {
+            return Ok(None);
+        };
+        match nearest_pinned(&records, ancestry) {
+            NearestPinned::None => Ok(None),
+            NearestPinned::One(record) => Ok(Some(RelaySenderRecord::of(record))),
+            NearestPinned::Ambiguous => Err(
+                "relay proof refused: more than one registered agent pins the nearest \
+                 harness ancestor of a proof-pipe holder, so the sender is ambiguous; \
+                 the send was not run"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// The relay-proof view of the record `name` names now: only the
+    /// re-assertion under the delivery lock reads a record by name, to
+    /// refuse when it is no longer the generation a proof captured.
     pub(crate) fn relay_sender_record(&self, name: &str) -> Option<RelaySenderRecord> {
-        let record = self.load(name).ok()?;
-        Some(RelaySenderRecord {
-            token: record.token.clone(),
-            identity: record
-                .acting_process()
-                .map(|identity| (identity.pid, identity.starttime_ticks)),
-            slot: record.slot.clone(),
-        })
+        Some(RelaySenderRecord::of(&self.load(name).ok()?))
     }
 
     /// Whether the designation or any agent's edge names `token`, so a revive must keep it.
@@ -1766,6 +1861,293 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                  of this registry is among its ancestors); relationship sends need a proved \
                  caller, as `agentctl manage` does",
             )
+        })
+    }
+
+    /// Authorize `send --raw-slash` to `target` (#2838
+    /// agentctl-model-failure-idle), fail closed, and return the
+    /// provenance the queue document records. `owner_console` is the
+    /// console's own owner-at-a-terminal proof, computed by the CLI and
+    /// consulted only when no registered caller can be proved at all.
+    ///
+    /// A registered caller is proved first, by the host relay's proof or
+    /// by the nearest pinned harness among this process's ancestors —
+    /// never the environment, never the text — and a proved caller that
+    /// is ambiguous, stale, stopped or without standing refuses here,
+    /// with no fallthrough to the owner: a lane must not borrow the
+    /// owner's terminal. Standing, in precedence order, is the
+    /// designated coordinator, a manager of the target at any depth, or
+    /// the coordinator tier (at least one live direct report — live is
+    /// the record's lifecycle, `running` or `starting`, not a process
+    /// liveness probe). Records and the designation come from one
+    /// snapshot, and a record or designation that cannot be read refuses
+    /// rather than reading as absent. This is an enqueue-time decision:
+    /// a queued command is not reauthorized when a drain types it.
+    ///
+    /// Record tokens are generation ids, not secrets: this check proves
+    /// which registered generation is calling, against a same-uid
+    /// registry whose writers are already trusted.
+    pub(crate) fn authorize_raw_slash(
+        &self,
+        target: &str,
+        owner_console: std::result::Result<(String, String), String>,
+    ) -> Result<crate::sender_header::RawSlashProvenance> {
+        let (target, records, designated) = self.raw_slash_snapshot(target)?;
+        let caller = if let Some(proof) = crate::relay::current_proof() {
+            // The relay proved the sender from its pipe holder; the
+            // snapshot match below revalidates name and current token,
+            // and the delivery lock re-asserts the proof itself.
+            Some((proof.sender, proof.sender_token))
+        } else if let Some(ancestry) = self.caller_ancestry() {
+            // The one nearest-pin check local and relay callers share;
+            // two records pinning that process refuse rather than guess.
+            match nearest_pinned(&records, &ancestry) {
+                NearestPinned::None => None,
+                NearestPinned::One(record) => Some((record.name.clone(), record.token.clone())),
+                NearestPinned::Ambiguous => {
+                    return Err(fail(
+                        "--raw-slash refused: more than one registered agent pins the \
+                         nearest harness ancestor of this process, so the caller is \
+                         ambiguous; nothing was queued",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        self.authorize_raw_slash_snapshot(
+            &target,
+            &records,
+            designated.as_ref(),
+            caller,
+            owner_console,
+        )
+    }
+
+    /// The provenance a send enqueues under, settled by a caller that
+    /// already holds `target`'s delivery lock (#2838): the whole
+    /// authorization — owner-console proof, registry snapshot, target
+    /// eligibility and standing — runs after the lock wait, so a target
+    /// replaced or stopped, or a standing revoked, while this send
+    /// waited is judged as it stands now and never queued under a
+    /// provenance proved before the wait. The target's own record cannot
+    /// then move under the enqueue (its lifecycle takes this lock); the
+    /// other records are a snapshot, not a registry-wide lock, so a
+    /// standing changed in the moments between this decision and the
+    /// enqueue is still the enqueue-time decision's residual.
+    pub(super) fn raw_slash_provenance(
+        &self,
+        target: &str,
+        raw: Option<RawSlash<'_>>,
+    ) -> Result<Option<crate::sender_header::RawSlashProvenance>> {
+        match raw {
+            None => Ok(None),
+            Some(RawSlash::Authorize(owner_console)) => {
+                Ok(Some(self.authorize_raw_slash(target, owner_console())?))
+            }
+            #[cfg(test)]
+            Some(RawSlash::Proven(provenance)) => Ok(Some(provenance.clone())),
+        }
+    }
+
+    /// [`Self::authorize_raw_slash`] with the proved caller given as a
+    /// `(name, token)` pair, so a test can present the stale or reused
+    /// token a relay captured before the record moved on.
+    #[cfg(test)]
+    pub(crate) fn authorize_raw_slash_with_proved_caller(
+        &self,
+        target: &str,
+        caller: Option<(String, String)>,
+        owner_console: std::result::Result<(String, String), String>,
+    ) -> Result<crate::sender_header::RawSlashProvenance> {
+        let (target, records, designated) = self.raw_slash_snapshot(target)?;
+        self.authorize_raw_slash_snapshot(
+            &target,
+            &records,
+            designated.as_ref(),
+            caller,
+            owner_console,
+        )
+    }
+
+    /// The one snapshot a raw-slash decision reads: the target's
+    /// canonical name (aliases resolved as every command resolves
+    /// them), every registered record, and the record the designation
+    /// names now. An unreadable record refuses — dropped, a malformed
+    /// record pinning the caller's harness or answering to a resolved
+    /// token would make an ambiguous registry read as a clean one — a
+    /// designation read error propagates, and a target the snapshot no
+    /// longer holds refuses.
+    fn raw_slash_snapshot(
+        &self,
+        target: &str,
+    ) -> Result<(String, Vec<AgentRecord>, Option<AgentRecord>)> {
+        let target = self.load(target)?.name;
+        let records = every_record_at(&self.registry).map_err(|error| {
+            fail(format!(
+                "--raw-slash refused: {error}, so the registry snapshot this decision \
+                 needs is incomplete; nothing was queued"
+            ))
+        })?;
+        let designation = designated_record_from(&self.registry, &records)?;
+        // Every token this decision may resolve — a same-registry
+        // `managed_by` edge (the target's chain and the caller's direct
+        // reports are read through them) and the designation — must be
+        // answered by at most one record, current or former (#2838).
+        // `resolve` would otherwise pick whichever record lookup order
+        // reached first. A duplicated token nothing names decides
+        // nothing and does not refuse; the caller's own token is checked
+        // the same way in the decision below.
+        let registry = self.registry_text();
+        let named = records
+            .iter()
+            .filter_map(|record| record.edge(MANAGED_BY))
+            .filter(|edge| Path::new(&edge.registry) == Path::new(&registry))
+            .map(|edge| edge.token)
+            .chain(
+                designation
+                    .as_ref()
+                    .map(|(designation, _)| designation.token.clone()),
+            );
+        for token in named {
+            if records
+                .iter()
+                .filter(|record| record.answers_to(&token))
+                .count()
+                > 1
+            {
+                return Err(fail(
+                    "--raw-slash refused: more than one registered agent answers to a \
+                     token a managed_by edge or the designation names, so standing is \
+                     ambiguous; nothing was queued",
+                ));
+            }
+        }
+        let designated = designation.and_then(|(_, record)| record);
+        // Eligibility is part of the preflight, so a multi-target send
+        // refuses an unprovable target before any copy is queued.
+        if let Some(record) = records.iter().find(|record| record.name == target) {
+            Self::raw_slash_record(record)?;
+        }
+        if !records.iter().any(|record| record.name == target) {
+            return Err(fail(format!(
+                "--raw-slash refused: agent {target:?} is not in the registry snapshot \
+                 this decision read; nothing was queued"
+            )));
+        }
+        Ok((target, records, designated))
+    }
+
+    /// The standing decision of [`Self::authorize_raw_slash`] over its
+    /// snapshot. `caller` is the proved registered caller as a `(name,
+    /// token)` pair, or `None` when no relay proof and no ancestry pin
+    /// named one — only then may the owner console speak.
+    fn authorize_raw_slash_snapshot(
+        &self,
+        target: &str,
+        records: &[AgentRecord],
+        designated: Option<&AgentRecord>,
+        caller: Option<(String, String)>,
+        owner_console: std::result::Result<(String, String), String>,
+    ) -> Result<crate::sender_header::RawSlashProvenance> {
+        let Some((name, token)) = caller else {
+            return match owner_console {
+                Ok((user, _tty)) => Ok(crate::sender_header::RawSlashProvenance {
+                    sender: user,
+                    proof: "owner-console".to_owned(),
+                    sender_token: None,
+                }),
+                Err(reason) => Err(fail(format!(
+                    "--raw-slash refused: it needs a proved coordinator (the designated \
+                     coordinator, a manager of the target, or an agent with a live direct \
+                     report, by process ancestry or the host relay) or the owner console, \
+                     and this process is neither ({reason}); nothing was queued"
+                ))),
+            };
+        };
+        // Revalidate against the snapshot, shared by the relay and
+        // ancestry callers alike: the name must still be registered
+        // with exactly this current token (a former token, or a name
+        // reused by a new generation, refuses), no other record may
+        // answer to the token, current or former, and the caller must
+        // be running or starting.
+        if records
+            .iter()
+            .filter(|record| record.answers_to(&token))
+            .count()
+            > 1
+        {
+            return Err(fail(format!(
+                "--raw-slash refused: more than one registered agent answers to the \
+                 proved caller {name:?}'s current token, so the caller is ambiguous; \
+                 nothing was queued"
+            )));
+        }
+        let Some(record) = records.iter().find(|record| record.name == name) else {
+            return Err(fail(format!(
+                "--raw-slash refused: the proved caller {name:?} is not in the registry \
+                 snapshot this decision read; nothing was queued"
+            )));
+        };
+        if record.token != token {
+            return Err(fail(format!(
+                "--raw-slash refused: the proved caller {name:?}'s token is not its \
+                 current token (a stale generation, or the name was reused); nothing \
+                 was queued"
+            )));
+        }
+        // The caller's pinned process must be this record's alone in the
+        // snapshot. Local ancestry already refused a tie at the nearest
+        // pin, but a relay proof was captured earlier: a second record
+        // pinning that harness since — a distinct generation included —
+        // makes the captured sender ambiguous now.
+        if let Some(identity) = record.acting_process() {
+            if records.iter().any(|other| {
+                other.name != name
+                    && other.acting_process().is_some_and(|other| {
+                        other.boot_id == identity.boot_id
+                            && other.pid == identity.pid
+                            && other.starttime_ticks == identity.starttime_ticks
+                    })
+            }) {
+                return Err(fail(format!(
+                    "--raw-slash refused: more than one registered agent pins the \
+                     proved caller {name:?}'s harness process, so the caller is \
+                     ambiguous; nothing was queued"
+                )));
+            }
+        }
+        if !matches!(record.lifecycle.as_str(), "running" | "starting") {
+            return Err(fail(format!(
+                "--raw-slash refused: the proved caller {name:?} is {}, not running or \
+                 starting; nothing was queued",
+                record.lifecycle
+            )));
+        }
+        let nodes = control_nodes(records);
+        let registry = PathBuf::from(self.registry_text());
+        // The designation resolves by token, former tokens included,
+        // so a revived coordinator keeps it; the caller's current
+        // token was validated above, and must be that record's.
+        let proof = if designated
+            .is_some_and(|designated| designated.name == name && designated.token == token)
+        {
+            "designated-coordinator"
+        } else if name != target && manager_chain(&nodes, &registry, target).contains(&name) {
+            "manager"
+        } else if !direct_children(&nodes, &registry, &name, true).is_empty() {
+            "coordinator-tier"
+        } else {
+            return Err(fail(format!(
+                "--raw-slash refused: the proved caller {name:?} is not the designated \
+                 coordinator, does not manage {target:?} at any depth, and has no live \
+                 direct report; nothing was queued"
+            )));
+        };
+        Ok(crate::sender_header::RawSlashProvenance {
+            sender: name,
+            proof: proof.to_owned(),
+            sender_token: Some(token),
         })
     }
 

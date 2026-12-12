@@ -2354,18 +2354,20 @@ def _validate_existing_binding(
         )
 
 
-#: Queue directories only the Rust edition understands: a second inbox whose prompts may expire,
-#: tombstones, and prompts set aside untyped.
+#: Queue directories only the Rust edition understands: a second inbox whose prompts may expire
+#: or be a proved bare slash command (#2838), tombstones, and prompts set aside untyped.
 QUEUE_LANES = ("inbox.v2", "cancel", "cancelled")
 
 
 def queue_lane_refusal(root: str) -> str | None:
     """Why this edition must not drain, deliver, or enqueue in ``root``, or None.
 
-    A queue with prompts in ``inbox.v2/``, a waiting tombstone in ``cancel/``, or an inbox prompt
-    that carries ``not_after`` holds prompts this edition would type without honouring their
-    expiry or tombstone. Prompts already set aside in ``cancelled/`` need nothing from this
-    edition, so they alone do not block it; ``_enqueue`` still refuses their identifiers.
+    A queue with prompts in ``inbox.v2/`` (where a proved
+    ``raw_slash`` command, #2838), a waiting tombstone in ``cancel/``, or an inbox prompt
+    that carries ``not_after`` or ``raw_slash`` holds prompts this edition would type
+    without honouring their expiry, tombstone or sender proof. Prompts already set aside
+    in ``cancelled/`` need nothing from this edition, so they alone do not block it;
+    ``_enqueue`` still refuses their identifiers.
     """
     for lane in ("inbox.v2", "cancel"):
         try:
@@ -2395,8 +2397,10 @@ def queue_lane_refusal(root: str) -> str | None:
                 document = json.load(handle)
         except (OSError, ValueError):
             continue
-        if isinstance(document, dict) and "not_after" in document:
-            return f"queue {root} holds {name}, which carries not_after"
+        if isinstance(document, dict):
+            for key in ("not_after", "raw_slash"):
+                if key in document:
+                    return f"queue {root} holds {name}, which carries {key}"
     return None
 
 
@@ -2404,7 +2408,8 @@ def _refuse_queue_lanes(root: str) -> None:
     reason = queue_lane_refusal(root)
     if reason is not None:
         raise AgentDeliveryError(
-            f"{reason}: prompts there may expire or be cancelled, which only the Rust edition of "
+            f"{reason}: prompts there may expire, be cancelled, or be a proved bare slash "
+            "command, which only the Rust edition of "
             "agentctl honours; drain and send with the Rust agentctl (for example DAGRUN_ENGINE=rust)"
         )
 
@@ -2875,6 +2880,16 @@ def _arrival_recheck(
     which program in it took the prompt, and only program-level evidence
     (the harness transcript) rescues a misroute filing.
     """
+    if "raw_slash" in document:
+        # #2838: only the Rust edition proved, typed and can judge a bare
+        # slash command. Its echo on screen is not arrival and absence is
+        # not non-arrival, so this edition never proves one either way --
+        # a typed or misrouted filing must not be reclassified delivered
+        # or requeued for a later Rust drain to type again.
+        return None, REACHED_UNPROVEN, (
+            "a raw_slash command is the Rust edition's to recheck; this "
+            "edition proves it neither delivered nor undelivered"
+        )
     if probable_misroute is None:
         probable_misroute = document.get("probable_misroute") is True
     typed = str(document.get("typed_as") or document.get("text") or "")
@@ -3181,6 +3196,14 @@ def requeue_failed_id(
     """
     failed_path = os.path.join(root, "failed", f"{message_id}.json")
     document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
+    if "raw_slash" in document:
+        # #2838, defence in depth beside arrival_recheck: stripping a typed
+        # filing's stamps here would hand a later Rust drain a command to
+        # type again, so this edition requeues no raw_slash at all.
+        raise AgentDeliveryError(
+            f"message {message_id} is a raw_slash command only the Rust edition "
+            "may recheck or requeue; its failed filing stands"
+        )
     for field in (
         "possibly_submitted", "delivery_error", "delivery_failed_at", "probable_misroute",
         "reached_target", "reached_pane", "reached_pane_evidence", "reached_other",
@@ -3198,7 +3221,9 @@ def requeue_failed_id(
     document["requeued_at"] = time.time()
     requeues = document.get("requeues")
     document["requeues"] = (int(requeues) if isinstance(requeues, int) else 0) + 1
-    lane = "inbox.v2" if ("not_after" in document or "supersede_key" in document) else "inbox"
+    lane = ("inbox.v2" if any(key in document
+                              for key in ("not_after", "supersede_key"))
+            else "inbox")
     destination = os.path.join(root, lane, f"{message_id}.json")
     os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
     _atomic_json(failed_path, document, max_artifact_bytes=max_artifact_bytes)
@@ -3218,6 +3243,8 @@ def reclassify_failed_delivered(
     if not os.path.isfile(failed_path):
         return False
     document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
+    if "raw_slash" in document:
+        return False  # #2838: an echo never reclassifies a bare slash command
     document["transcript_proof"] = proof
     document["verified_submission"] = True
     document["delivery_state"] = "queued"
@@ -4366,6 +4393,19 @@ def _answer_existing_id(
             f"it is retained under {root}/cancelled and nothing new was queued"
         )
     assert document is not None
+    if "raw_slash" in document:
+        # #2838: leave the filing exactly as the Rust edition wrote it --
+        # no recheck verdict is recorded over it here.
+        raise AgentPossiblySubmitted(
+            _bounded_error(
+                f"message {message_id} is a raw_slash command filed failed; only the "
+                "Rust edition may recheck or requeue it, so its filing stands and "
+                "nothing new was queued or typed",
+                max_artifact_bytes,
+            ),
+            message_id=message_id,
+            artifact=os.path.join(root, "failed", f"{message_id}.json"),
+        )
     try:
         info = resolve_target(client, target)
     except (AgentDeliveryError, HerdrUnavailable):

@@ -171,3 +171,27 @@ def test_dead_holder_replay_refuses(
     assert code == 3
     queue = Path(manager._queue("worker"))
     assert not (queue / "inbox" / "relay-4.json").exists()
+
+
+def test_raw_slash_refuses_before_the_slot_relay_can_drop_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # #2838: the relay frame names only known fields, so a --raw-slash that
+    # reached the shim would be silently dropped and the command relayed as
+    # ordinary text. This edition refuses it first, queueing nothing.
+    monkeypatch.setenv("WRKSLOTS_SANDBOX", "userns")
+    monkeypatch.delenv("WRKSLOTS_BOX", raising=False)
+    assert relay.box_kind() == "slot"
+    shimmed: list[str] = []
+
+    def shim(args: object, text: str) -> int:
+        shimmed.append(text)
+        return 0
+
+    monkeypatch.setattr(relay, "shim", shim)
+    registry = tmp_path / "registry"
+    assert cli_module.main(
+        ["--registry", str(registry), "send", "worker", "/compact", "--raw-slash"]
+    ) == 2
+    assert "--raw-slash is implemented only by the Rust edition" in capsys.readouterr().err
+    assert shimmed == [] and not registry.exists()

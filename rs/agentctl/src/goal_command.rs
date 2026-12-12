@@ -15,7 +15,8 @@
 //!
 //! A subcommand Muse cannot apply is answered on a row of its own too, such as `◆ completed goals
 //! cannot be resumed`. When a goal is already set, Muse and Codex first ask whether to replace it;
-//! see [`MuseReplacement`].
+//! see [`MuseReplacement`]. [`slash_answer`] reads the same answer rows for a raw slash command
+//! that is not goal-shaped (#2838).
 
 use crate::submission::compact;
 
@@ -72,23 +73,60 @@ fn set_confirmations(screen: &str, objective: &str) -> usize {
         .sum()
 }
 
-/// The answer rows on `screen`, oldest first, glyph and margin removed: rows that start with
-/// one of [`ANSWER_GLYPHS`] and a space and that mention a goal.
-fn answer_rows(screen: &str) -> Vec<String> {
+/// The harness's answer rows on `screen`, oldest first, glyph and margin
+/// removed: trimmed rows that start with one of [`ANSWER_GLYPHS`], a space and
+/// something more. The echoed command, the footer and its clock, a picker and
+/// a cleared composer are none of them.
+fn harness_answer_rows(screen: &str) -> Vec<String> {
     screen
         .lines()
         .filter_map(|line| {
-            let line = line.trim();
-            let rest = line.strip_prefix(ANSWER_GLYPHS)?;
+            let rest = line.trim().strip_prefix(ANSWER_GLYPHS)?;
             if !rest.starts_with(' ') {
                 return None;
             }
             let rest = rest.trim();
-            rest.to_lowercase()
-                .contains("goal")
-                .then(|| rest.to_owned())
+            (!rest.is_empty()).then(|| rest.to_owned())
         })
         .collect()
+}
+
+/// The answer rows on `screen` that mention a goal, oldest first.
+fn answer_rows(screen: &str) -> Vec<String> {
+    harness_answer_rows(screen)
+        .into_iter()
+        .filter(|row| row.to_lowercase().contains("goal"))
+        .collect()
+}
+
+/// The harness's answer to a slash command other than a goal-shaped one
+/// (#2838): the last answer row `after` shows beyond the rows `before`
+/// already showed, counted with multiplicity, so the same row printed once
+/// more is a new answer and one merely still on screen is not. `None` when
+/// no answer row is new, whatever else changed — the command echoed, the
+/// footer or its clock moving, a picker opening, or the composer clearing
+/// proves nothing was answered. A new row whose text is merely part of
+/// `command` itself (whitespace aside) is its wrapped echo landing behind
+/// a glyph, not an answer. An answer row proves only that the harness took
+/// the command: an error, an unknown-command row or an intermediate row
+/// counts, and none of them says the command succeeded or completed. An
+/// identical new row whose predecessor scrolled off counts as the old
+/// one, so that delivery files possibly-submitted, fail closed.
+#[must_use]
+pub fn slash_answer(before: &str, after: &str, command: &str) -> Option<String> {
+    let command = compact(command);
+    let mut old = harness_answer_rows(before);
+    let mut latest = None;
+    for row in harness_answer_rows(after) {
+        match old.iter().position(|seen| seen == &row) {
+            Some(at) => {
+                old.remove(at);
+            }
+            None if !command.contains(&compact(&row)) => latest = Some(row),
+            None => {}
+        }
+    }
+    latest
 }
 
 /// The latest answer to a `/goal` command that `screen` shows, if any.
@@ -590,6 +628,65 @@ mod tests {
         // The echoed command alone is no answer.
         let echoed = format!("{claude_before}❯ /goal {objective}\n");
         assert_eq!(taken(&claude_before, &echoed, objective), None);
+    }
+
+    #[test]
+    fn a_slash_answer_is_a_new_harness_row_counted_with_multiplicity() {
+        let before = muse("◆ Compacted\n  ⎿  earlier", "   10:00");
+        // A preexisting row, the echo, a moved clock and footer, a picker and
+        // a cleared composer: none of them is an answer (#2838).
+        let echoed = format!(
+            "{}\n❯ /compact\n  1. Yes\n  ⟩ 2. No\n  Enter to confirm · Esc to cancel\n",
+            muse("◆ Compacted\n  ⎿  earlier", "   10:01 compacting")
+        );
+        assert_eq!(slash_answer(&before, &echoed, "/compact"), None);
+        assert_eq!(slash_answer(&before, &before, "/compact"), None);
+        // Glyph alone, or a glyph with nothing after its space, is no row.
+        assert_eq!(
+            slash_answer(&before, &format!("{before}◆\n• \n◆x y\n"), "/compact"),
+            None
+        );
+        // A glyph row that is merely the command's wrapped echo (its whole
+        // text, or a suffix of its arguments) is no answer either.
+        for echo in ["◆ /rename a very long name\n", "◆ very long name\n"] {
+            assert_eq!(
+                slash_answer(
+                    &before,
+                    &format!("{before}{echo}"),
+                    "/rename a very long name"
+                ),
+                None,
+                "{echo}"
+            );
+        }
+        // An error or unknown-command row is still proof the harness took
+        // it, never that it succeeded.
+        let after = format!("{before}◆ Unknown command: /compactt\n");
+        assert_eq!(
+            slash_answer(&before, &after, "/compactt").as_deref(),
+            Some("Unknown command: /compactt")
+        );
+        // The same row once more is new, and the last new row in screen order wins.
+        let after = format!("{before}◆ Compacted\n");
+        assert_eq!(
+            slash_answer(&before, &after, "/compact").as_deref(),
+            Some("Compacted")
+        );
+        let after = format!("{before}• Context compacted\n  ⎿  12k tokens freed\n◆ Compacted\n");
+        assert_eq!(
+            slash_answer(&before, &after, "/compact").as_deref(),
+            Some("Compacted")
+        );
+        let after = format!("{before}• Context compacted\n");
+        assert_eq!(
+            slash_answer(&before, &after, "/compact").as_deref(),
+            Some("Context compacted")
+        );
+        // A row that scrolled away does not cancel a different new one.
+        assert_eq!(
+            slash_answer(&before, "◆ Fresh answer\n", "/compact").as_deref(),
+            Some("Fresh answer")
+        );
     }
 
     /// The question Muse 1.4.15 drew in a 120-column pane for an objective it already had,

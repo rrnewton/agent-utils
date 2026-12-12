@@ -433,3 +433,210 @@ fn a_question_that_names_another_objective_is_cancelled_never_left_open() {
         .unwrap();
     assert_eq!(keys(&fixture).len(), 3);
 }
+
+/// The provenance a raw slash test queues under (#2838): a proved manager generation.
+fn raw_provenance() -> RawSlashProvenance {
+    RawSlashProvenance {
+        sender: "coord".to_owned(),
+        proof: "manager".to_owned(),
+        sender_token: Some("tok".to_owned()),
+    }
+}
+
+fn queue_document(manager: &ManagedAgents<'_, Fake>, phase: &str, id: &str) -> Value {
+    agent::read_private_json(
+        &manager
+            .queue("worker")
+            .unwrap()
+            .join(phase)
+            .join(format!("{id}.json")),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_raw_codex_slash_is_typed_bare_once_and_proved_by_its_new_answer_row() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    *fixture.client.screen.lock().unwrap() =
+        Some("• Earlier answer\n› Ask Codex to do anything\n  GPT · /work\n".to_owned());
+    *fixture.client.screen_after_run.lock().unwrap() = Some(
+        "• Earlier answer\n› /compact\n• Context compacted\n› Ask Codex to do anything\n  \
+         GPT · /work\n"
+            .to_owned(),
+    );
+    let manager = fixture.manager();
+    let result = manager
+        .send_identified_raw_slash_with_runtime(
+            "worker",
+            "/compact",
+            quick(),
+            "raw-compact",
+            &Clock::default(),
+            &raw_provenance(),
+        )
+        .unwrap();
+    assert_eq!(result.delivered, ["raw-compact"]);
+    // Bare, exactly once: no sender header reaches the composer.
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["/compact"]);
+    assert_eq!(
+        queue_document(&manager, "processed", "raw-compact")["slash_answer"],
+        "Context compacted"
+    );
+}
+
+#[test]
+fn a_raw_slash_echoed_with_no_answer_is_possibly_submitted_and_never_typed_again() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    *fixture.client.screen.lock().unwrap() =
+        Some("› Ask Codex to do anything\n  GPT · /work\n".to_owned());
+    // The echo, a cleared composer and a moved footer clock: no new answer row.
+    *fixture.client.screen_after_run.lock().unwrap() =
+        Some("› /status\n› Ask Codex to do anything\n  GPT · /work   3s\n".to_owned());
+    let manager = fixture.manager();
+    let error = manager
+        .send_identified_raw_slash_with_runtime(
+            "worker",
+            "/status",
+            quick(),
+            "raw-status",
+            &Clock::default(),
+            &raw_provenance(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("no answer"), "{error}");
+    assert!(!matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["/status"]);
+    assert_eq!(
+        queue_document(&manager, "failed", "raw-status")["possibly_submitted"],
+        true
+    );
+    // Neither a later drain nor a same-id resend types the command a second time.
+    manager
+        .drain_with_runtime("worker", quick(), &Clock::default())
+        .unwrap();
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["/status"]);
+    let resent = manager.send_identified_raw_slash_with_runtime(
+        "worker",
+        "/status",
+        quick(),
+        "raw-status",
+        &Clock::default(),
+        &raw_provenance(),
+    );
+    assert!(resent.is_err(), "{resent:?}");
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["/status"]);
+}
+
+#[test]
+fn a_raw_goal_keeps_the_goal_proof_even_for_a_registered_objective() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    // The objective `agentctl goal` registered for another message, whose native
+    // path an unmarked send of this text would take with no goal proof.
+    let mut record = fixture.manager().load("worker").unwrap();
+    record
+        .goal_messages
+        .insert("m-1".to_owned(), "ship it".to_owned());
+    fixture.manager().save(&record).unwrap();
+    *fixture.client.screen.lock().unwrap() =
+        Some("› Ask Codex to do anything\n  GPT · /work\n".to_owned());
+    *fixture.client.screen_after_run.lock().unwrap() = Some(
+        "• Goal active Objective: ship it\n› Ask Codex to do anything\n  GPT · /work   \
+         Pursuing goal (3s)\n"
+            .to_owned(),
+    );
+    let manager = fixture.manager();
+    let result = manager
+        .send_identified_raw_slash_with_runtime(
+            "worker",
+            "/goal ship it",
+            quick(),
+            "raw-goal",
+            &Clock::default(),
+            &raw_provenance(),
+        )
+        .unwrap();
+    assert_eq!(result.delivered, ["raw-goal"]);
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["/goal ship it"]);
+    assert_eq!(
+        queue_document(&manager, "processed", "raw-goal")["goal_answer"],
+        "Goal active Objective: ship it"
+    );
+}
+
+#[test]
+fn a_raw_slash_for_a_working_pane_holds_pending_untyped() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    *fixture.client.screen.lock().unwrap() =
+        Some("› Ask Codex to do anything\n  GPT · /work\n".to_owned());
+    let manager = fixture.manager();
+    // Even a caller allowing delivery while working gets no typing: a raw slash
+    // command is idle-gated in the queue.
+    let outcome = manager.send_identified_raw_slash_with_runtime(
+        "worker",
+        "/compact",
+        DrainOptions {
+            deliver_while_working: true,
+            ..quick()
+        },
+        "raw-working",
+        &Clock::default(),
+        &raw_provenance(),
+    );
+    if let Ok(result) = &outcome {
+        assert!(result.delivered.is_empty(), "{outcome:?}");
+    }
+    assert!(fixture.client.runs.lock().unwrap().is_empty());
+    let pending = manager.pending_prompts("worker").unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].0, "raw-working");
+}
+
+#[test]
+fn a_raw_muse_slash_is_pasted_whole_and_proved_by_muses_answer_row() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    *fixture.client.status.lock().unwrap() = Some("done".to_owned());
+    let mut editor = MuseEditor::new("YOLO", false, None);
+    // Muse answers this command on a ◆ row of its own and prints no user turn.
+    editor.model_unavailable = true;
+    *fixture.client.muse_editor.lock().unwrap() = Some(editor);
+    let result = manager
+        .send_identified_raw_slash_with_runtime(
+            "worker",
+            "/model other-model",
+            quick(),
+            "raw-model",
+            &Clock::default(),
+            &raw_provenance(),
+        )
+        .unwrap();
+    assert_eq!(result.delivered, ["raw-model"]);
+    assert_eq!(
+        *fixture.client.literal_pastes.lock().unwrap(),
+        [(
+            "owned".to_owned(),
+            format!("{BRACKETED_PASTE_START}/model other-model{BRACKETED_PASTE_END}")
+        )]
+    );
+    assert_eq!(keys(&fixture), ["Enter"]);
+    assert_eq!(
+        queue_document(&manager, "processed", "raw-model")["slash_answer"],
+        "model selection is not available for this session"
+    );
+}

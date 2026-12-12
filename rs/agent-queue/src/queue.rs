@@ -558,6 +558,10 @@ pub fn enqueue_into_outcome(
                 let Ok(mut old) = load_message(&candidate) else {
                     continue;
                 };
+                // #2838: nor a raw slash command with any other typing stamp.
+                if raw_slash_typing_may_have_reached(&old) {
+                    continue;
+                }
                 let queued_at = old.get("queued_at").and_then(Value::as_f64);
                 old.insert(SUPERSEDED_BY.to_owned(), json!(identifier));
                 matches.push((queued_at, candidate, old));
@@ -1080,6 +1084,55 @@ pub fn recovered_reach(document: &Map<String, Value>) -> (ReachedTarget, String)
     }
 }
 
+/// The stamps [`typing_evidence`] reads, beside `typing_began` itself.
+pub const TYPING_EVIDENCE_KEYS: [&str; 8] = [
+    "paste_started_at",
+    "paste_written_at",
+    "key_sent_at",
+    "prompt_written_at",
+    "stranded_at",
+    "second_enter_at",
+    "typed_as",
+    "paste_label",
+];
+
+/// Whether `document` records that typing may already have begun: the
+/// reach record's `typing_began` and confirmed-write stamps, the paste
+/// stamps, a stranded paste, a second Enter, or the text or placeholder an
+/// earlier pass typed. One definition, so a drain, a recheck and recovery
+/// cannot disagree about a typed item (#2838).
+#[must_use]
+pub fn typing_evidence(document: &Map<String, Value>) -> bool {
+    document.get("typing_began") == Some(&Value::Bool(true))
+        || TYPING_EVIDENCE_KEYS
+            .iter()
+            .any(|key| document.contains_key(*key))
+}
+
+/// Whether typing may already have reached `document`: its
+/// [`typing_evidence`] stamps, or the `possibly_submitted` flag alone.
+/// A pending item can carry the flag with no stamp beside it — an
+/// earlier pass recorded the outcome and nothing else, or a hand edit
+/// did — and it is no more typeable, expirable as untyped, or requeueable
+/// for lacking the stamps (#2838). [`typing_evidence`] stays the stamps
+/// alone, for the filings that record what their own pass wrote.
+#[must_use]
+pub fn typing_may_have_reached(document: &Map<String, Value>) -> bool {
+    typing_evidence(document) || document.get("possibly_submitted") == Some(&Value::Bool(true))
+}
+
+/// Whether `document` is a `raw_slash` command typing may already have
+/// reached ([`typing_may_have_reached`], the flag alone included): the
+/// one guard every path that would set an item aside untyped — cancel,
+/// supersede, recovery, a rebind, the archive sweep — takes first,
+/// because `set_aside` deletes the flag and the stamps and would
+/// relabel a possibly-submitted command untyped (#2838). An ordinary
+/// prompt is not covered: its stranded filing keeps its own notice.
+#[must_use]
+pub fn raw_slash_typing_may_have_reached(document: &Map<String, Value>) -> bool {
+    document.contains_key("raw_slash") && typing_may_have_reached(document)
+}
+
 /// Quarantine every item left in `inflight/` as `possibly_submitted`, never replaying it, and
 /// return their identifiers. An item a tracking drainer provably never
 /// typed is returned to its pending lane instead ([`repend_never_typed`])
@@ -1095,7 +1148,13 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
             continue;
         }
         // A cancelled item is set aside, never quarantined or written back
-        // to a pending lane (#1775 (c)).
+        // to a pending lane (#1775 (c)) — except a `raw_slash` item typing
+        // may already have reached (#2838): `set_aside` deletes its typing
+        // stamps and would relabel a possibly-submitted command untyped,
+        // so it files failed below and its tombstone is consumed there. A
+        // copy already in `cancelled/` stays authoritative, as `set_aside`
+        // has it, rather than leaving the id in two phases.
+        let mut typed_raw_cancelled = false;
         if let Ok(document) = load_message(&path) {
             if let Some((reason, detail)) = set_aside_reason(
                 directories,
@@ -1104,16 +1163,22 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
                 (unix_seconds() * 1000.0) as u64,
             ) {
                 if reason == "cancelled" {
-                    let root = directories
-                        .inbox
-                        .parent()
-                        .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
-                    set_aside(&root, directories, &path, document, reason, &detail)?;
-                    continue;
+                    typed_raw_cancelled = raw_slash_typing_may_have_reached(&document)
+                        && path.file_name().is_some_and(|filename| {
+                            fs::symlink_metadata(directories.cancelled.join(filename)).is_err()
+                        });
+                    if !typed_raw_cancelled {
+                        let root = directories
+                            .inbox
+                            .parent()
+                            .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
+                        set_aside(&root, directories, &path, document, reason, &detail)?;
+                        continue;
+                    }
                 }
             }
         }
-        if repend_never_typed(directories, &path)? {
+        if !typed_raw_cancelled && repend_never_typed(directories, &path)? {
             continue;
         }
         let filename = path.file_name().expect("listed path has filename");
@@ -1134,7 +1199,7 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
                 ),
             );
             document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
-            if document.contains_key("paste_started_at") {
+            if typing_evidence(&document) {
                 document.insert("typing_began".to_owned(), Value::Bool(true));
             }
             for stamp in [
@@ -1157,6 +1222,9 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
             "possibly_submitted",
             "recovered an inflight prompt after process restart; refusing automatic resubmission",
         )?;
+        if typed_raw_cancelled && fs::remove_file(directories.cancel.join(filename)).is_ok() {
+            sync_directory(&directories.cancel)?;
+        }
         recovered.push(message_id_from_path(&path)?);
     }
     Ok(recovered)
@@ -1339,6 +1407,12 @@ pub fn cancel(root: &Path, message_id: &str, reason: &str) -> Result<CancelOutco
             let item = inbox.join(&filename);
             if fs::symlink_metadata(&item).is_ok() {
                 let document = load_message(&item)?;
+                // #2838: a raw slash command typing may have reached is
+                // never relabelled untyped; the tombstone stays and the
+                // next drain files it possibly-submitted.
+                if raw_slash_typing_may_have_reached(&document) {
+                    continue;
+                }
                 set_aside(root, &directories, &item, document, "cancelled", reason)?;
                 set_aside_pending = true;
             }
@@ -1587,13 +1661,51 @@ fn stranded_item(document: &Map<String, Value>, id: &str, outcome: &str) -> Stra
     }
 }
 
+/// File one archived item typing may already have reached in `failed/`
+/// as `possibly_submitted`, its flag and every typing stamp kept and
+/// the ordinary quarantine sidecar beside it (#2838): the one filing
+/// the archive sweep's pending and inflight halves share, never
+/// `set_aside`, which deletes the flag and the stamps.
+fn file_archived_possibly_submitted(
+    root: &Path,
+    directories: &QueueDirectories,
+    path: &Path,
+    mut document: Map<String, Value>,
+    error: &str,
+) -> Result<()> {
+    prepare_lane(root, &directories.failed)?;
+    let filename = path
+        .file_name()
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "queued message has no filename: {}",
+                path.display()
+            ))
+        })?
+        .to_owned();
+    document.insert("possibly_submitted".to_owned(), Value::Bool(true));
+    document.insert("delivery_state".to_owned(), json!("failed"));
+    document.insert("delivery_error".to_owned(), json!(error));
+    document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+    atomic_json(path, &Value::Object(document))?;
+    let failed_path = directories.failed.join(&filename);
+    transition(path, &failed_path)?;
+    // The item is filed either way; a sidecar that cannot be written
+    // must not keep it out of the sweep's raised report.
+    let _ = failed_metadata(&failed_path, "possibly_submitted", error);
+    remove_claim_lock(directories, &filename);
+    Ok(())
+}
+
 /// Set aside the undelivered items of a queue whose record is being
 /// archived, replaced or retired (#2028 v2: NO re-targeting). Pending
 /// items are cancelled `stranded-archived` (or `stranded-expired` past
-/// `not_after`); `inflight` items with no live claim owner follow, and
-/// one that may already have been typed (`paste_started_at` or
-/// `possibly_submitted`) is quarantined in `failed/` as
-/// `possibly_submitted`. Nothing is ever filed `processed` and nothing
+/// `not_after`), except a `raw_slash` command typing may already have
+/// reached ([`raw_slash_typing_may_have_reached`], expired or not),
+/// which is quarantined in `failed/` as `possibly_submitted` (#2838);
+/// `inflight` items with no live claim owner follow, and one typing
+/// may already have reached ([`typing_may_have_reached`]) is
+/// quarantined the same way. Nothing is ever filed `processed` and nothing
 /// is re-enqueued: the caller raises the returned items in one
 /// coalesced notice and a human re-sends. The queue's delivery lock is
 /// taken without waiting; when a drain holds it, items are left for
@@ -1635,6 +1747,24 @@ pub fn set_aside_archived_queue(root: &Path, now_ms: u64) -> ArchiveSetAsideRepo
         let Ok(document) = load_message(&path) else {
             continue;
         };
+        // #2838, before expiry: a slash command typing may have
+        // reached is never stranded-archived/-expired "not delivered".
+        if raw_slash_typing_may_have_reached(&document) {
+            let item = stranded_item(&document, &id, "possibly_submitted");
+            if file_archived_possibly_submitted(
+                root,
+                &directories,
+                &path,
+                document,
+                "archived while pending; typing may already have reached this raw slash \
+                 command, never replayed",
+            )
+            .is_ok()
+            {
+                report.items.push(item);
+            }
+            continue;
+        }
         let expired = document
             .get(NOT_AFTER)
             .filter(|value| !value.is_null())
@@ -1666,29 +1796,20 @@ pub fn set_aside_archived_queue(root: &Path, now_ms: u64) -> ArchiveSetAsideRepo
             if claim_owner_alive(&directories, &filename) {
                 continue;
             }
-            let Ok(mut document) = load_message(&path) else {
+            let Ok(document) = load_message(&path) else {
                 continue;
             };
-            let may_have_typed = document.get("paste_started_at").is_some()
-                || document.get("possibly_submitted").and_then(Value::as_bool) == Some(true)
-                || document.get("stranded_at").is_some()
-                || document.get("typed_as").is_some();
-            if may_have_typed {
+            if typing_may_have_reached(&document) {
                 let item = stranded_item(&document, &id, "possibly_submitted");
-                document.insert("possibly_submitted".to_owned(), Value::Bool(true));
-                document.insert("delivery_state".to_owned(), json!("failed"));
-                if atomic_json(&path, &Value::Object(document)).is_err() {
-                    continue;
-                }
-                let failed_path = directories.failed.join(&filename);
-                if transition(&path, &failed_path).is_ok() {
-                    let sidecar = PathBuf::from(format!("{}.error", failed_path.display()));
-                    let _ = fs::write(
-                        &sidecar,
-                        json!({"error": "archived while inflight; may have been typed, never replayed",
-                               "failed_at": unix_seconds()}).to_string(),
-                    );
-                    remove_claim_lock(&directories, &filename);
+                if file_archived_possibly_submitted(
+                    root,
+                    &directories,
+                    &path,
+                    document,
+                    "archived while inflight; may have been typed, never replayed",
+                )
+                .is_ok()
+                {
                     report.items.push(item);
                 }
             } else {
@@ -2657,5 +2778,150 @@ mod tests {
         assert!(back.get("paste_started_at").is_none(), "{back:?}");
         assert!(back.get("possibly_submitted").is_none(), "{back:?}");
         assert_eq!(recover_inflight(&directories).unwrap(), vec!["legacy"]);
+    }
+
+    #[test]
+    fn a_typed_raw_slash_cancellation_files_possibly_submitted_not_untyped() {
+        // #2838: `set_aside` deletes the typing stamps, so a cancelled
+        // bare slash command typing may have reached must not go through
+        // it, inflight or pending; an untyped one still sets aside.
+        let queue = TestQueue::new();
+        let directories = prepare(&queue.0).unwrap();
+        let raw = |id: &str, typed: bool| {
+            put(&queue.0, id, true).unwrap();
+            let path = directories.inbox.join(format!("{id}.json"));
+            let mut document = load_message(&path).unwrap();
+            document.insert("text".to_owned(), json!("/compact"));
+            document.insert(
+                "raw_slash".to_owned(),
+                json!({"sender": "lead", "proof": "manager", "sender_token": "g"}),
+            );
+            if typed {
+                document.insert("possibly_submitted".to_owned(), json!(true));
+                document.insert("paste_tracking".to_owned(), json!(true));
+                document.insert("inflight_from".to_owned(), json!("inbox"));
+                document.insert("paste_started_at".to_owned(), json!(123.0));
+            }
+            atomic_json(&path, &Value::Object(document)).unwrap();
+            path
+        };
+        let path = raw("typed", true);
+        transition(&path, &directories.inflight.join("typed.json")).unwrap();
+        assert_eq!(
+            cancel(&queue.0, "typed", "retract").unwrap(),
+            CancelOutcome::Inflight
+        );
+        raw("stranded", true);
+        // Pending and typed: cancel writes the tombstone and sets nothing aside.
+        assert_eq!(
+            cancel(&queue.0, "stranded", "retract").unwrap(),
+            CancelOutcome::Pending
+        );
+        assert_eq!(
+            message_state(&queue.0, "stranded").unwrap(),
+            Some(MessageState::Pending)
+        );
+        raw("untyped", false);
+        assert_eq!(
+            cancel(&queue.0, "untyped", "retract").unwrap(),
+            CancelOutcome::SetAside
+        );
+
+        assert_eq!(recover_inflight(&directories).unwrap(), vec!["typed"]);
+        assert_eq!(
+            message_state(&queue.0, "typed").unwrap(),
+            Some(MessageState::Failed)
+        );
+        let filed = load_message(&directories.failed.join("typed.json")).unwrap();
+        assert_eq!(filed["possibly_submitted"], json!(true), "{filed:?}");
+        assert_eq!(filed["typing_began"], json!(true), "{filed:?}");
+        assert!(filed.get("cancel_reason").is_none(), "{filed:?}");
+        let sidecar = read_json(&directories.failed.join("typed.json.error")).unwrap();
+        assert_eq!(sidecar["outcome"], "possibly_submitted");
+        assert!(!directories.cancel.join("typed.json").exists());
+        assert_eq!(
+            message_state(&queue.0, "untyped").unwrap(),
+            Some(MessageState::Cancelled)
+        );
+    }
+
+    #[test]
+    fn archive_quarantines_a_typed_raw_slash_and_every_inflight_typing_stamp() {
+        // #2838: the archive sweep set a pending slash command typing
+        // may have reached aside stranded-archived/-expired, deleting
+        // its flag and stamps and raising it "not delivered"; inflight
+        // it read only part of the stamps. Both take the shared
+        // predicate and filing now, stamps kept.
+        let queue = TestQueue::new();
+        let root = &queue.0;
+        let directories = prepare(root).unwrap();
+        let put_document = |id: &str, extra: Value| {
+            put(root, id, true).unwrap();
+            let path = directories.inbox.join(format!("{id}.json"));
+            let mut document = load_message(&path).unwrap();
+            document.extend(extra.as_object().unwrap().clone());
+            atomic_json(&path, &Value::Object(document)).unwrap();
+            path
+        };
+        let raw = json!({"sender": "lead", "proof": "manager", "sender_token": "g"});
+        // Pending: flag-only and expired, stamped, and an untyped control.
+        put_document(
+            "raw-flag",
+            json!({"text": "/compact", "raw_slash": raw,
+                   "possibly_submitted": true, NOT_AFTER: 1}),
+        );
+        put_document(
+            "raw-stamped",
+            json!({"text": "/compact", "raw_slash": raw, "paste_started_at": 123.0}),
+        );
+        put_document("raw-untyped", json!({"text": "/compact", "raw_slash": raw}));
+        // Inflight: every typing mark the old partial list missed, alone.
+        let missed = [
+            ("inflight-typing-began", "typing_began", json!(true)),
+            ("inflight-paste-written", "paste_written_at", json!(1.0)),
+            ("inflight-key-sent", "key_sent_at", json!(1.0)),
+            ("inflight-prompt-written", "prompt_written_at", json!(1.0)),
+            ("inflight-second-enter", "second_enter_at", json!(1.0)),
+            ("inflight-paste-label", "paste_label", json!("[Pasted]")),
+        ];
+        for (id, key, value) in &missed {
+            let path = put_document(id, json!({*key: value}));
+            transition(&path, &directories.inflight.join(format!("{id}.json"))).unwrap();
+        }
+
+        let report = set_aside_archived_queue(root, 1_700_000_000_000);
+        let outcome = |id: &str| {
+            report
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap_or_else(|| panic!("{id} not raised: {report:?}"))
+                .outcome
+                .as_str()
+        };
+        let mut quarantined = vec![
+            ("raw-flag", "possibly_submitted", json!(true)),
+            ("raw-stamped", "paste_started_at", json!(123.0)),
+        ];
+        quarantined.extend(missed.iter().cloned());
+        for (id, key, value) in quarantined {
+            assert_eq!(outcome(id), "possibly_submitted", "{id}");
+            assert_eq!(
+                message_state(root, id).unwrap(),
+                Some(MessageState::Failed),
+                "{id}"
+            );
+            let filed = load_message(&directories.failed.join(format!("{id}.json"))).unwrap();
+            assert_eq!(filed[key], value, "{id}: {filed:?}");
+            assert_eq!(filed["possibly_submitted"], json!(true), "{id}: {filed:?}");
+            assert!(filed.get("cancel_reason").is_none(), "{id}: {filed:?}");
+            let sidecar = read_json(&directories.failed.join(format!("{id}.json.error"))).unwrap();
+            assert_eq!(sidecar["outcome"], "possibly_submitted", "{id}: {sidecar}");
+        }
+        assert_eq!(outcome("raw-untyped"), "stranded-archived");
+        assert_eq!(
+            message_state(root, "raw-untyped").unwrap(),
+            Some(MessageState::Cancelled)
+        );
     }
 }

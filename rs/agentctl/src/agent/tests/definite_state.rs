@@ -832,6 +832,7 @@ fn enqueue_records_the_recipient_and_sender_and_the_receipt_names_the_deadline()
         recipient_agent: Some("reviewer".to_owned()),
         recipient_token: Some("raw-token-value".to_owned()),
         sender_agent: Some("coordinator".to_owned()),
+        raw_slash: None,
     };
     let enqueued = enqueue_internal(
         directory.path(),

@@ -180,7 +180,11 @@ pub fn delivered_prompts(queue: &Path, now: f64, lookback: Duration) -> Vec<Deli
             let Ok(Value::Object(document)) = crate::agent::read_private_json(&path) else {
                 continue;
             };
-            if document.get("probable_misroute") == Some(&Value::Bool(true)) {
+            if document.get("probable_misroute") == Some(&Value::Bool(true))
+                || document.contains_key("raw_slash")
+            {
+                // #2838: a raw slash command is never a draft a recovery
+                // may submit, as in `stale_draft`.
                 continue;
             }
             let stranded = pending || stranded_marked(&document);

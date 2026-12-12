@@ -1,10 +1,10 @@
 ---
 title: 'agentctl-model-failure-idle: a model-failure turn end reads as working, and bare slash commands need a proven sender'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-12-06T02:10:00.000000000+00:00
-updated_at: 2026-12-06T02:10:00.000000000+00:00
+updated_at: 2026-12-12T05:46:59.000000000+00:00
 ---
 
 # Description
@@ -71,3 +71,64 @@ screen read refuses; the Rust journal holds the capture at `exiting` before
 its own interrupted revive), and the flag's consent is the items at exit.
 
 P1d delivered in this change (the issue stays open for P2). A probed interactive Claude Code, Codex or Muse status or list row reports the stamp-cached transcript tail's latest model — Muse's last per-run `run.model.configured`, Claude Code's last non-sidechain, non-synthetic assistant model, Codex's last turn-context model — as both `resolved_model` and `effective_model`, in the row only: no record write, and `model_source` still names the declared model's source (`override`/`profile`/`none`), so no field changes meaning. The stored fields are the fallback when the transcript cannot be read, its bounded tail names no model, the probe timed out or was skipped, and for cloud, headless, agy and unknown agents. Launch-time first-model capture is unchanged. A recorded model override is in status `effective_args` (launch values redacted without `--show-argv`) and in the relaunch vector in both editions — the Python revive replay dropped it before — and the relaunch candidate clears the stale resolved model before capture; the Rust child-first restart does the same. A failed Muse run's turn error carries the HTTP status correlated by run id from its task status record's external-attempt facet (the synthetic incident fixture's exact shape), else a status its reason names, plus the terminal's `failure_retryable` as the transient flag; the watcher names the status on a truncated window. Residuals: a tail with no model record (a very long turn, or a switch the harness has not yet recorded for a run) reports the stored fields, and a resumed transcript's head can recapture the opening model into that stored fallback at launch, which a probed row's latest model then wins over whenever the tail names one.
+
+P2 delivered in this change, closing the issue (P1a+P1b landed earlier as the
+headerless-idle status and restart commits; P1c and P1d are noted above).
+Stamping always opens with the sender header in both editions: slash-shaped
+text, `--file` trailing newline included, is attributed ordinary text, so a
+cloud `/goal` send is no longer interpreted either. The Rust edition's
+`send --raw-slash` delivers one trimmed, control-free slash line bare only
+for a positively proved sender — the designated coordinator, a manager of
+the target at any depth, or an agent with at least one live direct report,
+proved by process ancestry or the host relay against one registry snapshot
+(ambiguous, stale, reused-token and stopped callers refuse), or the owner
+console, consulted only when no registered caller can be proved, so a proved
+worker never falls through to the owner. The environment and the text prove
+nobody. Every target is authorized before any copy is queued; provenance
+(sender, proof, a proved agent's generation token) rides additively as
+`raw_slash` in `inbox.v2/`, and a malformed or possibly-typed raw-slash
+document is filed, never typed. Delivery is idle-gated, proved by a new
+harness answer row counted with multiplicity (`/goal` with an argument keeps
+the goal flow, replacement picker included; the drain's `--working-timeout`
+bounds the other commands), and a command that proves nothing is filed
+possibly-submitted and never retyped, withdrawn, countermanded or
+transcript-reclassified. Internal `goal`, `compact`, restart `/exit`, owner
+raw chat and console `/model` flows are unchanged. Python mirrors the
+always-stamp rule but refuses `--raw-slash` by name (exit 2, before relay,
+migration or queueing, so a relay frame can never drop the flag silently) and
+refuses to drain `inbox.v2/` or a `raw_slash` document: it has no
+owner-console proof, no slash answer-row proof and no `inbox.v2` drain, and a
+second, weaker proof would be worse than the refusal. No new record fields.
+Residuals: the answer-row proof is glyph-shaped, so an unrelated new harness
+answer row printed during the wait can prove a command that did nothing (a
+false positive, never a retype); a command that legitimately prints no
+answer row, or opens a picker, ends possibly-submitted rather than delivered;
+an older Rust drainer that knows `inbox.v2/` preserves and ignores the
+additive `raw_slash` key (queue documents are maps) and types the command
+under its old semantics without the answer proof, while older Python never
+types `inbox.v2/` at all; record tokens are generation ids, not secrets, so
+the proof identifies a registered generation against a same-uid registry
+whose writers are already trusted; and agy, unknown-harness, headless, cloud
+and root-slot-relay targets are refused before queueing, since no answer-row
+proof exists there. Cold review then closed the paths that were
+weaker than that account: local ancestry, the relay's proof-pipe holders
+and the raw-slash snapshot take the one nearest-pin ambiguity check (two
+distinct generations pinning one harness prove nobody, holders naming two
+generations refuse, and a second pin appearing after relay capture refuses
+in the snapshot); the snapshot refuses an unreadable record instead of
+dropping it; each copy is authorized inside its target's delivery lock,
+owner-console proof included, so a target replaced or stopped or a standing
+revoked during the lock wait is judged as it stands; and a pending command
+flagged `possibly_submitted` with no typing stamp beside it is filed, never
+typed or expired as untyped. Further residuals: live is the record's
+lifecycle (`running` or `starting`), not a process liveness probe, so a
+record whose harness died unnoticed still counts as a direct report;
+authorization is at enqueue only — a queued command is not reauthorized when
+a drain types it, and beside the target, whose lifecycle the delivery lock
+holds, the other records are a snapshot rather than a registry-wide lock;
+the relay's `/proc` reads (pipe holders, ancestry, cgroup) are not one atomic
+snapshot, so generation checks and the re-assertion under the delivery lock
+bound the exit-and-reuse race rather than removing it; and the owner
+console's terminal proof is the real gate while its recorded name is only
+attribution — `$USER` when clean, else the uid — which a shell at that
+terminal can set as it likes.

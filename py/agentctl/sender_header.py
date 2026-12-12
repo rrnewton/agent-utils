@@ -16,10 +16,12 @@ sender may be a display name, #707 chat-prompt-anatomy); ROUTE and each VALUE ho
 their own: the compiled chat bridge opens each request prompt with
 ``[from SENDER via PROVIDER CHANNEL · sent: TIME · reply: ...]``.
 
-The header is mandatory: no option suppresses it. The chat bridge's request prompts never pass
-through ``agentctl send`` and carry the bridge's own header instead. A one-line harness
-slash command (see :func:`is_slash_command`) is a command for the harness rather than a message to
-the agent, and a header would stop the harness reading it as one, so it is sent as written.
+The header is mandatory here: no text shape suppresses it, so a message starting with ``/``
+is delivered as attributed text, leading spaces and a trailing newline from ``--file``
+included (#2838). Only the compiled edition's ``send --raw-slash``, for a positively proven
+sender, delivers one slash line bare, and it never passes through :func:`stamp`; the chat
+bridge's request prompts and the internal goal and restart flows do not pass
+through it either.
 
 The header attributes messages between cooperating agents of one user; it is not authentication.
 ``AGENTCTL_AGENT`` in particular is taken on trust.
@@ -63,33 +65,15 @@ def render(sender: Sender, route: str) -> str:
     return f"[from {sender.label} via {route}]"
 
 
-_COMMAND_NAME_TAIL = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:-")
-
-
-def is_slash_command(text: str) -> bool:
-    """Whether ``text`` is a harness slash command, which is sent without a header.
-
-    One line holding, after any spaces or tabs, ``/``, an ASCII letter, then ASCII letters,
-    digits, ``_``, ``:`` or ``-``, and then nothing or a space and arguments. A path such as
-    ``/tmp/build.log`` or a second line makes it a message, which gets the header.
-    """
-    line = text.lstrip(" \t")
-    if "\n" in line or "\r" in line or not line.startswith("/"):
-        return False
-    name = line[1:].split(" ", 1)[0]
-    return (bool(name) and name[0].isascii() and name[0].isalpha()
-            and all(character in _COMMAND_NAME_TAIL for character in name))
-
-
 def stamp(text: str, sender: Sender, route: str) -> str:
-    """``text`` opened with the header; a slash command is returned as is.
+    """``text`` opened with the header, whatever its shape (#2838).
 
-    The header is always added, even when ``text`` already opens with one: a forwarded message
-    keeps the header it came with below the forwarder's own, and a header written by hand into a
-    body can never stand first.
+    Slash-shaped text is attributed text like any other: a bare harness command runs only
+    through the compiled edition's proved ``send --raw-slash``, never by inference from the
+    text. The header is also added when ``text`` already opens with one: a forwarded
+    message keeps the header it came with below the forwarder's own, and a header written
+    by hand into a body can never stand first.
     """
-    if is_slash_command(text):
-        return text
     return f"{render(sender, route)}\n{text}"
 
 

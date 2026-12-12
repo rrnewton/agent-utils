@@ -86,6 +86,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | none (skipped) |
 | Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | none (skipped) |
 | Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude and Muse) |
+| Proved raw slash (`send --raw-slash`, #2838) | supported | supported | supported | none | none |
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
 | Boxed launch (`--slot`, userns) | none | none | supported | none | n/a |
@@ -159,7 +160,8 @@ the exact text is kept with queue message ID]`, and the record keeps the
 exact original in `raw_text` (else `text`).
 
 - **Every interactive path** (Claude Code, Codex, Muse, Unknown TUI, the
-  native `agent prompt` path for slash commands): `agentctl send` stores
+  native `agent prompt` path included; a proved `--raw-slash` line is
+  control-free by validation, #2838): `agentctl send` stores
   the shown text at enqueue (`enqueued_item`/`store_shown` in
   `rs/agentctl/src/agent.rs`), and every drain types `typed_text`, which
   shows anything another writer left raw. `deliver_one` and the
@@ -444,7 +446,9 @@ without it count as `now` when their priority is `urgent`.
 
 - `turn-boundary`, the default for `agentctl send`. The item waits until
   the agent is idle. Idle items go to the harness as one combined input,
-  owner items first. A slash command or turnover item always goes alone.
+  owner items first. A raw item whose text starts with `/` (owner raw or
+  console input; an attributed `send` starts with its header) or a turnover
+  item always goes alone.
 - `now`, from `send --urgent` to a headless agent, or the chat bridge's
   `--deliver-while-working`. This applies to every bridged owner message
   when the bridge runs with that option. The item is written into the
@@ -1102,7 +1106,8 @@ An owner's chat message marked raw is typed exactly as written — no
 sender header, no reply instructions — so a slash command runs as
 terminal input (#1136 raw-message-bridge; `rs/agentctl/src/chat_runtime/raw.rs`).
 Every prompt `agentctl send` delivers otherwise opens with a mandatory
-sender header (#609 sender-header-mandatory;
+sender header (#609 sender-header-mandatory), slash-shaped text included,
+except a proved `--raw-slash` command (next row;
 `rs/agentctl/src/sender_header.rs`).
 
 - **Claude Code, Codex, Muse**: supported — typed through the harness's
@@ -1111,6 +1116,38 @@ sender header (#609 sender-header-mandatory;
   evidence limits as its receipts apply.
 - **Headless (Claude Code)**: supported — a raw item is queued verbatim
   under the one shared definition (#1223).
+
+### Proved raw slash (`send --raw-slash`, #2838)
+
+One trimmed, control-free slash line delivered bare, with no sender
+header, only for a positively proved sender
+(#2838 agentctl-model-failure-idle): the designated coordinator, a
+manager of the target at any depth, or an agent with at least one live
+direct report, proved by process ancestry or the host relay, or the
+owner console (`validate_raw_slash` in `rs/agentctl/src/sender_header.rs`,
+`authorize_raw_slash` in `rs/agentctl/src/subagents/control.rs`). The
+environment and the text never prove anyone, and a proved agent without
+that standing is refused rather than falling through to the owner. Live is
+the record's lifecycle (`running` or `starting`), an ambiguous pin or relay
+holder and an unreadable record refuse, and each copy is authorized inside
+its delivery lock at enqueue only — a drain does not reauthorize it.
+Provenance rides additively as `raw_slash` on the `inbox.v2/` queue
+document (`rs/agentctl/src/agent.rs`). Without the flag, slash-shaped
+text is attributed ordinary text in both editions. Internal goal,
+`compact`, restart `/exit`, owner raw chat and console `/model` flows
+are unchanged.
+
+- **Claude Code, Codex, Muse**: supported, interactive panes only —
+  always idle-gated and proved by a new harness answer row, never an
+  echo (`submit_raw_slash` in `rs/agentctl/src/subagents.rs`,
+  `slash_answer` in `rs/agentctl/src/goal_command.rs`); a `/goal` with
+  an argument keeps the goal flow below. A command that proves nothing
+  is filed possibly-submitted and never typed again. A target behind a
+  root slot relay is refused before anything is queued, as is agy.
+- **Unknown TUI**: none — no answer row is known, so the target is
+  refused before anything is queued.
+- **Headless**: none — refused before anything is queued; agentcloud
+  likewise (see [agentcloud](#agentcloud)).
 
 ### Goal commands
 
@@ -1469,6 +1506,12 @@ differential lockstep for the interactive core, but it is not identical:
   `raw_text`. A queue shared with a Rust drain gets shown text from Rust
   senders, which a Python drain types as it is. See the
   control-characters row.
+- A proved bare slash command (`send --raw-slash`, #2838) is Rust-only:
+  this edition always stamps slash-shaped text as attributed text,
+  refuses the flag by name with exit 2 before relaying, migrating or
+  queueing anything, and refuses to drain `inbox.v2/` or a `raw_slash`
+  document (`py/agentctl/cli.py`, `queue_lane_refusal` in
+  `py/agentctl/agent.py`). See the proved-raw-slash row.
 - Relationship addressing (#1904: `send --to-manager`, `send
   --to-children`, and the `skip-level` sender-header field, all computed
   from `managed_by` in `rs/agentctl/src/subagents/control.rs`) is Rust-only,
@@ -1504,7 +1547,9 @@ It supports send, status, read, wait, stop, attach, pause, resume, and
 final-output; it has no composer, no turn to interrupt, no takeover, and
 the watcher skips it. Plain and live `set-model` refuse it, because
 recording and restart do not patch the cloud session model (#2988
-agentctl-live-model-change). It is deliberately not a matrix column — its
+agentctl-live-model-change). `send --raw-slash` refuses it before
+anything is queued (#2838); slash-shaped `send` text, `/goal` included,
+arrives attributed under the sender header and is not interpreted. It is deliberately not a matrix column — its
 support is defined by that list, not by the screen-driven rows — but any
 change to it still updates this section under the same rule.
 

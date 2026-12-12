@@ -938,7 +938,8 @@ the watcher names the status.
 
 Every prompt `agentctl send` delivers opens with one line naming who sent it
 and how, whatever the path (queued, typed at once, headless, agentcloud, or
-`--urgent` where the edition offers it), and so does every prompt
+`--urgent` where the edition offers it) — the one exception is a proved
+`--raw-slash` command, below — and so does every prompt
 `herdr-agent send` delivers:
 
 ```text
@@ -963,22 +964,68 @@ answered by name. HOST is the host name up to its first dot. The header
 attributes messages between cooperating agents of one user; it is not
 authentication, and `$AGENTCTL_AGENT` in particular is taken on trust.
 
-The header is mandatory: no option suppresses it, and it is added even when the
-text already opens with one, so a header written into a body never stands
-first. Two kinds of input go without: the chat bridge's owner messages, which
-carry their own opening and never pass through `agentctl send`, and a one-line
-harness slash command (after any spaces or tabs, `/`, an ASCII letter, then
-letters, digits, `_`, `:` or `-`, then nothing or a space and arguments, such
-as `/compact` or `/goal finish the review`), which is a command for the
-harness rather than a message and would stop working behind a header. A path
-such as `/tmp/build.log` or a second line makes the text a message. Other tools
-that hand agents messages open them with the same `[from SENDER via ROUTE]`
-grammar and a ROUTE of their own.
+The header is mandatory: no text shape suppresses it, and it is added even
+when the text already opens with one, so a header written into a body never
+stands first (#2838 agentctl-model-failure-idle). A message starting with `/`
+— `/compact`, `/goal finish the review`, a path such as `/tmp/build.log`, in
+the arguments or in a `--file` with its trailing newline — is delivered as
+attributed ordinary text under the header, and the harness does not run it as
+a command. The chat bridge's owner messages carry their own opening and never
+pass through `agentctl send`. Other tools that hand agents messages open them
+with the same `[from SENDER via ROUTE]` grammar and a ROUTE of their own.
 
 Only `send` stamps prompts. A `start` brief, `agentctl goal`, and the notices
 agentctl itself sends (watch-agents, restore) are not stamped; the notices open
-with their own `[agentctl ...]` label. Prompts queued by an earlier version are
-typed as they were queued.
+with their own `[agentctl ...]` label. Internal raw flows are unchanged:
+`agentctl goal`, `compact`, restart's `/exit`, an owner's marked-raw chat
+message, and the console's local `/model` never pass through stamping.
+Prompts queued by an earlier version are typed as they were queued.
+
+### A proved bare slash command: `send --raw-slash` (Rust edition)
+
+```sh
+agentctl send reviewer '/compact' --raw-slash
+```
+
+`--raw-slash` delivers one harness slash command bare, with no sender header,
+only for a positively proved sender. The text must trim to a single slash
+line — `/`, an ASCII letter, then letters, digits, `_`, `:` or `-`, then
+nothing or a space and arguments, with no control character — so a `--file`
+trailing newline is fine and anything else is refused with nothing queued.
+The sender must be the designated coordinator, a manager of the target at
+any depth, or an agent with at least one live direct report (the coordinator
+tier; live is the record's lifecycle, `running` or `starting`, not a process
+liveness probe), proved by process ancestry or the host relay, or the owner
+at a console terminal. The environment and the text never prove anyone, and
+a proved agent without that standing is refused rather than falling through
+to the owner. Two records pinning one harness, relay holders naming two
+sender generations, and a registry record that cannot be read all refuse
+rather than guess. Every target is authorized before any copy is queued and
+again inside its own delivery lock, after any lock wait, so a target stopped
+or a standing revoked meanwhile refuses that copy and a replaced target is
+judged as the generation now registered; authorization
+is at enqueue only, and a queued command is not reauthorized when a drain
+types it. `--to-manager` and `--to-children` resolve as usual but carry no header fields, and `--ttl`,
+`--supersede-key`, `--message-id`, `--queue-only` and `--deadline` still
+apply. The provenance (sender, proof, and a proved agent's generation token)
+is recorded additively as `raw_slash` on the queue document, in `inbox.v2/`.
+
+Only an interactive Muse, Claude Code or Codex pane takes one: headless,
+agentcloud, agy, unknown-harness and root-slot-relay targets are refused
+before anything is queued. Delivery is always idle-gated (`--urgent` and
+`--deliver-while-working` conflict with it on `send`) and proved by the
+harness's answer row, not by an echo of the command — delivered means the
+harness took it, never that it succeeded or completed; a `/goal` with an
+argument keeps the goal flow, replacement picker included. The delivering
+drain's `--working-timeout` (default 30 seconds) bounds the typing and
+answer wait, except that goal flow's fixed wait, so raise it for a slow
+command. A command that proves nothing is filed possibly-submitted and
+never typed again.
+
+The Python edition refuses `--raw-slash` by name (exit 2, before relaying,
+migrating or queueing anything), and refuses to drain a queue holding
+`inbox.v2/` prompts or a `raw_slash` document, which only the Rust edition
+that proved the sender types.
 
 Agents message each other with `agentctl send`, never by typing into a pane
 with `herdr pane send-text` or `herdr pane run`: a raw line reaches its reader
@@ -2947,7 +2994,8 @@ while it is working by default: its adapter verifies a working composer and uses
 paste plus Enter, so the active turn can receive the instruction. The existing
 empty-composer and at-most-once checks still apply. A blocking question is not a
 working composer, even when Herdr's status has not caught up with the screen.
-Slash commands still wait for idle or done.
+A bare slash command (a proved `--raw-slash`, above) is always idle-gated;
+slash-shaped text under a sender header is an ordinary follow-up.
 
 A message that must never block its sender on a busy agent — a coordinator's
 notice, a restore's catch-up — goes with `send --queue-only`: the prompt is
@@ -3035,8 +3083,9 @@ shows and the editor no longer holds it. A prompt Muse never takes within the
 submission deadline is taken back out of the editor with `ctrl+e`, `ctrl+u` and
 `backspace` and stays pending. A draft in the editor, an approval form or panel
 in its place, or an adopted pane without its `Auto-review` footer keeps the
-prompt pending with nothing typed, and slash commands, which Muse runs at once
-even mid-turn, wait for idle. A steer reaches the model at its next step; Muse
+prompt pending with nothing typed, and a bare slash command (a proved
+`--raw-slash`), which Muse runs at once even mid-turn, waits for idle;
+slash-shaped text under a sender header steers like any other prompt. A steer reaches the model at its next step; Muse
 may move a long-running foreground command to the background to take it. Only
 agents agentctl manages (started or adopted) take Muse follow-ups; a raw pane
 target, as `herdr-agent` uses, has no verified Muse editor path and still waits
@@ -3206,7 +3255,7 @@ superseded prompts to the same `cancelled/`, created on first use):
 
 | Directory | Meaning |
 | --- | --- |
-| `inbox.v2/` | Pending prompts that may expire; drained together with `inbox/`, oldest first |
+| `inbox.v2/` | Pending prompts that may expire, and proved `--raw-slash` commands; drained together with `inbox/`, oldest first |
 | `cancel/` | Tombstones: `cancel/ID.json` asks every drain not to type prompt `ID` |
 | `cancelled/` | Prompts set aside untyped, with `cancel_reason` `cancelled`, `expired` or `superseded` |
 
@@ -3332,9 +3381,12 @@ the decision in words, and the `receipt` command follows the prompt.
 agentctl binaries older than these directories never read `inbox.v2/` and
 never honour tombstones: until every drainer of a queue (a pinned chat bridge or
 watcher included) is current, a `pending` cancel of an `inbox/` prompt may still
-be typed by an older drainer, and `inbox.v2/` prompts wait for a current one. The Python edition refuses to drain, send, or queue
+be typed by an older drainer, and `inbox.v2/` prompts wait for a current one.
+A Rust drainer that knows `inbox.v2/` but does not know `--raw-slash` preserves
+and ignores the additive `raw_slash` key and types the command under its old
+semantics, without the answer-row proof, so keep drainers current. The Python edition refuses to drain, send, or queue
 into a queue with prompts in `inbox.v2/`, a waiting tombstone in `cancel/`, or
-an `inbox/` prompt that carries `not_after`, and says to use the Rust edition;
+an `inbox/` prompt that carries `not_after` or `raw_slash`, and says to use the Rust edition;
 prompts already in `cancelled/` do not block it, and their identifiers are
 never queued again. `agentctl capabilities`
 lists the directories a binary understands under `queue.lanes`.
@@ -3378,9 +3430,10 @@ counts as idle, both when the launch waits for readiness and before input. It
 types prompts through the same screen-verified submission it uses for native
 Claude and Codex panes, and, as for a native Codex, delivers an ordinary
 follow-up to a working Codex with Enter, which steers the running turn.
-Herdr's `agent start` and `agent prompt` do not apply to such a pane. Slash
-commands, and therefore goals, are refused; `goal` refuses a relayed Codex
-before it queues anything. A workspace trust dialog
+Herdr's `agent start` and `agent prompt` do not apply to such a pane. Bare
+slash commands, and therefore goals, are refused (`send --raw-slash` before
+anything is queued); `goal` refuses a relayed Codex before it queues
+anything. Slash-shaped text under a sender header is ordinary text. A workspace trust dialog
 stops the launch for human attention. The pane closes when the harness exits.
 Slot problems are refused before any registry record or tab is created.
 
@@ -3529,7 +3582,7 @@ Every later command uses agentcloud's durable interface rather than keystrokes:
 | Command | Agentcloud behavior |
 | --- | --- |
 | `status`, `list` | One `agentcloudctl list` call per invocation, which does not attach to or wake a session. `agent_status` is `working` while a run is open, the listing's non-idle `activity` otherwise (for example `waiting` while the first prompt waits for a provisioned node), and `idle` when neither applies; `cloud` carries the listing's run, node, and status fields; `terminal` reports whether the tab and pinned `agentterm` process remain. A session missing from the lagged listing reports `unknown` with a `probe_error`. |
-| `send` | `agentcloudctl send --end-of-turn`, with a 120-second bound, so input waits for the current turn instead of steering it. A leading `/goal` is sent without `--end-of-turn`. When the caller itself runs inside a different agentcloud session (`--from-session`, default `$AGENTCLOUD_SESSION_ID`), `agentcloudctl` refuses that send because it would speak as the human, so `agentctl` uses the attributed `agentcloudctl send-message` from the caller's session instead. The message arrives as an ordinary input and a `/goal` is not interpreted. An explicit human send (`--from-session ''`) from inside a different agentcloud session is refused before any call, because `agentcloudctl` deliberately rejects human input there and `agentctl` passes each child the session context it was given rather than removing it; the error prints the human command to run from a terminal outside any agentcloud session. The worker may try to reply to the sending session; its final text is still available through `read --output last`. `--message-id` becomes the idempotency key; without it `agentctl` generates one. Every failure, including a timeout after the service may already have accepted the input, prints that key and a shell-quoted retry command that repeats the same registry, endpoint, sender, verb, and key. The service deduplicates a key only for the same sender and verb, so follow that command exactly; its `--from-session ''` selects human attribution, which is refused when the command runs inside a different agentcloud session than the recipient's, so run a human retry from a terminal outside any agentcloud session. An input counts as delivered (for the chat bridge's receipt, for example) only with evidence that agentcloud journaled it: a send that exited 0, whose printed seq is recorded in the agent's `cloud-inputs/<key>.json`, or, after a send whose outcome is unknown, the session's history (`agentcloudctl history --type user_input --last 200`) showing an input under that key. Without either it counts as never sent, so it is sent again under the same key. Delivery timeouts and `drain` do not apply. |
+| `send` | `agentcloudctl send --end-of-turn`, with a 120-second bound, so input waits for the current turn instead of steering it. The sender header leads, so slash-shaped text such as `/goal` is ordinary text and is not interpreted, and `--raw-slash` refuses an agentcloud target before anything is queued. When the caller itself runs inside a different agentcloud session (`--from-session`, default `$AGENTCLOUD_SESSION_ID`), `agentcloudctl` refuses that send because it would speak as the human, so `agentctl` uses the attributed `agentcloudctl send-message` from the caller's session instead. The message arrives as an ordinary input and a `/goal` is not interpreted. An explicit human send (`--from-session ''`) from inside a different agentcloud session is refused before any call, because `agentcloudctl` deliberately rejects human input there and `agentctl` passes each child the session context it was given rather than removing it; the error prints the human command to run from a terminal outside any agentcloud session. The worker may try to reply to the sending session; its final text is still available through `read --output last`. `--message-id` becomes the idempotency key; without it `agentctl` generates one. Every failure, including a timeout after the service may already have accepted the input, prints that key and a shell-quoted retry command that repeats the same registry, endpoint, sender, verb, and key. The service deduplicates a key only for the same sender and verb, so follow that command exactly; its `--from-session ''` selects human attribution, which is refused when the command runs inside a different agentcloud session than the recipient's, so run a human retry from a terminal outside any agentcloud session. An input counts as delivered (for the chat bridge's receipt, for example) only with evidence that agentcloud journaled it: a send that exited 0, whose printed seq is recorded in the agent's `cloud-inputs/<key>.json`, or, after a send whose outcome is unknown, the session's history (`agentcloudctl history --type user_input --last 200`) showing an input under that key. Without either it counts as never sent, so it is sent again under the same key. Delivery timeouts and `drain` do not apply. |
 | `wait` | `agentcloudctl wait --until settle`. Success means the current or last run completed. A failed run, an interrupted run, and a timeout each exit 75 with a message naming which one happened. |
 | `read` | `--output last` prints the last settled run's final reply from `agentcloudctl output`. `tail` and `all` read the `agentterm` tab. |
 | `attach`, `pause`, `resume` | Focus the recorded tab; pause refuses automation input until resume. |
@@ -3554,8 +3607,9 @@ keeps the session ID so that `stop` can halt it. The error prints the exact
 manual viewer command, `AGENTTERM --ws-url ENDPOINT -s SESSION_ID` with the
 recorded executable and endpoint, as does `attach` when the tab is gone. Every
 printed `agentctl` recovery command names the registry it applies to. `goal`, `drain`, `bind-session`, and `adopt`
-are refused for agentcloud agents; a goal travels as
-`agentctl send NAME '/goal OBJECTIVE'`.
+are refused for agentcloud agents, and so is `send --raw-slash`;
+`agentctl send NAME '/goal OBJECTIVE'` delivers that text attributed,
+under the sender header, so no native goal is set.
 
 ### Attach your own session
 

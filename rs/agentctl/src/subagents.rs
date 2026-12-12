@@ -35,6 +35,7 @@ use crate::client::{
     ProcessLiveness, ReexecutedCommand,
 };
 use crate::error::{AdapterError, AdapterErrorKind};
+use crate::sender_header::RawSlashProvenance;
 use crate::submission::{GuardedInput, GuardedPrompt, Submission};
 
 mod cloud;
@@ -605,6 +606,25 @@ where
 /// Result of a managed-agent operation, including durable delivery outcomes.
 pub type Result<T> = std::result::Result<T, AgentError>;
 
+/// The owner-console proof, as a callback rather than a value (#2838):
+/// a raw-slash send computes it inside the target's delivery lock, with
+/// the authorization that may consult it, never before a lock wait of
+/// any length. The CLI passes the console's own authentication.
+pub(crate) type OwnerConsole<'a> = &'a dyn Fn() -> std::result::Result<(String, String), String>;
+
+/// How a send that may carry a raw slash command gets its provenance.
+/// Production has the one shape — authorize, after the delivery lock —
+/// so no caller can hand a send a provenance proved earlier, against a
+/// target or a standing the lock wait then changed.
+#[derive(Clone, Copy)]
+enum RawSlash<'a> {
+    Authorize(OwnerConsole<'a>),
+    /// Delivery-mechanics tests, whose pane fixtures have no registry
+    /// standing to prove; the authorization tests take `Authorize`.
+    #[cfg(test)]
+    Proven(&'a RawSlashProvenance),
+}
+
 /// What [`ManagedAgents::send_once_with_runtime`] does once its send failed with `error`: take the
 /// prompt `message_id` back out of the inbox of `queue`, waiting at most
 /// [`SEND_ONCE_WITHDRAW_GRACE`] for the delivery lock, whatever cancelled the send. A drain moves a
@@ -714,6 +734,29 @@ fn readable_records_at(registry: &Path) -> Result<Vec<AgentRecord>> {
         .iter()
         .filter_map(|name| read_record_at(registry, name).ok())
         .collect())
+}
+
+/// Every record of `registry`, by name, refusing when any registered
+/// name's record cannot be read: an authorization snapshot must not drop
+/// a malformed record that might pin the caller's harness or answer to a
+/// token the decision resolves (#2838). A record that vanishes between
+/// the name list and its read refuses the same way. Listings keep
+/// [`readable_records_at`], where one corrupt record must not hide the
+/// fleet.
+fn every_record_at(registry: &Path) -> Result<Vec<AgentRecord>> {
+    if !registry.exists() {
+        return Ok(Vec::new());
+    }
+    registered_names_at(registry)?
+        .iter()
+        .map(|name| {
+            read_record_at(registry, name).map_err(|error| {
+                fail(format!(
+                    "registered agent {name:?}'s record cannot be read: {error}"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// A rename journal id: 32 lowercase hexadecimal digits.
@@ -4919,6 +4962,12 @@ const READBACK: Duration = Duration::from_secs(5);
 const GOAL_ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest wait for a goal question to change after a key: a selection, a close, an editor.
 const GOAL_SETTLE: Duration = Duration::from_secs(2);
+/// A raw slash command as far as its typing: typed, with when the attempt began and the
+/// screen read just before it, or refused with nothing typed.
+enum TypedRawCommand {
+    Typed { started: Duration, before: String },
+    NotStaged(Submission),
+}
 /// How long a withdrawn Muse paste is watched for drawing late before the editor counts as empty.
 const MUSE_LATE_PASTE: Duration = Duration::from_millis(500);
 /// What a Muse editor holds before a delivery types into it.
@@ -5860,7 +5909,14 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         let mut note_confirmed = false;
         let mut skipped: Option<String> = None;
         let mut lock = None;
-        if !countermand_enabled() {
+        // A raw slash command is never countermanded (#2838): the Esc and note below are
+        // input of their own, typed into a pane a command may already have acted in — an
+        // Esc can answer whatever question that command opened. Every caller that can
+        // reach this for a raw slash (the submit's identity check, the read-back, the
+        // located-prompt look, a goal key) gets the probable misroute alone, which the
+        // drain quarantines without a retry; nothing is typed into any pane.
+        let raw_slash = runtime.raw_slash().is_some();
+        if raw_slash || !countermand_enabled() {
             let logged = self.append_log(
                 "misroutes.jsonl",
                 &json!({
@@ -5870,9 +5926,14 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                     "intended_terminal": self.record.terminal_id,
                     "observed_pane": wrong_pane, "interrupted": false, "note_sent": false,
                     "note_confirmed": false,
-                    "skipped": format!(
-                        "automatic countermand is off ({COUNTERMAND_ENV}=1 enables it); nothing typed"
-                    ),
+                    "skipped": if raw_slash {
+                        "a raw slash command is never countermanded; nothing typed".to_owned()
+                    } else {
+                        format!(
+                            "automatic countermand is off ({COUNTERMAND_ENV}=1 enables it); \
+                             nothing typed"
+                        )
+                    },
                     "message_id": self.inflight_message_id(text),
                 }),
             );
@@ -6024,6 +6085,178 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         Ok(crate::harness_tui::plain(&screen))
     }
 
+    /// Type one raw slash command `text` into an idle pane, as both raw flows do: the screen
+    /// read first (the baseline its answer is proved against; a read that fails types
+    /// nothing), a strict Codex Replace-goal picker already open refused before anything is
+    /// staged, then Muse through its guarded editor (an exact paste, then Enter, with the
+    /// ordinary submission receipt set aside — the answer row is the proof) and Claude Code
+    /// and Codex through the guarded native prompt. `resend` names the command in the picker
+    /// refusal.
+    fn type_raw_command(
+        &self,
+        pane_id: &str,
+        text: &str,
+        resend: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> crate::error::Result<TypedRawCommand> {
+        if runtime.cancelled() {
+            return Ok(TypedRawCommand::NotStaged(Submission::NotStaged(
+                "delivery was cancelled before typing".to_owned(),
+            )));
+        }
+        let started = runtime.monotonic();
+        let before = self
+            .goal_screen(pane_id, runtime)
+            .map_err(|error| AdapterError::not_staged(format!("{error}; nothing was typed")))?;
+        // A picker already open is never typed over (#1939 D1): in a
+        // real picker the Enter that submits a command would confirm
+        // Replace for the other goal. Refuse before anything is staged.
+        if crate::goal_command::CodexReplacement::read(&before).is_some() {
+            return Ok(TypedRawCommand::NotStaged(Submission::NotStaged(format!(
+                "a Codex Replace-goal picker is already open; nothing was typed; answer it \
+                     with `agentctl answer` or in the pane, then resend {resend}"
+            ))));
+        }
+        let text = text.trim();
+        if self.uses_muse_composer() {
+            self.run_with_runtime(pane_id, text, runtime)?;
+            *self
+                .custom_submission
+                .lock()
+                .expect("custom submission lock poisoned") = None;
+        } else {
+            let guarded = self.guarded(runtime)?;
+            note_typing_started(runtime)?;
+            guarded.native_prompt(pane_id, text)?;
+        }
+        Ok(TypedRawCommand::Typed { started, before })
+    }
+
+    /// Submit a queue message whose valid marker says it is a raw slash command (#2838), or
+    /// refuse it before typing where no answer-row proof exists: a relay pane takes no slash
+    /// command at all, an unknown harness is driven by generic rules that know no answer
+    /// glyph, and so is any harness other than Muse, Claude Code and Codex, whose answer
+    /// rows [`crate::goal_command`] reads. A `/goal` with an argument keeps the goal flow,
+    /// replacement picker included, even when its objective is one `agentctl goal`
+    /// registered: that registration names another message, and its native path would leave
+    /// this command with no goal proof. Every other command, `/goal` alone included, is
+    /// proved by its answer row.
+    fn submit_raw_slash(
+        &self,
+        pane_id: &str,
+        text: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> crate::error::Result<Submission> {
+        if self.record.is_headless() || self.record.is_cloud() {
+            return Ok(Submission::NotStaged(
+                "a raw slash command needs an interactive pane, not a headless or cloud \
+                 agent; nothing was typed"
+                    .to_owned(),
+            ));
+        }
+        if self.record.adapter == "herdr-relay" {
+            return Ok(Submission::NotStaged(
+                "slash commands cannot be delivered to a harness behind a root slot relay; \
+                 nothing was typed"
+                    .to_owned(),
+            ));
+        }
+        if self.generic_pane(pane_id) || crate::unknown_harness::is_unknown(&self.record.harness) {
+            return Ok(Submission::NotStaged(format!(
+                "a raw slash command needs a known interactive harness whose answer row \
+                 proves it was taken, and pane {pane_id} is driven by the generic \
+                 unknown-harness rules; nothing was typed"
+            )));
+        }
+        if !matches!(self.record.harness.as_str(), "muse" | "claude" | "codex") {
+            return Ok(Submission::NotStaged(format!(
+                "a raw slash command needs a known interactive harness whose answer row \
+                 proves it was taken (Muse, Claude Code or Codex), not {}; nothing was typed",
+                self.record.harness
+            )));
+        }
+        match crate::goal_command::argument(text) {
+            Some(argument) => self.submit_goal_command(pane_id, text, argument, runtime),
+            None => self.submit_slash_command(pane_id, text, runtime),
+        }
+    }
+
+    /// Type a raw slash command other than a `/goal` with an argument and prove it by a new
+    /// answer row alone ([`crate::goal_command::slash_answer`]): an echo of the command, a
+    /// footer change, a picker opening or the composer clearing prove nothing. A question or
+    /// picker the command opens is never answered here — no confirming key, and no Esc
+    /// either, since either would decide a question this delivery cannot read — so it stands
+    /// open and the timeout error says so where the strict goal question is the one shown.
+    /// Any error after typing leaves the outcome unknown to the queue, which files the
+    /// command possibly submitted and never types it again.
+    fn submit_slash_command(
+        &self,
+        pane_id: &str,
+        text: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> crate::error::Result<Submission> {
+        use crate::submission::SubmissionReceipt;
+        let (started, before) =
+            match self.type_raw_command(pane_id, text, "the command", runtime)? {
+                TypedRawCommand::Typed { started, before } => (started, before),
+                TypedRawCommand::NotStaged(submission) => return Ok(submission),
+            };
+        // The drain's working timeout bounds the answer, not the goal flow's fixed wait: a
+        // `/compact` can work far longer than a goal answer takes, and the sender raises
+        // `--working-timeout` for one (30s by default) instead of agentctl guessing a bound
+        // per command. A runtime no drain supplied one for gets the goal wait.
+        let timeout = runtime
+            .delivery_working_timeout()
+            .unwrap_or(GOAL_ANSWER_TIMEOUT);
+        let bound = if timeout >= Duration::from_secs(1) {
+            format!("{}s", timeout.as_secs())
+        } else {
+            format!("{}ms", timeout.as_millis())
+        };
+        loop {
+            let screen = self.goal_screen(pane_id, runtime)?;
+            // The answer first, the bound second: a row already shown is proof however
+            // small the timeout, as in the goal flow.
+            if let Some(answer) = crate::goal_command::slash_answer(&before, &screen, text) {
+                return Ok(Submission::Verified(SubmissionReceipt {
+                    key: "Enter",
+                    key_presses: 1,
+                    elapsed: runtime.monotonic().saturating_sub(started),
+                    evidence: answer,
+                    printed: true,
+                    settled: true,
+                    queued: false,
+                }));
+            }
+            if runtime.cancelled() || runtime.monotonic().saturating_sub(started) >= timeout {
+                let reason = if runtime.cancelled() {
+                    format!(
+                        "delivery was cancelled after typing, and {} in pane {pane_id} had \
+                         shown no answer to the typed slash command",
+                        self.record.harness
+                    )
+                } else {
+                    format!(
+                        "{} in pane {pane_id} showed no answer to the typed slash command \
+                         within {bound}",
+                        self.record.harness
+                    )
+                };
+                if crate::goal_command::replacement_question_open(&screen) {
+                    return Err(AdapterError::unavailable(format!(
+                        "{reason}; a goal-replacement question is open and was left open, \
+                         with no key pressed on it; answer it with `agentctl answer` or in \
+                         the pane; it may have taken it"
+                    )));
+                }
+                return Err(AdapterError::unavailable(format!(
+                    "{reason}; it may have taken it"
+                )));
+            }
+            runtime.sleep(Duration::from_millis(250));
+        }
+    }
+
     /// Type the `/goal` command `text` raw into an idle pane and prove from the screen that the
     /// harness took it: see [`crate::goal_command`]. Muse takes it through its guarded editor
     /// (an exact paste, then Enter); Claude Code and Codex through the native prompt. The
@@ -6047,37 +6280,10 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
     ) -> crate::error::Result<Submission> {
         use crate::goal_command::{MuseReplacement, ReplacementChoice};
         use crate::submission::SubmissionReceipt;
-        if runtime.cancelled() {
-            return Ok(Submission::NotStaged(
-                "delivery was cancelled before typing".to_owned(),
-            ));
-        }
-        let started = runtime.monotonic();
-        let before = self
-            .goal_screen(pane_id, runtime)
-            .map_err(|error| AdapterError::not_staged(format!("{error}; nothing was typed")))?;
-        // A picker already open is never typed over (#1939 D1): in a
-        // real picker the Enter that submits a command would confirm
-        // Replace for the other goal. Refuse before anything is staged.
-        if crate::goal_command::CodexReplacement::read(&before).is_some() {
-            return Ok(Submission::NotStaged(
-                "a Codex Replace-goal picker is already open; nothing was typed; answer it \
-                 with `agentctl answer` or in the pane, then resend the goal"
-                    .to_owned(),
-            ));
-        }
-        let text = text.trim();
-        if self.uses_muse_composer() {
-            self.run_with_runtime(pane_id, text, runtime)?;
-            *self
-                .custom_submission
-                .lock()
-                .expect("custom submission lock poisoned") = None;
-        } else {
-            let guarded = self.guarded(runtime)?;
-            note_typing_started(runtime)?;
-            guarded.native_prompt(pane_id, text)?;
-        }
+        let (started, before) = match self.type_raw_command(pane_id, text, "the goal", runtime)? {
+            TypedRawCommand::Typed { started, before } => (started, before),
+            TypedRawCommand::NotStaged(submission) => return Ok(submission),
+        };
         let objective = (!crate::goal_command::is_subcommand(argument)).then_some(argument);
         // A Codex picker already open before this command was typed is
         // not this delivery's to confirm or cancel (#1939 review): only
@@ -6439,6 +6645,12 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         text: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<Submission> {
+        // A valid raw-slash marker decides the whole delivery (#2838), before the generic
+        // rules or any stored-slash path below: answer-row proof, or a refusal with nothing
+        // typed. An unmarked slash keeps every path below exactly as it was.
+        if runtime.raw_slash().is_some() {
+            return self.submit_raw_slash(pane_id, text, runtime);
+        }
         if self.generic_pane(pane_id) {
             let guarded = self.guarded(runtime)?;
             return crate::pane_admission::admit(
@@ -7363,6 +7575,16 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         }
         let before = self.snapshot(pane_id, text)?;
         match self.submit_unchecked(pane_id, text, runtime) {
+            // A raw slash command is never countermanded and never retyped (#2838): its
+            // original misroute error stands, for the drain to quarantine without a retry.
+            // The located and read-back looks below still run for one — they only read, and
+            // `countermand` itself refuses to type for a raw slash.
+            Err(error)
+                if error.kind() == AdapterErrorKind::ProbableMisroute
+                    && runtime.raw_slash().is_some() =>
+            {
+                Err(error)
+            }
             Err(error) if error.kind() == AdapterErrorKind::ProbableMisroute => Err(self
                 .countermand(
                     pane_id,
@@ -8409,14 +8631,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         else {
             return;
         };
+        // Per item, never one verdict for the sweep (#2838): a
+        // `possibly_submitted` item may have been delivered, so the
+        // notice must not raise it "not delivered" beside the
+        // stranded ones a human safely re-sends.
         let mut text = format!(
-            "stranded by archive of {agent_name}: {} undelivered item(s) were set aside, not delivered:\n",
+            "stranded by archive of {agent_name}: {} item(s) were set aside or quarantined, \
+             each with its outcome (possibly_submitted may have been delivered; do not \
+             re-send it under a new id):\n",
             report.items.len()
         );
         for item in &report.items {
             text.push_str(&format!(
-                "- {} from {} first queued {}: {}\n",
-                item.id, item.sender, item.queued_et, item.first_line
+                "- [{}] {} from {} first queued {}: {}\n",
+                item.outcome, item.id, item.sender, item.queued_et, item.first_line
             ));
         }
         if designated == agent_name {
@@ -8794,6 +9022,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         self.anchor(agent_name, true, Some(&recorded)).is_ok()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_holding_no_lock_while_waiting(
         &self,
         agent_name: &str,
@@ -8802,7 +9031,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         message_id: Option<&str>,
         supersede_key: Option<&str>,
         priority: bool,
+        raw: Option<RawSlash<'_>>,
     ) -> Result<QueueResult> {
+        // A raw slash command is idle-gated in the queue, never prioritised or urgent.
+        debug_assert!(raw.is_none() || !priority);
         self.auto_repin_resumed(agent_name);
         // As `drain`: termination ends the send's waits (#734 chat-status-disagreement).
         agent::install_termination_handler();
@@ -8824,6 +9056,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let (first, headless) = {
             let (_lock, probe_options) =
                 self.delivery_lock(agent_name, probe(), message_id, false)?;
+            // After the lock wait, never before it (#2838): this first
+            // hold is the one that enqueues, so it is the hold that
+            // authorizes. The readiness probes below only redrain what
+            // was queued here.
+            let provenance = self.raw_slash_provenance(agent_name, raw)?;
             let record = self.load(agent_name)?;
             let result = if priority {
                 self.send_record_priority(&record, text, probe_options, message_id)
@@ -8835,6 +9072,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     message_id,
                     supersede_key,
                     None,
+                    provenance.as_ref(),
                 )
             };
             (result, record.is_headless())
@@ -12703,7 +12941,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // A just-started harness may take longer than READBACK to print its first prompt;
             // it gets as long as it has to start working.
             let readback = Some(options.delivery.working_timeout);
-            self.send_record(&record, &brief, options.delivery, None, None, readback)?;
+            self.send_record(
+                &record,
+                &brief,
+                options.delivery,
+                None,
+                None,
+                readback,
+                None,
+            )?;
             // Codex writes its conversation's rollout only once it has a first prompt, so a
             // session the launch could not see may be held now (#916).
             if record.native_session.is_none()
@@ -15563,6 +15809,34 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             message_id,
             supersede_key,
             false,
+            None,
+        )
+    }
+
+    /// [`Self::send_identified`] for a raw slash command (#2838): `text` as
+    /// `crate::sender_header::validate_raw_slash` returned it, authorized
+    /// inside the target's delivery lock (`owner_console` computed there
+    /// too) and queued bare under that provenance's marker — no sender
+    /// header is read from it or added to it — and typed only into an idle
+    /// interactive pane, proved by the harness's answer row. A headless or
+    /// cloud agent is refused before anything is queued.
+    pub(crate) fn send_identified_raw_slash(
+        &self,
+        agent_name: &str,
+        text: &str,
+        options: DrainOptions,
+        message_id: Option<&str>,
+        supersede_key: Option<&str>,
+        owner_console: OwnerConsole<'_>,
+    ) -> Result<QueueResult> {
+        self.send_holding_no_lock_while_waiting(
+            agent_name,
+            text,
+            options,
+            message_id,
+            supersede_key,
+            false,
+            Some(RawSlash::Authorize(owner_console)),
         )
     }
 
@@ -15816,9 +16090,52 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         supersede_key: Option<&str>,
         message_id: Option<&str>,
     ) -> Result<QueueResult> {
+        self.queue_identified_core(agent_name, text, not_after, supersede_key, message_id, None)
+    }
+
+    /// [`Self::queue_identified`] for a raw slash command (#2838), as
+    /// [`Self::send_identified_raw_slash`] describes one: authorized inside
+    /// the delivery lock and queued bare under that provenance's marker
+    /// for the next drain that finds the pane idle. A headless or cloud
+    /// agent is refused before anything is queued, and a same-id failed
+    /// filing is never requeued — the queue's recheck guards refuse a typed command.
+    pub(crate) fn queue_identified_raw_slash(
+        &self,
+        agent_name: &str,
+        text: &str,
+        not_after: Option<u64>,
+        supersede_key: Option<&str>,
+        message_id: Option<&str>,
+        owner_console: OwnerConsole<'_>,
+    ) -> Result<QueueResult> {
+        self.queue_identified_core(
+            agent_name,
+            text,
+            not_after,
+            supersede_key,
+            message_id,
+            Some(RawSlash::Authorize(owner_console)),
+        )
+    }
+
+    fn queue_identified_core(
+        &self,
+        agent_name: &str,
+        text: &str,
+        not_after: Option<u64>,
+        supersede_key: Option<&str>,
+        message_id: Option<&str>,
+        raw: Option<RawSlash<'_>>,
+    ) -> Result<QueueResult> {
         let (_lock, _probe) =
             self.delivery_lock(agent_name, DrainOptions::default(), message_id, false)?;
+        // After the lock wait, never before it (#2838).
+        let provenance = self.raw_slash_provenance(agent_name, raw)?;
+        let provenance = provenance.as_ref();
         let record = self.load(agent_name)?;
+        if provenance.is_some() {
+            Self::raw_slash_record(&record)?;
+        }
         if record.is_headless() || record.is_cloud() {
             return Err(fail(
                 "queue-only applies to interactive agents; headless and cloud sends return once journaled",
@@ -15826,6 +16143,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         record.input_allowed()?;
         let queue = self.queue(&record.name)?;
+        let stamps = Self::enqueue_stamps_with_provenance(&record, provenance);
+        // A raw slash id another item holds refuses first (#2838): the
+        // failed-filing recheck below would otherwise requeue that other
+        // command (a failed untyped `/compact` answered as this `/clear`).
+        if let Some(identifier) = message_id {
+            agent::refuse_raw_slash_id_mismatch(&queue, identifier, text, &stamps)?;
+        }
         // A same-id resend of a failed filing rechecks arrival before anything is queued
         // again (#2874): transcript proof reclassifies it delivered, proven non-arrival
         // requeues the same id for the next drain, anything else answers the filing.
@@ -15901,7 +16225,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             not_after,
             supersede_key,
             message_id,
-            &Self::enqueue_stamps(&record),
+            &stamps,
         )
     }
 
@@ -15914,8 +16238,48 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         message_id: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> Result<QueueResult> {
+        self.send_identified_with_runtime_core(agent_name, text, options, message_id, runtime, None)
+    }
+
+    /// [`Self::send_identified_raw_slash`] through an injected runtime, for tests whose
+    /// clock is virtual.
+    #[cfg(test)]
+    pub(crate) fn send_identified_raw_slash_with_runtime(
+        &self,
+        agent_name: &str,
+        text: &str,
+        options: DrainOptions,
+        message_id: &str,
+        runtime: &dyn agent::AgentRuntime,
+        provenance: &RawSlashProvenance,
+    ) -> Result<QueueResult> {
+        self.send_identified_with_runtime_core(
+            agent_name,
+            text,
+            options,
+            message_id,
+            runtime,
+            Some(RawSlash::Proven(provenance)),
+        )
+    }
+
+    fn send_identified_with_runtime_core(
+        &self,
+        agent_name: &str,
+        text: &str,
+        options: DrainOptions,
+        message_id: &str,
+        runtime: &dyn agent::AgentRuntime,
+        raw: Option<RawSlash<'_>>,
+    ) -> Result<QueueResult> {
         let lock = self.lock_with_runtime(agent_name, runtime)?;
+        // After the lock wait, as every raw-slash send settles it (#2838).
+        let provenance = self.raw_slash_provenance(agent_name, raw)?;
+        let provenance = provenance.as_ref();
         let record = self.load(agent_name)?;
+        if provenance.is_some() {
+            Self::raw_slash_record(&record)?;
+        }
         if record.is_headless() {
             return self.send_headless_for_chat(lock, &record, text, message_id, &options);
         }
@@ -15946,7 +16310,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             runtime,
             Some(message_id),
             None,
-            &Self::enqueue_stamps(&record),
+            &Self::enqueue_stamps_with_provenance(&record, provenance),
         )
     }
 
@@ -16169,6 +16533,7 @@ its drain would also type, so it was not queued",
                 not_after: Some(agent::now_millis().saturating_add(10_000)),
                 ..DrainOptions::default()
             },
+            None,
             None,
             None,
             None,
@@ -17045,6 +17410,23 @@ its drain would also type, so it was not queued",
         message_id: Option<&str>,
         boundary_wait: Duration,
     ) -> Result<Value> {
+        // #2838: an id a raw slash command already holds is never urgent.
+        // The probe would answer that item, and the interrupt below would
+        // press Escape to free the pane for it -- exactly the idle gate
+        // `--raw-slash --urgent` conflicts with, reached by naming its id
+        // on an ordinary urgent send. `interrupt_then_deliver` re-checks
+        // the document itself, for an item queued after this look.
+        if let Some(identifier) = message_id {
+            if self
+                .queue(agent_name)
+                .is_ok_and(|queue| agent::id_holds_raw_slash(&queue, identifier))
+            {
+                return Err(fail(format!(
+                    "message {identifier} is a raw slash command (#2838), which is \
+                     idle-gated and never urgent; nothing was queued, typed or interrupted"
+                )));
+            }
+        }
         // Only the urgent prompt is typed, ahead of the queued backlog, which stays
         // pending for the normal paced path (#697 send-muse-while-working). The
         // pre-typing readiness probe is bounded by the boundary wait (#2683): a
@@ -17089,6 +17471,7 @@ its drain would also type, so it was not queued",
             message_id,
             None,
             true,
+            None,
         );
         let result = match first {
             Ok(result) => result,
@@ -17429,6 +17812,14 @@ its drain would also type, so it was not queued",
                 );
             }
         };
+        if document.get("raw_slash").is_some() {
+            // #2838: idle-gated, however this id reached the urgent path.
+            return still_pending(
+                false,
+                false,
+                format!("not interrupting for a raw slash command: {reason}"),
+            );
+        }
         if document.get("stranded_at").is_some() {
             return still_pending(
                 false,
@@ -17783,11 +18174,81 @@ its drain would also type, so it was not queued",
     /// name and generation (the marker is computed at the stamp; the raw token is never
     /// written). The sender is derived at enqueue from the prompt's sender header.
     fn enqueue_stamps(record: &AgentRecord) -> agent::EnqueueStamps {
+        Self::enqueue_stamps_with_provenance(record, None)
+    }
+
+    /// [`Self::enqueue_stamps`] for a raw slash command (#2838): the bare command carries
+    /// no sender header to derive a sender from, so the sender is the provenance's, and
+    /// only where its token proves that generation; the marker itself travels whole.
+    fn enqueue_stamps_with_provenance(
+        record: &AgentRecord,
+        provenance: Option<&RawSlashProvenance>,
+    ) -> agent::EnqueueStamps {
         agent::EnqueueStamps {
             recipient_agent: Some(record.name.clone()),
             recipient_token: Some(record.token.clone()),
-            sender_agent: None,
+            sender_agent: provenance
+                .filter(|provenance| provenance.sender_token.is_some())
+                .map(|provenance| provenance.sender.clone()),
+            raw_slash: provenance.cloned(),
         }
+    }
+
+    /// Refuse a raw slash command no drain could ever prove, before anything
+    /// is queued (#2838): no interactive pane, a harness behind a root slot
+    /// relay, or a harness other than Muse, Claude Code and Codex (agy and
+    /// the generic unknown harness included — generic driving is the
+    /// record's harness, not the screen). The record's own cheap gates
+    /// ride here too — unsupported or paused, no confirmed pane, not
+    /// running or starting — so a multi-target preflight refuses a paused
+    /// later target before an earlier copy is typed, rather than at its
+    /// own send. Queueing one would leave it
+    /// pending behind a not-staged refusal every drain repeats; the submit
+    /// keeps its own refusal for a record that changes after queueing.
+    fn raw_slash_record(record: &AgentRecord) -> Result<()> {
+        if record.is_headless() || record.is_cloud() {
+            return Err(fail(format!(
+                "a raw slash command needs an interactive pane, and agent {:?} is {}; \
+                 nothing was queued",
+                record.name,
+                if record.is_headless() {
+                    "headless"
+                } else {
+                    "cloud"
+                }
+            )));
+        }
+        if record.adapter == "herdr-relay" {
+            return Err(fail(format!(
+                "slash commands cannot be delivered to agent {:?} behind a root slot \
+                 relay; nothing was queued",
+                record.name
+            )));
+        }
+        if !matches!(record.harness.as_str(), "muse" | "claude" | "codex") {
+            return Err(fail(format!(
+                "a raw slash command needs a known interactive harness whose answer row \
+                 proves it was taken (Muse, Claude Code or Codex), and agent {:?} is \
+                 {}; nothing was queued",
+                record.name, record.harness
+            )));
+        }
+        record.input_allowed()?;
+        if !matches!(record.lifecycle.as_str(), "running" | "starting") {
+            return Err(fail(format!(
+                "a raw slash command needs a running or starting agent, and agent {:?} \
+                 is {}; nothing was queued",
+                record.name, record.lifecycle
+            )));
+        }
+        if record.pane_id.as_deref().is_none_or(str::is_empty) {
+            return Err(fail(format!(
+                "agent {:?} has no confirmed pane for a raw slash command; nothing \
+                 was queued",
+                record.name
+            )));
+        }
+        Ok(())
     }
 
     /// The recipient generation's token marker for `agent_name` (through a rename alias),
@@ -18068,6 +18529,8 @@ its drain would also type, so it was not queued",
             || self.cloud_input_accepted(&effective, message_id)
     }
 
+
+    #[allow(clippy::too_many_arguments)]
     fn send_record(
         &self,
         record: &AgentRecord,
@@ -18076,7 +18539,11 @@ its drain would also type, so it was not queued",
         message_id: Option<&str>,
         supersede_key: Option<&str>,
         readback: Option<Duration>,
+        provenance: Option<&RawSlashProvenance>,
     ) -> Result<QueueResult> {
+        if provenance.is_some() {
+            Self::raw_slash_record(record)?;
+        }
         if record.is_headless() {
             return self.send_headless_record(record, text, message_id, &options, supersede_key);
         }
@@ -18123,7 +18590,7 @@ its drain would also type, so it was not queued",
                 options,
                 identifier,
                 supersede_key,
-                &Self::enqueue_stamps(record),
+                &Self::enqueue_stamps_with_provenance(record, provenance),
             ),
             None => agent::send_managed(
                 &client,
@@ -18132,7 +18599,7 @@ its drain would also type, so it was not queued",
                 text,
                 options,
                 supersede_key,
-                &Self::enqueue_stamps(record),
+                &Self::enqueue_stamps_with_provenance(record, provenance),
             ),
         }
     }

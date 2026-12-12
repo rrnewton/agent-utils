@@ -419,7 +419,9 @@ impl Drop for RawTerminal {
 /// process's controlling terminal in its foreground group,
 /// `AGENTCTL_AGENT` is unset, and no coding-agent harness is an
 /// ancestor. Returns the `(user, tty)` the input is logged under.
-fn authenticate() -> Result<(String, String), String> {
+/// `send --raw-slash` takes the same proof for its owner sender (#2838
+/// agentctl-model-failure-idle), so the two never drift apart.
+pub(crate) fn authenticate() -> Result<(String, String), String> {
     // SAFETY: isatty and the process-ID calls only inspect.
     unsafe {
         if libc::isatty(0) != 1 {

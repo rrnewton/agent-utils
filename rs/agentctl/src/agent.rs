@@ -26,7 +26,7 @@ use agent_queue::queue::{
     delivery_attempts, failed_metadata, identifiers, identifiers_if_directory, load_message,
     message_id_from_path, pending_in_queue_order, quarantine_raw, recover_inflight,
     repend_stranded_inflight, set_aside, set_aside_reason, unix_seconds,
-    DirectoryIdentity as QueueDirectoryIdentity, Lane, QueueDirectories,
+    DirectoryIdentity as QueueDirectoryIdentity, Lane, QueueDirectories, TYPING_EVIDENCE_KEYS,
 };
 use fs2::FileExt;
 use serde::Serialize;
@@ -386,12 +386,19 @@ pub trait AgentApi: Send + Sync {
     ///
     /// The default hands the prompt to [`AgentApi::run_with_runtime`], which
     /// proves nothing, so the queue then waits for a native working transition.
+    /// A raw slash command needs managed pane proof (#2838), so the default
+    /// refuses one before typing; a client that can prove it overrides this.
     fn submit_with_runtime(
         &self,
         pane_id: &str,
         text: &str,
         runtime: &dyn AgentRuntime,
     ) -> crate::error::Result<Submission> {
+        if runtime.raw_slash().is_some() {
+            return Ok(Submission::NotStaged(format!(
+                "pane {pane_id}: a raw slash command needs managed pane proof; nothing was typed"
+            )));
+        }
         self.run_with_runtime(pane_id, text, runtime)
             .map(|()| Submission::Unconfirmed)
     }
@@ -659,6 +666,16 @@ impl AgentApi for HerdrClient {
         text: &str,
         runtime: &dyn AgentRuntime,
     ) -> crate::error::Result<Submission> {
+        // A bare slash command is proved only on a managed pane, whose
+        // recipient and harness answer are checked around the typing
+        // (#2838); this record-free direct client can prove neither, so it
+        // types nothing rather than borrowing the queue's authorization.
+        if runtime.raw_slash().is_some() {
+            return Ok(Submission::NotStaged(format!(
+                "pane {pane_id}: a raw slash command needs managed pane proof, which the \
+                 direct Herdr client does not have; nothing was typed"
+            )));
+        }
         let cancelled = || runtime.cancelled();
         let harness = match HerdrClient::pane_info_with_cancellation(self, pane_id, &cancelled) {
             Ok(info) => info.agent.unwrap_or_default(),
@@ -866,6 +883,12 @@ impl<'a> UntilRuntime<'a> {
 }
 
 impl AgentRuntime for UntilRuntime<'_> {
+    fn raw_slash(&self) -> Option<crate::sender_header::RawSlashProvenance> {
+        self.inner.raw_slash()
+    }
+    fn delivery_working_timeout(&self) -> Option<Duration> {
+        self.inner.delivery_working_timeout()
+    }
     fn monotonic(&self) -> Duration {
         self.inner.monotonic()
     }
@@ -1057,6 +1080,21 @@ pub trait AgentRuntime {
     fn note_second_enter_skipped(&self, reason: &str) {
         let _ = reason;
     }
+    /// The valid raw slash provenance of the prompt a queue drain is
+    /// delivering (#2838), when its document carries one: the text is one
+    /// authorized bare slash line, to be proved by the harness's own answer
+    /// on a managed pane and never typed again once typing may have begun.
+    /// The default delivery is an ordinary prompt.
+    fn raw_slash(&self) -> Option<crate::sender_header::RawSlashProvenance> {
+        None
+    }
+    /// The drain's working timeout for this delivery, when a queue drain is
+    /// delivering: the bound a submission that waits for a harness answer
+    /// of its own (a raw slash command, #2838) keeps to, instead of the
+    /// queue's later working wait. The default knows none.
+    fn delivery_working_timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// A runtime that behaves as `inner` and names the queue a drain delivers from: see
@@ -1067,6 +1105,12 @@ struct QueueRuntime<'a> {
 }
 
 impl AgentRuntime for QueueRuntime<'_> {
+    fn raw_slash(&self) -> Option<crate::sender_header::RawSlashProvenance> {
+        self.inner.raw_slash()
+    }
+    fn delivery_working_timeout(&self) -> Option<Duration> {
+        self.inner.delivery_working_timeout()
+    }
     fn stranded_retry(&self) -> bool {
         self.inner.stranded_retry()
     }
@@ -1142,6 +1186,12 @@ pub(crate) struct WithdrawUnacceptedRuntime<'a> {
 }
 
 impl AgentRuntime for WithdrawUnacceptedRuntime<'_> {
+    fn raw_slash(&self) -> Option<crate::sender_header::RawSlashProvenance> {
+        self.inner.raw_slash()
+    }
+    fn delivery_working_timeout(&self) -> Option<Duration> {
+        self.inner.delivery_working_timeout()
+    }
     fn stranded_retry(&self) -> bool {
         self.inner.stranded_retry()
     }
@@ -1210,6 +1260,12 @@ impl AgentRuntime for WithdrawUnacceptedRuntime<'_> {
 }
 
 impl AgentRuntime for WithdrawingRuntime<'_> {
+    fn raw_slash(&self) -> Option<crate::sender_header::RawSlashProvenance> {
+        self.inner.raw_slash()
+    }
+    fn delivery_working_timeout(&self) -> Option<Duration> {
+        self.inner.delivery_working_timeout()
+    }
     fn stranded_retry(&self) -> bool {
         self.inner.stranded_retry()
     }
@@ -1292,9 +1348,17 @@ struct PasteTrackingRuntime<'a> {
     paste_label: std::cell::RefCell<Option<String>>,
     /// The item was left stranded by an earlier pass: see [`AgentRuntime::stranded_retry`].
     stranded: bool,
+    /// The drain's working timeout: see [`AgentRuntime::delivery_working_timeout`].
+    working_timeout: Option<Duration>,
 }
 
 impl AgentRuntime for PasteTrackingRuntime<'_> {
+    fn raw_slash(&self) -> Option<crate::sender_header::RawSlashProvenance> {
+        valid_raw_slash(&self.document.borrow()).ok().flatten()
+    }
+    fn delivery_working_timeout(&self) -> Option<Duration> {
+        self.working_timeout
+    }
     fn stranded_retry(&self) -> bool {
         self.stranded || self.inner.stranded_retry()
     }
@@ -1348,6 +1412,9 @@ impl AgentRuntime for PasteTrackingRuntime<'_> {
 
     fn audit_sender(&self) -> String {
         let document = self.document.borrow();
+        if let Ok(Some(raw_slash)) = valid_raw_slash(&document) {
+            return raw_slash.sender;
+        }
         document
             .get("text")
             .and_then(Value::as_str)
@@ -1361,7 +1428,8 @@ impl AgentRuntime for PasteTrackingRuntime<'_> {
     }
 
     fn withdraw_unaccepted_prompt(&self) -> bool {
-        self.inner.withdraw_unaccepted_prompt()
+        // #2838: a typed slash command is never taken back to be typed again.
+        !self.document.borrow().contains_key("raw_slash") && self.inner.withdraw_unaccepted_prompt()
     }
 
     fn withdraws_unaccepted(&self, message_id: &str) -> bool {
@@ -1369,7 +1437,9 @@ impl AgentRuntime for PasteTrackingRuntime<'_> {
     }
 
     fn second_enter_enabled(&self) -> bool {
-        self.inner.second_enter_enabled()
+        // #2838: no backstop Enter after a slash submission; it could
+        // confirm whatever the command opened, or submit a second time.
+        !self.document.borrow().contains_key("raw_slash") && self.inner.second_enter_enabled()
     }
     fn note_second_enter(&self, at: f64) {
         let mut document = self.document.borrow_mut();
@@ -2089,8 +2159,225 @@ pub struct EnqueueStamps {
     /// The recipient generation's raw token; stamped as its marker only.
     pub recipient_token: Option<String>,
     /// The sender agent's registered name, when known; derived from the prompt's sender
-    /// header or `$AGENTCTL_AGENT` when this is `None`.
+    /// header or `$AGENTCTL_AGENT` when this is `None`, except for a raw slash
+    /// command, whose sender is only ever the explicit one (#2838).
     pub sender_agent: Option<String>,
+    /// The authorization to type the text as one bare slash line (#2838):
+    /// the item goes to `inbox.v2/` marked `raw`, with this provenance
+    /// recorded additively as `raw_slash`, however it was queued.
+    pub raw_slash: Option<crate::sender_header::RawSlashProvenance>,
+}
+
+/// Why `provenance` is not one a raw slash command may carry, if it isn't:
+/// a nonempty sender, an exact proof, and a sender generation id for every
+/// agent proof and none for the owner console (#2838).
+fn check_raw_slash_provenance(
+    provenance: &crate::sender_header::RawSlashProvenance,
+) -> std::result::Result<(), String> {
+    if provenance.sender.trim().is_empty() {
+        return Err("raw_slash sender must be a nonempty string".to_owned());
+    }
+    if !crate::sender_header::RAW_SLASH_PROOFS.contains(&provenance.proof.as_str()) {
+        return Err(format!(
+            "raw_slash proof {:?} is not one of {:?}",
+            provenance.proof,
+            crate::sender_header::RAW_SLASH_PROOFS
+        ));
+    }
+    match (&provenance.sender_token, provenance.proof.as_str()) {
+        (None, "owner-console") => Ok(()),
+        (Some(_), "owner-console") => {
+            Err("an owner-console raw_slash carries no sender_token".to_owned())
+        }
+        (Some(token), _) if !token.trim().is_empty() => Ok(()),
+        _ => Err("an agent raw_slash proof needs a nonempty sender_token".to_owned()),
+    }
+}
+
+/// The `raw_slash` value an enqueue records, `sender_token` only when the
+/// provenance has one.
+fn raw_slash_value(provenance: &crate::sender_header::RawSlashProvenance) -> Value {
+    let mut value = json!({"sender": provenance.sender, "proof": provenance.proof});
+    if let Some(token) = &provenance.sender_token {
+        value["sender_token"] = json!(token);
+    }
+    value
+}
+
+/// The valid raw slash provenance `document` carries (#2838): `Ok(None)`
+/// when it has no `raw_slash` key, an error when the key is present, `null`
+/// included, but anything about the item is not exactly one authorized bare
+/// slash line — the provenance, `raw`, the stored text as its own trimmed
+/// slash line, and the text a drain would type. Unknown keys inside
+/// `raw_slash` are additive and ignored, so a newer writer's fields do not
+/// make the item malformed here.
+fn valid_raw_slash(
+    document: &Map<String, Value>,
+) -> std::result::Result<Option<crate::sender_header::RawSlashProvenance>, String> {
+    let Some(value) = document.get("raw_slash") else {
+        return Ok(None);
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| "raw_slash must be an object".to_owned())?;
+    let string = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
+    let provenance = crate::sender_header::RawSlashProvenance {
+        sender: string("sender").unwrap_or_default(),
+        proof: string("proof").unwrap_or_default(),
+        sender_token: match object.get("sender_token") {
+            None => None,
+            Some(Value::String(token)) => Some(token.clone()),
+            Some(_) => return Err("raw_slash sender_token must be a string".to_owned()),
+        },
+    };
+    check_raw_slash_provenance(&provenance)?;
+    if !raw_prompt(document) {
+        return Err("a raw_slash item must be marked raw".to_owned());
+    }
+    let text = document
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "a raw_slash item has no string text".to_owned())?;
+    if crate::sender_header::validate_raw_slash(text).as_deref() != Ok(text) {
+        return Err(format!(
+            "a raw_slash text must be exactly one trimmed slash line: {text:?}"
+        ));
+    }
+    // A deferred opening or shown controls (`sent_at`/`opening`, `raw_text`)
+    // that would make a drain type anything but the slash line is malformed,
+    // never a command with words around it.
+    if !typed_text(document).is_ok_and(|typed| typed == text) {
+        return Err("a raw_slash item would not be typed as its slash line".to_owned());
+    }
+    Ok(Some(provenance))
+}
+
+/// A raw slash item
+/// with any typing stamp, or the `possibly_submitted` flag alone, is
+/// never typed again (#2838).
+fn typing_may_have_reached(document: &Map<String, Value>) -> bool {
+    agent_queue::queue::typing_may_have_reached(document)
+}
+
+/// The typing stamps without the stamp written *before* the first input
+/// effect: on a not-staged ending `paste_started_at` alone is that stamp
+/// and a refused effect (every confirmed write notes its own stamp, and a
+/// paste left stranded or stalled says so in its detail), so it must not
+/// condemn a command nothing typed (#2838). A pending item found carrying
+/// it is different — no ending was recorded — and keeps
+/// [`typing_may_have_reached`].
+fn confirmed_typing_evidence(document: &Map<String, Value>) -> bool {
+    document.get("typing_began") == Some(&Value::Bool(true))
+        || TYPING_EVIDENCE_KEYS
+            .iter()
+            .filter(|key| **key != "paste_started_at")
+            .any(|key| document.contains_key(*key))
+}
+
+/// File the pending raw slash item at `path` when no drain may type it
+/// (#2838), and say whether it did: a malformed `raw_slash` is
+/// `invalid_message` when nothing was ever typed, and an item typing may
+/// already have reached — stranded, lost, stamped, or flagged
+/// `possibly_submitted` with no stamp beside it — is
+/// `possibly_submitted`, malformed or not. Neither is ever typed bare or
+/// as an ordinary prompt.
+fn file_untypable_raw_slash(
+    directories: &QueueDirectories,
+    path: &Path,
+    document: &Map<String, Value>,
+) -> AgentResult<bool> {
+    if !document.contains_key("raw_slash") {
+        return Ok(false);
+    }
+    let typed = typing_may_have_reached(document);
+    let detail = match valid_raw_slash(document) {
+        Err(why) => format!("invalid raw slash command (#2838): {why}"),
+        Ok(_) if typed => "raw slash command may already have been typed (#2838): its record \
+                           carries typing evidence, so it is never typed or flushed again"
+            .to_owned(),
+        Ok(_) => return Ok(false),
+    };
+    let mut document = document.clone();
+    if typed {
+        document.insert("typing_began".to_owned(), Value::Bool(true));
+    }
+    file_undelivered(
+        directories,
+        path,
+        document,
+        &detail,
+        if typed {
+            "possibly_submitted"
+        } else {
+            "invalid_message"
+        },
+    )?;
+    Ok(true)
+}
+
+/// File a pending `raw_slash` item found in a headless queue (#2838), where
+/// handing its bare text to the harness would interpret it with no idle
+/// gate and no answer proof: typed evidence files possibly-submitted, an
+/// untyped cancelled or expired item is set aside as usual (`None`), and
+/// any other untyped one files `invalid_message` (proven not typed). The
+/// caller holds the delivery lock and calls this only for a `raw_slash`
+/// document; the return is the filing's `(outcome, detail)`.
+pub(crate) fn file_headless_raw_slash(
+    root: &Path,
+    directories: &QueueDirectories,
+    path: &Path,
+    document: &Map<String, Value>,
+) -> AgentResult<Option<(&'static str, String)>> {
+    let typed = typing_may_have_reached(document);
+    if !typed {
+        if let Some((reason, detail)) = set_aside_reason(
+            directories,
+            &message_id_from_path(path)?,
+            document,
+            now_millis(),
+        ) {
+            set_aside(root, directories, path, document.clone(), reason, &detail)?;
+            return Ok(None);
+        }
+    }
+    let (outcome, detail) = if typed {
+        (
+            "possibly_submitted",
+            "raw slash command may already have been typed (#2838) and a headless \
+             harness has no pane to prove it by, so it is never handed over again"
+                .to_owned(),
+        )
+    } else {
+        (
+            "invalid_message",
+            "a raw slash command needs an interactive pane (#2838); this headless \
+             queue cannot deliver it, so nothing was handed to the harness"
+                .to_owned(),
+        )
+    };
+    let mut document = document.clone();
+    if typed {
+        document.insert("typing_began".to_owned(), Value::Bool(true));
+    }
+    file_undelivered(directories, path, document, &detail, outcome)?;
+    Ok(Some((outcome, detail)))
+}
+
+/// Whether any phase of `root` holds `message_id` as a `raw_slash` item
+/// (#2838), by the key alone. An invalid id or unreadable item answers no:
+/// the path that asked refuses those on its own terms.
+pub(crate) fn id_holds_raw_slash(root: &Path, message_id: &str) -> bool {
+    if agent_queue::queue::validate_message_id(message_id).is_err() {
+        return false;
+    }
+    let filename = format!("{message_id}.json");
+    QueueDirectories::new(root)
+        .states()
+        .iter()
+        .any(|(directory, _)| {
+            load_message(&directory.join(&filename))
+                .is_ok_and(|document| document.contains_key("raw_slash"))
+        })
 }
 
 /// A generation token's public marker, `sha256:<12 hex>` (#2743 convention): enough to tell
@@ -2113,6 +2400,12 @@ fn header_sender(text: &str) -> Option<String> {
 /// The sender to stamp on an item: the caller's word, else the prompt's sender header, else
 /// `$AGENTCTL_AGENT` when it names one agent (no whitespace, no path separators).
 fn stamped_sender(stamps: &EnqueueStamps, text: &str) -> Option<String> {
+    // A raw slash command has no header to derive a sender from, and
+    // `$AGENTCTL_AGENT` in the queueing process is not its sender (#2838):
+    // only the explicit agent (never the owner console) is stamped.
+    if stamps.raw_slash.is_some() {
+        return stamps.sender_agent.clone();
+    }
     if let Some(sender) = &stamps.sender_agent {
         return Some(sender.clone());
     }
@@ -2143,8 +2436,9 @@ pub fn enqueue(root: &Path, text: &str, message_id: Option<&str>) -> AgentResult
     .id)
 }
 
-/// Persist one prompt; one with a `not_after` or a `supersede_key` goes to `inbox.v2/`, which
-/// drainers that do not honour expiry never read. A supersede key forces the serializing lock:
+/// Persist one prompt; one with a `not_after`, a `supersede_key` or raw slash
+/// provenance (#2838) goes to `inbox.v2/`, which drainers that do not honour
+/// them never read. A supersede key forces the serializing lock:
 /// the scan-and-set-aside must be exact against a concurrent drain.
 #[allow(clippy::too_many_arguments)]
 fn enqueue_internal(
@@ -2161,6 +2455,21 @@ fn enqueue_internal(
     if text.is_empty() {
         return Err(AgentError::delivery("message must not be empty"));
     }
+    // A raw slash command is stored as exactly its validated trimmed line,
+    // raw and in `inbox.v2/`, whatever path queued it (#2838) — a queue-only
+    // caller passes `raw: false` and still cannot land it as an ordinary
+    // prompt an older drainer would type.
+    let slash_text = stamps
+        .raw_slash
+        .as_ref()
+        .map(|provenance| {
+            check_raw_slash_provenance(provenance)
+                .and_then(|()| crate::sender_header::validate_raw_slash(text))
+        })
+        .transpose()
+        .map_err(AgentError::delivery)?;
+    let text = slash_text.as_deref().unwrap_or(text);
+    let raw = raw || stamps.raw_slash.is_some();
     // What the drain would refuse every time is refused here, so the sender learns it (#2804).
     if let Some(refusal) = enqueue_refusal(text, raw, Some(MAX_TYPED_PROMPT_BYTES)) {
         return Err(AgentError::delivery(refusal));
@@ -2169,7 +2478,7 @@ fn enqueue_internal(
         agent_queue::queue::validate_supersede_key(key)?;
     }
     let waiter = RuntimeWaiter(runtime);
-    let lane = if not_after.is_some() || supersede_key.is_some() {
+    let lane = if not_after.is_some() || supersede_key.is_some() || stamps.raw_slash.is_some() {
         Lane::InboxV2
     } else {
         Lane::Inbox
@@ -2198,6 +2507,9 @@ fn enqueue_internal(
             }
             if let Some(sender) = stamped_sender(stamps, text) {
                 item["sender_agent"] = json!(sender);
+            }
+            if let Some(provenance) = &stamps.raw_slash {
+                item["raw_slash"] = raw_slash_value(provenance);
             }
             item
         },
@@ -2456,7 +2768,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // A digest item recovered in flight is best-effort, at most once: set
     // it aside in cancelled/, never filed to failed/ or retried (#903).
     quarantined.retain(|id| {
-        if id.starts_with(crate::failed_digest::DIGEST_ID_PREFIX) {
+        // A raw slash command under a caller-chosen digest-shaped id is
+        // no digest (#2838): its possibly-submitted filing stands.
+        let raw_slash = load_message(&directories.failed.join(format!("{id}.json")))
+            .is_ok_and(|document| document.contains_key("raw_slash"));
+        if !raw_slash && id.starts_with(crate::failed_digest::DIGEST_ID_PREFIX) {
             let filename = format!("{id}.json");
             let _ = agent_queue::queue::prepare_lane(root, &directories.cancelled);
             let _ = fs::rename(
@@ -2602,6 +2918,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 .get("id")
                 .and_then(Value::as_str)
                 .map_or(filename_id.clone(), str::to_owned);
+            // A raw slash item no drain may type — malformed, or already
+            // carrying typing evidence — is filed before expiry or any readiness wait, so a typed
+            // command is never set aside as untyped (#2838), and the prompts behind it proceed.
+            if file_untypable_raw_slash(&directories, &path, &document)? {
+                quarantined.push(identifier.clone());
+                continue 'message;
+            }
             // A cancelled or expired prompt is set aside before any wait for readiness.
             if let Some((reason, detail)) =
                 set_aside_reason(&directories, &filename_id, &document, now_millis())
@@ -2758,15 +3081,21 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         .expect("target lock always records its pane"),
                     initial_info.take(),
                     (
-                        message_text(&document)
-                            .is_ok_and(|text| !text.trim_start().starts_with('/'))
+                        // #2838: a raw slash item waits for idle by its key,
+                        // not only by its text's shape.
+                        !document.contains_key("raw_slash")
+                            && message_text(&document)
+                                .is_ok_and(|text| !text.trim_start().starts_with('/'))
                             && !options.idle_only,
                         options.deliver_while_working && !options.idle_only,
                         // A stranded prompt has its own flush; any other is matched as typed.
-                        (!document.contains_key("stranded_at"))
-                            .then(|| typed_text(&document).ok())
-                            .flatten()
-                            .as_deref(),
+                        // A staged slash line is never taken for this delivery's
+                        // unrecorded paste and submitted (#2838).
+                        (!document.contains_key("stranded_at")
+                            && !document.contains_key("raw_slash"))
+                        .then(|| typed_text(&document).ok())
+                        .flatten()
+                        .as_deref(),
                     ),
                 )
             })();
@@ -2851,6 +3180,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 Ok(reloaded) => document = reloaded,
                 Err(_) => continue 'message,
             }
+            // The reloaded document is what would be claimed, so the raw
+            // slash gate runs on it too (#2838): an edit made during the
+            // readiness wait is filed, never typed on the earlier look.
+            if file_untypable_raw_slash(&directories, &path, &document)? {
+                quarantined.push(identifier.clone());
+                continue 'message;
+            }
 
             // With the internal batch_working_backlog option (off by default, #698
             // chat-requests-unbatched), backlog into a working pane is typed as one combined
@@ -2863,6 +3199,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             if options.batch_working_backlog
                 && info.status == "working"
                 && !document.contains_key("stranded_at")
+                && !document.contains_key("raw_slash")
                 && !raw_prompt(&document)
                 && !owner_prompt(&identifier, &document)
                 && priority_only.is_none()
@@ -2909,6 +3246,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                 .is_some()
                             })
                             || candidate_document.contains_key("stranded_at")
+                            || candidate_document.contains_key("raw_slash")
                             || raw_prompt(&candidate_document)
                             || owner_prompt(&candidate_id, &candidate_document)
                             || set_aside_reason(
@@ -3566,6 +3904,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 document: std::cell::RefCell::new(document.clone()),
                 paste_label: std::cell::RefCell::new(None),
                 stranded,
+                working_timeout: Some(options.working_timeout),
             };
             let delivery_runtime: &dyn AgentRuntime = &tracking;
             // Typing runs without the queue lock (#1480); the item is claimed
@@ -3649,6 +3988,40 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     quarantined.push(identifier.clone());
                 }
                 Ok(Delivered::NotStaged(detail)) => {
+                    // #2838: a slash command typing may have reached is
+                    // filed possibly submitted at once, whatever this pass
+                    // called it — stranded, a lost paste, taken back out of
+                    // the composer, or only stamped. It keeps no pending
+                    // pass that could flush or type it again, and an
+                    // refusal with no confirmed write (the pre-input
+                    // `paste_started_at` stamp alone, say, when the guarded
+                    // first effect was refused) stays pending.
+                    if document.contains_key("raw_slash")
+                        && (confirmed_typing_evidence(&tracking.document.borrow())
+                            || crate::unknown_harness::is_stranded_prompt(&detail)
+                            || crate::submission::is_input_stalled(&detail)
+                            || crate::submission::is_late_paste_lost(&detail))
+                    {
+                        for key in TYPING_EVIDENCE_KEYS {
+                            if let Some(stamp) = tracking.document.borrow().get(key).cloned() {
+                                document.entry(key.to_owned()).or_insert(stamp);
+                            }
+                        }
+                        document.insert("typing_began".to_owned(), Value::Bool(true));
+                        let detail = format!(
+                            "{detail}; a raw slash command typing may have reached is never \
+                             typed or flushed again (#2838)"
+                        );
+                        file_undelivered(
+                            &directories,
+                            &inflight_path,
+                            document,
+                            &detail,
+                            "possibly_submitted",
+                        )?;
+                        quarantined.push(identifier.clone());
+                        break 'retry;
+                    }
                     // A cancel that landed while typing wins over the
                     // write-back (#1775 (c)): nothing was typed, so the record
                     // is set aside from inflight, never returned to inbox/.
@@ -3815,14 +4188,17 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 Ok(Delivered::Misrouted(detail)) => {
                     // The wrong program was interrupted and told to ignore the prompt. Retry
                     // from readiness, which re-resolves and re-verifies the recipient;
-                    // quarantine once the same message misroutes again.
+                    // quarantine once the same message misroutes again. A raw slash
+                    // command is quarantined on the first one (#2838): it was typed,
+                    // and no countermand proves a harness did not act on it.
                     let mut misroutes = document
                         .get("misroutes")
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
                     misroutes.push(json!({"at": unix_seconds(), "error": detail}));
-                    let exhausted = misroutes.len() >= MAX_MISROUTES;
+                    let exhausted =
+                        document.contains_key("raw_slash") || misroutes.len() >= MAX_MISROUTES;
                     document.insert("misroutes".to_owned(), Value::Array(misroutes));
                     if exhausted {
                         // The transcript proof has the last word before this misroute filing
@@ -3856,8 +4232,17 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         document.insert("delivery_error".to_owned(), json!(detail));
                         document.insert("probable_misroute".to_owned(), Value::Bool(true));
                         document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
-                        misrouted_reach(&info.pane_id, &detail)
-                            .record(&mut document, &info.pane_id);
+                        if document.contains_key("raw_slash") {
+                            Reach::unproven(format!(
+                                "the raw slash command was typed and misrouted in pane {}; \
+                                 whether a harness acted on it is unproven, so it is never \
+                                 typed again (#2838)",
+                                info.pane_id
+                            ))
+                        } else {
+                            misrouted_reach(&info.pane_id, &detail)
+                        }
+                        .record(&mut document, &info.pane_id);
                         strip_paste_stamps(&mut document);
                         atomic_json(&inflight_path, &Value::Object(document))?;
                         let failed_path = directories
@@ -3907,12 +4292,18 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     strip_paste_stamps(&mut document);
                     record_verified_submission(&mut document, verified);
                     // A `/goal` command typed raw is proved by the harness's answer, which the
-                    // chat bridge quotes in its reply: see `crate::goal_command`.
-                    if let Some(evidence) = evidence.filter(|_| {
-                        message_text(&document)
+                    // chat bridge quotes in its reply: see `crate::goal_command`. A raw slash
+                    // command that is not goal-shaped keeps its answer as `slash_answer`
+                    // (#2838); the transcript proof never supplies one, since it is
+                    // suppressed for a raw slash item.
+                    if let Some(evidence) = evidence {
+                        if message_text(&document)
                             .is_ok_and(|text| crate::goal_command::argument(&text).is_some())
-                    }) {
-                        document.insert("goal_answer".to_owned(), json!(evidence));
+                        {
+                            document.insert("goal_answer".to_owned(), json!(evidence));
+                        } else if matches!(valid_raw_slash(&document), Ok(Some(_))) {
+                            document.insert("slash_answer".to_owned(), json!(evidence));
+                        }
                     }
                     // A prompt the agent queued behind its running turn was
                     // delivered all the same; it is recorded `queued`, never
@@ -3951,18 +4342,32 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     // Whether it reached the target pane, from this delivery's own record and
                     // one look at the target now (#2875).
                     let written = tracking.document.borrow().clone();
-                    reached_pane(
-                        client,
-                        &info,
-                        &typed,
-                        &DeliveryEvidence {
-                            written: &written,
-                            typing_began: written.contains_key("paste_started_at"),
-                            baseline: TranscriptBaseline::from_document(&document).as_ref(),
-                        },
-                        &detail,
-                        probable_misroute,
-                    )
+                    if document.contains_key("raw_slash") {
+                        // #2838: no look after the fact decides a slash
+                        // command — its echo is not arrival and a settled
+                        // absence is not non-arrival — so the filing (and
+                        // its receipt's resend advice) stays unproven, as
+                        // the arrival recheck already holds.
+                        Reach::unproven(format!(
+                            "the raw slash command in pane {} ended without a harness \
+                             answer, so whether the harness acted on it is unproven and \
+                             it is never typed again (#2838)",
+                            info.pane_id
+                        ))
+                    } else {
+                        reached_pane(
+                            client,
+                            &info,
+                            &typed,
+                            &DeliveryEvidence {
+                                written: &written,
+                                typing_began: written.contains_key("paste_started_at"),
+                                baseline: TranscriptBaseline::from_document(&document).as_ref(),
+                            },
+                            &detail,
+                            probable_misroute,
+                        )
+                    }
                     .record(&mut document, &info.pane_id);
                     strip_paste_stamps(&mut document);
                     atomic_json(&inflight_path, &Value::Object(document))?;
@@ -4197,6 +4602,42 @@ pub(crate) fn existing_id(root: &Path, message_id: &str) -> AgentResult<Option<E
     }))
 }
 
+/// Refuse a raw slash send naming an id another item already holds (#2838):
+/// a same-id resend answers the existing item, so answering a different
+/// text or provenance as this command's outcome would be false, and typing
+/// over it could type a second command. The identical text and provenance
+/// is the resend the existing-id paths answer as before.
+pub(crate) fn refuse_raw_slash_id_mismatch(
+    root: &Path,
+    message_id: &str,
+    text: &str,
+    stamps: &EnqueueStamps,
+) -> AgentResult<()> {
+    let Some(provenance) = &stamps.raw_slash else {
+        return Ok(());
+    };
+    let text = check_raw_slash_provenance(provenance)
+        .and_then(|()| crate::sender_header::validate_raw_slash(text))
+        .map_err(AgentError::delivery)?;
+    let filename = format!("{message_id}.json");
+    let document = QueueDirectories::new(root)
+        .states()
+        .iter()
+        .find_map(|(directory, _)| load_message(&directory.join(&filename)).ok());
+    let Some(document) = document else {
+        return Ok(());
+    };
+    if document.get("text").and_then(Value::as_str) == Some(text.as_str())
+        && valid_raw_slash(&document).is_ok_and(|held| held.as_ref() == Some(provenance))
+    {
+        return Ok(());
+    }
+    Err(AgentError::delivery(format!(
+        "message {message_id} already holds a different item, not this raw slash command \
+         with this provenance; nothing new was queued or typed (#2838)"
+    )))
+}
+
 /// A delivered [`QueueResult`] for an id a same-id resend found already delivered.
 pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
     QueueResult {
@@ -4229,6 +4670,25 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
     document: &Map<String, Value>,
     runtime: &dyn AgentRuntime,
 ) -> (Option<String>, Reach) {
+    // #2838: no later look proves a slash command either way. Its echo or
+    // an identical earlier command on screen is not arrival, and absence
+    // is not non-arrival, so a typed or possibly submitted filing stays
+    // unproven and is never requeued; only a filing recording that nothing
+    // was typed may go back to pending.
+    if document.contains_key("raw_slash") {
+        return (
+            None,
+            if typing_may_have_reached(document) {
+                Reach::unproven(
+                    "a raw slash command typing may have reached can be proved neither \
+                     delivered nor undelivered afterwards, so it is never typed again (#2838)"
+                        .to_owned(),
+                )
+            } else {
+                Reach::no("nothing was typed into the target pane".to_owned())
+            },
+        );
+    }
     let typed = document
         .get("typed_as")
         .and_then(Value::as_str)
@@ -4340,6 +4800,15 @@ pub(crate) fn requeue_failed_id(
     let filename = format!("{message_id}.json");
     let failed_path = directories.failed.join(&filename);
     let mut document = load_message(&failed_path)?;
+    // #2838, weighed before the stamps below are cleared: a slash command
+    // typing may have reached is never requeued, whatever verdict a caller
+    // brought. One never typed goes back to `inbox.v2/` with its provenance.
+    if agent_queue::queue::raw_slash_typing_may_have_reached(&document) {
+        return Err(AgentError::delivery(format!(
+            "message {message_id} is a raw slash command typing may already have reached; \
+             it will not be requeued or typed again (#2838)"
+        )));
+    }
     for field in [
         "possibly_submitted",
         "delivery_error",
@@ -4383,6 +4852,7 @@ pub(crate) fn requeue_failed_id(
     atomic_json(&failed_path, &Value::Object(document.clone()))?;
     let lane = if document.contains_key(agent_queue::queue::NOT_AFTER)
         || document.contains_key(agent_queue::queue::SUPERSEDE_KEY)
+        || document.contains_key("raw_slash")
     {
         agent_queue::queue::prepare_lane(root, &directories.inbox_v2)?;
         &directories.inbox_v2
@@ -4427,6 +4897,10 @@ fn reclassify_failed_delivered_locked(
         return Ok(false);
     }
     let mut document = load_message(&failed_path)?;
+    if document.contains_key("raw_slash") {
+        // #2838: a transcript never reclassifies a slash command.
+        return Ok(false);
+    }
     document.insert("transcript_proof".to_owned(), json!(proof));
     record_verified_submission(&mut document, true);
     document.insert("delivery_state".to_owned(), json!("queued"));
@@ -4539,6 +5013,7 @@ pub(crate) fn queue_identified_managed(
     // (#2874). A failed filing is answered as filed here; the managed queue path rechecks
     // its arrival first, where a client can read the target.
     if let Some(identifier) = message_id {
+        refuse_raw_slash_id_mismatch(root, identifier, text, stamps)?;
         if let Some(existing) = existing_id(root, identifier)? {
             return answer_existing_queue_only(root, identifier, existing);
         }
@@ -4862,6 +5337,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
     // nothing new (#2874): a duplicate-id refusal told the sender nothing, and a resend
     // under a new id could type the prompt twice.
     if let Some(identifier) = message_id {
+        refuse_raw_slash_id_mismatch(root, identifier, text, stamps)?;
         if let Some(existing) = existing_id(root, identifier)? {
             return answer_existing_id(
                 client,
@@ -4916,6 +5392,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
             // A concurrent sender queued this explicit id between the look above and the
             // enqueue: answer its state, as the look would have.
             if let Some(identifier) = message_id {
+                refuse_raw_slash_id_mismatch(root, identifier, text, stamps)?;
                 if let Ok(Some(existing)) = existing_id(root, identifier) {
                     return answer_existing_id(
                         client,
@@ -5443,13 +5920,13 @@ pub(crate) fn verified_submission(root: &Path, message_id: &str) -> bool {
         })
 }
 
-/// Whether the pending item `document` was ever typed: a paste of it stranded in a composer,
-/// or text recorded as typed. Such an item is not set aside by the pending bound, whose notice
+/// Whether typing may ever have reached the pending item `document`:
+/// a paste stranded in a composer, text recorded as typed, any other
+/// typing stamp, or the `possibly_submitted` flag alone (#2838). Such an
+/// item is not set aside by the pending bound, whose notice
 /// promises the prompt was never typed.
 fn ever_typed(document: &Map<String, Value>) -> bool {
-    ["stranded_at", "typed_as", "paste_started_at", "paste_label"]
-        .iter()
-        .any(|key| document.contains_key(*key))
+    typing_may_have_reached(document)
 }
 
 /// Set aside, as `expired`, every queued prompt in `root` that was never typed and was queued
@@ -5759,7 +6236,11 @@ pub fn cancel(root: &Path, message_id: &str, reason: &str) -> AgentResult<Cancel
 
 /// [`cancel`] for a caller that holds the queue's delivery lock, so no drain can be typing: a
 /// prompt still waiting is set aside untyped at once rather than left for the next drain (#1020
-/// agentctl-rebind-queue-target). Any other phase is reported as [`cancel`] reports it.
+/// agentctl-rebind-queue-target). Any other phase is reported as [`cancel`] reports it, and so
+/// is a `raw_slash` command typing may already have reached (#2838): [`cancel`] leaves it
+/// pending under its tombstone for the next drain to file possibly-submitted, and setting it
+/// aside here would delete its flag and stamps and relabel it untyped — the held lock proves
+/// no drain is typing it *now*, not that none ever did.
 pub(crate) fn cancel_holding_delivery(
     root: &Path,
     message_id: &str,
@@ -5770,20 +6251,22 @@ pub(crate) fn cancel_holding_delivery(
         return Ok(outcome);
     }
     let directories = agent_queue::queue::QueueDirectories::new(root);
+    // Every lane first: an untyped copy set aside before a typed one
+    // was seen would report SetAside for an id still pending typed.
+    let mut waiting = Vec::new();
     for inbox in [&directories.inbox, &directories.inbox_v2] {
         let item = inbox.join(format!("{message_id}.json"));
         if fs::symlink_metadata(&item).is_ok() {
             let document = agent_queue::queue::load_message(&item)?;
-            agent_queue::queue::set_aside(
-                root,
-                &directories,
-                &item,
-                document,
-                "cancelled",
-                reason,
-            )?;
-            return Ok(CancelOutcome::SetAside);
+            if agent_queue::queue::raw_slash_typing_may_have_reached(&document) {
+                return Ok(CancelOutcome::Pending);
+            }
+            waiting.push((item, document));
         }
+    }
+    if let Some((item, document)) = waiting.into_iter().next() {
+        agent_queue::queue::set_aside(root, &directories, &item, document, "cancelled", reason)?;
+        return Ok(CancelOutcome::SetAside);
     }
     Ok(outcome)
 }
@@ -6465,6 +6948,12 @@ fn delivery_proof<A: AgentApi + ?Sized>(
     runtime: &dyn AgentRuntime,
     screen_proof_blocked: bool,
 ) -> Option<String> {
+    // A slash command is proved only by the harness's answer at typing
+    // time (#2838): its echo above the composer, or a transcript turn an
+    // identical earlier command left, never rescues or reclassifies it.
+    if document.contains_key("raw_slash") {
+        return None;
+    }
     if !screen_proof_blocked {
         let baseline = TranscriptBaseline::from_document(document);
         let state = screen_transcript(client, info, text);
@@ -7047,6 +7536,18 @@ fn deliver_one<A: AgentApi + ?Sized>(
                 recipient_changed: true,
             })
         }
+        // #2838: the queue stamps typing durably before a slash command's
+        // first input effect, so an unstamped generic failure (a record or
+        // screen read on the way there) typed nothing and stays pending,
+        // rather than losing the command as possibly submitted.
+        Err(error)
+            if runtime.raw_slash().is_some() && runtime.typed_anything() == Some(false) =>
+        {
+            return Ok(Delivered::NotStaged(format!(
+                "pane {}: {error}; nothing was typed",
+                info.pane_id
+            )))
+        }
         Err(error) => {
             return Err(AgentError::delivery(format!(
                 "pane {} agent-prompt outcome is unknown; prompt may have been submitted: {error}",
@@ -7075,6 +7576,17 @@ fn deliver_one<A: AgentApi + ?Sized>(
             })
         }
         Submission::NotStaged(reason) => return Ok(Delivered::NotStaged(reason)),
+        // #2838: a lifecycle transition is no harness answer, so an
+        // unconfirmed slash submission is possibly submitted, never
+        // confirmed by the working wait below.
+        Submission::Unconfirmed if runtime.raw_slash().is_some() => {
+            return Err(AgentError::delivery(format!(
+                "pane {} slash submission showed no harness answer; prompt may have been \
+                 submitted",
+                info.pane_id
+            ))
+            .into())
+        }
         Submission::Unconfirmed => {}
     }
     // A confirmation key (such as a goal-replacement Enter) can itself misroute.
@@ -7109,6 +7621,10 @@ fn deliver_one<A: AgentApi + ?Sized>(
     // instead of quarantined as possibly submitted.
     let withdraw_at_deadline =
         |error: &AdapterError| -> Option<std::result::Result<Delivered, Undelivered>> {
+            if runtime.raw_slash().is_some() {
+                // #2838: never taken back to stay pending and be typed again.
+                return None;
+            }
             match client.withdraw_staged_prompt(&info.pane_id, runtime) {
                 Ok(Some(detail)) => Some(Ok(Delivered::NotStaged(detail))),
                 Ok(None) => None,
@@ -8036,6 +8552,11 @@ pub(crate) fn raw_prompt(document: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn owner_prompt(identifier: &str, document: &Map<String, Value>) -> bool {
+    // #2838: a caller-chosen chat-shaped id never buys a raw slash
+    // command the owner's place (or raw owner-prompt handling at all).
+    if document.contains_key("raw_slash") {
+        return false;
+    }
     let request = |id: &str| crate::chat_runtime::request_key_of_message(id).is_some();
     request(identifier)
         || document
@@ -8268,6 +8789,8 @@ fn io_error(action: &str, path: &Path, error: io::Error) -> AgentError {
 mod tests {
     // #2874/#2875: definite delivery states (deadline-free typing, reached_pane, receipt).
     mod definite_state;
+    // #2838: authorized bare slash commands in the queue.
+    mod raw_slash;
 
     #[test]
     fn a_stranded_prompts_flush_is_never_refused_for_its_text() {
@@ -13534,6 +14057,7 @@ mod tests {
             document: std::cell::RefCell::new(document),
             paste_label: std::cell::RefCell::new(None),
             stranded: false,
+            working_timeout: None,
         };
         tracking.input_started();
         let stamped = load_message(&path).unwrap();

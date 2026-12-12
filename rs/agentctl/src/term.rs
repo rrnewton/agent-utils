@@ -473,6 +473,15 @@ impl AgentApi for TmuxBackend {
         text: &str,
         runtime: &dyn AgentRuntime,
     ) -> Result<Submission> {
+        // A raw slash command is proved by the harness's answer row, which only the
+        // managed workspace client reads (#2838); this bare backend has no record to
+        // prove it against, so it refuses before typing rather than typing unproved.
+        if runtime.raw_slash().is_some() {
+            return Ok(Submission::NotStaged(format!(
+                "pane {pane_id}: a raw slash command needs the managed delivery path that \
+                 proves the harness's answer row, not the tmux backend alone; nothing was typed"
+            )));
+        }
         let harness = match PaneTerminal::pane_info(self, &PaneId::from(pane_id)) {
             Ok(info) => info.agent.unwrap_or_default(),
             Err(error) => {

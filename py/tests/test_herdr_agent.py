@@ -978,6 +978,72 @@ def test_queues_using_rust_only_lanes_are_refused_before_anything_is_typed(
     assert sorted(path.name for path in (root / "inbox").iterdir()) == ["first.json"]
 
 
+@pytest.mark.parametrize("lane", ["inbox.v2", "inbox"])
+def test_a_proved_raw_slash_command_is_never_typed_by_this_edition(
+    tmp_path: Path, lane: str,
+) -> None:
+    # #2838: the Rust edition queues a proved bare slash command in
+    # inbox.v2/ with its raw_slash provenance. This edition refuses to drain,
+    # deliver or enqueue beside it (and beside one found in inbox/), typing
+    # nothing.
+    root = tmp_path / "queue"
+    enqueue(str(root), "an ordinary prompt", message_id="first")
+    # Only the key is read here; the provenance under it is the Rust edition's.
+    document = {"id": "raw-1", "text": "/compact", "raw_slash": {"sender": "lead"}}
+    if lane == "inbox":
+        (root / "inbox" / "raw-1.json").write_text(json.dumps(document), encoding="utf-8")
+    else:
+        (root / lane).mkdir(mode=0o700)
+        (root / lane / "raw-1.json").write_text(json.dumps(document), encoding="utf-8")
+    fake = FakeAgentHerdr(["idle"])
+    for operation in (
+        lambda: drain(client(fake), target(), str(root)),
+        lambda: send(client(fake), target(), str(root), "another prompt"),
+        lambda: enqueue(str(root), "another prompt"),
+    ):
+        with pytest.raises(AgentDeliveryError, match="proved bare slash"):
+            operation()
+    assert fake.runs == []
+    assert json.loads((root / lane / "raw-1.json").read_text(encoding="utf-8")) == document
+
+
+def test_a_typed_raw_slash_filing_is_never_rechecked_requeued_or_reclassified(
+    tmp_path: Path,
+) -> None:
+    # #2838: a typed, misrouted Rust filing whose echo this edition might
+    # read as arrival (or whose absence it might read as non-arrival) stands
+    # byte for byte: no proof, no requeue stripping its stamps for a later
+    # Rust drain, no reclassification, and a same-id send refuses honestly.
+    root = tmp_path / "queue"
+    enqueue(str(root), "an ordinary prompt", message_id="first")
+    document = {
+        "id": "raw-1", "text": "/compact", "raw": True,
+        "raw_slash": {"sender": "lead", "proof": "manager", "sender_token": "g"},
+        "typing_began": True, "possibly_submitted": True,
+        "probable_misroute": True, "reached_target": "proven_not",
+        "delivery_error": "it reached another program",
+    }
+    failed = root / "failed"
+    failed.mkdir(mode=0o700, exist_ok=True)
+    (failed / "raw-1.json").write_text(json.dumps(document), encoding="utf-8")
+    before = (failed / "raw-1.json").read_bytes()
+    fake = FakeAgentHerdr(["idle"])
+    fake.read_text = "❯ /compact\n"
+    info = fake.pane_info("w1:p1")
+    proof, verdict, _evidence = agent_api.arrival_recheck(client(fake), info, document)
+    assert proof is None and verdict == agent_api.REACHED_UNPROVEN
+    assert agent_api.reclassify_unproven(client(fake), info, str(root)) == []
+    assert not agent_api.reclassify_failed_delivered(str(root), "raw-1", "echo", "w1:p1")
+    with pytest.raises(AgentDeliveryError, match="only the Rust edition"):
+        agent_api.requeue_failed_id(str(root), "raw-1")
+    with pytest.raises(AgentPossiblySubmitted, match="only the Rust edition"):
+        send(client(fake), target(), str(root), "again", message_id="raw-1")
+    assert fake.runs == []
+    assert (failed / "raw-1.json").read_bytes() == before
+    assert not (root / "inbox.v2" / "raw-1.json").exists()
+    assert not (root / "processed" / "raw-1.json").exists()
+
+
 def test_prompts_set_aside_by_the_rust_edition_neither_block_nor_return(tmp_path: Path) -> None:
     root = tmp_path / "queue"
     enqueue(str(root), "an ordinary prompt", message_id="first")
