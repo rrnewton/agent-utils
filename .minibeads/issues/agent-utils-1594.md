@@ -25,3 +25,40 @@ Decide the contract's size budget explicitly (shard the job, or raise/split the 
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #134 nightly-timeout-notifier (https://github.com/rrnewton/agent-utils/issues/134) during Request 098 triage. The GitHub issue is the auto-created series tracker; keep it open while nightly is red.
+
+Measured 2026-12-11 ET from scheduled run 48874233890 on `27fda0430`.
+Setup took 78 seconds. The contract step was cancelled at the 90-minute job
+timeout. Of 391 DAG steps, 108 started, 104 finished, 32 failed, 4 were
+running, and 283 never launched. Finished step time summed to 19,219 seconds
+on a four-CPU hosted runner. This is not one hang or one serial step.
+
+Slow finished work included `rust.agentctl.test` at 1,173 seconds,
+`repository.build.rust-launchers` at 868, a browser residency check at 745,
+Rust adapter and release builds at 644 and 639, and lifecycle namespace
+shards at 481 to 641 seconds each. At cancellation, three agentctl cross
+differentials and one browser check were running. Adapter caches also built
+with no key because offline Cargo metadata failed, but caching alone cannot
+close a gap of this size.
+
+The notifier slice moves notification to a separate job. It runs only for a
+scheduled failure or cancellation, keeps the one open nightly issue, and
+names a timeout from the finished job's measured duration.
+
+Measured sharding plan, before any timeout change:
+
+1. Add an explicit validation group selection to `scripts/validate.py`,
+   reusing the existing group labels and selected graph. Unknown groups
+   refuse. An inventory test proves the nightly matrix covers every group
+   exactly once as owned work; shared dependencies may repeat.
+2. Start with eight hosted jobs: hygiene/docs/packages; Python components;
+   Python lifecycle; Rust workspace; cross; timeline browser; vibe-talk
+   builds and unit work; vibe-talk page and browser work. Keep the same
+   setup and partial-coverage declarations in each job.
+3. The coordinator authorizes one manual dispatch to measure each job.
+   Rebalance by measured job time, not step count. Split browser or lifecycle
+   work further only if a job still approaches its budget.
+4. Fix or attribute the 32 hosted failures already visible before
+   cancellation. Sharding can expose the rest; it cannot make those green.
+5. Keep the nightly issue open until a scheduled run is observed green.
+
+[spacecraft-preview] Notifier slice and measurement, 2026-12-11 ET.

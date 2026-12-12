@@ -1402,6 +1402,26 @@ def test_ci_runs_the_whole_graph_past_a_failure() -> None:
     assert "python3 scripts/validate.py --all --keep-going" in _runs(nightly)
 
 
+
+def test_the_nightly_notifier_survives_a_job_timeout() -> None:
+    workflow = _workflow("nightly-all.yml")
+    everything = _job(workflow, "everything")
+    notify = _job(workflow, "notify")
+    assert notify["needs"] == "everything"
+    condition = " ".join(str(notify["if"]).split())
+    assert condition == (
+        "always() && github.event_name == 'schedule' && "
+        "(needs.everything.result == 'failure' || needs.everything.result == 'cancelled')"
+    )
+    assert not any("github-script" in str(step.get("uses", "")) for step in _steps(everything))
+    [step] = _steps(notify)
+    script = str(step["with"]["script"])  # type: ignore[index]
+    assert "labels: 'nightly'" in script
+    assert "open[0].number" in script
+    assert "timed out after" in script
+    assert "was cancelled after" in script
+
+
 def test_the_rust_suites_run_past_a_failing_test_binary() -> None:
     by_tag = dag_from_path(REPO_ROOT / "validation.dag.yaml").by_tag()
     unit = by_tag["vibe-talk.test.unit"].cmd

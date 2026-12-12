@@ -140,14 +140,42 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
+  # A separate job, because a step in the timed-out job cannot be trusted to
+  # run after the 90-minute cancellation (#1594 nightly-timeout-notifier).
+  notify:
+    needs: everything
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (needs.everything.result == 'failure' || needs.everything.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
       # A failure here is about MAIN, not about a pull request, so it has to reach somebody. An
       # issue rather than a silent red tick on a page nobody opens in the morning.
       - name: say so, on main, where it will be seen
-        if: failure() && github.event_name == 'schedule'
+        env:
+          RESULT: ${{ needs.everything.result }}
         uses: actions/github-script@v7
         with:
           script: |
             const title = `nightly-all: the portable contract failed on main`;
+            const { data: jobs } = await github.rest.actions.listJobsForWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+            });
+            const everything = jobs.jobs.find(job => job.name === 'everything');
+            const minutes = everything && everything.completed_at
+              ? (Date.parse(everything.completed_at) - Date.parse(everything.started_at)) / 60000
+              : 0;
+            const outcome = process.env.RESULT === 'cancelled'
+              ? (minutes >= 89
+                  ? `timed out after ${minutes.toFixed(1)} minutes (90-minute job timeout)`
+                  : `was cancelled after ${minutes.toFixed(1)} minutes`)
+              : 'failed';
             // One open issue, not one per night: a nightly that has been red for a week should be
             // a single thread with a week of comments, not seven issues nobody closes.
             const { data: open } = await github.rest.issues.listForRepo({
@@ -157,7 +185,7 @@ jobs:
               labels: 'nightly',
             });
             const body = [
-              `[github-actions] The nightly portable-contract run failed on \`main\`.`,
+              `[github-actions] The nightly portable-contract run ${outcome} on \`main\`.`,
               ``,
               `Commit: ${context.sha}`,
               `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
