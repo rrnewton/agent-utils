@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.10] - 2026-12-13
+
+### Fixed
+
+- `health --blank-working` is not ok on episode state it could not trust
+  (#3024 blank-working-state-failures): an episode that cannot be read,
+  recorded or ended, or whose recorded sighting is after the pass, is
+  named in the report and exits 1, so an unwritable first sight no longer
+  stays green at 0 minutes for ever. A recorded episode at or past the
+  threshold is red unprobed too, with no alert on no evidence, and the
+  episode is one bounded private regular file, so a pipe or a link where
+  it belongs is refused rather than waited on or followed. Recovery still
+  clears an unreadable episode, and a probe failure by itself stays ok.
+
 ## [0.3.9] - 2026-12-13
 
 ### Fixed
