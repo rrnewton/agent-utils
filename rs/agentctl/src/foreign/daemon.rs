@@ -150,7 +150,7 @@ impl Daemon {
         let record = proc.ownership().cloned();
         let complete = proc.finish();
         if let Some(report) = proc.cleanup() {
-            if report.killed > 0 {
+            if report.killed > 0 || !report.unproven.is_empty() {
                 self.append(&format!(
                     "===HARNESS CLEANUP {} {}===",
                     now_iso(),
@@ -196,6 +196,13 @@ impl Daemon {
                     report.describe()
                 ),
             ));
+        }
+        if !report.unproven.is_empty() {
+            self.append(&format!(
+                "===HARNESS CLEANUP {} {}===",
+                now_iso(),
+                report.describe()
+            ))?;
         }
         remove_active_harness_at(&self.base, &self.name, &record)
     }

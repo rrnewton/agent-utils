@@ -23,7 +23,7 @@ from typing import Protocol
 
 import pytest
 
-from agentctl.foreign import lib, ownership
+from agentctl.foreign import agent_runner, lib, ownership
 from agentctl.procstat import ProcessStat
 
 PY_ROOT = Path(ownership.__file__).resolve().parents[2]
@@ -1085,6 +1085,241 @@ def test_a_recycled_session_number_is_never_signalled(child: subprocess.Popen[by
     assert any(f"pid {child.pid}" in item for item in report.unproven)
     time.sleep(0.05)
     assert _running(child.pid, int(exact.started_at or "0"))
+
+
+def _session_sleep(descendants: _Descendants, generation: str | None = None) -> subprocess.Popen[bytes]:
+    environment = dict(os.environ)
+    environment.pop(ownership.GENERATION_ENV, None)
+    if generation is not None:
+        environment[ownership.GENERATION_ENV] = generation
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        start_new_session=True, env=environment,
+    )
+    descendants.add(process.pid)
+    return process
+
+
+def _reaped_leader_and_generation_candidate(
+    descendants: _Descendants,
+) -> tuple[subprocess.Popen[bytes], ownership.HarnessRecord]:
+    """A reaped leader and one live sleep carrying only this turn's generation."""
+    leader = _session_sleep(descendants)
+    identity = _identity(leader.pid)
+    generation = secrets.token_hex(16)
+    candidate = _session_sleep(descendants, generation)
+    leader.kill()
+    leader.wait(timeout=10)
+    record = ownership.HarnessRecord(
+        runner=ownership.ProcessIdentity(1, "1", identity.boot_id),
+        leader=identity, process_group=leader.pid, generation=generation,
+        containment=ownership.CONTAINMENT_PROCESS,
+    )
+    return candidate, record
+
+
+def _reap(process: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(OSError):
+        process.kill()
+    process.wait(timeout=10)
+
+
+def _assert_untouched(process: subprocess.Popen[bytes]) -> None:
+    assert process.poll() is None
+    current = _stat(process.pid)
+    assert current is not None and current.state not in ("T", "t", "Z", "X", "x"), current
+
+
+def test_an_unprovable_generation_member_is_listed_once_and_never_signalled(
+    descendants: _Descendants, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1953: a pidfd refusal names the candidate; repeat rounds do not duplicate it."""
+    candidate, record = _reaped_leader_and_generation_candidate(descendants)
+    real_open = ownership._open_pidfd
+
+    def refuse(pid: int) -> int | None:
+        if pid == candidate.pid:
+            raise OSError(22, "Invalid argument")
+        return real_open(pid)
+
+    monkeypatch.setattr(ownership, "_open_pidfd", refuse)
+    try:
+        report = ownership.kill_harness_tree(record, wait_s=120)
+        assert report.complete and report.killed == 0, report.describe()
+        assert report.unproven == [
+            f"pid {candidate.pid} (generation proof; pid {candidate.pid} cannot be pinned: "
+            "pidfd_open refused the number)"
+        ]
+        _assert_untouched(candidate)
+    finally:
+        _reap(candidate)
+
+
+def test_a_transient_pidfd_refusal_pinned_by_a_later_round_is_not_listed(
+    descendants: _Descendants, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1953: a refusal the no-leader round then pins and kills is not unproven."""
+    candidate, record = _reaped_leader_and_generation_candidate(descendants)
+    real_open = ownership._open_pidfd
+    attempts = 0
+
+    def refuse_first(pid: int) -> int | None:
+        nonlocal attempts
+        if pid == candidate.pid:
+            attempts += 1
+            if attempts == 1:
+                raise OSError(22, "Invalid argument")
+        return real_open(pid)
+
+    monkeypatch.setattr(ownership, "_open_pidfd", refuse_first)
+    try:
+        report = ownership.kill_harness_tree(record, wait_s=120)
+        assert attempts >= 2
+        assert report.complete and report.killed == 1, report.describe()
+        assert report.unproven == []
+        assert candidate.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        _reap(candidate)
+
+
+def test_a_candidate_proven_gone_at_the_pin_is_not_listed(
+    descendants: _Descendants, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1953: no such process at the pidfd is positive death, not unproven."""
+    candidate, record = _reaped_leader_and_generation_candidate(descendants)
+    real_open = ownership._open_pidfd
+
+    def gone(pid: int) -> int | None:
+        return None if pid == candidate.pid else real_open(pid)
+
+    monkeypatch.setattr(ownership, "_open_pidfd", gone)
+    try:
+        report = ownership.kill_harness_tree(record, wait_s=120)
+        assert report.complete and report.killed == 0 and report.unproven == [], report.describe()
+        _assert_untouched(candidate)
+    finally:
+        _reap(candidate)
+
+
+def test_an_unprovable_recorded_leader_is_listed_once(
+    descendants: _Descendants, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1953: one recorded-leader entry, not that plus a session remnant."""
+    leader = _session_sleep(descendants)
+    identity = _identity(leader.pid)
+    record = ownership.HarnessRecord(
+        runner=ownership.ProcessIdentity(1, "1", identity.boot_id),
+        leader=identity, process_group=leader.pid, generation=None,
+        containment=ownership.CONTAINMENT_PROCESS,
+    )
+    real_open = ownership._open_pidfd
+
+    def refuse(pid: int) -> int | None:
+        if pid == leader.pid:
+            raise OSError(22, "Invalid argument")
+        return real_open(pid)
+
+    monkeypatch.setattr(ownership, "_open_pidfd", refuse)
+    try:
+        report = ownership.kill_harness_tree(record, wait_s=120)
+        assert report.complete and report.killed == 0, report.describe()
+        assert report.unproven == [
+            f"pid {leader.pid} (recorded leader; pid {leader.pid} cannot be pinned: "
+            "pidfd_open refused the number)"
+        ]
+        _assert_untouched(leader)
+    finally:
+        _reap(leader)
+
+
+def test_pin_member_lists_changed_vanished_and_malformed_evidence(
+    descendants: _Descendants, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1953: the proof re-read lists what it cannot prove, and raises nothing."""
+    child = _session_sleep(descendants)
+    stat = _stat(child.pid)
+    assert stat is not None
+    starttime = stat.starttime
+    identity = _identity(child.pid)
+    record = ownership.HarnessRecord(
+        runner=ownership.ProcessIdentity(1, "1", identity.boot_id),
+        leader=identity, process_group=4242, generation=None,
+        containment=ownership.CONTAINMENT_PROCESS,
+    )
+    real_read = ownership._read_stat_bytes
+    try:
+        # Same starttime in another session (the fake record's session is 20).
+        monkeypatch.setattr(
+            ownership, "_read_stat_bytes",
+            lambda pid: _fake_stat_record(pid, starttime) if pid == child.pid else real_read(pid),
+        )
+        result = ownership._pin_member(stat, "session", record)
+        assert result.verdict == ownership.UNPROVEN and result.handle is None
+        assert result.entry == f"pid {child.pid} (session proof; its session changed after it was pinned)"
+
+        reads = 0
+
+        def absent_after_pin(pid: int) -> bytes:
+            nonlocal reads
+            if pid != child.pid:
+                return real_read(pid)
+            reads += 1
+            if reads == 1:
+                return real_read(pid)
+            raise FileNotFoundError(2, "No such file or directory")
+
+        monkeypatch.setattr(ownership, "_read_stat_bytes", absent_after_pin)
+        result = ownership._pin_member(stat, "session", record)
+        assert result.verdict == ownership.UNPROVEN and result.handle is None
+        assert result.entry == (
+            f"pid {child.pid} (session proof; vanished from procfs while its pidfd was open)"
+        )
+
+        reads = 0
+
+        def malformed_after_pin(pid: int) -> bytes:
+            nonlocal reads
+            if pid != child.pid:
+                return real_read(pid)
+            reads += 1
+            return real_read(pid) if reads == 1 else b"not a stat record"
+
+        monkeypatch.setattr(ownership, "_read_stat_bytes", malformed_after_pin)
+        result = ownership._pin_member(stat, "session", record)
+        assert result.verdict == ownership.UNPROVEN and result.handle is None
+        assert result.entry == (
+            f"pid {child.pid} (session proof; cannot parse runner process {child.pid} identity)"
+        )
+        monkeypatch.undo()
+        _assert_untouched(child)
+    finally:
+        _reap(child)
+
+
+def test_cleanup_transcript_names_unproven_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1953: both runner transcript gates log a complete-but-unproven cleanup."""
+    entry = "pid 4242 (generation proof; pidfd_open refused the number)"
+    report = ownership.CleanupReport(ownership.CONTAINMENT_PROCESS, unproven=[entry])
+    events: list[str] = []
+    monkeypatch.setattr(agent_runner, "_append", lambda _name, text: events.append(text))
+    proc = ownership.OwnedHarnessProcess([sys.executable, "-c", "pass"], text=True)
+    proc.wait(timeout=10)
+    proc.cleanup = report
+    agent_runner._finish_ownership("worker", proc)
+    assert len(events) == 1 and "===HARNESS CLEANUP " in events[0] and entry in events[0]
+
+    events.clear()
+    boot = ownership.current_boot_id()
+    record = ownership.HarnessRecord(
+        runner=ownership.ProcessIdentity(1, "1", boot),
+        leader=ownership.ProcessIdentity(4242, "1", boot),
+        process_group=4242, generation=None, containment=ownership.CONTAINMENT_PROCESS,
+    )
+    monkeypatch.setattr(lib, "read_active_harness", lambda _name: record)
+    monkeypatch.setattr(ownership, "kill_harness_tree", lambda _record: report)
+    monkeypatch.setattr(lib, "remove_active_harness", lambda _name, _record: events.append("removed"))
+    agent_runner._clear_previous_harness("worker")
+    assert len(events) == 2 and entry in events[0] and events[1] == "removed"
 
 
 _FORKER = r'''

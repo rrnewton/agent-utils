@@ -965,9 +965,19 @@ def kill_harness_tree(
                 "provide pidfds to signal them safely",
             )
         return report
+    # Unproven candidates, keyed by (pid, starttime) across every round.
+    # The first entry per key wins; pinning a member removes its exact key,
+    # so a transient refusal a later round pins is never reported.
+    pending_unproven: dict[tuple[int, int], str] = {}
+    recorded_leader_key: Optional[tuple[int, int]] = None
     own_leader = leader is None
     if leader is None:
         pinned = pin(record.leader)
+        if pinned.verdict == UNPROVEN:
+            recorded_leader_key = (record.leader.pid, _minimum_start(record))
+            pending_unproven[recorded_leader_key] = (
+                f"pid {record.leader.pid} (recorded leader; {pinned.reason})"
+            )
         leader = pinned.process
         if leader is not None:
             current = _quiet_stat(leader.pid)
@@ -1002,7 +1012,7 @@ def kill_harness_tree(
             first = True
             while True:
                 if not _census_round(record, leader, leader_unreaped, runner_pid, runner_is_self,
-                                     runner_handle, members, report, scan=scan and first):
+                                     runner_handle, members, pending_unproven, scan=scan and first):
                     report.converged = True
                     break
                 first = False
@@ -1023,10 +1033,16 @@ def kill_harness_tree(
             # Anything forked after the last census (a non-converged tree)
             # is still proven by its generation or parent; go round again.
             before = len(members)
-            _census_round(record, None, False, runner_pid, runner_is_self, runner_handle, members, report,
-                          scan=scan)
+            _census_round(record, None, False, runner_pid, runner_is_self, runner_handle, members,
+                          pending_unproven, scan=scan)
             if len(members) == before or time.monotonic() >= deadline:
                 break
+        if recorded_leader_key is not None:
+            leader_pid = recorded_leader_key[0]
+            if any(pid == leader_pid for pid, _starttime in members):
+                # The census pinned the process under the leader's number.
+                pending_unproven.pop(recorded_leader_key, None)
+        report.unproven.extend(pending_unproven[key] for key in sorted(pending_unproven))
         report.remaining.extend(_describe(handle) for handle in members.values() if not handle.exited())
         if leader is not None and not leader.exited():
             report.remaining.append(_describe(leader))
@@ -1129,6 +1145,19 @@ def _tree_has_candidates(record: HarnessRecord) -> bool:
     return False
 
 
+@dataclasses.dataclass
+class _MemberPin:
+    """One census candidate: pinned, positively gone, or unproven with its entry."""
+
+    verdict: str
+    handle: Optional[PinnedProcess] = None
+    entry: Optional[str] = None
+
+
+def _unproven_entry(stat: ProcessStat, reason: str, detail: str) -> str:
+    return f"pid {stat.pid} ({reason} proof; {detail})"
+
+
 def _census_round(
     record: HarnessRecord,
     leader: Optional[ProcessHandle],
@@ -1137,7 +1166,7 @@ def _census_round(
     runner_is_self: bool,
     runner_handle: Optional[PinnedProcess],
     members: dict[tuple[int, int], ProcessHandle],
-    report: CleanupReport,
+    pending_unproven: dict[tuple[int, int], str],
     *,
     stop: bool = True,
     scan: bool = False,
@@ -1148,7 +1177,9 @@ def _census_round(
     the leader, every pinned member). ``scan`` adds every process procfs
     shows, which only the generation can prove; it is needed when an orphan
     may have been adopted outside the runner (the runner is gone or is not a
-    child subreaper), or when this kernel lists no children.
+    child subreaper), or when this kernel lists no children. A candidate a
+    proof reached but no pin could prove is named in ``pending_unproven``
+    (first entry per key); positive death and no-proof processes are not.
     """
     me = os.getpid()
     minimum = _minimum_start(record)
@@ -1170,7 +1201,6 @@ def _census_round(
         return handle is not None and not handle.exited()
 
     found = 0
-    unproven: set[int] = set()
     seen: set[int] = set()
 
     def consider(stat: ProcessStat) -> bool:
@@ -1195,17 +1225,29 @@ def _census_round(
             reason = "generation"
         if reason is None:
             if stat.session == record.process_group and not leader_present():
-                unproven.add(stat.pid)
+                pending_unproven.setdefault(
+                    (stat.pid, stat.starttime),
+                    f"pid {stat.pid} (the exited leader's session, without this turn's generation)",
+                )
             return False
-        handle = _pin_member(stat, reason, record)
-        if handle is None:
+        result = _pin_member(stat, reason, record)
+        if result.handle is None:
+            if result.entry is not None:
+                pending_unproven.setdefault((stat.pid, stat.starttime), result.entry)
             return False
+        handle = result.handle
         # The session and parent proofs hold only while their anchor still
         # holds its number; check after the member's own re-check.
         if (reason == "session" and not leader_present()) or (reason == "child" and not parent_present(stat.ppid)):
+            if not handle.exited():
+                detail = ("the leader no longer holds its session" if reason == "session"
+                          else "its parent no longer holds its number")
+                pending_unproven.setdefault((stat.pid, stat.starttime),
+                                            _unproven_entry(stat, reason, detail))
             handle.close()
             return False
         members[(stat.pid, stat.starttime)] = handle
+        pending_unproven.pop((stat.pid, stat.starttime), None)
         if stop:
             handle.send(signal.SIGSTOP)
         found += 1
@@ -1239,10 +1281,6 @@ def _census_round(
             if stat.pid not in seen:
                 seen.add(stat.pid)
                 consider(stat)
-    for pid in sorted(unproven):
-        entry = f"pid {pid} (the exited leader's session, without this turn's generation)"
-        if entry not in report.unproven:
-            report.unproven.append(entry)
     return found
 
 
@@ -1271,31 +1309,54 @@ def _children_supported() -> bool:
         return False
 
 
-def _pin_member(stat: ProcessStat, reason: str, record: HarnessRecord) -> Optional[PinnedProcess]:
+def _pin_member(stat: ProcessStat, reason: str, record: HarnessRecord) -> _MemberPin:
+    """Pin one proof-carrying candidate through :func:`pin`, then re-check its proof.
+
+    Positive death evidence is ``GONE`` and is never listed. Every other
+    refusal is ``UNPROVEN`` with its reason, including a raised pin or
+    procfs error: one malformed member must not abort a census that has
+    stopped others. Leader and runner pin errors still propagate.
+    """
+
+    def listed(detail: str) -> _MemberPin:
+        return _MemberPin(UNPROVEN, entry=_unproven_entry(stat, reason, detail))
+
     try:
-        descriptor = _open_pidfd(stat.pid)
-    except OSError:
-        return None
-    if descriptor is None:
-        return None
-    process = PinnedProcess(stat.pid, descriptor, stat.starttime)
-    after = _quiet_stat(stat.pid)
-    proven = (
-        after is not None
-        and after.starttime == stat.starttime
-        and after.state not in _DEAD_STATES
-        and (
-            (reason == "session" and after.session == record.process_group)
-            or (reason == "child" and after.ppid == stat.ppid)
-            or (reason == "generation" and record.generation is not None
-                and carries_generation(stat.pid, record.generation))
-        )
-        and not process.exited()
-    )
-    if not proven:
-        process.close()
-        return None
-    return process
+        # The caller has already proved the leader's boot is current, and
+        # only proof-carrying candidates reach here.
+        result = pin(ProcessIdentity(stat.pid, str(stat.starttime), record.leader.boot_id))
+    except (AgentOperationError, OSError) as exc:
+        return listed(str(exc))
+    if result.verdict == GONE:
+        return _MemberPin(GONE)
+    if result.process is None:
+        return listed(result.reason)
+    process = result.process
+    keep = False
+    try:
+        try:
+            after = read_stat(stat.pid)
+        except (AgentOperationError, OSError) as exc:
+            return _MemberPin(GONE) if process.exited() else listed(str(exc))
+        if after is None:
+            if process.exited():
+                return _MemberPin(GONE)
+            return listed("vanished from procfs while its pidfd was open")
+        if after.starttime != stat.starttime or after.state in _DEAD_STATES or process.exited():
+            return _MemberPin(GONE)
+        if reason == "session" and after.session != record.process_group:
+            return listed("its session changed after it was pinned")
+        if reason == "child" and after.ppid != stat.ppid:
+            return listed("its parent changed after it was pinned")
+        if reason == "generation" and not (
+                record.generation is not None and carries_generation(stat.pid, record.generation)):
+            # Scrubbed or unreadable environ; do not claim which.
+            return listed("its generation was no longer shown after it was pinned")
+        keep = True
+        return _MemberPin(ALIVE, handle=process)
+    finally:
+        if not keep:
+            process.close()
 
 
 def _peel_children(leader: ChildHandle, report: CleanupReport, deadline: float) -> None:

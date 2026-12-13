@@ -11,7 +11,7 @@
 //! cleanup ([`kill_harness_tree`], cgroup v2 helpers, [`tree_alive`]).
 //! Spawning an owned harness lives elsewhere.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1775,31 +1775,99 @@ enum Proof {
     Generation,
 }
 
-fn pin_member_at(
+impl Proof {
+    fn as_str(self) -> &'static str {
+        match self {
+            Proof::Session => "session",
+            Proof::Child => "child",
+            Proof::Generation => "generation",
+        }
+    }
+}
+
+/// One census candidate: pinned, positively gone, or unproven with its entry.
+#[derive(Debug)]
+enum MemberPin {
+    Pinned(PinnedProcess),
+    Gone,
+    Unproven(String),
+}
+
+fn unproven_entry(stat: &ProcessStat, reason: Proof, detail: &str) -> String {
+    format!("pid {} ({} proof; {detail})", stat.pid, reason.as_str())
+}
+
+/// Pin one proof-carrying candidate through [`pin_impl`], then re-check its
+/// proof. Positive death evidence is [`MemberPin::Gone`] and is never
+/// listed. Every other refusal is unproven with its reason, including a
+/// raised pin or procfs error: one malformed member must not abort a census
+/// that has stopped others. Leader and runner pin errors still propagate.
+/// The handle drops (closing its pidfd) on every non-pinned path.
+fn pin_member_impl(
     proc_root: &Path,
     stat: &ProcessStat,
     reason: Proof,
     record: &HarnessRecord,
-) -> Option<PinnedProcess> {
-    let descriptor = open_pidfd(stat.pid).ok()??;
-    let process = PinnedProcess {
-        pid: stat.pid,
-        starttime: stat.starttime,
-        descriptor,
+    open: &dyn Fn(i64) -> std::io::Result<Option<OwnedFd>>,
+) -> MemberPin {
+    let listed = |detail: &str| MemberPin::Unproven(unproven_entry(stat, reason, detail));
+    // The caller has already proved the leader's boot is current, and only
+    // proof-carrying candidates reach here.
+    let identity = ProcessIdentity::new(
+        stat.pid,
+        Some(stat.starttime.to_string()),
+        record.leader.boot_id.clone(),
+    );
+    let result = match pin_impl(proc_root, &identity, None, open) {
+        Ok(result) => result,
+        Err(error) => return listed(&error.message),
     };
-    let after = quiet_stat_at(proc_root, stat.pid)?;
-    let proven = after.starttime == stat.starttime
-        && !DEAD_STATES.contains(&after.state.as_str())
-        && match reason {
-            Proof::Session => Some(after.session) == record.process_group,
-            Proof::Child => after.ppid == stat.ppid,
-            Proof::Generation => record
-                .generation
-                .as_deref()
-                .is_some_and(|generation| carries_generation_at(proc_root, stat.pid, generation)),
+    if result.verdict == PinVerdict::Gone {
+        return MemberPin::Gone;
+    }
+    let Some(process) = result.process else {
+        return listed(&result.reason);
+    };
+    let after = match read_stat_at(proc_root, stat.pid) {
+        Ok(after) => after,
+        Err(error) => {
+            return if process.exited() {
+                MemberPin::Gone
+            } else {
+                listed(&error.message)
+            };
         }
-        && !process.exited();
-    proven.then_some(process)
+    };
+    let Some(after) = after else {
+        return if process.exited() {
+            MemberPin::Gone
+        } else {
+            listed("vanished from procfs while its pidfd was open")
+        };
+    };
+    if after.starttime != stat.starttime
+        || DEAD_STATES.contains(&after.state.as_str())
+        || process.exited()
+    {
+        return MemberPin::Gone;
+    }
+    let failed = match reason {
+        Proof::Session => (Some(after.session) != record.process_group)
+            .then_some("its session changed after it was pinned"),
+        Proof::Child => {
+            (after.ppid != stat.ppid).then_some("its parent changed after it was pinned")
+        }
+        // Scrubbed or unreadable environ; do not claim which.
+        Proof::Generation => (!record
+            .generation
+            .as_deref()
+            .is_some_and(|generation| carries_generation_at(proc_root, stat.pid, generation)))
+        .then_some("its generation was no longer shown after it was pinned"),
+    };
+    match failed {
+        Some(detail) => listed(detail),
+        None => MemberPin::Pinned(process),
+    }
 }
 
 type Members = Vec<((i64, u64), PinnedProcess)>;
@@ -1856,6 +1924,7 @@ struct Census<'a> {
     runner_handle: Option<&'a PinnedProcess>,
     minimum: u128,
     me: i64,
+    open: &'a dyn Fn(i64) -> std::io::Result<Option<OwnedFd>>,
 }
 
 impl Census<'_> {
@@ -1890,7 +1959,7 @@ impl Census<'_> {
         &self,
         stat: &ProcessStat,
         members: &mut Members,
-        unproven: &mut HashSet<i64>,
+        pending_unproven: &mut BTreeMap<(i64, u64), String>,
         found: &mut usize,
         stop: bool,
     ) -> bool {
@@ -1931,21 +2000,46 @@ impl Census<'_> {
         };
         let Some(reason) = reason else {
             if Some(stat.session) == self.record.process_group && !self.leader_present() {
-                unproven.insert(stat.pid);
+                pending_unproven
+                    .entry((stat.pid, stat.starttime))
+                    .or_insert_with(|| {
+                        format!(
+                            "pid {} (the exited leader's session, without this turn's generation)",
+                            stat.pid
+                        )
+                    });
             }
             return false;
         };
-        let Some(handle) = pin_member_at(self.proc_root, stat, reason, self.record) else {
-            return false;
+        let handle = match pin_member_impl(self.proc_root, stat, reason, self.record, self.open) {
+            MemberPin::Pinned(handle) => handle,
+            MemberPin::Gone => return false,
+            MemberPin::Unproven(entry) => {
+                pending_unproven
+                    .entry((stat.pid, stat.starttime))
+                    .or_insert(entry);
+                return false;
+            }
         };
         // The session and parent proofs hold only while their anchor still
         // holds its number; check after the member's own re-check.
         if (reason == Proof::Session && !self.leader_present())
             || (reason == Proof::Child && !self.parent_present(members, stat.ppid))
         {
+            if !handle.exited() {
+                let detail = if reason == Proof::Session {
+                    "the leader no longer holds its session"
+                } else {
+                    "its parent no longer holds its number"
+                };
+                pending_unproven
+                    .entry((stat.pid, stat.starttime))
+                    .or_insert_with(|| unproven_entry(stat, reason, detail));
+            }
             return false;
         }
         members.push(((stat.pid, stat.starttime), handle));
+        pending_unproven.remove(&(stat.pid, stat.starttime));
         if stop {
             members
                 .last()
@@ -1960,12 +2054,11 @@ impl Census<'_> {
     fn round(
         &self,
         members: &mut Members,
-        report: &mut CleanupReport,
+        pending_unproven: &mut BTreeMap<(i64, u64), String>,
         stop: bool,
         scan: bool,
     ) -> Result<usize, ForeignOwnershipError> {
         let mut found = 0;
-        let mut unproven = HashSet::new();
         let mut seen = HashSet::new();
         let mut anchors: Vec<i64> = members.iter().map(|(key, _)| key.0).collect();
         if self.runner_present() {
@@ -1991,7 +2084,7 @@ impl Census<'_> {
                     continue;
                 }
                 if let Some(stat) = quiet_stat_at(self.proc_root, child) {
-                    if self.consider(&stat, members, &mut unproven, &mut found, stop) {
+                    if self.consider(&stat, members, pending_unproven, &mut found, stop) {
                         anchors.push(child);
                     }
                 }
@@ -2000,17 +2093,8 @@ impl Census<'_> {
         if scan || !complete_walk {
             for stat in scan_processes_at(self.proc_root)? {
                 if seen.insert(stat.pid) {
-                    self.consider(&stat, members, &mut unproven, &mut found, stop);
+                    self.consider(&stat, members, pending_unproven, &mut found, stop);
                 }
-            }
-        }
-        let mut unproven: Vec<i64> = unproven.into_iter().collect();
-        unproven.sort_unstable();
-        for pid in unproven {
-            let entry =
-                format!("pid {pid} (the exited leader's session, without this turn's generation)");
-            if !report.unproven.contains(&entry) {
-                report.unproven.push(entry);
             }
         }
         Ok(found)
@@ -2108,6 +2192,29 @@ pub fn kill_harness_tree_at(
     runner_is_self: bool,
     wait: Option<Duration>,
 ) -> Result<CleanupReport, ForeignOwnershipError> {
+    kill_harness_tree_impl(
+        proc_root,
+        record,
+        leader,
+        leader_unreaped,
+        runner_is_self,
+        wait,
+        &open_pidfd,
+    )
+}
+
+/// [`kill_harness_tree_at`] with an explicit pidfd opener for the leader,
+/// runner, and census pins (for tests). Cgroup kill keeps the real opener.
+#[allow(clippy::too_many_arguments)]
+fn kill_harness_tree_impl(
+    proc_root: &Path,
+    record: &HarnessRecord,
+    leader: Option<&ProcessHandle>,
+    leader_unreaped: bool,
+    runner_is_self: bool,
+    wait: Option<Duration>,
+    open: &dyn Fn(i64) -> std::io::Result<Option<OwnedFd>>,
+) -> Result<CleanupReport, ForeignOwnershipError> {
     if record.legacy() {
         return Err(ForeignOwnershipError::new(
             "harness_identity_legacy",
@@ -2157,10 +2264,29 @@ pub fn kill_harness_tree_at(
         return Ok(report);
     }
 
+    // Unproven candidates, keyed by (pid, starttime) across every round.
+    // The first entry per key wins; pinning a member removes its exact key,
+    // so a transient refusal a later round pins is never reported.
+    let mut pending_unproven: BTreeMap<(i64, u64), String> = BTreeMap::new();
+    let mut recorded_leader_key: Option<(i64, u64)> = None;
     let leader_handle: Option<LeaderHandle<'_>> = match leader {
         Some(handle) => Some(LeaderHandle::Borrowed(handle)),
         None => {
-            let pinned = pin_at(proc_root, &record.leader, None)?;
+            let pinned = pin_impl(proc_root, &record.leader, None, open)?;
+            if pinned.verdict == PinVerdict::Unproven {
+                let key = (
+                    record.leader.pid,
+                    u64::try_from(minimum_start(record)).unwrap_or(0),
+                );
+                recorded_leader_key = Some(key);
+                pending_unproven.insert(
+                    key,
+                    format!(
+                        "pid {} (recorded leader; {})",
+                        record.leader.pid, pinned.reason
+                    ),
+                );
+            }
             match pinned.process {
                 Some(process) => {
                     let current = quiet_stat_at(proc_root, process.pid());
@@ -2186,7 +2312,7 @@ pub fn kill_harness_tree_at(
     let runner_handle: Option<PinnedProcess> = if runner_is_self {
         None
     } else {
-        pin_at(proc_root, &record.runner, None)?.process
+        pin_impl(proc_root, &record.runner, None, open)?.process
     };
     let runner_pid = if runner_is_self {
         i64::from(std::process::id())
@@ -2203,6 +2329,7 @@ pub fn kill_harness_tree_at(
         runner_handle: runner_handle.as_ref(),
         minimum: minimum_start(record),
         me: i64::from(std::process::id()),
+        open,
     };
     let census_no_leader = Census {
         proc_root,
@@ -2214,6 +2341,7 @@ pub fn kill_harness_tree_at(
         runner_handle: runner_handle.as_ref(),
         minimum: minimum_start(record),
         me: i64::from(std::process::id()),
+        open,
     };
 
     let mut members: Members = Vec::new();
@@ -2234,7 +2362,7 @@ pub fn kill_harness_tree_at(
     'outer: loop {
         let mut first = true;
         'census: loop {
-            match census.round(&mut members, &mut report, true, scan && first) {
+            match census.round(&mut members, &mut pending_unproven, true, scan && first) {
                 Ok(0) => {
                     report.converged = true;
                     break 'census;
@@ -2269,7 +2397,8 @@ pub fn kill_harness_tree_at(
             leader.wait(Some(deadline.saturating_duration_since(Instant::now())));
         }
         let before = members.len();
-        if let Err(error) = census_no_leader.round(&mut members, &mut report, true, scan) {
+        if let Err(error) = census_no_leader.round(&mut members, &mut pending_unproven, true, scan)
+        {
             pending_error = Some(error);
             break 'outer;
         }
@@ -2294,6 +2423,13 @@ pub fn kill_harness_tree_at(
         return Err(error);
     }
 
+    if let Some(key) =
+        recorded_leader_key.filter(|key| members.iter().any(|(member, _)| member.0 == key.0))
+    {
+        // The census pinned the process under the leader's number.
+        pending_unproven.remove(&key);
+    }
+    report.unproven.extend(pending_unproven.into_values());
     for (_, handle) in &members {
         if !handle.exited() {
             report
@@ -4402,6 +4538,293 @@ mod tests {
             "child must be untouched"
         );
         reap(&mut child);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_long_session_sleep(generation: Option<&str>) -> std::process::Child {
+        let mut command = std::process::Command::new("setsid");
+        command.args(["sleep", "300"]).env_remove(GENERATION_ENV);
+        if let Some(generation) = generation {
+            command.env(GENERATION_ENV, generation);
+        }
+        let child = command.spawn().expect("spawn session sleep");
+        let pid = i64::from(child.id());
+        // Wait until setsid has taken its session; a hang backstop (#2593).
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            if read_stat(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|stat| stat.session == pid)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read_stat(pid).unwrap().unwrap().session, pid);
+        child
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reaped_leader_and_generation_candidate() -> (std::process::Child, HarnessRecord) {
+        // A reaped leader and one live sleep carrying only this turn's generation.
+        let mut leader = spawn_long_session_sleep(None);
+        let leader_pid = i64::from(leader.id());
+        let identity = identity_of(leader_pid);
+        let generation = random_generation().unwrap();
+        let candidate = spawn_long_session_sleep(Some(&generation));
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        let record = harness_record(identity, leader_pid, &generation);
+        (candidate, record)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_untouched(child: &mut std::process::Child) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child must be untouched"
+        );
+        let stat = read_stat(i64::from(child.id())).unwrap().unwrap();
+        assert!(
+            !["T", "t", "Z", "X", "x"].contains(&stat.state.as_str()),
+            "{stat:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unprovable_generation_member_is_listed_once_and_never_signalled() {
+        // #1953: a pidfd refusal names the candidate; repeat rounds do not
+        // duplicate it, and the cleanup still reads complete.
+        if !pidfds_supported() {
+            return;
+        }
+        let (mut candidate, record) = reaped_leader_and_generation_candidate();
+        let candidate_pid = i64::from(candidate.id());
+        let refuse = move |pid: i64| {
+            if pid == candidate_pid {
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                open_pidfd(pid)
+            }
+        };
+        let report = kill_harness_tree_impl(
+            Path::new(PROC),
+            &record,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(120)),
+            &refuse,
+        )
+        .unwrap();
+        assert!(
+            report.complete() && report.killed == 0,
+            "{}",
+            report.describe()
+        );
+        assert_eq!(
+            report.unproven,
+            vec![format!(
+                "pid {candidate_pid} (generation proof; pid {candidate_pid} cannot be pinned: \
+                 pidfd_open refused the number)"
+            )]
+        );
+        assert_untouched(&mut candidate);
+        reap(&mut candidate);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_transient_pidfd_refusal_pinned_by_a_later_round_is_not_listed() {
+        // #1953: a refusal the no-leader round then pins and kills is not
+        // unproven; this is also the fully proven cleanup with no unproven.
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !pidfds_supported() {
+            return;
+        }
+        let (mut candidate, record) = reaped_leader_and_generation_candidate();
+        let candidate_pid = i64::from(candidate.id());
+        let attempts = AtomicUsize::new(0);
+        let refuse_first = |pid: i64| {
+            if pid == candidate_pid && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            open_pidfd(pid)
+        };
+        let report = kill_harness_tree_impl(
+            Path::new(PROC),
+            &record,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(120)),
+            &refuse_first,
+        )
+        .unwrap();
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        assert!(
+            report.complete() && report.killed == 1,
+            "{}",
+            report.describe()
+        );
+        assert!(report.unproven.is_empty(), "{:?}", report.unproven);
+        assert_eq!(candidate.wait().unwrap().signal(), Some(libc::SIGKILL));
+        reap(&mut candidate);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_candidate_proven_gone_at_the_pin_is_not_listed() {
+        // #1953: no such process at the pidfd is positive death, not unproven.
+        if !pidfds_supported() {
+            return;
+        }
+        let (mut candidate, record) = reaped_leader_and_generation_candidate();
+        let candidate_pid = i64::from(candidate.id());
+        let gone = move |pid: i64| {
+            if pid == candidate_pid {
+                Ok(None)
+            } else {
+                open_pidfd(pid)
+            }
+        };
+        let report = kill_harness_tree_impl(
+            Path::new(PROC),
+            &record,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(120)),
+            &gone,
+        )
+        .unwrap();
+        assert!(
+            report.complete() && report.killed == 0 && report.unproven.is_empty(),
+            "{}",
+            report.describe()
+        );
+        assert_untouched(&mut candidate);
+        reap(&mut candidate);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unprovable_recorded_leader_is_listed_once() {
+        // #1953: one recorded-leader entry, not that plus a session remnant.
+        if !pidfds_supported() {
+            return;
+        }
+        let mut leader = spawn_long_session_sleep(None);
+        let leader_pid = i64::from(leader.id());
+        let record = HarnessRecord {
+            generation: None,
+            ..harness_record(identity_of(leader_pid), leader_pid, GEN)
+        };
+        let refuse = move |pid: i64| {
+            if pid == leader_pid {
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                open_pidfd(pid)
+            }
+        };
+        let report = kill_harness_tree_impl(
+            Path::new(PROC),
+            &record,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(120)),
+            &refuse,
+        )
+        .unwrap();
+        assert!(
+            report.complete() && report.killed == 0,
+            "{}",
+            report.describe()
+        );
+        assert_eq!(
+            report.unproven,
+            vec![format!(
+                "pid {leader_pid} (recorded leader; pid {leader_pid} cannot be pinned: \
+                 pidfd_open refused the number)"
+            )]
+        );
+        assert_untouched(&mut leader);
+        reap(&mut leader);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unproven_member_entry(result: MemberPin) -> String {
+        match result {
+            MemberPin::Unproven(entry) => entry,
+            other => panic!("expected an unproven member, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pin_member_lists_changed_vanished_and_malformed_evidence() {
+        // #1953: a real child through a fake procfs; every refusal is an
+        // entry, never a raised census.
+        if !pidfds_supported() {
+            return;
+        }
+        let mut child = spawn_long_session_sleep(None);
+        let pid = i64::from(child.id());
+        let stat = read_stat(pid).unwrap().unwrap();
+        let record = HarnessRecord {
+            generation: None,
+            ..harness_record(identity_of(pid), 4242, GEN)
+        };
+        let root = fake_proc("pin-member-unproven");
+        std::fs::write(
+            root.join("sys/kernel/random/boot_id"),
+            format!("{}\n", current_boot_id().unwrap()),
+        )
+        .unwrap();
+        // Same starttime in another session (the fake record's session is 20).
+        write_stat(&root, pid, &stat_record(pid, stat.starttime));
+        assert_eq!(
+            unproven_member_entry(pin_member_impl(
+                &root,
+                &stat,
+                Proof::Session,
+                &record,
+                &open_pidfd,
+            )),
+            format!("pid {pid} (session proof; its session changed after it was pinned)")
+        );
+        // Absent from procfs while its real pidfd is live.
+        std::fs::remove_file(root.join(pid.to_string()).join("stat")).unwrap();
+        assert_eq!(
+            unproven_member_entry(pin_member_impl(
+                &root,
+                &stat,
+                Proof::Session,
+                &record,
+                &open_pidfd,
+            )),
+            format!(
+                "pid {pid} (session proof; pid {pid} vanished from procfs while its pidfd was open)"
+            )
+        );
+        write_stat(&root, pid, "not a stat record");
+        assert_eq!(
+            unproven_member_entry(pin_member_impl(
+                &root,
+                &stat,
+                Proof::Session,
+                &record,
+                &open_pidfd,
+            )),
+            format!("pid {pid} (session proof; cannot parse runner process {pid} identity)")
+        );
+        assert_untouched(&mut child);
+        reap(&mut child);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]

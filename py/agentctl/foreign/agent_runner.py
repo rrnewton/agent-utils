@@ -156,7 +156,7 @@ def _finish_ownership(name: str, proc: ownership.OwnedHarnessProcess) -> None:
     record = proc.ownership
     complete = proc.finish()
     report = proc.cleanup
-    if report is not None and report.killed:
+    if report is not None and (report.killed or report.unproven):
         _append(name, f"===HARNESS CLEANUP {lib.now_iso()} {report.describe()}===")
     if record is None:
         return
@@ -185,6 +185,8 @@ def _clear_previous_harness(name: str) -> None:
             "harness_cleanup_incomplete",
             f"the previous harness tree is still present ({report.describe()}); not starting another",
         )
+    if report.unproven:
+        _append(name, f"===HARNESS CLEANUP {lib.now_iso()} {report.describe()}===")
     lib.remove_active_harness(name, record)
 
 
