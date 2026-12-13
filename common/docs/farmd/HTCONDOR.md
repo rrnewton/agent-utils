@@ -110,8 +110,10 @@ every artifact it writes.
 (USER_GUIDE.md, Health and tray polling): coordinator records as last
 reconciled, with no lock taken and nothing created, a capped CAS and log
 scan (spool excluded), then one `condor_status` given only the remaining
-health deadline. It never calls `condor_q`, reconciles, or promotes an
-upload, and it degrades by name while any job is non-terminal.
+health deadline, which is also checked inside the record, storage, and
+ad loops (records capped in count and size). It never calls `condor_q`,
+reconciles, or promotes an upload, and it degrades by name while any
+job is non-terminal.
 
 ## Gaps, in the order they will bite
 

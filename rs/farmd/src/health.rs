@@ -126,7 +126,10 @@ pub(crate) struct Capacity {
     pub(crate) free_disk_bytes: u64,
 }
 
-/// A worker governor as advertised, minus its probe `source`.
+/// A worker governor as advertised, minus its probe `source`, with
+/// `state`/`presence` whitelisted and `reason` a closed code: the
+/// advertised reason routinely embeds a probe path, argv, tool
+/// stderr, or cgroup path, none of which a tray surface may carry.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct GovernorLevel {
     pub(crate) profile: String,
@@ -326,8 +329,93 @@ pub(crate) fn jobs_rollup(
     j
 }
 
+/// The governor state machine's states; anything else a worker
+/// token (or a buggy server) wrote is not submitter-visible text.
+fn governor_state(s: &str) -> Option<&'static str> {
+    [
+        "frozen",
+        "foreground",
+        "unknown-hold",
+        "unknown-floor",
+        "idle-wait",
+        "ramping",
+        "ceiling",
+        "cap-failed",
+    ]
+    .into_iter()
+    .find(|k| *k == s)
+}
+fn governor_presence(s: &str) -> Option<&'static str> {
+    ["present", "idle", "absent", "unknown"]
+        .into_iter()
+        .find(|k| *k == s)
+}
+
+/// One closed code for a governor reason, from farmd's own prefix
+/// only; the raw text is dropped. Genuine reasons carry exactly the
+/// forbidden material (a probe file's path, a command probe's argv
+/// and stderr, a JSON probe's free text, a cap failure's cgroup
+/// path), so truncation is not a fix. A code already closed by the
+/// server passes through, so the client may re-close a wire reply.
+fn governor_reason_code(state: &str, reason: &str) -> &'static str {
+    const CODES: [&str; 11] = [
+        "startup-at-floor",
+        "present",
+        "probe-unknown",
+        "absent-idle-refused",
+        "idle-wait",
+        "idle",
+        "ramp-pending",
+        "ramp-blocked-external-cpu",
+        "ramp-stepped",
+        "cap-failed",
+        "unknown",
+    ];
+    if state == "cap-failed" {
+        // The reason there is the raw cap/freeze error itself.
+        "cap-failed"
+    } else if let Some(code) = CODES.into_iter().find(|k| *k == reason) {
+        code
+    } else if reason == "startup at floor" {
+        "startup-at-floor"
+    } else if reason.starts_with("present: ") {
+        "present"
+    } else if reason.starts_with("probe unknown x") {
+        "probe-unknown"
+    } else if reason == "no session and absent-idle refused" {
+        "absent-idle-refused"
+    } else if reason.starts_with("ramp_blocked=external_cpu ") {
+        "ramp-blocked-external-cpu"
+    } else if reason.starts_with("idle ") && reason.ends_with(", next step pending") {
+        "ramp-pending"
+    } else if reason.starts_with("idle ") && reason.contains("s, stepped to ") {
+        "ramp-stepped"
+    } else if reason.starts_with("idle ") && reason.contains("s of ") {
+        "idle-wait"
+    } else if reason.starts_with("idle ") {
+        "idle"
+    } else {
+        "unknown"
+    }
+}
+
+/// Close every free-text field of one level in place, whether it was
+/// just built from an advertisement or arrived over the wire from a
+/// pinned-but-buggy server.
+fn close_level(g: &mut GovernorLevel) {
+    g.reason = governor_reason_code(&g.state, &g.reason).into();
+    g.state = governor_state(&g.state).unwrap_or("unknown").into();
+    g.presence = governor_presence(&g.presence).unwrap_or("unknown").into();
+    if !matches!(g.profile.as_str(), "devserver" | "desktop") {
+        g.profile = "unknown".into();
+    }
+    if !matches!(g.disk_quota.as_str(), "none" | "ext4-image") {
+        g.disk_quota = "unknown".into();
+    }
+}
+
 fn level(g: &GovernorAd) -> GovernorLevel {
-    GovernorLevel {
+    let mut out = GovernorLevel {
         profile: g.profile.clone(),
         state: g.state.clone(),
         presence: g.presence.clone(),
@@ -339,8 +427,10 @@ fn level(g: &GovernorAd) -> GovernorLevel {
         memory_shedding: g.memory_shedding,
         external_cpu_percent: g.external_cpu_percent,
         disk_quota: g.disk_quota.clone(),
-        reason: truncate_str(&clean_text(&g.reason), 160),
-    }
+        reason: g.reason.clone(),
+    };
+    close_level(&mut out);
+    out
 }
 
 /// Worker counts and capped items, shared by both backends so they
@@ -436,6 +526,20 @@ pub(crate) fn storage_admin_only() -> Storage {
     )
 }
 
+/// The HTCondor health deadline, checked inside every loop it
+/// bounds (records, storage, ads), not merely between them: a check
+/// after an uncapped scan only renames the overrun. `None` is an
+/// ordinary, non-health caller. One capped read or directory step
+/// can still block in the kernel; no loop here can.
+pub(crate) fn check_deadline(deadline: Option<Instant>, what: &str) -> Result<(), String> {
+    match deadline {
+        Some(d) if Instant::now() >= d => {
+            Err(format!("scheduler-timeout: health deadline spent {what}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Flat directory scan, entry-capped per section: past the cap the
 /// section is unavailable by name, never a truncated count presented
 /// as whole. Regular files only (orphans and crash temps included —
@@ -446,8 +550,17 @@ pub(crate) fn storage_scan(
     logs: &Path,
     cap_bytes: Option<u64>,
     gc_mode: &str,
+    deadline: Option<Instant>,
 ) -> Result<Storage, String> {
-    storage_scan_capped(kind, objects, logs, cap_bytes, gc_mode, STORAGE_SCAN_CAP)
+    storage_scan_capped(
+        kind,
+        objects,
+        logs,
+        cap_bytes,
+        gc_mode,
+        STORAGE_SCAN_CAP,
+        deadline,
+    )
 }
 
 fn storage_scan_capped(
@@ -457,11 +570,14 @@ fn storage_scan_capped(
     cap_bytes: Option<u64>,
     gc_mode: &str,
     cap: u64,
+    deadline: Option<Instant>,
 ) -> Result<Storage, String> {
     let mut sections = Vec::new();
     for dir in [objects, logs] {
+        check_deadline(deadline, "scanning storage")?;
         let (mut entries, mut files, mut bytes) = (0u64, 0u64, 0u64);
         for e in std::fs::read_dir(dir).map_err(|e| format!("storage-scan: {e}"))? {
+            check_deadline(deadline, "scanning storage")?;
             let e = e.map_err(|e| format!("storage-scan: {e}"))?;
             entries += 1;
             if entries > cap {
@@ -594,8 +710,10 @@ fn local_governor(cfg: &WorkerConfig, now: u64) -> Result<Option<LocalGovernor>,
     out.status = if stale { "stale" } else { "ok" }.into();
     out.age_ms = Some(age);
     out.stale = Some(stale);
-    out.state = Some(p.state);
-    out.presence = Some(p.presence);
+    // Whitelisted or null, and a closed reason code below: the
+    // published file's free text names probe paths and stderr.
+    out.state = governor_state(&p.state).map(str::to_string);
+    out.presence = governor_presence(&p.presence).map(str::to_string);
     out.cpu_percent = Some(p.cpu_percent);
     out.memory_percent = Some(p.memory_percent);
     out.envelope_cpu_millicores = Some(p.envelope_cpu_millicores);
@@ -604,7 +722,7 @@ fn local_governor(cfg: &WorkerConfig, now: u64) -> Result<Option<LocalGovernor>,
     out.memory_shedding = Some(p.memory_shedding);
     out.external_cpu_percent = Some(p.external_cpu_percent);
     out.disk_quota = Some(p.disk_quota);
-    out.reason = Some(truncate_str(&clean_text(&p.reason), 160));
+    out.reason = Some(governor_reason_code(&p.state, &p.reason).into());
     Ok(Some(out))
 }
 
@@ -667,6 +785,8 @@ pub(crate) fn error_code(e: &str) -> &'static str {
         "scheduler-unreachable"
     } else if has(&["state-absent"]) {
         "state-absent"
+    } else if has(&["records-scan-cap"]) {
+        "records-scan-cap"
     } else if has(&["busy:", "transaction-lock-timeout"]) {
         "backend-busy"
     } else if has(&["corrupt-record"]) {
@@ -704,14 +824,25 @@ pub(crate) fn snapshot(
     local: Local,
 ) -> (Health, i32) {
     let (backend, jobs, workers, storage, limits, problems) = match sections {
-        Ok(s) => (
-            s.backend,
-            Some(s.jobs),
-            Some(s.workers),
-            Some(s.storage),
-            s.limits,
-            Vec::new(),
-        ),
+        Ok(mut s) => {
+            // Re-close the wire: a pinned-but-buggy server's governor
+            // free text must not reach the tray either. Counts are
+            // still its word within the response cap, and `finish`
+            // adds them saturating rather than trusting them.
+            for item in &mut s.workers.items {
+                if let Some(g) = &mut item.governor {
+                    close_level(g);
+                }
+            }
+            (
+                s.backend,
+                Some(s.jobs),
+                Some(s.workers),
+                Some(s.storage),
+                s.limits,
+                Vec::new(),
+            )
+        }
         Err(e) => {
             let code = error_code(&e);
             (
@@ -819,11 +950,14 @@ fn finish(h: &mut Health) -> i32 {
                 );
             }
         }
-        if h.backend.kind == "htcondor" && queued + running > 0 {
+        if h.backend.kind == "htcondor" && queued.saturating_add(running) > 0 {
             add(
                 "jobs-not-reconciled",
                 "degraded",
-                format!("{} non-terminal jobs as last reconciled", queued + running),
+                format!(
+                    "{} non-terminal jobs as last reconciled",
+                    queued.saturating_add(running)
+                ),
             );
         }
         if j.unconfirmed.is_some_and(|n| n > 0) {
@@ -881,7 +1015,7 @@ fn finish(h: &mut Health) -> i32 {
     } else {
         let (j, w) = (h.jobs.as_ref().unwrap(), h.workers.as_ref().unwrap());
         let (queued, running) = (j.by_state.queued, j.by_state.running);
-        let busy = queued + running > 0;
+        let busy = queued.saturating_add(running) > 0;
         let mut summary = if busy {
             format!(
                 "farmd: {running} running, {queued} queued, {}/{} workers fresh",
@@ -964,6 +1098,7 @@ mod tests {
             ("scheduler-unavailable: condor_q", "scheduler-unreachable"),
             ("scheduler-protocol: JSON", "scheduler-protocol"),
             ("state-absent: x", "state-absent"),
+            ("records-scan-cap: 200001", "records-scan-cap"),
             ("malformed response: /path", "backend-error"),
         ] {
             assert_eq!(error_code(raw), code, "{raw}");
@@ -1001,6 +1136,7 @@ mod tests {
             Some(100),
             "none",
             3,
+            None,
         )
         .unwrap();
         assert_eq!((ok.object_count, ok.bulk_bytes), (Some(3), Some(6)));
@@ -1011,11 +1147,164 @@ mod tests {
             Some(100),
             "none",
             2,
+            None,
         )
         .unwrap();
         assert_eq!(capped.status, "unavailable");
         assert_eq!(capped.reason.as_deref(), Some("storage-scan-cap"));
         assert_eq!((capped.object_count, capped.bulk_bytes), (None, None));
+        // A spent deadline aborts the scan itself, by timeout code.
+        let spent = storage_scan_capped(
+            "k",
+            &dir.join("objects"),
+            &dir.join("logs"),
+            Some(100),
+            "none",
+            3,
+            Some(Instant::now()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error_code(&spent), "scheduler-timeout", "{spent}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn governor_reasons_close_to_codes() {
+        for (state, raw, code) in [
+            ("foreground", "startup at floor", "startup-at-floor"),
+            ("foreground", "present: /CANARY argv stderr", "present"),
+            (
+                "unknown-floor",
+                "probe unknown x3: /CANARY/probe unreadable",
+                "probe-unknown",
+            ),
+            (
+                "foreground",
+                "no session and absent-idle refused",
+                "absent-idle-refused",
+            ),
+            ("idle-wait", "idle 12s of 300s", "idle-wait"),
+            ("ceiling", "idle 900s", "idle"),
+            ("ramping", "idle 900s, next step pending", "ramp-pending"),
+            (
+                "ramping",
+                "ramp_blocked=external_cpu 40% over 15%",
+                "ramp-blocked-external-cpu",
+            ),
+            ("ramping", "idle 900s, stepped to 45%/45%", "ramp-stepped"),
+            // The cap reason is the raw cgroup error; state decides.
+            (
+                "cap-failed",
+                "governor-cgroup: write /CANARY/cpu.max: nope",
+                "cap-failed",
+            ),
+            ("ramping", "/CANARY free text", "unknown"),
+            // Already closed by the server: re-closing is idempotent.
+            ("unknown-floor", "probe-unknown", "probe-unknown"),
+        ] {
+            assert_eq!(governor_reason_code(state, raw), code, "{raw}");
+        }
+        assert_eq!(governor_state("CANARYstate"), None);
+        assert_eq!(governor_presence("CANARYpresence"), None);
+    }
+
+    #[test]
+    fn buggy_server_counts_saturate_and_governor_recloses() {
+        let sections = BackendSections {
+            backend: Backend {
+                kind: "htcondor".into(),
+                reachable: true,
+                version: None,
+                wire: None,
+                started_ms: None,
+                uptime_ms: None,
+                scope: None,
+                snapshot: None,
+                jobs_freshness: None,
+            },
+            jobs: Jobs {
+                total: u64::MAX,
+                by_state: ByState {
+                    queued: u64::MAX,
+                    running: 5,
+                    ..Default::default()
+                },
+                by_class: ByClass::default(),
+                oldest_queued_age_ms: None,
+                protected_queued: None,
+                unreconciled_expired: None,
+                unconfirmed: None,
+            },
+            workers: Workers {
+                total: 1,
+                fresh: 1,
+                stale: 0,
+                can_claim: 1,
+                vetoed: 0,
+                governed: 1,
+                frozen: 0,
+                running_reported: 0,
+                capacity_fresh: Capacity::default(),
+                items: vec![WorkerItem {
+                    id: "w1".into(),
+                    age_ms: 0,
+                    stale: false,
+                    can_claim: true,
+                    vetoed: false,
+                    slots: 1,
+                    running: 0,
+                    cpu_millicores: 0,
+                    free_cpu_millicores: 0,
+                    memory_bytes: 0,
+                    free_memory_bytes: 0,
+                    disk_bytes: 0,
+                    free_disk_bytes: 0,
+                    governor: Some(GovernorLevel {
+                        profile: "CANARYprofile".into(),
+                        state: "CANARYstate".into(),
+                        presence: "CANARYpresence".into(),
+                        cpu_percent: 0,
+                        memory_percent: 0,
+                        envelope_cpu_millicores: 0,
+                        envelope_memory_bytes: 0,
+                        frozen: false,
+                        memory_shedding: false,
+                        external_cpu_percent: 0,
+                        disk_quota: "CANARYquota".into(),
+                        reason: "probe unknown x3: /CANARY/probe unreadable".into(),
+                    }),
+                }],
+                items_omitted: 0,
+            },
+            storage: storage_unavailable("htcondor-cas", None, "none", "storage-scan-cap"),
+            limits: None,
+        };
+        let (h, code) = snapshot(
+            0,
+            "htcondor",
+            Ok(sections),
+            local_snapshot(None, 0).unwrap(),
+        );
+        assert_eq!(code, 2);
+        let detail = &h
+            .problems
+            .iter()
+            .find(|p| p.code == "jobs-not-reconciled")
+            .unwrap()
+            .detail;
+        assert!(detail.starts_with(&u64::MAX.to_string()), "{detail}");
+        let workers = h.workers.unwrap();
+        let g = workers.items[0].governor.as_ref().unwrap();
+        assert_eq!(
+            (
+                g.profile.as_str(),
+                g.state.as_str(),
+                g.presence.as_str(),
+                g.disk_quota.as_str(),
+                g.reason.as_str()
+            ),
+            ("unknown", "unknown", "unknown", "unknown", "probe-unknown")
+        );
     }
 }

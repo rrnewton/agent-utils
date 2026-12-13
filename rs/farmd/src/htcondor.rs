@@ -38,6 +38,7 @@ use crate::quarantine::*;
 use crate::scheduler::Scheduler;
 use crate::*;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
@@ -46,6 +47,12 @@ use std::time::{Duration, Instant};
 
 const RESULT_SCHEMA: &str = "farmd/htcondor-result/v1";
 const TRANSFER_SCHEMA: &str = "farmd/htcondor-transfer/v1";
+/// Health record bounds: past the count the snapshot is unavailable
+/// as `records-scan-cap`, never a truncated count; a farmd-written
+/// record (bounded spec and attempts, 100 stale rejections)
+/// is far under the byte cap, so past it is corrupt by name.
+const HEALTH_RECORD_CAP: usize = 200_000;
+const HEALTH_RECORD_BYTES: u64 = 1 << 20;
 
 fn log_cap_default() -> u64 {
     8 << 20
@@ -216,23 +223,46 @@ impl HtCondorScheduler {
     /// makes no directory (records are atomic renames, so each is
     /// whole though the set is not one transaction).
     fn records_in(&self) -> Result<Vec<Record>, String> {
+        self.records_within(None, usize::MAX)
+    }
+    /// The same load, with health's deadline checked inside the
+    /// directory, read, and duplicate loops and with capped record
+    /// count and size; ordinary verbs pass no deadline and no cap.
+    /// Duplicate keys are a hash set, not a quadratic scan.
+    fn records_within(&self, deadline: Option<Instant>, cap: usize) -> Result<Vec<Record>, String> {
         let mut out = Vec::new();
         let dir = self.cfg.state_dir.join("records");
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map_err(|e| format!("read records: {e}"))?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("read records: {e}"))?
-            .into_iter()
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .collect();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        health::check_deadline(deadline, "reading records")?;
+        for e in std::fs::read_dir(&dir).map_err(|e| format!("read records: {e}"))? {
+            health::check_deadline(deadline, "reading records")?;
+            let p = e.map_err(|e| format!("read records: {e}"))?.path();
+            if p.extension().is_some_and(|x| x == "json") {
+                paths.push(p);
+                if paths.len() > cap {
+                    return Err(format!(
+                        "records-scan-cap: more than {cap} coordinator records"
+                    ));
+                }
+            }
+        }
         paths.sort();
         for p in paths {
-            let rec: Record = serde_json::from_str(
-                &std::fs::read_to_string(&p)
-                    .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?,
-            )
-            .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
+            health::check_deadline(deadline, "reading records")?;
+            let corrupt = |e: String| format!("corrupt-record: {}: {e}", p.display());
+            let text = if deadline.is_some() {
+                let mut bytes = Vec::new();
+                std::fs::File::open(&p)
+                    .and_then(|f| f.take(HEALTH_RECORD_BYTES + 1).read_to_end(&mut bytes))
+                    .map_err(|e| corrupt(e.to_string()))?;
+                if bytes.len() as u64 > HEALTH_RECORD_BYTES {
+                    return Err(corrupt(format!("past {HEALTH_RECORD_BYTES} bytes")));
+                }
+                String::from_utf8(bytes).map_err(|e| corrupt(e.to_string()))?
+            } else {
+                std::fs::read_to_string(&p).map_err(|e| corrupt(e.to_string()))?
+            };
+            let rec: Record = serde_json::from_str(&text).map_err(|e| corrupt(e.to_string()))?;
             validate_job(&rec.job)?;
             if p.file_stem().is_none_or(|s| s != rec.job.id.as_str()) {
                 return Err(format!(
@@ -243,20 +273,20 @@ impl HtCondorScheduler {
             }
             out.push(rec);
         }
+        health::check_deadline(deadline, "checking records")?;
         out.sort_by_key(|r| r.job.sequence);
-        if out
+        let mut duplicate = out
             .windows(2)
-            .any(|w| w[0].job.sequence >= w[1].job.sequence)
-            || out.iter().any(|a| {
-                out.iter()
-                    .filter(|b| {
-                        b.job.submitter == a.job.submitter
-                            && b.job.spec.idempotency_key == a.job.spec.idempotency_key
-                    })
-                    .count()
-                    > 1
-            })
-        {
+            .any(|w| w[0].job.sequence >= w[1].job.sequence);
+        let mut keys = HashSet::new();
+        for r in &out {
+            health::check_deadline(deadline, "checking records")?;
+            duplicate |= !keys.insert((
+                r.job.submitter.as_str(),
+                r.job.spec.idempotency_key.as_str(),
+            ));
+        }
+        if duplicate {
             return Err("corrupt-record: duplicate job sequence or idempotency key".into());
         }
         Ok(out)
@@ -324,64 +354,71 @@ impl HtCondorScheduler {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("scheduler-unavailable: {name} ({}): {e}", bin.display()))?;
-        let readers: Vec<_> = [
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        ]
-        .into_iter()
-        .map(|p| {
-            std::thread::spawn(move || {
-                let mut b = Vec::new();
-                if let Some(mut p) = p {
-                    // Ads are records, not bulk: cap what a tool may
-                    // make the coordinator hold, draining and
-                    // discarding the rest so it cannot block on a
-                    // full pipe until the timeout either.
-                    let mut buf = [0u8; 8192];
-                    loop {
-                        match p.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                let keep = (16usize << 20).saturating_sub(b.len()).min(n);
-                                b.extend_from_slice(&buf[..keep]);
-                            }
-                        }
+        // The governor's `run_capped` shape: nonblocking pipes pumped
+        // here, never reader threads joined for EOF. A helper that
+        // inherits stdout and outlives the leader can delay neither
+        // the leader's exit nor the bound.
+        let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        for fd in [out.as_raw_fd(), err.as_raw_fd()] {
+            unsafe {
+                let f = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK);
+            }
+        }
+        fn pump(r: &mut dyn Read, kept: &mut Vec<u8>) {
+            let mut buf = [0u8; 8192];
+            for _ in 0..64 {
+                match r.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        // Ads are records, not bulk: cap what a tool
+                        // may make the coordinator hold, draining and
+                        // discarding the rest.
+                        let room = (16usize << 20).saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
                 }
-                b
-            })
-        })
-        .collect();
+            }
+        }
+        let (mut ob, mut eb) = (Vec::new(), Vec::new());
         let deadline = Instant::now() + bound;
         let status = loop {
+            pump(&mut out, &mut ob);
+            pump(&mut err, &mut eb);
             match child.try_wait() {
                 Ok(Some(s)) => break s,
                 Ok(None) if Instant::now() >= deadline => {
                     // The group, not just the leader: a tool's helper
                     // must not outlive the bound that killed it.
-                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    let pid = child.id() as i32;
+                    if pid > 1 {
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    }
                     let _ = child.kill();
-                    let _ = child.wait();
+                    // Bounded reap: a task in uninterruptible sleep
+                    // must not stretch the call either.
+                    let reap = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < reap && !matches!(child.try_wait(), Ok(Some(_))) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     return Err(format!(
                         "scheduler-timeout: {name} past {}ms",
                         bound.as_millis()
                     ));
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 Err(e) => return Err(format!("scheduler-unavailable: {name}: {e}")),
             }
         };
-        let mut out = readers.into_iter().map(|r| r.join().unwrap_or_default());
+        // Only bytes already in the pipes, not a wait for EOF.
+        pump(&mut out, &mut ob);
+        pump(&mut err, &mut eb);
         Ok((
             status.success(),
-            String::from_utf8_lossy(&out.next().unwrap_or_default()).into_owned(),
-            String::from_utf8_lossy(&out.next().unwrap_or_default()).into_owned(),
+            String::from_utf8_lossy(&ob).into_owned(),
+            String::from_utf8_lossy(&eb).into_owned(),
         ))
     }
     fn schedd_args(&self) -> Vec<String> {
@@ -396,6 +433,7 @@ impl HtCondorScheduler {
             name,
             args,
             Duration::from_secs(self.cfg.command_timeout_secs),
+            None,
         )
     }
     fn tool_json_within(
@@ -403,18 +441,27 @@ impl HtCondorScheduler {
         name: &str,
         args: &[String],
         bound: Duration,
+        deadline: Option<Instant>,
     ) -> Result<Vec<Value>, String> {
         let (ok, stdout, stderr) = self.tool_within(name, args, None, bound)?;
+        // The one parse is of capped (16 MiB) output and cannot be
+        // interrupted, so the deadline is checked on both sides of
+        // it rather than sold as bounding it from inside.
+        health::check_deadline(deadline, "parsing ads")?;
         if !ok {
             return Err(format!(
                 "scheduler-unreachable: {name}: {}",
                 truncate_str(clean_text(stderr.trim()).trim(), 500)
             ));
         }
-        if stdout.trim().is_empty() {
-            return Ok(vec![]);
-        }
-        serde_json::from_str(&stdout).map_err(|e| format!("scheduler-protocol: {name} JSON: {e}"))
+        let ads = if stdout.trim().is_empty() {
+            vec![]
+        } else {
+            serde_json::from_str(&stdout)
+                .map_err(|e| format!("scheduler-protocol: {name} JSON: {e}"))?
+        };
+        health::check_deadline(deadline, "parsing ads")?;
+        Ok(ads)
     }
 }
 
@@ -438,9 +485,19 @@ impl HtCondorScheduler {
     /// ad, free from the largest unclaimed one, running from claimed
     /// dynamic slots — an operator view, not matchmaking's input.
     fn workers(&self) -> Result<Vec<WorkerRecord>, String> {
-        self.workers_within(Duration::from_secs(self.cfg.command_timeout_secs))
+        self.workers_within(None)
     }
-    fn workers_within(&self, bound: Duration) -> Result<Vec<WorkerRecord>, String> {
+    /// With health's deadline: the tool gets only the time remaining,
+    /// and the ad loops check it as they go. Ads group by node in one
+    /// pass, not a filter of every ad per node.
+    fn workers_within(&self, deadline: Option<Instant>) -> Result<Vec<WorkerRecord>, String> {
+        let bound = match deadline {
+            Some(d) => d
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or("scheduler-timeout: health deadline spent before condor_status")?,
+            None => Duration::from_secs(self.cfg.command_timeout_secs),
+        };
         let ads = self.tool_json_within(
             "condor_status",
             &[
@@ -449,34 +506,37 @@ impl HtCondorScheduler {
                 "Name,FarmNode,FarmProfiles,FarmLabels,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
             ],
             bound,
+            deadline,
         )?;
-        let mut nodes: Vec<String> = Vec::new();
+        let inventory: HashSet<&str> = self.cfg.inventory.iter().map(|s| s.as_str()).collect();
+        let mut by_node: HashMap<String, Vec<&Value>> = HashMap::new();
         for ad in &ads {
+            health::check_deadline(deadline, "parsing ads")?;
             if let Some(n) = ad["FarmNode"].as_str() {
-                if safe_id(n)
-                    && (self.cfg.inventory.is_empty() || self.cfg.inventory.iter().any(|i| i == n))
-                    && !nodes.iter().any(|x| x == n)
-                {
-                    nodes.push(n.to_string());
+                if safe_id(n) && (inventory.is_empty() || inventory.contains(n)) {
+                    by_node.entry(n.to_string()).or_default().push(ad);
                 }
             }
         }
+        let mut nodes: Vec<String> = by_node.keys().cloned().collect();
         nodes.sort();
         let mut out = Vec::new();
         for node in nodes {
-            let mine: Vec<&Value> = ads.iter().filter(|a| a["FarmNode"] == node).collect();
-            let biggest = mine
-                .iter()
-                .max_by_key(|a| ad_u64(a, &["TotalCpus", "Cpus"]))
-                .unwrap();
-            let free = mine
-                .iter()
-                .filter(|a| a["State"].as_str() != Some("Claimed"))
-                .max_by_key(|a| ad_u64(a, &["Cpus"]));
-            let running = mine
-                .iter()
-                .filter(|a| a["State"].as_str() == Some("Claimed"))
-                .count() as u64;
+            health::check_deadline(deadline, "parsing ads")?;
+            let mine = &by_node[&node];
+            // One pass, last maximum winning as `max_by_key` did.
+            let (mut biggest, mut free, mut running) = (mine[0], None, 0u64);
+            for ad in mine {
+                health::check_deadline(deadline, "parsing ads")?;
+                if ad_u64(ad, &["TotalCpus", "Cpus"]) >= ad_u64(biggest, &["TotalCpus", "Cpus"]) {
+                    biggest = ad;
+                }
+                if ad["State"].as_str() == Some("Claimed") {
+                    running += 1;
+                } else if free.is_none_or(|f| ad_u64(ad, &["Cpus"]) >= ad_u64(f, &["Cpus"])) {
+                    free = Some(*ad);
+                }
+            }
             let cpus = ad_u64(biggest, &["TotalCpus", "Cpus"]).clamp(1, 100_000);
             let mut profiles: Vec<ProfileAd> = Vec::new();
             for tok in biggest["FarmProfiles"]
@@ -485,6 +545,10 @@ impl HtCondorScheduler {
                 .split(',')
                 .filter(|t| !t.is_empty())
             {
+                health::check_deadline(deadline, "parsing ads")?;
+                if profiles.len() > 64 {
+                    break; // past a record's cap; validation drops it
+                }
                 let parts: Vec<&str> = tok.split(':').collect();
                 if parts.len() != 3
                     || !safe_id(parts[0])
@@ -509,6 +573,16 @@ impl HtCondorScheduler {
                     }),
                 }
             }
+            let mut labels = Vec::new();
+            for l in biggest["FarmLabels"].as_str().unwrap_or("").split(',') {
+                health::check_deadline(deadline, "parsing ads")?;
+                if labels.len() > 64 {
+                    break; // past a record's cap; validation drops it
+                }
+                if safe_id(l) {
+                    labels.push(l.to_string());
+                }
+            }
             let mem = |a: &Value| ad_u64(a, &["TotalMemory", "Memory"]).saturating_mul(1024 * 1024);
             let disk = |a: &Value| ad_u64(a, &["TotalDisk", "Disk"]).saturating_mul(1024);
             let rec = WorkerRecord {
@@ -517,13 +591,7 @@ impl HtCondorScheduler {
                     .saturating_mul(1000)
                     .max(1),
                 ad: Advertisement {
-                    labels: biggest["FarmLabels"]
-                        .as_str()
-                        .unwrap_or("")
-                        .split(',')
-                        .filter(|l| safe_id(l))
-                        .map(str::to_string)
-                        .collect(),
+                    labels,
                     profiles,
                     allowed_submitters: vec![],
                     slots: cpus.min(256),
@@ -556,7 +624,9 @@ impl HtCondorScheduler {
     /// Health sections, read-only: records as last reconciled (no
     /// lock, no `condor_q`, no reconcile or promotion — no batched
     /// live query is proven in this tree), the CAS scan, then one
-    /// `condor_status` given only the time remaining. An absent state
+    /// `condor_status` given only the time remaining. The deadline
+    /// is checked inside the record, storage, and ad loops, and
+    /// records are capped in count and size. An absent state
     /// is named, never created. Only counts leave `Record`.
     pub(crate) fn health_snapshot(
         &self,
@@ -570,18 +640,11 @@ impl HtCondorScheduler {
         {
             return Err("state-absent: coordinator state is not there".into());
         }
-        let remaining = |what: &str| {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| format!("scheduler-timeout: health deadline spent {what}"))
-        };
         let records: Vec<Record> = self
-            .records_in()?
+            .records_within(Some(deadline), HEALTH_RECORD_CAP)?
             .into_iter()
             .filter(|r| r.job.submitter == self.cfg.submitter)
             .collect();
-        remaining("reading records")?;
         // Spool excluded: quarantine in flight, not the store.
         let storage = health::storage_scan(
             "htcondor-cas",
@@ -589,8 +652,10 @@ impl HtCondorScheduler {
             &state.join("logs"),
             None,
             "none",
+            Some(deadline),
         )?;
-        let workers = self.workers_within(remaining("before condor_status")?)?;
+        let workers = self.workers_within(Some(deadline))?;
+        health::check_deadline(Some(deadline), "rolling up")?;
         let rows: Vec<(&Job, &str)> = records
             .iter()
             .map(|r| (&r.job, r.job.state.as_str()))
@@ -1848,4 +1913,53 @@ fn wrapper_run(
         atomic_write(&scratch.join("farmd-upload.bin"), b"")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_records_cap_deadline_and_size() {
+        let dir = std::env::temp_dir().join(format!("farmd-ht-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("records")).unwrap();
+        let backend = HtCondorScheduler::new(
+            serde_json::from_value(json!({
+                "backend": "htcondor", "state_dir": dir, "submitter": "me",
+                "condor_config": "/nonexistent",
+                "upload_quota_bytes": 1, "upload_quota_files": 1}))
+            .unwrap(),
+        );
+        for i in 0..3 {
+            std::fs::write(dir.join("records").join(format!("j{i}.json")), "{nope").unwrap();
+        }
+        // Count cap fires in the directory loop, before any parse.
+        let e = backend
+            .records_within(Some(Instant::now() + Duration::from_secs(60)), 2)
+            .err()
+            .unwrap();
+        assert!(e.starts_with("records-scan-cap"), "{e}");
+        // A spent deadline aborts the load itself.
+        let e = backend
+            .records_within(Some(Instant::now()), HEALTH_RECORD_CAP)
+            .err()
+            .unwrap();
+        assert!(e.starts_with("scheduler-timeout"), "{e}");
+        // One oversize record is corrupt by name, unread past the cap.
+        for i in 1..3 {
+            std::fs::remove_file(dir.join("records").join(format!("j{i}.json"))).unwrap();
+        }
+        std::fs::write(
+            dir.join("records/j0.json"),
+            vec![b' '; (HEALTH_RECORD_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let e = backend
+            .records_within(Some(Instant::now() + Duration::from_secs(60)), 2)
+            .err()
+            .unwrap();
+        assert!(e.starts_with("corrupt-record") && e.contains("past"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

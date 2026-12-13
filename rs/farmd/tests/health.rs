@@ -208,7 +208,8 @@ fn worker(id: &str, last_seen: u64, can_claim: bool, governed: bool) -> Value {
                    "source": "canarysource", "cpu_percent": 45, "memory_percent": 45,
                    "envelope_cpu_millicores": 1800, "envelope_memory_bytes": 3600,
                    "frozen": false, "memory_shedding": false, "external_cpu_percent": 4,
-                   "disk_quota": "ext4-image", "reason": "idle, ramp step 2"}) } else { Value::Null }}
+                   "disk_quota": "ext4-image",
+                   "reason": "probe unknown x3: /CANARYprobe unreadable"}) } else { Value::Null }}
     })
 }
 
@@ -337,10 +338,13 @@ fn reference_admin_effective_counts_and_no_mutation() {
                 &state.join("workers/desk1.json"),
                 &worker("desk1", now, true, true).to_string(),
             );
-            write(
-                &state.join("workers/old3.json"),
-                &worker("old3", now - 86_400_000, true, false).to_string(),
-            );
+            // A worker token's arbitrary bounded text in every
+            // governor field health might pass through.
+            let mut old = worker("old3", now - 86_400_000, true, true);
+            old["ad"]["governor"]["state"] = json!("CANARYstate");
+            old["ad"]["governor"]["presence"] = json!("CANARYpresence");
+            old["ad"]["governor"]["reason"] = json!("/CANARYreason free text");
+            write(&state.join("workers/old3.json"), &old.to_string());
             write(&state.join("blobs").join("b".repeat(64)), "12345");
             write(&state.join("blobs/.tmp-crash"), "123");
             write(&state.join("logs/job-000003.log"), "1234");
@@ -372,6 +376,14 @@ fn reference_admin_effective_counts_and_no_mutation() {
     assert_eq!(v["workers"]["running_reported"], 1);
     assert_eq!(v["workers"]["items"][0]["id"], "desk1");
     assert_eq!(v["workers"]["items"][0]["governor"]["state"], "ramping");
+    assert_eq!(
+        v["workers"]["items"][0]["governor"]["reason"], "probe-unknown",
+        "closed code, never the probe path"
+    );
+    let stale_gov = &v["workers"]["items"][1]["governor"];
+    assert_eq!(stale_gov["state"], "unknown");
+    assert_eq!(stale_gov["presence"], "unknown");
+    assert_eq!(stale_gov["reason"], "unknown");
     assert_eq!(v["storage"]["object_count"], 2);
     assert_eq!(v["storage"]["bulk_bytes"], 12);
     assert_eq!(v["storage"]["gc_last_run_ms"], Value::Null);
@@ -394,6 +406,10 @@ fn reference_admin_effective_counts_and_no_mutation() {
             "canarylabel",
             "canarysubmitter",
             "canarysource",
+            "CANARYprobe",
+            "CANARYstate",
+            "CANARYpresence",
+            "CANARYreason",
             "job-000001",
         ],
     );
@@ -522,7 +538,8 @@ fn server_down_still_reports_the_local_governor() {
                     "envelope_cpu_millicores": 1800, "envelope_memory_bytes": 3600,
                     "frozen": false, "memory_shedding": shedding,
                     "external_cpu_percent": 4, "disk_quota": "ext4-image",
-                    "reason": "idle", "published_ms": published_ms,
+                    "reason": "probe unknown x3: /CANARYprobe CANARYstderr",
+                    "published_ms": published_ms,
                     "cgroup": "/CANARYcgroup", "jobs_cgroup": "/CANARYjobs"})
             .to_string(),
         );
@@ -549,6 +566,7 @@ fn server_down_still_reports_the_local_governor() {
     assert_eq!(v["local"]["vetoed"], true);
     assert_eq!(v["local"]["worker_process"], "unknown");
     assert_eq!(v["local"]["governor"]["status"], "ok");
+    assert_eq!(v["local"]["governor"]["reason"], "probe-unknown");
     assert_eq!(v["local"]["governor"]["limits"]["cpu_ceiling_percent"], 90);
     assert_eq!(v["local"]["images"]["presence"], "not-probed");
     assert_eq!(
@@ -561,6 +579,8 @@ fn server_down_still_reports_the_local_governor() {
             "CANARYtoken",
             "CANARYargv",
             "CANARYcgroup",
+            "CANARYprobe",
+            "CANARYstderr",
             "canaryprofile",
             "canarysource",
             "424242",
@@ -568,6 +588,21 @@ fn server_down_still_reports_the_local_governor() {
             &d.0.display().to_string(),
         ],
     );
+    // Arbitrary bounded state/presence/reason in the publish: the
+    // enums null and the reason closes, nothing passes through.
+    let mut gov: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.0.join("w-state/governor.json")).unwrap())
+            .unwrap();
+    gov["state"] = json!("CANARYstate");
+    gov["presence"] = json!("CANARYpresence");
+    gov["reason"] = json!("governor-cgroup: write /CANARYreason: nope");
+    write(&d.0.join("w-state/governor.json"), &gov.to_string());
+    let (_, v, stdout) = health(&args(&d.0.join("a.token"), &config));
+    assert_eq!(v["local"]["governor"]["state"], Value::Null);
+    assert_eq!(v["local"]["governor"]["presence"], Value::Null);
+    assert_eq!(v["local"]["governor"]["reason"], "unknown");
+    no_canaries(&stdout, &["CANARYstate", "CANARYpresence", "CANARYreason"]);
+    published(now, false);
     // Missing token file: unavailable JSON, no path.
     let (code, v, stdout) = health(&args(&d.0.join("absent.token"), &config));
     assert_eq!(code, 3);
@@ -731,6 +766,28 @@ fn htcondor_last_reconciled_one_status_call_and_deadline() {
         "poll parked {:?}",
         started.elapsed()
     );
+    // A descendant inheriting stdout and outliving the leader must
+    // not hold health for pipe EOF.
+    tool("condor_status", "#!/bin/sh\nsleep 30 &\necho '[]'\n");
+    let started = Instant::now();
+    let (code, v, _) = health(&backend("backend.json", &state));
+    assert_eq!(code, 2, "no fresh workers, but an answer: {v}");
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "health waited for pipe EOF {:?}",
+        started.elapsed()
+    );
+    // Output far past a pipe buffer still arrives whole.
+    let mut big = ads.clone();
+    big[0]["Name"] = json!("x".repeat(300_000));
+    write(&d.0.join("big-ads.json"), &big.to_string());
+    tool(
+        "condor_status",
+        &format!("#!/bin/sh\ncat {}\n", d.0.join("big-ads.json").display()),
+    );
+    let (code, v, _) = health(&backend("backend.json", &state));
+    assert_eq!(code, 2);
+    assert_eq!(v["workers"]["fresh"], 1);
     // Absent state is named, never created.
     let absent = d.0.join("absent-state");
     let (code, v, _) = health(&backend("absent.json", &absent));

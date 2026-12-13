@@ -517,9 +517,13 @@ stderr appears. An unavailable fetch nulls the backend sections and names
 one code (`backend-unreachable`, `backend-timeout`, `backend-busy`,
 `backend-auth`, `backend-health-unsupported`, `backend-corrupt`,
 `scheduler-unreachable`, `scheduler-timeout`, `scheduler-protocol`,
-`state-absent`, or `backend-error`), while `local` is still filled when
-`--config` was given, so a donor tray shows its governor while the server
-is down.
+`state-absent`, `records-scan-cap`, or `backend-error`), while `local`
+is still filled when `--config` was given, so a donor tray shows its
+governor while the server is down. A governor `reason` is likewise a
+closed code (`probe-unknown`, `ramp-stepped`, `cap-failed`, and their kin), never the
+advertised or published free text, which routinely names a probe path,
+argv, stderr, or cgroup; `state` and `presence` are whitelisted enums
+(unknown or null otherwise).
 
 `jobs` carries all seven states, all four classes (active counts),
 oldest queued age, and backend-honest extras. `workers` carries
@@ -546,14 +550,19 @@ effective state (`unreconciled_expired`) and no record, log, blob, or
 temp is written. Pool and transaction-lock waits each shed within 500 ms.
 The residual, plainly: the server reloads all records per transaction
 and health scans bulk directory entries under the transaction lock, so it
-is O(records + capped entries) with no explanation or paging — cheap at
-the default quotas, not free at configured maxima, and a client timeout
-does not cancel a server-side scan already holding the lock. HTCondor
-takes no lock, creates nothing, calls no `condor_q`, and gives one
-`condor_status` only the remaining deadline; its worker freshness bound
-is 300000 ms over `LastHeardFrom`, an operator view, not matchmaking's
-input. Tray contract: poll no oftener than every 5 s, never overlap
-polls, and back off on `backend-busy`/`backend-timeout`.
+is O(records log records + capped entries) — linear duplicate checks,
+record sorts — with no explanation or paging: cheap at the default
+quotas, not free at configured maxima, and a client timeout does not
+cancel a server-side scan already holding the lock. HTCondor takes no
+lock, creates nothing, calls no `condor_q`, checks the health deadline
+inside its record, storage, and ad loops (records capped at 200,000 of
+1 MiB each, past the count unavailable as `records-scan-cap`), and gives
+one `condor_status` only the remaining deadline, its pipes pumped
+nonblocking so a descendant cannot hold the poll for EOF; one capped
+file read or JSON parse cannot be interrupted mid-call. Its worker
+freshness bound is 300000 ms over `LastHeardFrom`, an operator view,
+not matchmaking's input. Tray contract: poll no oftener than every
+5 s, never overlap polls, and back off on `backend-busy`/`backend-timeout`.
 
 Health does not prove a job can run. It runs no doctor, presence probe,
 or runtime call; image presence is `not-probed`, image GC `unwired`, GC

@@ -7,6 +7,7 @@
 use crate::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::io::AsRawFd;
@@ -54,9 +55,13 @@ fn checked<T>(
     validate: impl Fn(&T) -> Result<(), String>,
 ) -> Result<Vec<T>, String> {
     let mut out = Vec::new();
+    // Hash sets throughout: these checks run under the transaction
+    // lock on every verb, health included, so a quadratic scan at
+    // configured maxima would hold the lock against renew/report.
+    let mut seen = HashSet::new();
     for (stem, rec) in rows {
         validate(&rec)?;
-        if stem != id(&rec) || out.iter().any(|o: &T| id(o) == id(&rec)) {
+        if stem != id(&rec) || !seen.insert(id(&rec).to_string()) {
             return Err(format!(
                 "corrupt-record: duplicate or misfiled id {:?} in {stem}.json",
                 id(&rec)
@@ -74,15 +79,10 @@ fn jobs(state: &Path) -> Result<Vec<Job>, String> {
         validate_job,
     )?;
     v.sort_by_key(|j| j.sequence);
+    let mut keys = HashSet::new();
     if v.windows(2).any(|w| w[0].sequence == w[1].sequence)
-        || v.iter().any(|a| {
-            v.iter()
-                .filter(|b| {
-                    b.submitter == a.submitter && b.spec.idempotency_key == a.spec.idempotency_key
-                })
-                .count()
-                > 1
-        })
+        || v.iter()
+            .any(|j| !keys.insert((j.submitter.as_str(), j.spec.idempotency_key.as_str())))
     {
         return Err("corrupt-record: duplicate job sequence or idempotency key".into());
     }
@@ -103,9 +103,8 @@ fn token_records(state: &Path) -> Result<Vec<TokenRecord>, String> {
         |t: &TokenRecord| &t.id,
         validate_token,
     )?;
-    if v.iter()
-        .any(|a| v.iter().filter(|b| b.sha256 == a.sha256).count() > 1)
-    {
+    let mut hashes = HashSet::new();
+    if v.iter().any(|t| !hashes.insert(t.sha256.as_str())) {
         return Err("corrupt-record: duplicate token hash".into());
     }
     Ok(v)
@@ -961,6 +960,9 @@ fn health_sections(
                 &cfg.state.join("logs"),
                 Some(cfg.max_state_bytes),
                 "opportunistic-in-transactions",
+                // No server-side deadline: the client's timeout is
+                // disclosed as not cancelling this lock-held scan.
+                None,
             )?
         } else {
             health::storage_admin_only()
