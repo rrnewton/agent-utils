@@ -4381,10 +4381,10 @@ inode 256, read-write, kernel-verified loop backing, simple quotas) matches, jud
 as well as by name; a coordinator `box` or `shell-command --box` whose working directory is
 inside a recorded slot is refused on the same check. A box landing elsewhere still has the
 project writable, as coordinator boxes do: not writing into an unproven slot from there remains
-the coordinator's responsibility. The Rust edition validates and renders the section identically
-and keeps its readers, but every mutating, shell, image, and removal verb refuses
-`reservation-image-rust-refused` while the image applies on this host or reservation records
-exist; Python is the only writer.
+the coordinator's responsibility. The other edition validates and renders the section
+identically and keeps its readers, but every mutating, shell, image, and removal verb refuses
+by name while the image applies on this host or reservation records exist; this edition is the
+only writer.
 
 ## One image for every slot: the worktrees image
 
