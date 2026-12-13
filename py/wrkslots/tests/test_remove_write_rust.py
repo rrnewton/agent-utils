@@ -553,6 +553,57 @@ def _remove_with_cache_globs(tmp_path: Path) -> None:
     assert not (rust_root / "worktrees" / "slot-a").exists()
 
 
+@pytest.mark.git_stand_in
+def test_remove_readonly_tree_matches_python(tmp_path: Path) -> None:
+    # #1598: a mode-0555 checkout root and configured cache.  Forward
+    # removal only; Rust finish recovery stays with Python.
+    with _own_fs(tmp_path) as base:
+        _remove_readonly_tree(base)
+
+
+def _remove_readonly_tree(tmp_path: Path) -> None:
+    rust_root, oracle_root = _pair(tmp_path)
+    roots = (rust_root, oracle_root)
+    for root in roots:
+        cache = _add_cache_globs(root)
+        cache.chmod(0o555)
+        (root / "worktrees" / "slot-a" / "repo").chmod(0o555)
+    try:
+        assert _python_remove(oracle_root) == 0
+        result = _rust_remove(rust_root)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["outcome"] == "removed and archived"
+        assert _doc(rust_root, "ACTIVE.node-a.json") == _doc(
+            oracle_root, "ACTIVE.node-a.json"
+        )
+        assert _doc(rust_root, "ARCHIVED.node-a.json") == _doc(
+            oracle_root, "ARCHIVED.node-a.json"
+        )
+        assert _kinds_and_actions(rust_root) == _kinds_and_actions(oracle_root)
+        for root in roots:
+            assert not (root / "worktrees" / "slot-a").exists()
+            assert not (root / "worktrees" / "ACTIVE.node-a.journal").exists()
+            assert not list((root / "worktrees").glob(".slot-a.fenced.*"))
+            assert _git(
+                root.parent / "upstream-repo",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/suite/work",
+            )
+    finally:
+        # A failure can leave the fenced name, not slot-a.
+        for root in roots:
+            for current, dirs, _files in os.walk(root / "worktrees"):
+                dirs[:] = [
+                    name
+                    for name in dirs
+                    if not (Path(current) / name).is_symlink()
+                ]
+                with contextlib.suppress(OSError):
+                    Path(current).chmod(0o755)
+
+
 def test_remove_cache_nested_repo_refuses(tmp_path: Path) -> None:
     rust_root = _fixture(tmp_path / "rust")
     cache = _add_cache_globs(rust_root)

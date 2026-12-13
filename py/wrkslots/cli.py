@@ -80882,6 +80882,24 @@ def _rollback_path_fence(
         raise Refusal(f"fenced slot is missing or unsafe during rollback: {fenced}")
     # A sealed grouped member gets its mode back first (#1201).
     _unseal_group_fence(config, record, journal)
+    for checkout in record.checkouts:
+        _moved, path = _checkout_at_slot(config, record, checkout, fenced)
+        if _journaled_removing_git_residue(
+            config, checkout, path, journal, journal_path, vcs
+        ):
+            # #1598: Git already deleted this journaled checkout's .git
+            # and registration, so there is no registration to repair and
+            # no canonical checkout the reclaim checks could judge.
+            # Renaming it back (and, on a non-retained rollback, clearing
+            # the journal) would wedge it forever; leave the fence and
+            # journal where 'wrkslots recover' can resume them once the
+            # census or use check that refused here closes.
+            raise Refusal(
+                f"cannot roll back the path fence of slot {record.slot}: checkout "
+                f"{checkout.name} is journaled-removing Git residue at {path} "
+                "(.git and registration gone); the fenced slot and finish "
+                "journal are kept for 'wrkslots recover'"
+            )
     try:
         _rename_slot_path(config, fenced, original)
         private_identity = _finish_private_census_identity(journal)
@@ -80944,6 +80962,81 @@ def _assert_git_removal_journaled(
             f"as removed, but Git still registers it at {path}; preserve the slot and "
             "inspect it before recovery"
         )
+
+
+def _journaled_removing_git_residue(
+    config: Config,
+    checkout: Checkout,
+    path: Path,
+    journal: Mapping[str, object],
+    journal_path: Path,
+    vcs: _GitVcs,
+) -> bool:
+    """Whether ``git worktree remove`` left only this checkout's files (#1598).
+
+    Real Git deletes a read-only checkout's ``.git`` file and registration
+    before it fails on the files, so the older ``.git``-present shape
+    (:func:`_checkout_registration_gone`) never sees that midpoint.  This
+    recognises only the journaled midpoint: a Git checkout the finish
+    journal already names in ``removing`` (written before the Git call),
+    a real directory with ``.git`` absent, and no registration at its
+    fenced or canonical path.  An unjournaled missing ``.git``, or one
+    Git still lists, keeps the ordinary refusal.  Unit-proof is excluded:
+    its subvolume delete is its only deleter and residue is outside its
+    proof.
+    """
+
+    if checkout.vcs != "git" or _UNIT_PROOF_FENCE.get():
+        return False
+    if _journal_removal_policy(journal_path, journal) is not None:
+        return False
+    removing = {
+        _as_str(item, "journal.removing item")
+        for item in _as_list(journal.get("removing", []), "journal.removing")
+    }
+    if checkout.name not in removing:
+        return False
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(metadata.st_mode):
+        return False
+    try:
+        os.lstat(path / ".git")
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+    try:
+        return not _git_registers_checkout(config, checkout, path, vcs)
+    except Refusal:
+        return False
+
+
+def _fenced_checkout_residue_entries(path: Path, fenced_slot: Path) -> list[str]:
+    """The fenced entries one abandoned checkout's residue archive takes.
+
+    A nested checkout is archived whole.  A flat checkout's entries are
+    the slot's own, except an owned image root's mkfs residue
+    (``lost+found``, root-owned mode 0700 on a kernel mount): that is
+    not the checkout's, copying it across filesystems raises an
+    unhandled ``PermissionError`` partway through the archive, and
+    destroying the image later still judges what it holds (#1598).  A
+    plain flat checkout's own ``lost+found`` is archived like any
+    other entry.
+    """
+
+    if path.absolute() != fenced_slot.absolute():
+        return [path.name]
+    entries = [entry.name for entry in path.iterdir()]
+    if _is_owned_image_root(fenced_slot):
+        entries = [
+            name for name in entries if name not in slotimage.REPRESENTATION_RESIDUE
+        ]
+    return entries
 
 
 def _git_removal_finished_at_image_root(
@@ -81220,6 +81313,13 @@ def _begin_or_resume_path_fence(
         if _git_removal_finished_at_bind_root(config, record.slot, checkout, path, vcs):
             continue
         if _git_removal_finished_at_direct_root(config, checkout, path, vcs):
+            continue
+        if _journaled_removing_git_residue(
+            config, checkout, path, journal, journal_path, vcs
+        ):
+            # #1598: Git deleted this journaled checkout's .git and
+            # registration and left its read-only files; the residue is
+            # archived in _finish_remove_paths.
             continue
         if record.slot_type == "validate" and _checkout_registration_gone(
             vcs, _stored_repository_path(config, checkout.repository)[1], path
@@ -81967,6 +82067,79 @@ def _open_dir_on_mount(parent_fd: int, name: str, base: tuple[int, int], shown: 
 
 def _mount_base(fd: int, shown: Path) -> tuple[int, int]:
     return (os.fstat(fd).st_dev, _fd_mount_id(fd, str(shown)))
+
+
+def _make_open_directory_writable(
+    directory_fd: int, path: Path, base: tuple[int, int]
+) -> None:
+    """Add owner write and execute beneath one open directory, on one mount.
+
+    The mount identity is checked before this directory is changed, each
+    child is opened ``O_NOFOLLOW`` from its checked parent, and symlinks
+    are never followed.  Names keep their filesystem spelling, including
+    non-UTF8 ones.  A directory another user owns is never chmodded, and
+    one that cannot even be opened is left to the root-owned delete
+    (#911) or to the deletion's own refusal.
+    """
+
+    metadata = os.fstat(directory_fd)
+    if (metadata.st_dev, _fd_mount_id(directory_fd, str(path))) != base:
+        raise Refusal(
+            f"refusing to make {path} writable: it is on another mount"
+        )
+    writable = stat.S_IWUSR | stat.S_IXUSR
+    if metadata.st_uid == os.geteuid() and metadata.st_mode & writable != writable:
+        try:
+            os.fchmod(directory_fd, stat.S_IMODE(metadata.st_mode) | writable)
+        except OSError as exc:
+            raise Refusal(f"cannot make removal directory writable: {path}: {exc}") from exc
+    for name in _directory_names(directory_fd, path, label="removal tree directory"):
+        try:
+            child = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise Refusal(f"cannot inspect removal tree entry {path / name}: {exc}") from exc
+        if not stat.S_ISDIR(child.st_mode):
+            continue
+        try:
+            child_fd = os.open(name, _ONE_MOUNT_DIR_FLAGS, dir_fd=directory_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if child.st_uid != os.geteuid():
+                continue
+            raise Refusal(
+                f"cannot safely open removal tree directory {path / name}: {exc}"
+            ) from exc
+        try:
+            opened = os.fstat(child_fd)
+            if (opened.st_dev, opened.st_ino) != (child.st_dev, child.st_ino):
+                raise Refusal(f"removal tree directory changed while opening it: {path / name}")
+            _make_open_directory_writable(child_fd, path / name, base)
+        finally:
+            os.close(child_fd)
+
+
+def _make_removal_tree_writable(root: Path) -> None:
+    """Make a fenced tree's own directories deletable before removal (#1598).
+
+    Build output and module caches leave mode-0555 directories that
+    ``git worktree remove --force`` cannot empty, after it has already
+    deleted the registration.  Only owner write and execute are added,
+    only to directories this user owns, and only on the fenced root's
+    own mount.  There is no entry cap: deleting the tree is already
+    linear in it.
+    """
+
+    try:
+        root_fd = os.open(root, _ONE_MOUNT_DIR_FLAGS)
+    except OSError as exc:
+        raise Refusal(f"cannot safely open fenced slot {root}: {exc}") from exc
+    try:
+        _make_open_directory_writable(root_fd, root, _mount_base(root_fd, root))
+    finally:
+        os.close(root_fd)
 
 
 def _empty_tree_fd(directory_fd: int, here: Path, base: tuple[int, int]) -> None:
@@ -83420,6 +83593,7 @@ def _finish_remove_paths_in_policy(
     present: list[Checkout] = []
     missing_after_remove: list[Checkout] = []
     abandoned_after_remove: list[Checkout] = []
+    residue_use_checked = False
     to_retire: dict[str, tuple[list[Path], list[Path]]] = {}
     for checkout in record.checkouts:
         if checkout.name in removed:
@@ -83427,6 +83601,45 @@ def _finish_remove_paths_in_policy(
         _moved, path = _checkout_at_slot(config, record, checkout, fenced_slot)
         if path.is_symlink():
             raise Refusal(f"interrupted fenced checkout became a symlink: {path}")
+        if (
+            _journaled_removing_git_residue(
+                config, checkout, path, journal, journal_path, vcs
+            )
+            and not _git_removal_finished_at_image_root(
+                config, record, checkout, path, vcs
+            )
+            and not _git_removal_finished_at_bind_root(
+                config, record.slot, checkout, path, vcs
+            )
+            and not _git_removal_finished_at_direct_root(config, checkout, path, vcs)
+        ):
+            # #1598: Git deleted this journaled checkout's .git and
+            # registration and left its read-only files.  Archive the
+            # residue (never delete it unseen, as #995) once the slot is
+            # proven unused; an empty image, bind or direct root keeps
+            # its own established handling below.
+            if private_fence_identity is None and not residue_use_checked:
+                _assert_slot_unused(
+                    fenced_slot,
+                    use_check_record,
+                    use_lsof=use_check_record is not None,
+                    ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                        finish, record
+                    ),
+                    live_use_recheck=finish.live_use_recheck,
+                    **_agent_batch_use_check(
+                        finish.agent_batch,
+                        _record_slot_directory(config, record),
+                        after_fence=True,
+                    ),
+                )
+                residue_use_checked = True
+            _make_removal_tree_writable(fenced_slot)
+            entries = _fenced_checkout_residue_entries(path, fenced_slot)
+            if entries:
+                _archive_fenced_slot_residue(config, record, fenced_slot, entries)
+            abandoned_after_remove.append(checkout)
+            continue
         if record.slot_type == "validate":
             _rel, checkout_repository = _stored_repository_path(
                 config, checkout.repository
@@ -83442,11 +83655,7 @@ def _finish_remove_paths_in_policy(
                 # removing intent or prepared record proved this removal
                 # began; _reclaim_preconditions already classified it.
                 if path.is_dir():
-                    entries = (
-                        [entry.name for entry in path.iterdir()]
-                        if path.absolute() == fenced_slot.absolute()
-                        else [path.name]
-                    )
+                    entries = _fenced_checkout_residue_entries(path, fenced_slot)
                     if entries:
                         _archive_fenced_slot_residue(
                             config, record, fenced_slot, entries
@@ -83633,7 +83842,10 @@ def _finish_remove_paths_in_policy(
     if abandoned_after_remove:
         for checkout in abandoned_after_remove:
             _relative, repository = _stored_repository_path(config, checkout.repository)
-            vcs.delete_branch_at(repository, checkout.branch, checkout.head)
+            if record.slot_type == "validate":
+                # #1598: an agent checkout's branch survives its archived
+                # residue, exactly as it survives an ordinary removal.
+                vcs.delete_branch_at(repository, checkout.branch, checkout.head)
         removed.update(item.name for item in abandoned_after_remove)
         removing.difference_update(item.name for item in abandoned_after_remove)
         journal["removed"] = sorted(removed)
@@ -83904,6 +84116,13 @@ def _finish_remove_paths_in_policy(
             # its budget.  Deleting runs to completion: stopping partway would
             # leave a partly deleted slot.
             _end_item_deadline()
+            if not subvolume_deleted and not unit_proof_mode:
+                # #1598: after salvage, the censuses and cache judging,
+                # and before the first deletion, so a read-only checkout
+                # root cannot block a cache's final rmdir and Git cannot
+                # delete a registration it then fails to empty.  A deleted
+                # subvolume needs no walk; Eden returned above.
+                _make_removal_tree_writable(fenced_slot)
             for checkout in () if subvolume_deleted else moved_checkouts:
                 for cache in _cache_directories_for_checkout(config, checkout):
                     judged_here = nested_by_cache.get(cache.path, ())

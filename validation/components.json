@@ -648,6 +648,7 @@
         "py/wrkslots/tests/test_remove_owner_pid_rust.py",
         "py/wrkslots/tests/test_remove_private_history_rust.py",
         "py/wrkslots/tests/test_remove_proof_batching.py",
+        "py/wrkslots/tests/test_remove_readonly_trees.py",
         "py/wrkslots/tests/test_remove_remote_proof.py",
         "py/wrkslots/tests/test_remove_remote_proof_rust.py",
         "py/wrkslots/tests/test_remove_shared_store.py",

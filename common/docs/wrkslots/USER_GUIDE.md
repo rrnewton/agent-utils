@@ -3099,6 +3099,10 @@ removal: before deleting the checkouts, `wrkslots remove` deletes each entry not
 invoking user with one `sudo -n rm -rf` scoped to the fenced slot directory. Every candidate is
 checked, after resolving its parent, to lie under that directory; anything outside is refused, a
 symlink is deleted as the link itself and never followed, and each deleted path is logged.
+Mode-0555 directories the invoking user owns (build output, for example) do not block removal
+either: after every judgment and before the first deletion, removal adds owner write and execute
+to them on the fenced tree's own mount, never through a symlink, and recovery archives the residue
+of a journaled checkout whose `.git` and registration Git already deleted.
 
 ## Relocate a moved source repository
 

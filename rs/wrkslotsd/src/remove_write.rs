@@ -1593,6 +1593,149 @@ pub(crate) fn assert_slot_unused(
     assert_slot_unused_snapshot(&snapshot, slot_path, ignore_invoking_ancestry)
 }
 
+/// Make a fenced tree's own directories deletable before removal
+/// (#1598), as Python's `_make_removal_tree_writable`.  Build output
+/// and module caches leave mode-0555 directories that
+/// `git worktree remove --force` cannot empty, after it has already
+/// deleted the registration.  Only owner write and execute are
+/// added, only to directories this user owns, and only on the fenced
+/// root's own mount.  There is no entry cap: deleting the tree is
+/// already linear in it.
+fn make_removal_tree_writable(root: &Path) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    make_removal_tree_writable_with(root, &|dir, _path| {
+        crate::audit_state::fd_mount_id(dir.as_raw_fd())
+    })
+}
+
+fn make_removal_tree_writable_with(
+    root: &Path,
+    mount_id_of: &dyn Fn(&std::fs::File, &Path) -> Option<i64>,
+) -> Result<()> {
+    let dir = rustix::fs::open(
+        root,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|error| format!("cannot safely open fenced slot {}: {error}", root.display()))?;
+    let metadata = rustix::fs::fstat(&dir)
+        .map_err(|error| format!("cannot inspect fenced slot {}: {error}", root.display()))?;
+    let mount_id = mount_id_of(&dir, root).ok_or_else(|| {
+        format!(
+            "cannot determine mount identity for {}: mnt_id is absent",
+            root.display()
+        )
+    })?;
+    make_open_directory_writable(&dir, metadata.st_dev, mount_id, root, mount_id_of)
+}
+
+/// Add owner write and execute beneath one open directory, on one
+/// mount.  The mount identity is checked before this directory is
+/// changed, each child is opened `O_NOFOLLOW` from its checked
+/// parent, and symlinks are never followed.  Names stay `OsString`,
+/// so non-UTF8 entries keep their exact bytes.  A directory another
+/// user owns is never chmodded, and one that cannot even be opened
+/// is left to the deletion's own refusal.
+fn make_open_directory_writable(
+    dir: &std::fs::File,
+    device: u64,
+    mount_id: i64,
+    path: &Path,
+    mount_id_of: &dyn Fn(&std::fs::File, &Path) -> Option<i64>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let metadata = rustix::fs::fstat(dir)
+        .map_err(|error| format!("cannot inspect removal tree {}: {error}", path.display()))?;
+    let observed = mount_id_of(dir, path).ok_or_else(|| {
+        format!(
+            "cannot determine mount identity for {}: mnt_id is absent",
+            path.display()
+        )
+    })?;
+    if metadata.st_dev != device || observed != mount_id {
+        return Err(format!(
+            "refusing to make {} writable: it is on another mount",
+            path.display()
+        ));
+    }
+    if metadata.st_uid == rustix::process::geteuid().as_raw() && metadata.st_mode & 0o300 != 0o300 {
+        dir.set_permissions(std::fs::Permissions::from_mode(
+            (metadata.st_mode & 0o7777) | 0o300,
+        ))
+        .map_err(|error| {
+            format!(
+                "cannot make removal directory writable: {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    let listing =
+        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|error| {
+            format!(
+                "cannot enumerate removal tree directory {}: {error}",
+                path.display()
+            )
+        })?;
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for entry in listing {
+        names.push(
+            entry
+                .map_err(|error| {
+                    format!(
+                        "cannot enumerate removal tree directory {}: {error}",
+                        path.display()
+                    )
+                })?
+                .file_name(),
+        );
+    }
+    names.sort();
+    for name in names {
+        let child_path = path.join(&name);
+        let child =
+            rustix::fs::statat(dir, name.as_os_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| {
+                    format!(
+                        "cannot inspect removal tree entry {}: {error}",
+                        child_path.display()
+                    )
+                })?;
+        if child.st_mode & 0o170000 != 0o040000 {
+            continue;
+        }
+        let child_file = match crate::audit_state::open_dir_component(dir, name.as_os_str()) {
+            Ok(file) => file,
+            Err(_error) if child.st_uid != rustix::process::geteuid().as_raw() => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot safely open removal tree directory {}: {error}",
+                    child_path.display()
+                ))
+            }
+        };
+        let opened = rustix::fs::fstat(&child_file).map_err(|error| {
+            format!(
+                "cannot inspect removal tree entry {}: {error}",
+                child_path.display()
+            )
+        })?;
+        if (opened.st_dev, opened.st_ino) != (child.st_dev, child.st_ino) {
+            return Err(format!(
+                "removal tree directory changed while opening it: {}",
+                child_path.display()
+            ));
+        }
+        make_open_directory_writable(&child_file, device, mount_id, &child_path, mount_id_of)?;
+    }
+    Ok(())
+}
+
 fn repair_registration(repository: &Path, checkout_path: &Path) -> Result<()> {
     let git_file = checkout_path.join(".git");
     let metadata = std::fs::symlink_metadata(&git_file).map_err(|error| {
@@ -6436,6 +6579,10 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
         }
     }
     assert_slot_unused(&fenced_path, coordinator_pid, owner.is_some())?;
+    // #1598: before the first Git call, so Git cannot delete a
+    // registration it then fails to empty.  Forward removal only:
+    // finish recovery stays with the Python edition.
+    make_removal_tree_writable(&fenced_path)?;
     // Physical removal per checkout, journaling each step.
     let mut removed: Vec<String> = Vec::new();
     for checkout in current
@@ -8408,4 +8555,118 @@ pub(crate) fn slot_blockers(
         "removable": blockers.is_empty(),
         "blockers": blockers,
     }))
+}
+
+#[cfg(test)]
+mod readonly_tree_tests {
+    use super::{
+        make_open_directory_writable, make_removal_tree_writable, make_removal_tree_writable_with,
+    };
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+
+    fn fixture(tag: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("wrkslots-readonly-{tag}-{}", std::process::id()));
+        restore(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn restore(path: &Path) {
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.is_dir() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+                if let Ok(entries) = std::fs::read_dir(path) {
+                    for entry in entries.flatten() {
+                        restore(&entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(base: &Path) {
+        restore(base);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn chmod(path: &Path, value: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(value)).unwrap();
+    }
+
+    #[test]
+    fn writable_walk_skips_symlinks_and_keeps_non_utf8_names() {
+        let base = fixture("walk");
+        let root = base.join("slot");
+        let nested = root.join("a").join("b");
+        let non_utf8 = root.join(std::ffi::OsString::from_vec(b"dir-\xff".to_vec()));
+        let sentinel = base.join("sentinel");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&non_utf8).unwrap();
+        std::fs::create_dir_all(&sentinel).unwrap();
+        std::fs::write(nested.join("f"), "x").unwrap();
+        std::fs::write(sentinel.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink(&sentinel, root.join("link")).unwrap();
+        chmod(&nested.join("f"), 0o444);
+        for path in [&nested, &root.join("a"), &non_utf8, &sentinel, &root] {
+            chmod(path, 0o555);
+        }
+        let result = make_removal_tree_writable(&root);
+        let observed = (
+            mode(&root),
+            mode(&root.join("a")),
+            mode(&nested),
+            mode(&non_utf8),
+            mode(&sentinel),
+            mode(&nested.join("f")),
+            std::fs::read_to_string(sentinel.join("keep")).unwrap(),
+        );
+        finish(&base);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            observed,
+            (0o755, 0o755, 0o755, 0o755, 0o555, 0o444, "keep".to_string())
+        );
+    }
+
+    #[test]
+    fn writable_walk_refuses_a_child_mount_before_chmod() {
+        let base = fixture("mount");
+        let root = base.join("slot");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        chmod(&child, 0o555);
+        let result = make_removal_tree_writable_with(&root, &|_dir, path| {
+            Some(if path.file_name().is_some_and(|name| name == "child") {
+                2
+            } else {
+                1
+            })
+        });
+        let observed = mode(&child);
+        finish(&base);
+        assert!(result.unwrap_err().contains("another mount"));
+        assert_eq!(observed, 0o555);
+    }
+
+    #[test]
+    fn writable_walk_refuses_another_device_before_chmod() {
+        let base = fixture("device");
+        let root = base.join("slot");
+        std::fs::create_dir_all(&root).unwrap();
+        chmod(&root, 0o555);
+        let dir = std::fs::File::open(&root).unwrap();
+        let result = make_open_directory_writable(&dir, 0, 1, &root, &|_dir, _path| Some(1));
+        let observed = mode(&root);
+        finish(&base);
+        assert!(result.unwrap_err().contains("another mount"));
+        assert_eq!(observed, 0o555);
+    }
 }
