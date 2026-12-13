@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+
+- Setup timings in every terminal reason whose input setup ran
+  (`setup cache=... bytes=... fetch/hash/clone/checkout/verify` in ms, a
+  bounded string suffix, no wire or record change) and an opt-in,
+  default-off pull-worker bundle cache (`bundle_cache_bytes`, at most
+  `disk_bytes`): `state_dir/bundles/<sha256>`, single-flight fetch,
+  whole-file rehash on every hit, corrupt entries refetched, quota- and
+  entry-bounded eviction skipping pinned entries, bypass to the attempt
+  file, governed retention reserving the quota, and a doctor line.
+  Plaintext bundles persist until evicted or purged; no checkout cache,
+  no cache advertisement, no HTCondor or untrusted-tier cache. Guide
+  names the timing leak and the same-uid limits.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

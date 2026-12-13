@@ -86,7 +86,8 @@ Run `farmd help <command>` for each command's exact options.
   `veto_file`, `allowed_submitters` (empty means any authenticated
   submitter), `poll_ms` (500), `renew_ms`
   (5000, clamped to a third of the granted lease), `setup_timeout_secs`
-  (600), and `profiles` mapping a
+  (600), `bundle_cache_bytes` (0, off; see the bundle cache below),
+  and `profiles` mapping a
   name to `argv`, allowed `classes`, and optionally `executor`,
   `network`, and `cpuset` (false; see fractional CPU below). Placeholders are `{checkout}`,
   `{work}`, `{job_id}` only. The worker polls and advertises itself even
@@ -273,13 +274,69 @@ explicit truncation marker; a wrong offset refuses, and a failed final
 log push fails the job rather than succeeding on an incomplete log.
 Reports retry transient failures with the lease renewed between attempts.
 The worker keeps the newest 20 finished attempt directories — a governed
-worker also inside the configured disk left over by running declarations,
-so retained images cannot far exceed it. Artifacts are size-checked from metadata before any read. Git
+worker also inside the configured disk left over by running declarations
+and the whole bundle-cache quota, so retained images cannot far exceed it. Artifacts are size-checked from metadata before any read. Git
 runs with no operator environment or config, under the setup bound. The server log is the current or last
 attempt's — a fresh claim resets log and artifacts, while attempt history
 keeps the reasons. Declared outputs that exist upload individually under
 the total cap; missing ones are named in the record. Undeclared files stay
 on the worker.
+
+### Setup timings and the opt-in bundle cache
+
+Every attempt whose input setup ran carries one bounded suffix in its terminal
+reason, success and setup failure alike: `setup cache=hit bytes=103365796
+fetch=0ms hash=..ms clone=..ms checkout=..ms verify=..ms`, where the cache
+word is `none`, `off`, `hit`, `miss`, or `bypass`, `fetch` includes any
+single-flight wait for a concurrent attempt fetching the same bundle, and
+`hash` is every SHA-256 pass setup made. It is a string in the reason, not a
+structured wire or record field. Timings are always on, so a worker with the
+cache off is the baseline and flipping one config key on the same binary is
+the comparison; clone is usually the larger phase, and no checkout or bare
+cache exists yet.
+
+`bundle_cache_bytes` (default 0 = off, at most `disk_bytes`) is a
+pull-worker-only, quota-bounded cache at `state_dir/bundles/<sha256>`, its
+own private subdirectory, keyed by content hash alone. Off is the old path
+exactly: every attempt fetches into its attempt directory and no `bundles/`
+is created. On, concurrent attempts wanting one bundle fetch it once (a
+leader's failure is not inherited); every hit is stream-rehashed whole
+against the record before cloning directly from the cache, with no attempt
+copy; a corrupt, linked, oversize, or unreadable entry is dropped and
+refetched rather than failing the job, while fetched bytes keep the hard
+`bundle-hash-mismatch`. Eviction is oldest-used-first on publish and at
+worker start only, bounded by quota and entry count, skipping entries an
+attempt is verifying or cloning from; a bundle over the quota, or one pins
+or damage leave no room for, bypasses to the attempt file. Admission and
+advertisement are unchanged — a cache never makes a declared job unfit, so
+running declarations may still fill `disk_bytes` beside it — but governed
+retention reserves the whole quota, and checkouts and running setup are
+still outside job disk declarations. `doctor --config` names the quota.
+Single-flight and pins are in-process: do not share one `state_dir` between
+workers, which already race retention and custody reap.
+
+The real change is retention: **plaintext bundles persist in
+`state_dir/bundles/` past attempt retention, bounded by quota, not time**
+(no TTL). The default-off quota is the operator's consent; to purge, stop
+the worker and delete that directory. One shared cache is safe across
+submitters because a job only reaches a worker when its submitter uploaded
+those exact bytes or already owned a job naming the hash, so a hit discloses
+no content the submitter did not possess; the residual leak is timing —
+`cache=hit` in your own job's reason says someone ran that bundle on that
+worker recently, accepted in the trusted tiers. Cached hashes are never
+advertised to the server or scheduler, which would be an existence oracle.
+Trusted pull worker only: container jobs mount exactly `/work` and
+`/checkout:ro` and cannot reach the cache; host profiles are trusted
+same-uid code that can already read the whole state directory, so
+rehash-on-hit catches corruption and accidents, not an active same-uid
+payload (verify-then-clone by path is TOCTOU against one); HTCondor execute
+nodes and any untrusted-donor tier get no cache. A hit skips `get-blob`'s
+fenced check but grants no authority — the lease is re-renewed immediately
+before spawn, so a stale or cancelled attempt may clone but runs nothing.
+The hardened Git invocation and HEAD/tree/cleanliness verification are the
+same on every attempt, and nothing cached is executed or read as config.
+Fetch is still one in-memory blob with no streaming or resume, and there is
+no scheduler affinity for warm workers.
 
 ## Governor, fractional CPU, disk, and network
 
@@ -677,6 +734,7 @@ forced-command stdio, HTCondor on an intended network (the loopback backend and 
 governed Docker/egress/host-network containers, IO/GPU caps, CI-service integration, real
 validation, runner populations, step-level distribution, macOS or
 Windows, unowned boxes, high availability. A full bundle of a large
-repository is knowingly wasteful; origin fetch or warm clones are a
+repository is knowingly wasteful — the opt-in bundle cache kills repeat
+transfer, not the per-attempt clone; origin fetch or warm clones are a
 prerequisite for real validation. See RELATED_WORK.md for why this exists
 beside HTCondor and other schedulers.

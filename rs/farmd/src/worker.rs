@@ -92,6 +92,11 @@ pub struct WorkerConfig {
     /// Bound on input fetch and checkout, seconds (default 600).
     #[serde(default = "setup_default")]
     pub setup_timeout_secs: u64,
+    /// Opt-in pull-worker bundle-cache quota, bytes (default 0 = off,
+    /// at most `disk_bytes`). Plaintext bundles then persist under
+    /// `state_dir/bundles/` until evicted or purged; see the guide.
+    #[serde(default)]
+    pub bundle_cache_bytes: u64,
     /// Profiles by name.
     pub profiles: BTreeMap<String, Profile>,
     /// Foreground governor; absence preserves ungoverned behaviour.
@@ -126,6 +131,8 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         || cfg.cpus > 100_000
         || cfg.memory_bytes > 1 << 55
         || cfg.disk_bytes > 1 << 55
+        || cfg.bundle_cache_bytes > 1 << 55
+        || cfg.bundle_cache_bytes > cfg.disk_bytes
         || !(10..=60_000).contains(&cfg.poll_ms)
         || !(10..=60_000).contains(&cfg.renew_ms)
         || !(1..=3_600).contains(&cfg.setup_timeout_secs)
@@ -133,12 +140,14 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         || cfg.allowed_submitters.iter().any(|s| !safe_id(s))
     {
         return Err(format!(
-            "bad-config: worker slots {} poll_ms {} renew_ms {} setup_timeout_secs {} profiles {}",
+            "bad-config: worker slots {} poll_ms {} renew_ms {} setup_timeout_secs {} profiles {} bundle_cache_bytes {} disk_bytes {} (cache quota is at most disk_bytes)",
             cfg.slots,
             cfg.poll_ms,
             cfg.renew_ms,
             cfg.setup_timeout_secs,
-            cfg.profiles.len()
+            cfg.profiles.len(),
+            cfg.bundle_cache_bytes,
+            cfg.disk_bytes
         ));
     }
     // The advertisement this config will send must satisfy the server.
@@ -244,6 +253,7 @@ struct Ctx {
     token: String,
     cfg: WorkerConfig,
     governor: Option<Arc<governor::Runtime>>,
+    bundles: Arc<BundleCache>,
 }
 
 impl Ctx {
@@ -327,8 +337,13 @@ fn attempt_bytes(dir: &Path) -> u64 {
 /// Worker retention: the newest 20 finished attempt directories, plus
 /// every running one; bundles and checkouts do not accumulate forever.
 /// A governed worker also keeps finished attempts inside the configured
-/// disk left over by running declarations, so twenty retained images
-/// cannot far exceed the disk admission accounts for.
+/// disk left over by running declarations and the whole bundle-cache
+/// quota (reserved, not the bytes present at prune time, so later cache
+/// growth cannot spend retention's headroom twice), so twenty retained
+/// images cannot far exceed the disk admission accounts for. Admission
+/// itself is unchanged: running declarations may still fill
+/// `disk_bytes` beside the cache, and checkouts and running setup stay
+/// outside job disk declarations, as before.
 fn prune_attempts(cfg: &WorkerConfig, running: &[RunningJob]) {
     let dir = cfg.state_dir.join("attempts");
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -357,11 +372,13 @@ fn prune_attempts(cfg: &WorkerConfig, running: &[RunningJob]) {
         .collect();
     done.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
     let mut budget = if cfg.governor.is_some() {
-        cfg.disk_bytes.saturating_sub(
-            running
-                .iter()
-                .fold(0u64, |n, j| n.saturating_add(j.res.disk_bytes)),
-        )
+        cfg.disk_bytes
+            .saturating_sub(
+                running
+                    .iter()
+                    .fold(0u64, |n, j| n.saturating_add(j.res.disk_bytes)),
+            )
+            .saturating_sub(cfg.bundle_cache_bytes)
     } else {
         u64::MAX
     };
@@ -589,12 +606,22 @@ pub fn run(
         )?),
         None => None,
     };
+    let bundles = Arc::new(BundleCache::new(
+        cfg.state_dir.join("bundles"),
+        cfg.bundle_cache_bytes,
+    ));
+    if cfg.bundle_cache_bytes > 0 {
+        // Off creates no directory at all; on, crash temps go and a
+        // quota lowered since the last run evicts down before claims.
+        bundles.startup()?;
+    }
     let ctx = Ctx {
         addr,
         server_key,
         token,
         cfg,
         governor,
+        bundles,
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
@@ -897,6 +924,503 @@ fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
     }
 }
 
+/// Setup phase timings for one attempt, always measured (cache on or
+/// off) and carried as one bounded suffix in the terminal reason.
+/// String-in-reason is deliberate for slice 1: `Attempt`/`ReportBody`
+/// are `deny_unknown_fields`, so structured fields are a wire/record
+/// compatibility decision to make only if something consumes these.
+/// `fetch_ms` is the fenced `get-blob` plus any single-flight wait for
+/// a concurrent attempt fetching the same bundle; `hash_ms` every
+/// SHA-256 pass setup made (a corrupt cache entry's included).
+#[derive(Clone)]
+struct SetupTimings {
+    cache: &'static str, // none | off | hit | miss | bypass
+    bundle_bytes: u64,
+    fetch_ms: u64,
+    hash_ms: u64,
+    clone_ms: u64,
+    checkout_ms: u64,
+    verify_ms: u64,
+}
+
+impl SetupTimings {
+    fn new(cache: &'static str) -> SetupTimings {
+        SetupTimings {
+            cache,
+            bundle_bytes: 0,
+            fetch_ms: 0,
+            hash_ms: 0,
+            clone_ms: 0,
+            checkout_ms: 0,
+            verify_ms: 0,
+        }
+    }
+    fn suffix(&self) -> String {
+        format!(
+            "setup cache={} bytes={} fetch={}ms hash={}ms clone={}ms checkout={}ms verify={}ms",
+            self.cache,
+            self.bundle_bytes,
+            self.fetch_ms,
+            self.hash_ms,
+            self.clone_ms,
+            self.checkout_ms,
+            self.verify_ms
+        )
+    }
+}
+
+/// The git phases of `materialise`, filled as far as it got.
+#[derive(Default)]
+pub(crate) struct GitTimings {
+    clone_ms: u64,
+    checkout_ms: u64,
+    verify_ms: u64,
+}
+
+fn elapsed_ms(at: Instant) -> u64 {
+    u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A terminal reason with its setup suffix, the base truncated first so
+/// the report's 4000-byte bound can never cut the timings off.
+fn reason_with_setup(reason: &str, setup: &Option<SetupTimings>) -> String {
+    match setup {
+        Some(t) => format!("{}; {}", truncate_str(reason, 3800), t.suffix()),
+        None => reason.to_string(),
+    }
+}
+
+/// Directory entries one cache scan will look at. Our own publishes
+/// keep the cache inside it (evicting for a slot as well as bytes); a
+/// directory already past it is foreign damage the cache bypasses
+/// rather than walking without bound.
+const BUNDLE_CACHE_ENTRIES: usize = 4096;
+
+/// The opt-in pull-worker bundle cache: `state_dir/bundles/<sha256>`,
+/// its own subdirectory under the 0700 state root, keyed by content
+/// hash alone (no submitter, job, or commit in key or metadata), inert
+/// bytes nothing executes or reads as config. Trusted pull worker only:
+/// container jobs mount exactly `/work` and `/checkout:ro` and cannot
+/// reach it, host profiles are trusted same-uid code that can already
+/// read the whole state dir (rehash-on-hit catches corruption and
+/// accidents, not an active same-uid payload — verify-then-clone by
+/// path is TOCTOU against one), and HTCondor execute nodes and any
+/// untrusted-donor tier get no cache. Cached shas are never advertised
+/// to the server or scheduler: that would be an existence oracle the
+/// server's own-input have/want rule refuses to be. Single-flight and
+/// pins are in-process only — two workers sharing one `state_dir`
+/// already race retention and custody reap, and atomic rename makes a
+/// cross-process duplicate fetch benign.
+struct BundleCache {
+    dir: PathBuf,
+    quota: u64,
+    /// Serialises scan/evict/publish and hit pinning, so concurrent
+    /// publishers cannot each pass the quota or evict an entry another
+    /// attempt is verifying. Fetches and rehashes run outside it.
+    gate: Mutex<()>,
+    /// One lock per sha being obtained now; entries go with their last
+    /// user, so the map is bounded by concurrent attempts.
+    flights: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// Entries an attempt is verifying or cloning from; eviction skips
+    /// them and a publish that cannot free enough bypasses instead.
+    pins: Mutex<BTreeMap<String, u64>>,
+}
+
+/// A pinned cache entry; dropping it (after `materialise`, or in an
+/// unwind) makes the entry evictable again.
+struct BundlePin {
+    cache: Arc<BundleCache>,
+    sha: String,
+}
+
+impl Drop for BundlePin {
+    fn drop(&mut self) {
+        let mut pins = lock_recover(&self.cache.pins);
+        if let Some(n) = pins.get_mut(&self.sha) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                pins.remove(&self.sha);
+            }
+        }
+    }
+}
+
+/// A panic in one attempt (caught at the thread) must not poison the
+/// cache for every later one.
+fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lock against the caller's setup deadline, never unbounded: a
+/// follower whose leader outlives its own bound times out by name.
+fn lock_deadline<'a, T>(
+    m: &'a Mutex<T>,
+    deadline: Instant,
+    what: &str,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(|| format!("setup-timeout: waiting for {what}"))?;
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
+        }
+    }
+}
+
+struct CacheEntry {
+    sha: String,
+    bytes: u64,
+    modified: std::time::SystemTime,
+}
+
+impl BundleCache {
+    fn new(dir: PathBuf, quota: u64) -> BundleCache {
+        BundleCache {
+            dir,
+            quota,
+            gate: Mutex::new(()),
+            flights: Mutex::new(BTreeMap::new()),
+            pins: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The cache directory itself, proved each use: a symlink or a
+    /// wider mode where `bundles/` should be is never scanned,
+    /// evicted from, or published into.
+    fn ensure_dir(&self) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(m) if m.is_dir() && m.permissions().mode() & 0o077 == 0 => Ok(()),
+            Ok(_) => Err(format!(
+                "bundle-cache-directory: {} is not a private directory",
+                self.dir.display()
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::DirBuilder::new().mode(0o700).create(&self.dir) {
+                    Ok(()) => Ok(()),
+                    // A racing worker made it; judge what stands there.
+                    Err(_) => self.ensure_dir_once(),
+                }
+            }
+            Err(e) => Err(format!("bundle cache {}: {e}", self.dir.display())),
+        }
+    }
+    fn ensure_dir_once(&self) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(m) if m.is_dir() && m.permissions().mode() & 0o077 == 0 => Ok(()),
+            _ => Err(format!(
+                "bundle-cache-directory: {} is not a private directory",
+                self.dir.display()
+            )),
+        }
+    }
+
+    /// Worker start, cache on only: sweep `.tmp-*` crash residue (a
+    /// bounded look), then evict down to a quota lowered since the
+    /// last run. Damage past the entry bound is named and left for the
+    /// operator to purge; attempts bypass it.
+    fn startup(&self) -> Result<(), String> {
+        self.ensure_dir()?;
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for e in entries.flatten().take(BUNDLE_CACHE_ENTRIES * 2) {
+                if e.file_name().to_string_lossy().starts_with(".tmp-") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let _g = lock_recover(&self.gate);
+        if !self.make_room(None, 0) {
+            eprintln!(
+                "farmd worker: bundle cache {} is past its quota or entry bound and could not evict down; attempts may bypass it",
+                self.dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// The counted entries (a `sha256_id` regular file, no link
+    /// followed) and the whole directory's entry count, or `None`
+    /// past the bound or unreadable. Plain byte arithmetic is right
+    /// here: farmd's own exact regular files, no shared layers.
+    fn scan(&self) -> Option<(Vec<CacheEntry>, usize)> {
+        let mut counted = Vec::new();
+        let mut total = 0usize;
+        for e in std::fs::read_dir(&self.dir).ok()? {
+            total += 1;
+            if total > BUNDLE_CACHE_ENTRIES {
+                return None;
+            }
+            let Ok(e) = e else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !sha256_id(&name) {
+                continue; // foreign bytes: not counted, never evicted
+            }
+            if let Ok(m) = std::fs::symlink_metadata(e.path()) {
+                if m.is_file() {
+                    counted.push(CacheEntry {
+                        sha: name,
+                        bytes: m.len(),
+                        modified: m.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    });
+                }
+            }
+        }
+        Some((counted, total))
+    }
+
+    /// Under the gate: evict unpinned entries oldest first — (mtime,
+    /// sha), mtime resolution being what it is — until `new_bytes`
+    /// for `target` fits the quota and the entry bound, temp
+    /// included. False when pins, damage, or a refusal leave no room.
+    /// No hysteresis, no timer: evict-on-publish (and at start) only.
+    fn make_room(&self, target: Option<&str>, new_bytes: u64) -> bool {
+        let Some((entries, mut count)) = self.scan() else {
+            return false;
+        };
+        let pins = lock_recover(&self.pins);
+        let mut total: u64 = entries
+            .iter()
+            .filter(|e| Some(e.sha.as_str()) != target)
+            .fold(0u64, |n, e| n.saturating_add(e.bytes));
+        // A publish transiently holds its temp beside the entries
+        // counted here (its target was cleared first).
+        let adds = usize::from(target.is_some());
+        let mut order: Vec<&CacheEntry> = entries
+            .iter()
+            .filter(|e| Some(e.sha.as_str()) != target && !pins.contains_key(&e.sha))
+            .collect();
+        order.sort_by(|a, b| (a.modified, &a.sha).cmp(&(b.modified, &b.sha)));
+        for e in order {
+            if total.saturating_add(new_bytes) <= self.quota && count + adds <= BUNDLE_CACHE_ENTRIES
+            {
+                break;
+            }
+            if std::fs::remove_file(self.dir.join(&e.sha)).is_ok() {
+                total = total.saturating_sub(e.bytes);
+                count -= 1;
+            }
+        }
+        total.saturating_add(new_bytes) <= self.quota && count + adds <= BUNDLE_CACHE_ENTRIES
+    }
+
+    fn pin(self: &Arc<Self>, sha: &str) -> BundlePin {
+        *lock_recover(&self.pins).entry(sha.to_string()).or_insert(0) += 1;
+        BundlePin {
+            cache: self.clone(),
+            sha: sha.to_string(),
+        }
+    }
+
+    /// A proved hit, pinned, or `None` for anything else. A symlink,
+    /// directory, oversize, unreadable, or hash-mismatched entry is
+    /// unlinked where it can be and treated as a miss — a rotten cache
+    /// never fails a job the server can still serve; the fetched bytes
+    /// keep the hard `bundle-hash-mismatch`. Every hit is
+    /// stream-rehashed whole (64 KiB chunks, deadline-checked, no
+    /// `Vec`), pinned before the rehash so eviction cannot take it
+    /// mid-proof, and touched as the LRU clock.
+    fn hit(
+        self: &Arc<Self>,
+        sha: &str,
+        deadline: Instant,
+        t: &mut SetupTimings,
+    ) -> Result<Option<(PathBuf, BundlePin)>, String> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::OpenOptionsExt;
+        if self.ensure_dir().is_err() {
+            return Ok(None);
+        }
+        let path = self.dir.join(sha);
+        let pin = {
+            let _g = lock_deadline(&self.gate, deadline, "the bundle cache")?;
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.len() <= BLOB_CAP => self.pin(sha),
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+                    return Ok(None);
+                }
+                Err(_) => return Ok(None),
+            }
+        };
+        let at = Instant::now();
+        let proved = (|| -> Result<Option<u64>, String> {
+            let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            else {
+                return Ok(None);
+            };
+            if !f.metadata().is_ok_and(|m| m.is_file()) {
+                return Ok(None);
+            }
+            let (mut hasher, mut bytes) = (Sha256::new(), 0u64);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if Instant::now() >= deadline {
+                    return Err("setup-timeout: rehashing the cached bundle".into());
+                }
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        bytes = bytes.saturating_add(n as u64);
+                        if bytes > BLOB_CAP {
+                            return Ok(None);
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            let got: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if got != sha {
+                return Ok(None);
+            }
+            let _ = f.set_modified(std::time::SystemTime::now());
+            Ok(Some(bytes))
+        })();
+        t.hash_ms = t.hash_ms.saturating_add(elapsed_ms(at));
+        match proved? {
+            Some(bytes) => {
+                t.bundle_bytes = bytes;
+                Ok(Some((path, pin)))
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+                drop(pin);
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Fetch and prove the record's bytes, timed either way. The fetched
+/// hash is a hard mismatch, exactly as before the cache existed.
+fn fetch_verified(
+    sha: &str,
+    t: &mut SetupTimings,
+    fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let at = Instant::now();
+    let bundle = fetch();
+    t.fetch_ms = t.fetch_ms.saturating_add(elapsed_ms(at));
+    let bundle = bundle?;
+    t.bundle_bytes = bundle.len() as u64;
+    let at = Instant::now();
+    let got = sha256_hex(&bundle);
+    t.hash_ms = t.hash_ms.saturating_add(elapsed_ms(at));
+    if got != sha {
+        return Err(format!("bundle-hash-mismatch: record {sha}, fetched {got}"));
+    }
+    Ok(bundle)
+}
+
+fn attempt_bundle(attempt: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let path = attempt.join("input.bundle");
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// The bundle on disk for one attempt, and its cache pin where one
+/// stands. Off is today's path byte for byte: fenced fetch, hash
+/// check, attempt `input.bundle`, no directory created. On, one
+/// leader per sha fetches while followers wait against their own
+/// deadline and then re-check; a leader's failure is not inherited,
+/// so a follower fetches under its own fenced generation. A hit
+/// skips `get-blob`'s fenced-generation check and grants no new
+/// authority: `execute` re-renews immediately before spawn, so a
+/// stale or cancelled attempt may clone but runs nothing, exactly as
+/// a slow fetch behaves. Oversize-over-quota, pins or damage leaving
+/// no room, and a refused publish all bypass to the attempt file.
+fn obtain_bundle(
+    cache: &Arc<BundleCache>,
+    sha: &str,
+    attempt: &Path,
+    deadline: Instant,
+    t: &mut SetupTimings,
+    fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<(PathBuf, Option<BundlePin>), String> {
+    if cache.quota == 0 {
+        t.cache = "off";
+        let bytes = fetch_verified(sha, t, fetch)?;
+        return Ok((attempt_bundle(attempt, &bytes)?, None));
+    }
+    // The record was validated at claim; recheck where it becomes a path.
+    if !sha256_id(sha) {
+        return Err(format!("corrupt-record: bundle sha256 {sha:?}"));
+    }
+    t.cache = "miss";
+    let flight = lock_recover(&cache.flights)
+        .entry(sha.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let at = Instant::now();
+    let held = lock_deadline(&flight, deadline, "a concurrent bundle fetch");
+    t.fetch_ms = t.fetch_ms.saturating_add(elapsed_ms(at));
+    let result = held.and_then(|_flight| {
+        if let Some((path, pin)) = cache.hit(sha, deadline, t)? {
+            t.cache = "hit";
+            return Ok((path, Some(pin)));
+        }
+        let bytes = fetch_verified(sha, t, fetch)?;
+        if bytes.len() as u64 > cache.quota || Instant::now() >= deadline {
+            // Past the bound the attempt file still lets `materialise`
+            // name the timeout; nothing is published late.
+            t.cache = "bypass";
+            return Ok((attempt_bundle(attempt, &bytes)?, None));
+        }
+        let published = (|| -> Option<BundlePin> {
+            cache.ensure_dir().ok()?;
+            let _g = lock_deadline(&cache.gate, deadline, "the bundle cache").ok()?;
+            let path = cache.dir.join(sha);
+            // Whatever stood there was no proved hit (or a racing
+            // worker's copy of these same bytes): clear it first, so
+            // the temp beside it cannot spend the quota twice. A
+            // directory that will not go bypasses.
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => {
+                    std::fs::remove_dir(&path).ok()?;
+                }
+                Ok(_) => {
+                    std::fs::remove_file(&path).ok()?;
+                }
+                Err(_) => {}
+            }
+            if !cache.make_room(Some(sha), bytes.len() as u64) {
+                return None;
+            }
+            atomic_write(&path, &bytes).ok()?;
+            Some(cache.pin(sha)) // pinned under the gate, before it opens
+        })();
+        match published {
+            Some(pin) => Ok((cache.dir.join(sha), Some(pin))),
+            None => {
+                t.cache = "bypass";
+                Ok((attempt_bundle(attempt, &bytes)?, None))
+            }
+        }
+    });
+    // The flight goes with its last user: a waiter already holds a
+    // clone, and a later attempt makes a fresh lock over a settled
+    // cache.
+    let mut flights = lock_recover(&cache.flights);
+    if Arc::strong_count(&flight) <= 2 {
+        flights.remove(sha);
+    }
+    result
+}
+
 fn prepare(
     ctx: &Ctx,
     job: &Job,
@@ -904,47 +1428,73 @@ fn prepare(
     attempt: &Path,
     checkout: &Path,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<SetupTimings, (String, SetupTimings)> {
+    let mut t = SetupTimings::new("none");
     if job.spec.input.kind == "none" {
-        return std::fs::create_dir_all(checkout).map_err(|e| e.to_string());
+        return match std::fs::create_dir_all(checkout) {
+            Ok(()) => Ok(t),
+            Err(e) => Err((e.to_string(), t)),
+        };
     }
     let sha = job.spec.input.blob_sha256.clone().unwrap_or_default();
     if Instant::now() >= deadline {
-        return Err("setup-timeout: before input fetch".into());
+        t.cache = if ctx.cfg.bundle_cache_bytes == 0 {
+            "off"
+        } else {
+            "miss"
+        };
+        return Err(("setup-timeout: before input fetch".into(), t));
     }
-    let (_, bundle) = ctx.call_deadline(
-        "get-blob",
-        json!({"job_id": job.id, "sha256": sha, "generation": generation}),
-        &[],
-        deadline
-            .checked_duration_since(Instant::now())
-            .ok_or("setup-timeout: before input fetch")?,
-    )?;
-    if sha256_hex(&bundle) != sha {
-        return Err(format!(
-            "bundle-hash-mismatch: record {sha}, fetched {}",
-            sha256_hex(&bundle)
-        ));
+    let obtained = obtain_bundle(&ctx.bundles, &sha, attempt, deadline, &mut t, || {
+        ctx.call_deadline(
+            "get-blob",
+            json!({"job_id": job.id, "sha256": sha, "generation": generation}),
+            &[],
+            deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("setup-timeout: before input fetch")?,
+        )
+        .map(|(_, bundle)| bundle)
+    });
+    let (bundle_path, pin) = match obtained {
+        Ok(v) => v,
+        Err(e) => return Err((e, t)),
+    };
+    // The pin stands through the clone and goes with this scope,
+    // success or failure; no attempt copy stands when cached.
+    let made = materialise(job, &bundle_path, checkout, deadline);
+    drop(pin);
+    match made {
+        Ok(g) => {
+            (t.clone_ms, t.checkout_ms, t.verify_ms) = (g.clone_ms, g.checkout_ms, g.verify_ms);
+            Ok(t)
+        }
+        Err((e, g)) => {
+            (t.clone_ms, t.checkout_ms, t.verify_ms) = (g.clone_ms, g.checkout_ms, g.verify_ms);
+            Err((e, t))
+        }
     }
-    let bundle_path = attempt.join("input.bundle");
-    std::fs::write(&bundle_path, &bundle).map_err(|e| e.to_string())?;
-    materialise(job, &bundle_path, checkout, deadline)
 }
 
 /// Clone and verify an exact bundle already on disk: HEAD, tree, and
 /// cleanliness, shared by the pull worker and the HTCondor wrapper so
-/// a transferred bundle is judged exactly as a fetched one.
+/// a transferred bundle is judged exactly as a fetched one. The three
+/// git phases are timed as far as they got, failure included; the
+/// HTCondor caller ignores them. Same hardened `git()` and the same
+/// verification on every attempt, cache hit or miss.
 pub(crate) fn materialise(
     job: &Job,
     bundle_path: &Path,
     checkout: &Path,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<GitTimings, (String, GitTimings)> {
+    let mut t = GitTimings::default();
     let (b, c) = (
         bundle_path.to_string_lossy().into_owned(),
         checkout.to_string_lossy().into_owned(),
     );
-    git(
+    let at = Instant::now();
+    let cloned = git(
         &[
             "-c",
             "protocol.file.allow=always",
@@ -954,19 +1504,36 @@ pub(crate) fn materialise(
             &c,
         ],
         deadline,
-    )?;
-    let commit = job.spec.input.commit.clone().unwrap_or_default();
-    git(&["-C", &c, "checkout", "--detach", &commit], deadline)?;
-    let head = git(&["-C", &c, "rev-parse", "HEAD"], deadline)?;
-    let tree = git(&["-C", &c, "rev-parse", "HEAD^{tree}"], deadline)?;
-    let dirty = git(&["-C", &c, "status", "--porcelain"], deadline)?;
-    if head != commit || Some(&tree) != job.spec.input.tree.as_ref() || !dirty.is_empty() {
-        return Err(format!(
-            "checkout-verification: HEAD {head} want {commit}, tree {tree} want {:?}, dirty {dirty:?}",
-            job.spec.input.tree
-        ));
+    );
+    t.clone_ms = elapsed_ms(at);
+    if let Err(e) = cloned {
+        return Err((e, t));
     }
-    Ok(())
+    let commit = job.spec.input.commit.clone().unwrap_or_default();
+    let at = Instant::now();
+    let checked = git(&["-C", &c, "checkout", "--detach", &commit], deadline);
+    t.checkout_ms = elapsed_ms(at);
+    if let Err(e) = checked {
+        return Err((e, t));
+    }
+    let at = Instant::now();
+    let verified = (|| -> Result<(), String> {
+        let head = git(&["-C", &c, "rev-parse", "HEAD"], deadline)?;
+        let tree = git(&["-C", &c, "rev-parse", "HEAD^{tree}"], deadline)?;
+        let dirty = git(&["-C", &c, "status", "--porcelain"], deadline)?;
+        if head != commit || Some(&tree) != job.spec.input.tree.as_ref() || !dirty.is_empty() {
+            return Err(format!(
+                "checkout-verification: HEAD {head} want {commit}, tree {tree} want {:?}, dirty {dirty:?}",
+                job.spec.input.tree
+            ));
+        }
+        Ok(())
+    })();
+    t.verify_ms = elapsed_ms(at);
+    match verified {
+        Ok(()) => Ok(t),
+        Err(e) => Err((e, t)),
+    }
 }
 
 struct LogSync {
@@ -1461,7 +2028,11 @@ fn execute(
             vec![],
         );
     }
+    // Filled by `prepare`, success or failure; every terminal reason
+    // after it carries the bounded setup suffix.
+    let setup: std::cell::RefCell<Option<SetupTimings>> = std::cell::RefCell::new(None);
     let fail_setup = |log: &mut LogSync, e: String| {
+        let e = reason_with_setup(&e, &setup.borrow());
         let _ = std::fs::write(
             &log.path,
             format!("[farmd could-not-run] {}\n", truncate_str(&e, 4000)),
@@ -1499,12 +2070,16 @@ fn execute(
     // Admission (profile, submitter, labels, resources, exclusivity)
     // was decided atomically with the accounting before this thread.
     let deadline = Instant::now() + Duration::from_secs(ctx.cfg.setup_timeout_secs);
-    if let Err(e) = prepare(ctx, job, generation, &attempt, &checkout, deadline) {
-        if lease.stale.load(Ordering::SeqCst) {
-            lease.stop_renewal();
-            return;
+    match prepare(ctx, job, generation, &attempt, &checkout, deadline) {
+        Ok(t) => *setup.borrow_mut() = Some(t),
+        Err((e, t)) => {
+            *setup.borrow_mut() = Some(t);
+            if lease.stale.load(Ordering::SeqCst) {
+                lease.stop_renewal();
+                return;
+            }
+            return fail_setup(&mut log, e);
         }
-        return fail_setup(&mut log, e);
     }
     // Fencing and cancellation rechecked immediately before spawn, however
     // long setup took: a stale or cancelled attempt runs nothing.
@@ -1515,7 +2090,7 @@ fn execute(
                 ctx,
                 &lease,
                 "aborted",
-                "cancelled before spawn",
+                &reason_with_setup("cancelled before spawn", &setup.borrow()),
                 None,
                 vec![],
             );
@@ -1602,7 +2177,7 @@ fn execute(
             ctx,
             &lease,
             "aborted",
-            "cancelled before spawn",
+            &reason_with_setup("cancelled before spawn", &setup.borrow()),
             None,
             vec![],
         );
@@ -1892,6 +2467,7 @@ fn execute(
             }
         }
     }
+    let reason = reason_with_setup(&reason, &setup.borrow());
     report(ctx, &lease, outcome, &reason, exit, missing);
 }
 
@@ -2009,5 +2585,286 @@ mod tests {
             text: "removed recorded container x; gone: true".into(),
         });
         assert!(c.proven, "{}", c.text);
+    }
+
+    fn cache_state(name: &str) -> PathBuf {
+        let state =
+            std::env::temp_dir().join(format!("farmd-bundle-cache-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        state
+    }
+
+    fn obtain(
+        cache: &Arc<BundleCache>,
+        state: &Path,
+        who: &str,
+        bytes: &[u8],
+        fetches: &Arc<AtomicUsize>,
+    ) -> (Result<(PathBuf, Option<BundlePin>), String>, SetupTimings) {
+        let attempt = state.join(who);
+        std::fs::create_dir_all(&attempt).unwrap();
+        let mut t = SetupTimings::new("none");
+        let (n, bytes) = (fetches.clone(), bytes.to_vec());
+        let got = obtain_bundle(
+            cache,
+            &sha256_hex(&bytes),
+            &attempt,
+            Instant::now() + Duration::from_secs(30),
+            &mut t,
+            move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok(bytes)
+            },
+        );
+        (got, t)
+    }
+
+    #[test]
+    fn bundle_cache_off_miss_hit_corrupt_and_symlink() {
+        let state = cache_state("basic");
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let bytes = b"bundle-a";
+        // Off: today's attempt file, no bundles/ at all.
+        let off = Arc::new(BundleCache::new(state.join("bundles"), 0));
+        let (got, t) = obtain(&off, &state, "off", bytes, &fetches);
+        let (path, pin) = got.unwrap();
+        assert_eq!(path, state.join("off/input.bundle"));
+        assert!(pin.is_none() && !state.join("bundles").exists());
+        assert_eq!((t.cache, t.bundle_bytes), ("off", 8));
+
+        let cache = Arc::new(BundleCache::new(state.join("bundles"), 1024));
+        let (got, t) = obtain(&cache, &state, "a1", bytes, &fetches);
+        let (path, pin) = got.unwrap();
+        assert_eq!(path, state.join("bundles").join(sha256_hex(bytes)));
+        assert!(!state.join("a1/input.bundle").exists(), "no attempt copy");
+        assert_eq!(t.cache, "miss");
+        drop(pin);
+        // Hit: the fetch closure is never called.
+        let (got, t) = obtain(&cache, &state, "a2", bytes, &fetches);
+        drop(got.unwrap().1);
+        assert_eq!(
+            (t.cache, t.bundle_bytes, fetches.load(Ordering::SeqCst)),
+            ("hit", 8, 2)
+        );
+        assert!(
+            t.suffix().starts_with("setup cache=hit bytes=8 fetch="),
+            "{}",
+            t.suffix()
+        );
+        for field in ["hash=", "clone=", "checkout=", "verify="] {
+            assert!(t.suffix().contains(field), "{}", t.suffix());
+        }
+        // A long reason is truncated before the suffix, never over it.
+        let reason = reason_with_setup(&"x".repeat(5000), &Some(t.clone()));
+        assert!(reason.len() <= 4000 && reason.ends_with(&t.suffix()));
+
+        // Corrupt entry: refetch and succeed, never could-not-run.
+        std::fs::write(&path, b"rotten!!").unwrap();
+        let (got, t) = obtain(&cache, &state, "a3", bytes, &fetches);
+        drop(got.unwrap().1);
+        assert_eq!((t.cache, fetches.load(Ordering::SeqCst)), ("miss", 3));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // Symlink at the cache path: a miss, its target untouched.
+        let outside = state.join("outside");
+        std::fs::write(&outside, b"sentinel").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let (got, t) = obtain(&cache, &state, "a4", bytes, &fetches);
+        drop(got.unwrap().1);
+        assert_eq!(t.cache, "miss");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"sentinel");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        // Fetched bytes keep the hard mismatch, timings populated.
+        let mut t = SetupTimings::new("none");
+        let err = obtain_bundle(
+            &cache,
+            &sha256_hex(b"wanted"),
+            &state.join("a5"),
+            Instant::now() + Duration::from_secs(30),
+            &mut t,
+            || Ok(b"other".to_vec()),
+        )
+        .err()
+        .unwrap();
+        assert!(err.starts_with("bundle-hash-mismatch"), "{err}");
+        assert_eq!((t.cache, t.bundle_bytes), ("miss", 5));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn bundle_cache_eviction_pins_bypass_and_startup() {
+        let state = cache_state("evict");
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(BundleCache::new(state.join("bundles"), 10));
+        let aged = |bytes: &[u8], at: u64| {
+            std::fs::File::open(state.join("bundles").join(sha256_hex(bytes)))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at))
+                .unwrap();
+        };
+        let stands = |bytes: &[u8]| state.join("bundles").join(sha256_hex(bytes)).exists();
+        for (who, b) in [("a", &b"aaaa"[..]), ("b", b"bbbb")] {
+            drop(obtain(&cache, &state, who, b, &fetches).0.unwrap().1);
+        }
+        aged(b"aaaa", 1_700_000_000);
+        aged(b"bbbb", 1_700_000_100);
+        // Oldest unpinned goes; the quota is never exceeded.
+        drop(obtain(&cache, &state, "c", b"cccc", &fetches).0.unwrap().1);
+        assert!(!stands(b"aaaa") && stands(b"bbbb") && stands(b"cccc"));
+        // A pinned entry is skipped even when oldest.
+        aged(b"bbbb", 1_700_000_000);
+        let pin_b = obtain(&cache, &state, "b2", b"bbbb", &fetches).0.unwrap().1;
+        aged(b"bbbb", 1_700_000_000); // the hit touched it; oldest again, pinned
+        aged(b"cccc", 1_700_000_100);
+        let pin_d = obtain(&cache, &state, "d", b"dddd", &fetches).0.unwrap().1;
+        assert!(stands(b"bbbb") && !stands(b"cccc") && stands(b"dddd"));
+        // Everything pinned: publish bypasses to the attempt file.
+        let (got, t) = obtain(&cache, &state, "e", b"eeee", &fetches);
+        assert_eq!(got.unwrap().0, state.join("e/input.bundle"));
+        assert_eq!(t.cache, "bypass");
+        assert!(!stands(b"eeee"));
+        // Over the whole quota: bypass, nothing evicted for it.
+        let (got, t) = obtain(&cache, &state, "f", b"0123456789x", &fetches);
+        assert!(got.unwrap().0.ends_with("f/input.bundle"));
+        assert_eq!(t.cache, "bypass");
+        assert!(stands(b"bbbb") && stands(b"dddd"));
+        drop((pin_b, pin_d));
+        // Start: crash temps swept, a lowered quota evicted down.
+        std::fs::write(state.join("bundles/.tmp-crash"), b"x").unwrap();
+        aged(b"bbbb", 1_700_000_000);
+        aged(b"dddd", 1_700_000_100);
+        BundleCache::new(state.join("bundles"), 4)
+            .startup()
+            .unwrap();
+        assert!(!state.join("bundles/.tmp-crash").exists());
+        assert!(!stands(b"bbbb") && stands(b"dddd"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn bundle_cache_single_flight_and_leader_failure() {
+        let state = cache_state("flight");
+        let cache = Arc::new(BundleCache::new(state.join("bundles"), 1024));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let (cache, state, fetches, barrier) = (
+                    cache.clone(),
+                    state.clone(),
+                    fetches.clone(),
+                    barrier.clone(),
+                );
+                std::thread::spawn(move || {
+                    let attempt = state.join(format!("t{i}"));
+                    std::fs::create_dir_all(&attempt).unwrap();
+                    let mut t = SetupTimings::new("none");
+                    barrier.wait();
+                    let got = obtain_bundle(
+                        &cache,
+                        &sha256_hex(b"shared"),
+                        &attempt,
+                        Instant::now() + Duration::from_secs(30),
+                        &mut t,
+                        move || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(100));
+                            Ok(b"shared".to_vec())
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(std::fs::read(&got.0).unwrap(), b"shared");
+                    t.cache
+                })
+            })
+            .collect();
+        let labels: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "{labels:?}");
+        assert_eq!(
+            labels.iter().filter(|l| **l == "miss").count(),
+            1,
+            "{labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|l| **l == "hit").count(),
+            7,
+            "{labels:?}"
+        );
+
+        // The leader's failure is not inherited: a follower fetches.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|i| {
+                let (cache, state, calls, barrier) =
+                    (cache.clone(), state.clone(), calls.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let attempt = state.join(format!("u{i}"));
+                    std::fs::create_dir_all(&attempt).unwrap();
+                    let mut t = SetupTimings::new("none");
+                    barrier.wait();
+                    obtain_bundle(
+                        &cache,
+                        &sha256_hex(b"retry"),
+                        &attempt,
+                        Instant::now() + Duration::from_secs(30),
+                        &mut t,
+                        move || {
+                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                std::thread::sleep(Duration::from_millis(100));
+                                Err("server down".to_string())
+                            } else {
+                                Ok(b"retry".to_vec())
+                            }
+                        },
+                    )
+                    .map(|_| t.cache)
+                })
+            })
+            .collect();
+        let got: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(got.iter().filter(|g| g.is_err()).count(), 1, "{got:?}");
+        assert!(got.contains(&Ok("miss")), "{got:?}");
+        // No flight or pin outlives its attempts.
+        assert!(lock_recover(&cache.flights).is_empty());
+        assert!(lock_recover(&cache.pins).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn bundle_cache_config_and_retention_reserve() {
+        let state = cache_state("config");
+        let write = |quota: u64, disk: u64| {
+            let f = state.join("worker.json");
+            std::fs::write(
+                &f,
+                json!({"state_dir": state.join("w"), "slots": 1, "cpus": 1,
+                    "memory_bytes": 1000, "disk_bytes": disk, "bundle_cache_bytes": quota,
+                    "profiles": {"check": {"argv": ["/bin/true"], "classes": ["ci"]}}})
+                .to_string(),
+            )
+            .unwrap();
+            f
+        };
+        assert_eq!(load_config(&write(0, 0)).unwrap().bundle_cache_bytes, 0);
+        assert_eq!(
+            load_config(&write(100, 100)).unwrap().bundle_cache_bytes,
+            100
+        );
+        let err = load_config(&write(101, 100)).unwrap_err();
+        assert!(err.contains("bundle_cache_bytes 101"), "{err}");
+        // Governed retention reserves the whole quota, not the bytes
+        // present at prune time: 50 retained bytes do not fit 100 - 60.
+        let cfg: WorkerConfig = serde_json::from_value(json!({"state_dir": state, "slots": 1,
+            "cpus": 1, "memory_bytes": 1, "disk_bytes": 100, "bundle_cache_bytes": 60,
+            "profiles": {}, "governor": {"profile": "devserver"}}))
+        .unwrap();
+        let done = state.join("attempts/done-g1");
+        std::fs::create_dir_all(&done).unwrap();
+        std::fs::write(done.join("log"), vec![0u8; 50]).unwrap();
+        prune_attempts(&cfg, &[]);
+        assert!(!done.exists(), "cache quota not reserved from retention");
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

@@ -172,6 +172,16 @@ impl Farm {
         profiles: Vec<(&str, Vec<String>)>,
         env: &[(&str, String)],
     ) -> PathBuf {
+        self.worker_full(id, slots, profiles, env, json!({}))
+    }
+    fn worker_full(
+        &mut self,
+        id: &str,
+        slots: u64,
+        profiles: Vec<(&str, Vec<String>)>,
+        env: &[(&str, String)],
+        extra: Value,
+    ) -> PathBuf {
         let veto = self.dir.join(format!("{id}.veto"));
         let profiles: BTreeMap<&str, Value> = profiles
             .into_iter()
@@ -182,9 +192,12 @@ impl Farm {
                 )
             })
             .collect();
-        let cfg = json!({"state_dir": self.dir.join(format!("{id}-state")), "slots": slots, "cpus": 8,
+        let mut cfg = json!({"state_dir": self.dir.join(format!("{id}-state")), "slots": slots, "cpus": 8,
             "memory_bytes": 8_000_000_000u64, "disk_bytes": 20_000_000_000u64, "labels": ["linux"],
             "veto_file": veto, "poll_ms": 50, "renew_ms": 100, "profiles": profiles});
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
         let f = self.dir.join(format!("{id}.json"));
         std::fs::write(&f, cfg.to_string()).unwrap();
         let err = std::fs::File::create(self.dir.join(format!("{id}.err"))).unwrap();
@@ -887,6 +900,134 @@ fn bundle_repo(f: &Farm) -> (String, String, Vec<u8>) {
         "HEAD",
     ]);
     (ids.0, ids.1, std::fs::read(f.dir.join("r.bundle")).unwrap())
+}
+
+#[test]
+fn bundle_cache_hit_needs_no_fetch_and_timings_ride_the_reason() {
+    let mut f = Farm::new("bundle-cache", &["--lease-ms", "5000"]);
+    let (commit, tree, bundle) = bundle_repo(&f);
+    let sha = farmd::sha256_hex(&bundle);
+    let job = |key: &str, commit: &str, tree: &str| {
+        let mut s = spec(key, "check");
+        s["input"] = json!({"kind": "git-bundle", "commit": commit, "tree": tree});
+        s["max_attempts"] = json!(1);
+        s
+    };
+    let s = f.script(
+        "g.sh",
+        "cat \"$4/file.txt\" > \"$2/out.txt\"; echo checked-$3",
+    );
+    let veto = f.worker_full(
+        "w1",
+        1,
+        vec![("check", argv(&s, "w1"))],
+        &[],
+        json!({"bundle_cache_bytes": 10_000_000u64}),
+    );
+    let reason = |done: &Value| done["job"]["result_reason"].as_str().unwrap().to_string();
+    let first = f.submit(job("cache-first", &commit, &tree), &bundle)["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&first, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    let r = reason(&done);
+    assert!(
+        r.contains(&format!("setup cache=miss bytes={} fetch=", bundle.len())),
+        "{r}"
+    );
+    for field in ["hash=", "clone=", "checkout=", "verify="] {
+        assert!(r.contains(field), "{r}");
+    }
+    assert!(f.dir.join("w1-state/bundles").join(&sha).is_file());
+    assert!(
+        !f.dir
+            .join("w1-state/attempts")
+            .join(format!("{first}-g1/input.bundle"))
+            .exists(),
+        "no attempt copy when cached"
+    );
+    // Queue the repeat under the veto (have/want re-proves the stored
+    // blob, so it must still be whole at submit), then corrupt the
+    // server's copy: a hit that succeeds fetched nothing.
+    std::fs::write(&veto, "").unwrap();
+    let mut again = job("cache-again", &commit, &tree);
+    again["input"]["blob_sha256"] = json!(sha);
+    let second = f.submit(again, &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blob_path = f.dir.join("state/blobs").join(&sha);
+    let mut bytes = std::fs::read(&blob_path).unwrap();
+    bytes[10] ^= 0xff;
+    std::fs::write(&blob_path, bytes).unwrap();
+    std::fs::remove_file(&veto).unwrap();
+    let done = f.wait_state(&second, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    assert!(
+        reason(&done).contains("setup cache=hit bytes="),
+        "{}",
+        reason(&done)
+    );
+    // A different bundle misses, and a setup failure carries timings too.
+    let repo = f.dir.join("repo");
+    std::fs::write(repo.join("file.txt"), "second\\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-qm", "two"]] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let git = |args: &[&str]| {
+        String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string()
+    };
+    let (commit2, tree2) = (
+        git(&["rev-parse", "HEAD"]),
+        git(&["rev-parse", "HEAD^{tree}"]),
+    );
+    git(&[
+        "bundle",
+        "create",
+        f.dir.join("r2.bundle").to_str().unwrap(),
+        "HEAD",
+    ]);
+    let bundle2 = std::fs::read(f.dir.join("r2.bundle")).unwrap();
+    let third = f.submit(job("cache-other", &commit2, &tree2), &bundle2)["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&third, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    assert!(
+        reason(&done).contains("setup cache=miss bytes="),
+        "{}",
+        reason(&done)
+    );
+    let bad = f.submit(job("cache-wrong-tree", &commit2, &"0".repeat(40)), &bundle2)["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&bad, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "could_not_run", "{done}");
+    let r = reason(&done);
+    assert!(
+        r.contains("checkout-verification") && r.contains("setup cache=hit bytes="),
+        "{r}"
+    );
 }
 
 #[test]

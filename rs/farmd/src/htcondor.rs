@@ -1736,7 +1736,8 @@ fn wrapper_run(
                 sha256_hex(&bytes)
             ));
         }
-        worker::materialise(job, &bundle, &checkout, deadline)?;
+        // No bundle cache on an execute node, and no timings in its result.
+        worker::materialise(job, &bundle, &checkout, deadline).map_err(|(e, _)| e)?;
     }
     let log_path = scratch.join("farmd-job.log");
     let (log_file, log_stop, drain) = worker::capped_log(&log_path, cap)?;

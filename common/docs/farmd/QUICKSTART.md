@@ -24,7 +24,11 @@ submit; the worker checks that hash, then HEAD, tree, and cleanliness. A
 mismatch is could-not-run, not a test failure. Keep the first bundle
 small. The wire cap is 512 MiB, artifacts default to 64 MiB per job, logs
 default to 8 MiB, bulk blobs sit in RAM, and there is no streaming or
-resume. The server connection deadline bounds each ordinary transfer
+resume. Every attempt's reason times setup (`fetch`, `hash`, `clone`,
+`checkout`, `verify`); `bundle_cache_bytes` in a worker config (default 0,
+off, at most `disk_bytes`) opts a trusted pull worker into a quota-bounded
+cache under `state_dir/bundles/`, where plaintext bundles then persist
+until evicted or purged — see the user guide before turning it on. The server connection deadline bounds each ordinary transfer
 phase; it defaults to 30 seconds.
 
 You need Linux, Git, Bash, GNU coreutils, a linker, and Rust 1.85 or
