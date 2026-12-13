@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::agent::{AgentError, DrainOptions};
 use crate::profiles::UnknownKeys;
 use crate::subagents::{AdoptOptions, ManagedAgents, ManagedApi, StopOptions};
+use crate::team_verify::{pin_for, Pin};
 
 /// File name of the restore configuration inside the agent registry.
 pub const CONFIG_FILE: &str = "restore.json";
@@ -6169,6 +6170,133 @@ fn ensure_skipped(findings: &mut Vec<Value>, duties: &WatchDuties) {
     }
 }
 
+/// A pin as a finding names it (#1422): its path, the unit it pins, and
+/// the reason on one line of at most 300 characters, controls shown.
+fn pin_words(pin: &Pin, unit: &str) -> String {
+    let shown = agent_queue::text::show_controls(&pin.reason);
+    let reason: String = shown.text.replace('\n', " ").chars().take(300).collect();
+    format!("pin {} for {unit}: {reason}", pin.path.display())
+}
+
+fn with_pin(mut row: Value, pin: &Pin) -> Value {
+    row["pinned"] = json!(true);
+    row["pin_path"] = json!(pin.path.display().to_string());
+    row
+}
+
+/// Forget one subject's pin notice, unless this pass only checks:
+/// check-only mutates no pin state (#1422).
+fn forget_pin(
+    pin_noted: &mut BTreeMap<String, String>,
+    check: &str,
+    subject: &str,
+    check_only: bool,
+) {
+    if !check_only {
+        pin_noted.remove(&format!("{check}:{subject}"));
+    }
+}
+
+/// A confirmed problem whose only repair a pin holds (#1422): the facts
+/// stay, but the row is `ok`, so neither health nor the coordinator
+/// alert treats a deliberate hold as a failure. `pin_notice` marks
+/// the first held row of this pin (path plus reason digest, so a
+/// shared health file cannot confuse registries and no long reason is
+/// stored); later held rows carry the state without the field, and a
+/// check-only row records nothing.
+fn held_finding(
+    check: &str,
+    subject: &str,
+    detail: &str,
+    pinned_unit: &str,
+    pin: &Pin,
+    pin_noted: &mut BTreeMap<String, String>,
+    check_only: bool,
+) -> Value {
+    let mut row = with_pin(
+        finding(
+            check,
+            subject,
+            true,
+            format!("{detail}; held by {}", pin_words(pin, pinned_unit)),
+            Value::Null,
+        ),
+        pin,
+    );
+    if !check_only {
+        let key = format!("{check}:{subject}");
+        let value = format!(
+            "{} sha256:{:x}",
+            pin.path.display(),
+            Sha256::digest(pin.reason.as_bytes())
+        );
+        if pin_noted.get(&key) != Some(&value) {
+            pin_noted.insert(key, value);
+            row["pin_notice"] = json!(true);
+        }
+    }
+    row
+}
+
+/// An empty or unreadable pin (#1422): not a pin and not held, but
+/// never repair-anyway, as turnover refuses a malformed pin untouched
+/// and the team driver refuses an unreadable one. The known fact and
+/// the reader error stay in one failing row, and the subject's pin
+/// notice is forgotten.
+fn invalid_pin_finding(
+    check: &str,
+    subject: &str,
+    detail: String,
+    error: &str,
+    repair: Value,
+    pin_noted: &mut BTreeMap<String, String>,
+    check_only: bool,
+) -> Value {
+    forget_pin(pin_noted, check, subject, check_only);
+    finding(check, subject, false, format!("{detail}: {error}"), repair)
+}
+
+/// A known fact no repair hangs on, with its pin beside it (#1422): an
+/// active unit, or a timer keeping its schedule (whose failed service
+/// stays failing). A pin here consumes no notice; seen unpinned or
+/// invalid forgets the subject's, and an invalid pin fails even a
+/// healthy row, rather than waiting until the unit falls over.
+fn pin_fact_finding(
+    check: &str,
+    subject: &str,
+    ok: bool,
+    detail: String,
+    verdict: std::result::Result<Option<Pin>, String>,
+    pin_noted: &mut BTreeMap<String, String>,
+    check_only: bool,
+) -> Value {
+    match verdict {
+        Ok(None) => {
+            forget_pin(pin_noted, check, subject, check_only);
+            finding(check, subject, ok, detail, Value::Null)
+        }
+        Ok(Some(pin)) => with_pin(
+            finding(
+                check,
+                subject,
+                ok,
+                format!("{detail}; pinned by {}", pin_words(&pin, subject)),
+                Value::Null,
+            ),
+            &pin,
+        ),
+        Err(error) => invalid_pin_finding(
+            check,
+            subject,
+            format!("{detail}; invalid pin"),
+            &error,
+            Value::Null,
+            pin_noted,
+            check_only,
+        ),
+    }
+}
+
 /// Parse `systemctl show --timestamp=unix` `KEY=VALUE` lines.
 fn properties(text: &str) -> BTreeMap<String, String> {
     text.lines()
@@ -6265,6 +6393,10 @@ enum TimerProblemKind {
 struct TimerProblem {
     detail: String,
     kind: TimerProblemKind,
+    /// The service a stale timer triggers, as `timer_problem` resolved
+    /// it (#1422): repair and its pin read use this, never a second
+    /// `Triggers` query that can fail or answer differently.
+    service: Option<String>,
 }
 
 /// A timer check that may not get an answer: `Ok(None)` healthy, `Ok(Some(problem))` a
@@ -6328,11 +6460,13 @@ fn timer_problem(host: &dyn Host, timer: &TimerWatch) -> TimerCheck {
                     }
                 ),
                 kind: TimerProblemKind::StoppedByOperator,
+                service: None,
             }));
         }
         return Ok(Some(TimerProblem {
             detail: confirmed.detail,
             kind: TimerProblemKind::ScheduleBroken,
+            service: None,
         }));
     }
     let scheduled = |key: &str| {
@@ -6349,6 +6483,7 @@ fn timer_problem(host: &dyn Host, timer: &TimerWatch) -> TimerCheck {
         return Ok(Some(TimerProblem {
             detail: "timer is active but will never fire again (no next elapse)".to_owned(),
             kind: TimerProblemKind::ScheduleBroken,
+            service: None,
         }));
     }
     let now = host.now();
@@ -6375,6 +6510,7 @@ fn timer_problem(host: &dyn Host, timer: &TimerWatch) -> TimerCheck {
         return Ok(Some(TimerProblem {
             detail: trigger_detail,
             kind: TimerProblemKind::Stale,
+            service: None,
         }));
     };
     let service_state = show(
@@ -6406,6 +6542,7 @@ fn timer_problem(host: &dyn Host, timer: &TimerWatch) -> TimerCheck {
             _ => format!("{service} has no successful run on record (timer {trigger_detail})"),
         },
         kind: TimerProblemKind::Stale,
+        service: Some(service),
     }))
 }
 
@@ -6511,6 +6648,14 @@ fn service_failure(host: &dyn Host, timer: &TimerWatch) -> Check {
 ///
 /// Only a problem the service manager confirmed is repaired. A unit or timer that systemctl could
 /// not check, even after one retry, gets an [`unchecked`] finding and is left alone.
+///
+/// Unit repair honours turnover pins (#1422 watch-unit-repair-honours-pins):
+/// a fresh pin read per subject at its turn, after probing and with no
+/// sleep or systemctl query between it and the first mutation it gates,
+/// so a pin written during a confirmation sleep is caught. A pin after
+/// the read is the same lock-free race turnover has. Only this duty is
+/// gated: the herdr duty's start and restore's boot unit starts are not.
+#[allow(clippy::too_many_arguments)]
 pub fn watch_once<A: ManagedApi + ?Sized>(
     client: &A,
     registry: &Path,
@@ -6519,6 +6664,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
     options: &WatchOptions,
     timer_repaired_at: &mut BTreeMap<String, f64>,
     timer_stopped_noted: &mut std::collections::BTreeSet<String>,
+    pin_noted: &mut BTreeMap<String, String>,
 ) -> Vec<Value> {
     let mut findings = Vec::new();
     let duties = &config.duties;
@@ -6557,7 +6703,15 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     continue;
                 }
                 Ok(state) if state == "active" => {
-                    findings.push(finding("unit", unit, true, "active", Value::Null));
+                    findings.push(pin_fact_finding(
+                        "unit",
+                        unit,
+                        true,
+                        "active".to_owned(),
+                        pin_for(registry, unit),
+                        pin_noted,
+                        options.check_only,
+                    ));
                     continue;
                 }
                 Ok(state) => state,
@@ -6575,7 +6729,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     continue;
                 }
                 Ok(now) if now == "active" => {
-                    findings.push(finding(
+                    findings.push(pin_fact_finding(
                         "unit",
                         unit,
                         true,
@@ -6583,12 +6737,43 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                             "active ({state} {}s earlier)",
                             SYSTEMCTL_RETRY_DELAY.as_secs()
                         ),
-                        Value::Null,
+                        pin_for(registry, unit),
+                        pin_noted,
+                        options.check_only,
                     ));
                     continue;
                 }
                 Ok(now) => now,
             };
+            // The pin, fresh after the confirmation sleep and before
+            // check-only or reset-failed (#1422).
+            match pin_for(registry, unit) {
+                Ok(Some(pin)) => {
+                    findings.push(held_finding(
+                        "unit",
+                        unit,
+                        &format!("not active ({state})"),
+                        unit,
+                        &pin,
+                        pin_noted,
+                        options.check_only,
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    findings.push(invalid_pin_finding(
+                        "unit",
+                        unit,
+                        format!("not active ({state}); nothing repaired, invalid pin"),
+                        &error,
+                        Value::Null,
+                        pin_noted,
+                        options.check_only,
+                    ));
+                    continue;
+                }
+                Ok(None) => forget_pin(pin_noted, "unit", unit, options.check_only),
+            }
             if options.check_only {
                 findings.push(finding(
                     "unit",
@@ -6632,21 +6817,72 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     timer_stopped_noted.remove(&timer.unit);
                     findings.push(match service_failure(host, timer) {
                         Err(reason) => unchecked("timer", &timer.unit, reason, Value::Null),
-                        Ok(Some(failure)) => {
-                            finding("timer", &timer.unit, false, failure, Value::Null)
+                        // The service-failure fact stays failing, with
+                        // the timer's pin beside it (#1422).
+                        Ok(failure) => {
+                            let (ok, detail) = match failure {
+                                Some(failure) => (false, failure),
+                                None => (true, "keeps its schedule".to_owned()),
+                            };
+                            pin_fact_finding(
+                                "timer",
+                                &timer.unit,
+                                ok,
+                                detail,
+                                pin_for(registry, &timer.unit),
+                                pin_noted,
+                                options.check_only,
+                            )
                         }
-                        Ok(None) => finding(
-                            "timer",
-                            &timer.unit,
-                            true,
-                            "keeps its schedule",
-                            Value::Null,
-                        ),
                     });
                     continue;
                 }
                 Ok(Some(problem)) => problem,
             };
+            // Pins before check-only, operator-stopped noting and the
+            // cooldown (#1422): a pinned stopped timer does not consume
+            // its #1277 report, and no held pin spends timer_repaired_at.
+            // The timer's own pin first, then a stale timer's resolved
+            // service, which is held under the timer subject and never
+            // restarted around. A schedule-broken timer's service is
+            // read only at its fallback, below.
+            let gate = match pin_for(registry, &timer.unit) {
+                Ok(Some(pin)) => Ok(Some((timer.unit.clone(), pin))),
+                Ok(None) => match &problem.service {
+                    Some(service) if problem.kind == TimerProblemKind::Stale => {
+                        pin_for(registry, service).map(|pin| pin.map(|pin| (service.clone(), pin)))
+                    }
+                    _ => Ok(None),
+                },
+                Err(error) => Err(error),
+            };
+            match gate {
+                Ok(Some((pinned_unit, pin))) => {
+                    findings.push(held_finding(
+                        "timer",
+                        &timer.unit,
+                        &problem.detail,
+                        &pinned_unit,
+                        &pin,
+                        pin_noted,
+                        options.check_only,
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    findings.push(invalid_pin_finding(
+                        "timer",
+                        &timer.unit,
+                        format!("{}; nothing repaired, invalid pin", problem.detail),
+                        &error,
+                        Value::Null,
+                        pin_noted,
+                        options.check_only,
+                    ));
+                    continue;
+                }
+                Ok(None) => forget_pin(pin_noted, "timer", &timer.unit, options.check_only),
+            }
             if options.check_only {
                 findings.push(finding(
                     "timer",
@@ -6706,12 +6942,14 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     let _ = systemctl(host, "restart", &timer.unit);
                     repair.push(format!("systemctl --user restart {}", timer.unit));
                 }
-                TimerProblemKind::Stale => match triggered_service(host, timer) {
-                    Ok(Some(service)) => {
-                        let _ = systemctl(host, "start", &service);
+                // The service timer_problem resolved; stale with none
+                // resolved keeps the timer restart (#1422).
+                TimerProblemKind::Stale => match &problem.service {
+                    Some(service) => {
+                        let _ = systemctl(host, "start", service);
                         repair.push(format!("systemctl --user start {service}"));
                     }
-                    _ => {
+                    None => {
                         let _ = systemctl(host, "restart", &timer.unit);
                         repair.push(format!("systemctl --user restart {}", timer.unit));
                     }
@@ -6720,16 +6958,60 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                 TimerProblemKind::StoppedByOperator => {}
             }
             let mut remaining = timer_problem(host, timer);
-            if problem.kind == TimerProblemKind::ScheduleBroken && matches!(remaining, Ok(Some(_)))
-            {
+            let still_detail = match &remaining {
+                Ok(Some(still)) if problem.kind == TimerProblemKind::ScheduleBroken => {
+                    Some(still.detail.clone())
+                }
+                _ => None,
+            };
+            if let Some(still_detail) = still_detail {
                 // A timer whose only trigger counts from its service's last run has no base until
                 // that service runs once in this service manager.
                 if let Ok(triggers) = show(host, &timer.unit, &["Triggers"]) {
                     if let Some(service) = triggers.get("Triggers").filter(|value| unit_name(value))
                     {
-                        let _ = systemctl(host, "start", service);
-                        repair.push(format!("systemctl --user start {service}"));
-                        remaining = timer_problem(host, timer);
+                        // The one partial case (#1422): the unpinned
+                        // timer was already restarted, because that alone
+                        // can fix it, so the service pin is read only
+                        // here, right before starting it. Pinned or
+                        // invalid starts no service, but the row stays
+                        // failing with the remaining problem and the
+                        // restart; the cooldown governs later passes.
+                        match pin_for(registry, service) {
+                            Ok(None) => {
+                                let _ = systemctl(host, "start", service);
+                                repair.push(format!("systemctl --user start {service}"));
+                                remaining = timer_problem(host, timer);
+                            }
+                            Ok(Some(pin)) => {
+                                findings.push(with_pin(
+                                    finding(
+                                        "timer",
+                                        &timer.unit,
+                                        false,
+                                        format!(
+                                            "{still_detail}; {service} not started, pinned by {}",
+                                            pin_words(&pin, service)
+                                        ),
+                                        json!({"actions": repair}),
+                                    ),
+                                    &pin,
+                                ));
+                                continue;
+                            }
+                            Err(error) => {
+                                findings.push(invalid_pin_finding(
+                                    "timer",
+                                    &timer.unit,
+                                    format!("{still_detail}; {service} not started, invalid pin"),
+                                    &error,
+                                    json!({"actions": repair}),
+                                    pin_noted,
+                                    options.check_only,
+                                ));
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -6738,6 +7020,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     failure.map(|detail| TimerProblem {
                         detail,
                         kind: TimerProblemKind::Stale,
+                        service: None,
                     })
                 }),
                 other => other,
@@ -9767,6 +10050,14 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
         .and_then(read_report)
         .and_then(|previous| serde_json::from_value(previous["timer_stopped_noted"].clone()).ok())
         .unwrap_or_default();
+    // Pins already noticed for a held subject (#1422), persisted so a
+    // watch restart does not notice the same pin again. Absent in
+    // older health files means empty.
+    let mut pin_noted: BTreeMap<String, String> = path
+        .as_deref()
+        .and_then(read_report)
+        .and_then(|previous| serde_json::from_value(previous["pin_noted"].clone()).ok())
+        .unwrap_or_default();
     // Units whose cooldown finding has already gone to stderr this episode (#961): a
     // cooldown is logged once when it starts, not on every pass it spans.
     let mut cooldown_noted: std::collections::BTreeSet<String> = Default::default();
@@ -9792,6 +10083,7 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
             &pass_options,
             &mut timer_repaired_at,
             &mut timer_stopped_noted,
+            &mut pin_noted,
         );
         apply_restore_missing_once(&mut findings, &mut restore_missing_noted);
         // Workspace hygiene and canonical tab order:
@@ -9879,6 +10171,11 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
             }
             eprintln!("agentctl watch: {}", line(row));
         }
+        // A held pin is noticed once per pin (#1422); its state stays
+        // in health.json every pass, without repeating on stderr.
+        for row in findings.iter().filter(|row| row["pin_notice"] == true) {
+            eprintln!("agentctl watch: {}", line(row));
+        }
         // What the watch itself could not check: its own health, not the subject's.
         let warnings = findings
             .iter()
@@ -9901,6 +10198,7 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
             "alerted": alerted,
             "timer_repaired_at": timer_repaired_at,
             "timer_stopped_noted": timer_stopped_noted,
+            "pin_noted": pin_noted,
             "bare_shell_since": bare_since,
             "orphan_tab_since": tab_since,
             "closed_bare_shells": closed_bare_shells,

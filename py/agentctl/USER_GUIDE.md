@@ -1827,8 +1827,8 @@ checks and repairs:
 | check | repair |
 |---|---|
 | the Herdr server answers | `systemctl --user start` the `herdr_unit` |
-| each of `units` is active | `reset-failed`, then `start` |
-| each of `timers` is active, will fire again (a timer whose service is running, `SubState=running`, has no next elapse until it stops, and passes), and fired within `max_age_seconds` | `restart` the timer; if it still never fires, start the service it triggers once, which gives a timer that counts from its service's last run a base again. A timer an operator stopped (`ActiveState=inactive`) is never started: it is reported once per stop as stopped by the operator, unless its entry sets `"repair_stopped": true` |
+| each of `units` is active | `reset-failed`, then `start`, unless a turnover pin holds it |
+| each of `timers` is active, will fire again (a timer whose service is running, `SubState=running`, has no next elapse until it stops, and passes), and fired within `max_age_seconds` | `restart` the timer; if it still never fires, start the service it triggers once, which gives a timer that counts from its service's last run a base again. A timer an operator stopped (`ActiveState=inactive`) is never started: it is reported once per stop as stopped by the operator, unless its entry sets `"repair_stopped": true`. Turnover pins hold timers and the services they trigger, below |
 | the service each timer triggers did not fail on its last run (`Result=`, which honours `SuccessExitStatus=`) | none: restarting cannot fix a service that fails on every run, so this is only reported |
 | slot images are mounted (first pass, then every tenth) | `wrkslots image status` |
 | this boot's restore completed (after 15 minutes of uptime) | none |
@@ -1845,6 +1845,33 @@ re-executes the user service manager), it is retried once 5 seconds later; if
 that fails too, the finding has `"ok": null` and
 `"warning": "could-not-check"`, nothing is started or restarted for it, the
 coordinator is not told, and it is listed under `warnings` in `health.json`.
+
+Unit repair honours turnover pins: `REGISTRY/turnover.pin` or
+`REGISTRY/turnover-pins/<unit>.pin`, the per-unit pin winning (the services
+`global.pin` pins only the global binary, so it is not read here). Each pin
+is read fresh at its subject's turn, after probing, so one written during a
+confirmation pause is caught. A confirmed problem whose only repair is
+pinned is a held finding: the facts stay, but `"ok": true`, with `pinned`,
+`pin_path`, and the pin's reason on one bounded line, so health does not
+fail and the coordinator is not alerted about a deliberate hold. The first
+held row for a pin carries `pin_notice` and goes to standard error once;
+`pin_noted` in `health.json` (the pin path plus a digest of its reason)
+keeps later passes and restarts from repeating it, and removing, re-adding,
+or changing a pin notices again. An active or healthy pin is named without
+consuming that notice, a timer's failed service stays failing beside its
+pin, and could-not-check stays could-not-check. An empty or unreadable pin
+is not a pin, but it fails the row, healthy ones included, and starts
+nothing it gates rather than repairing anyway. A pinned timer consumes no
+operator-stop report or repair cooldown; a stale timer whose resolved
+service is pinned is held without starting that service or restarting the
+timer around it. The one partial case is a schedule-broken unpinned timer:
+it may restart, because that alone can fix it, and only if it remains
+broken is the triggered service's pin read, right before starting it — a
+pinned or invalid service is not started, the row stays failing with the
+remaining problem and the restart, and the cooldown governs later passes.
+`--check-only` shows held rows and mutates no pin state. Only the
+`unit_repair` duty is gated: the `herdr` duty's start and restore's boot
+unit starts do not read these pins.
 
 Each pass writes `health.json` (default `$XDG_STATE_HOME/agentctl/watch`) and
 logs every unrepaired finding, and every `warning: ... could not check` line,
@@ -1868,7 +1895,9 @@ before duties existed. An off duty is `skipped-by-config` in every pass
 and gates nothing watch itself does yet. `--duty NAME=on|off` (repeatable)
 overrides config for one run; an unknown duty name is refused. For example,
 `--duty unit_repair=off` keeps tab hygiene and notices while never
-restarting an owner-managed bridge unit (units and timers). `health.json`
+restarting an owner-managed bridge unit (units and timers); a turnover pin,
+above, holds one unit or timer without turning the duty off, and the duty
+off reads no pin. `health.json`
 includes the effective `duties`, and a config-level `half-duty` warning
 names a missing `unit_repair`/`notify` half with its remedy; unit presence
 is not probed for that warning.

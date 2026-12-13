@@ -1141,6 +1141,7 @@ fn watch_types_a_queued_prompt_and_reports_a_stale_one() {
             },
             &mut Default::default(),
             &mut Default::default(),
+            &mut Default::default(),
         );
         if fixture
             .manager()
@@ -1182,6 +1183,7 @@ fn watch_types_a_queued_prompt_and_reports_a_stale_one() {
             state_dir: None,
             queue_stale: Duration::ZERO,
         },
+        &mut Default::default(),
         &mut Default::default(),
         &mut Default::default(),
     );
@@ -1438,6 +1440,7 @@ fn watch_restarts_a_timer_that_never_fires_and_starts_its_service_when_needed() 
         },
         &mut Default::default(),
         &mut Default::default(),
+        &mut Default::default(),
     );
     let timers = findings
         .iter()
@@ -1483,6 +1486,7 @@ fn timer_pass(
         },
         repaired,
         stopped_noted,
+        &mut Default::default(),
     )
 }
 
@@ -1560,12 +1564,8 @@ fn watch_starts_a_stale_monotonic_timers_service_once_then_holds_the_cooldown() 
         "",
     );
     host.answer("show observer.service", 0, stale_service, "");
-    host.answer(
-        "show observer.timer --timestamp=unix -p Triggers",
-        0,
-        "Triggers=observer.service\n",
-        "",
-    );
+    // No second Triggers answer for the repair (#1422): the problem
+    // carries the service timer_problem resolved.
     // The recheck after the start: the timer now reads fresh and its service is healthy.
     host.answer(
         "show observer.timer --timestamp=unix -p ActiveState",
@@ -1656,6 +1656,17 @@ fn watch_starts_a_stale_monotonic_timers_service_once_then_holds_the_cooldown() 
         "{:?}",
         host.commands()
     );
+    // Triggers once per problem plus the fresh recheck's service
+    // check (#1422): the repair re-queries nothing.
+    assert_eq!(
+        host.commands()
+            .iter()
+            .filter(|command| command.contains("-p Triggers"))
+            .count(),
+        3,
+        "{:?}",
+        host.commands()
+    );
 }
 
 #[test]
@@ -1679,12 +1690,6 @@ fn watch_starts_a_never_run_timers_service_exactly_once() {
         "show observer.service",
         0,
         "ActiveState=inactive\nResult=\nExecMainExitTimestamp=\n",
-        "",
-    );
-    host.answer(
-        "show observer.timer --timestamp=unix -p Triggers",
-        0,
-        "Triggers=observer.service\n",
         "",
     );
     host.answer(
@@ -1749,12 +1754,6 @@ fn watch_still_repairs_a_stale_calendar_timer() {
         "show observer.service",
         0,
         "ActiveState=inactive\nResult=success\nExecMainExitTimestamp=@1999994600\n",
-        "",
-    );
-    host.answer(
-        "show observer.timer --timestamp=unix -p Triggers",
-        0,
-        "Triggers=observer.service\n",
         "",
     );
     host.answer(
@@ -1868,6 +1867,7 @@ fn watch_reports_a_failed_unit_it_cannot_start() {
             state_dir: None,
             queue_stale: Duration::from_secs(600),
         },
+        &mut Default::default(),
         &mut Default::default(),
         &mut Default::default(),
     );
@@ -2075,6 +2075,7 @@ fn watch_reports_a_timer_whose_service_fails_on_every_run_without_restarting_it(
             state_dir: None,
             queue_stale: Duration::from_secs(600),
         },
+        &mut Default::default(),
         &mut Default::default(),
         &mut Default::default(),
     );
@@ -4268,6 +4269,7 @@ fn slot_image_finding(fixture: &Fixture, host: &ScriptedHost) -> Value {
         },
         &mut Default::default(),
         &mut Default::default(),
+        &mut Default::default(),
     );
     findings
         .into_iter()
@@ -4409,6 +4411,7 @@ fn watch_pass(fixture: &Fixture, host: &ScriptedHost, config: &RestoreConfig) ->
             state_dir: None,
             queue_stale: Duration::from_secs(600),
         },
+        &mut Default::default(),
         &mut Default::default(),
         &mut Default::default(),
     )
@@ -4870,6 +4873,709 @@ fn watch_leaves_a_timer_alone_while_the_service_it_triggered_runs() {
     let timer = findings.iter().find(|row| row["check"] == "timer").unwrap();
     assert_eq!(timer["ok"], true, "{timer}");
     assert_eq!(timer["detail"], "keeps its schedule");
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+}
+
+/// The watch state unit repair carries between passes (#1422).
+#[derive(Default)]
+struct PinState {
+    repaired: std::collections::BTreeMap<String, f64>,
+    stopped: std::collections::BTreeSet<String>,
+    noted: std::collections::BTreeMap<String, String>,
+}
+
+fn pin_pass(
+    fixture: &Fixture,
+    host: &ScriptedHost,
+    config: &RestoreConfig,
+    state: &mut PinState,
+    check_only: bool,
+) -> Vec<Value> {
+    watch_once(
+        &fixture.client,
+        &fixture.root.join("registry"),
+        host,
+        config,
+        &WatchOptions {
+            interval: Duration::from_secs(60),
+            once: true,
+            check_only,
+            wrkslots: None,
+            state_dir: None,
+            queue_stale: Duration::from_secs(600),
+        },
+        &mut state.repaired,
+        &mut state.stopped,
+        &mut state.noted,
+    )
+}
+
+fn write_turnover_pin(registry: &Path, unit: &str, reason: &str) -> PathBuf {
+    fs::create_dir_all(registry.join("turnover-pins")).unwrap();
+    let path = registry.join("turnover-pins").join(format!("{unit}.pin"));
+    fs::write(&path, reason).unwrap();
+    path
+}
+
+fn script_unit_states(host: &ScriptedHost, unit: &str, states: &[&str]) {
+    for state in states {
+        host.answer(
+            &format!("show {unit}"),
+            0,
+            &format!("ActiveState={state}\n"),
+            "",
+        );
+    }
+}
+
+fn finding_for<'a>(findings: &'a [Value], check: &str, subject: &str) -> &'a Value {
+    findings
+        .iter()
+        .find(|row| row["check"] == check && row["subject"] == subject)
+        .unwrap_or_else(|| panic!("no {check} {subject} in {findings:?}"))
+}
+
+fn command_count(host: &ScriptedHost, needle: &str) -> usize {
+    host.commands()
+        .iter()
+        .filter(|command| command.contains(needle))
+        .count()
+}
+
+/// One stale-observer problem: the timer, its `Triggers`, its service.
+fn script_stale_observer(host: &ScriptedHost) {
+    host.answer(
+        "show observer.timer --timestamp=unix -p ActiveState",
+        0,
+        "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=1d 2h\nLastTriggerUSec=@1990000000\n",
+        "",
+    );
+    host.answer(
+        "show observer.timer --timestamp=unix -p Triggers",
+        0,
+        "Triggers=observer.service\n",
+        "",
+    );
+    host.answer(
+        "show observer.service",
+        0,
+        "ActiveState=inactive\nResult=success\nExecMainExitTimestamp=@1999994600\n",
+        "",
+    );
+}
+
+/// A fresh observer whose service is healthy: a repair's recheck.
+fn script_fresh_observer(host: &ScriptedHost) {
+    host.answer(
+        "show observer.timer --timestamp=unix -p ActiveState",
+        0,
+        "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=1d 2h\nLastTriggerUSec=@1999999990\n",
+        "",
+    );
+    host.answer(
+        "show observer.timer --timestamp=unix -p Triggers",
+        0,
+        "Triggers=observer.service\n",
+        "",
+    );
+    host.answer(
+        "show observer.service",
+        0,
+        "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
+        "",
+    );
+}
+
+#[test]
+fn watch_unit_repair_honours_a_pin_once_per_episode() {
+    // #1422 watch-unit-repair-honours-pins: a pinned inactive unit is
+    // held, not restarted, and noticed once; unpinned it is repaired.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    let registry = fixture.root.join("registry");
+    let pin = write_turnover_pin(&registry, "bridge.service", "held for the window\n");
+    let mut state = PinState::default();
+
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert_eq!(unit["pinned"], true, "{unit}");
+    assert_eq!(unit["pin_path"], pin.display().to_string(), "{unit}");
+    assert_eq!(unit["pin_notice"], true, "{unit}");
+    assert_eq!(unit["repair"], Value::Null, "{unit}");
+    let detail = unit["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("not active (inactive)")
+            && detail.contains(&pin.display().to_string())
+            && detail.contains("held for the window"),
+        "{detail}"
+    );
+    assert!(
+        host.commands()
+            .iter()
+            .all(|command| command.contains(" show ")),
+        "shows only: {:?}",
+        host.commands()
+    );
+    assert_eq!(state.noted.len(), 1, "{:?}", state.noted);
+    assert!(
+        state.noted["unit:bridge.service"].contains("sha256:")
+            && !state.noted["unit:bridge.service"].contains("held for"),
+        "path plus digest, never the reason: {:?}",
+        state.noted
+    );
+
+    // The same pin again: held state, no second notice.
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert!(unit.get("pin_notice").is_none(), "{unit}");
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // Removing the pin repairs it, reset-failed and start.
+    fs::remove_file(&pin).unwrap();
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive", "active"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert!(
+        unit["detail"].as_str().unwrap().contains("started"),
+        "{unit}"
+    );
+    assert_eq!(command_count(&host, "reset-failed bridge.service"), 1);
+    assert_eq!(command_count(&host, "start bridge.service"), 1);
+    assert!(state.noted.is_empty(), "{:?}", state.noted);
+
+    // The same pin re-added notices again; a new reason, then the
+    // registry path with that reason, are each a new pin.
+    write_turnover_pin(&registry, "bridge.service", "held for the window\n");
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert_eq!(
+        finding_for(&findings, "unit", "bridge.service")["pin_notice"],
+        true,
+        "{findings:?}"
+    );
+    write_turnover_pin(&registry, "bridge.service", "a later window\n");
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert_eq!(
+        finding_for(&findings, "unit", "bridge.service")["pin_notice"],
+        true,
+        "{findings:?}"
+    );
+    fs::remove_file(&pin).unwrap();
+    fs::write(registry.join("turnover.pin"), "a later window\n").unwrap();
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["pin_notice"], true, "{unit}");
+    assert_eq!(command_count(&host, "start bridge.service"), 1);
+}
+
+#[test]
+fn watch_registry_pin_holds_two_units_with_separate_notices() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = RestoreConfig {
+        units: vec!["bridge.service".to_owned(), "other.service".to_owned()],
+        ..config(&fixture, None)
+    };
+    fs::write(registry.join("turnover.pin"), "whole registry held\n").unwrap();
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    script_unit_states(&host, "other.service", &["failed", "failed"]);
+    let mut state = PinState::default();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    for unit in ["bridge.service", "other.service"] {
+        let row = finding_for(&findings, "unit", unit);
+        assert_eq!(row["ok"], true, "{row}");
+        assert_eq!(row["pin_notice"], true, "{row}");
+        assert!(row["detail"].as_str().unwrap().contains("whole registry"));
+    }
+    assert_eq!(state.noted.len(), 2, "{:?}", state.noted);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+}
+
+#[test]
+fn watch_active_pin_consumes_no_notice_and_check_only_mutates_no_pin_state() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    let registry = fixture.root.join("registry");
+    let pin = write_turnover_pin(&registry, "bridge.service", "held for the window");
+    let mut state = PinState::default();
+
+    script_unit_states(&host, "bridge.service", &["active"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert_eq!(unit["pinned"], true, "{unit}");
+    assert!(unit.get("pin_notice").is_none(), "{unit}");
+    assert!(
+        unit["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("active; pinned by "),
+        "{unit}"
+    );
+    assert!(state.noted.is_empty(), "{:?}", state.noted);
+
+    // Check-only shows the held row and records nothing.
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, true);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert_eq!(unit["pinned"], true, "{unit}");
+    assert!(unit.get("pin_notice").is_none(), "{unit}");
+    assert!(state.noted.is_empty(), "{:?}", state.noted);
+
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert_eq!(
+        finding_for(&findings, "unit", "bridge.service")["pin_notice"],
+        true,
+        "{findings:?}"
+    );
+    // Check-only unpinned mutates nothing either.
+    let noted = state.noted.clone();
+    fs::remove_file(&pin).unwrap();
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, true);
+    assert_eq!(
+        finding_for(&findings, "unit", "bridge.service")["ok"],
+        false,
+        "{findings:?}"
+    );
+    assert_eq!(state.noted, noted);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+}
+
+#[test]
+fn watch_invalid_pin_fails_closed_and_unchecked_or_duty_off_keeps_pin_state() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let mut config = config(&fixture, None);
+    let registry = fixture.root.join("registry");
+    let pin = write_turnover_pin(&registry, "bridge.service", "  \n");
+    let mut state = PinState::default();
+
+    // Empty is not a pin, and not repair-anyway: active and inactive
+    // both fail, with the fact and the reader error.
+    script_unit_states(&host, "bridge.service", &["active"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], false, "{unit}");
+    assert!(unit.get("pinned").is_none(), "{unit}");
+    assert!(
+        unit["detail"].as_str().unwrap().contains("active")
+            && unit["detail"].as_str().unwrap().contains("names no reason"),
+        "{unit}"
+    );
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], false, "{unit}");
+    assert_eq!(unit["repair"], Value::Null, "{unit}");
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+    assert!(state.noted.is_empty());
+
+    // A valid pin held once; refused systemctl stays could-not-check
+    // and leaves that state alone.
+    fs::write(&pin, "held for the window").unwrap();
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    pin_pass(&fixture, &host, &config, &mut state, false);
+    let noted = state.noted.clone();
+    assert_eq!(noted.len(), 1);
+    host.answer("show bridge.service", 1, "", REFUSED);
+    host.answer("show bridge.service", 1, "", REFUSED);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], Value::Null, "{unit}");
+    assert_eq!(unit["warning"], "could-not-check", "{unit}");
+    assert!(unit.get("pinned").is_none(), "{unit}");
+    assert_eq!(state.noted, noted);
+
+    // The duty off reads no pin -- this one is now empty -- and
+    // mutates nothing.
+    fs::write(&pin, "").unwrap();
+    config.duties.unit_repair = false;
+    let commands = host.commands().len();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert_eq!(
+        finding_for(&findings, "duty", "unit_repair")["skipped"],
+        "skipped-by-config",
+        "{findings:?}"
+    );
+    assert_eq!(host.commands().len(), commands, "{:?}", host.commands());
+    assert_eq!(state.noted, noted);
+}
+
+#[test]
+fn watch_pin_reason_is_one_bounded_line_with_controls_shown() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    let registry = fixture.root.join("registry");
+    write_turnover_pin(
+        &registry,
+        "bridge.service",
+        &format!("first \u{1b}\n{}", "x".repeat(400)),
+    );
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let mut state = PinState::default();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let detail = finding_for(&findings, "unit", "bridge.service")["detail"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !detail.contains('\n') && !detail.contains('\u{1b}'),
+        "{detail}"
+    );
+    assert!(detail.contains(r"first \u{1b} "), "{detail}");
+    // 13 shown characters before the run, so 287 of the 300 remain.
+    assert!(detail.ends_with(&"x".repeat(287)), "{detail}");
+    assert!(!detail.ends_with(&"x".repeat(288)), "{detail}");
+}
+
+#[test]
+fn watch_pinned_stopped_timer_is_held_and_consumes_no_stop_report() {
+    // Opted into repair: held, never restarted, no cooldown spent.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = RestoreConfig {
+        units: Vec::new(),
+        timers: vec![TimerWatch {
+            unknown: Default::default(),
+            unit: "audit.timer".to_owned(),
+            max_age_seconds: 1800,
+            repair_stopped: true,
+        }],
+        ..config(&fixture, None)
+    };
+    write_turnover_pin(&registry, "audit.timer", "timer held");
+    host.answer(
+        "show audit.timer --timestamp=unix -p ActiveState",
+        0,
+        "ActiveState=inactive\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=\nLastTriggerUSec=@1999990000\n",
+        "",
+    );
+    host.answer(
+        "show audit.timer --timestamp=unix -p LoadState",
+        0,
+        "LoadState=loaded\nActiveState=inactive\n",
+        "",
+    );
+    let mut state = PinState::default();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "audit.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert_eq!(timer["pin_notice"], true, "{timer}");
+    assert!(timer["detail"]
+        .as_str()
+        .unwrap()
+        .contains("timer is inactive"));
+    assert!(state.stopped.is_empty(), "{:?}", state.stopped);
+    assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // Operator-stopped: the pin is read before the #1277 noting, so
+    // that report is still owed when the pin goes.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = timer_config(&fixture, "audit.timer");
+    write_turnover_pin(&registry, "audit.timer", "timer held");
+    script_stopped_timer(&host);
+    let mut state = PinState::default();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "audit.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert!(timer.get("operator_stopped").is_none(), "{timer}");
+    assert!(state.stopped.is_empty(), "{:?}", state.stopped);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+}
+
+#[test]
+fn watch_healthy_timer_pin_keeps_the_service_failure_fact() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = timer_config(&fixture, "observer.timer");
+    let pin = write_turnover_pin(&registry, "observer.timer", "timer held");
+    let mut state = PinState::default();
+
+    script_fresh_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert!(
+        timer["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("keeps its schedule; pinned by "),
+        "{timer}"
+    );
+    assert!(state.noted.is_empty(), "healthy consumes no notice");
+
+    // Its service failed: still failing, pin named beside it.
+    host.answer(
+        "show observer.timer --timestamp=unix -p ActiveState",
+        0,
+        "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=1d 2h\nLastTriggerUSec=@1999999990\n",
+        "",
+    );
+    host.answer(
+        "show observer.timer --timestamp=unix -p Triggers",
+        0,
+        "Triggers=observer.service\n",
+        "",
+    );
+    host.answer(
+        "show observer.service",
+        0,
+        "ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n",
+        "",
+    );
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], false, "{timer}");
+    assert_eq!(timer["pinned"], true, "{timer}");
+    assert!(
+        timer["detail"]
+            .as_str()
+            .unwrap()
+            .contains("failed on its last run")
+            && timer["detail"].as_str().unwrap().contains("timer held"),
+        "{timer}"
+    );
+
+    // An invalid pin fails the otherwise healthy row.
+    fs::write(&pin, "").unwrap();
+    script_fresh_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], false, "{timer}");
+    assert!(timer["detail"]
+        .as_str()
+        .unwrap()
+        .contains("names no reason"));
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+}
+
+#[test]
+fn watch_stale_timer_honours_its_service_pin_without_spending_the_cooldown() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = timer_config(&fixture, "observer.timer");
+    let pin = write_turnover_pin(&registry, "observer.service", "");
+    let mut state = PinState::default();
+
+    // Invalid first: failing, no start, no timer restart as a
+    // fallback, no cooldown.
+    script_stale_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], false, "{timer}");
+    assert!(timer["detail"]
+        .as_str()
+        .unwrap()
+        .contains("names no reason"));
+    assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    fs::write(&pin, "service held").unwrap();
+    script_stale_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert_eq!(timer["pin_notice"], true, "{timer}");
+    assert_eq!(timer["pin_path"], pin.display().to_string(), "{timer}");
+    assert!(
+        timer["detail"]
+            .as_str()
+            .unwrap()
+            .contains("observer.service")
+            && timer["detail"].as_str().unwrap().contains("service held"),
+        "{timer}"
+    );
+    assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // Removing the service pin starts the resolved service, with no
+    // Triggers re-query for the repair.
+    fs::remove_file(&pin).unwrap();
+    script_stale_observer(&host);
+    script_fresh_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert_eq!(
+        timer["repair"]["actions"],
+        json!(["systemctl --user start observer.service"]),
+        "{timer}"
+    );
+    assert_eq!(command_count(&host, "start observer.service"), 1);
+    assert_eq!(command_count(&host, "restart observer.timer"), 0);
+    // Three problems plus the fresh recheck's service check.
+    assert_eq!(
+        command_count(&host, "-p Triggers"),
+        4,
+        "{:?}",
+        host.commands()
+    );
+}
+
+#[test]
+fn watch_pin_is_read_before_the_timer_cooldown() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = timer_config(&fixture, "observer.timer");
+    let mut state = PinState::default();
+
+    script_stale_observer(&host);
+    script_fresh_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert_eq!(
+        finding_for(&findings, "timer", "observer.timer")["ok"],
+        true,
+        "{findings:?}"
+    );
+    let repaired = state.repaired.clone();
+    assert_eq!(repaired.len(), 1);
+
+    // Still inside the window, now pinned: held, not cooldown.
+    write_turnover_pin(&registry, "observer.service", "service held");
+    script_stale_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert_eq!(timer["pin_notice"], true, "{timer}");
+    assert!(timer.get("cooldown").is_none(), "{timer}");
+    assert_eq!(state.repaired, repaired);
+    assert_eq!(command_count(&host, "start observer.service"), 1);
+}
+
+/// A schedule-broken observer still broken after its restart, with
+/// the fallback `Triggers` answer.
+fn script_broken_observer(host: &ScriptedHost) {
+    let never = "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=infinity\nLastTriggerUSec=@1990000000\n";
+    for _ in 0..2 {
+        host.answer(
+            "show observer.timer --timestamp=unix -p ActiveState",
+            0,
+            never,
+            "",
+        );
+        host.answer(
+            "show observer.timer --timestamp=unix -p SubState",
+            0,
+            "SubState=waiting\n",
+            "",
+        );
+    }
+    host.answer(
+        "show observer.timer --timestamp=unix -p Triggers",
+        0,
+        "Triggers=observer.service\n",
+        "",
+    );
+}
+
+#[test]
+fn watch_schedule_broken_timer_restarts_but_never_starts_a_pinned_service() {
+    for (reason, pinned) in [("service held", true), ("", false)] {
+        let fixture = Fixture::new();
+        let host = ScriptedHost::new();
+        let registry = fixture.root.join("registry");
+        let config = timer_config(&fixture, "observer.timer");
+        write_turnover_pin(&registry, "observer.service", reason);
+        script_broken_observer(&host);
+        let mut state = PinState::default();
+        let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+        let timer = finding_for(&findings, "timer", "observer.timer");
+        // The timer is still broken, so this row fails either way and
+        // carries only the restart.
+        assert_eq!(timer["ok"], false, "{timer}");
+        assert_eq!(
+            timer["repair"]["actions"],
+            json!(["systemctl --user restart observer.timer"]),
+            "{timer}"
+        );
+        assert!(
+            timer["detail"]
+                .as_str()
+                .unwrap()
+                .contains("will never fire again")
+                && timer["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("observer.service not started"),
+            "{timer}"
+        );
+        assert_eq!(timer.get("pinned").is_some(), pinned, "{timer}");
+        assert!(timer.get("pin_notice").is_none(), "{timer}");
+        assert_eq!(command_count(&host, "restart observer.timer"), 1);
+        assert_eq!(command_count(&host, "start observer.service"), 0);
+        assert_eq!(
+            command_count(&host, "-p Triggers"),
+            1,
+            "{:?}",
+            host.commands()
+        );
+        assert_eq!(state.repaired.len(), 1, "the cooldown governs later passes");
+    }
+}
+
+#[test]
+fn watch_pin_notice_survives_a_restart_through_health_json() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    let registry = fixture.root.join("registry");
+    write_turnover_pin(&registry, "bridge.service", "held for the window");
+    let options = WatchOptions {
+        interval: Duration::from_secs(60),
+        once: true,
+        check_only: false,
+        wrkslots: None,
+        state_dir: Some(fixture.root.join("watch")),
+        queue_stale: Duration::from_secs(600),
+    };
+    let unit_row = |health: &Value| {
+        health["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["check"] == "unit")
+            .unwrap()
+            .clone()
+    };
+
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let first =
+        crate::restore::watch(&fixture.client, &registry, &host, &config, &options, None).unwrap();
+    assert_eq!(unit_row(&first)["pin_notice"], true, "{first}");
+    assert!(
+        first["pin_noted"]["unit:bridge.service"]
+            .as_str()
+            .is_some_and(|value| value.contains("sha256:")),
+        "{first}"
+    );
+
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive"]);
+    let second =
+        crate::restore::watch(&fixture.client, &registry, &host, &config, &options, None).unwrap();
+    let unit = unit_row(&second);
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert!(unit.get("pin_notice").is_none(), "{unit}");
+    assert_eq!(second["pin_noted"], first["pin_noted"]);
     assert!(!changed_anything(&host), "{:?}", host.commands());
 }
 
@@ -8617,6 +9323,7 @@ fn watch_finds_a_headless_coordinator_alive_and_may_notify_it() {
         },
         &mut Default::default(),
         &mut Default::default(),
+        &mut Default::default(),
     );
     let coordinator = findings
         .iter()
@@ -8672,6 +9379,7 @@ fn watch_answers_a_managed_muse_hooks_dialog() {
             state_dir: None,
             queue_stale: Duration::from_secs(600),
         },
+        &mut Default::default(),
         &mut Default::default(),
         &mut Default::default(),
     );
@@ -8877,6 +9585,7 @@ fn watch_answers_a_lane_at_the_hooks_dialog_and_never_reads_a_hooks_directory_as
                 state_dir: Some(fixture.root.join("watch")),
                 queue_stale: Duration::from_secs(600),
             },
+            &mut Default::default(),
             &mut Default::default(),
             &mut Default::default(),
         );

@@ -300,6 +300,46 @@ fn pin_reason(path: &Path) -> std::result::Result<Option<String>, String> {
     Ok(Some(reason))
 }
 
+fn registry_pin_path(registry: &Path) -> PathBuf {
+    registry.join("turnover.pin")
+}
+
+fn unit_pin_path(registry: &Path, unit: &str) -> PathBuf {
+    registry.join("turnover-pins").join(format!("{unit}.pin"))
+}
+
+/// One turnover pin: the file that holds it and its trimmed reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pin {
+    pub(crate) path: PathBuf,
+    pub(crate) reason: String,
+}
+
+/// The fresh pin for one unit (#1422 watch-unit-repair-honours-pins):
+/// `REGISTRY/turnover.pin` or `REGISTRY/turnover-pins/<unit>.pin`, the
+/// per-unit pin winning. Both files are read, so an empty or unreadable
+/// one is an error whichever would have won; another unit's pin is
+/// never read, and neither is the services `global.pin`, which pins
+/// only the global binary. Callers name a plain unit name (the watch
+/// config and `Triggers` both pass `unit_name`), so the per-unit path
+/// cannot traverse.
+pub(crate) fn pin_for(registry: &Path, unit: &str) -> std::result::Result<Option<Pin>, String> {
+    let registry_path = registry_pin_path(registry);
+    let registry_reason = pin_reason(&registry_path)?;
+    let unit_path = unit_pin_path(registry, unit);
+    let unit_reason = pin_reason(&unit_path)?;
+    Ok(match unit_reason {
+        Some(reason) => Some(Pin {
+            path: unit_path,
+            reason,
+        }),
+        None => registry_reason.map(|reason| Pin {
+            path: registry_path,
+            reason,
+        }),
+    })
+}
+
 /// Every pin verify honours: registry, per-unit for `units`, and the global
 /// binary pin under the services root (`<state root>/services` by default).
 pub(crate) fn read_pins(
@@ -308,13 +348,11 @@ pub(crate) fn read_pins(
     state_dir: Option<&Path>,
 ) -> std::result::Result<Pins, String> {
     let mut pins = Pins {
-        registry: pin_reason(&registry.join("turnover.pin"))?,
+        registry: pin_reason(&registry_pin_path(registry))?,
         ..Pins::default()
     };
     for unit in units {
-        if let Some(reason) =
-            pin_reason(&registry.join("turnover-pins").join(format!("{unit}.pin")))?
-        {
+        if let Some(reason) = pin_reason(&unit_pin_path(registry, unit))? {
             pins.units.insert(unit.clone(), reason);
         }
     }
@@ -1356,6 +1394,58 @@ mod tests {
         assert!(read_pins(&registry, &["bridge.service".to_owned()], Some(&state)).is_err());
         let _ = fs::remove_dir_all(&registry);
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn pin_for_reads_one_unit_fresh_and_fails_closed() {
+        // #1422: the watch's per-subject reader. It takes no state
+        // directory, so the services global.pin cannot enter.
+        let registry = temp_registry("pin-for");
+        fs::create_dir_all(registry.join("turnover-pins")).unwrap();
+        // Another unit's malformed pin blocks nobody else.
+        fs::write(registry.join("turnover-pins/other.service.pin"), "").unwrap();
+        assert_eq!(pin_for(&registry, "bridge.service").unwrap(), None);
+
+        fs::write(registry.join("turnover.pin"), "  registry window\n").unwrap();
+        assert_eq!(
+            pin_for(&registry, "bridge.service").unwrap(),
+            Some(Pin {
+                path: registry.join("turnover.pin"),
+                reason: "registry window".to_owned(),
+            })
+        );
+        fs::write(
+            registry.join("turnover-pins/bridge.service.pin"),
+            "bridge window\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pin_for(&registry, "bridge.service").unwrap(),
+            Some(Pin {
+                path: registry.join("turnover-pins/bridge.service.pin"),
+                reason: "bridge window".to_owned(),
+            }),
+            "the per-unit pin wins, with its own path"
+        );
+
+        // An empty file is an error whichever pin would have won.
+        fs::write(registry.join("turnover.pin"), "  \n").unwrap();
+        let error = pin_for(&registry, "bridge.service").unwrap_err();
+        assert!(error.contains("turnover.pin names no reason"), "{error}");
+        fs::write(registry.join("turnover.pin"), "registry window").unwrap();
+        fs::write(registry.join("turnover-pins/bridge.service.pin"), "").unwrap();
+        let error = pin_for(&registry, "bridge.service").unwrap_err();
+        assert!(
+            error.contains("bridge.service.pin names no reason"),
+            "{error}"
+        );
+
+        // Unreadable, deterministically: a directory at the pin path.
+        fs::remove_file(registry.join("turnover-pins/bridge.service.pin")).unwrap();
+        fs::create_dir(registry.join("turnover-pins/bridge.service.pin")).unwrap();
+        let error = pin_for(&registry, "bridge.service").unwrap_err();
+        assert!(error.contains("cannot read pin"), "{error}");
+        let _ = fs::remove_dir_all(&registry);
     }
 
     #[test]
