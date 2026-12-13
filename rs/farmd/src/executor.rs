@@ -1,15 +1,15 @@
 //! The executor seam: host processes, or one ephemeral digest-pinned
-//! container per attempt with the supervisor outside it (#3008
-//! job-farm-prototype; design in
+//! container per attempt with the supervisor outside it (design in
 //! `ai_docs/plans/2026-12-12-job-farm-containers-wan.md`).
 //!
 //! A submitter names a profile, never an image, mount, network, or
 //! runtime. The worker never pulls, so registry credentials stay in the
 //! runtime's own auth store and never enter farmd records, argv, or logs.
 //! Containers get the profile's network mode (`none` by default), no runtime
-//! socket, a read-only root, and
-//! exactly the attempt work directory (writable) and verified checkout
-//! (read-only). Only the ID the runtime recorded for the attempt farmd
+//! socket, a read-only root, a bounded tmpfs `/tmp`, and exactly two
+//! host bind mounts: the attempt work directory (writable) and the
+//! verified checkout (read-only). Container disk has no hard quota.
+//! Only the ID the runtime recorded for the attempt farmd
 //! spawned is ever stopped or removed — never a name search or a prune.
 //! Docker shares the CLI shape and is unproven live; a deterministic OCI
 //! runner whose limits are not enforced is discovered and refused.
@@ -603,7 +603,8 @@ impl Executor {
     /// Doctor lines for one executor, and whether jobs could run here
     /// (the CLI exits nonzero when any report is unhealthy). Runs no
     /// job, pulls nothing, starts no container; the gaps it can see
-    /// are named lines (SSH, the server, and a real job are not proved).
+    /// are named lines. It does not prove SSH, the server, Git, a
+    /// profile program, or a real job.
     pub fn doctor(&self, label: &str, network: &str, cpuset: bool) -> (Vec<String>, bool) {
         let mut healthy = self.kind == "host";
         let mut lines = vec![format!("{label}: executor {}", self.kind)];

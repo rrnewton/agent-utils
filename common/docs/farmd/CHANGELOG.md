@@ -18,6 +18,11 @@ the change that earns it, with every version copy (manifests, runtime constants,
   re-proves the hash; missing or corrupt falls back to full bytes).
   Bundled `container-demo.sh` and `bundle-demo.sh`, installed beside
   `demo.sh`.
+- `farmd --version` names the source commit (and a dirty tracked tree)
+  when the build named one; `install.sh` pins its target directory and
+  host triple, installs the docs and license beside the demos, and
+  keeps one `farmd.prev`; `demo.sh` refuses a reused directory and
+  prints the worker split without guaranteeing it.
 
 ## [0.1.0] - 2026-12-13
 

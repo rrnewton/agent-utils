@@ -30,8 +30,8 @@ phase; it defaults to 30 seconds.
 You need Linux, Git, Bash, GNU coreutils, a linker, and Rust 1.85 or
 newer. There is no crates.io package or static binary release yet. A
 first build needs the locked crates in a cache or on the network. A
-Cargo configuration that sets a default target triple is not supported
-by the install script (it pins the target directory it installs from).
+The install script pins its target directory and the rustc host triple,
+so Cargo configuration cannot move the binary it copies.
 
 ```bash
 git clone https://github.com/rrnewton/agent-utils
@@ -45,7 +45,9 @@ farmd quickstart >/dev/null
 ```
 
 Record that commit. On every other machine, check out the same commit
-before installing. The version alone does not identify the source.
+before installing. An install from a checkout names its commit, and a
+dirty tracked tree, in `farmd --version`; an archive or a plain Cargo
+build may say the commit is unknown, so record it either way.
 
 The bundled demo needs no container runtime. It starts one loopback server
 and two host workers, submits eight synthetic one-second jobs, collects

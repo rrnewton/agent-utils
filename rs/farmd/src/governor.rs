@@ -1,6 +1,6 @@
-//! Foreground-aware governor inside `farmd worker` (#3008
-//! job-farm-prototype): a delegated cgroup v2 scope, a presence probe, a
-//! pure ramp/shed state machine, and hard aggregate plus per-job CPU,
+//! Foreground-aware governor inside `farmd worker`: a delegated
+//! cgroup v2 scope, a presence probe, a pure ramp/shed state
+//! machine, and hard aggregate plus per-job CPU,
 //! memory, and pids caps. CPU sheds in the same tick the user returns;
 //! memory cannot do the same without killing resident jobs, so admission
 //! stops, and both `memory.max` and `memory.high` stay at least at the

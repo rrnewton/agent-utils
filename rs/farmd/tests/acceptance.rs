@@ -763,6 +763,8 @@ fn cli_help_quickstart_userguide() {
         (vec!["userguide"], "stale-generation"),
         (vec!["help", "serve"], "--lease-ms 15000"),
         (vec!["submit", "--help"], "--max-attempts 3"),
+        (vec!["help", "token"], "token-exists"),
+        (vec!["--version"], "commit "),
     ] {
         let o = Command::new(BIN).args(&args).output().unwrap();
         assert!(

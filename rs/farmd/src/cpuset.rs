@@ -1,11 +1,11 @@
-//! Per-job CPU width (#3008 job-farm-prototype): thread-cap
-//! environment by default, a CPU set only where a profile opts in,
+//! Per-job CPU width: thread-cap environment by default, a CPU
+//! set only where a profile opts in,
 //! beside the quota that bounds how much a job can use.
 //!
 //! A `cpu.max` / `--cpus` quota alone leaves `nproc` and every
-//! parallelism probe built on affinity at the host width (measured:
-//! 316 under a 1.5-core quota), so tools that size themselves that
-//! way spawn host-many threads. Pinning by default would fix the
+//! parallelism probe built on affinity at the host width (measured on
+//! the test host under a 1.5-core quota), so tools that size
+//! themselves that way spawn host-many threads. Pinning by default would fix the
 //! probe at the cost of the scheduler's freedom to put quota-fitting
 //! work on whichever CPUs are idle, so the default is quota plus
 //! [`thread_env`]: the standard thread- and job-count variables set

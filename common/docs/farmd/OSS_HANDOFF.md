@@ -70,7 +70,9 @@ login state, rootless Podman without a login session, storage, clock
 steps, and tunnel loss) and an intended-network HTCondor run; a
 clean-clone, clean-prefix install record; signed, reproducible static
 releases (x86_64 and aarch64; `git` and a runtime stay external), a
-commit identity in `--version`, rolling or mixed-version upgrade, state
+commit identity for a plain-Cargo or archive build and in `ping` (a
+checkout install names its commit in `--version`), rolling or
+mixed-version upgrade, state
 migration, and proved backup and restore; SSH host-key provisioning, an
 enrollment ledger and uninstall, token expiry and capacity binding,
 server-key rotation, SIGTERM drain, and config reload; image pull,

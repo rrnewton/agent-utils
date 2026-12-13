@@ -36,18 +36,27 @@ BIN, D, ROOT = (pathlib.Path(a).resolve() for a in sys.argv[1:4])
 B, S, DOM, USER = ROOT / "usr/bin", ROOT / "usr/sbin", "demo.invalid", getpass.getuser()
 
 
-def run(args: list[object], cfg: pathlib.Path | None = None, **kw: object) -> subprocess.CompletedProcess[str]:
+def run(args: list[object], cfg: pathlib.Path | None = None, check: bool = True,
+        timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "TMPDIR": str(D)}
     env.pop("CONTAINERS_STORAGE_CONF", None)
     env.pop("CONTAINERS_CONF_OVERRIDE", None)
     if cfg:
         env["CONDOR_CONFIG"] = str(cfg)
-    r = subprocess.run([str(a) for a in args], env=env, capture_output=True, text=True, **kw)  # type: ignore[arg-type]
-    if kw.get("check", True) and r.returncode:
+    r = subprocess.run([str(a) for a in args], env=env, capture_output=True, text=True,
+                       timeout=timeout)
+    if check and r.returncode:
         # A failing token create must never echo token material.
         out = "<redacted>" if "condor_token_create" in str(args[0]) else r.stdout
         raise RuntimeError(f"{args} rc={r.returncode}\n{out}\n{r.stderr}")
     return r
+
+
+def job_record(reply: dict[str, object]) -> dict[str, object]:
+    job = reply["job"]
+    if not isinstance(job, dict):
+        raise RuntimeError(f"farmd reply carries no job record: {reply}")
+    return {str(k): v for k, v in job.items()}
 
 
 def guest_image() -> str:
@@ -279,9 +288,9 @@ def main() -> None:
                     "--class", "ci", "--cpu-millicores", "1500",
                     "--memory-bytes", "536870912", "--require", "linux",
                     "--output", "out.txt")
-        jid = str(dict(job["job"])["id"])  # type: ignore[arg-type]
+        jid = str(job_record(job)["id"])
         done = farmd("wait", "--job", jid, "--timeout-ms", "180000")
-        assert dict(done["job"])["state"] == "succeeded", done  # type: ignore[arg-type]
+        assert job_record(done)["state"] == "succeeded", done
         farmd("collect", "--job", jid, "--out", D / "collected")
         out = (D / "collected/out.txt").read_text()
         log = (D / "collected/job.log").read_text()

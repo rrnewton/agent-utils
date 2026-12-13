@@ -1,12 +1,15 @@
-//! A trusted-machine pull-worker job farm prototype (#3008 job-farm-prototype).
+//! A trusted-machine pull-worker job farm prototype for Linux.
 //!
 //! The reference server holds durable file-per-record state; workers dial
-//! out, claim only when local admission allows, run worker-configured
-//! profiles (a job record never carries a command), renew a fenced lease,
-//! and return logs and declared artifacts. The same client verbs also run
-//! on HTCondor (see `htcondor`). No wide-area safety is claimed for the
-//! reference transport: it listens on numeric loopback or a Unix socket
-//! only, and there is no TLS. See
+//! out, claim only when local admission allows (config, veto file, current
+//! accounting, and, for governed host profiles, foreground presence), run
+//! worker-configured profiles (a job record never carries a command),
+//! renew a fenced lease, and return logs and declared artifacts. The same
+//! client verbs also run on HTCondor (see `htcondor`). No wide-area safety
+//! is claimed for the reference transport: there is no TLS and no public
+//! listener, numeric loopback or a Unix socket only, and no second-machine
+//! proof yet in the records that ship with this text, so a first SSH run
+//! is a trial. See
 //! `ai_docs/plans/2026-12-12-job-farm-prototype.md`.
 //!
 //! Deliberate simplifications, all inside the plan's seams: connections are
@@ -14,7 +17,10 @@
 //! on one lock, every transaction reloads the records from disk, the log on the server is the
 //! current/last attempt's (a fresh claim resets log and artifacts; attempt
 //! history keeps the reasons), and a `get-log` verb joins the plan's verb
-//! list because collecting a durable log needs it.
+//! list because collecting a durable log needs it. The optional
+//! foreground-aware governor ([`governor`]) governs host profiles only;
+//! a worker without a governor block admits from its config, veto file,
+//! and accounting alone.
 
 /// Command-line interface.
 pub mod cli;
@@ -1245,11 +1251,12 @@ fn response_caps(verb: &str) -> (u64, u64) {
 
 /// One request per connection. The server first signs a fresh client nonce
 /// with its Ed25519 identity and the client verifies it against the pinned
-/// `server_key`: a squatter acting alone receives no token and no command.
-/// This is not channel binding — an attacker who can independently reach
-/// the genuine server could relay the challenge; the durable fix is SSH
-/// stdio or TLS. Numeric loopback or a Unix socket only: a bearer token never
-/// rides plaintext to a remote or DNS-resolved address. Returns the body
+/// `server_key`: a squatter acting alone receives no token and no
+/// command. This is not channel binding — an attacker who can
+/// independently reach the genuine server could relay the challenge;
+/// the durable fix is SSH stdio or TLS. Numeric loopback or a Unix
+/// socket only: a bearer token never rides plaintext to a remote or
+/// DNS-resolved address. Returns the body
 /// and blob, or the named refusal.
 pub fn request(
     addr: &str,

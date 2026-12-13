@@ -9,17 +9,19 @@ use std::collections::BTreeMap;
 const USAGE: &str = "\
 farmd -- trusted-machine pull-worker job farm prototype
 
-Whole runs spread over workers that only dial out and claim only when
-local admission allows. Jobs name a worker-configured profile, never a command.
-Reference queue is loopback or Unix socket only; HTCondor is the wide-area-shaped backend
-(HTCONDOR.md). Host or pinned-container profiles.
+Whole runs spread over workers that only dial out. Each worker decides
+admission from its config, veto file, current accounting, and, for governed
+host profiles, foreground presence. Jobs name a worker-configured profile,
+never a command. Linux; the reference queue is numeric loopback or a Unix
+socket only, no TLS, and HTCondor is the wide-area-shaped backend
+(HTCONDOR.md). No second-machine proof yet. Host or pinned-container profiles.
 
 Usage: farmd <command> [options]     (farmd help <command> for details)
-  quickstart   install and the local demo; a manual farm is a trial
-  userguide    detailed rules, defaults, limits, non-claims
-  token mint   mint a submitter|worker|admin token (hash stored, shown once)
+  quickstart   install and run the local demo, limits first
+  userguide    detailed rules, defaults, limits, and non-claims
+  token        mint|list|revoke tokens (hash stored, shown once at mint)
   identity     print the server public key clients pin (--server-key)
-  serve        queue server on a loopback or Unix-socket listener
+  serve        queue server on numeric loopback or unix:/abs/path
   worker       pull worker from a strict JSON config
   doctor       runtime discovery: version, rootless, storage, pinned image, gaps
   submit       submit a whole run (optional git bundle at an exact commit)
@@ -32,15 +34,14 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   governor     probe|status for a governed worker config
   htcondor     wrapper|attrs: execute-box provisioning (not a job verb)
   unit-templates  print-only systemd user units (server, tunnel, worker)
-  --version    version
+  --version    version, and the source commit when the build named one
 
 Client options on submit/status/queue/cancel/wait/collect: either
   --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
-or the reference server's:
+or the reference server's (ping and worker take these only):
   --server ADDR       default 127.0.0.1:7411, or unix:/abs/path
   --token-file FILE   mode-600 token file (required; tokens never ride argv)
   --server-key HEX    pinned server public key (required; farmd identity)
-Worker takes the reference options only.
 ";
 
 /// An executable file of this name on `PATH` (an empty entry is the
@@ -55,11 +56,11 @@ fn on_path(name: &str) -> bool {
 
 fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\n  Prints a 256-bit token once; only its SHA-256 is stored under DIR/tokens/.\n  Never redirect a mint straight at an existing token file: the shell\n  truncates it before mint refuses the existing ID, and the token cannot\n  be recovered from its hash. Mint to a fresh temporary file, chmod 600,\n  and rename only on success (farmd quickstart has a helper).\n  farmd token revoke --state DIR --id ID; farmd token list --state DIR\n",
+        "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=w1.token; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     mkdir -p \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Tokens do not expire. Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token.\n",
-        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Loopback or unix:/abs/path only: anything else refuses by name. Port 0\n  picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
-        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}, network none|egress|host, cpuset false}}.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, /work (rw)\n  and /checkout (ro) host binds, a read-only image root, a bounded tmpfs\n  /tmp, declared CPU and at least 8 MiB of memory, no hard disk quota;\n  farmd never pulls or prunes.\n  An optional governor block (see farmd governor --help) makes host profiles\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
-        "doctor" => "farmd doctor [--config FILE]\n  Discovery only: runs no job, pulls nothing, starts no container. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, and the gaps it can see by name (not SSH, the server,\n  Git, a profile program, or a real job). Without one, host\n  plus podman/docker on PATH. Docker is unproven live in this tree; an\n  oci-runner's jobs refuse (limits unenforced). Exits nonzero when any\n  report cannot run jobs.\n",
+        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
+        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}, network none|egress|host, cpuset false}}.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts (/work rw, /checkout ro), a read-only root, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and no hard disk quota; farmd never\n  pulls or prunes an image.\n  An optional governor block (see farmd governor --help) makes host profiles\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
+        "doctor" => "farmd doctor [--config FILE]\n  Discovery only: runs no job, pulls nothing, starts no container. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, and the gaps it can see, by name. Without one, host\n  plus podman/docker on PATH. It does not prove SSH, the server, Git, a\n  profile program, or a real job. Docker is unproven live in this tree;\n  an oci-runner's jobs refuse (limits unenforced). Exits nonzero when\n  any report cannot run jobs.\n",
         "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
         "status" => "farmd status --job ID --server ADDR --server-key HEX --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
         "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
@@ -238,6 +239,22 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "--version" | "version" => {
             println!("farmd {}", env!("CARGO_PKG_VERSION"));
+            // The crate version alone cannot tell two commits apart.
+            // rs/farmd/install.sh names the source it built in these
+            // variables (a plain Cargo build may set them too); no
+            // build script reads Git, so a build that named none says
+            // so rather than looking like a release.
+            match option_env!("FARMD_SOURCE_COMMIT") {
+                Some(commit) if !commit.is_empty() => println!(
+                    "commit {commit}{}",
+                    if option_env!("FARMD_SOURCE_DIRTY") == Some("1") {
+                        " dirty"
+                    } else {
+                        ""
+                    }
+                ),
+                _ => println!("commit unknown (this build named none)"),
+            }
             Ok(())
         }
         "ping" => {
