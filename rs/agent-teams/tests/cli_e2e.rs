@@ -300,6 +300,85 @@ fn may_send_to_allows_the_front_door_and_refuses_the_rest() {
 }
 
 #[test]
+fn host_scoped_accepts_from_refuses_the_non_lead_and_accepts_the_front_door() {
+    // #779: `init` already writes a scoped sender verbatim, so no writer
+    // change is needed; the receiver now honours it.
+    let world = World::new();
+    let pid = std::process::id().to_string();
+    let init = |team: &str, from: &str| {
+        let (code, out, err) = world.run(&[
+            "init",
+            team,
+            "--coordinator-self",
+            "--coordinator-pid",
+            &pid,
+            "--deliver",
+            "hook-inbox",
+            "--accepts-from",
+            from,
+        ]);
+        assert_eq!(code, 0, "init {team}: {out} {err}");
+    };
+    init("tools", "sim@lead-host");
+    init("sim", "tools");
+    let declaration: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(world.state.join("teams.d/tools/declaration.json"))
+            .expect("declaration"),
+    )
+    .expect("json");
+    assert_eq!(declaration["accepts_from"][0]["sender"], "sim@lead-host");
+
+    // sim sends from host-a, not the lead host: terminal refusal, and no
+    // hook inbox copy. The send names the sender address; the receiver's
+    // receipt carries the rule that refused it.
+    let (code, out, err) = world.run(&[
+        "send",
+        "tools",
+        "--from-team",
+        "sim",
+        "--text",
+        "hello",
+        "--topic",
+        "scoped-refused",
+        "--json",
+    ]);
+    assert_eq!(code, 65, "{out} {err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("send json");
+    assert_eq!(value["state"], "refused", "{out}");
+    assert!(out.contains("sim@host-a"), "{out}");
+    let refused_id = value["id"].as_str().expect("id").to_string();
+    assert_eq!(world.hook_inbox_count("tools"), 0);
+    let (code, out, err) = world.run(&["receipt", &refused_id, "--team", "tools"]);
+    assert_eq!(code, 65, "{out} {err}");
+    let receipt: serde_json::Value = serde_json::from_str(&out).expect("receipt json");
+    assert_eq!(
+        receipt["detail"],
+        "sender sim@host-a may not send kind info to team tools \
+         (accepts_from for sim: sim@lead-host [info, request, hold, resume, reply])"
+    );
+
+    // The front door itself is accepted, under a new topic: a refused ID
+    // is never reopened.
+    init("tools", "sim@host-a");
+    let (code, out, err) = world.run(&[
+        "send",
+        "tools",
+        "--from-team",
+        "sim",
+        "--text",
+        "hello",
+        "--topic",
+        "scoped-accepted",
+        "--json",
+    ]);
+    assert_eq!(code, 75, "{out} {err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("send json");
+    assert_eq!(value["state"], "accepted", "{out}");
+    assert_ne!(value["id"].as_str().expect("id"), refused_id);
+    assert_eq!(world.hook_inbox_count("tools"), 1);
+}
+
+#[test]
 fn foreign_sender_is_refused_by_policy() {
     let world = World::new();
     world.init_both();

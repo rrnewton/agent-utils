@@ -54,7 +54,7 @@ READ-ONLY MODEL
   import --coordinators-file FILE --team NAME [--json]
                                        Convert a per-host coordinators file; prints only.
   coordinators [--json]                Designated coordinators on this host, plus remote entries.
-  join FLEET --registry R [--accepts-from S]...
+  join FLEET --registry R [--accepts-from SENDER]...
                                        One-step team setup: declaration plus teams.json entry.
 
 MESSAGING
@@ -62,6 +62,9 @@ MESSAGING
       [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
       [--accepts-from SENDER]... [--accepts-relay-from HUB]...
       [--relay ROUTE:CHANNEL:SENDER=FLEET[@HOST][,SENDER=FLEET[@HOST]...]]...
+                                       --accepts-from SENDER (init and join) is
+                                       fleet, fleet@host or service:NAME[@host];
+                                       a bare fleet means that fleet on any host.
   send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
       [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
       [--kind info|request|hold|resume] [--private] [--from-service NAME]

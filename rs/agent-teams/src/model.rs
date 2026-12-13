@@ -590,7 +590,7 @@ pub struct RelayChannel {
 /// One `accepts_from` entry of a declaration.
 #[derive(Debug, Clone)]
 pub struct AcceptRule {
-    /// Sender: a team name, or `service:NAME`.
+    /// Sender: a fleet, `fleet@host`, or `service:NAME[@host]` (#779).
     pub sender: String,
     /// Message kinds accepted from this sender.
     pub kinds: Vec<String>,
@@ -768,12 +768,52 @@ pub fn parse_declaration(raw: Value) -> DataResult<Declaration> {
     })
 }
 
+/// Split one `accepts_from` sender into its sender and host parts (#779):
+/// no `@` is a bare sender, one `@` scopes it to the host after it. The rule
+/// is parsed, never matched by formatting `sender@host`, so a peer-supplied
+/// sender that itself carries an `@` cannot match a scoped rule as a bare
+/// name. A second `@` lands in the host part.
+fn accept_rule_parts(rule: &str) -> (&str, Option<&str>) {
+    match rule.split_once('@') {
+        Some((sender, host)) => (sender, Some(host)),
+        None => (rule, None),
+    }
+}
+
 impl Declaration {
-    /// Whether `sender` may send a message of `kind` to this team.
-    pub fn accepts(&self, sender: &str, kind: &str) -> bool {
+    /// Whether `sender` on `host` may send a message of `kind` to this team.
+    /// A bare rule matches any host, an empty one included; a host-scoped
+    /// rule (`fleet@host`, `service:NAME@host`) matches only that host, and
+    /// one whose host part is not a valid host name matches nothing, never
+    /// the bare sender. Bare senders and kinds are not validated, so a
+    /// legacy service name keeps working. Several rules for one sender are
+    /// a union.
+    pub fn accepts(&self, sender: &str, host: &str, kind: &str) -> bool {
         self.accepts_from.iter().any(|rule| {
-            rule.sender == sender && (rule.kinds.is_empty() || rule.kinds.iter().any(|k| k == kind))
+            let (rule_sender, rule_host) = accept_rule_parts(&rule.sender);
+            rule_sender == sender
+                && rule_host.is_none_or(|rule_host| valid_host_name(rule_host) && rule_host == host)
+                && (rule.kinds.is_empty() || rule.kinds.iter().any(|k| k == kind))
         })
+    }
+
+    /// The `accepts_from` rules naming `sender`, in declaration order:
+    /// bare, host-scoped and malformed-host rules alike.
+    pub fn accept_rules_for(&self, sender: &str) -> Vec<&AcceptRule> {
+        self.accepts_from
+            .iter()
+            .filter(|rule| accept_rule_parts(&rule.sender).0 == sender)
+            .collect()
+    }
+
+    /// Whether any `accepts_from` rule names `sender`. A host-scoped rule
+    /// for another host, or one with a malformed host, still counts: it is
+    /// explicit policy for that sender, so it must not silently reopen the
+    /// same-host default in the ledger.
+    pub fn has_accept_rule_for(&self, sender: &str) -> bool {
+        self.accepts_from
+            .iter()
+            .any(|rule| accept_rule_parts(&rule.sender).0 == sender)
     }
 }
 
@@ -792,6 +832,78 @@ mod tests {
         assert!(valid_host_name("host-a.example.net"));
         assert!(!valid_host_name("-host"));
         assert!(!valid_host_name("Host"));
+    }
+
+    #[test]
+    fn accepts_from_host_scoped_rules() {
+        // #779: a bare rule is today's policy; `fleet@host` and
+        // `service:NAME@host` pin the sending instance.
+        let declaration = |accepts_from: Value| {
+            parse_declaration(json!({"team": "tools", "accepts_from": accepts_from}))
+                .expect("declaration")
+        };
+        let bare = declaration(json!([{"sender": "sim", "kinds": ["info"]}]));
+        assert!(bare.accepts("sim", "host-a", "info"));
+        assert!(bare.accepts("sim", "host-b", "info"));
+        assert!(bare.accepts("sim", "", "info"));
+        assert!(!bare.accepts("sim", "host-a", "hold"), "kinds still gate");
+        assert!(bare.has_accept_rule_for("sim"));
+        assert!(!bare.has_accept_rule_for("other"));
+
+        let scoped = declaration(json!([{"sender": "sim@host-a", "kinds": ["info"]}]));
+        assert!(scoped.accepts("sim", "host-a", "info"));
+        assert!(!scoped.accepts("sim", "host-b", "info"));
+        assert!(!scoped.accepts("sim", "", "info"));
+        assert!(!scoped.accepts("sim", "host-a", "hold"), "kinds still gate");
+        assert!(scoped.has_accept_rule_for("sim"));
+        // The rule is parsed, not compared with a formatted address: a
+        // peer-supplied sender carrying the `@` matches no part of it.
+        assert!(!scoped.accepts("sim@host-a", "host-a", "info"));
+        assert!(!scoped.has_accept_rule_for("sim@host-a"));
+        let dotted = declaration(json!([{"sender": "sim@host-a.example.net", "kinds": ["info"]}]));
+        assert!(dotted.accepts("sim", "host-a.example.net", "info"));
+        assert!(!dotted.accepts("sim", "host-a", "info"));
+
+        // Several rules for one sender are a union: scoped all-kinds plus
+        // a bare hold means hold from anywhere, the rest only from host-a.
+        let union = declaration(json!([
+            {"sender": "sim@host-a", "kinds": []},
+            {"sender": "other@host-b", "kinds": ["info"]},
+            {"sender": "sim", "kinds": ["hold"]},
+        ]));
+        assert!(union.accepts("sim", "host-a", "info"));
+        assert!(union.accepts("sim", "host-b", "hold"));
+        assert!(union.accepts("sim", "", "hold"));
+        assert!(!union.accepts("sim", "host-b", "info"));
+        assert_eq!(
+            union
+                .accept_rules_for("sim")
+                .iter()
+                .map(|rule| rule.sender.as_str())
+                .collect::<Vec<_>>(),
+            ["sim@host-a", "sim"],
+            "only that sender's rules, in declaration order"
+        );
+
+        let service =
+            declaration(json!([{"sender": "service:tick-hub@host-a", "kinds": ["info"]}]));
+        assert!(service.accepts("service:tick-hub", "host-a", "info"));
+        assert!(!service.accepts("service:tick-hub", "host-b", "info"));
+        assert!(service.has_accept_rule_for("service:tick-hub"));
+        // Bare senders are not validated: a legacy service name still works.
+        let legacy = declaration(json!([{"sender": "service:Old_Name", "kinds": []}]));
+        assert!(legacy.accepts("service:Old_Name", "host-b", "info"));
+
+        // A malformed scoped host matches nothing, not even an envelope
+        // claiming that host, but it is still explicit for its sender.
+        for rule in ["sim@", "sim@Host-A", "sim@a@b"] {
+            let malformed = declaration(json!([{"sender": rule, "kinds": []}]));
+            for host in ["", "host-a", "Host-A", "a@b"] {
+                assert!(!malformed.accepts("sim", host, "info"), "{rule} {host:?}");
+            }
+            assert!(malformed.has_accept_rule_for("sim"), "{rule}");
+            assert!(!malformed.has_accept_rule_for("other"), "{rule}");
+        }
     }
 
     #[test]

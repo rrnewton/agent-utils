@@ -1651,10 +1651,170 @@ fn pruning_keeps_everything_but_old_terminal_entries() {
     let _ = std::fs::remove_dir_all(&state);
 }
 
+/// #779: a host-scoped `accepts_from` rule pins the sending instance.
+/// The same cross-host sender is accepted under its own host, refused
+/// durably under another (the detail naming both), and still accepted
+/// under a bare rule. Each attempt has its own ID, because a policy
+/// refusal is a terminal ledger entry.
+#[test]
+fn host_scoped_accepts_from_pins_the_sending_host() {
+    let state = temp_state("host-scoped-accepts");
+    let now_ms = agent_teams::timeutil::now_unix_ms();
+    let attempt = |id: &str, accepts_from: &Value| {
+        let declaration = agent_teams::model::parse_declaration(json!({
+            "schema": "agent-teams-declaration/v1",
+            "team": "tools",
+            "deliverer": {"kind": "hook-inbox"},
+            "coordinator": {"designation": "pinned", "harness_identity": {"boot_id": "x", "pid": 1, "starttime_ticks": 1}},
+            "accepts_from": accepts_from,
+            "limits": {"max_bytes": 8192, "max_ttl_seconds": 604800},
+            "default_ttl_seconds": 7200,
+        }))
+        .expect("declaration");
+        let ctx = AcceptContext {
+            state: &state,
+            this_host: "host-a",
+            declaration: &declaration,
+            via: "test",
+            proof_note: "proved",
+            relayed_by: None,
+            peer_host: "host-b",
+            via_chat_relay: false,
+        };
+        let fake = FakeDeliverer::default();
+        let envelope = build_envelope(
+            id,
+            "k",
+            "alpha",
+            "host-b",
+            1,
+            "harness-ancestry",
+            "tools",
+            "host-a",
+            "info",
+            None,
+            &[],
+            false,
+            now_ms,
+            now_ms + 7_200_000,
+            None,
+            "body",
+        );
+        let answer = accept(&ctx, &envelope, &fake).expect("accept");
+        (answer, fake.pastes.lock().expect("pastes").len())
+    };
+    let (answer, delivered) = attempt(
+        "tm-alpha-7790000000000001",
+        &json!([{"sender": "alpha@host-b", "kinds": ["info"]}]),
+    );
+    assert_eq!(answer.state.as_deref(), Some("accepted"), "{answer:?}");
+    assert_eq!(delivered, 1);
+    let (answer, delivered) = attempt(
+        "tm-alpha-7790000000000002",
+        &json!([{"sender": "alpha@host-c", "kinds": ["info"]}]),
+    );
+    assert_eq!(answer.state.as_deref(), Some("refused"), "{answer:?}");
+    assert_eq!(
+        answer.detail,
+        "sender alpha@host-b may not send kind info to team tools \
+         (accepts_from for alpha: alpha@host-c [info])"
+    );
+    assert_eq!(delivered, 0, "nothing delivered on the refusal");
+    let (answer, delivered) = attempt(
+        "tm-alpha-7790000000000003",
+        &json!([{"sender": "alpha", "kinds": ["info"]}]),
+    );
+    assert_eq!(answer.state.as_deref(), Some("accepted"), "{answer:?}");
+    assert_eq!(delivered, 1);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// #779: `relay_trace` is envelope-supplied, so naming an accepted hub
+/// must not let another peer skip the direct peer check and claim a
+/// host-scoped sender. Through serve, which reads the trace: a relayed
+/// envelope is honoured only when its claimed hub is the non-empty route
+/// peer, and that hub is still in `accepts_relay_from`.
+#[test]
+fn relayed_envelope_is_honoured_only_from_the_claimed_hub() {
+    let state = temp_state("relay-peer");
+    let path = state.join("teams.d").join("tools").join("declaration.json");
+    let declaration = json!({
+        "schema": "agent-teams-declaration/v1",
+        "team": "tools",
+        "deliverer": {"kind": "hook-inbox"},
+        "coordinator": {"designation": "pinned", "harness_identity": {"boot_id": "x", "pid": 1, "starttime_ticks": 1}},
+        "accepts_from": [{"sender": "sim@lead-host", "kinds": ["info"]}],
+        "accepts_relay_from": ["hub-host", ""],
+        "limits": {"max_bytes": 8192, "max_ttl_seconds": 604800},
+        "default_ttl_seconds": 7200,
+    });
+    agent_teams::jsonfile::write_json_atomic(&path, &declaration).expect("declaration");
+    let now_ms = agent_teams::timeutil::now_unix_ms();
+    let attempt = |id: &str, peer: &str, hub: &str| {
+        let mut envelope = build_envelope(
+            id,
+            "k",
+            "sim",
+            "lead-host",
+            1,
+            "harness-ancestry",
+            "tools",
+            "host-a",
+            "info",
+            None,
+            &[],
+            false,
+            now_ms,
+            now_ms + 7_200_000,
+            None,
+            "body",
+        );
+        envelope["relay_trace"] = json!([{"relay": hub}]);
+        handle_verb(&state, "host-a", peer, "accept", &envelope)
+    };
+    // An authenticated non-lead peer naming the accepted hub: route-refused,
+    // with nothing delivered and no ledger entry.
+    let forged = "tm-sim-7790000000000001";
+    let answer = attempt(forged, "host-b", "hub-host");
+    assert_eq!(answer["outcome"], "route-refused", "{answer}");
+    assert_eq!(
+        answer["detail"],
+        "envelope claims relay from hub-host, route peer is host-b"
+    );
+    assert_eq!(paste_count(&state, "tools", forged), 0);
+    assert!(
+        !entry_path(&state, "tools", forged).exists(),
+        "a route refusal writes no ledger entry"
+    );
+    // An empty peer vouches for nothing, even for an empty claimed hub that
+    // the declaration lists.
+    let empty = "tm-sim-7790000000000002";
+    let answer = attempt(empty, "", "");
+    assert_eq!(answer["outcome"], "route-refused", "{answer}");
+    assert_eq!(paste_count(&state, "tools", empty), 0);
+    // The claimed hub itself still needs `accepts_relay_from`.
+    let unlisted = "tm-sim-7790000000000003";
+    let answer = attempt(unlisted, "other-host", "other-host");
+    assert_eq!(answer["outcome"], "route-refused", "{answer}");
+    assert_eq!(
+        answer["detail"],
+        "relay from other-host not accepted by team tools"
+    );
+    assert_eq!(paste_count(&state, "tools", unlisted), 0);
+    // Peer and claimed hub the same accepted hub: the scoped sender it
+    // vouches for is accepted.
+    let relayed = "tm-sim-7790000000000004";
+    let answer = attempt(relayed, "hub-host", "hub-host");
+    assert_eq!(answer["outcome"], "accepted", "{answer}");
+    assert_eq!(paste_count(&state, "tools", relayed), 1);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
 /// Same-host default acceptance: with no explicit rule, a sender whose
 /// team names a live designated coordinator in this host's index (and
 /// whose envelope is ancestry-proved from this host) is accepted; an
-/// explicit rule for that sender listing other kinds still refuses.
+/// explicit rule for that sender listing other kinds still refuses, as
+/// does one scoped to another host or a malformed host (#779).
 #[test]
 fn same_host_designated_coordinators_are_accepted_by_default() {
     let state = temp_state("same-host-default");
@@ -1688,7 +1848,7 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
     }
 
     let now_ms = agent_teams::timeutil::now_unix_ms();
-    let attempt = |accepts_from: &Value| {
+    let attempt = |state: &Path, id: &str, accepts_from: &Value| {
         let declaration = agent_teams::model::parse_declaration(json!({
             "schema": "agent-teams-declaration/v1",
             "team": "tools",
@@ -1700,7 +1860,7 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
         }))
         .expect("declaration");
         let ctx = AcceptContext {
-            state: &state,
+            state,
             this_host: "host-a",
             declaration: &declaration,
             via: "test",
@@ -1710,12 +1870,8 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
             via_chat_relay: false,
         };
         let fake = FakeDeliverer::default();
-        let id = format!(
-            "tm-alpha-{:016x}",
-            now_ms as u64 + accepts_from.to_string().len() as u64
-        );
         let envelope = build_envelope(
-            &id,
+            id,
             "k",
             "alpha",
             "host-a",
@@ -1732,64 +1888,67 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
             None,
             "body",
         );
-        accept(&ctx, &envelope, &fake).expect("accept")
+        let answer = accept(&ctx, &envelope, &fake).expect("accept");
+        (answer, fake.pastes.lock().expect("pastes").len())
     };
     // No rule for alpha at all: same-host default accepts.
-    let answer = attempt(&json!([]));
+    let (answer, delivered) = attempt(&state, "tm-alpha-7790000000000011", &json!([]));
     assert_eq!(answer.state.as_deref(), Some("accepted"), "{answer:?}");
+    assert_eq!(delivered, 1);
     // A rule for another sender does not count as explicit for alpha.
-    let answer = attempt(&json!([{"sender": "other", "kinds": ["info"]}]));
+    let (answer, delivered) = attempt(
+        &state,
+        "tm-alpha-7790000000000012",
+        &json!([{"sender": "other", "kinds": ["info"]}]),
+    );
     assert_eq!(answer.state.as_deref(), Some("accepted"), "{answer:?}");
+    assert_eq!(delivered, 1);
     // An explicit rule for alpha wins: it lists only `hold`, so info refuses.
     let state2 = temp_state("same-host-explicit");
-    let answer = {
-        let declaration = agent_teams::model::parse_declaration(json!({
-            "schema": "agent-teams-declaration/v1",
-            "team": "tools",
-            "deliverer": {"kind": "hook-inbox"},
-            "coordinator": {"designation": "pinned", "harness_identity": {"boot_id": "x", "pid": 1, "starttime_ticks": 1}},
-            "accepts_from": [{"sender": "alpha", "kinds": ["hold"]}],
-            "limits": {"max_bytes": 8192, "max_ttl_seconds": 604800},
-            "default_ttl_seconds": 7200,
-        }))
-        .expect("declaration");
-        let ctx = AcceptContext {
-            state: &state2,
-            this_host: "host-a",
-            declaration: &declaration,
-            via: "test",
-            proof_note: "proved",
-            relayed_by: None,
-            peer_host: "host-a",
-            via_chat_relay: false,
-        };
-        let fake = FakeDeliverer::default();
-        let envelope = build_envelope(
-            "tm-alpha-fedcba9876543210",
-            "k",
-            "alpha",
-            "host-a",
-            1,
-            "harness-ancestry",
-            "tools",
-            "host-a",
-            "info",
-            None,
-            &[],
-            false,
-            now_ms,
-            now_ms + 7_200_000,
-            None,
-            "body",
-        );
-        accept(&ctx, &envelope, &fake).expect("accept")
-    };
+    let (answer, delivered) = attempt(
+        &state2,
+        "tm-alpha-fedcba9876543210",
+        &json!([{"sender": "alpha", "kinds": ["hold"]}]),
+    );
     assert_eq!(answer.state.as_deref(), Some("refused"), "{answer:?}");
+    assert_eq!(delivered, 0);
+    // #779, in a fresh state with fresh IDs: the live alpha coordinator
+    // here is accepted under alpha@host-a, but a rule scoped to another
+    // host is explicit for alpha, so the same-host default must not
+    // accept it anyway. A malformed host fails closed the same way.
+    let state3 = temp_state("same-host-scoped");
+    let (answer, delivered) = attempt(
+        &state3,
+        "tm-alpha-7790000000000013",
+        &json!([{"sender": "alpha@host-a", "kinds": ["info"]}]),
+    );
+    assert_eq!(answer.state.as_deref(), Some("accepted"), "{answer:?}");
+    assert_eq!(delivered, 1);
+    let (answer, delivered) = attempt(
+        &state3,
+        "tm-alpha-7790000000000014",
+        &json!([{"sender": "alpha@host-b", "kinds": ["info"]}]),
+    );
+    assert_eq!(answer.state.as_deref(), Some("refused"), "{answer:?}");
+    assert_eq!(
+        answer.detail,
+        "sender alpha@host-a may not send kind info to team tools \
+         (accepts_from for alpha: alpha@host-b [info])"
+    );
+    assert_eq!(delivered, 0);
+    let (answer, delivered) = attempt(
+        &state3,
+        "tm-alpha-7790000000000015",
+        &json!([{"sender": "alpha@Host-A", "kinds": ["info"]}]),
+    );
+    assert_eq!(answer.state.as_deref(), Some("refused"), "{answer:?}");
+    assert_eq!(delivered, 0);
     unsafe {
         std::env::remove_var("AGENTCTL_COORDINATOR_INDEX_DIR");
     }
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&state2);
+    let _ = std::fs::remove_dir_all(&state3);
 }
 
 /// #721: accept to a missing delivery target in a populated registry

@@ -111,7 +111,8 @@ on this same host, ancestry-proved, sending from its own host. Same
 user, same host: such a coordinator could already act in this harness
 directly, and the ledger claim, size, TTL and rate limits all still
 apply. An explicit rule for that sender always wins - including one
-that lists other kinds only - and cross-host senders always need an
+that lists other kinds only, one host-scoped to another host, and one
+whose host is malformed - and cross-host senders always need an
 explicit rule.
 
 ### Messaging
@@ -140,6 +141,28 @@ explicit rule.
     declaration is readable locally; a remote destination must allow
     24 hours (`max_ttl_seconds` >= 86400 — the declaration default is
     7 days, so only a team that lowered it is affected).
+  - The receiver's `accepts_from` rules take the same host scope (#779): a
+    sender is `fleet` (any host), `fleet@host` or `service:NAME[@host]`,
+    and its `kinds` still gate it (an empty list means all kinds). Several
+    rules for one sender are a union. A scoped rule whose host is not a
+    valid host name matches nothing, but still counts as explicit for that
+    sender, so a typo does not reopen the same-host default above. A
+    refusal is durable, and its receipt detail names the sender address
+    and only that sender's rules, for example `sender sim@host-b may not
+    send kind info to team tools (accepts_from for sim: sim@lead-host
+    [info])`. `accepts_from` has no hard-coded same-fleet acceptance, so
+    one synced front-door policy lists the own fleet bare plus
+    `other@lead-host` in `accepts_from`, and the same pair in
+    `may_send_to`, in each fleet's declaration. The two lists prove
+    different halves: `accepts_from` pins the sender instance and
+    `may_send_to` pins the destination, and only together, for a current
+    sender, do they express lead-to-lead traffic. A receiver holding
+    `sim@lead-host` alone still accepts that sender addressed to its
+    non-lead instance if the sender's list allowed it. Write scoped rules
+    only once the receiver is updated: an old receiver never matches
+    `sim@lead-host` cross-host, but does not count it as explicit either,
+    so its same-host default can still accept that fleet locally.
+    Envelopes and bare declarations are unchanged in both directions.
   - The ID is fixed at the outbox write and carried on every route. Without
     `--key` the key derives from (kind, topic, body), so re-running is a
     retry. Same key with a different body is refused as a conflict; a repeat
@@ -463,8 +486,9 @@ route snippets to apply. Agents never create channels.
 **Topology.** Name hubs under `topology.hubs`: spokes dial one persistent
 link to the hub (n-1 links, not n²), pushing and pulling over it. Spoke to
 spoke goes direct when an on-demand route exists. One relay at most (hub
-relay is a later phase; `accepts_relay_from` already gates relayed
-envelopes).
+relay is a later phase; a relayed envelope is already honoured only when
+its claimed hub is the non-empty route peer and that hub is in
+`accepts_relay_from`, because the trace itself is envelope-supplied).
 
 ## Exactly-once rules
 

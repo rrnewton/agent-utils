@@ -78,9 +78,11 @@ pub struct AcceptContext<'a> {
     pub via: &'a str,
     /// How the sender was proved, as rendered.
     pub proof_note: &'a str,
-    /// Hub that relayed the envelope, when any (trace checked, section 11.6).
+    /// Hub the envelope claims relayed it, when any (section 11.6). The
+    /// trace is envelope-supplied, so it is honoured only when this equals
+    /// the non-empty `peer_host` and is in `accepts_relay_from` (#779).
     pub relayed_by: Option<&'a str>,
-    /// Host the route authenticated (or asserted) as the origin; empty when
+    /// Host the route authenticated (or asserted) as the peer; empty when
     /// unknown. A non-relayed envelope must claim this host as `from.host`.
     pub peer_host: &'a str,
     /// Arrived by the chat relay: the same-host coordinator fallback never
@@ -566,6 +568,50 @@ fn write_notice(notices: &Path, id: &str, notice: &Value) {
     let _ = write();
 }
 
+/// The `accepts_from` policy refusal (#779): the sender address and kind
+/// that were refused, then only that sender's rules in declaration order.
+/// The detail is stored in the ledger and returned over serve and in a
+/// relay receipt, so the whole policy is never listed and every
+/// peer-supplied or declaration string in it is escaped.
+fn accepts_from_refusal(
+    declaration: &Declaration,
+    sender: &str,
+    host: &str,
+    kind: &str,
+    team: &str,
+) -> String {
+    let escape = crate::envelope::escape_field;
+    let rules = declaration.accept_rules_for(sender);
+    let evidence = if rules.is_empty() {
+        format!("no accepts_from rule for {}", escape(sender))
+    } else {
+        let listed = rules
+            .iter()
+            .map(|rule| {
+                let kinds = if rule.kinds.is_empty() {
+                    "all kinds".to_string()
+                } else {
+                    rule.kinds
+                        .iter()
+                        .map(|kind| escape(kind))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!("{} [{kinds}]", escape(&rule.sender))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("accepts_from for {}: {listed}", escape(sender))
+    };
+    format!(
+        "sender {}@{} may not send kind {} to team {} ({evidence})",
+        escape(sender),
+        escape(host),
+        escape(kind),
+        escape(team)
+    )
+}
+
 /// Accept one envelope on this host. Claims the ID in the ledger before any
 /// hand-over; a second arrival returns the recorded state.
 pub fn accept(
@@ -681,6 +727,19 @@ fn accept_checked_with(
         }
     }
     if let Some(hub) = ctx.relayed_by {
+        // `relay_trace` is envelope-supplied (#779), so naming an accepted
+        // hub proves nothing by itself. One relay at most, so a relayed
+        // envelope is honoured only when the claimed hub is the non-empty
+        // route peer itself; that peer is then the one vouching for
+        // `from.host`. Otherwise any peer could skip the direct peer check
+        // above and claim a host-scoped sender.
+        if ctx.peer_host.is_empty() || hub != ctx.peer_host {
+            return Ok(AcceptAnswer::route_refused(format!(
+                "envelope claims relay from {}, route peer is {}",
+                crate::envelope::escape_field(hub),
+                crate::envelope::escape_field(ctx.peer_host)
+            )));
+        }
         if !ctx.declaration.accepts_relay_from.iter().any(|h| h == hub) {
             return Ok(AcceptAnswer::route_refused(format!(
                 "relay from {hub} not accepted by team {team}"
@@ -891,6 +950,12 @@ fn accept_checked_with(
 
     // Policy and freshness refusals of the message are durable (section 9.4).
     let sender = envelope_sender(envelope);
+    // `from.host` needs no second proof here (#779): a direct route has
+    // already checked it against the peer, a chat relay admitted the
+    // envelope under a signed team@host or its legacy poster mapping, and
+    // a relayed envelope reached here only from the accepted hub named in
+    // its trace, which vouches for it.
+    let from_host = envelope["from"]["host"].as_str().unwrap_or_default();
     let kind = envelope["kind"].as_str().unwrap_or("info");
     let now_ms = now_unix_ms();
     let not_after_raw = envelope["not_after"].as_str().unwrap_or_default();
@@ -914,7 +979,7 @@ fn accept_checked_with(
             findings: Vec::new(),
         })
     };
-    if !ctx.declaration.accepts(&sender, kind) {
+    if !ctx.declaration.accepts(&sender, from_host, kind) {
         // Same-host default: a sender with no explicit rule is accepted
         // when it is another team's designated coordinator on THIS host,
         // proved by harness ancestry, at its own registered address.
@@ -922,12 +987,10 @@ fn accept_checked_with(
         // already type into this pane by hand; the ledger still claims
         // the ID and every other policy (size, ttl, rate) still applies.
         // An explicit rule for the sender always wins, including one
-        // that lists other kinds only.
-        let explicit = ctx
-            .declaration
-            .accepts_from
-            .iter()
-            .any(|rule| rule.sender == sender);
+        // that lists other kinds only, one scoped to another host, and
+        // one whose host is malformed (#779): a typo'd host fails closed
+        // instead of reopening this default.
+        let explicit = ctx.declaration.has_accept_rule_for(&sender);
         let same_host_coordinator = !explicit
             && !ctx.via_chat_relay
             && envelope["from"]["proof"].as_str() == Some("harness-ancestry")
@@ -936,7 +999,7 @@ fn accept_checked_with(
         if !same_host_coordinator {
             return refuse(
                 "refused",
-                format!("sender {sender} may not send kind {kind} to team {team}"),
+                accepts_from_refusal(ctx.declaration, &sender, from_host, kind, team),
                 lock,
             );
         }
@@ -2099,6 +2162,40 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn accepts_from_refusal_names_the_address_and_only_that_senders_rules() {
+        let declaration = |accepts_from: Value| {
+            crate::model::parse_declaration(json!({"team": "tools", "accepts_from": accepts_from}))
+                .expect("declaration")
+        };
+        let scoped = declaration(json!([
+            {"sender": "sim@host-c", "kinds": ["info", "request"]},
+            {"sender": "other@host-z", "kinds": ["info"]},
+            {"sender": "sim@host-d", "kinds": []},
+        ]));
+        assert_eq!(
+            accepts_from_refusal(&scoped, "sim", "host-b", "info", "tools"),
+            "sender sim@host-b may not send kind info to team tools \
+             (accepts_from for sim: sim@host-c [info, request]; sim@host-d [all kinds])"
+        );
+        assert_eq!(
+            accepts_from_refusal(&scoped, "stranger", "host-b", "info", "tools"),
+            "sender stranger@host-b may not send kind info to team tools \
+             (no accepts_from rule for stranger)"
+        );
+        // Peer-supplied and declaration strings are escaped: none of them
+        // can break the line or forge a bracketed field in a receipt.
+        let sender = "sim\n[forged";
+        let hostile = declaration(json!([
+            {"sender": format!("{sender}@host-c"), "kinds": ["info\n]"]},
+        ]));
+        let detail = accepts_from_refusal(&hostile, sender, "host-b\r", "info\t]", "tools");
+        assert!(!detail.contains(['\n', '\r', '\t']), "{detail}");
+        assert!(detail.contains(r"sim\n(forged@host-b\r"), "{detail}");
+        assert!(detail.contains(r"kind info\t)"), "{detail}");
+        assert!(detail.contains(r"[info\n)]"), "{detail}");
     }
 
     #[test]
