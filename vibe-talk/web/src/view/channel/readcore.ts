@@ -461,7 +461,8 @@ export interface TimelineView {
   takeDeferredOlder(): void;
   takeOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void;
   olderStepHeld(): boolean;
-  appendChannelRow(arriving: Message, live?: boolean, folded?: boolean): void;
+  /** False only where the row was drawn earlier than the foot (a replayed older message). */
+  appendChannelRow(arriving: Message, live?: boolean, folded?: boolean): boolean;
   appendToColumns(arriving: Message, live?: boolean, replayed?: boolean): Message;
   applyReadRuns(): void;
   readRunPlan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>): Map<Element, { role: string; count: number; pinned: number; unread: number }>;
@@ -3200,7 +3201,7 @@ function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: Retur
 // `readModes.mode()` is the mode, and `readModes.hiding()` this question.
 
 /**
- * Put one row at the end of the channel list, and keep everything that DESCRIBES the list in step.
+ * Put one row in the channel list in time order, and keep everything that DESCRIBES the list in step.
  *
  * TWO paths add a row without a read: a message arriving on the live stream, and a reply this page
  * has just posted. Both are the same fact — the list on screen is now longer than the last `/todo`
@@ -3216,7 +3217,7 @@ function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: Retur
  * `live` says which of the two it is: only the stream's copy can leave a message's thread unknown.
  */
 
-function appendChannelRow(arriving: Message, live = false, folded = false): void {
+function appendChannelRow(arriving: Message, live = false, folded = false): boolean {
   // The store's copy, which may keep a thread record this one arrived without. `folded`: the caller
   // folded it already, for every column at once (`appendToColumns`).
   const message = providerFacts.threading() && !folded ? foldLiveMessage(arriving, live) : arriving;
@@ -3226,7 +3227,7 @@ function appendChannelRow(arriving: Message, live = false, folded = false): void
   };
   if ([...el("discord-log").children].some((row) => idsOf(row).includes(String(message.id)))) {
     if (providerFacts.threading()) save();
-    return;
+    return true;
   }
   if (providerFacts.threading()) {
     const id = threadOf(message);
@@ -3237,21 +3238,29 @@ function appendChannelRow(arriving: Message, live = false, folded = false): void
       // one more to count on its root's chip, and may bring the root back under Hide read.
       syncUnreadReplies();
       save();
-      return;
+      return true;
     }
-    if (!timelineRows().messages.some((held) => String(held.id) === String(message.id))) timelineRows().messages.push(message);
+    // In time order, not at the foot: a replayed message can be older than the window
+    // on screen, and a later draw from these rows must not put it back below newer ones.
+    if (!timelineRows().messages.some((held) => String(held.id) === String(message.id))) {
+      const at = timeOf(message, "timestamp");
+      const later = Number.isFinite(at)
+        ? timelineRows().messages.findIndex((held) => timeOf(held, "timestamp") > at) : -1;
+      if (later < 0) timelineRows().messages.push(message);
+      else timelineRows().messages.splice(later, 0, message);
+    }
   }
   // `#196 auto-read-noise`. A placeholder arriving while Hide read is on is already read: it is
   // held with the rest of the channel, and the list — and its count — are not told about it.
   if (hidingRead() && isNoise(message)) {
     save();
     noiseSettings.renderCount();
-    return;
+    return true;
   }
   // `#386 hide-empty-messages`. An empty message is held with the rest and drawn nowhere.
   if (hiddenEmpty(message)) {
     save();
-    return;
+    return true;
   }
   const list = el("discord-log");
   // `#2292 vibe-talk-windowed-composer-foot-fight`: where the composer the reader is writing in
@@ -3263,6 +3272,18 @@ function appendChannelRow(arriving: Message, live = false, folded = false): void
   const composerTop = deps.heldComposerTop ? deps.heldComposerTop(area) : null;
   // `#2427`: whether the reader stood at the newest before this row was drawn below them.
   const wasAtNewest = screens.view() === "discord" && followsNewest(area);
+  // The stream's replay tail can deliver a message older than the page on screen (just
+  // above its window, with no read behind it on a flat channel): it stands before the
+  // first row sent after it, never below the newest until the poll. Only a row at the
+  // foot joins the row above it, as below; one put in earlier is drawn on its own, so
+  // no neighbouring row is rebuilt under the reader.
+  const sentAt = timeOf(message, "timestamp");
+  const before = Number.isFinite(sentAt)
+    ? [...list.children].find((row) => {
+        const held = rowMessages(row);
+        return held.length > 0 && timeOf(held[0], "timestamp") > sentAt;
+      }) ?? null
+    : null;
   const append = () => {
     // A LIVE ARRIVAL CAN JOIN THE ROW ABOVE IT, and it has to be given the chance: the second half
     // of a split post usually arrives over the stream a fraction of a second after the first, so
@@ -3271,7 +3292,9 @@ function appendChannelRow(arriving: Message, live = false, folded = false): void
     const rows = [...list.children];
     const last = rows[rows.length - 1];
     const held = rowMessages(last);
-    if (held.length > 0 && joinsGroup(held[held.length - 1], message, combineSwitch.on())) {
+    if (before) {
+      list.insertBefore(discordNode([message]), before);
+    } else if (held.length > 0 && joinsGroup(held[held.length - 1], message, combineSwitch.on())) {
       // The row is REBUILT rather than edited: one constructor for a row, wherever it came from.
       list.replaceChildren(...rows.slice(0, -1), discordNode([...held, message]));
     } else {
@@ -3284,13 +3307,15 @@ function appendChannelRow(arriving: Message, live = false, folded = false): void
   };
   // `#215 reply-coalesce`. With replies gathered, a new reply to the parent joins the stack, which
   // is ABOVE the foot of the list: the reader below it is held where they are reading.
-  if (gatheredParent() !== null) preservingScroll(append);
+  // A row put in above the reader holds their place too, as a gathered stack does.
+  if (gatheredParent() !== null || before) preservingScroll(append);
   else append();
   if (composerTop !== null && deps.keepComposer) deps.keepComposer(area, composerTop);
   // A live arrival and an acknowledged send are both what a reload should show next.
   save();
   // `#2427`: an arrival grows the view at its foot; what it keeps resident is decided once it stands.
   if (providerFacts.threading() && !columnWork.side()) applyResidency(wasAtNewest);
+  return before === null;
 }
 
 /**

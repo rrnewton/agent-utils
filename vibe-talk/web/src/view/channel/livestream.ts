@@ -52,7 +52,7 @@ export interface LiveStreamDependencies {
   foldLiveMessage(message: Message, live?: boolean, replayed?: boolean, read?: unknown): Message;
   /** `#3206`: paint an edit/delete frame at once (the timeline view's). Absent in doubles. */
   applyLiveMutation?(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean;
-  appendChannelRow(message: Message, live?: boolean, folded?: boolean): void;
+  appendChannelRow(message: Message, live?: boolean, folded?: boolean): boolean;
   appendToColumns(message: Message, live?: boolean, replayed?: boolean): Message;
   /** Run `act` with the reader held where they are, through the scroll owner (`#1251`). */
   preservingScroll(act: () => void): void;
@@ -491,11 +491,13 @@ function receiveLiveMessage(message: Message, selfPosted: boolean, replayed: boo
   // `#549 own-read-stored`. One of his is drawn as it starts: read, when he said so.
   // `#1881`: replayed copies too, as on the threaded path above.
   noteStartsRead([message]);
-  appendChannelRow(message, true);
-  listState().newestId = id;
-  if (followsOwn) {
+  // A replayed older message stands in time order above newer rows: it is not the
+  // newest, and no jump to the foot is offered for it.
+  const atFoot = appendChannelRow(message, true);
+  if (atFoot) listState().newestId = id;
+  if (atFoot && followsOwn) {
     scrollToNewest();
-  } else if (!own && !isNoise(message) && !hiddenEmpty(message)) {
+  } else if (atFoot && !own && !isNoise(message) && !hiddenEmpty(message)) {
     // Wherever the reader is, or looking at the call. Offer the jump; never take it.
     // Never for a placeholder the server reads automatically (`#196 auto-read-noise`): an offer to
     // go and look at "Working…" is the interruption the owner asked to be rid of.

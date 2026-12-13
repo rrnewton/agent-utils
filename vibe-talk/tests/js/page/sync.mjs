@@ -209,6 +209,26 @@ test("a replayed message the page already shows renders once, not twice", async 
   assert.equal(shown.length, 1, "the same message was rendered twice");
 });
 
+test("a replayed message older than the rows on screen stands in time order, not at the foot", async () => {
+  // Scene 153's race: the entry page held the newest rows, then the stream
+  // delivered the message just above that window, with no read behind it on a flat channel.
+  // Appended at the foot it stood below newer rows until the poll — the list read out of order,
+  // and the newest row was no longer the last one.
+  const at = (id, minute) => message({ id, author: `author-${id}`, author_id: `1000000000000000${id}`,
+    content: `said at ${minute}`, timestamp: `2026-08-18T12:${minute}:00.000Z` });
+  const page = newPage();
+  const stream = await withLiveChannel(page, [at("112", "12"), at("117", "17")]);
+  await deliver(page, stream, sseMessage(at("111", "11"), { replayed: true, from_tail: true }));
+  assert.deepStrictEqual(shownIds(page), ["111", "112", "117"],
+    "a replayed older message was put below the newest row");
+  await deliver(page, stream, sseMessage(at("114", "14"), { replayed: true, from_tail: true }));
+  assert.deepStrictEqual(shownIds(page), ["111", "112", "114", "117"],
+    "a replayed message from the middle was put below the newest row");
+  await deliver(page, stream, sseMessage(at("118", "18")));
+  assert.deepStrictEqual(shownIds(page), ["111", "112", "114", "117", "118"],
+    "a genuinely newest arrival no longer lands at the foot");
+});
+
 test("live updates and deletes re-read the authoritative channel without losing scroll intent", async () => {
   const page = newPage();
   const original = Array.from({ length: 12 }, (_unused, index) =>
