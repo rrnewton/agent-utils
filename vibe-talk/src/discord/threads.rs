@@ -3511,35 +3511,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exceeding_native_discovery_budget_is_an_error_not_a_partial_flat_page() {
+    async fn native_all_keeps_the_newest_active_threads_within_its_budget() {
         let mut routes = inventory_routes();
-        let threads: Vec<_> = (0..=MAX_THREADS)
-            .map(|index| thread(&(index + 1000).to_string(), "99999", "100"))
-            .collect();
+        let mut threads = Vec::new();
+        for index in 0..=MAX_THREADS {
+            let id = (1000 + index).to_string();
+            let last = (10000 + index).to_string();
+            let entry = thread(&id, &last, "100");
+            threads.push(entry.clone());
+            // The oldest active thread and the archived threads fall outside the budget.
+            if index > 0 {
+                ok(&mut routes, &format!("/channels/{id}"), entry);
+                let replies = if index == MAX_THREADS {
+                    vec![message(&id, &last, "latest reply")]
+                } else {
+                    Vec::new()
+                };
+                ok(
+                    &mut routes,
+                    &format!("/channels/{id}/messages?limit=2"),
+                    json!(replies),
+                );
+            }
+        }
         ok(
             &mut routes,
             "/guilds/9/threads/active",
             json!({"threads":threads}),
         );
+        ok(
+            &mut routes,
+            "/channels/100/messages?limit=2",
+            json!([message("100", "800", "main")]),
+        );
         let mock = mock(routes, ThreadApi::Native).await;
-        let error = mock
+        let page = mock
             .client
             .fetch_timeline(
                 &ChannelId("100".into()),
                 &TimelineRequest {
                     view: TimelineView::Flat,
+                    limit: 1,
                     ..TimelineRequest::default()
                 },
             )
             .await
-            .expect_err("discovery must not be truncated");
-        assert!(error.to_string().contains("discovery budget"), "{error}");
-        assert!(mock
-            .seen
-            .lock()
-            .expect("seen")
-            .iter()
-            .all(|path| !path.contains("/messages")));
+            .expect("active thread budget still returns a page");
+        assert_eq!(page.notice.as_deref(), Some(OLDER_THREADS_NOTICE));
+        assert_eq!(page.messages[0].id.0, (10000 + MAX_THREADS).to_string());
+        assert!(page.has_more);
+        assert_eq!(
+            mock.seen
+                .lock()
+                .expect("seen")
+                .iter()
+                .filter(|path| path.ends_with("/messages?limit=2"))
+                .count(),
+            MAX_THREADS + 1,
+            "All reads only the newest thread histories and the parent",
+        );
     }
 
     #[tokio::test]
