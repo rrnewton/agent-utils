@@ -10,7 +10,7 @@ labels:
 - systemd
 - lint
 created_at: 2026-11-27T01:19:00-05:00
-updated_at: 2026-11-29T00:17:00-05:00
+updated_at: 2026-12-13T05:39:59-08:00
 ---
 
 # Description
@@ -40,3 +40,7 @@ Nothing stops a new `systemd-run` construction from leaving the flag out again.
 # Notes
 
 Reported by the consumer's lead on 2026-11-27, from an audit run on their side. Their three exposed sites were already fixed by #2316, and a pin at or past f35fe5f0 covers them. The consumer is adding the same lint on their side. Related: #2316.
+
+Wake-timer site done 2026-12-13 ([spacecraft-preview]), and this issue stays open for the repo-wide lint. Amendment to the Design's first bullet: `wake_argv` doubles every `$` in the wake command's arguments instead of passing `--expand-environment=no` behind a probe and cache. The timer starts a transient service, and the manager expands a service command on every systemd version (`${NAME}` anywhere, a whole-word `$NAME`, and `$$` to `$`, an unknown name becoming the empty string), while the flag needs systemd 254, so a probe fallback would leave an old manager expanding the wake command. Doubling is how #2316 systemd-run-expands-environment-in-args (d302cf63) settled its service-mode site, and this issue's lint design already accepts it: a construction must pass the flag, or double its dollars. The wake site is that doubling case, so the lint slice must not re-open it. No flag, probe, cache, `--` separator, stderr note, or `%` escaping was added; a specifier in a path is a different question, which the flag would not have answered either. The executable word is deliberately exact, because it names the program to execute and is not an environment-substitution site, so a `$` in the agentctl path itself is neither fixed nor broken by this slice. The timer options stay exact too (the delay is numeric and `arm_wake` refuses a team key outside alphanumerics and `-`), an empty wake argv stays the bare timer options, and a `$`-free argv is byte-identical. Proof is `wake_argv_doubles_dollars_in_wake_arguments_only`, which asserts the whole vec exactly for an executable under `$bin`, a registry path holding `${HOME}`, a state path holding `$$`, and `$PROBE`, `A:${PROBE}`, `B:$$`, `C:${x%% *}`, and `D:$PROBE`, beside the plain control. That is the fake-`systemd-run` acceptance in substance, because `arm_wake` runs this vec with only argv[0] replaced; no fake and no live timer ran, and a drill would only record the same vec.
+
+Still open: the repo-wide lint itself, in Rust and Python alike, with its exception list by file and reason failing when stale, and the classifications it must make: the services replay and its check and rollback units, the relay's unconditional flag, scopes, probes, and fakes. The replay's answer is already settled by #2316 systemd-run-expands-environment-in-args and is not wake work: `services refresh` replays a unit's own ExecStart and stays unchanged on purpose, because a flag there would change what a replayed unit runs.

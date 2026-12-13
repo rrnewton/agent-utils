@@ -1676,6 +1676,62 @@ mod tests {
         assert!(crate::restore::wake_argv(&request, 5000.0).contains(&"--on-active=1s".to_owned()));
     }
 
+    #[test]
+    fn wake_argv_doubles_dollars_in_wake_arguments_only() {
+        let mut request = crate::restore::WakeRequest {
+            team_key: "0123abcd".to_owned(),
+            registry: PathBuf::from("/team/${HOME}/.agentctl"),
+            deadline_unix: 1900.0,
+            argv: vec![
+                "/opt/$bin/agentctl".to_owned(),
+                "--registry".to_owned(),
+                "/team/${HOME}/.agentctl".to_owned(),
+                "--state-dir".to_owned(),
+                "/team/$$/state".to_owned(),
+                "$PROBE".to_owned(),
+                "A:${PROBE}".to_owned(),
+                "B:$$".to_owned(),
+                "C:${x%% *}".to_owned(),
+                "D:$PROBE".to_owned(),
+            ],
+        };
+        // The whole vec, not a contains: the timer words and the executable
+        // stay exact, and every later argument has every `$` doubled, so
+        // the manager hands each one back literal.
+        assert_eq!(
+            crate::restore::wake_argv(&request, 1000.0),
+            [
+                "systemd-run",
+                "--user",
+                "--on-active=900s",
+                "--unit",
+                "agentctl-team-wake@0123abcd",
+                "/opt/$bin/agentctl",
+                "--registry",
+                "/team/$${HOME}/.agentctl",
+                "--state-dir",
+                "/team/$$$$/state",
+                "$$PROBE",
+                "A:$${PROBE}",
+                "B:$$$$",
+                "C:$${x%% *}",
+                "D:$$PROBE",
+            ]
+        );
+        // An empty wake argv stays the bare timer options.
+        request.argv.clear();
+        assert_eq!(
+            crate::restore::wake_argv(&request, 1000.0),
+            [
+                "systemd-run",
+                "--user",
+                "--on-active=900s",
+                "--unit",
+                "agentctl-team-wake@0123abcd",
+            ]
+        );
+    }
+
     struct CountingHost {
         runs: std::cell::Cell<usize>,
     }

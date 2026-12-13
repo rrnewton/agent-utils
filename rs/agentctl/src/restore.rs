@@ -1462,9 +1462,28 @@ pub(crate) fn wake_unit_stem(team_key: &str) -> String {
     format!("agentctl-team-wake@{team_key}")
 }
 
+/// `arg` written so the user manager hands it to the wake command unchanged
+/// (#2358 systemd-run-expand-environment-lint).
+///
+/// The wake timer starts a transient service, whose command line the manager
+/// expands when it starts the process: `${NAME}` anywhere and a whole-word
+/// `$NAME` become the unit's environment values (an unknown name becomes the
+/// empty string) and `$$` becomes `$`. Doubling every `$` makes each one
+/// literal on every systemd version, so this needs no probe for
+/// `--expand-environment=no` (systemd 254 and later); an older manager still
+/// expands a service, so that flag's fallback would not protect the wake
+/// command. #2316 systemd-run-expands-environment-in-args settled a
+/// service-mode site the same way.
+fn manager_literal(arg: &str) -> String {
+    arg.replace('$', "$$")
+}
+
 /// The `systemd-run` argv that arms `request`, pure so tests pin it exactly.
 /// The delay is whole seconds from `now`, at least one: a past deadline
-/// still wakes promptly instead of never.
+/// still wakes promptly instead of never. The request's executable word
+/// stays exact, because it names the program to execute and is not an
+/// environment-substitution site; every later argument goes through
+/// [`manager_literal`].
 pub(crate) fn wake_argv(request: &WakeRequest, now: f64) -> Vec<String> {
     let delay = ((request.deadline_unix - now).ceil() as i64).max(1);
     let mut argv = vec![
@@ -1474,7 +1493,10 @@ pub(crate) fn wake_argv(request: &WakeRequest, now: f64) -> Vec<String> {
         "--unit".to_owned(),
         wake_unit_stem(&request.team_key),
     ];
-    argv.extend(request.argv.iter().cloned());
+    if let Some((executable, arguments)) = request.argv.split_first() {
+        argv.push(executable.clone());
+        argv.extend(arguments.iter().map(|argument| manager_literal(argument)));
+    }
     argv
 }
 

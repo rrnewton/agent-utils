@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.2] - 2026-12-13
+
+### Fixed
+
+- Wake arguments reach the kick literal (#2358
+  systemd-run-expand-environment-lint, the wake-timer site): every `$` in
+  the wake command's arguments is doubled before the transient timer is
+  armed, so the user manager hands a registry or state path holding
+  `${HOME}`, `$team`, or `$$` back unchanged instead of expanding it at
+  the deadline. The executable word, the timer options, and a `$`-free
+  command stay byte-identical.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed
