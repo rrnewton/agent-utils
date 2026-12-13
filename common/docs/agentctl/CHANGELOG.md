@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.21] - 2026-12-13
+
+### Fixed
+
+- A stopping service ends its whole unit, bounded (#3035
+  unit-cleanup-survivors). The cgroup and its subcgroups are rescanned
+  at every phase, so a helper in a delegated cgroup or forked during a
+  grace gets SIGTERM and, if needed, SIGKILL instead of holding the
+  stop to systemd's timeout, and an unreadable cgroup, process or
+  mount table is named rather than read as an empty unit, and the
+  termination guard's cleanup and a clean stop's are serialised, so
+  neither rescan signals the other's unmount tool. A FUSE daemon is a
+  member that names a mount and holds the FUSE device, or whose
+  descriptors cannot be read, so a readable client passed its mount
+  directory takes the first SIGTERM; an unreadable member, or a daemon
+  naming another mount, can still misattribute one. Each unmount phase
+  shares one grace over distinct mounts, the tool is stopped past it
+  with capped error text and a busy answer is never overwritten by a
+  missing fallback, and any attributed mount still listed at the end
+  is given a lazy detach under that budget, including one whose daemon
+  died on SIGTERM after a busy clean unmount, with a mount the budget
+  never reaches or the tool cannot take named. Signals go through a
+  pidfd with a known start time re-checked, a stubborn client alone
+  never waits a second grace, and the log says who it is killing and
+  who is still present.
+
 ## [0.3.20] - 2026-12-13
 
 ### Fixed

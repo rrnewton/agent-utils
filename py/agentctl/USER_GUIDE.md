@@ -2810,9 +2810,14 @@ log marks each stop with `SIGTERM received; stopping`, written by the signal
 handler itself, and `watch-agents stopped N.Ns after the termination request`.
 Run by systemd as a service's main process, it also logs the unit's other
 processes when it stops and ends any still in the unit's cgroup before it
-exits, as `chat run` does: SIGTERM, then a clean unmount of any FUSE daemon's
-mount, then SIGKILL, 2 s apart, detaching the mount of a FUSE daemon that had to
-be killed.
+exits, as `chat run` does: the cgroup is rescanned at every step, subcgroups
+included, so a helper forked during a grace is ended too; SIGTERM, then a
+clean unmount of any FUSE daemon's mount, then SIGKILL, each step bounded
+(a 2 s budget a step on a clean stop, the unmount tool included), and any
+attributed mount still listed at the end is given a lazy detach under that
+budget, whoever died how, with one the budget never reaches or the tool
+cannot take named in the log. The termination guard and the clean stop
+never run that cleanup at the same time.
 
 #### The owner's requests held, and prompts quarantined as misroutes
 

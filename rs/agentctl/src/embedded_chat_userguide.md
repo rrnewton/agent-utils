@@ -3992,12 +3992,19 @@ service's main process, it also logs the unit's other processes (pid, command,
 state) when it stops, and ends any still in the unit's cgroup before it exits.
 systemd waits for the whole cgroup, so a helper that outlived the service, such
 as the FUSE daemon serving a packaged provider tail's mount, used to hold each
-stop until systemd's own SIGKILL 90 s later. Every process but the FUSE daemons
-gets SIGTERM and 2 s to exit; then each FUSE daemon's mount is unmounted
-(`fusermount -u`), which ends a daemon that SIGTERM does not wake, and the
-daemon gets SIGTERM and 2 s more; whatever is left gets SIGKILL, and the mount of
-a FUSE daemon killed that way is detached (`fusermount -uz`), so no dead mount
-stays behind. The log names every process that needed SIGKILL.
+stop until systemd's own SIGKILL 90 s later. The cgroup is rescanned at every
+step, subcgroups included, so a helper in a delegated cgroup or forked during
+a grace is ended too, and each step is bounded. Every process but the FUSE
+daemons gets SIGTERM and 2 s to exit; then each FUSE daemon's mount is
+unmounted (`fusermount -u`), which ends a daemon that SIGTERM does not wake,
+under one 2 s budget shared by every mount, and a process still owed a
+SIGTERM gets it and 2 s more; whatever is left gets SIGKILL, verified by
+rescanning, and any attributed mount still listed at the end is given a lazy
+detach (`fusermount -uz`) under one shared budget, whoever died how, with a
+mount that budget never reaches or the tool cannot take named rather than
+left silent. The termination guard and the clean stop never run that cleanup
+at the same time. The log names every process it kills, whatever is still
+present after it, and what could not be read.
 Run it under a service manager that restarts it on failure, with the same state
 directory: `Restart=on-failure` in a systemd unit, as in the example below. A
 unit without a restart policy leaves chat down after the first failure the

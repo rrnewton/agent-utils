@@ -1812,8 +1812,10 @@ pub fn termination_requested() -> bool {
     terminated_flag().load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How long a service may take to stop after SIGTERM before [`spawn_termination_guard`] ends
-/// it: well inside the 5 s a stop should take, and far inside systemd's 90 s stop timeout.
+/// How long a service may take to stop after SIGTERM before [`spawn_termination_guard`] takes
+/// over. The guard's cleanup can add four and a half seconds of phase budgets at its 1 s grace,
+/// plus scans, and more when a clean cleanup reached the cleanup lock first, so a stubborn
+/// unit can pass the 5 s a stop should take; those budgets stay far inside systemd's 90 s.
 pub const SERVICE_STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// How often [`sleep_unless_terminated`] looks at the termination flag.
@@ -1865,6 +1867,11 @@ pub fn spawn_termination_guard(
                     return;
                 }
                 thread::sleep(TERMINATION_POLL / 2);
+            }
+            // A stop that finished in the last poll interval runs its own cleanup. One that
+            // returns later is serialised with this guard by the lock in `end_unit_survivors`.
+            if done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
             }
             let what = in_flight().map_or_else(String::new, |what| format!(" ({what})"));
             eprintln!(
