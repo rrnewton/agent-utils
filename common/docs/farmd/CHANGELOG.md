@@ -13,6 +13,11 @@ the change that earns it, with every version copy (manifests, runtime constants,
   (`--backend-config`), the execute-side profile wrapper, one-upload
   quarantine into a whole-object CAS, a loopback IDTOKENS demo with one
   real container job, and `install.sh`. Gaps in HTCONDOR.md.
+- Have/want bundle upload on the reference wire: a stored SHA-256
+  bundle the submitter already owns is not sent again (the server
+  re-proves the hash; missing or corrupt falls back to full bytes).
+  Bundled `container-demo.sh` and `bundle-demo.sh`, installed beside
+  `demo.sh`.
 
 ## [0.1.0] - 2026-12-13
 

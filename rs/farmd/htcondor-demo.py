@@ -44,7 +44,9 @@ def run(args: list[object], cfg: pathlib.Path | None = None, **kw: object) -> su
         env["CONDOR_CONFIG"] = str(cfg)
     r = subprocess.run([str(a) for a in args], env=env, capture_output=True, text=True, **kw)  # type: ignore[arg-type]
     if kw.get("check", True) and r.returncode:
-        raise RuntimeError(f"{args} rc={r.returncode}\n{r.stdout}\n{r.stderr}")
+        # A failing token create must never echo token material.
+        out = "<redacted>" if "condor_token_create" in str(args[0]) else r.stdout
+        raise RuntimeError(f"{args} rc={r.returncode}\n{out}\n{r.stderr}")
     return r
 
 
@@ -188,6 +190,7 @@ def put(p: pathlib.Path, tok: str) -> None:
 
 def main() -> None:
     D.mkdir(parents=True, exist_ok=True)
+    D.chmod(0o700)  # keys/tokens live here, whatever the caller umask
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = int(s.getsockname()[1])

@@ -696,8 +696,47 @@ fn fenced(
     Err(msg)
 }
 
-fn validate_submit(spec: &mut SubmitBody, blob: &Incoming) -> Result<(), String> {
-    validate_submit_blob(spec, blob.len(), &blob.sha256())
+/// A stored input is the caller's to reuse only if one of their own
+/// jobs (any job, for an admin) already names it: have/want is not
+/// an existence oracle for another submitter's bundles.
+fn own_input(all: &[Job], who: &TokenRecord, sha: &str) -> bool {
+    all.iter().any(|j| {
+        (who.role == "admin" || j.submitter == who.id)
+            && j.spec.input.blob_sha256.as_deref() == Some(sha)
+    })
+}
+
+fn validate_submit(
+    state: &Path,
+    all: &[Job],
+    who: &TokenRecord,
+    spec: &mut SubmitBody,
+    blob: &Incoming,
+) -> Result<(), String> {
+    if blob.len() != 0 || spec.input.kind != "git-bundle" {
+        return validate_submit_blob(spec, blob.len(), &blob.sha256());
+    }
+    // Have/want: no bytes rode the wire, so the stored blob must be
+    // the caller's own, bounded, and re-hashed here; the one shared
+    // validation then sees exactly what a full upload would send.
+    use std::io::Read as _;
+    let sha = spec
+        .input
+        .blob_sha256
+        .clone()
+        .filter(|x| sha256_id(x))
+        .ok_or("bad-input: git-bundle needs bytes or a stored blob_sha256")?;
+    if !own_input(all, who, &sha) {
+        return Err(format!("blob-missing: {sha}"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(state.join("blobs").join(&sha))
+        .and_then(|f| f.take(BLOB_CAP + 1).read_to_end(&mut bytes))
+        .map_err(|_| format!("blob-missing: {sha}"))?;
+    if bytes.len() as u64 > BLOB_CAP || sha256_hex(&bytes) != sha {
+        return Err(format!("blob-hash-mismatch: stored {sha}"));
+    }
+    validate_submit_blob(spec, bytes.len() as u64, &sha)
 }
 
 /// [`validate_submit`] for a backend that already holds the blob bytes
@@ -880,10 +919,23 @@ fn handle(
             json!({"id": who.id, "role": who.role, "version": env!("CARGO_PKG_VERSION"), "wire": WIRE}),
             no_blob(),
         )),
+        // Reference-wire have/want, inside `Scheduler::submit`, not a
+        // client verb: does this caller already have this input stored?
+        "have-blob" => {
+            role(&who, "have-blob", &["submitter", "admin"])?;
+            let sha = req.body["sha256"]
+                .as_str()
+                .filter(|x| sha256_id(x))
+                .ok_or("bad-blob-sha256")?;
+            Ok((
+                json!({"sha256": sha, "have": own_input(&all, &who, sha) && state.join("blobs").join(sha).exists()}),
+                no_blob(),
+            ))
+        }
         "submit" => {
             role(&who, "submit", &["submitter", "admin"])?;
             let mut spec: SubmitBody = parse(req.body, "submit")?;
-            validate_submit(&mut spec, &blob)?;
+            validate_submit(state, &all, &who, &mut spec, &blob)?;
             let body_sha256 = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
             if let Some(j) = all
                 .iter()
@@ -942,8 +994,11 @@ fn handle(
                 .checked_add(1)
                 .filter(|n| *n < u64::MAX - 1)
                 .ok_or("corrupt-record: sequence overflow")?;
-            if let Some(sha) = &spec.input.blob_sha256 {
-                blob.publish(state, sha)?;
+            // Empty is have/want: the verified stored blob stays.
+            if blob.len() != 0 {
+                if let Some(sha) = &spec.input.blob_sha256 {
+                    blob.publish(state, sha)?;
+                }
             }
             let job = Job {
                 schema: JOB_SCHEMA.into(),
@@ -1500,7 +1555,7 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
-        "cancel" | "queue" => (&["submitter", "admin"], 0),
+        "cancel" | "queue" | "have-blob" => (&["submitter", "admin"], 0),
         "status" | "get-log" | "get-blob" | "ping" => (&["submitter", "worker", "admin"], 0),
         _ => return None,
     })

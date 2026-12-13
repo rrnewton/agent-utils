@@ -478,7 +478,8 @@ most 100 rows and 8 MiB of serialized rows per page; the CLI follows
 sequence/worker cursors (a raw `offset` page remains), so a maximal record
 cannot pass the client cap and a pruned record skips nothing. Verbs: `submit`,
 `claim`, `renew`, `append-log`, `upload`, `get-blob`, `get-log`, `report`,
-`cancel`, `status`, `queue`, `ping`. Transport stays separate from transactions so
+`cancel`, `status`, `queue`, `ping`, and `have-blob` (reference-wire
+submit have/want: own stored inputs only, hash re-proved server-side). Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
 Malformed, oversize, or hash-mismatched input is refused before its
 transaction (an expired-lease sweep may still run). v2 breaks v1 on

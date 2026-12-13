@@ -465,6 +465,28 @@ fn git_bundle_exact_commit_tampered_and_wrong_tree() {
         String::from_utf8(artifact).unwrap(),
         format!("{commit}\nexact-bytes\n")
     );
+    // Have/want is own-input only: same submitter sends no bytes,
+    // another submitter gets have=false and an empty submit is refused.
+    let sha = farmd::sha256_hex(&bundle);
+    assert_eq!(
+        f.call("me", "have-blob", json!({"sha256": sha}), &[])
+            .unwrap()
+            .0["have"],
+        true
+    );
+    assert_eq!(
+        f.call("other", "have-blob", json!({"sha256": sha}), &[])
+            .unwrap()
+            .0["have"],
+        false
+    );
+    let mut again = job("again", &tree);
+    again["input"]["blob_sha256"] = json!(sha);
+    assert!(f.call("me", "submit", again.clone(), &[]).is_ok());
+    assert!(f
+        .call("other", "submit", again, &[])
+        .unwrap_err()
+        .starts_with("blob-missing"));
     // A branch name is not an input.
     let mut s = job("branch", &tree);
     s["input"]["commit"] = json!("main");

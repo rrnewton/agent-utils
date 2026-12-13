@@ -656,17 +656,20 @@ fn htcondor_cli(rest: &[String]) -> Result<(), String> {
         Some("wrapper") => {
             // HTCondor appends the executable and job arguments after
             // our options; they are ignored by design (see htcondor).
+            // Exactly our two option pairs are parsed, then parsing
+            // stops unconditionally: a trailing `--config EVIL` (the
+            // executable token need not be a plain filename) can
+            // never overwrite the execute box's own config or node.
             let args = &rest[1..];
             let mut config = None;
             let mut node = None;
-            let mut i = 0;
-            while i + 1 < args.len() && args[i].starts_with("--") {
-                match args[i].as_str() {
-                    "--config" => config = Some(args[i + 1].clone()),
-                    "--node" => node = Some(args[i + 1].clone()),
+            for pair in args.chunks(2).take(2) {
+                let [flag, value] = pair else { break };
+                match flag.as_str() {
+                    "--config" if config.is_none() => config = Some(value.clone()),
+                    "--node" if node.is_none() => node = Some(value.clone()),
                     other => return Err(format!("unknown option {other}")),
                 }
-                i += 2;
             }
             htcondor::wrapper(
                 Path::new(&config.ok_or("missing --config (see farmd htcondor --help)")?),

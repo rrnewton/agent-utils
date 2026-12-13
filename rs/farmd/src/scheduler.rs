@@ -130,6 +130,22 @@ impl ReferenceScheduler {
 
 impl Scheduler for ReferenceScheduler {
     fn submit(&self, spec: &SubmitBody, input_blob: &[u8]) -> Result<Value, String> {
+        // Have/want on this backend's wire only (HTCondor reads the
+        // blob locally): a bundle the server already stores for this
+        // submitter is not sent again. The server re-proves the hash;
+        // a missing or corrupt stored blob falls back to full bytes.
+        if !input_blob.is_empty() {
+            let sha = sha256_hex(input_blob);
+            if self.call("have-blob", json!({"sha256": sha}), &[])?.0["have"] == true {
+                let mut stored = spec.clone();
+                stored.input.blob_sha256 = Some(sha);
+                match self.call("submit", serde_json::to_value(&stored).unwrap(), &[]) {
+                    Ok(done) => return Ok(done.0),
+                    Err(e) if e.contains("blob-missing") || e.contains("blob-hash-mismatch") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Ok(self
             .call("submit", serde_json::to_value(spec).unwrap(), input_blob)?
             .0)

@@ -64,7 +64,9 @@ farmd htcondor attrs --config worker.json --node ep1   # FarmNode/Profiles/Label
 # where farmd-wrapper is:  exec farmd htcondor wrapper --config worker.json --node ep1 "$@"
 ```
 
-The transferred executable is a refusal script and the wrapper ignores it:
+The transferred executable is a refusal script and the wrapper ignores it
+(it parses exactly its own `--config`/`--node` pairs, then stops: no
+trailing token, option-shaped or not, can redirect it):
 a job names a profile, and argv, image, and network come only from the
 execute box's config, rechecked there (class, network, labels, resources,
 veto, allowed submitters) because ads are claims and config changes after

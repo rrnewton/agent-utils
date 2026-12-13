@@ -79,4 +79,10 @@ networkless container job on a loopback pool through the exact CLI
 (HTCONDOR.md, with digest-pinned official images and the gap list). The
 intended-network run, governor integration, and enrollment remain gates.
 The bundled reference demo was also rerun clean: 8 jobs, 2 workers x 2
-slots, 4 each, 3.6 s against 8 s of serial sleep.
+slots, 4 each, 3.6 s against 8 s of serial sleep. One real
+digest-pinned container job also ran through the pull-worker path
+(`rs/farmd/container-demo.sh`, rootless Podman, network none, loopback
+transport), and two jobs with the same git bundle stored one bundle
+blob by SHA-256 (`rs/farmd/bundle-demo.sh`); have/want now skips
+bytes the reference server already stores for that submitter.
+Untrusted donors, mTLS, enrollment and quorum remain missing above.

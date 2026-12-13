@@ -173,7 +173,17 @@ impl Farm {
         let out = Command::new(BIN)
             .args(["htcondor", "wrapper", "--config"])
             .arg(&self.worker)
-            .args(["--node", "ep1", "./farmd-placeholder"])
+            // Trailing HTCondor tokens are ignored unconditionally,
+            // even option-shaped ones naming an attacker config.
+            .args([
+                "--node",
+                "ep1",
+                "--config",
+                "evil.json",
+                "--node",
+                "evil",
+                "./farmd-placeholder",
+            ])
             .current_dir(&scratch)
             .output()
             .unwrap();
