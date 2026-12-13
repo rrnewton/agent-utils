@@ -9,6 +9,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import time
 from collections.abc import Sequence
 from typing import cast
 from pathlib import Path
@@ -29,6 +31,53 @@ def _sl_env(tmp_path: Path) -> dict[str, str]:
     return env
 
 
+def _cwd_users(root: Path) -> list[int]:
+    users: list[int] = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return users
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            cwd = os.readlink(entry / "cwd")
+        except OSError:
+            continue
+        if cwd == str(root) or cwd.startswith(str(root) + "/"):
+            users.append(int(entry.name))
+    return users
+
+
+def _wait_for_detached_helpers(cwd: Path, *, timeout: float = 30.0) -> None:
+    """Let a fixture ``sl`` call's detached helpers finish (#2065).
+
+    Some hosts wrap ``sl`` in a launcher that leaves a detached helper
+    behind after the foreground call exits, with the checkout as its
+    working directory -- the ``sl`` counterpart of the git helper in
+    git_stand_in.py, which covers only git.  Removal's shared lsof
+    census correctly counts such a helper as a live holder and refuses
+    on the snapshot, with no recheck, so a fixture that called ``sl``
+    in the slot raced its own instrumentation.  No process is named or
+    killed: this waits, bounded, until two consecutive passes find
+    nothing working in ``cwd`` (one pass can list /proc just before a
+    helper is forked by an intermediate that then exits).  A holder
+    still there at the bound is left for the product to refuse.
+    """
+
+    root = cwd.resolve()
+    deadline = time.monotonic() + timeout
+    clean_passes = 0
+    while clean_passes < 2:
+        if not _cwd_users(root):
+            clean_passes += 1
+            continue
+        clean_passes = 0
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
+
+
 def _run_sl(env: dict[str, str], *args: str, cwd: Path | None = None) -> str:
     sl = shutil.which("sl")
     assert sl is not None
@@ -38,6 +87,8 @@ def _run_sl(env: dict[str, str], *args: str, cwd: Path | None = None) -> str:
         cwd=None if cwd is None else str(cwd),
     )
     assert result.returncode == 0, f"sl {' '.join(args)}: {result.stderr}"
+    if cwd is not None:
+        _wait_for_detached_helpers(cwd)
     return result.stdout.strip()
 
 
@@ -1372,3 +1423,27 @@ def test_status_print0_parsing() -> None:
     assert entries[1].copy_source == "a.txt"
     with pytest.raises(eden.EdenError):
         eden.parse_status_print0("X bad.txt\x00")
+
+
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="the wait reads /proc")
+def test_detached_helper_wait_outlives_no_helper_and_kills_no_holder(
+    tmp_path: Path,
+) -> None:
+    # #2065: a short-lived process working in the checkout is waited
+    # out, and one still there at the bound is left alive for the
+    # product's holder refusal, never killed or ignored.
+    helper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.5)"], cwd=tmp_path
+    )
+    _wait_for_detached_helpers(tmp_path)
+    assert helper.poll() is not None
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], cwd=tmp_path
+    )
+    try:
+        _wait_for_detached_helpers(tmp_path, timeout=0.2)
+        assert holder.poll() is None
+        assert holder.pid in _cwd_users(tmp_path.resolve())
+    finally:
+        holder.terminate()
+        holder.wait(timeout=30)
