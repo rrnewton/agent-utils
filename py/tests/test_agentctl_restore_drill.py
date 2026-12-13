@@ -1444,7 +1444,22 @@ def test_restore_drill_missing_slot_bind_refuses_only_that_lane(
     }
     with Drill(tmp_path, slot_representation="image") as drill:
         drill.start_server()
-        drill.create_slot("slot01", "slotlane")
+        # #1599 image-fuse-otrunc: this drill does not force a backend,
+        # but auto selects fuse when ``sudo -n`` is unavailable (including
+        # under the local sudo guard), so a truncate-ignoring fuse2fs can
+        # refuse provision here too. Only that named refusal skips, and
+        # its undo is checked before teardown's sweep could mask residue.
+        try:
+            drill.create_slot("slot01", "slotlane")
+        except AssertionError as exc:
+            if _OTRUNC_REFUSAL not in str(exc):
+                raise
+            _assert_otrunc_refusal_undid(tmp_path, str(exc))
+            pytest.skip(
+                "real missing-slot-bind restore coverage lost: the selected "
+                f"fuse2fs {_OTRUNC_REFUSAL} and provision refused it "
+                "(#1599 image-fuse-otrunc)"
+            )
         assert "slot01" in drill.image_slots
         drill.start_lane("coord", "fakework", sessions["coord"])
         drill.start_lane("lane", "fakework", sessions["lane"])
@@ -1518,9 +1533,12 @@ def _force_fuse_backend(monkeypatch: pytest.MonkeyPatch) -> None:
 # image, so no real FUSE mount can be exercised. The two proofs that
 # provision through the forced backend (the failing drill and the SIGTERM
 # child) assert that named refusal undid everything, then skip naming the
-# lost coverage; a failed undo or any residue still fails. The same
-# failing and SIGTERM teardown runs on every host against a fake mount
-# table (test_fake_host_drill_failing_test_leaves_no_fuse_mount and
+# lost coverage; a failed undo or any residue still fails. The
+# missing-slot-bind drill above does not force fuse, but the auto backend
+# can still select it when ``sudo -n`` is unavailable, so it makes the
+# same check and skip; no fake-host twin covers that real restore path.
+# The same failing and SIGTERM teardown runs on every host against a
+# fake mount table (test_fake_host_drill_failing_test_leaves_no_fuse_mount and
 # test_fake_host_drill_sigterm_mid_run_leaves_no_fuse_mount). The
 # deliberate-leak proof below mounts directly, without provisioning, so
 # the O_TRUNC probe never runs and it stays real on such a host.
