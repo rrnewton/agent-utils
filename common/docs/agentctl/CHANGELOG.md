@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.11] - 2026-12-13
+
+### Fixed
+
+- Rust `chat context` now reads its bridge and saved request under the
+  bounded private-artifact contract the writers enforce (#3025
+  chat-context-artifact-parity), through the reader `chat history` already
+  ships: the bridge is capped at 1 MiB and the request at 512 KiB, opened
+  without following symlinks, and refused when they are not private
+  regular files of the account, so a pipe can no longer hang the command
+  an agent is told to run and the bridge that selects an adapter is not
+  taken from a link. Duplicate keys, constants, a non-object document and
+  a config that is not an object are refusals by name, and context
+  timestamps must be real calendar dates with a digit offset, so 31
+  February can no longer shift the strict cutoff. Context still takes no
+  lock, and well-formed context is unchanged.
+
 ## [0.3.10] - 2026-12-13
 
 ### Fixed

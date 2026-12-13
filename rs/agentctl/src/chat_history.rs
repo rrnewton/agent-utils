@@ -31,8 +31,8 @@ const REPLY_BUCKET_SIZE: i64 = 1_000;
 /// would refuse current state the runtime wrote and reads back. The
 /// request and current reply caps are the runtime's record caps; the
 /// `reply_storage` 2 item cap is the polling edition's reply artifact cap.
-const MAX_BRIDGE_RECORD_BYTES: usize = 1 << 20;
-const MAX_REQUEST_RECORD_BYTES: usize = 512 * 1_024;
+pub(crate) const MAX_BRIDGE_RECORD_BYTES: usize = 1 << 20;
+pub(crate) const MAX_REQUEST_RECORD_BYTES: usize = 512 * 1_024;
 const MAX_REPLY_ARTIFACT_BYTES: usize = 256 * 1_024;
 const MAX_REPLY_RECORD_BYTES: usize = 64 * 1_024;
 const ALLOWED_ITEM_FIELDS: [&str; 8] = [
@@ -667,29 +667,20 @@ fn reply_item_path(state: &Path, key: &str, index: i64, sent: bool) -> PathBuf {
         .join(format!("{index:06}.json"))
 }
 
-/// The unbounded reader `chat context` still uses for its state files.
-/// History reads through [`read_history_json`] instead; tightening this
-/// one in place is the following slice, because its caller's fixtures
-/// and errors are its own.
-pub(crate) fn read_json_value(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
-    serde_json::from_str(&text)
-        .map_err(|error| invalid(format!("cannot parse {}: {error}", path.display())))
-}
-
 /// One private state artifact, read the way both writers read theirs:
 /// no symlink followed, a regular owner-only file of this account with
 /// at most one link, the cap refused from the opened file's own length
 /// before any byte is read, and a file that changes length while it is
 /// read refused rather than returned in part. This copies the current
 /// runtime's private artifact reader, which is private to its module;
-/// sharing one helper is a later dedup. `O_NONBLOCK` matters most here:
-/// the request and the replies are read under the shared state lock, so
-/// a pipe left where a record belongs must be refused by the type check
-/// instead of blocking the open, and with it every bridge writer waiting
-/// for the exclusive side. It changes nothing for a regular file. No
-/// links left means a writer renamed a replacement over the file after
+/// sharing that one is a later dedup, and `chat context` reads its two
+/// state files here rather than growing a third copy. `O_NONBLOCK`
+/// matters most under a lock: history reads the request and the replies
+/// under the shared state lock, so a pipe left where a record belongs
+/// must be refused by the type check instead of blocking the open, and
+/// with it every bridge writer waiting for the exclusive side; context
+/// holds no lock, and the pipe would hang only its own reader. It
+/// changes nothing for a regular file. No links left means a writer renamed a replacement over the file after
 /// it was opened, so what was opened is a complete earlier copy; more
 /// than one link is a hard link to the record, and is refused.
 fn read_private_artifact(path: &Path, maximum: usize) -> Result<Vec<u8>> {
@@ -741,8 +732,8 @@ fn read_private_artifact(path: &Path, maximum: usize) -> Result<Vec<u8>> {
 /// depth, non-standard constants, raw control characters, bad numbers,
 /// trailing data and nesting past serde's recursion limit are all
 /// refused, and the document must be an object, as every state file
-/// history reads is.
-fn decode_history_object(path: &Path, bytes: &[u8]) -> Result<Value> {
+/// this reader serves is.
+fn decode_state_object(path: &Path, bytes: &[u8]) -> Result<Value> {
     let value: Value = chat_subscription_plugin::decode_strict_json(bytes)
         .map_err(|error| invalid(format!("cannot parse {}: {error}", path.display())))?;
     if !value.is_object() {
@@ -751,8 +742,8 @@ fn decode_history_object(path: &Path, bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
-fn read_history_json(path: &Path, maximum: usize) -> Result<Value> {
-    decode_history_object(path, &read_private_artifact(path, maximum)?)
+pub(crate) fn read_state_json(path: &Path, maximum: usize) -> Result<Value> {
+    decode_state_object(path, &read_private_artifact(path, maximum)?)
 }
 
 /// The lock whose shared side history takes: the current runtime's
@@ -1030,7 +1021,7 @@ fn read_current_reply_history(
         let item_path = state
             .join("replies")
             .join(format!("{record_key}-{ordinal:06}.json"));
-        let item = read_history_json(&item_path, MAX_REPLY_RECORD_BYTES)?;
+        let item = read_state_json(&item_path, MAX_REPLY_RECORD_BYTES)?;
         if item.get("request_key").and_then(Value::as_str) != Some(record_key) {
             return Err(invalid(
                 "reply artifact request key does not match its request",
@@ -1132,13 +1123,13 @@ fn read_current_reply_history(
 /// Read every retained reply body for one request; returns the JSON document
 /// the other edition's `chat history` prints (without the trailing newline).
 pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
-    let bridge = read_history_json(&state.join("bridge.json"), MAX_BRIDGE_RECORD_BYTES)?;
+    let bridge = read_state_json(&state.join("bridge.json"), MAX_BRIDGE_RECORD_BYTES)?;
     let config = bridge.get("config").cloned();
     let lock_file = open_history_lock(state)?;
     FileExt::lock_shared(&lock_file)
         .map_err(|error| invalid(format!("cannot lock chat bridge lock: {error}")))?;
     let path = request_path(state, key)?;
-    let record = read_history_json(&path, MAX_REQUEST_RECORD_BYTES)?;
+    let record = read_state_json(&path, MAX_REQUEST_RECORD_BYTES)?;
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -1162,7 +1153,7 @@ pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
             // duplicate key, and accepts bad numbers and raw control
             // characters. Serde's recursion limit bounds it, and the rest
             // are refused before it runs.
-            decode_history_object(&item_path, &item_bytes)?;
+            decode_state_object(&item_path, &item_bytes)?;
             let item_text = String::from_utf8(item_bytes).map_err(|error| {
                 invalid(format!("cannot parse {}: {error}", item_path.display()))
             })?;

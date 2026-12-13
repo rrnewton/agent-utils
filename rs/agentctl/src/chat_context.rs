@@ -3,11 +3,15 @@
 //! Reads one bounded page of prior thread messages for a saved request
 //! through the operator's adapter transport: the Unix-socket transport when
 //! `transport_socket` is configured, else the literal command transport
-//! (`transport_command`). The validation of the request and of the adapter's
-//! response follows the existing reader exactly (resource shapes, strict
-//! cutoff, descending order, sender and size bounds, cursor rules) and the
-//! printed document is byte-identical. The built-in provider transport is
-//! not implemented in this edition yet: with neither adapter configured this
+//! (`transport_command`). The bridge and the saved request are read under
+//! the bounded private-artifact contract the writers enforce, never by
+//! following a link or blocking on a pipe, because the bridge selects the
+//! adapter that is then run. The validation of the request and of the
+//! adapter's response follows the existing reader exactly (resource shapes,
+//! real calendar dates, strict cutoff, descending order, sender and size
+//! bounds, cursor rules) and the printed document is byte-identical. The
+//! built-in provider transport is not implemented in this edition yet:
+//! with neither adapter configured this
 //! refuses and names the other edition, rather than guessing at provider
 //! credentials.
 
@@ -20,7 +24,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::chat_history::{read_json_value, request_path, Ordered};
+use crate::chat_history::{
+    read_state_json, request_path, Ordered, MAX_BRIDGE_RECORD_BYTES, MAX_REQUEST_RECORD_BYTES,
+};
 
 const MAX_MESSAGES: i64 = 200;
 const MAX_CURSOR_BYTES: usize = 8 * 1024;
@@ -104,12 +110,24 @@ fn instant(value: &str) -> Result<(i64, i64)> {
         number(14, 2),
         number(17, 2),
     );
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+    // A real calendar date, as the other edition's `datetime` check: the
+    // Gregorian leap rule, so 1900 has no 29 February and 2000 does.
+    // Days-from-civil would otherwise normalise 31 February into March
+    // and second 60 into the next minute, shifting the strict cutoff
+    // this instant is judged against.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(bad()),
+    };
+    if !(1..=9999).contains(&year)
+        || !(1..=month_days).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-        || year < 0
+        || !(0..=59).contains(&second)
     {
         return Err(bad());
     }
@@ -134,9 +152,18 @@ fn instant(value: &str) -> Result<(i64, i64)> {
     let offset_seconds: i64 = match bytes.get(index) {
         Some(b'Z') | Some(b'z') if index + 1 == bytes.len() => 0,
         Some(sign @ (b'+' | b'-')) if index + 6 == bytes.len() => {
+            // Context's own ranges, not history's folded total: the other
+            // edition checks the offset hour and minute fields before it
+            // parses, so `+00:60` is refused here. The digits are checked
+            // too, because the integer parser takes a sign and `++1:00`
+            // and `+01:+5` would otherwise pass as real offsets.
             let zone_hour = number(index + 1, 2);
             let zone_minute = number(index + 4, 2);
-            if bytes.get(index + 3) != Some(&b':')
+            if !digit(index + 1)
+                || !digit(index + 2)
+                || bytes.get(index + 3) != Some(&b':')
+                || !digit(index + 4)
+                || !digit(index + 5)
                 || !(0..=23).contains(&zone_hour)
                 || !(0..=59).contains(&zone_minute)
             {
@@ -438,10 +465,16 @@ pub fn read_context(
 ) -> Result<String> {
     let limit = valid_limit(limit)?;
     let cursor = valid_cursor(cursor)?;
-    let bridge = read_json_value(&state.join("bridge.json"))?;
+    // The bridge cap is the union the history reader settled, not the
+    // polling edition's 512 KiB: this reader also serves the current
+    // `channel_ids` layout, whose runtime reads and writes a 1 MiB bridge.
+    // No lock is taken, as in the other edition, so the two files can
+    // still be two generations.
+    let bridge = read_state_json(&state.join("bridge.json"), MAX_BRIDGE_RECORD_BYTES)?;
     let config = bridge
         .get("config")
         .cloned()
+        .filter(Value::is_object)
         .ok_or_else(|| invalid("saved config must be an object"))?;
     // The configured spaces: the older single-space config's `space`, plus
     // any `spaces/...` entry of the current `channel_ids` config (#2454).
@@ -458,7 +491,7 @@ pub fn read_context(
         }
     }
     let path = request_path(state, request)?;
-    let record = read_json_value(&path)?;
+    let record = read_state_json(&path, MAX_REQUEST_RECORD_BYTES)?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -819,6 +852,61 @@ mod tests {
             .collect()
     }
 
+    fn tempfile_dir() -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "agentctl-chat-context-test-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("tempdir");
+        directory
+    }
+
+    /// A state file as the real writers leave it: private, one link.
+    /// Any earlier node at the path goes first, so a mutation never
+    /// writes through a link or a pipe a test planted.
+    fn write_private(path: &Path, contents: impl AsRef<[u8]>) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent");
+        }
+        let _ = std::fs::remove_file(path);
+        std::fs::write(path, contents.as_ref()).expect("write private");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("private mode");
+    }
+
+    fn make_fifo(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
+        // SAFETY: `name` is a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    fn saved_request(state: &Path, key: &str) -> PathBuf {
+        state.join("requests").join(format!("{key}.json"))
+    }
+
+    fn saved_request_document(key: &str) -> String {
+        serde_json::json!({"key": key, "message": context_fixture()}).to_string()
+    }
+
+    /// Private well-formed state whose request names its own space and
+    /// whose config has no adapter, so "not implemented yet" is the clean
+    /// accept oracle, with no subprocess and no socket.
+    fn context_state() -> (PathBuf, String) {
+        let state = tempfile_dir().join("state");
+        let key = "e".repeat(64);
+        write_private(&state.join("bridge.json"), r#"{"config": {}}"#);
+        write_private(&saved_request(&state, &key), saved_request_document(&key));
+        (state, key)
+    }
+
+    fn context_error(state: &Path, key: &str) -> String {
+        read_context(state, &key[..12], 10, None).expect_err("refusal")
+    }
+
     #[test]
     fn instant_preserves_nanoseconds_and_offsets() {
         let base = instant("2026-01-02T00:00:00.123456789Z").expect("instant");
@@ -833,30 +921,226 @@ mod tests {
         // A current bridge (channel_ids, no space) holding a provider-shaped
         // request: the refusal names the missing Google Chat space instead
         // of the old "chat config space must be a string" (#2454).
-        let directory =
-            std::env::temp_dir().join(format!("agentctl-chat-context-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = tempfile_dir();
         let state = directory.join("state");
-        std::fs::create_dir_all(state.join("requests")).expect("requests");
         let key = "d".repeat(64);
-        std::fs::write(
-            state.join("bridge.json"),
+        write_private(
+            &state.join("bridge.json"),
             r#"{"version": 1, "config": {"channel_ids": ["Cfixture001"]}}"#,
-        )
-        .expect("bridge");
-        std::fs::write(
-            state.join("requests").join(format!("{key}.json")),
+        );
+        write_private(
+            &saved_request(&state, &key),
             serde_json::json!({
                 "key": key,
                 "message": {"channel_id": "Cfixture001", "message_id": "m-fixture",
                             "thread_id": "t-fixture"}
             })
             .to_string(),
-        )
-        .expect("request");
+        );
         let error = read_context(&state, &key[..12], 10, None).expect_err("refusal");
         assert!(error.contains("names no chat space"), "{error}");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn context_reads_private_state_and_the_union_bridge_cap() {
+        let (state, key) = context_state();
+        let error = context_error(&state, &key);
+        assert!(error.contains("not implemented yet"), "{error}");
+        // Padding in an unused field, past the polling edition's 512 KiB
+        // bridge cap but inside 1 MiB: the union is pinned, so current
+        // state the runtime wrote is not refused here.
+        let padded = serde_json::json!({"config": {}, "padding": "x".repeat(600_000)}).to_string();
+        assert!(padded.len() > 512 * 1_024 && padded.len() < MAX_BRIDGE_RECORD_BYTES);
+        write_private(&state.join("bridge.json"), padded);
+        let error = context_error(&state, &key);
+        assert!(error.contains("not implemented yet"), "{error}");
+    }
+
+    #[test]
+    fn context_refuses_a_fifo_bridge_or_request_without_blocking() {
+        // Context holds no lock, so a pipe hangs only its own reader --
+        // the reader an agent is told to run for the prior messages. On
+        // a thread, so a regression fails instead of hanging the suite.
+        for plant in ["bridge", "request"] {
+            let (state, key) = context_state();
+            if plant == "bridge" {
+                make_fifo(&state.join("bridge.json"));
+            } else {
+                make_fifo(&saved_request(&state, &key));
+            }
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let reader_key = key[..12].to_owned();
+            std::thread::spawn(move || {
+                let _ = sender.send(read_context(&state, &reader_key, 10, None));
+            });
+            let error = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a FIFO state file must not block context")
+                .expect_err("refusal");
+            assert!(
+                error.contains("not a private owner-only regular file"),
+                "{plant}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_refuses_state_past_the_writers_caps() {
+        let (state, key) = context_state();
+        write_private(
+            &state.join("bridge.json"),
+            vec![b'x'; MAX_BRIDGE_RECORD_BYTES + 1],
+        );
+        let error = context_error(&state, &key);
+        assert!(error.contains("exceeds 1048576 bytes"), "{error}");
+
+        let (state, key) = context_state();
+        write_private(
+            &saved_request(&state, &key),
+            vec![b'x'; MAX_REQUEST_RECORD_BYTES + 1],
+        );
+        let error = context_error(&state, &key);
+        assert!(error.contains("exceeds 524288 bytes"), "{error}");
+    }
+
+    #[test]
+    fn context_refuses_symlinked_public_and_hard_linked_state() {
+        // The bridge selects the adapter that is then run, so a link to a
+        // valid bridge is not a display problem.
+        let (state, key) = context_state();
+        write_private(&state.join("elsewhere.json"), r#"{"config": {}}"#);
+        std::fs::remove_file(state.join("bridge.json")).expect("remove bridge");
+        std::os::unix::fs::symlink(state.join("elsewhere.json"), state.join("bridge.json"))
+            .expect("symlink");
+        let error = context_error(&state, &key);
+        assert!(error.contains("cannot read"), "{error}");
+        write_private(&state.join("bridge.json"), r#"{"config": {}}"#);
+
+        let request = saved_request(&state, &key);
+        std::fs::set_permissions(&request, std::fs::Permissions::from_mode(0o644))
+            .expect("public mode");
+        let error = context_error(&state, &key);
+        assert!(
+            error.contains("not a private owner-only regular file"),
+            "{error}"
+        );
+        std::fs::set_permissions(&request, std::fs::Permissions::from_mode(0o600))
+            .expect("private mode");
+        std::fs::hard_link(&request, state.join("linked.json")).expect("hard link");
+        let error = context_error(&state, &key);
+        assert!(
+            error.contains("not a private owner-only regular file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn context_refuses_duplicate_keys_and_non_objects() {
+        let (state, key) = context_state();
+        // Each last copy would have won and read cleanly.
+        write_private(
+            &state.join("bridge.json"),
+            r#"{"config": "x", "config": {}}"#,
+        );
+        let error = context_error(&state, &key);
+        assert!(error.contains("duplicate JSON object key"), "{error}");
+        write_private(&state.join("bridge.json"), r#"{"config": {}}"#);
+        write_private(
+            &saved_request(&state, &key),
+            format!(
+                r#"{{"key": "{key}", "message": "x", "message": {}}}"#,
+                context_fixture()
+            ),
+        );
+        let error = context_error(&state, &key);
+        assert!(error.contains("duplicate JSON object key"), "{error}");
+        write_private(&saved_request(&state, &key), saved_request_document(&key));
+
+        write_private(&state.join("bridge.json"), "[]");
+        let error = context_error(&state, &key);
+        assert!(error.contains("is not a JSON object"), "{error}");
+        write_private(&state.join("bridge.json"), r#"{"config": {}}"#);
+        write_private(&saved_request(&state, &key), "[]");
+        let error = context_error(&state, &key);
+        assert!(error.contains("is not a JSON object"), "{error}");
+        write_private(&saved_request(&state, &key), saved_request_document(&key));
+
+        // A present config that is not an object is corrupt state by its
+        // own name, not a missing adapter: the request names its space,
+        // so the old reader dressed this as a missing feature.
+        for config in [r#"{"config": "spaces/test"}"#, r#"{"config": []}"#] {
+            write_private(&state.join("bridge.json"), config);
+            assert_eq!(
+                context_error(&state, &key),
+                "saved config must be an object"
+            );
+        }
+    }
+
+    #[test]
+    fn instant_is_a_real_calendar_date_with_context_offset_ranges() {
+        // Probed against the other edition's `_instant`. The `+00:60`
+        // refusal is the one that proves history's folded offset total
+        // was not copied: context checks the fields.
+        for (value, seconds, nanos) in [
+            ("2000-02-29T00:00:00Z", 951_782_400, 0),
+            ("2000-02-29T00:00:00.123456789Z", 951_782_400, 123_456_789),
+            ("0001-01-01T00:00:00Z", -62_135_596_800, 0),
+            ("9999-12-31T23:59:59Z", 253_402_300_799, 0),
+            ("2026-01-01T23:59:59+23:59", 1_767_225_659, 0),
+            ("2024-02-29T12:00:00-05:30", 1_709_227_800, 0),
+        ] {
+            assert_eq!(instant(value).expect(value), (seconds, nanos), "{value}");
+        }
+        for value in [
+            "2026-02-31T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-01-01T00:00:60Z",
+            "0000-01-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+        ] {
+            let error = instant(value).expect_err(value);
+            assert!(error.contains("RFC3339"), "{value}: {error}");
+        }
+        for value in [
+            "2026-01-01T00:00:00+00:60",
+            "2026-01-01T00:00:00+23:60",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00++1:00",
+            "2026-01-01T00:00:00+01:+5",
+            "2026-01-01T00:00:00+01:-0",
+        ] {
+            assert_eq!(
+                instant(value).expect_err(value),
+                "context timestamp has an invalid timezone offset",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_refuses_a_saved_source_dated_31_february() {
+        // Through the reader, not only the function: the cutoff is judged
+        // before the transport is called, so the absent socket is never
+        // reached and the corrupt source cannot shift the cutoff.
+        let (state, key) = context_state();
+        write_private(
+            &state.join("bridge.json"),
+            r#"{"config": {"transport_socket": "/fixture/absent.sock"}}"#,
+        );
+        let mut message = context_fixture();
+        message["created_at"] = serde_json::json!("2026-02-31T00:00:00Z");
+        write_private(
+            &saved_request(&state, &key),
+            serde_json::json!({"key": key, "message": message}).to_string(),
+        );
+        let error = context_error(&state, &key);
+        assert!(error.contains("RFC3339"), "{error}");
     }
 
     #[test]
