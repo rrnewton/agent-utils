@@ -24,3 +24,5 @@ An inventory document: each scan's call site, purpose, cost, and its scoped repl
 # Notes
 
 Filed by the coordinator from owner directions relayed by a consumer's lead; the owning lane refines this file as it works.
+
+[spacecraft-preview] Audit only: a two-spelling enumeration found 67 sites but missed at least 22 in scope (os.listdir/scandir/glob, variable and fd-anchored roots, ps; Python twins, dagrun teardown, wrkslots fuse/eden/supervise) plus cross/ and vibe-talk scripts, and templated replacements by directory were wrong per site. No inventory landed. Proper work: committed generator/check over all spellings, function anchors, purpose/cost/replacement per site or shared helper, per-tool issues or stated keeps.
