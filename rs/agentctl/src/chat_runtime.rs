@@ -5687,7 +5687,12 @@ pub fn decode_send_response(
     submission: &ReplySubmission<'_>,
 ) -> std::result::Result<String, OutboundFailure> {
     validate_outbound_send(submission)?;
-    decode_bound_send_response(payload, submission.channel_id, submission.request_id)
+    decode_bound_send_response(
+        payload,
+        submission.channel_id,
+        Some(submission.thread_id),
+        submission.request_id,
+    )
 }
 
 /// Decode and bind one strict v1 root-message response to its exact requested channel.
@@ -5696,25 +5701,40 @@ pub fn decode_root_message_response(
     submission: &RootMessageSubmission<'_>,
 ) -> std::result::Result<String, OutboundFailure> {
     validate_root_message_submission(submission)?;
-    decode_bound_send_response(payload, submission.channel_id, submission.request_id)
+    decode_bound_send_response(payload, submission.channel_id, None, submission.request_id)
+}
+
+/// The receipt prefix of a provider whose native threads are channels of their own
+/// (Discord): a threaded send posts inside the thread, so its message is named under the
+/// thread's own id, `<root>/messages/<id>`, where `thread_id` is `<channel>/threads/<root>`.
+/// Only the exact thread the request named qualifies, so the receipt stays bound to it.
+fn thread_scoped_receipt_prefix(channel_id: &str, thread_id: Option<&str>) -> Option<String> {
+    let root = thread_id?
+        .strip_prefix(channel_id)?
+        .strip_prefix("/threads/")?;
+    (!root.is_empty() && !root.contains('/')).then(|| format!("{root}/messages/"))
 }
 
 fn decode_bound_send_response(
     payload: &[u8],
     channel_id: &str,
+    thread_id: Option<&str>,
     request_id: &str,
 ) -> std::result::Result<String, OutboundFailure> {
     match decode_wire_response(payload, request_id, "send")? {
         WireReceipt::Send(receipt) => {
-            let prefix = format!("{channel_id}/messages/");
+            let channel_prefix = format!("{channel_id}/messages/");
+            let thread_prefix = thread_scoped_receipt_prefix(channel_id, thread_id);
+            let within = |prefix: &str| {
+                receipt.message_id.starts_with(prefix) && receipt.message_id.len() > prefix.len()
+            };
             if validate_single_line(
                 &receipt.message_id,
                 "provider send message id",
                 chat_subscription::MAX_RESOURCE_ID_BYTES,
             )
             .is_err()
-                || !receipt.message_id.starts_with(&prefix)
-                || receipt.message_id.len() <= prefix.len()
+                || !(within(&channel_prefix) || thread_prefix.as_deref().is_some_and(within))
             {
                 return Err(OutboundFailure::protocol(
                     "send receipt names an invalid message or one outside the requested channel",
@@ -53890,6 +53910,29 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                 .outcome,
             OutboundOutcome::Unknown
         );
+        // A provider whose native threads are channels (Discord) names a threaded reply
+        // under the thread's own id; only the exact requested thread qualifies.
+        let discord = ReplySubmission {
+            channel_id: "1538907155300745327",
+            thread_id: "1538907155300745327/threads/1581805555037638708",
+            body: "hello",
+            request_id: "123e4567-e89b-42d3-a456-426614174000",
+            metadata: None,
+        };
+        let in_thread = br#"{"version":1,"id":"123e4567-e89b-42d3-a456-426614174000","action":"send","ok":true,"receipt":{"message_id":"1581805555037638708/messages/1581807588520099933"}}"#;
+        assert_eq!(
+            decode_send_response(in_thread, &discord).expect("thread-scoped receipt"),
+            "1581805555037638708/messages/1581807588520099933"
+        );
+        let other_thread = br#"{"version":1,"id":"123e4567-e89b-42d3-a456-426614174000","action":"send","ok":true,"receipt":{"message_id":"1581801478996238361/messages/1581807588520099933"}}"#;
+        assert_eq!(
+            decode_send_response(other_thread, &discord)
+                .expect_err("another thread is outside the request's authority")
+                .outcome,
+            OutboundOutcome::Unknown
+        );
+        let empty_in_thread = br#"{"version":1,"id":"123e4567-e89b-42d3-a456-426614174000","action":"send","ok":true,"receipt":{"message_id":"1581805555037638708/messages/"}}"#;
+        assert!(decode_send_response(empty_in_thread, &discord).is_err());
 
         let root = RootMessageSubmission {
             channel_id: "spaces/example",
