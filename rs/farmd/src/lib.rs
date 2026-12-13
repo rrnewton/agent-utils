@@ -27,6 +27,8 @@ pub mod executor;
 pub mod governor;
 /// Host object-store trait and process plugin; credentials stay on the host.
 pub mod host_store;
+/// Kubelet-style image GC over a proved, quota-bounded cache filesystem.
+pub mod image_gc;
 /// Canonical hash-addressed job, profile, and result manifests.
 pub mod manifest;
 /// Untrusted uploads: one quota-bounded capability per attempt, quarantined.
