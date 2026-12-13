@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.13] - 2026-12-13
+
+### Fixed
+
+- A declared progress file is judged whole, however large it grows
+  (#3027 progress-metric). `watch-agents` streams the length it opened,
+  in bounded memory, to a fingerprint of the whole file or of its
+  matching lines, so an appended status file past the megabyte the
+  reader used to take from its head moves on its count again, heartbeats
+  still do not count, and one byte no encoding claims no longer blinds
+  it. A pipe or directory where the metric or its declaration belongs is
+  refused instead of holding the pass, a declaration is one bounded
+  private regular file judged on load by the rules that wrote it, and a
+  metric command's output past 64 KiB is refused with the limit named
+  instead of being truncated or left to a `SIGPIPE`. A file reading's
+  value is a fingerprint with its newest relevant line, so a file
+  metric's clock restarts once on the first pass after this change.
+
 ## [0.3.12] - 2026-12-13
 
 ### Fixed
