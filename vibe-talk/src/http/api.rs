@@ -4293,7 +4293,7 @@ pub async fn glossary_candidate_term(
         .unwrap_or_default();
     let parsed: Option<serde_json::Value> = raw
         .find('{')
-        .and_then(|a| raw.rfind('}').map(|b| (a, b)))
+        .zip(raw.rfind('}'))
         .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
     let term = parsed
         .as_ref()
@@ -4391,7 +4391,7 @@ pub async fn glossary_extract(
         .unwrap_or_default();
     let parsed: Option<serde_json::Value> = raw
         .find('{')
-        .and_then(|a| raw.rfind('}').map(|b| (a, b)))
+        .zip(raw.rfind('}'))
         .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
     let definition = parsed
         .as_ref()
