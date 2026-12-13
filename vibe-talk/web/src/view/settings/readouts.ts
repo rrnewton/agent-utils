@@ -19,11 +19,21 @@ export interface SettingsReadoutsDependencies {
 
 export interface SettingsReadouts {
   serverHost(): void;
-  serverVersion(version: unknown): void;
+  serverVersion(version: unknown, about?: unknown): void;
   pageBuild(): void;
   agentLink(): void;
   speechPrep(enabled: unknown): void;
   slackOpenChanged(): void;
+}
+
+export const ABOUT_UPTIME_TICK_MS = 30000;
+/** `#3212`: 45s, 12m, 3h 12m, 6d 3h. */
+export function formatUptime(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  if (whole < 60) return `${whole}s`;
+  if (whole < 3600) return `${Math.floor(whole / 60)}m`;
+  if (whole < 86400) return `${Math.floor(whole / 3600)}h ${Math.floor((whole % 3600) / 60)}m`;
+  return `${Math.floor(whole / 86400)}d ${Math.floor((whole % 86400) / 3600)}h`;
 }
 
 /** Made where the header first draws; later feature values are read only by their own readouts. */
@@ -145,12 +155,29 @@ export function mountSettingsReadouts(deps: SettingsReadoutsDependencies): Setti
    * as renderSpeechPrepState). The whole text is the tooltip, so an ellipsized long version
    * stays reachable (R6).
    */
-  function renderServerVersion(version: unknown): void {
+  let aboutTimer: ReturnType<typeof setTimeout> | null = null;
+  function renderServerVersion(version: unknown, about?: unknown): void {
     const said = typeof version === "string" ? version.trim() : "";
     const text = said === "" ? "" : `vibe-talk ${said}`;
     const line = deps.lookup("settings-server-version");
     setTextIfChanged(line, text);
     if (line.title !== text) line.title = text;
+    // `#3212`: commit, date, and uptime ticking from what the server said.
+    const facts = (typeof about === "object" && about !== null ? about : {}) as
+      { build_sha?: unknown; build_date?: unknown; uptime_seconds?: unknown };
+    const sha = typeof facts.build_sha === "string" ? facts.build_sha.trim() : "";
+    const date = typeof facts.build_date === "string" ? facts.build_date.trim() : "";
+    const up = typeof facts.uptime_seconds === "number" && facts.uptime_seconds >= 0
+      ? facts.uptime_seconds : null;
+    const answeredAt = Date.now();
+    const draw = (): void => {
+      const parts = [sha, date && `built ${date}`,
+        up === null ? "" : `up ${formatUptime(up + (Date.now() - answeredAt) / 1000)}`].filter(Boolean);
+      setTextIfChanged(deps.lookup("settings-server-about"), parts.join(" · "));
+    };
+    if (aboutTimer !== null) clearTimeout(aboutTimer);
+    const tick = (): void => { draw(); aboutTimer = setTimeout(tick, ABOUT_UPTIME_TICK_MS); };
+    if (up === null) draw(); else tick();
   }
 
   return { serverHost: renderServerHost, serverVersion: renderServerVersion, pageBuild: renderPageBuild,

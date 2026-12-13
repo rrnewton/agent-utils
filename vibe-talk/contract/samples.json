@@ -525,6 +525,8 @@
       "app_name": "vibe-talk at work",
       "boot_id": "0123456789abcdef0123456789abcdef",
       "broadcast_supported": true,
+      "build_date": "2026-12-13",
+      "build_sha": "0123456789",
       "channel_discovery_supported": true,
       "channel_registration_supported": true,
       "channels": [
@@ -671,6 +673,7 @@
       "transcript_records_supported": true,
       "upstream_clear_supported": true,
       "upstream_read_mark_supported": true,
+      "uptime_seconds": 3661,
       "version": "0.0.0",
       "voice_post_prefix": {
         "changeable": true,
@@ -696,6 +699,8 @@
       }
     },
     {
+      "build_date": "2026-12-13",
+      "build_sha": "0123456789",
       "channel_discovery_supported": false,
       "channel_registration_supported": false,
       "channels": [
@@ -774,9 +779,12 @@
       "threading_supported": false,
       "token_scope": "read",
       "upstream_read_mark_supported": false,
+      "uptime_seconds": 3661,
       "version": "0.0.0"
     },
     {
+      "build_date": "2026-12-13",
+      "build_sha": "0123456789",
       "channel_discovery_supported": false,
       "channel_registration_supported": false,
       "channels": [
@@ -855,6 +863,7 @@
       "threading_supported": false,
       "token_scope": "read",
       "upstream_read_mark_supported": false,
+      "uptime_seconds": 3661,
       "version": "0.0.0"
     }
   ],

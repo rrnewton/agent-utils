@@ -2298,6 +2298,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     clientConfig: async () =>
       json(200, {
         version: "test",
+        build_sha: "0123456789", build_date: "2026-12-13", uptime_seconds: 3661,
         // `#343 pwa-app-name`. Absent unless a test names the app, as an older server sends none.
         app_name: page.appName,
         chat_provider_name: page.chatProviderName,
@@ -6543,6 +6544,9 @@ const TUNING_BANDS = {
     "the backstop for an `older` event a reconnect lost: a pending step back asked again although the " +
     "stream is open. Under ten seconds it races the event it backs up; past two minutes a lost event " +
     "leaves the reader on Fetching for longer than any walk takes"],
+  ABOUT_UPTIME_TICK_MS: [5000, 120000,
+    "how often Settings redraws the server uptime. Under five seconds a minute-granular line is " +
+    "redrawn for nothing; past two minutes it lags its own minute"],
   OLDER_EMPTY_RECHECK_MS: [2000, 20000,
     "how long an unmarked empty step back (vt-older-empty-no-pending) waits before the page asks " +
     "again. Under two seconds the retry restarts the server's walk before it brings rows (measured " +

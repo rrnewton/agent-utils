@@ -102,6 +102,15 @@ pub struct ClientConfigResponse {
     pub read_aloud: crate::speech::Description,
     /// Server version, so a stale cached page is visible.
     pub version: &'static str,
+    /// `#3212`: short commit sha this binary was built from, absent when the build could not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_sha: Option<&'static str>,
+    /// That commit's date, ISO day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_date: Option<&'static str>,
+    /// Seconds this server instance had been up when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_seconds: Option<u64>,
     /// Whether a new call will be handed the earlier transcript: the operator allowed it AND the
     /// voice backend can carry it — the hosted backend always can, and a `vibe-talk-v1` bridge only
     /// once it has said it accepts the `replay` frame (`#331 resume-on-websocket`; see

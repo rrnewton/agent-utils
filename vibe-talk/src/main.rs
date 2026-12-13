@@ -410,6 +410,7 @@ fn log_in_colour(stream: &impl std::io::IsTerminal) -> bool {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    vibe_talk::build_info::note_start();
     let mut argv = std::env::args().skip(1);
     match argv.next().as_deref() {
         Some("doctor") => return doctor(argv),

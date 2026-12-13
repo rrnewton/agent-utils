@@ -10,11 +10,47 @@ How versions move (semver while below 1.0):
   the sync model, a default, or a removed setting. A removed setting is a
   MINOR bump, and its entry says what to do instead.
 - **PATCH** for fixes.
+- **MAJOR** (from 1.0) for a breaking contract or configuration change;
+  below 1.0 that is a MINOR, saying what to do instead.
 - The bump rides in the change that earns it, or in a bump commit landed right
   after a batch. A feature is not done until the version says it exists, so
   "make sure it is at least X.Y.Z" is a statement about features.
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
+
+## 0.4.0 — 2026-12-13
+
+What you get: five days of features since 0.3.0, caught up in one minor
+(#3212). From here the rule above is kept per land: a user-visible change
+bumps the version and adds its entry here in the same commit; a focused
+check that a vibe-talk land touched this file belongs in the land tool,
+proposed to the repository policy, not invented in one tool's tests.
+
+**Settings and lists.** Appearance is a top-level Settings section, its
+Preview a sidebar that reflows the columns instead of overlaying them;
+channel lists are alphabetical in the selector and Cmd-K; Settings shows
+the version, commit, build date and server uptime (#3208, #3212). The
+trouble banner is one dismissible line, glossary terms can be
+case-sensitive or hidden, and paste links are marked for the reader.
+
+**Reading and search.** Documents and Discuss answer from the server's
+copy at once with fetches behind; older threads pend honestly and an
+empty older step retries by itself; Links keeps whole messages with a
+kind menu; mentionable people come from the cache; the channel directory
+answers kept or pending. Search typing and archive/fold place-keeping
+are several times faster on long lists (#1976).
+
+**Voice.** Dropped calls reconnect and say what was restored; tool
+results are journalled and restored in the recap; read-aloud lights the
+sentence by the speech alone; huge messages start at the top; the reader
+reply indicator is a mic toggle.
+
+**Summaries and providers.** Summaries can run through an isolated Muse
+harness process; credential fingerprints keep dated answers honest
+across restarts; shared files fetch once per key; MCP read tools are
+capped at 32 KiB.
+
+Upgrading: replace the binary and restart; no configuration change.
 
 ## 0.3.0 — 2026-12-08
 

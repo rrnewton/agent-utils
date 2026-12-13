@@ -266,6 +266,9 @@ fn client_config(
             chain: Vec::new(),
         },
         version: "0.0.0",
+        build_sha: Some("0123456789"),
+        build_date: Some("2026-12-13"),
+        uptime_seconds: Some(3661),
         replay_enabled: full,
         // `#270 voice-transcript-markers`. The plain sample is a websocket deployment with replay
         // turned on whose bridge has not said it takes a recap (`#331 resume-on-websocket`).

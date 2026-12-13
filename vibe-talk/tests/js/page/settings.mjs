@@ -96,6 +96,8 @@ test("`#2856 visible-vibe-talk-versions`: the Server line names the version the 
   // The fixture's client-config reports version "test" (fixture.mjs).
   assert.equal(page.el("settings-server-version").text(), "vibe-talk test");
   assert.equal(page.el("settings-server-version").title, "vibe-talk test");
+  assert.equal(page.el("settings-server-about").text(), "0123456789 · built 2026-12-13 · up 1h 1m",
+    "#3212: commit, date and uptime");
 });
 
 /**

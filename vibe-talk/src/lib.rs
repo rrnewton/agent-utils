@@ -51,6 +51,7 @@ pub mod agent_backend;
 pub mod auth;
 pub mod backfill;
 pub mod bridge_dial;
+pub mod build_info;
 pub mod cache;
 pub mod cache_first;
 pub mod catchup;

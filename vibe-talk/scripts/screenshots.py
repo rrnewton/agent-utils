@@ -11752,6 +11752,9 @@ SCENES: tuple[Scene, ...] = (
         profiles=SETTINGS_PROFILES,
         expect=(
             ("the settings screen is up", "window.__visible('screen-settings')"),
+            ("#3212: version, commit, build date and uptime",
+             "/^vibe-talk \\d+\\.\\d+\\.\\d+$/.test(document.getElementById('settings-server-version').textContent) "
+             "&& /built \\d{4}-\\d{2}-\\d{2} · up /.test(document.getElementById('settings-server-about').textContent)"),
             (
                 # THE claim: collapsed by default, every section, its title a button that says so.
                 "every section but Server is folded to its title, and says so",

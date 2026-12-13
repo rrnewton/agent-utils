@@ -51,6 +51,25 @@ fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by cargo"));
     println!("cargo::rerun-if-changed=build.rs");
+    // `#3212`: commit sha and date, from the packager's env in an archive or
+    // git in a checkout; absent rather than invented.
+    for name in ["VIBE_TALK_GIT_SHA", "VIBE_TALK_GIT_DATE"] {
+        println!("cargo::rerun-if-env-changed={name}");
+    }
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").current_dir(&manifest).args(args).output().ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(sha) = std::env::var("VIBE_TALK_GIT_SHA").ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| git(&["rev-parse", "--short=10", "HEAD"])) {
+        println!("cargo::rustc-env=VIBE_TALK_BUILD_SHA={}", sha.trim());
+    }
+    if let Some(date) = std::env::var("VIBE_TALK_GIT_DATE").ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| git(&["show", "-s", "--format=%cs", "HEAD"])) {
+        println!("cargo::rustc-env=VIBE_TALK_BUILD_DATE={}", date.trim());
+    }
 
     // The grammars arrive LINKED: a reference from one context to another is already an index
     // into this list, so a grammar cannot simply be left out without every index after it

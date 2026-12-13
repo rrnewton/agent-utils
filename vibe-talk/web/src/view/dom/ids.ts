@@ -726,6 +726,7 @@ export interface ElementById {
   "settings-screen": HTMLElement;
   "settings-screen-title": HTMLHeadingElement;
   "settings-server": HTMLElement;
+  "settings-server-about": HTMLSpanElement;
   "settings-server-host": HTMLParagraphElement;
   "settings-server-title": HTMLHeadingElement;
   "settings-server-url": HTMLElement;

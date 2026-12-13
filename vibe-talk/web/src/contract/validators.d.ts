@@ -812,6 +812,14 @@ export interface ClientConfigResponse {
    */
   broadcast_supported?: boolean;
   /**
+   * That commit's date, ISO day.
+   */
+  build_date?: string | null;
+  /**
+   * `#3212`: short commit sha this binary was built from, absent when the build could not know.
+   */
+  build_sha?: string | null;
+  /**
    * Whether the selected provider can list its channels for browsing. `#19 channel-browser`.
    */
   channel_discovery_supported: boolean;
@@ -1118,6 +1126,10 @@ export interface ClientConfigResponse {
    * Whether the selected provider exposes a write-through read cursor.
    */
   upstream_read_mark_supported: boolean;
+  /**
+   * Seconds this server instance had been up when it answered.
+   */
+  uptime_seconds?: number | null;
   /**
    * Server version, so a stale cached page is visible.
    */

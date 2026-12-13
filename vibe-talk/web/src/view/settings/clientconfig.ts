@@ -102,7 +102,7 @@ export interface ClientConfigDependencies {
   noteSelfAuthor(id: unknown): void;
   voiceProvider: { learn(voice: unknown): void; current(): { name: string } };
   voiceCall(): { session: { providerName: string }; speechHold: unknown };
-  settingsReadouts: { agentLink(): void; speechPrep(enabled: unknown): void; serverVersion(version: unknown): void };
+  settingsReadouts: { agentLink(): void; speechPrep(enabled: unknown): void; serverVersion(version: unknown, about?: unknown): void };
   channelSettings: {
     renderHiddenChannels(): void; fillServiceSelect(): void;
     renderAddChannelForm(): void; renderChannelBox(): void;
@@ -346,7 +346,7 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     deps.renderResumeState();
     deps.settingsReadouts.speechPrep(config.speech_prep_enabled);
     // `#2856 visible-vibe-talk-versions`. The Server line's version, from the same answer.
-    deps.settingsReadouts.serverVersion(config.version);
+    deps.settingsReadouts.serverVersion(config.version, config);
     deps.noiseSettings.apply(config.noise_rules);
     // `#264 voice-send-approval`. After `tokenScope`, which decides whether the box may be changed.
     deps.agentSettings.applySendSetting(config.voice_settings);
