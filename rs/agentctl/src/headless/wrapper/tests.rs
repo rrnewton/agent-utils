@@ -4216,13 +4216,16 @@ impl Fixture {
         let launcher = self.root.join("launcher.sh");
         // Like the host's platform launcher: an export the harness must
         // inherit, then a brief sleep, then exec the real harness.
+        // #2792 test-fake-exe-etxtbsy: a written script is read by its
+        // interpreter, never executed, so a concurrent fork holding it
+        // open cannot make it busy.
         let script = format!(
-            "#!/bin/sh\nexport MCP_TIMEOUT=60000\nsleep 0.3\nexec {} \"$@\"\n",
+            "export MCP_TIMEOUT=60000\nsleep 0.3\nexec {} \"$@\"\n",
             self.config.command.join(" ")
         );
         fs::write(&launcher, script).unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-        self.config.command = vec![launcher.display().to_string()];
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o600)).unwrap();
+        self.config.command = vec!["/bin/sh".to_owned(), launcher.display().to_string()];
     }
 
     fn start_pinned(&self, hooks: &Arc<PinHooks>) -> thread::JoinHandle<Result<i32>> {

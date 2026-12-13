@@ -9,7 +9,7 @@ labels:
 - wrkslots
 - wrkviz
 created_at: 2026-12-04T14:37:00-05:00
-updated_at: 2026-12-05T00:19:00-05:00
+updated_at: 2026-12-13T13:15:51.000000000+00:00
 ---
 
 # Description
@@ -260,3 +260,17 @@ Evidence, one small run with each test in its own user scope, load1 167 to 197:
 The first full gate on c510f825e (run 1796441675508259190-4e38eac7, 67 steps) failed one step: `python-lifecycle.host.shard-1`, 1 failed, 98 passed. The failure was `test_bounded_lsof_reports_installed_binary_file_and_alias_matches`, "privileged read-only census exceeded 21.9997s", at step load1 146 to 190. It is counted as FLAKY. The test is Python wrkslots running lsof under a real 22 s budget, and change 2 touches only Rust test code. Tracked as #2806.
 
 A one-step rerun of that step on c510f825e was planned, but it was not run. The same test failed the same way on an unrelated head, b0d212762 (#2804, which touches no wrkslots file): in its gate 1796444554703032682-091eccd2 and alone in its rerun 1796447066474548401-421dc0f5. The liaison waived the step for both heads instead (STEP-WAIVER c510f825 and b0d21276, `python-lifecycle.host.shard-1`). Change 2 landed as 6958340b3 (three commits, ec66a51d9 to 6958340b3). The test file and this issue file are byte-identical to the gated c510f825e. The case is being quarantined under #1267. This section records the first result as it was; no later green replaces it.
+
+## Change 3: the agentctl argument-list rows (2026-12-13)
+
+[spacecraft-preview] The three survey rows where the test controls an executable plus arguments or a whole argument list now name `/bin/sh` first, so no test executes a file it just wrote. Each written script loses its shebang and its executable bit (mode 0600), so a bare path would fail at once with a permission error and every success test is a direct proof that the interpreter read it. No product code changed, and no new holder test was added, because change 1 already pins the kernel race with a held writer.
+
+- `rs/agentctl/src/chat_event_sink.rs`: one test helper returns the fake `curl` settings as `json!({"executable": "/bin/sh", "arguments": [script]})`, used by `configure` and by both sinks in the two-sink test. The `json!` form also stops a path being pasted raw into JSON. Standard input, exit status and standard output are the same, the curl words are still the script's ignored positional words, and the token stays on standard input.
+- `rs/agentctl/src/chat_runtime.rs`: one `shell_script_command` helper beside `copied_shell` serves all five `RelayChannelConfig` lists. The survey counted three sites, because the receipt relay test landed after it was taken; that test and the validation-only second list in the failure test are included, so four written relay scripts and five lists are covered. With `/bin/sh` first, `$@` is still the relay words, so the `--peer-sender` assertion still judges the product. The failure test no longer passes when the script never starts: it pins the one alarm detail as `relay command exit 3: boom`.
+- `rs/agentctl/src/headless/wrapper/tests.rs`: `use_exec_launcher` names `/bin/sh` and the launcher path. The export, the sleep and the `exec` line keep their substance, in the same process a shebang exec already ran, so both pin tests still judge the post-exec harness and not the launcher.
+
+The copied outbound helper in the receipt test needs no fix and is unchanged at mode 0700. It must be owned by this user, and product code copies its bytes into a sealed memfd and runs that image. So the written copy is read, never executed, and it has no ETXTBSY race; pointing it at `/bin/sh` would break the owner rule.
+
+This issue stays open. Still open are the about 31 one-path agentctl rows, which need a child-written file or a copied binary, the other components in the survey, and the product services-turnover note, which stays out of this issue's test scope.
+
+Evidence here is limited: a validation gate was running on this host, so no Cargo, clippy or `make validate` ran for this change and the focused Rust tests are unrun in this commit. They are `chat_event_sink::tests`, `relay_receipt_posts_carry_the_agentctl_tag`, `relay_posts_are_dispatched_never_typed_and_owner_posts_in_relay_channels_are_refused`, `relay_dispatch_is_at_most_once_per_message_id_and_receipts_are_not_refed`, `relay_failure_blocks_cursor_then_alarms_and_strangers_dispatch`, and the two `an_execing_launcher` tests. Rustfmt on the three edited Rust files, client-names, confidential-names, issue-parse, issue-numbers and the diff check were clean. A static and shell probe found no 0755 test script in `chat_runtime.rs` or the wrapper tests and no fake curl at 0700, counted five relay helper lists and four 0600 relay scripts, rendered both sink settings literals to valid JSON, and showed a 0600 script refused bare but read by `/bin/sh` with its positional words, its exit 3 and `boom`, and its export and `exec` chain intact. That probe is not the Rust tests.

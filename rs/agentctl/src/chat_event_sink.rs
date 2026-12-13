@@ -808,12 +808,18 @@ mod tests {
         let path = dir.join("fake-curl");
         let log = dir.join("curl.log");
         let script = format!(
-            "#!/bin/sh\nconfig=$(cat)\nrecord=$(printf '%s\\n' \"$config\" | sed -n 's/^data-binary = \"@\\(.*\\)\"$/\\1/p')\nprintf '%s\\n' \"$config\" >> '{log}'\ncat \"$record\" >> '{log}'\nprintf '\\n' >> '{log}'\nprintf '{status}'\n",
+            "config=$(cat)\nrecord=$(printf '%s\\n' \"$config\" | sed -n 's/^data-binary = \"@\\(.*\\)\"$/\\1/p')\nprintf '%s\\n' \"$config\" >> '{log}'\ncat \"$record\" >> '{log}'\nprintf '\\n' >> '{log}'\nprintf '{status}'\n",
             log = log.display()
         );
         fs::write(&path, script).expect("the fake");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("executable");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
         path
+    }
+
+    /// #2792 test-fake-exe-etxtbsy: a written script is read by its interpreter,
+    /// never executed, so a concurrent fork holding it open cannot make it busy.
+    fn fake_curl_config(script: &Path) -> String {
+        json!({"executable": "/bin/sh", "arguments": [script]}).to_string()
     }
 
     fn configure(dir: &Path, curl: &Path, extra: &str) {
@@ -824,8 +830,8 @@ mod tests {
                 r#"{{"version": 1, "sender": {{"id": "U0BRIDGE01", "name": "bridge"}},
                     "sinks": [{{"name": "reader", "url": "https://reader.example/api/v1/live/tail",
                     "token_file": "sink.token", "kinds": ["message.posted", "reaction.added"],
-                    "curl": {{"executable": "{}"}}{extra}}}]}}"#,
-                curl.display()
+                    "curl": {}{extra}}}]}}"#,
+                fake_curl_config(curl)
             ),
         );
     }
@@ -1019,11 +1025,11 @@ mod tests {
             &format!(
                 r#"{{"version": 1, "sinks": [
                     {{"name": "down", "url": "https://down.example/", "token_file": "sink.token",
-                      "kinds": ["message.posted"], "curl": {{"executable": "{}"}}}},
+                      "kinds": ["message.posted"], "curl": {}}},
                     {{"name": "up", "url": "https://up.example/", "token_file": "sink.token",
-                      "kinds": ["message.posted"], "curl": {{"executable": "{}"}}}}]}}"#,
-                down.display(),
-                up.display()
+                      "kinds": ["message.posted"], "curl": {}}}]}}"#,
+                fake_curl_config(&down),
+                fake_curl_config(&up)
             ),
         );
         let sink = EventSink::load(&dir, "coordinator").expect("configured");

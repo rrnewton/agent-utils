@@ -28864,6 +28864,12 @@ pub(crate) mod tests {
         destination
     }
 
+    /// #2792 test-fake-exe-etxtbsy: a written script is read by its interpreter,
+    /// never executed, so a concurrent fork holding it open cannot make it busy.
+    fn shell_script_command(script: &Path) -> Vec<String> {
+        vec!["/bin/sh".to_owned(), script.to_string_lossy().into_owned()]
+    }
+
     /// #809 chat-bridge-json-forward-compat: a bridge with every optional feature off writes the
     /// same `bridge.json` keys as the first version did, so an older agentctl reads it. A new
     /// setting must leave the file alone while it is off.
@@ -34409,7 +34415,7 @@ fi"#
         let relay_path = script_root.join("relay.sh");
         fs::write(
             &relay_path,
-            "#!/bin/sh\ncat > /dev/null\nprintf '{\"outcome\":\"accepted\",\"receipt_text\":\"Relay receipt: delivered to the peer team.\",\"receipt_posted\":false}\\n'\n",
+            "cat > /dev/null\nprintf '{\"outcome\":\"accepted\",\"receipt_text\":\"Relay receipt: delivered to the peer team.\",\"receipt_posted\":false}\\n'\n",
         )
         .expect("relay script");
         let helper = script_root.join("helper");
@@ -34426,7 +34432,7 @@ fi"#
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&relay_path, fs::Permissions::from_mode(0o755))
+            fs::set_permissions(&relay_path, fs::Permissions::from_mode(0o600))
                 .expect("relay permissions");
             fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))
                 .expect("helper permissions");
@@ -34437,7 +34443,7 @@ fi"#
             unknown: Default::default(),
             channel: "relay/channel".to_owned(),
             peer_senders: BTreeMap::from([("bots/peer".to_owned(), "sim@host-b".to_owned())]),
-            command: vec![relay_path.to_string_lossy().into_owned()],
+            command: shell_script_command(&relay_path),
         }];
         configuration.outbound_command = Some(OutboundCommandConfiguration {
             unknown: Default::default(),
@@ -35652,7 +35658,7 @@ fi"#
         fs::create_dir_all(&script_root).expect("script root");
         let record = script_root.join("record.txt");
         let script = format!(
-            "#!/bin/sh\ncat > {}\nprintf '%s\\n' \"$@\" >> {}\nprintf '{{\"outcome\":\"accepted\"}}\\n'\n",
+            "cat > {}\nprintf '%s\\n' \"$@\" >> {}\nprintf '{{\"outcome\":\"accepted\"}}\\n'\n",
             record.display(),
             record.display()
         );
@@ -35661,7 +35667,7 @@ fi"#
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o600))
                 .expect("script permissions");
         }
         let mut configuration = config();
@@ -35670,7 +35676,7 @@ fi"#
             unknown: Default::default(),
             channel: "relay/channel".to_owned(),
             peer_senders: BTreeMap::from([("bots/peer".to_owned(), "sim@host-b".to_owned())]),
-            command: vec![script_path.to_string_lossy().into_owned()],
+            command: shell_script_command(&script_path),
         }];
         // A peer may never also hold owner authority.
         let mut bad = configuration.clone();
@@ -35756,7 +35762,7 @@ fi"#
         fs::create_dir_all(&script_root).expect("script root");
         let record = script_root.join("record.txt");
         let script = format!(
-            "#!/bin/sh\ncat >> {}\nprintf '{{\"outcome\":\"accepted\"}}\\n'\n",
+            "cat >> {}\nprintf '{{\"outcome\":\"accepted\"}}\\n'\n",
             record.display()
         );
         let script_path = script_root.join("relay.sh");
@@ -35764,7 +35770,7 @@ fi"#
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o600))
                 .expect("script permissions");
         }
         let mut configuration = config();
@@ -35773,7 +35779,7 @@ fi"#
             unknown: Default::default(),
             channel: "relay/channel".to_owned(),
             peer_senders: BTreeMap::from([("bots/peer".to_owned(), "sim@host-b".to_owned())]),
-            command: vec![script_path.to_string_lossy().into_owned()],
+            command: shell_script_command(&script_path),
         }];
         let root = temporary("relay-once-admission");
         let state = BridgeState::initialize(&root, configuration).expect("initialize state");
@@ -35857,11 +35863,11 @@ fi"#
         let script_root = temporary("relay-fail-command");
         fs::create_dir_all(&script_root).expect("script root");
         let script_path = script_root.join("fail.sh");
-        fs::write(&script_path, "#!/bin/sh\necho boom >&2\nexit 3\n").expect("script");
+        fs::write(&script_path, "echo boom >&2\nexit 3\n").expect("script");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o600))
                 .expect("script permissions");
         }
         let mut configuration = config();
@@ -35870,7 +35876,7 @@ fi"#
             unknown: Default::default(),
             channel: "relay/channel".to_owned(),
             peer_senders: BTreeMap::from([("bots/peer".to_owned(), "sim@host-b".to_owned())]),
-            command: vec![script_path.to_string_lossy().into_owned()],
+            command: shell_script_command(&script_path),
         }];
         // One sender mapped to two teams is a setup error (one bot per team).
         let mut shared = configuration.clone();
@@ -35878,7 +35884,7 @@ fi"#
             unknown: Default::default(),
             channel: "relay/other".to_owned(),
             peer_senders: BTreeMap::from([("bots/peer".to_owned(), "tools@host-b".to_owned())]),
-            command: vec![script_path.to_string_lossy().into_owned()],
+            command: shell_script_command(&script_path),
         });
         shared.channel_ids.push("relay/other".to_owned());
         assert!(shared.validate().is_err(), "shared bot refused");
@@ -35921,6 +35927,11 @@ fi"#
         assert!(root.join("relay-alarms.json").exists(), "durable alarm");
         let status = state.status().expect("status");
         assert_eq!(status["relay_alarms"].as_array().map(Vec::len), Some(1));
+        // The script ran and failed; a script that never started must not pass.
+        assert_eq!(
+            status["relay_alarms"][0]["detail"],
+            "relay command exit 3: boom"
+        );
         // Later failures keep refusing and never duplicate the alarm.
         assert!(state.admit_batch(&batch(1)).is_err());
         assert_eq!(state.cursor().expect("cursor"), None);
