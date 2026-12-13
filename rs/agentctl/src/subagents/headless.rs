@@ -923,9 +923,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     fn launch_wrapper_systemd(&self, agent_name: &str) -> Result<u32> {
         let executable = std::env::current_exe()
             .map_err(|error| fail(format!("locate this agentctl: {error}")))?;
-        let dest = systemd_user_dir()?;
         let options = crate::units::InstallOptions {
-            dest: dest.clone(),
+            dest: systemd_user_dir()?,
             agentctl: executable,
             herdr: PathBuf::from("herdr"),
             registry: self.registry.clone(),
@@ -945,11 +944,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 environment,
             },
         )?;
-        fs::create_dir_all(&dest)
-            .map_err(|error| fail(format!("create {}: {error}", dest.display())))?;
-        let path = dest.join(&file);
-        fs::write(&path, contents)
-            .map_err(|error| fail(format!("write {}: {error}", path.display())))?;
+        // The shared installer path, not a bare write (#2622
+        // agentctl-unit-names-collide-across-registries): a same-named
+        // unit that provably names another registry is refused here,
+        // before any reload or enable, however `force` is set above.
+        crate::units::write_files(&options, &[(file.clone(), contents)])?;
         let unit = file.display().to_string();
         run_systemctl(&["daemon-reload"])?;
         run_systemctl(&["enable", "--now", &unit])?;

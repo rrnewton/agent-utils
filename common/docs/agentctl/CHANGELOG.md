@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.3] - 2026-12-13
+
+### Fixed
+
+- A unit file that provably names another registry is no longer
+  overwritten (#2622 agentctl-unit-names-collide-across-registries, its
+  refusal slice): the shared unit writer refuses in its preflight —
+  `--force` and a dry run included, none of the set in that call
+  written, the unit and both registries named — and likewise refuses
+  a file that could not be read. Only the direct shape agentctl
+  renders is provable (one effective `ExecStart`, `--registry` as its
+  second word, an absolute value with no specifier or `$`); a
+  hand-wrapped or otherwise unproven unit keeps the ordinary conflict
+  rule. An automatic headless start writes through the same path
+  before any reload or enable instead of writing the file itself, so
+  a same-named start in a second registry is refused by name. The
+  unit names still carry no registry key, so two teams still cannot
+  both own one name; per-registry names and migration remain open.
+
 ## [0.3.2] - 2026-12-13
 
 ### Fixed

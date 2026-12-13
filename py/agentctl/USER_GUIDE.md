@@ -1614,8 +1614,21 @@ another host stays inert there. Enable the timers with
 `systemctl --user enable --now agentctl-scheduled-NAME.timer`. It refuses to replace a file that
 differs unless `--force`, supports `--dry-run`, and never enables, starts, or
 reloads anything; its output lists the `systemctl --user` commands to run after
-review. Keep `resume_agents_on_restore = false` in Herdr's configuration: Herdr
-knows each agent's kind and session, never its flags.
+review. `--force` never overrides a unit whose one direct `ExecStart` names
+another registry (the shape agentctl renders: `--registry` as the second word,
+an absolute value with no specifier or `$`), or a file that could not be read.
+The other-registry refusal names the unit and both registries; either refusal
+applies on a dry run too and writes none of that unit set (repeated
+`--bridge` names are installed one at a time). The
+headless, bridge, restore and watch unit names still carry no registry key
+(#2622 agentctl-unit-names-collide-across-registries), so two teams on one
+host still cannot both own one name, but the second is refused by name instead
+of taking the first team's rendered unit over — including an automatic
+headless start, which writes its unit through the same path before any reload
+or enable. A hand-wrapped, specifier, or otherwise unproven unit stays under
+the ordinary conflict rule, so `--force` remains the recovery tool for a
+corrupted unit of unproven ownership. Keep `resume_agents_on_restore = false`
+in Herdr's configuration: Herdr knows each agent's kind and session, never its flags.
 
 `agentctl restore-teams` restores every team on the host in one idempotent
 command, sequencing the per-registry restores above:

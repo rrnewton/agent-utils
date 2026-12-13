@@ -47,7 +47,8 @@ pub struct InstallOptions {
     pub bridge_unit: Option<String>,
     /// Report what would be written without writing.
     pub dry_run: bool,
-    /// Replace existing files that differ.
+    /// Replace existing files that differ, never a unit that provably
+    /// names another registry or a file that could not be read.
     pub force: bool,
 }
 
@@ -599,24 +600,114 @@ pub fn install_headless(
     }))
 }
 
+/// The registry a unit's contents provably name, or `None` when they do
+/// not prove one (#2622 agentctl-unit-names-collide-across-registries).
+///
+/// Only the direct shape every registry template here renders counts:
+/// one effective `ExecStart` whose second word is `--registry` (or
+/// `--registry=VALUE`), no second `--registry` word, and an absolute
+/// value once `%%` is undone, with no lone `%` specifier and no `$`.
+/// Argv is never scanned for `--registry` anywhere else, because in a
+/// scheduled command a later word can be an option value or positional
+/// text; a `sh -c` wrapper, a specifier path, several `ExecStart`
+/// lines, and a hand-written order are unproven, never guessed. An
+/// `@` prefix is unproven too: systemd passes the second word as
+/// argv[0], so it is no option at all.
+fn direct_registry(contents: &str) -> Option<PathBuf> {
+    let parsed = crate::services::unit::UnitText::parse(contents);
+    let commands = parsed.effective("Service", "ExecStart");
+    let [command] = commands.as_slice() else {
+        return None;
+    };
+    let command = crate::services::unit::ExecCommand::parse(command).ok()?;
+    if command.prefix.contains('@') {
+        return None;
+    }
+    let (value, rest) = match command.argv.get(1)?.as_str() {
+        "--registry" => (command.argv.get(2)?.as_str(), &command.argv[3..]),
+        token => (token.strip_prefix("--registry=")?, &command.argv[2..]),
+    };
+    if value.contains('$')
+        || rest
+            .iter()
+            .any(|token| token == "--registry" || token.starts_with("--registry="))
+    {
+        return None;
+    }
+    // `%%` is the only escape `unit_path` emits; a lone `%` is a
+    // specifier this guard does not resolve.
+    let mut path = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character == '%' && characters.next() != Some('%') {
+            return None;
+        }
+        path.push(character);
+    }
+    let path = PathBuf::from(path);
+    path.is_absolute().then_some(path)
+}
+
 /// Write `files` under `options.dest`, returning the paths written and those already current.
-fn write_files(
+///
+/// Every file is classified before any is written, so a refusal writes
+/// none of the set. A file that exists but could not be read is never
+/// replaced, and neither is a unit whose contents provably name a
+/// different registry than the new contents name (#2622
+/// agentctl-unit-names-collide-across-registries): `force` overrides
+/// neither, and a dry run refuses the same way, so it never promises a
+/// write the real run refuses. Contents are compared to contents, not
+/// to `options.registry`, so a scheduled command may legitimately
+/// name a registry and a file naming none (herdr-server,
+/// restore-teams, a drop-in, a timer) stays under the ordinary
+/// conflict rule — `force` remains the recovery tool for a corrupted
+/// unit of unproven ownership.
+pub(crate) fn write_files(
     options: &InstallOptions,
     files: &[(PathBuf, String)],
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     if !options.dest.is_absolute() {
-        return Err(fail("--dest must be an absolute directory"));
+        return Err(fail(format!(
+            "unit destination must be an absolute directory: {}",
+            options.dest.display()
+        )));
     }
     let mut written = Vec::new();
     let mut unchanged = Vec::new();
     let mut conflicts = Vec::new();
+    let mut refusals = Vec::new();
     for (relative, contents) in files {
         let path = options.dest.join(relative);
         match fs::read_to_string(&path) {
             Ok(existing) if existing == *contents => unchanged.push(path),
-            Ok(_) if !options.force => conflicts.push(path),
-            Ok(_) | Err(_) => written.push(path),
+            Ok(existing) => match (direct_registry(&existing), direct_registry(contents)) {
+                (Some(existing_registry), Some(new_registry))
+                    if crate::services::discover::registry_identity(&existing_registry)
+                        != crate::services::discover::registry_identity(&new_registry) =>
+                {
+                    refusals.push(format!(
+                        "{} names registry {}, not {}; --force does not override another \
+                             registry's unit: leave it in place, choose another agent or \
+                             bridge name where that applies, or remove that team's unit \
+                             deliberately",
+                        path.display(),
+                        existing_registry.display(),
+                        new_registry.display()
+                    ));
+                }
+                _ if options.force => written.push(path),
+                _ => conflicts.push(path),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => written.push(path),
+            Err(error) => refusals.push(format!(
+                "{} could not be read ({error}), so it will not be replaced, --force \
+                 included; inspect or remove it deliberately",
+                path.display()
+            )),
         }
+    }
+    if !refusals.is_empty() {
+        return Err(fail(refusals.join("; ")));
     }
     if !conflicts.is_empty() {
         return Err(fail(format!(
@@ -676,6 +767,13 @@ mod tests {
             bridge_unit: Some("chat-bridge.service".to_owned()),
             dry_run: false,
             force: false,
+        }
+    }
+
+    fn for_registry(dest: &Path, registry: &Path) -> InstallOptions {
+        InstallOptions {
+            registry: registry.to_owned(),
+            ..options(dest)
         }
     }
 
@@ -1153,6 +1251,203 @@ mod tests {
             .contains("enable agent-restore-teams.service"));
         let again = install_restore_teams(&options(&dest), &config).unwrap();
         assert_eq!(again["unchanged"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn another_registrys_rendered_headless_unit_is_refused() {
+        // #2622: the second team is refused by name, with or without
+        // force and on a dry run too, and the first team's unit keeps
+        // its bytes. The automatic headless start writes through this
+        // same path with force set.
+        let dest = scratch("other-registry-headless");
+        let first = dest.join("team-a/.agentctl");
+        let second = dest.join("team-b/.agentctl");
+        install_headless(
+            &for_registry(&dest, &first),
+            "coordinator",
+            &HeadlessUnit::default(),
+        )
+        .unwrap();
+        let path = dest.join("agentctl-headless-coordinator.service");
+        let before = fs::read(&path).unwrap();
+        for (force, dry_run) in [(true, false), (false, false), (true, true)] {
+            let mut chosen = for_registry(&dest, &second);
+            chosen.force = force;
+            chosen.dry_run = dry_run;
+            let error = install_headless(&chosen, "coordinator", &HeadlessUnit::default())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains(&first.display().to_string()), "{error}");
+            assert!(error.contains(&second.display().to_string()), "{error}");
+            assert!(
+                error.contains("--force does not override another registry's unit"),
+                "{error}"
+            );
+            assert!(!error.contains("rerun with --force"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn another_registrys_watch_unit_refuses_the_whole_set() {
+        // #2622: classification is all-or-nothing, so a refused watch
+        // unit leaves neither the server nor the restore unit behind.
+        let dest = scratch("other-registry-set");
+        let first = dest.join("team-a/.agentctl");
+        let second = dest.join("team-b/.agentctl");
+        let files = rendered(&for_registry(&dest, &first)).unwrap();
+        let watch = &files
+            .iter()
+            .find(|(name, _)| name.as_path() == Path::new("agent-watch.service"))
+            .unwrap()
+            .1;
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("agent-watch.service"), watch).unwrap();
+        let mut chosen = for_registry(&dest, &second);
+        chosen.force = true;
+        let error = install(&chosen).unwrap_err().to_string();
+        assert!(
+            error.contains(&dest.join("agent-watch.service").display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains(&first.display().to_string()), "{error}");
+        assert!(error.contains(&second.display().to_string()), "{error}");
+        assert!(!dest.join("herdr-server.service").exists());
+        assert!(!dest.join("agent-restore.service").exists());
+        assert!(!dest.join("chat-bridge.service.d").exists());
+        assert_eq!(
+            fs::read_to_string(dest.join("agent-watch.service")).unwrap(),
+            *watch
+        );
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn the_same_registry_still_conflicts_and_is_written_with_force() {
+        // #2622: a differing unit of the same registry keeps today's
+        // rule, a symlinked spelling of it is the same registry, and a
+        // `%` in the registry path survives the `%%` round trip.
+        let dest = scratch("same-registry");
+        let registry = dest.join("real/.agentctl");
+        fs::create_dir_all(&registry).unwrap();
+        install_headless(
+            &for_registry(&dest, &registry),
+            "coordinator",
+            &HeadlessUnit::default(),
+        )
+        .unwrap();
+        let mut changed = for_registry(&dest, &registry);
+        changed.agentctl = PathBuf::from("/opt/agentctl/bin/agentctl-next");
+        let error = install_headless(&changed, "coordinator", &HeadlessUnit::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("rerun with --force"), "{error}");
+        changed.force = true;
+        let report = install_headless(&changed, "coordinator", &HeadlessUnit::default()).unwrap();
+        assert_eq!(report["written"].as_array().unwrap().len(), 1);
+        changed.force = false;
+        let again = install_headless(&changed, "coordinator", &HeadlessUnit::default()).unwrap();
+        assert_eq!(again["unchanged"].as_array().unwrap().len(), 1);
+
+        std::os::unix::fs::symlink(dest.join("real"), dest.join("link")).unwrap();
+        let mut linked = for_registry(&dest, &dest.join("link/.agentctl"));
+        linked.agentctl = changed.agentctl.clone();
+        let error = install_headless(&linked, "coordinator", &HeadlessUnit::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("rerun with --force"), "{error}");
+        linked.force = true;
+        let report = install_headless(&linked, "coordinator", &HeadlessUnit::default()).unwrap();
+        assert_eq!(report["written"].as_array().unwrap().len(), 1);
+
+        let percent = dest.join("100%/.agentctl");
+        install_headless(
+            &for_registry(&dest, &percent),
+            "percent",
+            &HeadlessUnit::default(),
+        )
+        .unwrap();
+        let mut changed = for_registry(&dest, &percent);
+        changed.agentctl = PathBuf::from("/opt/agentctl/bin/agentctl-next");
+        changed.force = true;
+        let report = install_headless(&changed, "percent", &HeadlessUnit::default()).unwrap();
+        assert_eq!(report["written"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            direct_registry(
+                &fs::read_to_string(dest.join("agentctl-headless-percent.service")).unwrap()
+            ),
+            Some(percent)
+        );
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn direct_registry_reads_only_the_rendered_shape() {
+        // #2622: quoted words, a continuation, a reset before the real
+        // line, the `=` form, and a failure prefix are provable; a
+        // wrapper, a specifier, several commands, a later or second
+        // `--registry`, and a computed or relative value are not.
+        let registry = PathBuf::from("/home/owner/project/.agentctl");
+        for contents in [
+            "[Service]\nExecStart=/opt/agentctl --registry /home/owner/project/.agentctl watch\n",
+            "[Service]\nExecStart=\"/opt/agentctl\" \"--registry\" \
+             \"/home/owner/project/.agentctl\" watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry \\\n    \
+             /home/owner/project/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry /home/owner/other/.agentctl watch\n\
+             ExecStart=\n\
+             ExecStart=/opt/agentctl --registry /home/owner/project/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry=/home/owner/project/.agentctl watch\n",
+            "[Service]\nExecStart=-/opt/agentctl --registry /home/owner/project/.agentctl watch\n",
+        ] {
+            assert_eq!(
+                direct_registry(contents),
+                Some(registry.clone()),
+                "{contents}"
+            );
+        }
+        for contents in [
+            "[Service]\nExecStart=/bin/sh -c 'exec /opt/agentctl --registry \
+             /home/owner/project/.agentctl watch'\n",
+            "[Service]\nExecStart=/opt/agentctl --registry %h/project/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry /home/owner/project/.agentctl watch\n\
+             ExecStart=/opt/agentctl --registry /home/owner/project/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --herdr-bin /home/owner/bin/herdr \
+             --registry /home/owner/project/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry /home/owner/project/.agentctl \
+             --registry /home/owner/other/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry /home/$USER/project/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry .agentctl watch\n",
+            "[Service]\nExecStart=@/opt/agentctl --registry /home/owner/project/.agentctl watch\n",
+            "[Service]\nExecStart=/opt/agentctl --registry\n",
+            "[Service]\nExecStart=/opt/agentctl --registry= watch\n",
+            "[Timer]\nOnCalendar=daily\n",
+        ] {
+            assert_eq!(direct_registry(contents), None, "{contents}");
+        }
+    }
+
+    #[test]
+    fn a_unit_that_could_not_be_read_is_not_replaced() {
+        // #2622: a non-UTF-8 unit is refused, force included, and its
+        // bytes survive; it was "write it" before.
+        let dest = scratch("unreadable-unit");
+        fs::create_dir_all(&dest).unwrap();
+        let path = dest.join("agentctl-headless-coordinator.service");
+        let before = b"\xff\xfe not utf-8\n".to_vec();
+        fs::write(&path, &before).unwrap();
+        let mut chosen = options(&dest);
+        chosen.force = true;
+        let error = install_headless(&chosen, "coordinator", &HeadlessUnit::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(!error.contains("rerun with --force"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
         let _ = fs::remove_dir_all(&dest);
     }
 }
