@@ -592,6 +592,10 @@ for nothing in any host's route list: mirror routes are found in
 - `--private` messages are never mirrored (the route exposes the body).
 - A message the relay itself carried is not mirrored again, and replies
   are mirrored exactly like sends.
+- Only the walk whose direct accept hands the message over posts the
+  copy (#863 relay-mirror-rewalk). A re-walk the receiver already
+  knows, and a lost accept answer settled by receipt, post none, so
+  turning mirror on later copies nothing already delivered.
 - The attempt is recorded in the outbox before the post runs (attempts
   with verb `mirror`, classified `mirror-posted`, `mirror-skipped`, or
   `mirror-failed`) and as a `mirror` event in `team-log.jsonl` (never

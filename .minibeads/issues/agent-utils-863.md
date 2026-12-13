@@ -4,7 +4,7 @@ status: open
 priority: 1
 issue_type: bug
 created_at: 2026-11-05T03:32:33.361512037+00:00
-updated_at: 2026-11-05T03:32:33.361512037+00:00
+updated_at: 2026-12-13T10:28:10.000000000+00:00
 ---
 
 # Description
@@ -34,3 +34,50 @@ The mirror's 60/h rate limit stopped the flood. Delivery was safe: the receiving
 # Notes
 
 P1 via the lead (2026-11-04), root cause traced read-only by the lead host's helper. Assign to whoever is free after the current P1s.
+
+## Progress (2026-12-13): (a) done, (c) superseded; open for (b) and (d)
+
+[spacecraft-preview] Part (a) is done by the first-hand-over rule, not by
+re-signing. A direct route mirrors only when its accept answer's raw outcome
+is `accepted`, on the first accept and on the resend after an unknown receipt
+alike; `known`, a receipt, and an answer naming no outcome settle without a
+copy and record no mirror attempt. The answer decides, never the stored outbox
+state, because a crash can leave a message the receiver holds as `deferred`,
+and ambiguous, claimed and stale in-custody entries are all re-walked. So a
+route, declaration or key that appears after delivery never backfills the
+entries that have no mirror attempt, which were exactly the incident's
+unprotected ones. `accepted` now means this call handed over in the receiver
+too: a crashed claim found with the deliverer answers `known` with state
+`accepted` and its detail and ledger write unchanged, and no new outcome word
+was added. Delivery state, exit code, pump's retry set, at-most-once per route,
+`--private` and size/rate are unchanged. Coverage: the incident end to end
+(mirror off at delivery, then on, then a plain `pump` that really re-walks it
+and posts nothing), scripted sender cases for every settling path, and both
+claimed-recovery answers. Agent-teams 0.1.1, both guides updated.
+
+Three caveats, said plainly. A fresh send whose accept answer was lost and
+which a receipt then settles gets no mirror copy: a receipt proves the receiver
+holds it, not that this walk put it there, and mirroring is already best-effort
+once and never retried. A new sender against an old receiver is protected for
+every `known` and receipt case, and still mirrors that receiver's
+crashed-claim-found case, whose `accepted` it cannot tell from a hand-over; no
+protocol version or detail-text matching was added to chase it. And a deferred
+unsigned or v1 envelope handed over now still mirrors as stored: no re-signing
+under today's key and no signature floor here, and #826
+relay-signature-v1-floor owns the floor.
+
+(c) is superseded in signed mode, with no per-(sender, team) map needed: a
+listed poster plus the trusted key for the envelope's exact team@host admits,
+whatever team the bot is mapped to. Legacy unsigned mode stays one bot per team
+by design.
+
+(b) remains. Plain `pump` still re-accepts accepted and claimed entries (an
+accepted one is nudged and answers its recorded state), but serve accept never calls
+`reconcile_queue_delivery` as receipt does, so a queue-typed message can stay
+`accepted`; receipt-first versus deferred-by-default plus `--all` is the
+unstated choice. (d) remains for strangers: relay quarantine dismiss exists,
+but a stranger alarm is one per sender plus local team with no
+`quarantine_ids`, and `settle_quarantined` closes only unparseable and
+integrity alarms, so dismissing the post leaves the alarm open and repeating;
+old alarms and the remaining posts per team need their own shape. This issue
+stays open for those two.

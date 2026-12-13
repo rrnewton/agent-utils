@@ -399,8 +399,62 @@ fn claimed_entry_recovers_once() {
     )
     .expect("claim");
     let answer = accept(&ctx, &envelope, &fake).expect("accept");
+    assert_eq!(
+        answer.outcome, "accepted",
+        "proved absent and handed over in this call"
+    );
     assert_eq!(answer.state.as_deref(), Some("accepted"));
     assert_eq!(fake.paste_count(&id), 1, "recovery hands over exactly once");
+
+    // The other crash (#863 relay-mirror-rewalk): the claimer handed
+    // over, then died before recording it. This call hands over
+    // nothing, so it answers `known` — `accepted` means this call did
+    // the hand-over, which is what mirror eligibility reads.
+    let held_id = "tm-sim-1111111111111111";
+    fake.pastes
+        .lock()
+        .expect("fake deliverer lock")
+        .push((held_id.to_string(), "already handed over".to_string()));
+    let held_envelope = build_envelope(
+        held_id,
+        "k-held",
+        "sim",
+        "host-a",
+        2,
+        "harness-ancestry",
+        "tools",
+        "host-a",
+        "info",
+        None,
+        &[],
+        false,
+        now_ms,
+        now_ms + 7_200_000,
+        None,
+        "held body",
+    );
+    let held_claim = json!({
+        "id": held_id, "state": "claimed",
+        "body_sha256": held_envelope["body_sha256"],
+        "sender": "sim", "envelope": held_envelope,
+    });
+    std::fs::write(
+        entry_path(&state, "tools", held_id),
+        serde_json::to_string_pretty(&held_claim).unwrap(),
+    )
+    .expect("held claim");
+    let answer = accept(&ctx, &held_envelope, &fake).expect("accept held");
+    assert_eq!(answer.outcome, "known", "nothing handed over in this call");
+    assert_eq!(answer.state.as_deref(), Some("accepted"));
+    assert_eq!(answer.detail, "recovered after claim");
+    assert_eq!(
+        fake.paste_count(held_id),
+        1,
+        "the held copy is never handed over again"
+    );
+    let recorded = read_entry(&state, "tools", held_id).expect("recovered entry");
+    assert_eq!(recorded["state"], "accepted");
+    assert_eq!(recorded["detail"], "recovered: found with the deliverer");
     let _ = std::fs::remove_dir_all(&state);
 }
 

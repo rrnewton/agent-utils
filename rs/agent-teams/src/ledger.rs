@@ -94,7 +94,9 @@ pub struct AcceptContext<'a> {
 /// The answer `accept` gives.
 #[derive(Debug, Clone)]
 pub struct AcceptAnswer {
-    /// `accepted`, a known state, `refused`, `conflict`, or `route-refused`.
+    /// `accepted` only for a proved hand-over in this call (#863
+    /// relay-mirror-rewalk); otherwise `known`, `refused`, `conflict`,
+    /// `route-refused`, or `undeliverable`.
     pub outcome: String,
     /// Ledger state after the call, when an entry exists.
     pub state: Option<String>,
@@ -1279,8 +1281,10 @@ fn recover_claim(
             entry["state"] = json!("accepted");
             entry["detail"] = json!("recovered: found with the deliverer");
             write_json_atomic(&entry_path(ctx.state, &ctx.declaration.team, id), &entry)?;
+            // `known`, not `accepted`: the deliverer already held it,
+            // so this call handed over nothing (#863).
             Ok(AcceptAnswer {
-                outcome: "accepted".to_string(),
+                outcome: "known".to_string(),
                 state: Some("accepted".to_string()),
                 detail: "recovered after claim".to_string(),
                 findings: Vec::new(),

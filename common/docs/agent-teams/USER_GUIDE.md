@@ -394,6 +394,11 @@ fallback ambiguous. A mirror failure or skip never changes the
 message's delivery state, exit code, or retry behaviour, and `pump`
 never retries a mirror.
 
+- Only the walk whose direct accept hands the message over posts the
+  copy (#863 relay-mirror-rewalk). A re-walk the receiver already
+  knows, and a lost accept answer settled by receipt, post none, so
+  turning mirror on later copies nothing already delivered.
+
 On the receiving side, the mirror copy is a duplicate by construction:
 the bridge feeds it to `relay-in`, the ledger has already claimed the ID
 through the direct delivery, and the copy is absorbed quietly. It

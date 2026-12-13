@@ -179,11 +179,14 @@ fn note_overdue(
 
 /// Run the walk for one outbox entry against its entry's contacts.
 /// `routes_for` maps a host contact to its candidate routes in order.
-/// `mirrors` are mirror-enabled relay routes (#782): after a delivery
-/// over a direct (non-relay) route, the same envelope is also posted
-/// through each of them, under the same ID. A mirror attempt is recorded
-/// in the outbox (verb `mirror`) and the team log, is attempted at most
-/// once per route for a message, and never changes the delivery state,
+/// `mirrors` are mirror-enabled relay routes (#782): when a direct
+/// (non-relay) accept reports it handed the message over in this walk,
+/// the same envelope is also posted through each of them, under the
+/// same ID (#863 relay-mirror-rewalk: a `known` or receipt answer
+/// settles without a copy, so enabling mirror later never backfills).
+/// A mirror attempt is recorded in the outbox (verb `mirror`) and the
+/// team log, is attempted at most once per route for a message, and
+/// never changes the delivery state,
 /// the exit code, or retry behaviour — `pump` never retries a mirror.
 pub fn walk(
     state: &Path,
@@ -208,11 +211,13 @@ pub fn walk(
         list.iter()
             .any(|a| a.get("classification").and_then(Value::as_str) == Some("ambiguous"))
     });
-    // Whether a direct (non-relay) route settled this message in THIS
-    // walk: only that mirrors (#782). A re-walk that settles nothing new,
-    // and a message the relay already carried (in this walk or an
-    // earlier one), is not mirrored.
-    let mut direct_win_this_walk = false;
+    // Whether a direct (non-relay) accept reported the hand-over in
+    // THIS walk (raw outcome `accepted`): only that mirrors (#782,
+    // #863). A `known` re-walk, a receipt, an answer that names no
+    // outcome, and a message the relay already carried (in this walk
+    // or an earlier one) are not mirrored. The answer decides, never
+    // the stored state: a crash can leave a held message `deferred`.
+    let mut direct_handover_this_walk = false;
     let relay_route_names: Vec<&str> = routes_for
         .iter()
         .filter(|route| route.is_relay())
@@ -363,7 +368,11 @@ pub fn walk(
                         break;
                     }
                     entry_value["pinned_contact"] = json!(label);
-                    direct_win_this_walk = !route.is_relay();
+                    // The raw outcome, not the settlement default above:
+                    // an answer that does not say it handed over does
+                    // not mirror (#863).
+                    direct_handover_this_walk = !route.is_relay()
+                        && answer.get("outcome").and_then(Value::as_str) == Some("accepted");
                     contact_settled = Some(map_receiver_state(&answered_state));
                     break;
                 }
@@ -430,7 +439,9 @@ pub fn walk(
                             let known_state =
                                 known["state"].as_str().unwrap_or("accepted").to_string();
                             entry_value["pinned_contact"] = json!(label);
-                            direct_win_this_walk = !route.is_relay();
+                            // No mirror (#863): a receipt proves the
+                            // receiver holds it, not that this walk put
+                            // it there.
                             contact_settled = Some(map_receiver_state(&known_state));
                             steps.push(WalkStep {
                                 contact: label.clone(),
@@ -458,7 +469,9 @@ pub fn walk(
                                 AttemptOutcome::Answered(answer) => {
                                     let st = answer["state"].as_str().unwrap_or("accepted");
                                     entry_value["pinned_contact"] = json!(label);
-                                    direct_win_this_walk = !route.is_relay();
+                                    direct_handover_this_walk = !route.is_relay()
+                                        && answer.get("outcome").and_then(Value::as_str)
+                                            == Some("accepted");
                                     contact_settled = Some(map_receiver_state(st));
                                 }
                                 _ => {
@@ -520,9 +533,11 @@ pub fn walk(
     write_json_atomic(&outbox_path(state, &id), entry_value)?;
 
     // Mirror phase (#782): a copy for the owner to watch, posted only
-    // when a direct route settled this message in this walk and no
-    // earlier walk already carried it over the relay. It posts the same
-    // signed envelope and ID (so the receiver's ledger absorbs it as a
+    // when a direct accept reported the hand-over in this walk (#863:
+    // `known` and receipt answers settle without one, so enabling
+    // mirror later never backfills) and no earlier walk already
+    // carried it over the relay. It posts the same signed envelope
+    // and ID (so the receiver's ledger absorbs it as a
     // duplicate), counts against the mirror route's own mirror limit,
     // and is attempted at most once per route — the attempt is recorded
     // (and written) before the post runs, so even a kill during the post
@@ -532,7 +547,7 @@ pub fn walk(
         final_state.as_str(),
         "delivered" | "accepted" | "claimed" | "typing" | "presented" | "journaled"
     );
-    if direct_win_this_walk && delivered_state && !previously_relayed && !mirrors.is_empty() {
+    if direct_handover_this_walk && delivered_state && !previously_relayed && !mirrors.is_empty() {
         let label = format!("host@{}", team_entry.host);
         let private = envelope["private"].as_bool() == Some(true);
         for mirror in mirrors {
@@ -790,7 +805,9 @@ pub fn log_event(state: &Path, event: &Value) {
 mod outcome_tests {
     use super::*;
     use crate::route::AttemptOutcome;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn temp_state(name: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -901,5 +918,218 @@ mod outcome_tests {
             .is_file());
         let _ = fs::remove_dir_all(&receiver);
         let _ = fs::remove_dir_all(&sender);
+    }
+
+    const MIRROR_ID: &str = "tm-sim-0123456789abcdef";
+
+    /// A direct route answering one scripted outcome per verb, in order.
+    /// Local serve cannot lose its own answer deterministically, so the
+    /// ambiguous paths are scripted in serve's real JSON shapes; the
+    /// relay e2e proves the real receiver says `known` on a re-walk.
+    struct ScriptedRoute {
+        answers: Arc<Mutex<VecDeque<(&'static str, AttemptOutcome)>>>,
+    }
+
+    impl Route for ScriptedRoute {
+        fn name(&self) -> &str {
+            "scripted-direct"
+        }
+        fn run_verb(&self, verb: &str, _payload: &Value) -> AttemptOutcome {
+            let (expected, answer) = self
+                .answers
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .unwrap_or_else(|| panic!("unscripted verb {verb}"));
+            assert_eq!(verb, expected, "scripted verbs in order");
+            answer
+        }
+    }
+
+    /// A mirror relay route that only counts its posts.
+    struct CountingMirror {
+        posts: Arc<AtomicU64>,
+    }
+
+    impl Route for CountingMirror {
+        fn name(&self) -> &str {
+            "counting-mirror"
+        }
+        fn run_verb(&self, verb: &str, _payload: &Value) -> AttemptOutcome {
+            panic!("a mirror route runs only run_mirror here, got {verb}")
+        }
+        fn is_relay(&self) -> bool {
+            true
+        }
+        fn is_mirror(&self) -> bool {
+            true
+        }
+        fn run_mirror(&self, _envelope: &Value) -> AttemptOutcome {
+            self.posts.fetch_add(1, Ordering::SeqCst);
+            AttemptOutcome::Answered(json!({
+                "outcome": "posted", "state": "in-custody",
+                "detail": "mirror copy posted to the relay channel",
+            }))
+        }
+    }
+
+    fn accepted_answer() -> AttemptOutcome {
+        AttemptOutcome::Answered(json!({
+            "outcome": "accepted", "state": "accepted",
+            "detail": "handed to the deliverer", "findings": [],
+        }))
+    }
+
+    fn known_answer(state: &str) -> AttemptOutcome {
+        AttemptOutcome::Answered(json!({
+            "outcome": "known", "state": state,
+            "detail": "already recorded", "findings": [],
+        }))
+    }
+
+    /// Walk one fresh deferred entry through `script` and assert where it
+    /// settles and how many mirror copies that walk posts (#863).
+    fn assert_mirror_case(
+        name: &str,
+        script: Vec<(&'static str, AttemptOutcome)>,
+        expected_state: &str,
+        expected_mirrors: u64,
+    ) {
+        let state = temp_state(name);
+        let now_ms = now_unix_ms();
+        let envelope = crate::envelope::build_envelope(
+            MIRROR_ID,
+            "mirror-key",
+            "sim",
+            "host-a",
+            1,
+            "test-ancestry",
+            "tools",
+            "host-a",
+            "info",
+            None,
+            &[],
+            false,
+            now_ms,
+            now_ms + 7_200_000,
+            None,
+            "mirror eligibility",
+        );
+        let mut entry =
+            write_outbox(&state, &envelope, "tools@host-a", &json!({})).expect("outbox");
+        let team_entry = Entry {
+            host: "host-a".into(),
+            coordinator: None,
+            contacts: vec![Contact::Host],
+            routes: None,
+        };
+        let host = Host {
+            name: "host-a".into(),
+            routes: vec!["scripted-direct".into()],
+            agent_teams: None,
+            services: std::collections::BTreeMap::new(),
+        };
+        let answers = Arc::new(Mutex::new(VecDeque::from(script)));
+        let routes: Vec<Box<dyn Route>> = vec![Box::new(ScriptedRoute {
+            answers: answers.clone(),
+        })];
+        let posts = Arc::new(AtomicU64::new(0));
+        let mirrors: Vec<Box<dyn Route>> = vec![Box::new(CountingMirror {
+            posts: posts.clone(),
+        })];
+        let result = walk(&state, &mut entry, &team_entry, &host, &routes, &mirrors).expect("walk");
+        assert!(
+            answers.lock().expect("script lock").is_empty(),
+            "{name}: the whole script ran"
+        );
+        assert_eq!(result.state, expected_state, "{name}: walk state");
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            expected_mirrors,
+            "{name}: mirror posts"
+        );
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn only_a_direct_handover_in_this_walk_mirrors() {
+        // #863 relay-mirror-rewalk (a): the answer decides, never the
+        // stored outbox state, so crash-left-deferred and ambiguous
+        // entries a receiver already holds are covered too. Every case
+        // starts deferred with no mirror attempt recorded.
+        assert_mirror_case(
+            "mirror-accepted",
+            vec![("accept", accepted_answer())],
+            "accepted",
+            1,
+        );
+        assert_mirror_case(
+            "mirror-known-accepted",
+            vec![("accept", known_answer("accepted"))],
+            "accepted",
+            0,
+        );
+        assert_mirror_case(
+            "mirror-known-delivered",
+            vec![("accept", known_answer("delivered"))],
+            "delivered",
+            0,
+        );
+        // Settlement defaults a missing outcome to `accepted`; mirror
+        // eligibility reads the raw answer, which said no hand-over.
+        assert_mirror_case(
+            "mirror-no-outcome",
+            vec![(
+                "accept",
+                AttemptOutcome::Answered(json!({
+                    "state": "accepted", "detail": "handed to the deliverer",
+                    "findings": [],
+                })),
+            )],
+            "accepted",
+            0,
+        );
+        // A receipt proves the receiver holds it, not that this walk put
+        // it there: a fresh send whose accept answer was lost gets no copy.
+        assert_mirror_case(
+            "mirror-receipt-known",
+            vec![
+                ("accept", AttemptOutcome::Ambiguous("answer lost".into())),
+                (
+                    "receipt",
+                    AttemptOutcome::Answered(json!({
+                        "known": true, "id": MIRROR_ID, "state": "accepted",
+                        "detail": "handed to the deliverer",
+                    })),
+                ),
+            ],
+            "accepted",
+            0,
+        );
+        // The resend after an unknown receipt is an accept like any
+        // other: its own hand-over mirrors, a `known` does not.
+        let unknown = || {
+            AttemptOutcome::Answered(json!({"known": false, "id": MIRROR_ID, "state": "unknown"}))
+        };
+        assert_mirror_case(
+            "mirror-resend-accepted",
+            vec![
+                ("accept", AttemptOutcome::Ambiguous("answer lost".into())),
+                ("receipt", unknown()),
+                ("accept", accepted_answer()),
+            ],
+            "accepted",
+            1,
+        );
+        assert_mirror_case(
+            "mirror-resend-known",
+            vec![
+                ("accept", AttemptOutcome::Ambiguous("answer lost".into())),
+                ("receipt", unknown()),
+                ("accept", known_answer("accepted")),
+            ],
+            "accepted",
+            0,
+        );
     }
 }

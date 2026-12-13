@@ -1827,6 +1827,58 @@ fn mirror_failure_never_changes_delivery_and_pump_never_retries_it() {
 }
 
 #[test]
+fn mirror_enabled_later_never_backfills_on_a_pump_rewalk() {
+    // #863 relay-mirror-rewalk (a), the incident: an entry delivered
+    // before the route mirrored has no mirror attempt for the
+    // at-most-once check to hide behind, so a plain pump after
+    // `"mirror": true` appears used to post its stored envelope. The
+    // receiver already knows it, and only a hand-over in this walk
+    // mirrors, so the re-walk posts nothing.
+    let world = World::new();
+    world.write_teams(MIRROR_TEAMS_LOCAL);
+    let post = world.root.join("bin/post.sh");
+    world.write_relay_route(false, &post.to_string_lossy());
+    world.init_tools(&format!("relay-coord:{CHAN}:{BOT1}=sim@host-a"));
+    world.ensure_signing_key("sim");
+    let (code, out, err) = world.run(&[
+        "send",
+        "tools@host-a",
+        "--from-team",
+        "sim",
+        "--text",
+        "Delivered before mirroring.",
+        "--key",
+        "mirror-rewalk",
+        "--json",
+    ]);
+    assert_eq!(code, 75, "direct accepted: {out} {err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("send json");
+    assert_eq!(value["state"], "accepted", "{out}");
+    let id = value["id"].as_str().expect("id").to_string();
+    assert!(world.channel_posts().is_empty(), "no mirror route yet");
+    assert!(world.mirror_attempts(&id).is_empty(), "no mirror attempt");
+    assert_eq!(world.copies_of("tools", &id), 1);
+
+    // The route starts mirroring, and a plain pump re-walks the
+    // accepted entry: settled again, never backfilled.
+    world.write_relay_route(true, &post.to_string_lossy());
+    let (code, out, err) = world.run(&["pump"]);
+    assert_eq!(code, 75, "{out} {err}");
+    assert!(
+        out.contains(&format!("{id}: accepted")),
+        "the pump really re-walked it: {out} {err}"
+    );
+    assert!(
+        world.channel_posts().is_empty(),
+        "no backfill post: {:?}",
+        world.channel_posts()
+    );
+    assert!(world.mirror_attempts(&id).is_empty(), "no mirror attempt");
+    assert_eq!(world.outbox(&id)["state"], "accepted");
+    assert_eq!(world.copies_of("tools", &id), 1, "exactly once");
+}
+
+#[test]
 fn relay_fallback_only_for_the_relay_enabled_team() {
     // Host-wide relay listing (the #770 hazard): the relay is kept only
     // for a team whose declaration names relay_channels for it.
