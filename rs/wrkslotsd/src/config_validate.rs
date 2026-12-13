@@ -1112,12 +1112,23 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
 /// dangling symlinks too (canonicalizing the existing prefix kept a
 /// dangling link's own spelling, so a link into the slots directory
 /// was accepted here and refused in Python, #2814 review). A `..`
-/// after a link leaves the link's target; a repeated link stops
-/// the chase instead of spinning.
+/// after a link leaves the link's target. Cycle state is CPython
+/// `realpath`'s, not a path-lifetime set: `seen` maps a link to
+/// `None` only while its own chase is unresolved and to its fully
+/// resolved target afterwards, so a later revisit of a completed
+/// link reuses that target while revisiting an unresolved one is a
+/// loop, which non-strict resolution leaves spelled as the link and
+/// resolves the remaining components past.
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::ffi::OsString;
     use std::path::Component;
+    enum Pending {
+        Part(OsString),
+        /// Queued behind a link target's parts: reaching it means
+        /// the link is fully resolved to the current path.
+        ResolvedLink(PathBuf),
+    }
     let parts = |path: &Path| -> Vec<OsString> {
         path.components()
             .filter_map(|part| match part {
@@ -1135,10 +1146,17 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let mut pending: VecDeque<OsString> = parts(&absolute).into();
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pending: VecDeque<Pending> = parts(&absolute).into_iter().map(Pending::Part).collect();
+    let mut seen: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
     let mut resolved = PathBuf::new();
-    while let Some(part) = pending.pop_front() {
+    while let Some(item) = pending.pop_front() {
+        let part = match item {
+            Pending::ResolvedLink(link) => {
+                seen.insert(link, Some(resolved.clone()));
+                continue;
+            }
+            Pending::Part(part) => part,
+        };
         if part.as_os_str() == "/" {
             resolved = PathBuf::from("/");
             continue;
@@ -1148,25 +1166,30 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
             continue;
         }
         let candidate = resolved.join(&part);
-        let link = std::fs::symlink_metadata(&candidate)
+        if !std::fs::symlink_metadata(&candidate)
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
-            && !seen.contains(&candidate);
-        let target = if link {
-            std::fs::read_link(&candidate).ok()
-        } else {
-            None
-        };
-        if let Some(target) = target {
-            seen.insert(candidate);
-            // A relative target reads from the link's parent,
-            // which `resolved` still is; an absolute one's
-            // leading `/` resets it.
-            for part in parts(&target).into_iter().rev() {
-                pending.push_front(part);
-            }
+        {
+            resolved = candidate;
             continue;
         }
-        resolved = candidate;
+        if let Some(target) = seen.get(&candidate) {
+            // A completed link reuses its resolved target; an
+            // unresolved one is a loop, left as spelled.
+            resolved = target.clone().unwrap_or(candidate);
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(&candidate) else {
+            resolved = candidate;
+            continue;
+        };
+        seen.insert(candidate.clone(), None);
+        pending.push_front(Pending::ResolvedLink(candidate));
+        // A relative target reads from the link's parent, which
+        // `resolved` still is; an absolute one's leading `/`
+        // resets it.
+        for part in parts(&target).into_iter().rev() {
+            pending.push_front(Pending::Part(part));
+        }
     }
     resolved
 }
@@ -3295,6 +3318,10 @@ mod tests {
         link("slots/sub", "deep");
         link("loop-b", "loop-a");
         link("loop-a", "loop-b");
+        link("slots", "a");
+        link("../a", "slots/b"); // returns through the completed `a`
+        link("loop-sub-b/sub", "loop-sub-a");
+        link("loop-sub-a", "loop-sub-b");
         assert_eq!(
             resolve_existing_prefix(&dir.join("res.img")),
             base.join("slots/img")
@@ -3316,10 +3343,38 @@ mod tests {
             resolve_existing_prefix(&dir.join("missing/../x.img")),
             base.join("x.img")
         );
-        // A loop stops at the repeated link instead of spinning.
+        // Revisiting a link completed earlier in the same path is
+        // not a loop (#2814 review): `a/b/img` has no `..` of its
+        // own, yet `b` returns through `a`, and Python resolves
+        // it inside the slots directory. A path-lifetime `seen`
+        // set kept `a`'s spelling and accepted it.
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("a/b/img")),
+            base.join("slots/img")
+        );
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("a/b/b/img")),
+            base.join("slots/img")
+        );
+        // Loop expectations checked against Python `Path.resolve`:
+        // only a link still unresolved in its own chase is a loop,
+        // left spelled as the link with the rest resolved past it,
+        // and that outcome is what a later revisit reuses.
         assert_eq!(
             resolve_existing_prefix(&dir.join("loop-a")),
             base.join("loop-a")
+        );
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("loop-a/x.img")),
+            base.join("loop-a/x.img")
+        );
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("loop-sub-a")),
+            base.join("loop-sub-a/sub")
+        );
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("loop-sub-a/../../loop-sub-a/x.img")),
+            base.join("loop-sub-a/sub/x.img")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
