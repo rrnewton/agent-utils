@@ -12,7 +12,10 @@
 //! digests are spaced by `--min-notice-interval`, and a blocked agent, a
 //! `BLOCKED:` verdict, a dead agent, or a red alert bypasses the interval
 //! with the pending routine lines in the same message. Safety side notices
-//! with their own routing and owner alarms stay direct.
+//! with their own routing and owner alarms stay direct. Digest sends and
+//! unsent notices withdrawn are recorded best-effort in the state
+//! directory's `digest-ledger/` (#3019 agentctl-digest-ledger), keys and
+//! due times only, so the digest's delay can be measured after the fact.
 //!
 //! "Working" is not one state (#570 agent-progress-monitoring). The watcher masks the harness's
 //! running-turn timer before it compares screens, so a clock that ticks is not mistaken for
@@ -46,6 +49,7 @@ use serde_json::{json, Value};
 
 use crate::agent::{AgentError, DrainOptions, QueueMessageState};
 
+mod digest_ledger;
 #[path = "agent_watch_recovery.rs"]
 mod recovery;
 #[path = "agent_watch_teams.rs"]
@@ -1235,6 +1239,12 @@ struct WatchState {
     /// states tests drive.
     #[serde(skip)]
     state_path: Option<PathBuf>,
+    /// Why the digest ledger (#3019 agentctl-digest-ledger) could not be
+    /// appended, until an append succeeds. The ledger never blocks a
+    /// digest, so this and the log are where a lost row is visible.
+    /// Optional and defaulted, so an older reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest_ledger_error: Option<String>,
     /// For each agent whose stale queue is held by a refusal that typed nothing and was
     /// escalated (#834), the kind of refusal escalated, so one hold is told once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2891,12 +2901,19 @@ fn verdict_turn(verdict: &str) -> u64 {
 
 /// Withdraw the unsent notice owed for `episode`, if any is still waiting. An agent has one
 /// episode at a time, so any notice of its kind for the agent is that episode's, even one
-/// queued before its clock moved with a screen change.
-fn withdraw_pending(state: &mut WatchState, agent: &str, episode: &Episode) {
+/// queued before its clock moved with a screen change. A notice that goes
+/// unsent is a best-effort `withdrawn` ledger row (#3019).
+fn withdraw_pending(
+    state: &mut WatchState,
+    agent: &str,
+    episode: &Episode,
+    now: f64,
+    options: &WatchAgentsOptions,
+) {
     // A notice that reports something the watcher did (an --auto-deliver interrupt) is news
     // even after the condition ended, and the interrupt is what usually ends it.
-    state.pending.retain(|notice| {
-        notice.agent != agent || notice.kind != episode.kind || notice.delivery.is_some()
+    digest_ledger::withdraw_notices(state, "episode-ended", now, options, |notice| {
+        notice.agent == agent && notice.kind == episode.kind && notice.delivery.is_none()
     });
 }
 
@@ -3565,7 +3582,7 @@ fn update_episode(
         if let Some(episode) = &memory.episode {
             if episode.kind == EpisodeKind::Stalled {
                 let cleared = episode.clone();
-                withdraw_pending(state, &observation.name, &cleared);
+                withdraw_pending(state, &observation.name, &cleared, now, options);
                 memory.episode = None;
             }
         }
@@ -3630,7 +3647,7 @@ fn update_episode(
                 .episode
                 .take_if(|episode| !((episode.notified || owed) && episode.kind == kind))
             {
-                withdraw_pending(state, &observation.name, &cleared);
+                withdraw_pending(state, &observation.name, &cleared, now, options);
             }
             let row = memory.episode.as_ref().map(|episode| {
                 held_row(
@@ -3662,7 +3679,7 @@ fn update_episode(
                 .is_none_or(|(kind, ..)| *kind != cleared.kind)
         {
             let cleared = cleared.clone();
-            withdraw_pending(state, &observation.name, &cleared);
+            withdraw_pending(state, &observation.name, &cleared, now, options);
         }
     }
     let Some((kind, detail, given_since, window)) = found else {
@@ -3767,7 +3784,7 @@ fn update_episode(
             (Some(anchor), Some(end)) if end > anchor + CLOCK_SLACK_SECONDS));
     if new_turn_end {
         if let Some(cleared) = memory.episode.take_if(|episode| episode.kind == kind) {
-            withdraw_pending(state, &observation.name, &cleared);
+            withdraw_pending(state, &observation.name, &cleared, now, options);
         }
         memory.idle_episode = None;
     }
@@ -3780,7 +3797,7 @@ fn update_episode(
                     && given_since
                         .is_some_and(|since| (episode.since - since).abs() >= CLOCK_SLACK_SECONDS)))
     }) {
-        withdraw_pending(state, &observation.name, &cleared);
+        withdraw_pending(state, &observation.name, &cleared, now, options);
     }
     // The idle state that belongs to the episode still live, if any: a
     // verdict or clock change above ended the episode, and its state with it.
@@ -3809,7 +3826,9 @@ fn update_episode(
         {
             Some(finish) if pending_finish_same_turn(&finish, turn_end) => true,
             Some(finish) => {
-                state.pending.retain(|notice| notice.key() != finish.key());
+                digest_ledger::withdraw_notices(state, "episode-ended", now, options, |notice| {
+                    notice.key() == finish.key()
+                });
                 false
             }
             None => false,
@@ -4465,6 +4484,14 @@ fn send_batch(
     };
     match notifier.notify_expiring(recipient, &text, &batch.message_id, batch_ttl, None) {
         Ok(outcome) => {
+            // The keys and due times still in this batch, before they
+            // leave state below (#3019). Only a send that returned an
+            // outcome is recorded, `cancelled` included, and a ledger that
+            // cannot be written leaves that outcome standing, with the
+            // failure on its report row and in state.
+            let ledger_error = digest_ledger::record_digest(
+                state, &batch, &outcome, &notices, &pages, now, options,
+            );
             for notice in &notices {
                 mark_notified(state, notice, now);
                 if notice.kind.is_blocked() {
@@ -4530,6 +4557,9 @@ fn send_batch(
             }
             if batch.retry.failures > 0 {
                 row["failures_before"] = json!(batch.retry.failures);
+            }
+            if let Some(error) = ledger_error {
+                row["ledger_error"] = json!(error);
             }
             Some(BatchSend {
                 row,
@@ -4818,7 +4848,13 @@ fn report_status_requests(
         Ok(Some(found)) => found,
         Ok(None) => {
             state.status_pages.clear();
-            state.pending_status.clear();
+            digest_ledger::withdraw_pages(
+                state,
+                "status-requests-unconfigured",
+                now,
+                options,
+                |_| true,
+            );
             state.status_digests.clear();
             return Value::Null;
         }
@@ -4845,9 +4881,9 @@ fn report_status_requests(
         .iter()
         .map(status_requests::OpenRequest::key)
         .collect();
-    state
-        .pending_status
-        .retain(|page| open.contains(&page.request));
+    digest_ledger::withdraw_pages(state, "status-request-closed", now, options, |page| {
+        !open.contains(&page.request)
+    });
     state
         .status_digests
         .retain(|request, _| open.contains(request));
@@ -5547,12 +5583,12 @@ fn watch_agents_once(
         // pending notices or keep its episode memory. Only a successful registry
         // listing prunes; an unknown listing changes nothing.
         if let Some(registered) = &registered {
-            state
-                .pending
-                .retain(|notice| registered.contains(&notice.agent));
-            state
-                .pending_status
-                .retain(|page| registered.contains(&page.agent));
+            digest_ledger::withdraw_notices(state, "agent-unregistered", now, options, |notice| {
+                !registered.contains(&notice.agent)
+            });
+            digest_ledger::withdraw_pages(state, "agent-unregistered", now, options, |page| {
+                !registered.contains(&page.agent)
+            });
             let live_keys: Vec<String> = state
                 .pending
                 .iter()
@@ -5989,7 +6025,7 @@ fn check_blocked(
             }
             other => {
                 if let Some(cleared) = other {
-                    withdraw_pending(state, name, &cleared);
+                    withdraw_pending(state, name, &cleared, now, options);
                 }
                 let episode = Episode {
                     kind,
@@ -10303,6 +10339,8 @@ mod tests {
     mod idle_escalation;
     // #3014: one digest per recipient, urgent bypass, one turn once.
     mod notice_digest;
+    // #3019: best-effort ledger rows for digest sends and notices withdrawn.
+    mod digest_ledger;
 
     #[test]
     fn a_coordinator_that_sent_the_filed_message_gets_one_notice() {

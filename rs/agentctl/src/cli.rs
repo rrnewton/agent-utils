@@ -1814,7 +1814,7 @@ struct WatchAgents {
     /// Minimum seconds between two routine digests to one recipient, finishes and status-file requests included, from 0 to 86400 (default: 600; 0 batches per pass, and an existing unit that pins 300 keeps 300); the first routine notice after a quiet period goes in that pass, and a blocked agent, a BLOCKED: verdict, a dead agent, or a red alert bypasses the interval with the pending routine lines and resets it
     #[arg(long, default_value = "600", value_parser = clap::value_parser!(u64).range(0..=86400), value_name = "SECONDS")]
     min_notice_interval: u64,
-    /// Directory for agent-watch-state.json, agent-watch.json and pass-progress.json (default: $XDG_STATE_HOME/agentctl/agent-watch)
+    /// Directory for agent-watch-state.json, agent-watch.json, pass-progress.json and digest-ledger/<UTC day>.jsonl, a best-effort record of digest sends and unsent notices withdrawn, not at-least-once (keys, due times and flags only, day files older than 90 days removed; a ledger that cannot be written blocks no digest; the user guide names the crash holes) (default: $XDG_STATE_HOME/agentctl/agent-watch)
     #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
     /// Minutes a sender may wait for an agent's lifecycle lock before the coordinator is told, from 0 to 1440 (default: 10; 0 turns the check off). Every managed send holds that lock until its delivery is confirmed, so messages to a busy agent wait in turn; the notice names the holder and the waiters, is sent once per jam, and waits at watcher lock rank

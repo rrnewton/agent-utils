@@ -1259,7 +1259,11 @@ which bypasses at once; a model-provider error stays distinct. Safety side notic
 owner alarms stay direct. State additions are optional fields, with no new
 episode kind, so the previous build reads them. As a recipient, a headless
 coordinator gets the digest at watcher rank (above); interactive, unknown
-TUI, and cloud delivery are unchanged.
+TUI, and cloud delivery are unchanged. The digest ledger (#3019
+agentctl-digest-ledger), a best-effort record of digest sends and unsent
+notices withdrawn in the watch state directory, is harness-neutral
+watcher state the same way: it records the digest above and changes no
+cell.
 
 ### Lifecycle-lock ranks (#2834)
 

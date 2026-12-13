@@ -3132,6 +3132,64 @@ send, so a watcher stopped between queueing it and the end-of-pass save
 retries that batch under the same ID after a restart, even if another
 notice became due meanwhile, and the queue recognises it instead of
 delivering it twice. A state that cannot be written sends no digest.
+
+Digest sends and unsent notices withdrawn are recorded best-effort in
+`digest-ledger/<UTC day>.jsonl` in that state directory (#3019
+agentctl-digest-ledger), so the digest's delay can be measured after the
+keys and due times have left watcher state. A `digest` row, appended only
+once a send has returned an outcome, names the recipient, the batch
+`message_id`, the queue `outcome`, `queued_at`,
+`min_notice_interval_seconds`, and each notice and status page still in
+the batch by its dedupe `key`, `due_at`, and `urgent` flag; a `withdrawn`
+row names the recipient, a `reason` (`episode-ended`,
+`status-request-closed`, `status-requests-unconfigured`, or
+`agent-unregistered`), `withdrawn_at`, the interval, and the same notice
+entry. Keys are `agent:kind:since` with any idle level, and a status
+request's agent, heading hash, and page count, so no verdict, heading,
+or message body is kept, and a notice an older watcher owed has a null
+`due_at` rather than an invented one. `outcome` does not name the queue
+attempt: a copy requeued past a failed one says only
+`requeued-after-failed:<outcome>`, and `already-queued`,
+`already-delivered`, and `cancelled` name no attempt either, so join the
+queue item — whose own stamps are the wall queueing and delivery — by
+probing `message_id` and that ID with `-r1`, `-r2`, and `-r3`.
+`queued_at` is the watcher clock of the pass that recorded the outcome:
+the queueing pass for a fresh queueing, but the replay pass for
+`already-queued`, `already-delivered`, or `cancelled` (an expired or
+cancelled copy), not the original queueing, and a `cancelled` row is not
+a queueing in that pass at all. Day files older than 90 days are removed
+on the next append, and a reader skips a line that does not parse.
+
+The ledger never blocks a digest, and its contract is best-effort, not
+at-least-once, because the state and the ledger are two files.
+At-least-once holds only for the append-to-save window: once an append
+has synced, a crash before the end-of-pass state save leaves that row,
+and the replay may add another rather than lose it. Keep the earliest
+row per `message_id`, not just a distinct-ID count, because a replay
+after some notices were withdrawn can add a later row under the same ID
+listing fewer notices, with a later `queued_at` and an `already-queued`,
+`already-delivered`, or `cancelled` outcome, beside withdrawn rows for
+keys the queue item actually carries. The holes outside that window: a
+crash after the queue accepts a batch but before or during its append
+leaves no row if every notice is withdrawn before the replay flush
+(episode end, unregistering, a closed request) — the empty batch is
+dropped and withdrawn rows stand instead, lost and misclassified — and
+only a remainder row if some are; a row that cannot be written is logged
+and kept in state as `digest_ledger_error` until an append succeeds (a
+digest's failure is named on its report row too), but the failed append
+loses its row for good, because state still clears the notices; a
+`--check-only` run while the watcher is stopped withdraws pending
+notices and pages in memory, appends nothing, and saves that state
+unconditionally, so it consumes those withdrawals unrecorded; and a
+manager batch whose send errors after reaching the manager's queue is
+redirected, with only the coordinator copy ledgered. Withdrawn rows have
+no ID, so a crash replay may repeat one with a different `withdrawn_at`
+or `reason`, or not at all (the agent re-registered, the request
+reopened): a key can appear withdrawn twice, or withdrawn and in a
+digest, and key-level dedupe is no clean fix, because a status key can
+legitimately recur after the status pages are cleared on unconfigure.
+Withdrawn counts are approximate across a crash.
+
 `--once` runs a single pass, prints it as JSON, and
 exits 0 only when the team could be probed, no episode other than `child-done`
 is reported or due, and no view is scrolled up, 1 otherwise (a finished child
