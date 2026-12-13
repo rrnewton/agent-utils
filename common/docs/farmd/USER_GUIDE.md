@@ -244,8 +244,35 @@ on the worker.
 CPU is millicores everywhere admission decides: a job declares
 `cpu_millicores` (500 is half a core; `--cpu-millicores`, old whole-core
 records mean `cpus * 1000`), a worker may configure `cpu_millicores`, and
-container `--cpus` carries the fraction. An optional `governor` block in
-the worker config makes the box foreground-aware; absence preserves the
+container `--cpus` carries the fraction.
+
+Quota is not width: under `cpu.max` alone `nproc` reports the host
+(measured 316 at 1.5 cores), so fractional work spawns host-many
+threads and throttles itself. Every enforced job — a container, or a
+governed host job — therefore also gets `ceil(millicores / 1000)`
+distinct CPUs (500 millicores one, 1500 two), as `--cpuset-cpus` or the
+job cgroup's `cpuset.cpus` (effective set read back; payload, nested
+delegated runs, and storage daemon share it), quota unchanged. One
+allocator per worker decides at admission under the accounting lock,
+from the worker's affinity narrowed by its cgroup's effective cpuset —
+the allowed pool, not the configured core count, which is a millicore
+quota — and the set is held until the accounting is released, unproven
+custody included. Unheld CPUs win first, so sets are disjoint whenever
+the pool has room at admission; past that a job shares the least-loaded
+CPUs (holders' millicores spread over their sets) rather than refusing
+work the quota fits, and a declaration wider than the pool takes the
+whole pool. Measured in a real container: 500 millicores `cpu.max`
+`50000 100000`, one effective CPU, `nproc` 1; 1500, `150000 100000`,
+two, `nproc` 2. A delegation without the `cpuset` controller refuses
+by name (`runtime-controllers-missing`, `governor-scope-unavailable`),
+never a silently host-wide job; Docker reports no controllers, so its
+set is the daemon's to enforce or refuse. Named limits: no migration
+to defragment, no SMT/NUMA awareness, nothing reserves these CPUs from
+the rest of the host, another worker on the box allocates blind to
+this one, and an ungoverned host profile — no quota either — gets no
+set and reserves none.
+
+An optional `governor` block in the worker config makes the box foreground-aware; absence preserves the
 ungoverned behaviour above.
 
 ```json

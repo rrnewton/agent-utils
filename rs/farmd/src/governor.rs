@@ -891,23 +891,6 @@ fn meminfo(key: &str) -> u64 {
         .unwrap_or(0)
         * 1024
 }
-fn cpuset_width(s: &str) -> Option<u64> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut n = 0u64;
-    for part in s.split(',') {
-        match part.split_once('-') {
-            Some((a, b)) => n += b.parse::<u64>().ok()?.saturating_sub(a.parse().ok()?) + 1,
-            None => {
-                part.parse::<u64>().ok()?;
-                n += 1;
-            }
-        }
-    }
-    Some(n)
-}
-
 /// Worker base: configured, clamped by the host and every ancestor cap,
 /// so a small config never becomes 90% of a huge box and an enclosing
 /// slot cap is never escaped in the arithmetic either.
@@ -942,7 +925,9 @@ pub fn base(cfg_milli: u64, cfg_memory: u64, from: &Path) -> (u64, u64, Vec<Stri
                 notes.push(format!("ancestor memory.max clamps to {m}"));
             }
         }
-        if let Some(w) = cpuset_width(&cg_read(&dir.join("cpuset.cpus.effective"))) {
+        if let Some(w) =
+            cpuset::parse(&cg_read(&dir.join("cpuset.cpus.effective"))).map(|c| c.len() as u64)
+        {
             if w * 1000 < milli {
                 milli = w * 1000;
                 notes.push(format!("ancestor cpuset clamps to {w} cpus"));
@@ -956,12 +941,17 @@ pub fn base(cfg_milli: u64, cfg_memory: u64, from: &Path) -> (u64, u64, Vec<Stri
     (milli, memory, notes)
 }
 
+/// Controllers a governed scope must carry. `cpuset` included: a job
+/// without its set sees the host width under its quota (see `cpuset`),
+/// so a delegation without it refuses by name like any other missing
+/// controller, never a silently wider job.
+const CONTROLLERS: [&str; 4] = ["cpuset", "cpu", "memory", "pids"];
 fn enable_controllers(dir: &Path) -> Result<(), String> {
-    for c in ["cpu", "memory", "pids"] {
+    for c in CONTROLLERS {
         cg_write(&dir.join("cgroup.subtree_control"), &format!("+{c}"))?;
     }
     let got = cg_read(&dir.join("cgroup.subtree_control"));
-    if ["cpu", "memory", "pids"]
+    if CONTROLLERS
         .iter()
         .all(|c| got.split_whitespace().any(|x| x == *c))
     {
@@ -1313,13 +1303,18 @@ impl Drop for JobCgroup {
 }
 
 impl Runtime {
-    /// Create and cap a job cgroup before spawn, from its declaration.
+    /// Create and cap a job cgroup before spawn, from its declaration
+    /// and the CPU set admission allocated it.
     pub fn create_job(
         self: &Arc<Self>,
         job_id: &str,
         generation: u64,
         res: &Resources,
+        cpus: &[u32],
     ) -> Result<JobCgroup, String> {
+        if cpus.is_empty() {
+            return Err("cpuset-unavailable: governed job allocated no CPUs".into());
+        }
         let root = self.jobs.join(format!("job-{job_id}-g{generation}"));
         let leaf = root.join("supervisor");
         let storage = root.join("storage");
@@ -1330,6 +1325,21 @@ impl Runtime {
             std::fs::create_dir(&leaf).map_err(|e| e.to_string())?;
             std::fs::create_dir(&storage).map_err(|e| e.to_string())?;
             cg_write_readback(&root.join("cpu.max"), &cpu_max(res.millicores()))?;
+            // The visible width beside the quota, on the root so the
+            // payload, nested delegated runs, and the storage daemon
+            // share it as they share every other declared cap.
+            // Effective readback, parsed rather than string-compared
+            // (the kernel renders ranges): a set an ancestor has
+            // since narrowed away must refuse, not run trimmed.
+            cg_write(&root.join("cpuset.cpus"), &cpuset::render(cpus))?;
+            let effective = cpuset::parse(&cg_read(&root.join("cpuset.cpus.effective")));
+            if effective.as_deref() != Some(cpus) {
+                return Err(format!(
+                    "governor-cgroup: cpuset.cpus.effective {:?}, allocated {}",
+                    cg_read(&root.join("cpuset.cpus.effective")),
+                    cpuset::render(cpus)
+                ));
+            }
             cg_write(
                 &root.join("memory.max"),
                 &res.memory_bytes.max(4096).to_string(),
@@ -1476,7 +1486,7 @@ pub fn start(
         ));
     }
     let controllers = cg_read(&scope.join("cgroup.controllers"));
-    if !["cpu", "memory", "pids"]
+    if !CONTROLLERS
         .iter()
         .all(|c| controllers.split_whitespace().any(|x| x == *c))
     {
@@ -1840,7 +1850,7 @@ pub fn doctor_lines(r: &Resolved, cfg_milli: u64, cfg_memory: u64) -> (Vec<Strin
         format!("  probe {}: {} idle_secs={:?} {}", r.probe.kind, o.state, o.idle_secs, o.reason),
         format!("  disk_quota {} (tools ok={quota_ok}); host profiles only, setup/checkout outside caps", r.disk_quota),
     ], scope_ok && quota_ok
-        && ["cpu", "memory", "pids"].iter().all(|c| controllers.split_whitespace().any(|x| x == *c)))
+        && CONTROLLERS.iter().all(|c| controllers.split_whitespace().any(|x| x == *c)))
 }
 
 fn disk_tools() -> Result<(String, String, String), String> {
@@ -2209,7 +2219,6 @@ mod tests {
         assert_eq!(memory_cap(50 << 20, 90 << 20), 90 << 20);
         assert_eq!(memory_cap(50 << 20, 40 << 20), 50 << 20);
         assert_eq!(memory_cap(0, 100_000), 102_400);
-        assert_eq!(cpuset_width("0-3,8,10-11"), Some(7));
         assert_eq!(cpu_max(5), "5000 1000000");
         assert_eq!(cpu_max(1500), "150000 100000");
         // Host busy over online CPUs, guest not double-counted: 1.28

@@ -422,9 +422,9 @@ pub struct RuntimeInfo {
 }
 
 impl RuntimeInfo {
-    /// Why declared CPU/memory/pids limits would not be enforced, if
-    /// so: rootless cgroup v1 has no CPU limit, and a controller the
-    /// runtime does not carry cannot bound anything.
+    /// Why declared CPU (quota and set)/memory/pids limits would not
+    /// be enforced, if so: rootless cgroup v1 has no CPU limit, and a
+    /// controller the runtime does not carry cannot bound anything.
     fn limits_error(&self, kind: &str) -> Option<String> {
         if !matches!(self.cgroup_version.as_str(), "v2" | "2") {
             return Some(format!(
@@ -433,7 +433,7 @@ impl RuntimeInfo {
             ));
         }
         if kind == "podman" {
-            let missing: Vec<&str> = ["cpu", "memory", "pids"]
+            let missing: Vec<&str> = ["cpuset", "cpu", "memory", "pids"]
                 .into_iter()
                 .filter(|c| !self.cgroup_controllers.iter().any(|x| x == c))
                 .collect();
@@ -663,7 +663,7 @@ impl Executor {
                         match info.limits_error(&self.kind) {
                             Some(e) => lines.push(format!("  {e}: jobs refuse")),
                             None => lines.push(format!(
-                                "  capabilities: {}, read-only root, cap-drop ALL, CPU/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
+                                "  capabilities: {}, read-only root, cap-drop ALL, CPU quota+cpuset/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
                                 network_capability(network),
                                 if self.kind == "docker" {
                                     " (cgroup v2; controllers unreported by docker info)"
@@ -962,18 +962,30 @@ fn network_capability(network: &str) -> &'static str {
     }
 }
 
+/// One attempt's directories.
+pub struct AttemptDirs<'a> {
+    /// Attempt root (custody records).
+    pub attempt: &'a Path,
+    /// Writable work directory.
+    pub work: &'a Path,
+    /// Verified checkout.
+    pub checkout: &'a Path,
+}
+
 /// Build the spawn plan for one attempt, preflighting a container
 /// profile. `argv` is the profile template; placeholders expand to host
 /// paths for `host` and to `/work` and `/checkout` in a container.
+/// `cpus` is the set admission allocated an enforced job (empty only
+/// for an ungoverned host profile, whose limits nothing enforces).
 pub fn plan(
     ex: &Executor,
     argv: &[String],
     job: &Job,
-    attempt: &Path,
-    work: &Path,
-    checkout: &Path,
+    dirs: &AttemptDirs,
     network: &str,
+    cpus: &[u32],
 ) -> Result<Plan, String> {
+    let (attempt, work, checkout) = (dirs.attempt, dirs.work, dirs.checkout);
     let expand = |w: &str, c: &str| -> Vec<String> {
         argv.iter()
             .map(|a| {
@@ -994,6 +1006,9 @@ pub fn plan(
         });
     }
     let r = &job.spec.resources;
+    if cpus.is_empty() {
+        return Err("cpuset-unavailable: container job allocated no CPUs".into());
+    }
     if r.millicores() == 0 || r.memory_bytes < 8 * 1024 * 1024 {
         return Err(format!(
             "container-limits-undeclared: cpu_millicores {} memory_bytes {} (want millicores >= 1, memory >= 8 MiB)",
@@ -1062,11 +1077,14 @@ pub fn plan(
     .into();
     args.push(network_arg);
     args.extend([
+        // Quota and visible width together: --cpus alone bounds CPU
+        // time while nproc still reports the host (see `cpuset`).
         format!(
             "--cpus={}.{:03}",
             r.millicores() / 1000,
             r.millicores() % 1000
         ),
+        format!("--cpuset-cpus={}", cpuset::render(cpus)),
         format!("--memory={}", r.memory_bytes),
         // Memory plus swap equals declared memory: no swap on top.
         format!("--memory-swap={}", r.memory_bytes),

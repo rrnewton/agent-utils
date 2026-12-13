@@ -228,7 +228,17 @@ impl Ctx {
     }
 }
 
-type Running = Vec<((String, u64), Resources)>;
+/// One admitted attempt's accounting: its declaration and the CPU
+/// set allocated with it (empty for an ungoverned host profile, whose
+/// limits nothing enforces). Removed only with the accounting, so
+/// unproven custody keeps its CPUs as it keeps its slot.
+#[derive(Clone)]
+struct RunningJob {
+    key: (String, u64),
+    res: Resources,
+    cpus: Vec<u32>,
+}
+type Running = Vec<RunningJob>;
 
 /// Server-granted bounds for one claimed attempt.
 #[derive(Clone, Copy)]
@@ -266,14 +276,14 @@ fn attempt_bytes(dir: &Path) -> u64 {
 /// A governed worker also keeps finished attempts inside the configured
 /// disk left over by running declarations, so twenty retained images
 /// cannot far exceed the disk admission accounts for.
-fn prune_attempts(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) {
+fn prune_attempts(cfg: &WorkerConfig, running: &[RunningJob]) {
     let dir = cfg.state_dir.join("attempts");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
     let live: Vec<String> = running
         .iter()
-        .map(|((id, g), _)| format!("{id}-g{g}"))
+        .map(|j| format!("{}-g{}", j.key.0, j.key.1))
         .collect();
     let mut done: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
@@ -294,7 +304,7 @@ fn prune_attempts(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) {
         cfg.disk_bytes.saturating_sub(
             running
                 .iter()
-                .fold(0u64, |n, (_, r)| n.saturating_add(r.disk_bytes)),
+                .fold(0u64, |n, j| n.saturating_add(j.res.disk_bytes)),
         )
     } else {
         u64::MAX
@@ -319,7 +329,8 @@ fn lease_deadline(lease_ms: u64) -> Duration {
 }
 
 enum Admission {
-    Admitted(Profile),
+    /// The profile and the CPU set allocated with the accounting.
+    Admitted(Profile, Vec<u32>),
     /// This job id is already running here: drop the copy silently. A
     /// report against it could finish the legitimate attempt server-side.
     Duplicate,
@@ -329,7 +340,8 @@ enum Admission {
 /// Every local admission rule decided atomically under the accounting
 /// lock, inserting the accounting only on admission: duplicate job id
 /// (any generation), veto, slots, profile/class, submitter, labels,
-/// CPU/memory/disk against all running work, and exclusivity. A refused
+/// CPU/memory/disk against all running work, exclusivity, and the
+/// CPU set an enforced job is pinned to. A refused
 /// or duplicate copy therefore has no accounting to erase, no attempt
 /// directory, and no lease thread.
 fn admit(
@@ -339,7 +351,7 @@ fn admit(
     job: &Job,
     generation: u64,
 ) -> Admission {
-    if running.iter().any(|((id, _), _)| *id == job.id) {
+    if running.iter().any(|j| j.key.0 == job.id) {
         return Admission::Duplicate;
     }
     let r = &job.spec.resources;
@@ -350,7 +362,7 @@ fn admit(
     let used = |f: &dyn Fn(&Resources) -> u64| {
         running
             .iter()
-            .fold(0u64, |n, (_, o)| n.saturating_add(f(o)))
+            .fold(0u64, |n, j| n.saturating_add(f(&j.res)))
     };
     // Governed: the snapshot envelope (and host-available memory) is the
     // cap, rechecked here so a relayed or racing claim cannot override it.
@@ -420,7 +432,7 @@ fn admit(
             "resources over this worker's free capacity ({} millicores, {} memory bytes free)",
             cpu_free, memory_free
         ))
-    } else if (r.exclusive && !running.is_empty()) || running.iter().any(|(_, o)| o.exclusive) {
+    } else if (r.exclusive && !running.is_empty()) || running.iter().any(|j| j.res.exclusive) {
         Some("exclusive attempt would not be alone".into())
     } else {
         None
@@ -428,6 +440,27 @@ fn admit(
     match refusal {
         Some(e) => Admission::Refused(e),
         None => {
+            let profile = profile.unwrap().clone();
+            // An enforced job — governed host, or any container —
+            // takes its CPU set here, against the sets running jobs
+            // hold and under the same lock, so two admissions cannot
+            // both be handed the last unheld CPUs. An ungoverned host
+            // profile enforces no quota either, and reserving CPUs
+            // nothing pins it to would only mislead the allocator.
+            let cpus = if gov.is_some() || profile.executor.kind != "host" {
+                let pool = match cpuset::allowed() {
+                    Ok(p) => p,
+                    Err(e) => return Admission::Refused(e),
+                };
+                let held: Vec<(u64, &[u32])> = running
+                    .iter()
+                    .filter(|j| !j.cpus.is_empty())
+                    .map(|j| (j.res.millicores(), &j.cpus[..]))
+                    .collect();
+                cpuset::allocate(&pool, &held, r.millicores())
+            } else {
+                vec![]
+            };
             // The declaration is the aggregate memory floor from this
             // moment — setup and a shed included — or no admission.
             if let Some(g) = gov {
@@ -437,14 +470,18 @@ fn admit(
                     return Admission::Refused(e);
                 }
             }
-            running.push(((job.id.clone(), generation), r.clone()));
+            running.push(RunningJob {
+                key: (job.id.clone(), generation),
+                res: r.clone(),
+                cpus: cpus.clone(),
+            });
             if gov.is_some() {
                 // Before this attempt's image exists, not only after an
                 // attempt finishes: retained plus running stays inside
                 // the configured disk at every admission.
                 prune_attempts(cfg, running);
             }
-            Admission::Admitted(profile.unwrap().clone())
+            Admission::Admitted(profile, cpus)
         }
     }
 }
@@ -548,7 +585,7 @@ pub fn run(
                                 job.id
                             ),
                             Admission::Refused(e) => report_refusal(&ctx, &job, grant, &e),
-                            Admission::Admitted(profile) => {
+                            Admission::Admitted(profile, cpus) => {
                                 let (c, r) = (ctx.clone(), running.clone());
                                 let key = (job.id.clone(), grant.generation);
                                 let (job2, key2) = (job.clone(), key.clone());
@@ -562,7 +599,7 @@ pub fn run(
                                 let held = unproven.clone();
                                 match std::thread::Builder::new().spawn(move || {
                                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                        || execute(&c, &job2, grant, &profile, &held),
+                                        || execute(&c, &job2, grant, &profile, &cpus, &held),
                                     ));
                                     let snapshot = {
                                         let mut r = r.lock().unwrap();
@@ -572,7 +609,7 @@ pub fn run(
                                                 key2
                                             );
                                         } else {
-                                            r.retain(|(x, _)| x != &key2);
+                                            r.retain(|j| j.key != key2);
                                             if let Some(g) = &c.governor {
                                                 g.release_declared(&key2);
                                             }
@@ -583,7 +620,7 @@ pub fn run(
                                 }) {
                                     Ok(_) => continue, // fill other free slots
                                     Err(e) => {
-                                        running.lock().unwrap().retain(|(x, _)| x != &key);
+                                        running.lock().unwrap().retain(|j| j.key != key);
                                         if let Some(g) = &ctx.governor {
                                             g.release_declared(&key);
                                         }
@@ -627,11 +664,11 @@ pub fn run(
 
 fn advertise(
     cfg: &WorkerConfig,
-    running: &[((String, u64), Resources)],
+    running: &[RunningJob],
     gov: Option<&Arc<governor::Runtime>>,
 ) -> Advertisement {
     let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists());
-    let used = |f: &dyn Fn(&Resources) -> u64| running.iter().map(|(_, r)| f(r)).sum::<u64>();
+    let used = |f: &dyn Fn(&Resources) -> u64| running.iter().map(|j| f(&j.res)).sum::<u64>();
     // Governed totals are the ceiling, so oversize submit refusal is
     // honest; free is the envelope now in force.
     let (total_milli, total_memory, free_milli, free_memory, governor) = match gov {
@@ -682,7 +719,7 @@ fn advertise(
         can_claim: !vetoed
             && !frozen
             && (running.len() as u64) < cfg.slots
-            && !running.iter().any(|(_, r)| r.exclusive),
+            && !running.iter().any(|j| j.res.exclusive),
         cpu_millicores: total_milli,
         free_cpu_millicores: free_milli.min(total_milli),
         governor,
@@ -1278,7 +1315,14 @@ fn collect_outputs(
     })
 }
 
-fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &AtomicBool) {
+fn execute(
+    ctx: &Ctx,
+    job: &Job,
+    grant: Grant,
+    profile: &Profile,
+    cpus: &[u32],
+    unproven: &AtomicBool,
+) {
     let generation = grant.generation;
     let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
     if let Err(e) = lease.start_renewal(ctx.clone()) {
@@ -1322,7 +1366,7 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
     // cgroup guard kills what remains, on every exit path, after
     // artifacts are collected.
     let job_cg = match &ctx.governor {
-        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources) {
+        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources, cpus) {
             Ok(c) => Some(c),
             Err(e) => return fail_setup(&mut log, e),
         },
@@ -1392,10 +1436,13 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         &profile.executor,
         &profile.argv,
         job,
-        &attempt,
-        &work,
-        &checkout,
+        &executor::AttemptDirs {
+            attempt: &attempt,
+            work: &work,
+            checkout: &checkout,
+        },
         &profile.network,
+        cpus,
     ) {
         Ok(p) => p,
         Err(e) => {

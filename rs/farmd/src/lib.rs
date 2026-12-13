@@ -19,6 +19,8 @@
 
 /// Command-line interface.
 pub mod cli;
+/// Per-job CPU sets beside the CPU quota.
+pub mod cpuset;
 /// Host and per-job container executors.
 pub mod executor;
 /// Foreground-aware cgroup governor for a worker.

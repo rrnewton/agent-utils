@@ -156,16 +156,32 @@ impl Farm {
         c.spawn().unwrap()
     }
     fn submit(&self, key: &str, profile: &str, timeout: u64) -> String {
+        self.submit_milli(key, profile, timeout, 1000)
+    }
+    fn submit_milli(&self, key: &str, profile: &str, timeout: u64, milli: u64) -> String {
         self.call(
             "submit",
             json!({"idempotency_key": key, "label": key, "class": "ci", "profile": profile,
                 "input": {"kind": "none"},
-                "resources": {"cpus": 1, "memory_bytes": 67_108_864u64, "disk_bytes": 0, "exclusive": false},
+                "resources": {"cpus": milli.div_ceil(1000), "cpu_millicores": milli,
+                    "memory_bytes": 67_108_864u64, "disk_bytes": 0, "exclusive": false},
                 "requirements": [], "timeout_secs": timeout, "max_attempts": 1, "outputs": ["out.txt"]}),
         )["job"]["id"]
             .as_str()
             .unwrap()
             .into()
+    }
+    fn out_text(&self, id: &str, s: &Value) -> String {
+        let (_, bytes) = farmd::request(
+            &self.addr,
+            &self.key,
+            Some(&self.tokens["me"]),
+            "get-blob",
+            json!({"job_id": id, "sha256": s["job"]["artifacts"][0]["sha256"]}),
+            &[],
+        )
+        .unwrap();
+        String::from_utf8(bytes).unwrap()
     }
     fn wait_state(&self, id: &str, states: &[&str]) -> Value {
         wait_until(&format!("{id} in {states:?}"), || {
@@ -186,10 +202,38 @@ const GUEST: &str = r#"
 #include <string.h>
 #include <unistd.h>
 #include <net/if.h>
+#include <sys/wait.h>
+static void dump(FILE *f, const char *dir, const char *name) {
+    char path[640], buf[256] = "unreadable";
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *g = fopen(path, "r");
+    if (g) { if (!fgets(buf, sizeof buf, g)) strcpy(buf, "empty"); fclose(g); }
+    buf[strcspn(buf, "\n")] = 0;
+    fprintf(f, "%s=%s\n", name, buf);
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "long")) {
         FILE *f = fopen("/work/started", "w"); fputs("1", f); fclose(f);
         for (;;) sleep(60);
+    }
+    if (argc > 1 && !strcmp(argv[1], "nproc")) {
+        /* The container's own cgroup: its private root, or the path
+           /proc/self/cgroup names where the namespace is shared. */
+        char dir[512] = "/sys/fs/cgroup", line[512] = "";
+        FILE *c = fopen("/proc/self/cgroup", "r");
+        if (c && fgets(line, sizeof line, c) && !strncmp(line, "0::", 3)) {
+            line[strcspn(line, "\n")] = 0;
+            if (strcmp(line + 3, "/")) snprintf(dir, sizeof dir, "/sys/fs/cgroup%s", line + 3);
+        }
+        if (c) fclose(c);
+        char probe[640]; snprintf(probe, sizeof probe, "%s/cpu.max", dir);
+        if (access(probe, R_OK)) strcpy(dir, "/sys/fs/cgroup");
+        FILE *f = fopen("/work/out.txt", "w");
+        dump(f, dir, "cpu.max"); dump(f, dir, "cpuset.cpus.effective");
+        fputs("nproc=", f); fflush(f);
+        if (!fork()) { dup2(fileno(f), 1); execl("/nproc", "nproc", (char *)0); _exit(127); }
+        int st = 0; wait(&st); fclose(f);
+        return WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : 3;
     }
     char ifs[256] = "";
     struct if_nameindex *ix = if_nameindex();
@@ -201,6 +245,15 @@ int main(int argc, char **argv) {
     fclose(f); puts("guest-log"); return 0;
 }
 "#;
+
+/// The host's real `nproc`, copied into the scratch image: the
+/// container proof runs the binary a build tool would, not a probe
+/// farmd wrote to agree with itself.
+fn host_nproc() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join("nproc"))
+        .find(|p| p.is_file())
+}
 
 /// Build a scratch image locally; None (with the reason printed) where
 /// Podman, a compiler, or rootless builds are unavailable. No pull.
@@ -219,13 +272,22 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
         );
         return None;
     }
-    // Dynamically linked guest plus its loader and libc, at host paths.
-    let ldd = run(Command::new("ldd").arg(ctx.join("guest")));
-    for word in String::from_utf8_lossy(&ldd.stdout).split_whitespace() {
-        if word.starts_with('/') {
-            let dst = ctx.join(word.trim_start_matches('/'));
-            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            std::fs::copy(word, &dst).unwrap();
+    // Dynamically linked guest (and nproc where the host has one)
+    // plus their loader and libc, at host paths.
+    if let Some(n) = host_nproc() {
+        std::fs::copy(&n, ctx.join("nproc")).unwrap();
+    }
+    for bin in ["guest", "nproc"] {
+        if !ctx.join(bin).exists() {
+            continue;
+        }
+        let ldd = run(Command::new("ldd").arg(ctx.join(bin)));
+        for word in String::from_utf8_lossy(&ldd.stdout).split_whitespace() {
+            if word.starts_with('/') {
+                let dst = ctx.join(word.trim_start_matches('/'));
+                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                std::fs::copy(word, &dst).unwrap();
+            }
         }
     }
     std::fs::write(ctx.join("Containerfile"), "FROM scratch\nCOPY . /\n").unwrap();
@@ -317,6 +379,7 @@ fn podman_job_custody_and_negatives() {
     farm.worker(json!({
         "boxed": profile(argv("quick"), ex(&image)),
         "long": profile(argv("long"), ex(&image)),
+        "nproc": profile(argv("nproc"), ex(&image)),
         "missing": profile(argv("quick"), ex(&missing)),
         "absent": profile(argv("quick"), json!({"kind": "podman", "image": image,
             "binary": "/nonexistent/podman", "storage_root": storage})),
@@ -353,6 +416,50 @@ fn podman_job_custody_and_negatives() {
         "{s}"
     );
     assert_eq!(containers_left(&storage), "");
+
+    // Fractional CPU inside a real container: the quota bounds CPU
+    // time and the cpuset makes the host's own nproc report the ceil
+    // width, not this box. 1500 millicores needs two allowed CPUs to
+    // mean anything; 500 proves a fraction never reports zero or two.
+    if host_nproc().is_some() {
+        let pool = farmd::cpuset::allowed().unwrap().len();
+        let mut cases = vec![(500u64, 1usize)];
+        if pool >= 2 {
+            cases.push((1500, 2));
+        } else {
+            eprintln!("SKIP container nproc 1500: only {pool} allowed CPU");
+        }
+        for (milli, width) in cases {
+            let id = farm.submit_milli(&format!("nproc{milli}"), "nproc", 60, milli);
+            let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+            assert_eq!(s["job"]["state"], "succeeded", "{milli}: {s}");
+            let text = farm.out_text(&id, &s);
+            println!("MEASURED container {milli} millicores: {text:?}");
+            let field = |k: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .unwrap_or_else(|| panic!("{k} missing in {text:?}"))
+                    .trim()
+                    .to_string()
+            };
+            assert_eq!(field("nproc="), width.to_string(), "{milli}: {text}");
+            let set = farmd::cpuset::parse(&field("cpuset.cpus.effective="))
+                .unwrap_or_else(|| panic!("cpuset in {text:?}"));
+            assert_eq!(set.len(), width, "{milli}: {text}");
+            let quota: Vec<u64> = field("cpu.max=")
+                .split_whitespace()
+                .map(|v| v.parse().unwrap_or_else(|_| panic!("cpu.max in {text:?}")))
+                .collect();
+            assert_eq!(
+                quota[0] * 1000,
+                milli * quota[1],
+                "{milli}: quota beside the set: {text}"
+            );
+        }
+        assert_eq!(containers_left(&storage), "");
+    } else {
+        eprintln!("SKIP container nproc: no nproc on PATH");
+    }
 
     for (key, why) in [
         ("missing", "image-absent"),
@@ -447,7 +554,7 @@ if mode == "daemon-down" and a[:1] in (["rm"], ["container"], ["stop"], ["kill"]
 if a[:1] == ["info"] and mode.startswith("podman"):
     print(json.dumps({{"version": {{"Version": "0-fake"}},
         "host": {{"arch": "amd64", "cgroupVersion": "v2",
-                 "cgroupControllers": ["cpu", "memory"] + ([] if mode == "podman-no-pids" else ["pids"]),
+                 "cgroupControllers": ([] if mode == "podman-no-cpuset" else ["cpuset"]) + ["cpu", "memory"] + ([] if mode == "podman-no-pids" else ["pids"]),
                  "security": {{"rootless": True}}}},
         "store": {{"graphRoot": "/fake", "graphDriverName": "overlay"}}}}))
 elif a[:1] == ["info"]:
@@ -529,7 +636,7 @@ fn docker_fake_cli_contract_and_doctor() {
         assert!(text.contains(want), "doctor missing {want:?}:\n{text}");
     }
     farm.worker(profiles);
-    let id = farm.submit("boxed", "boxed", 60);
+    let id = farm.submit_milli("boxed", "boxed", 60, 1500);
     let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
     assert_eq!(s["job"]["state"], "succeeded", "{s}");
     let calls: Vec<Vec<String>> = std::fs::read_to_string(&log)
@@ -545,7 +652,7 @@ fn docker_fake_cli_contract_and_doctor() {
         "--read-only",
         "--cap-drop=ALL",
         "no-new-privileges",
-        "--cpus=1.000",
+        "--cpus=1.500",
         "--memory=67108864",
         "--memory-swap=67108864",
         "--user=0:0",
@@ -557,6 +664,17 @@ fn docker_fake_cli_contract_and_doctor() {
     ] {
         assert!(joined.contains(want), "run argv missing {want:?}: {joined}");
     }
+    // The set beside the quota: ceil(1500/1000) CPUs, or the whole
+    // allowed pool on a one-CPU host.
+    let set = run
+        .iter()
+        .find_map(|a| a.strip_prefix("--cpuset-cpus="))
+        .unwrap_or_else(|| panic!("no --cpuset-cpus in {joined}"));
+    assert_eq!(
+        farmd::cpuset::parse(set).unwrap().len(),
+        2.min(farmd::cpuset::allowed().unwrap().len()),
+        "{joined}"
+    );
     for banned in [
         "sock",
         "--privileged",
@@ -667,6 +785,7 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
         ("v1", "docker"),
         ("empty-arch", "docker"),
         ("podman-no-pids", "podman"),
+        ("podman-no-cpuset", "podman"),
     ] {
         let (bin, log) = fake_cli(&farm.dir, name, name, &image);
         logs.push(log);
@@ -682,6 +801,7 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
         ("v1", "runtime-cgroup-unsupported"),
         ("empty-arch", "image-arch-mismatch"),
         ("podman-no-pids", "runtime-controllers-missing"),
+        ("podman-no-cpuset", "runtime-controllers-missing"),
     ] {
         let id = farm.submit(key, key, 60);
         let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
@@ -1105,7 +1225,7 @@ fn bare_doctor_reports_only_runtimes_on_path() {
     // PATH in any sense exec would recognise.
     std::fs::write(
         bin.join("podman"),
-        "#!/bin/sh\necho '{\"version\":{\"Version\":\"0-fake\"},\"host\":{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[\"cpu\",\"memory\",\"pids\"],\"security\":{\"rootless\":true}},\"store\":{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}'\n",
+        "#!/bin/sh\necho '{\"version\":{\"Version\":\"0-fake\"},\"host\":{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[\"cpuset\",\"cpu\",\"memory\",\"pids\"],\"security\":{\"rootless\":true}},\"store\":{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}'\n",
     )
     .unwrap();
     std::fs::set_permissions(bin.join("podman"), std::fs::Permissions::from_mode(0o755)).unwrap();

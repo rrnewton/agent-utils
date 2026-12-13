@@ -227,7 +227,9 @@ fn measure(cg: &str, label: &str) -> f64 {
     cores
 }
 fn scope_available() -> bool {
-    let ok = Command::new("systemd-run")
+    // Delegation must carry every controller the governor requires,
+    // cpuset included, or this host is the environment, not a failure.
+    let scope = Command::new("systemd-run")
         .args([
             "--user",
             "--scope",
@@ -238,12 +240,20 @@ fn scope_available() -> bool {
             "-p",
             "Delegate=yes",
             "--",
-            "/bin/true",
+            "python3",
+            "-c",
+            "rel=[l[3:].strip() for l in open('/proc/self/cgroup') if l.startswith('0::')][0]; print(open('/sys/fs/cgroup'+rel+'/cgroup.controllers').read())",
         ])
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+        .output();
+    let ok = scope.is_ok_and(|o| {
+        o.status.success()
+            && ["cpuset", "cpu", "memory", "pids"].iter().all(|c| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .any(|x| x == *c)
+            })
+    });
     // The expectations are for a 4-core / 512 MiB base with a disk
     // mechanism: an ancestor cap below that, or no FUSE tools, is the
     // environment, not the code — skip loudly (or fail if required).
@@ -356,6 +366,45 @@ fn governed_present_idle_return_measured() {
     );
     let idle = measure(&cg, "idle 100% two 1.5-core jobs");
     assert!(idle <= 3.35, "idle {idle}");
+    // Each 1.5-core job: its quota, two visible CPUs, disjoint from
+    // the other job (the base proven above has four), and the payload
+    // itself allowed exactly that set — what nproc would report.
+    let mut sets = Vec::new();
+    for id in [&a, &b] {
+        let root = format!("{cg}/job-{id}-g1");
+        assert_eq!(
+            std::fs::read_to_string(format!("{root}/cpu.max"))
+                .unwrap()
+                .trim(),
+            "150000 100000"
+        );
+        let set = farmd::cpuset::parse(
+            &std::fs::read_to_string(format!("{root}/cpuset.cpus.effective")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set.len(), 2, "{id}: {set:?}");
+        let pid = std::fs::read_to_string(format!("{root}/supervisor/cgroup.procs"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let allowed = farmd::cpuset::parse(
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(allowed, set, "{id} payload affinity");
+        sets.push(set);
+    }
+    assert!(
+        sets[0].iter().all(|c| !sets[1].contains(c)),
+        "disjoint cpusets: {sets:?}"
+    );
+    println!("MEASURED governed cpusets: {sets:?} at 1500 millicores each");
     f.presence(r#"{"state":"present"}"#);
     wait_until("shed", || (f.governor()["cpu_percent"] == 50).then_some(()));
     std::thread::sleep(Duration::from_millis(500));
