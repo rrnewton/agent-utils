@@ -9,7 +9,7 @@ rootless containers), or HTCondor answering the same client CLI
 ```bash
 rs/farmd/install.sh
 ~/.local/share/farmd/demo.sh ~/.local/bin/farmd "$(mktemp -d)"
-farmd quickstart
+~/.local/bin/farmd quickstart
 ```
 
 Also bundled: `container-demo.sh` (one real digest-pinned rootless
@@ -27,5 +27,5 @@ threat model and gaps.
 
 ```bash
 ~/.local/share/farmd/bundle-demo.sh ~/.local/bin/farmd "$(mktemp -d)"
-~/.local/share/farmd/container-demo.sh ~/.local/bin/farmd "$(mktemp -d)" name@sha256:<digest>
+~/.local/share/farmd/container-demo.sh ~/.local/bin/farmd "$(mktemp -d)" name@sha256:DIGEST
 ```

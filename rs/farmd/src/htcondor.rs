@@ -1400,6 +1400,7 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
     // bound, so a missing/malformed/zero/ambiguous .job.ad must run
     // nothing, never default to generation 1.
     let generation = read_cap(&scratch.join(".job.ad"), 1 << 20)
+        .filter(|b| b.len() <= 1 << 20)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .and_then(|t| {
             let mut v = t.lines().filter_map(|l| {

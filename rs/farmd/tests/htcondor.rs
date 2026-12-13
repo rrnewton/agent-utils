@@ -563,11 +563,18 @@ fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
 fn unknown_starts_run_nothing() {
     // B2: missing, zero, malformed or ambiguous NumJobStarts is
     // could-not-run by name, never generation 1.
+    // Over the 1 MiB cap the duplicate sits past the truncation point:
+    // a capped read alone would see one valid count and run.
+    let oversize = format!(
+        "NumJobStarts = 1\n{}\nNumJobStarts = 1\n",
+        "#".repeat(1 << 20)
+    );
     for (name, ad) in [
         ("absent", None),
         ("zero", Some("NumJobStarts = 0\n")),
         ("junk", Some("NumJobStarts = soon\n")),
         ("twice", Some("NumJobStarts = 1\nNumJobStarts = 1\n")),
+        ("oversize", Some(oversize.as_str())),
     ] {
         let f = Farm::new(name);
         f.submit(name);

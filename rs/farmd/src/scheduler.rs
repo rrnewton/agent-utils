@@ -134,7 +134,10 @@ impl Scheduler for ReferenceScheduler {
         // blob locally): a bundle the server already stores for this
         // submitter is not sent again. The server re-proves the hash;
         // a missing or corrupt stored blob falls back to full bytes.
-        if !input_blob.is_empty() {
+        // Only git-bundle: any other kind sends its bytes whole, so the
+        // server refuses them (e.g. none takes no blob) instead of an
+        // empty have/want resubmit silently dropping them.
+        if spec.input.kind == "git-bundle" && !input_blob.is_empty() {
             let sha = sha256_hex(input_blob);
             if self.call("have-blob", json!({"sha256": sha}), &[])?.0["have"] == true {
                 let mut stored = spec.clone();

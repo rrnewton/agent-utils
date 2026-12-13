@@ -81,7 +81,12 @@ mint_token() {
     chmod 600 "$tmp" && mv "$tmp" "$file"
   else rm -f "$tmp"; return 1; fi
 }
+mint_token me submitter "$HOME/.config/farmd/me.token"
 ```
+
+Call it once per identity, with that identity's role and file, and run
+mints for one destination sequentially: the check-then-rename is not
+atomic against a concurrent writer of the same file.
 
 If a token file is lost, the token cannot be recovered from its hash.
 Drain the worker, revoke that ID, mint a new token, and restart the client
@@ -91,7 +96,10 @@ The same six client verbs also run on HTCondor, picked by one config file
 (`--backend-config FILE` instead of the reference options), with the
 execute box running only its own configured profiles through
 `farmd htcondor wrapper`. One real container job on a loopback
-IDTOKENS pool, keyless execute box:
+IDTOKENS pool, keyless execute box. It needs rootless Podman, `cc`, and
+an unpacked upstream HTCondor tarball at the last argument
+(`usr/{bin,sbin,lib64,libexec,share}` and `etc/condor`); it builds a
+scratch guest image locally and pulls nothing:
 
 ```bash
 python3 rs/farmd/htcondor-demo.py ~/.local/bin/farmd "$(mktemp -d)" /path/to/condor

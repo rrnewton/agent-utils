@@ -260,7 +260,7 @@ records mean `cpus * 1000`), a worker may configure `cpu_millicores`, and
 container `--cpus` carries the fraction.
 
 Quota is not width: under `cpu.max` alone affinity reports the host
-(measured at the test host's full width under a 1.5-core quota; dated measurement in OSS_HANDOFF.md), so tools that size themselves that way
+(measured at the test host's full width under a 1.5-core quota; summary in OSS_HANDOFF.md, which links the dated report), so tools that size themselves that way
 spawn host-many threads. **A cpuset is opt-in, default off.** By
 default an enforced job — a container, or a governed host job — gets
 the quota plus thread-cap environment derived from its shape,

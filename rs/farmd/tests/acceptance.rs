@@ -487,6 +487,17 @@ fn git_bundle_exact_commit_tampered_and_wrong_tree() {
         .call("other", "submit", again, &[])
         .unwrap_err()
         .starts_with("blob-missing"));
+    // Have/want is git-bundle only: a none spec carrying bytes this
+    // submitter already owns must reach the server whole and be refused,
+    // not resubmitted empty with the blob silently dropped.
+    {
+        use farmd::scheduler::{ReferenceScheduler, Scheduler};
+        let sched = ReferenceScheduler::new(f.addr.clone(), f.tokens["me"].clone(), f.key.clone());
+        let none: farmd::SubmitBody =
+            serde_json::from_value(spec("none-with-owned-blob", "check")).unwrap();
+        let err = sched.submit(&none, &bundle).unwrap_err();
+        assert!(err.starts_with("bad-input: none takes no blob"), "{err}");
+    }
     // A branch name is not an input.
     let mut s = job("branch", &tree);
     s["input"]["commit"] = json!("main");
