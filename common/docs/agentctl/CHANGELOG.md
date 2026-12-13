@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.14] - 2026-12-13
+
+### Fixed
+
+- The landing queue refuses state it cannot read back (#3028
+  landing-queue-state-failures). A hold whose queue would pass the
+  reader's 1 MiB cap is refused with the size and the cap named and
+  the file left alone, where ordinary holds accumulating past a
+  truncating reader used to poison the queue for `--list`, a drop and
+  the watcher alike. A pipe, link, directory, public mode or hard
+  link where the queue or its lock belongs is refused instead of
+  hanging a finish pass or a writer, a lock replaced while a writer
+  waits is refused by name, and the write is a unique private
+  temporary renamed into place with its directory synced. A present
+  queue is revalidated as one hold per valid agent with whole
+  releases and finite times, a write returns the queue after the
+  day-old prune, and dropping a hold from a queue that is not there
+  creates nothing.
+
 ## [0.3.13] - 2026-12-13
 
 ### Fixed
