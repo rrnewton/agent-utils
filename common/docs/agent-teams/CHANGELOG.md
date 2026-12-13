@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.1.2] - 2026-12-13
+
+### Fixed
+
+- Backups beside an entry stay bounded (#856 agent-teams-seq-backups):
+  every JSON write leaves at most twenty timestamped backups of that
+  name, fixed files in `backups/<stem>/` and everything else — outbox
+  and ledger entries, notices, keys, `teams.json` — beside its file,
+  where entry pruning already finds them. A stuck entry rewritten every
+  pump no longer piles one up per pump forever, and the backup a write
+  just copied is always kept, whatever the clock did.
+
 ## [0.1.1] - 2026-12-13
 
 ### Fixed
