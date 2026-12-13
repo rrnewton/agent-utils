@@ -363,6 +363,7 @@ class _FakeMounts:
         *,
         sudo: bool = False,
         timeout: float | None = None,
+        stdin: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         if argv[:2] == ["mount", "--bind"]:
@@ -2287,6 +2288,7 @@ class _FakeBtrfs(_FakeMounts):
         *,
         sudo: bool = False,
         timeout: float | None = None,
+        stdin: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if argv[:3] == ["btrfs", "subvolume", "create"]:
             self.calls.append(list(argv))
