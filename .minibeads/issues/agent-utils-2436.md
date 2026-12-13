@@ -73,20 +73,25 @@ included, skips it. Typed failures and the union of generic approval
 phrases stay ungated. The full pass and auto-interrupt use the
 observation, the quick check reads each record once for the blocked
 loop and its sweeps, and the other callers pass the harness they
-already held. The strict shape keeps the 24-row window and needs no
-editor, the last contiguous run of at least two exact known choice
-rows numbered contiguously with at most one cursor, the nearest
-`Message from ` heading above it (the message between is free text),
-and the #2421 hint, closing-rule and status tail, with one peer-only
-exception: Muse's known terminals panel (`main · ` header and tree
-rows, states unread) may stand between the rule and the status line,
-where the panel captures draw it. The command form keeps the strict
-tail, because no capture shows it over a panel and recognising it
-sends Escape. No capture holds the peer dialog and the panel together
-either, so the test splices the recorded shell and sub-agent panel
-rows into both recorded dialogs and pins the panel's place and header.
-Both recorded dialogs and a partial two- or three-row screen still
-read, focused or not.
+already held. The strict shape needs no editor, the last contiguous
+run of at least two exact known choice rows numbered contiguously
+with at most one cursor, and the #2421 hint, closing-rule and status
+tail, with one peer-only exception: Muse's known terminals panel
+(`main · ` header and tree rows, states unread) may stand between the
+rule and the status line, where the panel captures draw it. The menu
+and tail are located and validated first, and the 24-row budget then
+ends at the menu and holds the nearest `Message from ` heading above
+it (the message between is free text), so the hints, rule, panel and
+status below do not consume it and a panel, whose tree rows the tail
+does not cap, cannot hide a dialog that fits; a heading a longer
+message pushed beyond those rows still misses. The command form keeps
+the strict tail, because no capture shows it over a panel and
+recognising it sends Escape. No capture holds the peer dialog and the
+panel together either, so the test splices the recorded shell and
+sub-agent panel rows into both recorded dialogs, pins the panel's
+place and header, and at the budget boundary expands the recorded
+focused message and the panel's tree rows. Both recorded dialogs and
+a partial two- or three-row screen still read, focused or not.
 
 Risk stated, not solved: a new Muse hint or a status row without
 ` · ` will miss the dialog for notices and key guards, as #2421
@@ -96,6 +101,6 @@ needs an exact composer); urgent Escape is the sharp edge, and no
 unrecorded hint was invented. Focused Rust tests passed (27 library
 tests and the 36-test TUI prompts target), with agentctl clippy and
 formatting clean and the wrappers unset; the broad validation was
-not run. The panel fix then passed the 5 peer-dialog and 11 Muse TUI
-library tests and the same 36-test target, clippy and formatting
-clean.
+not run. The panel fix and its dialog-anchored budget then passed
+the 5 peer-dialog and 11 Muse TUI library tests and the same 36-test
+target, clippy and formatting clean.

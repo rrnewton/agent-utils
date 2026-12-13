@@ -572,12 +572,13 @@ const PEER_APPROVAL_CHOICES: [&str; 4] = [
 /// #2421 deny sweep reports it only).
 ///
 /// The shape is the live dialog's, not its words (#2436): no Muse editor is
-/// drawn, the menu is the last contiguous run of option rows in the window —
+/// drawn, the menu is the last contiguous run of option rows on the screen —
 /// at least two, each carrying its own known choice exactly (ASCII case
 /// aside), numbered contiguously, at most one cursor — a `Message from `
-/// heading stands above it (the message between is free text), and below the
-/// menu only the #2421 tail, with Muse's known terminals panel allowed
-/// between the closing rule and the status line
+/// heading stands above it within the 24 rows ending at the menu (the
+/// message between is free text), and below the menu only the #2421 tail,
+/// with Muse's known terminals panel allowed between the closing rule and
+/// the status line
 /// ([`crate::harness_tui::muse::live_peer_dialog_tail`]; the command form,
 /// whose recognition sends a key, keeps the strict tail). So a doc comment
 /// naming the heading and all four choices, or a capture quoted above an
@@ -595,26 +596,26 @@ pub(crate) fn peer_approval_prompt_line(screen: &str) -> Option<String> {
     }
     let rows: Vec<&str> = clean.lines().collect();
     let last = rows.iter().rposition(|row| !row.trim().is_empty())?;
-    // The dialog is taller than the generic prompt window: heading, message and four
-    // choices, plus a navigation hint once the menu has focus. A heading a long peer
-    // message pushed out of these rows already failed before #2436.
-    let window = &rows[(last + 1).saturating_sub(24)..=last];
-    // Quoted option rows touching the menu join its run and fail it; the
-    // real dialog puts a blank row before its menu.
-    let end = window
+    let rows = &rows[..=last];
+    // Locate and validate the menu and its tail before applying any row
+    // budget: the tail proves the menu stands at the live bottom, however
+    // many panel rows it holds, so the panel gets no say in the budget
+    // below. Quoted option rows touching the menu join its run and fail
+    // it; the real dialog puts a blank row before its menu.
+    let end = rows
         .iter()
         .rposition(|row| crate::harness_tui::option_row(row, '⟩').is_some())?;
     let mut start = end;
-    while start > 0 && crate::harness_tui::option_row(window[start - 1], '⟩').is_some() {
+    while start > 0 && crate::harness_tui::option_row(rows[start - 1], '⟩').is_some() {
         start -= 1;
     }
-    if !crate::harness_tui::muse::live_peer_dialog_tail(&window[end + 1..]) {
+    if !crate::harness_tui::muse::live_peer_dialog_tail(&rows[end + 1..]) {
         return None;
     }
     let mut offered = Vec::new();
     let mut cursors = 0;
     let mut first = None;
-    for (offset, row) in window[start..=end].iter().enumerate() {
+    for (offset, row) in rows[start..=end].iter().enumerate() {
         let (option, selected) = crate::harness_tui::option_row(row, '⟩')?;
         cursors += usize::from(selected);
         let choice = PEER_APPROVAL_CHOICES.get(option.number.checked_sub(1)?)?;
@@ -627,10 +628,15 @@ pub(crate) fn peer_approval_prompt_line(screen: &str) -> Option<String> {
     if offered.len() < 2 || cursors > 1 {
         return None;
     }
-    // The nearest heading above the menu: its row starts with the words,
-    // so a comment or tool output quoting them does not count.
+    // The 24-row budget is the dialog's, ending at the menu: the hints,
+    // rule, panel and status below it do not consume it, so a panel
+    // cannot hide a dialog that fits, while a heading a longer message
+    // pushed beyond it still misses. The nearest heading above the menu:
+    // its row starts with the words, so a comment or tool output quoting
+    // them does not count.
+    let above = rows.get((end + 1).saturating_sub(24)..start)?;
     const HEADING: &str = "Message from ";
-    let heading = window[..start].iter().rev().find_map(|row| {
+    let heading = above.iter().rev().find_map(|row| {
         let trimmed = row.trim();
         let prefix = trimmed.get(..HEADING.len())?;
         let rest = trimmed.get(HEADING.len()..)?;
@@ -17312,6 +17318,78 @@ mod tests {
                     "{screen}"
                 );
             }
+        }
+        // Panel rows do not consume the dialog's row budget. An
+        // 11-line message puts the focused heading exactly 24 rows
+        // from the screen bottom, so a bottom-anchored window found
+        // it only until a panel was drawn under it; the same dialog
+        // must read over a full panel, and over more tree rows than
+        // the budget itself, because the tail sets no cap on them
+        // and a merely larger window would only move the boundary.
+        // The budget still bounds the dialog: a 15-line message
+        // makes the heading the 24th row ending at the menu, and
+        // one more line pushes it out, panel or not.
+        let long_message = |lines: usize| {
+            let quoted = (1..=lines)
+                .map(|line| format!("  \"message line {line}\""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let screen = focused.replace(
+                "  \"The gate queue moved; may I re-run your shard on the new base?\"",
+                &quoted,
+            );
+            assert_ne!(screen, focused);
+            screen
+        };
+        let panel_rows = |items: usize| {
+            format!(
+                "{header}\n{}\n└ +2",
+                (1..=items)
+                    .map(|item| format!("├ ◆ item {item}  running"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        let spans = |screen: &str| {
+            let rows: Vec<&str> = screen.lines().collect();
+            let heading = rows
+                .iter()
+                .position(|row| row.starts_with("Message from "))
+                .unwrap();
+            let menu = rows
+                .iter()
+                .rposition(|row| row.trim() == "4. Block")
+                .unwrap();
+            (menu + 1 - heading, rows.len() - heading)
+        };
+        let fits_without_panel = long_message(11);
+        assert_eq!(spans(&fits_without_panel), (20, 24));
+        assert_eq!(
+            spans(&with_rows(&fits_without_panel, &panel_rows(4))),
+            (20, 30)
+        );
+        let at_budget = long_message(15);
+        assert_eq!(spans(&at_budget), (24, 28));
+        for screen in [
+            fits_without_panel.clone(),
+            with_rows(&fits_without_panel, &panel_rows(4)),
+            with_rows(&fits_without_panel, &panel_rows(30)),
+            at_budget.clone(),
+            with_rows(&at_budget, &panel_rows(4)),
+        ] {
+            assert_eq!(
+                peer_approval_prompt_line(&screen).as_deref(),
+                Some(
+                    "Message from coordinator (choices: Allow once / Reject once / \
+                     Allow for this session / Block)"
+                ),
+                "{screen}"
+            );
+        }
+        let over_budget = long_message(16);
+        assert_eq!(spans(&over_budget), (25, 29));
+        for screen in [over_budget.clone(), with_rows(&over_budget, &panel_rows(4))] {
+            assert!(peer_approval_prompt_line(&screen).is_none(), "{screen}");
         }
         // Only the known panel, only in its place: tree rows no header
         // opens, another header, a non-tree row, the panel below the
