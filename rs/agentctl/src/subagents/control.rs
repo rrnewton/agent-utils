@@ -228,6 +228,7 @@ pub(crate) struct Designation {
 /// overrides). Per-host state, never under a synced config directory: it
 /// lets other tools on this machine (`agent-teams coordinators`) discover
 /// who coordinates what, where, without scanning every harness.
+#[cfg(not(test))]
 pub(crate) fn host_index_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("AGENTCTL_COORDINATOR_INDEX_DIR") {
         return PathBuf::from(dir);
@@ -3044,6 +3045,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(json!({"cleared": previous.is_some(), "previous": previous}))
     }
 
+    #[cfg(test)]
+    fn host_index_directory(&self) -> PathBuf {
+        // #724: fixtures never write the real per-user index.
+        self.registry
+            .parent()
+            .map(|parent| parent.join("coordinator-index"))
+            .unwrap_or_else(|| self.registry.join("coordinator-index"))
+    }
+
+    #[cfg(not(test))]
+    fn host_index_directory(&self) -> PathBuf {
+        host_index_dir()
+    }
+
     /// Refresh this registry's host-index entry from its current
     /// designated record. Best-effort by design: the designation file is
     /// the authority, the index only a discovery cache, so a failure
@@ -3078,7 +3093,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "set_at": designation.set_at,
             "updated_at": now_seconds(),
         });
-        let directory = host_index_dir();
+        let directory = self.host_index_directory();
         agent::create_private_directory(&directory, "coordinator index", true, true)
             .map_err(|error| error.to_string())?;
         let path = host_index_path(&directory, &registry);
@@ -3088,7 +3103,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Drop this registry's host-index entry, if any.
     pub(crate) fn host_index_remove(&self) {
-        let path = host_index_path(&host_index_dir(), &self.registry_text());
+        let path = host_index_path(&self.host_index_directory(), &self.registry_text());
         let _ = fs::remove_file(path);
     }
 

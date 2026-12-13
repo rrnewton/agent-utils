@@ -461,6 +461,16 @@ fn an_empty_token_or_nonfinite_set_at_designation_designates_nobody() {
 }
 
 #[test]
+fn coordinator_set_writes_only_the_fixture_index() {
+    let fixture = Fixture::new();
+    register(&fixture, "coordinator", 88);
+    let manager = fixture.manager();
+    let result = manager.coordinator_set("coordinator").unwrap();
+    let index = fixture.root.join("coordinator-index");
+    assert!(std::fs::read_dir(&index).unwrap().count() == 1, "{result}");
+}
+
+#[test]
 fn manage_moves_control_and_refuses_itself_cycles_and_an_unproved_caller() {
     let fixture = Fixture::new();
     let coordinator = register(&fixture, "coordinator", 88);

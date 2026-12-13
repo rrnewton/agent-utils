@@ -79,6 +79,7 @@ impl Scratch {
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("AGENTCTL_AGENT", as_agent)
+            .env_remove("AGENTCTL_COORDINATOR_INDEX_DIR")
             .env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_PANE_ID")
             .env_remove("AGENTCLOUD_SESSION_ID")

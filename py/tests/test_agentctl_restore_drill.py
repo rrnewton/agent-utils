@@ -555,7 +555,7 @@ class Drill:
         for name in (
             "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_TAB_ID",
             "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH", "HERDR_ENV",
-            "WRKSLOTS_MACHINE",
+            "WRKSLOTS_MACHINE", "AGENTCTL_COORDINATOR_INDEX_DIR",
         ):
             env.pop(name, None)
         if self.socket is not None:
