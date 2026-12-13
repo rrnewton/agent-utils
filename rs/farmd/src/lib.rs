@@ -1153,17 +1153,28 @@ impl DeadlineStream {
             .filter(|d| !d.is_zero())
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "overall deadline"))
     }
+    /// The socket timeout set to the remaining time can fire before the
+    /// next `remaining` check; on these blocking sockets that EAGAIN is
+    /// the deadline, so name it the same either way.
+    fn named(e: std::io::Error) -> std::io::Error {
+        match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "overall deadline")
+            }
+            _ => e,
+        }
+    }
 }
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.stream.set_read_timeout(Some(self.remaining()?)).ok();
-        self.stream.read(buf)
+        self.stream.read(buf).map_err(Self::named)
     }
 }
 impl Write for DeadlineStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.stream.set_write_timeout(Some(self.remaining()?)).ok();
-        self.stream.write(buf)
+        self.stream.write(buf).map_err(Self::named)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.stream.flush()

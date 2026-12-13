@@ -1940,11 +1940,15 @@ mod tests {
                 .starts_with("unix-socket-in-use"),
             "live socket clobbered"
         );
-        // A full backlog: connect gives up inside its deadline.
+        // A full backlog: connect gives up inside its deadline. Shrink
+        // the queue first: the default is the host's somaxconn (4096
+        // here), so filling it as bound needs that many descriptors
+        // and any fixed bound below it trips before the queue fills.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
         let mut held = Vec::new();
         while let Ok(s) = unix_connect(&path, Duration::from_millis(50)) {
             held.push(s);
-            assert!(held.len() < 4096, "backlog never filled");
+            assert!(held.len() < 16, "backlog never filled");
         }
         let began = Instant::now();
         let e = unix_connect(&path, Duration::from_millis(200)).unwrap_err();

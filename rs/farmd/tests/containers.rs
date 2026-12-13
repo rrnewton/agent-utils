@@ -1044,7 +1044,8 @@ fn remote_runtime_env_refuses_local_unix_and_conf_scrub() {
     )
     .unwrap();
     let xdg = xdg.to_string_lossy().into_owned();
-    let pin = "[engine]\nremote=false\nenv=[]\n";
+    // pasta_options empty too: settled config cannot widen egress.
+    let pin = "[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n";
     let (ok, text) = doctor(
         &cfg,
         &[
