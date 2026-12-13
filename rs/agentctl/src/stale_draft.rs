@@ -1403,9 +1403,11 @@ message number {index:02}"
         let mut state: Value = fs::read_to_string(&shown_file)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| json!({"shown": {}}));
+            .unwrap_or_else(|| json!({"schema": "agentctl-failed-digest/v1", "shown": {}}));
         state["shown"][id] = json!(1.0);
-        fs::write(shown_file, state.to_string()).unwrap();
+        // As the digest writer leaves it: the schema, in a private file
+        // (#3034 failed-digest-state-failures).
+        crate::agent::atomic_json(&shown_file, &state).unwrap();
     }
 
     const LEFT: &str = "prompt left the composer without visible submission evidence";

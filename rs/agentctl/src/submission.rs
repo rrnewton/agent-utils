@@ -7140,9 +7140,12 @@ mod tests {
                 serde_json::json!({"error": error}).to_string(),
             )
             .unwrap();
-            std::fs::write(
-                queue.0.join(crate::failed_digest::SHOWN_FILE),
-                serde_json::json!({"shown": {"msg-1": 1.0}}).to_string(),
+            // As the digest writer leaves it: the schema, in a private
+            // file (#3034 failed-digest-state-failures).
+            crate::agent::atomic_json(
+                &queue.0.join(crate::failed_digest::SHOWN_FILE),
+                &serde_json::json!({"schema": "agentctl-failed-digest/v1",
+                                    "shown": {"msg-1": 1.0}}),
             )
             .unwrap();
             let digest = format!("{label}: msg-1 lane-a memory at 64 GiB, not 48");

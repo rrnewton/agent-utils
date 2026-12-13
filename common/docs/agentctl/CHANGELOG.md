@@ -5,6 +5,26 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.20] - 2026-12-13
+
+### Fixed
+
+- A failed-queue digest records exactly what its text names (#3034
+  failed-digest-state-failures). The count and older-summary lines are
+  reserved first and whole item lines fitted beside them, so long legal
+  identifiers no longer record entries a delivered digest never named.
+  Shown state is judged by filing, so an identifier that fails again
+  digests again and an entry that ages past the window is summarised
+  rather than dropped by a global flag; `review.error` and a raw slash
+  filing under a digest-shaped identifier are listed again, and a
+  summary digest left in a composer is agentctl's own draft. Present
+  digest state a mutator cannot trust is refused with its bytes alone
+  and nothing queued or moved, damaged failed items stay listed by
+  identifier with no quoted text, and `failed ack` prechecks every
+  target and destination under the digest and delivery locks instead of
+  overwriting a same-day archive. The schema, cadence, labels and
+  signatures are unchanged.
+
 ## [0.3.19] - 2026-12-13
 
 ### Fixed
