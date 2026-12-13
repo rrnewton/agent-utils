@@ -1477,7 +1477,7 @@ fn persisted_ref_bytes(value: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut rest = value;
     while let Some(at) = rest.find('\\') {
-        bytes.extend_from_slice(rest[..at].as_bytes());
+        bytes.extend_from_slice(&rest.as_bytes()[..at]);
         let escape = rest.get(at..at + 6)?;
         let hex = escape.strip_prefix("\\udc")?;
         if !hex
