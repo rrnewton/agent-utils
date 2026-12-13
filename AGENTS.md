@@ -303,6 +303,29 @@ migrates (dry run by default), and an issue with a due date removes the old
 layout's support. `agentctl migrate-layout` (#593 registry-agents-subdir) is
 the worked example.
 
+## Versions and changelogs
+
+Every tool (the components in `validation/components.json` other than
+repository infrastructure and validation adapters; folded binaries use their
+component's changelog (a plugin's effects, each consuming tool's);
+same-crate binaries — including the paused `herdr-subagents`, which shares
+the agentctl crate version, entries naming the live edition — and
+`wrkslotsd`/`wrkvizd` share their tool's version; plugin and separate-crate
+paused binaries keep independent crate versions) keeps a semantic version
+and a per-tool `CHANGELOG.md`
+beside its settled docs. Live parity editions agree; archived editions stay
+at their equivalent version, and separate-crate paused editions bump only on catch-up,
+with entries naming the live edition meanwhile. Below 1.0, minor is a
+user-visible feature or behaviour change and patch is a fix; breaking
+changes are named as such, bump minor below 1.0 and major at or above 1.0.
+The bump and entry ride in the earning change, under the new version, not
+Unreleased; vibe-talk's settled right-after-a-batch bump is its exception.
+A bump moves every copy: manifests, runtime constants, lockfiles, path
+dependency constraints and test pins. Internal and shared libraries keep
+independent crate versions and no changelog of their own; user-visible
+effects are entered in each consuming tool's changelog. The root weekly
+`CHANGELOG.md` stays as the repository index.
+
 ## Documentation
 
 `common/docs/` is for settled, user-facing documentation. Working documents
