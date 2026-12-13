@@ -95,11 +95,17 @@ fn grant_with_directory(
     }))
 }
 
-// Provider IDs are opaque in the neutral contract. Recognize conventional resource IDs and
-// Slack user IDs so they work even with helpers that predate directory operations. With no
+// Provider IDs are opaque in the neutral contract. Recognize conventional resource IDs, Slack
+// user IDs and Discord user IDs (snowflakes) so they work even with helpers that predate
+// directory operations, such as the Discord helper, which has no resolve_sender. With no
 // directory helper, the caller supplies raw IDs; the command's output explains how to find them.
 fn explicit_id(value: &str) -> bool {
-    value.contains('/') || slack_sender_id(value)
+    value.contains('/') || slack_sender_id(value) || discord_snowflake(value)
+}
+
+// A Discord snowflake: 17 to 20 decimal digits (a 64-bit ID minted after Discord's 2015 epoch).
+fn discord_snowflake(value: &str) -> bool {
+    (17..=20).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn slack_sender_id(value: &str) -> bool {
@@ -390,6 +396,26 @@ mod tests {
             .expect("no partial grants")
             .is_empty());
         assert!(!scratch.root.join("state/grants.json").exists());
+    }
+
+    #[test]
+    fn a_discord_snowflake_is_granted_as_is_without_asking_the_directory() {
+        let scratch = Scratch::new();
+        let mut directory = Directory::default();
+        let result = grant_with_directory(
+            &scratch.state,
+            &["1532416065114607829".to_owned()],
+            false,
+            Duration::from_secs(60),
+            None,
+            Some(&mut directory),
+        )
+        .expect("raw Discord ID grant");
+        assert!(directory.resolved.is_empty());
+        assert_eq!(result["grants"][0]["sender_id"], "1532416065114607829");
+        assert!(explicit_id("1532416065114607829"));
+        assert!(!explicit_id("12345"), "a short number is not a snowflake");
+        assert!(!explicit_id("member@example.invalid"));
     }
 
     #[test]
