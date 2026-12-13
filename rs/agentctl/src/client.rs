@@ -5039,6 +5039,38 @@ mod tests {
     #[cfg(target_os = "linux")]
     static SIGNAL_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Take a fixture lock (#499 agentctl-fixture-poison-flake). Both
+    /// fixtures are `Mutex<()>` serialisation only and guard no data, each
+    /// user works in its own sequence-unique root, and its children and
+    /// signal state are restored through guards, so a poisoned lock holds
+    /// no half-finished state the next test could misread. Recovering it
+    /// keeps one panicking test failing alone.
+    #[cfg(target_os = "linux")]
+    fn lock_fixture(fixture: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+        fixture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_panicking_fixture_user_does_not_fail_the_next_one() {
+        let fixture = std::sync::Mutex::new(());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock_fixture(&fixture);
+            panic!("fixture user panicked on purpose");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            fixture.is_poisoned(),
+            "the planted panic must really have poisoned the lock, or this proves nothing"
+        );
+        // Poisoning is sticky, so every later user must recover, not
+        // only the first one after the panic.
+        drop(lock_fixture(&fixture));
+        drop(lock_fixture(&fixture));
+    }
+
     /// #933 agentctl-agentcloud-viewer-identity: a viewer upgraded in place, its file replaced and
     /// then re-executed by the running process, is the same kernel process on another image. It is
     /// recognised, with the arguments it runs under now; a different generation is not.
@@ -5643,9 +5675,7 @@ elif args[:2] == ["pane", "send-keys"]:
     #[cfg(target_os = "linux")]
     #[test]
     fn answering_the_hooks_dialog_selects_the_policy_option() {
-        let _guard = EXECUTABLE_FIXTURE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock_fixture(&EXECUTABLE_FIXTURE);
         for (decision, expected_keys, confirmed) in [
             ("decline", "Down\nDown\nEnter\n", "2"),
             ("trust", "Down\nEnter\n", "1"),
@@ -5713,9 +5743,7 @@ elif args[:2] == ["pane", "send-keys"]:
     #[cfg(target_os = "linux")]
     #[test]
     fn answering_the_exact_real_capture() {
-        let _guard = EXECUTABLE_FIXTURE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock_fixture(&EXECUTABLE_FIXTURE);
         for (decision, keys, confirmed) in [
             ("decline", "Down\nDown\nEnter\n", "2"),
             ("trust", "Down\nEnter\n", "1"),
@@ -5750,9 +5778,7 @@ elif args[:2] == ["pane", "send-keys"]:
     #[cfg(target_os = "linux")]
     #[test]
     fn answering_declines_from_the_second_option_and_stops_when_the_dialog_vanishes() {
-        let _guard = EXECUTABLE_FIXTURE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock_fixture(&EXECUTABLE_FIXTURE);
         // Cursor already on option 2: one Down reaches option 3.
         let root = std::env::temp_dir().join(format!(
             "agentctl-hooks-answer-{}-{}-second",
@@ -5839,10 +5865,7 @@ elif args[:2] == ["pane", "send-keys"]:
     #[cfg(target_os = "linux")]
     impl FakeExecutable {
         fn new(response: &str) -> Self {
-            // One failed test must not fail every later user of the fixture.
-            let guard = EXECUTABLE_FIXTURE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = lock_fixture(&EXECUTABLE_FIXTURE);
             let root = std::env::temp_dir().join(format!(
                 "agentctl-adapter-{}-{}",
                 std::process::id(),
@@ -6195,6 +6218,60 @@ elif args[:2] == ["pane", "send-keys"]:
         }
     }
 
+    /// The thread that signals a test thread, stopped and joined on every
+    /// path (#499 agentctl-fixture-poison-flake). Declared after the
+    /// [`SignalHandlerGuard`], it drops first, so no signal can arrive
+    /// after the previous handler is restored. A bare join handle would
+    /// detach on a panic and keep sending `SIGUSR1` every millisecond,
+    /// and where the restored action is the default one, that kills the
+    /// whole test binary instead of failing that one test.
+    #[cfg(target_os = "linux")]
+    struct SignalSenderGuard {
+        stop: Arc<AtomicBool>,
+        sender: Option<thread::JoinHandle<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SignalSenderGuard {
+        fn finish(&mut self) -> thread::Result<()> {
+            self.stop.store(true, Ordering::SeqCst);
+            self.sender.take().map_or(Ok(()), |sender| sender.join())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SignalSenderGuard {
+        fn drop(&mut self) {
+            let _ = self.finish();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_panicking_signal_test_stops_its_sender_before_unwinding_past_it() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let sender_finished = Arc::clone(&finished);
+        let stop = Arc::new(AtomicBool::new(false));
+        let sender_stop = Arc::clone(&stop);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _sender = SignalSenderGuard {
+                stop,
+                sender: Some(thread::spawn(move || {
+                    while !sender_stop.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    sender_finished.store(true, Ordering::SeqCst);
+                })),
+            };
+            panic!("signal test panicked on purpose");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "unwinding must stop and join the sender, not detach it"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     fn wait_until_process_is_gone(pid: libc::pid_t, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -6513,19 +6590,25 @@ elif args[:2] == ["pane", "send-keys"]:
     #[cfg(target_os = "linux")]
     #[test]
     fn poll_interruptions_do_not_extend_the_absolute_deadline() {
-        let _fixture = SIGNAL_FIXTURE.lock().expect("lock signal fixture");
+        let _fixture = lock_fixture(&SIGNAL_FIXTURE);
         let _handler = SignalHandlerGuard::install();
         let target = unsafe { libc::pthread_self() };
         let stop = Arc::new(AtomicBool::new(false));
         let sender_stop = Arc::clone(&stop);
-        let sender = thread::spawn(move || {
-            while !sender_stop.load(Ordering::SeqCst) {
-                // SAFETY: target names the live test thread until stop is set and this worker is
-                // joined. SIGUSR1 has the no-op handler installed above.
-                assert_eq!(unsafe { libc::pthread_kill(target, libc::SIGUSR1) }, 0);
-                thread::sleep(Duration::from_millis(1));
-            }
-        });
+        // After the handler guard, so the sender is stopped and joined
+        // before the previous handler is restored, panic or not.
+        let mut sender = SignalSenderGuard {
+            stop,
+            sender: Some(thread::spawn(move || {
+                while !sender_stop.load(Ordering::SeqCst) {
+                    // SAFETY: target names the live test thread until the guard sets stop and
+                    // joins this worker, which it does on every path. SIGUSR1 has the no-op
+                    // handler installed above for that whole span.
+                    assert_eq!(unsafe { libc::pthread_kill(target, libc::SIGUSR1) }, 0);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })),
+        };
         let interrupts_before = POLL_CAPTURE_INTERRUPTS.load(Ordering::SeqCst);
         let started = Instant::now();
         let deadline = started + Duration::from_millis(150);
@@ -6538,8 +6621,7 @@ elif args[:2] == ["pane", "send-keys"]:
             .expect("EINTR returns control to the absolute-deadline loop");
         }
         let elapsed = started.elapsed();
-        stop.store(true, Ordering::SeqCst);
-        sender.join().expect("join signal sender");
+        sender.finish().expect("join signal sender");
         assert!(elapsed >= Duration::from_millis(100), "elapsed={elapsed:?}");
         assert!(elapsed < Duration::from_secs(1), "elapsed={elapsed:?}");
         assert!(

@@ -8,7 +8,7 @@ labels:
 - flake
 - validation
 created_at: 2026-10-24T12:38:03.782271146+00:00
-updated_at: 2026-10-24T12:38:03.782271146+00:00
+updated_at: 2026-12-13T13:24:16.000000000+00:00
 ---
 
 # Description
@@ -18,3 +18,9 @@ updated_at: 2026-10-24T12:38:03.782271146+00:00
 # Acceptance Criteria
 
 A process that exits while its stat is read is classified the same way by both editions (exited, not unparsable), with a test that reads a stat of an exiting process; the revive dry-run case passes repeatedly under load.
+
+## Second site, and what has changed since
+
+[spacecraft-preview] 2026-12-13, from #499 agentctl-fixture-poison-flake, whose acceptance asked for this test to be named here. The same message was seen in a unit test, not only in the cross differential: on 2026-10-24 a full-graph gate of 0e438c48 on the loaded validation host failed `client::tests::real_supported_shell_with_background_descendant_is_not_idle` in `rs/agentctl/src/client.rs`, which panicked with AdapterError "cannot parse process stat for pid N" (Unavailable) while holding the `EXECUTABLE_FIXTURE` guard, so a second test then failed on the poisoned lock. That second failure is fixed and closed under #499 agentctl-fixture-poison-flake; the stat reading itself was not touched there. Both tests passed 3 of 3 alone and the next gate of the same tree passed, as with the revive case above.
+
+Whoever takes this should re-judge it against the current readers before building anything, because they are not the ones either issue was filed against. `parse_process_stat` now lives in the agent-queue crate and `rs/agentctl/src/client.rs` only maps its error; #1495 revive-differential-proc-stat-parse-under-load classified a record that cannot be opened, reads back empty or vanishes on the bounded re-read as a process that exited, in both editions, while a record that stays readable and unparseable still refuses; and #1506 rust-client-proc-readers-under-load made the descendant scan treat a vanished or empty record as exited and a malformed one as inconclusive, so `process_has_no_descendants` no longer errors at all. That may already be this issue's whole substance. It is left open here, because its acceptance also asks for the revive dry-run case passing repeatedly under load, and no such run was made for this note.
