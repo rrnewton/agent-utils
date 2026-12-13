@@ -4745,14 +4745,19 @@ def _watch_services(harness: Harness, report: Report) -> None:
         }
         and isinstance(findings[1], dict)
         and findings[1].get("check") == "restore" and findings[1].get("ok") is False
-        and findings[1].get("detail") == "no completed restore report for this boot"
+        # #2070: a missing report fails only for desired agents not proven
+        # live, and names them; the configured coordinator is unregistered.
+        and findings[1].get("detail")
+        == "no completed restore report for this boot; missing: coordinator"
+        and findings[1].get("missing_restore_report") is True
+        and findings[1].get("repair") is None
         and isinstance(findings[1].get("subject"), str)
         and _BOOT_ID.fullmatch(str(findings[1]["subject"])) is not None
         and isinstance(findings[2], dict)
         and findings[2].get("check") == "coordinator" and findings[2].get("ok") is False
         and findings[2].get("subject") == "coordinator"
         and isinstance(health, dict) and health.get("ok") is False
-        and "no completed restore report for this boot" in rust.stderr
+        and "no completed restore report for this boot; missing: coordinator" in rust.stderr
         and not (configured.python_root / "restore-reports").exists(),
         f"the Rust watch pass on a configured registry diverged: {rust!r}",
     )
