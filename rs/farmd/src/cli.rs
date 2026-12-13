@@ -141,9 +141,12 @@ fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
     // One config file names the backend, never a per-command flag a
     // script could disagree on; reference options beside it refuse.
     if let Some(f) = o.get("backend-config") {
-        if o.get("token-file").is_some() || o.get("server-key").is_some() {
+        if o.get("server").is_some()
+            || o.get("token-file").is_some()
+            || o.get("server-key").is_some()
+        {
             return Err(
-                "bad-backend: --backend-config or the reference --token-file/--server-key, not both"
+                "bad-backend: --backend-config or the reference --server/--token-file/--server-key, not both"
                     .into(),
             );
         }

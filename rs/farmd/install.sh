@@ -5,9 +5,12 @@
 set -eu
 PREFIX=${1:-"$HOME/.local"}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-cargo build --release --locked -p farmd --manifest-path "$ROOT/rs/Cargo.toml"
+# Pin the target dir we install from: a cargo-config target-dir
+# would otherwise build one place and install a stale binary.
+TARGET=${CARGO_TARGET_DIR:-"$ROOT/rs/target"}
+CARGO_TARGET_DIR=$TARGET cargo build --release --locked -p farmd --manifest-path "$ROOT/rs/Cargo.toml"
 mkdir -p "$PREFIX/bin" "$PREFIX/share/farmd"
-install -m 0755 "${CARGO_TARGET_DIR:-$ROOT/rs/target}/release/farmd" "$PREFIX/bin/farmd"
+install -m 0755 "$TARGET/release/farmd" "$PREFIX/bin/farmd"
 install -m 0755 "$ROOT/rs/farmd/demo.sh" "$PREFIX/share/farmd/demo.sh"
 install -m 0755 "$ROOT/rs/farmd/htcondor-demo.py" "$PREFIX/share/farmd/htcondor-demo.py"
 install -m 0644 "$ROOT/common/docs/farmd/HTCONDOR.md" "$PREFIX/share/farmd/HTCONDOR.md"

@@ -108,6 +108,11 @@ pub fn load_config(path: &Path) -> Result<CondorConfig, String> {
         || !(1..=64).contains(&cfg.upload_quota_files)
         || !(1..=64 << 20).contains(&cfg.log_cap_bytes)
         || !(1..=600).contains(&cfg.command_timeout_secs)
+        // Absolute: condor_submit runs in the spool, other verbs do
+        // not, so a relative path would name different files.
+        || !cfg.state_dir.is_absolute()
+        || !cfg.condor_config.is_absolute()
+        || cfg.condor_bin_dir.as_ref().is_some_and(|d| !d.is_absolute())
         || cfg.inventory.iter().any(|n| !safe_id(n))
         || !unique(&cfg.inventory)
         || cfg.schedd.as_deref().is_some_and(|s| {
@@ -273,6 +278,7 @@ impl HtCondorScheduler {
         args: &[String],
         cwd: Option<&Path>,
     ) -> Result<(bool, String, String), String> {
+        use std::os::unix::process::CommandExt;
         let bin = self
             .cfg
             .condor_bin_dir
@@ -285,7 +291,8 @@ impl HtCondorScheduler {
             .env("CONDOR_CONFIG", &self.cfg.condor_config)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
         for k in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR"] {
             if let Some(v) = std::env::var_os(k) {
                 cmd.env(k, v);
@@ -313,8 +320,19 @@ impl HtCondorScheduler {
                 let mut b = Vec::new();
                 if let Some(mut p) = p {
                     // Ads are records, not bulk: cap what a tool may
-                    // make the coordinator hold.
-                    let _ = p.by_ref().take(16 << 20).read_to_end(&mut b);
+                    // make the coordinator hold, draining and
+                    // discarding the rest so it cannot block on a
+                    // full pipe until the timeout either.
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match p.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let keep = (16usize << 20).saturating_sub(b.len()).min(n);
+                                b.extend_from_slice(&buf[..keep]);
+                            }
+                        }
+                    }
                 }
                 b
             })
@@ -325,6 +343,9 @@ impl HtCondorScheduler {
             match child.try_wait() {
                 Ok(Some(s)) => break s,
                 Ok(None) if Instant::now() >= deadline => {
+                    // The group, not just the leader: a tool's helper
+                    // must not outlive the bound that killed it.
+                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
@@ -706,25 +727,48 @@ impl HtCondorScheduler {
             Ok(t) => UploadLedger::restore(
                 serde_json::from_str(&t).map_err(|e| format!("corrupt-record: ledger: {e}"))?,
             )?,
-            Err(_) => UploadLedger::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => UploadLedger::new(),
+            // Any other read failure must not reset the tombstones:
+            // a fresh ledger would honour a replay.
+            Err(e) => return Err(format!("corrupt-record: ledger: {e}")),
         };
         let now = now_ms();
-        let attempt = FencedAttempt::new(Trust::Untrusted, &rec.job.id, intent.generation, worker)?;
-        let mut upload = ledger.issue(
-            &attempt,
-            &decls,
-            intent.clone(),
-            UploadQuota {
-                max_bytes: self.cfg.upload_quota_bytes,
-                max_files: self.cfg.upload_quota_files,
-            },
-            // The bytes streamed through the schedd into quarantine;
-            // this deadline bounds verification, stated in the guide.
-            CapabilityRoute::CoordinatorStream {
-                expires_ms: now + 3_600_000,
-            },
-            now,
-        )?;
+        // A crash after the tombstone (or the verified record) but
+        // before the terminal save restores that upload, never
+        // re-issues it: the ledger would rightly refuse a second
+        // capability and the verified bytes would be lost. Restored
+        // intent must be the one now presented, exactly.
+        let mut upload = match rec.upload.clone() {
+            Some(record) => {
+                let up = ledger.restore_upload(record, &decls)?;
+                if up.capability().intent() != &intent {
+                    return Err(
+                        "one-upload: persisted upload differs from the presented intent".into(),
+                    );
+                }
+                up
+            }
+            None => {
+                let attempt =
+                    FencedAttempt::new(Trust::Untrusted, &rec.job.id, intent.generation, worker)?;
+                ledger.issue(
+                    &attempt,
+                    &decls,
+                    intent.clone(),
+                    UploadQuota {
+                        max_bytes: self.cfg.upload_quota_bytes,
+                        max_files: self.cfg.upload_quota_files,
+                    },
+                    // The bytes streamed through the schedd into
+                    // quarantine; this deadline bounds verification,
+                    // stated in the guide.
+                    CapabilityRoute::CoordinatorStream {
+                        expires_ms: now + 3_600_000,
+                    },
+                    now,
+                )?
+            }
+        };
         atomic_write(
             &ledger_path,
             serde_json::to_string_pretty(&ledger.snapshot())
@@ -752,22 +796,40 @@ impl HtCondorScheduler {
                 at += f.bytes as usize;
             }
         }
-        let received = upload.receive(QuarantineArrival {
-            current_generation: intent.generation,
-            arrived_ms: now,
-            bundle_sha256: sha256_hex(&bundle),
-            bundle_bytes: bundle.len() as u64,
-            files: observed,
-        });
-        rec.upload = Some(upload.record());
-        self.save(rec)?;
-        received?;
-        let promotion = upload.promote()?;
-        if sha256_hex(&bundle) != promotion.intent().bundle_sha256 {
-            return Err("quarantine-bundle-mismatch: bundle changed under promotion".into());
+        if upload.state() == "issued" {
+            let received = upload.receive(QuarantineArrival {
+                current_generation: intent.generation,
+                // The bundle was already in the spool when the
+                // capability was minted, so a restored upload is
+                // not made late by the restart that verifies it.
+                arrived_ms: upload.capability().issued_ms(),
+                bundle_sha256: sha256_hex(&bundle),
+                bundle_bytes: bundle.len() as u64,
+                files: observed,
+            });
+            rec.upload = Some(upload.record());
+            self.save(rec)?;
+            received?;
+        } else if matches!(upload.state(), "verified" | "promoted") {
+            // Recovery re-verifies the spool bytes whole before any
+            // CAS write is repeated (content hashes make it safe).
+            if sha256_hex(&bundle) != intent.bundle_sha256
+                || bundle.len() as u64 != intent.bundle_bytes
+                || observed != intent.files
+            {
+                return Err("quarantine-bundle-mismatch: bundle changed under promotion".into());
+            }
+        } else {
+            return Err(format!(
+                "not-verified: persisted upload is {}, only a verified upload promotes",
+                upload.state()
+            ));
+        }
+        if upload.state() == "verified" {
+            upload.promote()?;
         }
         let (mut artifacts, mut at) = (Vec::new(), 1usize);
-        for f in &promotion.intent().files {
+        for f in &intent.files {
             let slice = &bundle[at..at + f.bytes as usize];
             atomic_write(
                 &self.cfg.state_dir.join("cas/objects").join(&f.sha256),
@@ -786,9 +848,7 @@ impl HtCondorScheduler {
                 .state_dir
                 .join("cas/manifests")
                 .join(format!("{}-g{}.json", rec.job.id, intent.generation)),
-            serde_json::to_string_pretty(promotion.intent())
-                .unwrap()
-                .as_bytes(),
+            serde_json::to_string_pretty(&intent).unwrap().as_bytes(),
         )?;
         rec.upload = Some(upload.record());
         Ok(artifacts)
@@ -867,7 +927,17 @@ impl HtCondorScheduler {
         // Generation is the schedd's count, not the wrapper's claim.
         let generation = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
         let mut missing = r.missing_outputs.clone();
-        if r.generation != generation {
+        if starts > rec.job.spec.max_attempts {
+            // periodic_remove only evaluates periodically, so the
+            // wrapper is the bound (it runs nothing past the max);
+            // no upload from an extra start is honoured either.
+            reason = format!(
+                "attempts-exhausted: {starts} starts, max_attempts {}",
+                rec.job.spec.max_attempts
+            );
+            outcome = "could_not_run".into();
+            missing = rec.job.spec.outputs.clone();
+        } else if r.generation != generation {
             reason = format!(
                 "{reason}; stale-generation: result for generation {}, current {generation}",
                 r.generation
@@ -944,7 +1014,10 @@ impl HtCondorScheduler {
         };
         let worker = ad["MachineAttrFarmNode0"]
             .as_str()
-            .filter(|n| safe_id(n))
+            .filter(|n| {
+                safe_id(n)
+                    && (self.cfg.inventory.is_empty() || self.cfg.inventory.iter().any(|i| i == n))
+            })
             .unwrap_or("unknown-worker")
             .to_string();
         let starts = ad_u64(&ad, &["NumJobStarts"]);
@@ -1082,7 +1155,14 @@ impl Scheduler for HtCondorScheduler {
                 workers.iter().map(|w| &w.id).collect::<Vec<_>>()
             ));
         }
-        let sequence = all.iter().map(|r| r.job.sequence).max().unwrap_or(0) + 1;
+        let sequence = all
+            .iter()
+            .map(|r| r.job.sequence)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .filter(|n| *n < u64::MAX - 1)
+            .ok_or("corrupt-record: sequence overflow")?;
         let now = now_ms();
         if let Some(sha) = &spec.input.blob_sha256 {
             atomic_write(
@@ -1222,6 +1302,16 @@ impl Scheduler for HtCondorScheduler {
                 rec.job.id, rec.job.state
             ));
         }
+        if rec.cluster.is_none() {
+            // condor_submit may have landed a job whose id was never
+            // recorded (crash, timeout, unparsable reply). Calling
+            // it cancelled would terminally hide a running job;
+            // adoption by FarmdJobId is not built (HTCONDOR.md).
+            return Err(format!(
+                "scheduler-submit-unconfirmed: {} has no recorded schedd job to cancel; check the schedd for FarmdJobId {}",
+                rec.job.id, rec.job.id
+            ));
+        }
         rec.job.cancel_requested = true;
         if let Some(cluster) = rec.cluster {
             let mut args = self.schedd_args();
@@ -1302,8 +1392,8 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
         return Err(format!("bad-id: node {node:?} must be a safe id"));
     }
     let scratch = std::env::current_dir().map_err(|e| e.to_string())?;
-    let generation = std::fs::read_to_string(scratch.join(".job.ad"))
-        .ok()
+    let generation = read_cap(&scratch.join(".job.ad"), 1 << 20)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
         .and_then(|t| {
             t.lines()
                 .find_map(|l| l.strip_prefix("NumJobStarts = "))
@@ -1311,11 +1401,11 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
         })
         .unwrap_or(1)
         .max(1);
-    let transfer: Transfer = serde_json::from_slice(
-        &std::fs::read(scratch.join("farmd-job.json"))
-            .map_err(|e| format!("farmd-job.json: {e}"))?,
-    )
-    .map_err(|e| format!("farmd-job.json: {e}"))?;
+    let envelope = read_cap(&scratch.join("farmd-job.json"), 1 << 20)
+        .filter(|b| b.len() <= 1 << 20)
+        .ok_or("farmd-job.json: missing or over 1 MiB")?;
+    let transfer: Transfer =
+        serde_json::from_slice(&envelope).map_err(|e| format!("farmd-job.json: {e}"))?;
     if transfer.schema != TRANSFER_SCHEMA {
         return Err(format!("bad-transfer: schema {:?}", transfer.schema));
     }
@@ -1334,17 +1424,18 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
         log_truncated: false,
     };
     let answer = |result: &WrapperResult, scratch: &Path| -> Result<(), String> {
+        // atomic_write renames over any symlink a job planted in
+        // the scratch, where a plain write would follow it.
         if !scratch.join("farmd-job.log").exists() {
-            let _ = std::fs::write(scratch.join("farmd-job.log"), "");
+            let _ = atomic_write(&scratch.join("farmd-job.log"), b"");
         }
         if !scratch.join("farmd-upload.bin").exists() {
-            let _ = std::fs::write(scratch.join("farmd-upload.bin"), "");
+            let _ = atomic_write(&scratch.join("farmd-upload.bin"), b"");
         }
-        std::fs::write(
-            scratch.join("farmd-result.json"),
-            serde_json::to_string_pretty(result).unwrap(),
+        atomic_write(
+            &scratch.join("farmd-result.json"),
+            serde_json::to_string_pretty(result).unwrap().as_bytes(),
         )
-        .map_err(|e| e.to_string())
     };
     let run = wrapper_run(worker_config, &scratch, &transfer, cap, &mut result);
     if let Err(e) = run {
@@ -1352,11 +1443,11 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
         // as well as the record, as on the reference worker.
         result.outcome = "could_not_run".into();
         result.reason = truncate_str(&clean_text(&e), 4000);
-        let _ = std::fs::write(
-            scratch.join("farmd-job.log"),
-            format!("[farmd could-not-run] {}\n", result.reason),
+        let _ = atomic_write(
+            &scratch.join("farmd-job.log"),
+            format!("[farmd could-not-run] {}\n", result.reason).as_bytes(),
         );
-        let _ = std::fs::write(scratch.join("farmd-upload.bin"), "");
+        let _ = atomic_write(&scratch.join("farmd-upload.bin"), b"");
     }
     answer(&result, &scratch)
 }
@@ -1370,6 +1461,30 @@ fn wrapper_run(
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let job = &transfer.job;
+    // The envelope is not farmd-authenticated (pool WRITE policy is,
+    // see HTCONDOR.md), so its caps and shape are re-bounded here:
+    // an unbounded quota must not size this box's RAM, and only a
+    // fresh queued record is a job at all.
+    if job.state != "queued"
+        || !job.attempts.is_empty()
+        || job.cancel_requested
+        || !(1..=BLOB_CAP).contains(&transfer.upload_quota_bytes)
+        || !(1..=64).contains(&transfer.upload_quota_files)
+    {
+        return Err(format!(
+            "bad-transfer: state {} attempts {} upload quota {} bytes {} files",
+            job.state,
+            job.attempts.len(),
+            transfer.upload_quota_bytes,
+            transfer.upload_quota_files
+        ));
+    }
+    if result.generation > job.spec.max_attempts {
+        return Err(format!(
+            "attempts-exhausted: start {}, max_attempts {}; nothing runs",
+            result.generation, job.spec.max_attempts
+        ));
+    }
     let cfg = worker::load_config(worker_config)?;
     if cfg.governor.is_some() {
         return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
@@ -1412,7 +1527,9 @@ fn wrapper_run(
         std::fs::create_dir_all(&checkout).map_err(|e| e.to_string())?;
     } else {
         let bundle = scratch.join("farmd-input.bundle");
-        let bytes = std::fs::read(&bundle).map_err(|e| format!("input bundle: {e}"))?;
+        let bytes = read_cap(&bundle, BLOB_CAP)
+            .filter(|b| b.len() as u64 <= BLOB_CAP)
+            .ok_or("input bundle: missing or over BLOB_CAP")?;
         if Some(sha256_hex(&bytes)) != job.spec.input.blob_sha256 {
             return Err(format!(
                 "bundle-hash-mismatch: record {:?}, transferred {}",
@@ -1474,9 +1591,15 @@ fn wrapper_run(
     if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
         let _ = child.kill();
         let _ = child.wait();
+        // A killed runtime CLI may already have made the container,
+        // exactly as on the reference worker.
+        let custody = container.as_ref().map(|c| c.finish());
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
-        return Err("child is not its own process group".into());
+        return Err(format!(
+            "child is not its own process group{}",
+            custody.map(|c| format!("; {}", c.text)).unwrap_or_default()
+        ));
     }
     let start = Instant::now();
     let (outcome, reason, exit) = loop {
@@ -1518,7 +1641,7 @@ fn wrapper_run(
     log_stop.store(true, Ordering::SeqCst);
     let _ = drain.join();
     result.log_truncated = std::fs::metadata(&log_path).is_ok_and(|m| m.len() > cap);
-    if result.log_truncated {
+    if result.log_truncated && std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.is_file()) {
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&log_path) {
             let _ = f.set_len(cap);
         }
@@ -1532,7 +1655,9 @@ fn wrapper_run(
     match worker::collect_outputs(
         &work,
         &job.spec.outputs,
-        transfer.upload_quota_bytes,
+        // The format byte rides inside the quota the coordinator
+        // enforces on the whole bundle.
+        transfer.upload_quota_bytes.saturating_sub(1),
         Duration::from_secs(cfg.setup_timeout_secs),
     ) {
         Ok(mut c) => {
@@ -1555,8 +1680,7 @@ fn wrapper_run(
             } else if !c.got.is_empty() {
                 let mut bundle: Vec<u8> = vec![b'F'];
                 bundle.extend(c.got.iter().flat_map(|(_, b)| b.iter().copied()));
-                std::fs::write(scratch.join("farmd-upload.bin"), &bundle)
-                    .map_err(|e| e.to_string())?;
+                atomic_write(&scratch.join("farmd-upload.bin"), &bundle)?;
                 result.upload = Some(OneUploadIntent {
                     job_id: job.id.clone(),
                     generation: result.generation,
@@ -1587,7 +1711,7 @@ fn wrapper_run(
         }
     }
     if !scratch.join("farmd-upload.bin").exists() {
-        std::fs::write(scratch.join("farmd-upload.bin"), "").map_err(|e| e.to_string())?;
+        atomic_write(&scratch.join("farmd-upload.bin"), b"")?;
     }
     Ok(())
 }

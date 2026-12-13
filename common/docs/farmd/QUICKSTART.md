@@ -14,7 +14,7 @@ workers under a directory you name, spreads eight synthetic jobs, collects
 every output, and prints counts and wall time:
 
 ```bash
-rs/farmd/install.sh            # or: rs/farmd/install.sh            # or: cargo build --release -p farmd --manifest-path rs/Cargo.toml
+rs/farmd/install.sh            # or: cargo build --release -p farmd --manifest-path rs/Cargo.toml
 rs/farmd/demo.sh rs/target/release/farmd "$(mktemp -d)"
 ```
 

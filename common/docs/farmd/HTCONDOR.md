@@ -17,8 +17,9 @@ rs/farmd/install.sh                       # ~/.local/bin/farmd
 python3 rs/farmd/htcondor-demo.py ~/.local/bin/farmd "$(mktemp -d)" /path/to/condor
 ```
 
-Central manager, access point, and execute box are separate nodes with
-separate state; authentication, encryption, and integrity are required
+Central manager, access point, and execute box are separate daemons with
+separate state, but one uid on one filesystem in the demo, so credential
+isolation between them is not what it proves; authentication, encryption, and integrity are required
 (IDTOKENS only), and the execute box is **keyless** — an advertise+read
 token, never POOL, never DAEMON scope (a DAEMON token could submit to the
 schedd in the spike). The demo builds a scratch guest image locally, pulls
@@ -69,13 +70,18 @@ execute box's config, rechecked there (class, network, labels, resources,
 veto, allowed submitters) because ads are claims and config changes after
 matching. `inventory` is the node list of record: jobs require a listed
 `FarmNode` and `queue` shows no other ad, since collector ads are not bound
-to identities by default.
+to identities by default. This must be a dedicated pool whose schedd WRITE
+policy admits only the coordinator (and HTCondor itself): the transferred
+farmd envelope is not farmd-authenticated, so `allowed_submitters` in it is
+only as strong as that WRITE policy — anyone else who can submit can name
+any submitter and profile. The demo's ALLOW_WRITE is that shape.
 
 ## Mapping and data path
 
-Durable farmd record first, then `condor_submit -terse` (a crash leaves a
-named unconfirmed submission, never an untracked job a repeat key would
-duplicate); cluster/proc live only in the coordinator's private record.
+Durable farmd record first, then `condor_submit -terse` (a repeat key
+never duplicates it, but a crash or timeout after the schedd accepted and
+before the id was recorded leaves a live unmapped job: it stays named
+unconfirmed and `cancel` refuses rather than hiding it); cluster/proc live only in the coordinator's private record.
 Profile/class/network and labels are `member(...)` requirements over startd
 attributes; classes also set job priority. `condor_q -json` ads join the
 record on every read: idle/held is queued (hold reason named), running/
@@ -115,9 +121,11 @@ every artifact it writes.
    sets do not exist here, so governed boxes and cpuset profiles run no
    HTCondor job. Partitionable slots are whole CPUs (the container quota
    is still exact); exclusive jobs and non-safe-id labels refuse.
-4. **No retries of farmd's.** Evictions reschedule up to `max_attempts`
-   starts, but a could-not-run result is terminal, where the reference
-   retries. Held jobs wait for an operator. Queue-depth quotas, retention
+4. **No retries of farmd's, no submit adoption.** The wrapper, not the
+   periodically evaluated `periodic_remove`, is the `max_attempts` bound
+   (an extra start runs nothing), but a could-not-run result is terminal,
+   where the reference retries. An unconfirmed submission is not adopted
+   back by `FarmdJobId` query yet; the operator reconciles it. Held jobs wait for an operator. Queue-depth quotas, retention
    and pruning (records, spool, `leave_in_queue` jobs), and aged-job
    protection are the schedd's or nobody's.
 5. **One submitter per coordinator**, no enrollment automation: keys,

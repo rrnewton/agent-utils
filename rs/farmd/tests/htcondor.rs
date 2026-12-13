@@ -462,3 +462,85 @@ fn wrapper_rechecks_the_box_not_the_ad() {
         "{st}"
     );
 }
+
+#[test]
+fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
+    // periodic_remove evaluates periodically: an extra start must run
+    // nothing in the wrapper and honour no upload at the coordinator.
+    let f = Farm::new("exhausted");
+    f.ok(&[
+        "submit",
+        "--idempotency-key",
+        "once",
+        "--profile",
+        "check",
+        "--class",
+        "ci",
+        "--max-attempts",
+        "1",
+        "--output",
+        "out.txt",
+    ]);
+    f.run_wrapper("job-000001", 2);
+    assert!(
+        !f.dir.join("scratch-job-000001/farmd-attempt").exists(),
+        "extra start ran the profile"
+    );
+    f.schedd("job-000001", 4, 2);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(st["job"]["result_reason"]
+        .as_str()
+        .unwrap()
+        .contains("attempts-exhausted"));
+    assert_eq!(
+        std::fs::read_dir(f.dir.join("state/cas/objects"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Crash between the verified record and the terminal save: the
+    // tombstone restores the same upload instead of refusing it as a
+    // replay and losing verified bytes.
+    let f = Farm::new("recover");
+    let (ok, _, err) = f.cli(&["status", "--job", "x", "--server", "127.0.0.1:1"]);
+    assert!(!ok && err.contains("bad-backend"), "{err}");
+    f.submit("crash");
+    f.run_wrapper("job-000001", 1);
+    f.schedd("job-000001", 4, 1);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "succeeded"
+    );
+    let rec_path = f.dir.join("state/records/job-000001.json");
+    let mut rec: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    rec["job"]["state"] = json!("running");
+    rec["job"]["attempts"][0]["outcome"] = Value::Null;
+    rec["job"]["attempts"][0]["reason"] = Value::Null;
+    rec["job"]["artifacts"] = json!([]);
+    rec["job"]["missing_outputs"] = json!([]);
+    rec["job"]["result_reason"] = Value::Null;
+    rec["job"]["exit_code"] = Value::Null;
+    rec["upload"]["state"] = json!("verified");
+    std::fs::write(&rec_path, rec.to_string()).unwrap();
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(st["job"]["artifacts"].as_array().unwrap().len(), 2);
+
+    // An unconfirmed submission may be a live schedd job: cancel
+    // refuses by name, never a terminal "cancelled" hiding it.
+    f.submit("lost-id");
+    let rec_path = f.dir.join("state/records/job-000002.json");
+    let mut rec: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    rec["cluster"] = Value::Null;
+    std::fs::write(&rec_path, rec.to_string()).unwrap();
+    let (ok, _, err) = f.cli(&["cancel", "--job", "job-000002"]);
+    assert!(!ok && err.contains("scheduler-submit-unconfirmed"), "{err}");
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000002"])["job"]["state"],
+        "queued"
+    );
+}
