@@ -497,6 +497,18 @@ fn manage_moves_control_and_refuses_itself_cycles_and_an_unproved_caller() {
         .manage("worker", ManageAction::By("nobody".to_owned()))
         .is_err());
 
+    // #2750: --pin only pins; a plain manage then moves it and keeps the pin.
+    manager
+        .manage("worker", ManageAction::By("coordinator".to_owned()))
+        .unwrap();
+    manager.manage("worker", ManageAction::Pin).unwrap();
+    assert_eq!(
+        record(&fixture, "worker")["managed_by"]["agent"],
+        "coordinator"
+    );
+    let moved = manager.manage("worker", ManageAction::Caller).unwrap();
+    assert_eq!(moved["managed_by"]["agent"], "lieutenant");
+    assert_eq!(record(&fixture, "worker")["pinned"], true);
     let cleared = manager.manage("worker", ManageAction::Clear).unwrap();
     assert_eq!(cleared["managed_by"], Value::Null);
     assert_eq!(cleared["previous"]["agent"], "lieutenant");

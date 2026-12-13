@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-manage-pin-help-vs-behaviour: manage --pin and its help disagree about who takes over'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 assignee: unassigned
@@ -27,3 +27,5 @@ updated_at: 2026-12-03T20:13:00-05:00
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Low priority. Unstaffed.
+
+[spacecraft-preview] Closed: help says --pin/--unpin only change pinned; test pins manager unchanged and plain manage keeps pin.
