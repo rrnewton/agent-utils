@@ -1,0 +1,273 @@
+//! The one client contract every scheduler backend answers (#3008
+//! job-farm-prototype; design in
+//! `ai_docs/plans/2026-12-13-farmd-scheduler-trait-quarantine.md`).
+//!
+//! [`Scheduler`] is exactly the farmd client CLI — `submit`, `status`,
+//! `queue`, `cancel`, `wait`, `collect` — and nothing else. The
+//! hand-rolled pull-worker farm is allowed to exist only behind it, as the
+//! dumb reference backend ([`ReferenceScheduler`], a client of the
+//! loopback-or-unix queue server), and an HTCondor backend must answer the same
+//! six verbs with the same records, states, and named refusals. A caller
+//! (the CLI included) may not learn which backend it has from the verbs,
+//! flags, or JSON it gets back; a capability only one backend has is
+//! either expressed in these records or it does not ship.
+//!
+//! Provisioning is deliberately outside the trait: `serve`/`worker`/
+//! `token`/`identity`/`doctor`/`ping`/`governor`/`unit-templates` start,
+//! provision, or diagnose the reference backend (`ping` answers any role
+//! and reads no job; the governor is worker-local admission, advertised
+//! in the worker record, not a client verb), where HTCondor has its own
+//! daemons, IDTOKENS, and enrollment. Pretending
+//! those are one interface would hide the real operational difference.
+//! Worker-internal verbs (`claim`, `renew`, `report`, log and blob
+//! transfer) are likewise not here: under HTCondor they are the
+//! schedd/startd protocol and a file-transfer plugin, not farmd verbs.
+//!
+//! Responses are the JSON the CLI prints, kept as [`serde_json::Value`]
+//! because the records inside (`Job`, `WorkerRecord`, explanations) are
+//! already typed and validated where they are acted on, and a second typed
+//! envelope per verb would be a second place for the backends to drift.
+//! [`Scheduler::collect`] is the exception that acts: it writes a
+//! directory, so a backend must verify every hash it writes against the
+//! record (the reference does; a CAS backend streams and verifies rather
+//! than buffering a large output whole — the trait takes the directory
+//! precisely so it can).
+
+use crate::*;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+/// The client verbs, in CLI order. The trait below has these methods and
+/// no others; a test pins the list against the CLI usage so a seventh
+/// client verb cannot appear on one side only.
+pub const CLIENT_VERBS: [&str; 6] = ["submit", "status", "queue", "cancel", "wait", "collect"];
+
+/// One scheduler backend, as the farmd client CLI sees it.
+///
+/// Job ids, states (`queued|running|succeeded|failed|could_not_run|
+/// cancelled|aborted`), explanations, and refusal names are farmd's, not
+/// the backend's: an HTCondor backend translates cluster/proc ids,
+/// `JobStatus`, hold reasons, and schedd errors into them, and keeps the
+/// backend id in its own durable mapping, never in a caller-visible
+/// record. Idempotent submit (same submitter and key, same body returns
+/// the same job; a changed body refuses by name) is part of the contract,
+/// not a reference accident — HTCondor does not provide it, so that
+/// backend owns the key-to-job record.
+pub trait Scheduler {
+    /// `farmd submit`: a whole run plus its optional input blob (empty for
+    /// `none`). CAS-sized inputs travel as content refs in the record when
+    /// that slice lands, not as a bigger blob here.
+    fn submit(&self, spec: &SubmitBody, input_blob: &[u8]) -> Result<Value, String>;
+    /// `farmd status`: the job record plus why it waits, runs, or ended.
+    fn status(&self, job_id: &str) -> Result<Value, String>;
+    /// `farmd queue`: every visible job and worker, explanations included.
+    /// Pagination (the reference wire's cursors, a collector query) is
+    /// backend-internal; the caller gets the whole queue or an error.
+    fn queue(&self) -> Result<Value, String>;
+    /// `farmd cancel`: queued ends cancelled, running is tombstoned and
+    /// stops; already terminal refuses by name.
+    fn cancel(&self, job_id: &str) -> Result<Value, String>;
+    /// `farmd wait`: poll [`Self::status`] until terminal or
+    /// `timeout_ms`, returning the terminal status whatever the state —
+    /// the CLI owns the exit code. Provided, not per-backend, so polling,
+    /// timeout naming, and terminality cannot differ by backend.
+    fn wait(&self, job_id: &str, timeout_ms: u64) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let body = self.status(job_id)?;
+            let state = body["job"]["state"].as_str().unwrap_or("").to_string();
+            if !matches!(state.as_str(), "queued" | "running") {
+                return Ok(body);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("wait-timeout: {job_id} still {state}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    /// `farmd collect`: write `job.json`, `job.log`, and each artifact at
+    /// its declared path under `out`, verifying every artifact hash
+    /// against the record, and return the summary the CLI prints.
+    fn collect(&self, job_id: &str, out: &Path) -> Result<Value, String>;
+}
+
+/// The dumb reference backend: a client of the hand-rolled loopback queue
+/// server in [`crate::server`]. Dumb on purpose — one locked file-per-record
+/// queue, pull workers, fenced leases, no wide area, no matchmaking beyond
+/// fit and fairness. Its job is to be the executable specification the
+/// HTCondor backend is diffed against and the fallback that runs with no
+/// external system, not to grow the WAN features HTCondor already has
+/// (CCB, encrypted daemon protocol, partitionable slots); see the design
+/// note for the line and the spike evidence behind it.
+pub struct ReferenceScheduler {
+    addr: String,
+    token: String,
+    server_key: String,
+}
+
+impl ReferenceScheduler {
+    /// A client of the queue server at `addr`, pinning `server_key` and
+    /// authenticating with `token` (read from a mode-600 file by the CLI;
+    /// tokens never ride argv).
+    pub fn new(addr: String, token: String, server_key: String) -> Self {
+        Self {
+            addr,
+            token,
+            server_key,
+        }
+    }
+    fn call(&self, verb: &str, body: Value, blob: &[u8]) -> Result<(Value, Vec<u8>), String> {
+        request(
+            &self.addr,
+            &self.server_key,
+            Some(&self.token),
+            verb,
+            body,
+            blob,
+        )
+    }
+}
+
+impl Scheduler for ReferenceScheduler {
+    fn submit(&self, spec: &SubmitBody, input_blob: &[u8]) -> Result<Value, String> {
+        Ok(self
+            .call("submit", serde_json::to_value(spec).unwrap(), input_blob)?
+            .0)
+    }
+    fn status(&self, job_id: &str) -> Result<Value, String> {
+        Ok(self.call("status", json!({"job_id": job_id}), &[])?.0)
+    }
+    fn cancel(&self, job_id: &str) -> Result<Value, String> {
+        Ok(self.call("cancel", json!({"job_id": job_id}), &[])?.0)
+    }
+    fn queue(&self) -> Result<Value, String> {
+        // The wire paginates by byte-bounded cursors; the CLI shows
+        // the whole queue, skipping nothing a prune moved.
+        let (mut jobs, mut workers) = (vec![], vec![]);
+        let (mut after, mut after_worker) = (0u64, String::new());
+        // Until one page exhausts both collections. A collection
+        // exhausted earlier keeps its cursor advanced past its last
+        // row (below), so later pages neither repeat it nor refuse a
+        // row that registered in the meantime.
+        loop {
+            let (page, _) = self.call(
+                "queue",
+                json!({"limit": 100,
+                       "after_sequence": after,
+                       "after_worker": after_worker}),
+                &[],
+            )?;
+            let (page_jobs, page_workers) = (
+                page["jobs"].as_array().cloned().unwrap_or_default(),
+                page["workers"].as_array().cloned().unwrap_or_default(),
+            );
+            if page_jobs.is_empty()
+                && page_workers.is_empty()
+                && (page["next_after_sequence"].is_number()
+                    || page["next_after_worker"].is_string())
+            {
+                return Err("queue page made no progress".into());
+            }
+            // Rows and cursors must strictly advance: a relayed
+            // endpoint repeating a page is refused, not looped on.
+            // The one unchanged cursor a genuine server sends is the
+            // worker cursor when job rows took the whole byte budget
+            // (no worker rows, but job rows arrived).
+            let sequences: Vec<u64> = page_jobs
+                .iter()
+                .filter_map(|j| j["job"]["sequence"].as_u64())
+                .collect();
+            let ids: Vec<&str> = page_workers
+                .iter()
+                .filter_map(|w| w["id"].as_str())
+                .collect();
+            if sequences.len() != page_jobs.len()
+                || ids.len() != page_workers.len()
+                || sequences.iter().any(|n| *n <= after)
+                || sequences.windows(2).any(|w| w[1] <= w[0])
+                || ids.iter().any(|id| *id <= after_worker.as_str())
+                || ids.windows(2).any(|w| w[1] <= w[0])
+            {
+                return Err("queue page made no progress: repeated rows".into());
+            }
+            let (no_workers, had_jobs) = (page_workers.is_empty(), !page_jobs.is_empty());
+            let (last_seq, last_id) = (
+                sequences.last().copied(),
+                ids.last().map(|id| id.to_string()),
+            );
+            jobs.extend(page_jobs);
+            workers.extend(page_workers);
+            // No next cursor still advances past the last row seen:
+            // leaving it behind makes the server repeat an exhausted
+            // collection on every page the other one still needs.
+            let jobs_next = page["next_after_sequence"].as_u64();
+            match jobs_next {
+                Some(n) if n > after && last_seq.is_none_or(|l| n >= l) => after = n,
+                Some(_) => return Err("queue page made no progress: job cursor".into()),
+                None => {
+                    if let Some(l) = last_seq {
+                        after = l;
+                    }
+                }
+            }
+            let workers_next = page["next_after_worker"].as_str();
+            match workers_next {
+                Some(w)
+                    if w > after_worker.as_str() && last_id.as_deref().is_none_or(|l| w >= l) =>
+                {
+                    after_worker = w.to_string()
+                }
+                Some(w) if w == after_worker && no_workers && had_jobs => {}
+                Some(_) => return Err("queue page made no progress: worker cursor".into()),
+                None => {
+                    if let Some(l) = last_id {
+                        after_worker = l;
+                    }
+                }
+            }
+            if jobs_next.is_none() && workers_next.is_none() {
+                break;
+            }
+        }
+        Ok(json!({"jobs": jobs, "workers": workers}))
+    }
+    fn collect(&self, job_id: &str, out: &Path) -> Result<Value, String> {
+        let body = self.status(job_id)?;
+        let job: Job = serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
+        validate_job(&job)?; // record paths are about to drive writes
+        if job.id != job_id {
+            return Err(format!(
+                "record-id-mismatch: asked {job_id}, got {}",
+                job.id
+            ));
+        }
+        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+        std::fs::write(
+            out.join("job.json"),
+            serde_json::to_string_pretty(&job).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        let (_, log) = self.call("get-log", json!({"job_id": job_id, "offset": 0}), &[])?;
+        std::fs::write(out.join("job.log"), &log).map_err(|e| e.to_string())?;
+        for a in &job.artifacts {
+            let (_, bytes) = self.call(
+                "get-blob",
+                json!({"job_id": job_id, "sha256": a.sha256}),
+                &[],
+            )?;
+            if sha256_hex(&bytes) != a.sha256 {
+                return Err(format!(
+                    "artifact-hash-mismatch: {} record {}, fetched {}",
+                    a.path,
+                    a.sha256,
+                    sha256_hex(&bytes)
+                ));
+            }
+            atomic_write(&out.join(&a.path), &bytes)?;
+        }
+        Ok(
+            json!({"job": job_id, "state": job.state, "out": out.display().to_string(),
+                  "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
+        )
+    }
+}

@@ -1,0 +1,391 @@
+//! Manifest identity, quorum, and cache-hit contract. The golden vectors
+//! were produced by an independent Python implementation of the design
+//! doc's encoding, not by this code, so they pin the format rather than
+//! ratifying whatever the encoder happened to do.
+
+use farmd::manifest::*;
+
+fn profile() -> ProfileManifest {
+    ProfileManifest {
+        schema: PROFILE_SCHEMA.into(),
+        sandbox_version: 1,
+        executor: "podman".into(),
+        platform: "linux/amd64".into(),
+        image_digest: "11".repeat(32),
+        argv: ["/usr/bin/build", "--in", "/checkout", "--out", "/work/out"]
+            .map(String::from)
+            .into(),
+        env: vec![
+            EnvVar {
+                key: "TZ".into(),
+                value: "UTC".into(),
+            },
+            EnvVar {
+                key: "LANG".into(),
+                value: "C".into(),
+            },
+        ],
+        network: "none".into(),
+        pids: 512,
+    }
+}
+
+fn job() -> JobManifest {
+    JobManifest {
+        schema: JOB_MANIFEST_SCHEMA.into(),
+        profile_fingerprint: profile().fingerprint().unwrap(),
+        network: "none".into(),
+        requirements: vec!["arch:amd64".into()],
+        inputs: vec![
+            InputRef {
+                mount: "/inputs/data".into(),
+                kind: "content".into(),
+                sha256: "33".repeat(32),
+                bytes: 999,
+                commit: None,
+                tree: None,
+            },
+            InputRef {
+                mount: "/checkout".into(),
+                kind: "git-bundle".into(),
+                sha256: "22".repeat(32),
+                bytes: 12345,
+                commit: Some("a".repeat(40)),
+                tree: Some("b".repeat(40)),
+            },
+        ],
+        resources: ManifestResources {
+            cpu_millicores: 2500,
+            memory_bytes: 8 << 30,
+            disk_bytes: 20 << 30,
+        },
+        timeout_secs: 3600,
+        outputs: vec![
+            OutputDecl {
+                path: "out/report.txt".into(),
+                required: false,
+                large: false,
+                max_bytes: None,
+            },
+            OutputDecl {
+                path: "out/model.bin".into(),
+                required: true,
+                large: true,
+                max_bytes: Some(1 << 30),
+            },
+        ],
+    }
+}
+
+fn result() -> ResultManifest {
+    ResultManifest {
+        schema: RESULT_SCHEMA.into(),
+        exit_code: 0,
+        outputs: vec![
+            OutputResult {
+                path: "out/report.txt".into(),
+                sha256: "55".repeat(32),
+                bytes: 12,
+                executable: true,
+                storage: StorageRef {
+                    kind: "inline".into(),
+                    manifest_sha256: None,
+                },
+            },
+            OutputResult {
+                path: "out/model.bin".into(),
+                sha256: "44".repeat(32),
+                bytes: 4096,
+                executable: false,
+                storage: StorageRef {
+                    kind: "cas".into(),
+                    manifest_sha256: Some("66".repeat(32)),
+                },
+            },
+        ],
+        missing: vec![],
+    }
+}
+
+#[test]
+fn golden_vectors_match_independent_encoder() {
+    assert_eq!(
+        profile().fingerprint().unwrap(),
+        "8b2679b8df742d98cfe5cded420c7e1d876a9a59f843c0b3cb56aa03b2ae214d"
+    );
+    assert_eq!(
+        job().hash().unwrap(),
+        "9acc832b3bbb4a0736a4502c275d9dc2c7614c15b788f08789f016d0043540ff"
+    );
+    assert_eq!(
+        result().hash(&job()).unwrap(),
+        "3da99faacbb95acbaa7cfb3b16ca2b369eb62e5195cd2e55a68116b00c30677f"
+    );
+}
+
+#[test]
+fn set_order_and_storage_shape_do_not_change_identity() {
+    let (mut p, mut j, mut r) = (profile(), job(), result());
+    p.env.reverse();
+    j.requirements.push("a-label".into());
+    let mut j2 = j.clone();
+    j2.requirements.reverse();
+    j.inputs.reverse();
+    j.outputs.reverse();
+    r.outputs.reverse();
+    // Same content re-chunked in the CAS is the same result.
+    r.outputs[0].storage.manifest_sha256 = Some("77".repeat(32));
+    assert_eq!(p.fingerprint().unwrap(), profile().fingerprint().unwrap());
+    assert_eq!(j.hash().unwrap(), j2.hash().unwrap());
+    assert_ne!(j.hash().unwrap(), job().hash().unwrap(), "a label is keyed");
+    assert_eq!(r.hash(&job()).unwrap(), result().hash(&job()).unwrap());
+    // Stored as JSON, hashed from the validated record: a round trip and
+    // an unknown field (refused, never silently unkeyed).
+    let text = serde_json::to_string(&job()).unwrap();
+    let back: JobManifest = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.hash().unwrap(), job().hash().unwrap());
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["surprise"] = 1.into();
+    assert!(serde_json::from_value::<JobManifest>(v).is_err());
+}
+
+#[test]
+fn everything_observable_changes_the_hash() {
+    let base = profile().fingerprint().unwrap();
+    let mut variants = vec![];
+    let mut p = profile();
+    p.argv = ["/usr/bin/build", "ab", "c"].map(String::from).into();
+    let mut q = profile();
+    q.argv = ["/usr/bin/build", "a", "bc"].map(String::from).into();
+    assert_ne!(
+        p.fingerprint().unwrap(),
+        q.fingerprint().unwrap(),
+        "argv boundaries"
+    );
+    for f in [
+        (|p: &mut ProfileManifest| p.sandbox_version = 2) as fn(&mut ProfileManifest),
+        |p| p.executor = "docker".into(),
+        |p| p.platform = "linux/arm64".into(),
+        |p| p.image_digest = "99".repeat(32),
+        |p| p.env[0].value = "Europe/Paris".into(),
+        |p| p.network = "egress".into(),
+        |p| p.pids = 513,
+    ] {
+        let mut p = profile();
+        f(&mut p);
+        variants.push(p.fingerprint().unwrap());
+    }
+    assert!(variants.iter().all(|v| *v != base));
+
+    let base = job().hash().unwrap();
+    for f in [
+        (|j: &mut JobManifest| j.inputs[0].sha256 = "99".repeat(32)) as fn(&mut JobManifest),
+        // Same commit and tree, different bundle bytes: .git is observable.
+        |j| j.inputs[1].sha256 = "99".repeat(32),
+        |j| j.inputs[1].commit = Some("c".repeat(40)),
+        |j| j.resources.cpu_millicores = 2501,
+        |j| j.resources.memory_bytes += 1,
+        |j| j.resources.disk_bytes += 1,
+        |j| j.timeout_secs += 1,
+        |j| j.network = "host".into(),
+        |j| j.outputs[0].required = true,
+        |j| j.outputs[1].max_bytes = Some(2 << 30),
+        |j| j.profile_fingerprint = "99".repeat(32),
+    ] {
+        let mut j = job();
+        f(&mut j);
+        assert_ne!(j.hash().unwrap(), base);
+    }
+    let mut r = result();
+    r.outputs[0].executable = false;
+    assert_ne!(r.hash(&job()).unwrap(), result().hash(&job()).unwrap());
+}
+
+#[test]
+fn unhermetic_profiles_and_bad_records_have_no_hash() {
+    for f in [
+        (|p: &mut ProfileManifest| p.executor = "host".into()) as fn(&mut ProfileManifest),
+        |p| p.argv.push("{job_id}".into()),
+        |p| p.argv.push("{checkout}".into()),
+        |p| p.image_digest = format!("img@sha256:{}", "11".repeat(32)),
+        |p| p.env.push(p.env[0].clone()),
+        |p| p.argv[0] = "build".into(),
+        // Landed executor: egress is pinned podman/pasta only.
+        |p| {
+            p.executor = "docker".into();
+            p.network = "egress".into();
+        },
+    ] {
+        let mut p = profile();
+        f(&mut p);
+        assert!(p.fingerprint().is_err(), "{p:?}");
+    }
+    let mut j = job();
+    j.inputs[0].mount = "/checkout/data".into(); // nested under /checkout
+    assert!(j.hash().is_err());
+    let mut j = job();
+    j.inputs[0].commit = Some("a".repeat(40)); // content with a commit
+    assert!(j.hash().is_err());
+    // Result must partition declarations, honour ceilings and required
+    // outputs on success, and store large outputs in the CAS.
+    let mut r = result();
+    r.missing.push("out/report.txt".into());
+    assert!(r.hash(&job()).is_err());
+    let mut r = result();
+    r.outputs.retain(|o| o.path != "out/model.bin");
+    r.missing.push("out/model.bin".into());
+    assert!(r.hash(&job()).is_err(), "required missing on exit 0");
+    r.exit_code = 1;
+    assert!(r.hash(&job()).is_ok(), "a failure may produce nothing");
+    let mut r = result();
+    r.outputs[1].bytes = (1 << 30) + 1;
+    assert!(r.hash(&job()).is_err());
+    let mut r = result();
+    r.outputs[1].storage = StorageRef {
+        kind: "inline".into(),
+        manifest_sha256: None,
+    };
+    assert!(r.hash(&job()).is_err());
+}
+
+fn policy(replicas: u64, quorum: u64) -> VerificationPolicy {
+    VerificationPolicy {
+        replicas,
+        quorum,
+        distinct_hosts: false,
+        serve_failures: false,
+    }
+}
+fn obs(worker: &str, host: &str, vote: Option<&str>) -> Observation {
+    Observation {
+        by: Evidence {
+            worker: worker.into(),
+            host: host.into(),
+        },
+        result_sha256: vote.map(|v| v.repeat(32)),
+    }
+}
+
+#[test]
+fn quorum_allows_non_votes_never_dissent() {
+    let p = policy(3, 2);
+    assert_eq!(
+        assess_quorum(&p, &[obs("w1", "h1", Some("aa"))]).unwrap(),
+        Quorum::Pending { agreeing: 1 }
+    );
+    // A timeout spends budget without voting; two agreeing still verify.
+    let seen = [
+        obs("w1", "h1", Some("aa")),
+        obs("w2", "h2", None),
+        obs("w3", "h3", Some("aa")),
+    ];
+    assert!(matches!(assess_quorum(&p, &seen).unwrap(),
+                     Quorum::Verified { evidence, .. } if evidence.len() == 2));
+    // A 2-1 majority of a nondeterministic job is a conflict, not a win.
+    let seen = [
+        obs("w1", "h1", Some("aa")),
+        obs("w2", "h2", Some("aa")),
+        obs("w3", "h3", Some("bb")),
+    ];
+    assert!(matches!(assess_quorum(&p, &seen).unwrap(),
+                     Quorum::Conflict { digests } if digests.len() == 2));
+    let seen = [
+        obs("w1", "h1", Some("aa")),
+        obs("w2", "h2", None),
+        obs("w3", "h3", None),
+    ];
+    assert_eq!(
+        assess_quorum(&p, &seen).unwrap(),
+        Quorum::Exhausted { agreeing: 1 }
+    );
+    // One worker cannot be two replicas, and budget is a bound.
+    assert!(assess_quorum(
+        &p,
+        &[obs("w1", "h1", Some("aa")), obs("w1", "h1", Some("aa"))]
+    )
+    .is_err());
+    assert!(assess_quorum(
+        &policy(1, 1),
+        &[obs("w1", "h1", Some("aa")), obs("w2", "h2", Some("aa"))]
+    )
+    .is_err());
+    // Distinct hosts: two workers on one asserted host count once.
+    let mut p = policy(3, 2);
+    p.distinct_hosts = true;
+    let seen = [obs("w1", "h1", Some("aa")), obs("w2", "h1", Some("aa"))];
+    assert_eq!(
+        assess_quorum(&p, &seen).unwrap(),
+        Quorum::Pending { agreeing: 1 }
+    );
+    assert!(policy(2, 3).validate().is_err());
+    let mut p = policy(1, 1);
+    p.serve_failures = true;
+    assert!(
+        p.validate().is_err(),
+        "one flaky failure must not poison a commit"
+    );
+}
+
+fn entry(evidence: Vec<Evidence>) -> CacheEntry {
+    CacheEntry {
+        action_sha256: job().hash().unwrap(),
+        submitter: "alice".into(),
+        result_sha256: result().hash(&job()).unwrap(),
+        result: result(),
+        evidence,
+        log_sha256: Some("88".repeat(32)),
+        expires_ms: Some(10_000),
+    }
+}
+fn ev(w: &str, h: &str) -> Evidence {
+    Evidence {
+        worker: w.into(),
+        host: h.into(),
+    }
+}
+
+#[test]
+fn cache_hit_is_network_off_verified_and_owned() {
+    let e = entry(vec![ev("w1", "h1"), ev("w2", "h1")]);
+    assert!(cache_hit(&job(), "alice", &policy(2, 2), &e, 9_999).is_ok());
+    // Network-off is the whole ballgame, named for each other mode.
+    for mode in ["egress", "host"] {
+        let mut j = job();
+        j.network = mode.into();
+        let mut e = e.clone();
+        e.action_sha256 = j.hash().unwrap();
+        assert!(cache_hit(&j, "alice", &policy(2, 2), &e, 0)
+            .unwrap_err()
+            .starts_with("cache-network-not-none"));
+    }
+    assert!(cache_hit(&job(), "bob", &policy(2, 2), &e, 0)
+        .unwrap_err()
+        .starts_with("cache-submitter"));
+    assert!(cache_hit(&job(), "alice", &policy(2, 2), &e, 10_000)
+        .unwrap_err()
+        .starts_with("cache-expired"));
+    // Proof is topped up, never assumed: stricter quorum, distinct hosts.
+    assert!(cache_hit(&job(), "alice", &policy(3, 3), &e, 0)
+        .unwrap_err()
+        .starts_with("cache-unverified"));
+    let mut p = policy(2, 2);
+    p.distinct_hosts = true;
+    assert!(cache_hit(&job(), "alice", &p, &e, 0)
+        .unwrap_err()
+        .starts_with("cache-unverified"));
+    let mut bad = e.clone();
+    bad.result.outputs[0].bytes = 13;
+    assert!(cache_hit(&job(), "alice", &policy(2, 2), &bad, 0)
+        .unwrap_err()
+        .starts_with("cache-result-mismatch"));
+    // Failures: only when the policy asks, which needs agreement.
+    let mut f = e.clone();
+    f.result.exit_code = 1;
+    f.result_sha256 = f.result.hash(&job()).unwrap();
+    assert!(cache_hit(&job(), "alice", &policy(2, 2), &f, 0)
+        .unwrap_err()
+        .starts_with("cache-failure-not-served"));
+    let mut p = policy(2, 2);
+    p.serve_failures = true;
+    assert!(cache_hit(&job(), "alice", &p, &f, 0).is_ok());
+}

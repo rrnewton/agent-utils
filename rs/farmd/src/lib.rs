@@ -25,6 +25,12 @@ pub mod cpuset;
 pub mod executor;
 /// Foreground-aware cgroup governor for a worker.
 pub mod governor;
+/// Canonical hash-addressed job, profile, and result manifests.
+pub mod manifest;
+/// Untrusted uploads: one presigned quarantine object or a coordinator stream.
+pub mod quarantine;
+/// The client scheduler trait and the dumb reference backend behind it.
+pub mod scheduler;
 /// Queue server and its locked transactions.
 pub mod server;
 /// Pull worker.

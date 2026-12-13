@@ -1,10 +1,10 @@
 //! Bounded hand-rolled CLI: `quickstart`, `userguide`, `--help`, and
 //! per-subcommand help, per repository convention.
 
+use crate::scheduler::{ReferenceScheduler, Scheduler};
 use crate::*;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 farmd -- loopback pull-worker job farm prototype (slice 1, #3008 job-farm-prototype)
@@ -128,14 +128,12 @@ fn client(o: &Opts) -> Result<(String, String, String), String> {
     ))
 }
 
-fn call(
-    o: &Opts,
-    verb: &str,
-    body: serde_json::Value,
-    blob: &[u8],
-) -> Result<(serde_json::Value, Vec<u8>), String> {
+/// The scheduler backend the client verbs run against: the reference
+/// queue server today, HTCondor behind the same trait when it lands.
+/// Client commands see only `dyn Scheduler`, never a wire verb.
+fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
     let (addr, token, key) = client(o)?;
-    request(&addr, &key, Some(&token), verb, body, blob)
+    Ok(Box::new(ReferenceScheduler::new(addr, token, key)))
 }
 
 fn print(v: &serde_json::Value) {
@@ -221,8 +219,13 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "ping" => {
+            // Provisioning, not a Scheduler verb: any role, claims and
+            // reads nothing, and names the reference server itself
+            // (HTCondor has its own daemon identity). The six client
+            // job verbs go through `backend` instead.
             let o = parse_opts(rest, &CLIENT, &[])?;
-            print(&call(&o, "ping", json!({}), &[])?.0);
+            let (addr, token, key) = client(&o)?;
+            print(&request(&addr, &key, Some(&token), "ping", json!({}), &[])?.0);
             Ok(())
         }
         "governor" => governor_cli(rest),
@@ -343,104 +346,23 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         "submit" => submit(rest),
-        "status" | "cancel" => {
+        "status" => {
             let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job"], &[])?;
-            print(&call(&o, cmd, json!({"job_id": o.req("job")?}), &[])?.0);
+            let job = o.req("job")?.to_string();
+            print(&backend(&o)?.status(&job)?);
+            Ok(())
+        }
+        "cancel" => {
+            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job"], &[])?;
+            let job = o.req("job")?.to_string();
+            print(&backend(&o)?.cancel(&job)?);
             Ok(())
         }
         "queue" => {
             let o = parse_opts(rest, &CLIENT, &["explain"])?;
-            // The wire paginates by byte-bounded cursors; the CLI shows
-            // the whole queue, skipping nothing a prune moved.
-            let (mut jobs, mut workers) = (vec![], vec![]);
-            let (mut after, mut after_worker) = (0u64, String::new());
-            // Until one page exhausts both collections. A collection
-            // exhausted earlier keeps its cursor advanced past its last
-            // row (below), so later pages neither repeat it nor refuse a
-            // row that registered in the meantime.
-            loop {
-                let (page, _) = call(
-                    &o,
-                    "queue",
-                    json!({"limit": 100,
-                           "after_sequence": after,
-                           "after_worker": after_worker}),
-                    &[],
-                )?;
-                let (page_jobs, page_workers) = (
-                    page["jobs"].as_array().cloned().unwrap_or_default(),
-                    page["workers"].as_array().cloned().unwrap_or_default(),
-                );
-                if page_jobs.is_empty()
-                    && page_workers.is_empty()
-                    && (page["next_after_sequence"].is_number()
-                        || page["next_after_worker"].is_string())
-                {
-                    return Err("queue page made no progress".into());
-                }
-                // Rows and cursors must strictly advance: a relayed
-                // endpoint repeating a page is refused, not looped on.
-                // The one unchanged cursor a genuine server sends is the
-                // worker cursor when job rows took the whole byte budget
-                // (no worker rows, but job rows arrived).
-                let sequences: Vec<u64> = page_jobs
-                    .iter()
-                    .filter_map(|j| j["job"]["sequence"].as_u64())
-                    .collect();
-                let ids: Vec<&str> = page_workers
-                    .iter()
-                    .filter_map(|w| w["id"].as_str())
-                    .collect();
-                if sequences.len() != page_jobs.len()
-                    || ids.len() != page_workers.len()
-                    || sequences.iter().any(|n| *n <= after)
-                    || sequences.windows(2).any(|w| w[1] <= w[0])
-                    || ids.iter().any(|id| *id <= after_worker.as_str())
-                    || ids.windows(2).any(|w| w[1] <= w[0])
-                {
-                    return Err("queue page made no progress: repeated rows".into());
-                }
-                let (no_workers, had_jobs) = (page_workers.is_empty(), !page_jobs.is_empty());
-                let (last_seq, last_id) = (
-                    sequences.last().copied(),
-                    ids.last().map(|id| id.to_string()),
-                );
-                jobs.extend(page_jobs);
-                workers.extend(page_workers);
-                // No next cursor still advances past the last row seen:
-                // leaving it behind makes the server repeat an exhausted
-                // collection on every page the other one still needs.
-                let jobs_next = page["next_after_sequence"].as_u64();
-                match jobs_next {
-                    Some(n) if n > after && last_seq.is_none_or(|l| n >= l) => after = n,
-                    Some(_) => return Err("queue page made no progress: job cursor".into()),
-                    None => {
-                        if let Some(l) = last_seq {
-                            after = l;
-                        }
-                    }
-                }
-                let workers_next = page["next_after_worker"].as_str();
-                match workers_next {
-                    Some(w)
-                        if w > after_worker.as_str()
-                            && last_id.as_deref().is_none_or(|l| w >= l) =>
-                    {
-                        after_worker = w.to_string()
-                    }
-                    Some(w) if w == after_worker && no_workers && had_jobs => {}
-                    Some(_) => return Err("queue page made no progress: worker cursor".into()),
-                    None => {
-                        if let Some(l) = last_id {
-                            after_worker = l;
-                        }
-                    }
-                }
-                if jobs_next.is_none() && workers_next.is_none() {
-                    break;
-                }
-            }
-            print(&json!({"jobs": jobs, "workers": workers}));
+            // --explain is accepted explicitly; explanations are always
+            // in the records, whichever backend produced them.
+            print(&backend(&o)?.queue()?);
             Ok(())
         }
         "wait" => {
@@ -449,22 +371,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[CLIENT[0], CLIENT[1], CLIENT[2], "job", "timeout-ms"],
                 &[],
             )?;
-            let deadline = Instant::now() + Duration::from_millis(o.num("timeout-ms", 600_000)?);
-            loop {
-                let (body, _) = call(&o, "status", json!({"job_id": o.req("job")?}), &[])?;
-                let state = body["job"]["state"].as_str().unwrap_or("").to_string();
-                if !matches!(state.as_str(), "queued" | "running") {
-                    print(&body);
-                    return if state == "succeeded" {
-                        Ok(())
-                    } else {
-                        Err(format!("job {} ended {state}", o.req("job")?))
-                    };
-                }
-                if Instant::now() >= deadline {
-                    return Err(format!("wait-timeout: {} still {state}", o.req("job")?));
-                }
-                std::thread::sleep(Duration::from_millis(100));
+            let (job, timeout) = (o.req("job")?.to_string(), o.num("timeout-ms", 600_000)?);
+            let body = backend(&o)?.wait(&job, timeout)?;
+            print(&body);
+            let state = body["job"]["state"].as_str().unwrap_or("");
+            if state == "succeeded" {
+                Ok(())
+            } else {
+                Err(format!("job {job} ended {state}"))
             }
         }
         "collect" => collect(rest),
@@ -543,48 +457,14 @@ fn submit(rest: &[String]) -> Result<(), String> {
         outputs: o.all("output"),
         network: o.get("network").unwrap_or("none").into(),
     };
-    print(&call(&o, "submit", serde_json::to_value(spec).unwrap(), &blob)?.0);
+    print(&backend(&o)?.submit(&spec, &blob)?);
     Ok(())
 }
 
 fn collect(rest: &[String]) -> Result<(), String> {
     let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job", "out"], &[])?;
-    let (id, out) = (o.req("job")?.to_string(), PathBuf::from(o.req("out")?));
-    let (body, _) = call(&o, "status", json!({"job_id": id}), &[])?;
-    let job: Job = serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
-    validate_job(&job)?; // record paths are about to drive writes
-    if job.id != id {
-        return Err(format!("record-id-mismatch: asked {id}, got {}", job.id));
-    }
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    std::fs::write(
-        out.join("job.json"),
-        serde_json::to_string_pretty(&job).unwrap(),
-    )
-    .map_err(|e| e.to_string())?;
-    let (_, log) = call(&o, "get-log", json!({"job_id": id, "offset": 0}), &[])?;
-    std::fs::write(out.join("job.log"), &log).map_err(|e| e.to_string())?;
-    for a in &job.artifacts {
-        let (_, bytes) = call(
-            &o,
-            "get-blob",
-            json!({"job_id": id, "sha256": a.sha256}),
-            &[],
-        )?;
-        if sha256_hex(&bytes) != a.sha256 {
-            return Err(format!(
-                "artifact-hash-mismatch: {} record {}, fetched {}",
-                a.path,
-                a.sha256,
-                sha256_hex(&bytes)
-            ));
-        }
-        atomic_write(&out.join(&a.path), &bytes)?;
-    }
-    print(
-        &json!({"job": id, "state": job.state, "out": out.display().to_string(),
-                  "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
-    );
+    let (job, out) = (o.req("job")?.to_string(), o.req("out")?.to_string());
+    print(&backend(&o)?.collect(&job, Path::new(&out))?);
     Ok(())
 }
 
