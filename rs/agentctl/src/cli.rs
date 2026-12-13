@@ -677,7 +677,7 @@ struct Restore {
     /// Run even when this boot's report already says the restore completed
     #[arg(long)]
     force: bool,
-    /// Report what would be done without reviving, promoting, registering, starting units, notifying, or writing a report
+    /// Report what would be done without reviving, promoting, registering, starting units, notifying, or writing a report; never waits for the restore lock or for Herdr, refusing by name when a restore is running and sampling Herdr once in the readiness gate, reporting it as it is now without starting its unit (a down Herdr is not probed again for headless viewers, which read unproven; planning against a live Herdr queries it more)
     #[arg(long)]
     dry_run: bool,
     /// Startup-readiness deadline for each revived harness in seconds, greater than 0 and at most 300 (default: 30)
@@ -708,7 +708,7 @@ struct RestoreTeams {
     /// Run each registry even when this boot's report already says its restore completed
     #[arg(long)]
     force: bool,
-    /// Report what each registry would do without reviving, promoting, registering, starting units, notifying, or writing reports, and without waiting for certificates
+    /// Report what each registry would do without reviving, promoting, registering, starting units, notifying, or writing reports, and without waiting for certificates, restore locks, or Herdr: a registry whose restore is running is refused by name as its error row and the next registry still runs, and Herdr is sampled once per registry in the readiness gate, reported as it is now without starting its unit (a down Herdr is not probed again for headless viewers, which read unproven; planning against a live Herdr queries it more)
     #[arg(long)]
     dry_run: bool,
     /// Startup-readiness deadline for each revived harness in seconds, greater than 0 and at most 300 (default: 30)

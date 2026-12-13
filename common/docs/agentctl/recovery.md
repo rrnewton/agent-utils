@@ -67,6 +67,12 @@ Read it before running anything:
 - `complete: false` with `in_progress: true` is a killed attempt's partial report. A rerun resumes
   from it. Don't delete it.
 - Read `refused` and each agent's `reason` now.
+- A dry run never waits for the restore lock or for Herdr. A busy refusal (`restore already
+  running`) means a restore is running now, so look at that unit instead of rerunning; a down
+  Herdr in the report is the readiness gate's one sample, with no unit started and its
+  headless viewers `unproven` rather than probed again (planning against a live Herdr queries
+  it more), and a real run may still repair it by starting its configured unit, so
+  `would_complete: false` there is not a prediction.
 
 ## 3. Run it
 

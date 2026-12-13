@@ -65,6 +65,12 @@ Read the report before running anything:
   after being re-proved alive, and only the remaining lanes are revived. Never delete a partial report
   to "start clean"; it is the resume state (and the only boot evidence if the journal is unreadable).
 - Read `refused` and each agent's `reason` now, not after the real run.
+- A dry run never waits for the restore lock or for Herdr. A busy refusal (`restore already
+  running`) means a restore is running now, so look at that unit instead of rerunning; a down
+  Herdr in the report is the readiness gate's one sample, with no unit started and its
+  headless viewers `unproven` rather than probed again (planning against a live Herdr queries
+  it more), and a real run may still repair it by starting its configured unit, so
+  `would_complete: false` there is not a prediction.
 
 ## 3. Run it
 

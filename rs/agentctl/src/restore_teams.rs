@@ -244,7 +244,8 @@ fn certificate_remedy(config: &RestoreConfig, path: &Path) -> String {
 /// Poll for `path` to become a file, sleeping through `host`, until
 /// `wait` has elapsed. Presence is what `restore` itself checks, so it
 /// is what the wait checks; expiry policy stays with the fetch step a
-/// host shim runs before this command. A zero wait checks once.
+/// host shim runs before this command. A zero wait checks once, even
+/// if the wall clock steps backward during that check (#2893).
 fn wait_for_certificate(host: &dyn Host, path: &Path, wait: Duration) -> bool {
     let started = host.now();
     loop {
@@ -252,7 +253,7 @@ fn wait_for_certificate(host: &dyn Host, path: &Path, wait: Duration) -> bool {
             return true;
         }
         let elapsed = host.now() - started;
-        if elapsed >= wait.as_secs_f64() {
+        if wait.is_zero() || elapsed >= wait.as_secs_f64() {
             return false;
         }
         let remaining = wait.as_secs_f64() - elapsed;
@@ -729,11 +730,13 @@ mod tests {
     const BOOT: &str = "11111111-2222-3333-4444-555555555555";
 
     /// A host whose clock only moves when it sleeps; it can create the
-    /// certificate file after a counted number of sleeps.
+    /// certificate file after a counted number of sleeps, or step its
+    /// wall clock backward just after its first reading.
     struct TestHost {
         now: Cell<f64>,
         sleeps: Cell<u32>,
         create_after: Option<(u32, PathBuf)>,
+        step_back: Cell<bool>,
     }
 
     impl TestHost {
@@ -742,6 +745,7 @@ mod tests {
                 now: Cell::new(1_000.0),
                 sleeps: Cell::new(0),
                 create_after: None,
+                step_back: Cell::new(false),
             }
         }
     }
@@ -754,7 +758,11 @@ mod tests {
             None
         }
         fn now(&self) -> f64 {
-            self.now.get()
+            let now = self.now.get();
+            if self.step_back.replace(false) {
+                self.now.set(now - 100.0);
+            }
+            now
         }
         fn sleep(&self, duration: Duration) {
             self.now.set(self.now.get() + duration.as_secs_f64());
@@ -863,6 +871,14 @@ mod tests {
         let certificate = root.join("user.pem");
         let host = TestHost::new();
         assert!(!wait_for_certificate(&host, &certificate, Duration::ZERO));
+        // #2893: a zero wait checks once even if the wall clock steps
+        // backward during that check, rather than sleeping out the step.
+        let host = TestHost {
+            step_back: Cell::new(true),
+            ..TestHost::new()
+        };
+        assert!(!wait_for_certificate(&host, &certificate, Duration::ZERO));
+        assert_eq!(host.sleeps.get(), 0, "a zero wait never sleeps");
         let host = TestHost {
             create_after: Some((2, certificate.clone())),
             ..TestHost::new()

@@ -4,14 +4,18 @@
 //! named for the boot:
 //!
 //! 1. Hold `<registry>/.restore.lock`, so a boot unit and a manual run never overlap: the
-//!    second waits for the first, then finds its completed report.
+//!    second real run waits for the first, then finds its completed report. A dry run only
+//!    try-locks it and refuses by name while a restore holds it (#2893), so a diagnostic
+//!    never parks behind a hung restore or plans from records a live one is rewriting.
 //! 2. Replay this epoch's recorded report when it already says the restore completed. The
 //!    epoch is the kernel boot plus the user manager's identity (#1405), so a user-manager
 //!    restart in the same boot runs a real restore instead of replaying the old report.
 //! 3. Run the slot manager once per wrkslots project (`wrkslots image status` in the
 //!    restore project and in every distinct project recorded by a slotted agent), which
 //!    remounts every image-backed slot before any agent starts in one.
-//! 4. Wait for the Herdr server to answer.
+//! 4. Wait for the Herdr server to answer. A dry run's readiness gate samples it once and
+//!    never waits for the configured interval, as it already does for the certificate;
+//!    planning against a live Herdr queries it more, but a down one is not probed again.
 //! 5. Revive the coordinator from its launch spec, then register its new pane in every other
 //!    registry that names it (for example a chat bridge's).
 //! 6. Revive every other dead agent one at a time with a startup delay; promote a live
@@ -2813,16 +2817,20 @@ fn describe_slot_images(images: &Value) -> String {
 
 fn wait_for_herdr<A: ManagedApi + ?Sized>(client: &A, host: &dyn Host, wait: Duration) -> Value {
     let started = host.now();
+    // Wall time, so a backward clock step must neither stretch a zero
+    // wait into a sleep and another sample (#2893) nor report a
+    // negative wait.
+    let waited = || (host.now() - started).max(0.0).round();
     loop {
         match client.panes() {
             Ok(_) => {
-                return json!({"ready": true, "waited_seconds": (host.now() - started).round()});
+                return json!({"ready": true, "waited_seconds": waited()});
             }
             Err(error) => {
-                if host.now() - started >= wait.as_secs_f64() {
+                if wait.is_zero() || host.now() - started >= wait.as_secs_f64() {
                     return json!({
                         "ready": false,
-                        "waited_seconds": (host.now() - started).round(),
+                        "waited_seconds": waited(),
                         "detail": error.to_string(),
                     });
                 }
@@ -2849,6 +2857,10 @@ fn wait_for_certificate(host: &dyn Host, config: &RestoreConfig, dry_run: bool) 
             .unwrap_or(config.herdr_wait_seconds)
     };
     let started = host.now();
+    // Wall time, as in `wait_for_herdr`: a backward clock step must
+    // neither stretch a zero wait into a sleep and another sample
+    // (#2893) nor report a negative wait.
+    let waited = || (host.now() - started).max(0.0).round();
     loop {
         let now_millis = (host.now() * 1000.0) as i64;
         match crate::credentials::certificate_state(path, now_millis) {
@@ -2859,12 +2871,12 @@ fn wait_for_certificate(host: &dyn Host, config: &RestoreConfig, dry_run: bool) 
                         "present": true,
                         "valid": true,
                         "path": path,
-                        "waited_seconds": (host.now() - started).round(),
+                        "waited_seconds": waited(),
                     }),
                 );
             }
             state => {
-                if host.now() - started >= wait as f64 {
+                if wait == 0 || host.now() - started >= wait as f64 {
                     let (present, detail) = match state {
                         crate::credentials::CertificateState::Missing => (false, "missing"),
                         crate::credentials::CertificateState::Unusable(detail) => (true, detail),
@@ -2885,7 +2897,7 @@ fn wait_for_certificate(host: &dyn Host, config: &RestoreConfig, dry_run: bool) 
                             "path": path,
                             "detail": detail,
                             "remedy": remedy,
-                            "waited_seconds": (host.now() - started).round(),
+                            "waited_seconds": waited(),
                         }),
                     );
                 }
@@ -4796,6 +4808,12 @@ fn stale_wrapper_refresh(host: &dyn Host, registry: &Path, agent_name: &str) -> 
 /// the manager, plus the stale-snapshot note when the agent's wrapper
 /// unit provably runs a pre-ensure snapshot. Viewer rows never change
 /// the restore's completion or exit class; they are evidence beside it.
+/// `unproven_herdr` is a dry run's sampled detail when its readiness
+/// gate found Herdr down (#2893): each row is then built from the
+/// census alone, `unproven` with that detail, because the proof would
+/// query the down Herdr again and the stale-snapshot probe would run
+/// `systemctl show`, once per viewer. `None` — a real run, or a dry
+/// run whose sample was ready — keeps the proof and the probe.
 fn headless_viewer_rows<A: ManagedApi + ?Sized>(
     manager: &crate::subagents::ManagedAgents<'_, A>,
     registry: &Path,
@@ -4804,6 +4822,7 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
     names: &[String],
     dry_run: bool,
     allow_close: bool,
+    unproven_herdr: Option<&str>,
 ) -> Vec<Value> {
     let protected = protected_coordinators(manager, config);
     let mut rows = Vec::new();
@@ -4811,8 +4830,17 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
         let Ok(census) = manager.census_record(name) else {
             continue;
         };
-        if census["mode"].as_str() != Some("headless") || census["viewer_tab_id"].as_str().is_none()
-        {
+        if census["mode"].as_str() != Some("headless") {
+            continue;
+        }
+        let Some(tab) = census["viewer_tab_id"].as_str() else {
+            continue;
+        };
+        if let Some(detail) = unproven_herdr {
+            rows.push(json!({
+                "name": name, "viewer_tab_id": tab,
+                "state": "unproven", "reason": detail,
+            }));
             continue;
         }
         let is_protected = protected.contains(name);
@@ -4855,9 +4883,32 @@ pub fn restore<A: ManagedApi + ?Sized>(
         .mode(0o600)
         .open(registry.join(".restore.lock"))
         .map_err(|error| fail(format!("cannot open the restore lock: {error}")))?;
-    // A second restore waits for the first, then replays its completed report.
-    lock.lock_exclusive()
-        .map_err(|error| fail(format!("cannot take the restore lock: {error}")))?;
+    // A second real restore waits for the first, then replays its completed
+    // report. A dry run gets none of that benefit and must never park behind
+    // a hung holder (#2893): it try-locks, and only contention is a running
+    // restore, so a broken lock file keeps today's error. The guard unlocks
+    // explicitly on drop, before its file closes, so a child another thread
+    // forked meanwhile cannot keep the lock held until it execs and make the
+    // next dry run spuriously read busy; unregistered, so contention is
+    // exactly a plain file's, never this thread's re-entrant lock.
+    if options.dry_run {
+        match lock.try_lock_exclusive() {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(fail(
+                    "restore already running: restore lock is busy; a dry run never waits \
+                     for it, retry after the active restore finishes",
+                ));
+            }
+            Err(error) => {
+                return Err(fail(format!("cannot take the restore lock: {error}")));
+            }
+        }
+    } else {
+        lock.lock_exclusive()
+            .map_err(|error| fail(format!("cannot take the restore lock: {error}")))?;
+    }
+    let lock = agent_queue::fsio::HeldLock::unregistered(lock);
     let boot_id = host.boot_id()?;
     let epoch = RestoreEpoch {
         boot_id: boot_id.clone(),
@@ -5113,7 +5164,20 @@ pub fn restore<A: ManagedApi + ?Sized>(
             }
         }
     }
-    report["herdr"] = wait_for_herdr(client, host, Duration::from_secs(config.herdr_wait_seconds));
+    // A dry run's readiness gate samples Herdr once and never waits for
+    // the configured interval (#2893), as the certificate gate above
+    // does; the one `panes()` call can still take however long the
+    // client takes to refuse. Planning against a live Herdr queries it
+    // more, but a down sample is not probed again for the viewers below.
+    report["herdr"] = wait_for_herdr(
+        client,
+        host,
+        if options.dry_run {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(config.herdr_wait_seconds)
+        },
+    );
     // Desired state includes Herdr up (#742): start its unit and wait again.
     if report["herdr"]["ready"] != true {
         if let Some(unit) = config.herdr_unit.as_deref() {
@@ -6009,6 +6073,17 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // viewers change neither completion nor the exit class.
     // A replaced viewer tab closes only under the hygiene switches (#2807
     // S17), so turning tab hygiene off covers this close path too.
+    // #2893: a dry run whose readiness sample found Herdr down reports
+    // the viewers unproven from the census, never proof or a
+    // stale-wrapper probe per viewer against that down Herdr. The
+    // sample itself, not `herdr_ready`: a certificate down beside a
+    // live Herdr keeps the ordinary proof, as a real run does.
+    let unproven_herdr = (options.dry_run && report["herdr"]["ready"] != true).then(|| {
+        report["herdr"]["detail"]
+            .as_str()
+            .unwrap_or("Herdr is not ready")
+            .to_owned()
+    });
     report["headless_viewers"] = json!(headless_viewer_rows(
         &manager,
         registry,
@@ -6017,11 +6092,14 @@ pub fn restore<A: ManagedApi + ?Sized>(
         &names,
         options.dry_run,
         config.duties.tab_hygiene && config.close_bare_shells,
+        unproven_herdr.as_deref(),
     ));
     report["in_progress"] = json!(false);
     report["complete"] =
         json!(herdr_ready && coordinator_ok && launched_survived && !options.dry_run);
-    // A dry run never completes; this says whether the same run for real would.
+    // A dry run never completes; this follows the certificate and Herdr it
+    // sampled, so a Herdr down now reads false even though a real run might
+    // start its unit and succeed (#2893).
     report["would_complete"] =
         json!(herdr_ready && coordinator_ok && launched_survived && refused == 0);
     report["notice"] = Value::Null;
@@ -10423,6 +10501,99 @@ mod tests {
         assert!(alerted.contains_key("hygiene:census"));
         // A new duplicate (a new pane id) is noticed again.
         assert_eq!(duplicate_notices(&[row("w2:p10")], &alerted).len(), 1);
+    }
+
+    #[test]
+    fn zero_waits_return_after_the_first_sample_despite_a_backward_clock() {
+        // #2893: both readiness gates read wall time, so a backward
+        // step during the one sample used to read as time still to wait
+        // and sleep and sample again — here, for the whole stepped
+        // hundred seconds. A zero wait returns on the first sample
+        // instead, and never reports a negative wait.
+        struct BackwardHost {
+            now: std::cell::Cell<f64>,
+            stepped: std::cell::Cell<bool>,
+            sleeps: std::cell::Cell<usize>,
+        }
+        impl Host for BackwardHost {
+            fn boot_id(&self) -> Result<String> {
+                Ok("boot".to_owned())
+            }
+            fn boot_time(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn now(&self) -> f64 {
+                let now = self.now.get();
+                if !self.stepped.replace(true) {
+                    self.now.set(900.0);
+                }
+                now
+            }
+            fn sleep(&self, duration: Duration) {
+                self.sleeps.set(self.sleeps.get() + 1);
+                self.now.set(self.now.get() + duration.as_secs_f64());
+            }
+            fn run(&self, _argv: &[String], _cwd: Option<&Path>, _t: Duration) -> CommandOutcome {
+                CommandOutcome::default()
+            }
+        }
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture
+            .client
+            .fail_panes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let panes_before = fixture
+            .client
+            .panes_calls
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let backward = || BackwardHost {
+            now: std::cell::Cell::new(1000.0),
+            stepped: std::cell::Cell::new(false),
+            sleeps: std::cell::Cell::new(0),
+        };
+        let host = backward();
+        let row = wait_for_herdr(&fixture.client, &host, Duration::ZERO);
+        assert_eq!(row["ready"], false, "{row}");
+        assert_eq!(row["waited_seconds"], 0.0, "{row}");
+        assert_eq!(host.sleeps.get(), 0, "a zero wait never sleeps");
+        assert_eq!(
+            fixture
+                .client
+                .panes_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - panes_before,
+            1,
+            "a zero wait samples once"
+        );
+        // The certificate gate a dry run zeroes, missing and unusable
+        // alike, despite a configured wait it must not spend.
+        let mut config = RestoreConfig::empty();
+        config.certificate_wait_seconds = Some(300);
+        let unusable = fixture.root.join("unusable.pem");
+        fs::write(&unusable, "no certificate here").unwrap();
+        for (path, present) in [(fixture.root.join("missing.pem"), false), (unusable, true)] {
+            config.certificate_file = Some(path);
+            let host = backward();
+            let (ok, row) = wait_for_certificate(&host, &config, true);
+            assert!(!ok, "{row}");
+            assert_eq!(row["present"], present, "{row}");
+            assert_eq!(row["valid"], false, "{row}");
+            assert_eq!(row["waited_seconds"], 0.0, "{row}");
+            assert_eq!(host.sleeps.get(), 0, "a dry run never sleeps: {row}");
+        }
+        // And its valid row clamps the same backward step to zero.
+        let valid = fixture.root.join("valid.pem");
+        fs::write(
+            &valid,
+            crate::credentials::fixtures::GENERALIZED_TIME_CERTIFICATE,
+        )
+        .unwrap();
+        config.certificate_file = Some(valid);
+        let host = backward();
+        let (ok, row) = wait_for_certificate(&host, &config, true);
+        assert!(ok, "{row}");
+        assert_eq!(row["waited_seconds"], 0.0, "{row}");
+        assert_eq!(host.sleeps.get(), 0);
     }
 
     /// Counting fake for the census tests (#1971): every Herdr-shaped

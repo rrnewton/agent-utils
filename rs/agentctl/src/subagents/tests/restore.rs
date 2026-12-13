@@ -2160,6 +2160,119 @@ fn write_agents_keeps_a_launch_failed_record_whose_pane_is_alive_and_refuses_app
 }
 
 #[test]
+fn restore_dry_run_refuses_a_busy_restore_lock_by_name() {
+    // #2893: a diagnostic never parks behind a hung restore. The holder is
+    // a plain file, so no held-lock registry can make the dry run's try
+    // re-entrant; unfixed, this case parks by design rather than failing.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = config(&fixture, None);
+    let holder = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(registry.join(".restore.lock"))
+        .unwrap();
+    FileExt::lock_exclusive(&holder).unwrap();
+    let mut opts = options(None);
+    opts.dry_run = true;
+    let before = host.now();
+    let error = restore(&fixture.client, &registry, &host, &config, &opts)
+        .expect_err("a dry run must refuse a busy restore lock");
+    assert_eq!(
+        error.to_string(),
+        "restore already running: restore lock is busy; a dry run never waits for it, \
+         retry after the active restore finishes"
+    );
+    assert_eq!(error.exit_code(), 75);
+    assert!(host.commands().is_empty(), "{:?}", host.commands());
+    assert_eq!(host.now(), before, "the scripted clock must not move");
+    let path = fixture.root.join("reports").join(format!("{BOOT}.json"));
+    assert!(!path.exists(), "a refused dry run writes no report");
+
+    // The same dry run on a free lock succeeds, so the refusal above was
+    // contention, not a broken registry. Unlock explicitly, as the guard
+    // in restore does, so a child between fork and exec cannot hold it.
+    FileExt::unlock(&holder).unwrap();
+    drop(holder);
+    let report = restore(&fixture.client, &registry, &host, &config, &opts).unwrap();
+    assert_eq!(report["dry_run"], true, "{report}");
+    assert_eq!(report["herdr"]["ready"], true, "{report}");
+    assert!(!path.exists(), "a dry run writes no report");
+}
+
+#[test]
+fn restore_dry_run_samples_an_absent_herdr_once() {
+    // #2893: the configured interval is a real run's wait, not a
+    // diagnostic's. The scripted clock only moves when the code sleeps, so
+    // an unchanged clock is the deterministic proof; unfixed, it moves by
+    // the 300-second default. A configured unit shows a dry run that
+    // started it in the recorded commands. Two recorded viewers, so a
+    // gate that samples once but then proves each viewer against the
+    // down Herdr — a pane query and a `systemctl show` per viewer —
+    // cannot hide behind an empty registry.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = RestoreConfig {
+        herdr_unit: Some("herdr-server.service".to_owned()),
+        ..config(&fixture, None)
+    };
+    headless_viewer_agent(&fixture, "viewer-a", "w1:t9");
+    headless_viewer_agent(&fixture, "viewer-b", "w1:t10");
+    assert_eq!(config.herdr_wait_seconds, 300);
+    fixture.client.fail_panes.store(true, Ordering::Relaxed);
+    let mut opts = options(None);
+    opts.dry_run = true;
+    let before = host.now();
+    let panes_before = fixture.client.panes_calls.load(Ordering::Relaxed);
+    let report = restore(&fixture.client, &registry, &host, &config, &opts).unwrap();
+    assert_eq!(report["herdr"]["ready"], false, "{report}");
+    assert!(
+        report["herdr"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("pane query failed")),
+        "{report}"
+    );
+    assert_eq!(report["herdr"]["waited_seconds"], 0.0, "{report}");
+    assert!(report["herdr"]["started_unit"].is_null(), "{report}");
+    assert_eq!(host.now(), before, "a dry run must not sleep out the wait");
+    assert_eq!(
+        fixture.client.panes_calls.load(Ordering::Relaxed) - panes_before,
+        1,
+        "the readiness gate's sample is the only pane query, viewers included"
+    );
+    // No unit started, and no stale-wrapper `systemctl show` per viewer.
+    assert!(
+        !host
+            .commands()
+            .iter()
+            .any(|command| command.contains("systemctl")),
+        "{:?}",
+        host.commands()
+    );
+    assert_eq!(
+        report["headless_viewers"].as_array().unwrap().len(),
+        2,
+        "{report}"
+    );
+    for (name, tab) in [("viewer-a", "w1:t9"), ("viewer-b", "w1:t10")] {
+        let row = viewer_row(&report, name);
+        assert_eq!(row["state"], "unproven", "{row}");
+        assert_eq!(row["viewer_tab_id"], tab, "{row}");
+        assert_eq!(row["reason"], report["herdr"]["detail"], "{row}");
+        assert!(row["wrapper_snapshot"].is_null(), "{row}");
+        assert!(row["refresh_command"].is_null(), "{row}");
+    }
+    assert_eq!(report["complete"], false, "{report}");
+    // The sampled absence, not a prediction: a real run might still start
+    // the unit and succeed.
+    assert_eq!(report["would_complete"], false, "{report}");
+}
+
+#[test]
 fn restore_without_the_certificate_revives_nothing_and_names_the_fetch() {
     let fixture = Fixture::new();
     let _old = dead_agent(&fixture);

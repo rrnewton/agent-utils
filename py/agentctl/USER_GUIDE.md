@@ -1406,7 +1406,10 @@ agentctl --registry ~/project/.agentctl restore
 In order, it:
 
 1. holds `REGISTRY/.restore.lock`, so a boot unit and a manual run never overlap:
-   the second waits for the first, then finds its completed report;
+   the second real run waits for the first, then finds its completed report.
+   A dry run never waits for the lock: while a restore holds it, the dry run
+   refuses by name (`restore already running`, exit 75) instead of parking
+   behind that restore or planning from records it is rewriting;
 2. exits 0 at once when this epoch's report already says the restore completed
    (`--force` runs it again) — the epoch is the kernel boot plus the user
    manager's identity, so a user-manager restart in the same boot runs a real
@@ -1423,7 +1426,14 @@ In order, it:
    unusable at the deadline, it revives nothing, names `certificate_fetch`
    as the remedy, and the boot stays incomplete so the unit retry can
    succeed once the certificate lands;
-5. waits for the Herdr server (`herdr_wait_seconds`, default 300);
+5. waits for the Herdr server (`herdr_wait_seconds`, default 300), starting
+   its configured `herdr_unit` and waiting again when it is still down. A dry
+   run's readiness gate samples Herdr once, as it samples the certificate,
+   and starts no unit: the report says how Herdr is now, so a down Herdr is
+   a sample a real run may still repair, not a prediction that it would
+   fail, and that down Herdr is not probed again for the headless viewers,
+   which read `unproven` with the sampled detail. Planning against a live
+   Herdr queries it more, as it must;
 6. revives the coordinator (`coordinator` in `restore.json`, else the registry's
    designated coordinator; when the two disagree, or the designation cannot be
    read, it keeps `restore.json`'s and records `designation_problem` in the
@@ -1479,7 +1489,9 @@ coordinator, are restored. The report and the coordinator's notice name the
 choice under `desired_state_source` (`registry-derived` or `pinned-list`).
 `restore --write-agents` materialises a pin from the live records; it is never
 a step a correct reboot requires. A dry run never completes; its
-`would_complete` says whether the same run would.
+`would_complete` follows the certificate and the Herdr its readiness gate
+sampled once, so a Herdr down now reads false even though a real run might
+start its unit and succeed.
 
 With a `resume_brief` template in `restore.json`, every revived,
 revived-fresh, or promoted lane also gets its rendered copy queued once per
@@ -1638,7 +1650,11 @@ recorded exit class, never as a fresh empty success. Exit status is 0 when
 every registry completed with no refusal, 74 when every registry finished but
 some lanes were refused (named in `refused_lanes`; a boot unit must not retry
 it), and 75 when any registry is incomplete or certificate-gated; `--dry-run`
-exits 0 and waits for no certificate. `agentctl install-units --teams-config
+exits 0 and waits for no certificate, restore lock, or Herdr interval: a
+registry whose restore is running is its error row and the rest still run,
+and each registry's readiness gate samples Herdr once (a down Herdr is
+not probed again for its viewers; planning against a live one queries it
+more). `agentctl install-units --teams-config
 PATH` writes only `agent-restore-teams.service`, a oneshot after
 `herdr-server.service` that runs `restore-teams --config PATH --boot` with
 `SuccessExitStatus=74` and bounded `Restart=on-failure` retries for 75. The
