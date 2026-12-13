@@ -383,6 +383,9 @@ impl Executor {
     /// (only bytes already in the pipe are taken), and thread exhaustion
     /// cannot panic a stop into an unwind.
     fn call(&self, args: &[String]) -> Result<(bool, String), String> {
+        self.call_within(args, Duration::from_secs(15))
+    }
+    fn call_within(&self, args: &[String], bound: Duration) -> Result<(bool, String), String> {
         // Before any call, custody included: a remote daemon's
         // "no such container" proves nothing about the local one.
         if let Some(e) = self.ambient_error() {
@@ -429,7 +432,7 @@ impl Executor {
             any
         }
         let (mut ob, mut eb) = (Vec::new(), Vec::new());
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + bound;
         let timeout = |child: &mut Child| {
             let pid = child.id() as i32;
             if pid > 1 {
@@ -966,12 +969,23 @@ impl Container {
     }
     /// Remove (with any anonymous volumes, as defence behind the
     /// image-volume refusal), then let inspect decide custody.
+    /// Removal gets a longer bound than a probe: after a governed
+    /// cgroup kill it must reconcile a SIGKILLed conmon and unmount
+    /// the overlay, shm, and FUSE `/work` bind, which a loaded box
+    /// measured past 15s while run and inspect answered in under a
+    /// second. Killing `rm` at the probe bound leaves those mounts
+    /// busy and custody unproven (the slot held) over a container
+    /// already proven empty; the lease renews on its own thread, so
+    /// waiting here costs only the slot custody would hold anyway.
+    /// Still bounded, and inspect alone decides custody.
     fn remove_and_prove(&self, id: &str, mut action: String, notes: Vec<String>) -> Custody {
         let mut notes = notes;
         notes.extend(call_note(
             "rm",
-            self.ex
-                .call(&["rm".into(), "-f".into(), "-v".into(), id.into()]),
+            self.ex.call_within(
+                &["rm".into(), "-f".into(), "-v".into(), id.into()],
+                Duration::from_secs(60),
+            ),
         ));
         if !notes.is_empty() {
             action = format!("{action} ({})", notes.join("; "));
@@ -1533,6 +1547,40 @@ mod tests {
         std::fs::write(attempt.join("container.json"), "{}").unwrap();
         c.discard_records();
         assert!(!attempt.join("container.json").exists() && !c.cidfile.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn call_within_honours_its_bound() {
+        // The removal bound is only a fix if the deadline it passes
+        // is the one enforced: the same slow CLI times out under a
+        // short bound and answers under a longer one.
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-call-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("slow");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 1\necho done\n").unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let ex = Executor {
+            kind: "oci-runner".into(),
+            binary: Some(bin.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let e = ex
+            .call_within(&["rm".into()], Duration::from_millis(50))
+            .unwrap_err();
+        assert!(e.starts_with("runtime-timeout:"), "{e}");
+        assert_eq!(
+            ex.call_within(&["rm".into()], Duration::from_secs(30))
+                .unwrap(),
+            (true, "done\n".to_string())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
