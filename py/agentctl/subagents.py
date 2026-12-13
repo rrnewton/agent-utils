@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -4088,12 +4089,12 @@ class ManagedAgents:
         agent._validate_private_directory(str(self.registry), "agent registry", tighten=True)
 
     @contextmanager
-    def _lock(self, name: str) -> Iterator[None]:
+    def _lock(self, name: str, *, note_alias: bool = True) -> Iterator[None]:
         self._prepare()
         _name(name)
         # The lifecycle lock belongs to the agent: locking by a kept old
         # name locks the renamed agent (#1777).
-        name = self._resolve_alias(name)
+        name = self._resolve_alias(name, note=note_alias)
         registry_layout.prepare_locks(self.registry)
         # Locks live outside agent directories, so stop/reuse cannot replace a held inode. The
         # lock follows the agent's directory (#593 registry-agents-subdir). A layout-1 agent is
@@ -4523,12 +4524,13 @@ class ManagedAgents:
             return
         agent._fsync_dir(str(registry_layout.aliases_directory(self.registry)))
 
-    def _resolve_alias(self, requested: str) -> str:
+    def _resolve_alias(self, requested: str, *, note: bool = True) -> str:
         """Follow ``requested`` through live aliases to the current agent name.
 
         An alias resolves only to the record carrying its token: a replaced
         agent and an expired alias both refuse, naming the new name. Expired
-        aliases are pruned here.
+        aliases are pruned here. ``note=False`` resolves quietly, printing
+        nothing and recording no alias for the result (redact, #3040).
         """
         try:
             _name(requested)
@@ -4574,7 +4576,8 @@ class ManagedAgents:
             )
         kept = dict(first)
         kept["new"] = current
-        self._note_alias(requested, kept)
+        if note:
+            self._note_alias(requested, kept)
         return current
 
     def _note_alias(self, requested: str, alias: dict[str, object]) -> None:
@@ -4656,10 +4659,10 @@ class ManagedAgents:
         self._prune_alias(old)
         return {"old": alias["old"], "new": alias["new"], "removed": True}
 
-    def _load(self, name: str) -> AgentRecord:
+    def _load(self, name: str, *, note_alias: bool = True) -> AgentRecord:
         # Every name-taking command funnels through here, so alias resolution
         # lives here rather than in each command (#1777).
-        name = self._resolve_alias(name)
+        name = self._resolve_alias(name, note=note_alias)
         directory = self._directory(name)
         agent._validate_private_directory(str(self.registry), "agent registry")
         self._refuse_pending_rename(name)
@@ -11989,32 +11992,55 @@ class ManagedAgents:
 
     def redact(self, name: str, literal: str, *, include_archived: bool = False,
                dry_run: bool = False, no_backup: bool = False) -> dict[str, object]:
-        """Rewrite `literal` in one agent's processed history (#1963).
+        """Rewrite `literal` in one agent's processed history (#1963, #3040).
 
-        Event logs are rewritten only when the agent is stopped. Backups
-        (0600, created private) and started/completed audit lines that never
-        hold the literal go under the registry's `backups/` directory.
+        The agent is resolved under its lifecycle lock, and only a missing
+        record is retired. A retired agent scans every exact archive form;
+        a live one adds them only with `include_archived`, and only its own
+        event log is gated on being stopped. String tokens are rewritten
+        in place, so duplicates, order, numbers, whitespace and a missing
+        final newline stand, a processed item's top-level `id` stays bound
+        to its file name, and `left_behind` counts keys, unparseable lines,
+        names and `raw`: literal occurrences in a scanned target's final
+        text that no counted key, preserved id or unparseable line already
+        accounts for, such as syntax, numbers or a recreated boundary.
+        Backups (0600, private, all first) and started/completed audit
+        lines that never hold the literal go under `backups/`.
         """
-        replacement = "[redacted]"
-        common = {"true", "false", "null", "idle", "running", "stopped", "unknown",
-                  "string", "number", "object", "array", "text", "message", "agent",
-                  "session", "token", "type", "state", "status", "name", "value"}
         if len(literal) < 12:
             raise AgentDeliveryError(
                 "redact literal must be at least 12 characters — remedy: pass a longer, specific string (a full token or id), not a short fragment"
             )
-        if literal.lower() in common or replacement in literal or literal in replacement:
+        # One grammar in both editions (#3040): a plain ASCII decimal,
+        # with no padding, underscores, non-ASCII digits or infinities.
+        if "[redacted]" in literal or re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", literal
+        ):
             raise AgentDeliveryError(
-                "redact literal is a common JSON word or the replacement itself — remedy: pass the specific string to remove, not a JSON keyword, number, or [redacted]"
+                "redact literal is a plain decimal number or holds the replacement itself — remedy: pass the specific string to remove, not a number or [redacted]"
             )
         try:
-            float(literal)
-        except ValueError:
-            pass
-        else:
-            raise AgentDeliveryError(
-                "redact literal is a common JSON word or the replacement itself — remedy: pass the specific string to remove, not a JSON keyword, number, or [redacted]"
+            return self._redact_checked(
+                name, literal, include_archived=include_archived,
+                dry_run=dry_run, no_backup=no_backup,
             )
+        except AgentDeliveryError as exc:
+            # A helper's refusal may name the agent or a path holding the
+            # literal; no redact error prints it (#3040). A pending
+            # journal's names and token ride the recovery fields
+            # unscrubbed, so those are stripped, not scrubbed.
+            exc.recovery_action = None
+            exc.stop_reason = None
+            if exc.args and isinstance(exc.args[0], str):
+                text = exc.args[0]
+                while literal in text:
+                    text = text.replace(literal, "[redacted]")
+                exc.args = (text, *exc.args[1:])
+            raise
+
+    def _redact_checked(self, name: str, literal: str, *, include_archived: bool,
+                        dry_run: bool, no_backup: bool) -> dict[str, object]:
+        replacement = "[redacted]"
         uncovered = [
             "queue/inbox and queue/inflight (live delivery state)",
             "queue/failed and queue/cancelled",
@@ -12024,182 +12050,616 @@ class ManagedAgents:
             "harness transcripts and session files (clean those with the harness's own tooling)",
         ]
 
-        def count_in(value: object) -> int:
-            if isinstance(value, str):
-                return value.count(literal)
-            if isinstance(value, list):
-                return sum(count_in(item) for item in value)
-            if isinstance(value, dict):
-                return sum(count_in(item) for item in value.values())
-            return 0
+        def fixpoint(text: str) -> tuple[str, int]:
+            # Each replacement shrinks the text (a literal is at least 12
+            # characters, the replacement 10), so this terminates even
+            # when the boundary recreates the literal.
+            total = 0
+            while literal in text:
+                total += text.count(literal)
+                text = text.replace(literal, replacement)
+            return text, total
 
-        def count_keys(value: object) -> int:
-            if isinstance(value, list):
-                return sum(count_keys(item) for item in value)
-            if isinstance(value, dict):
-                return sum(key.count(literal) + count_keys(item) for key, item in value.items())
-            return 0
+        def lossy(text: str) -> str:
+            # A non-UTF-8 file name arrives surrogateescaped; shown and
+            # counted lossily, as the Rust edition shows it (#3040).
+            return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
-        def rebuild(value: object) -> object:
-            if isinstance(value, str):
-                return value.replace(literal, replacement)
-            if isinstance(value, list):
-                return [rebuild(item) for item in value]
-            if isinstance(value, dict):
-                return {key: rebuild(item) for key, item in value.items()}
-            return value
+        def scrub(text: str) -> str:
+            return fixpoint(lossy(text))[0]
 
-        def archive_dirs() -> list[Path]:
-            archive = self.registry / "archive"
-            if not archive.is_dir():
-                return []
-            pattern = re.compile(re.escape(name) + r"-\d+-\d+\Z")
-            return sorted(path for path in archive.iterdir() if path.is_dir() and pattern.fullmatch(path.name))
+        def shown(path: Path) -> str:
+            return scrub(agent.display_path(str(path)))
 
-        # Resolve aliases as a load does; support retired agents (archive only).
-        try:
-            record = self._load(name)
-            record_name = record.name
-            agent_dir = self._directory(record_name)
-            stopped = record.lifecycle == "stopped"
-        except AgentDeliveryError:
-            dirs = archive_dirs()
-            if not dirs:
-                raise
-            record_name = name
-            agent_dir = dirs[-1]
-            stopped = True
-        with self._lock(record_name):
-            inflight = agent_dir / "queue" / "inflight"
-            if inflight.is_dir() and any(path.suffix == ".json" for path in inflight.iterdir()):
-                raise AgentDeliveryError(
-                    f"agent {record_name!r} is mid-delivery (an inflight entry exists); refusing to redact — remedy: wait for the delivery to finish, then retry"
-                )
-            targets: list[Path] = []
-            for base, extension in ((agent_dir / "queue" / "processed", ".json"),
-                                    (agent_dir / "events", ".jsonl")):
-                if base.is_dir():
-                    targets.extend(sorted(path for path in base.iterdir() if path.suffix == extension and path.is_file()))
-            if include_archived and agent_dir.parent.name != "archive":
-                for directory in archive_dirs():
-                    for base, extension in ((directory / "queue" / "processed", ".json"),
-                                            (directory / "events", ".jsonl")):
-                        if base.is_dir():
-                            targets.extend(sorted(path for path in base.iterdir() if path.suffix == extension and path.is_file()))
-            planned: list[tuple[Path, int, object]] = []
-            left_keys = 0
-            left_unparseable = 0
-            for path in targets:
+        def relative(path: Path) -> str:
+            return lossy(path.relative_to(self.registry).as_posix())
+
+        def sync_directory(path: Path) -> None:
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                descriptor = os.open(path, flags | getattr(os, "O_DIRECTORY", 0))
                 try:
-                    text = path.read_bytes().decode("utf-8")
-                except (OSError, UnicodeDecodeError) as exc:
-                    raise AgentDeliveryError(f"cannot redact {agent.display_path(str(path))}: it is not valid UTF-8") from exc
-                if path.suffix == ".jsonl":
-                    total = 0
-                    lines: list[str] = []
-                    for line in text.split("\n"):
-                        if not line:
-                            lines.append(line)
-                            continue
-                        try:
-                            value = json.loads(line)
-                        except ValueError:
-                            left_unparseable += line.count(literal)
-                            lines.append(line)
-                            continue
-                        left_keys += count_keys(value)
-                        count = count_in(value)
-                        total += count
-                        lines.append(json.dumps(rebuild(value), ensure_ascii=True, separators=(",", ":")) if count else line)
-                    if total:
-                        planned.append((path, total, lines))
-                else:
-                    try:
-                        value = json.loads(text)
-                    except ValueError as exc:
-                        raise AgentDeliveryError(f"cannot redact {agent.display_path(str(path))}: it is not valid JSON") from exc
-                    left_keys += count_keys(value)
-                    total = count_in(value)
-                    if total:
-                        planned.append((path, total, rebuild(value)))
-            if not dry_run and not stopped and any(path.suffix == ".jsonl" for path, _c, _v in planned):
-                raise AgentDeliveryError(
-                    f"agent {record_name!r} is not stopped and its events would be rewritten; the event log is appended live — remedy: stop the agent first (`agentctl stop {record_name}`), then redact"
-                )
-            total_matches = sum(count for _p, count, _v in planned)
-            file_rows = [{"file": str(path.relative_to(self.registry)), "matches": count}
-                         for path, count, _v in planned]
-
-            def result(backup: object) -> dict[str, object]:
-                return {"name": record_name, "dry_run": dry_run, "files": file_rows,
-                        "total_matches": total_matches,
-                        "left_behind": {"keys": left_keys, "unparseable_lines": left_unparseable},
-                        "clean": left_keys == 0 and left_unparseable == 0,
-                        "backup": backup, "uncovered": uncovered}
-
-            if dry_run or not planned:
-                return result(None)
-            now = int(time.time())
-            who = os.environ.get("USER", "unknown")
-            backups_root = self.registry / "backups"
-            backups_root.mkdir(parents=True, exist_ok=True)
-            os.chmod(backups_root, 0o700)
-            audit_path = backups_root / "redact-audit.jsonl"
-
-            def append_audit(phase: str, backup: str) -> None:
-                audit = {"schema": "agentctl-redact-audit/v1", "phase": phase,
-                         "agent": record_name, "who": who, "at": now,
-                         "files": [row["file"] for row in file_rows],
-                         "total_matches": total_matches, "backup": backup}
-                descriptor = os.open(audit_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-                with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(audit, ensure_ascii=False) + "\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-
-            def atomic_write(path: Path, content: str) -> None:
-                # Preserve the original file's mode across the rename.
-                temporary = path.parent / f".redact-{os.getpid()}-{path.name}.tmp"
-                descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                                     stat.S_IMODE(path.stat().st_mode))
-                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                    stream.write(content)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-                directory_descriptor = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory_descriptor)
+                    os.fsync(descriptor)
                 finally:
-                    os.close(directory_descriptor)
+                    os.close(descriptor)
+            except OSError as exc:
+                raise AgentDeliveryError(
+                    f"cannot sync {shown(path)}: {agent._os_error_text(exc)}"
+                ) from exc
 
-            backup_name = "none (--no-backup)"
-            backup_dir: Path | None = None
-            if not no_backup:
-                backup_name = f"redact-{record_name}-{now}"
-                suffix = 0
-                while (backups_root / backup_name).exists():
-                    suffix += 1
-                    backup_name = f"redact-{record_name}-{now}-{suffix}"
-                backup_dir = backups_root / backup_name
-                backup_dir.mkdir(mode=0o700)
-                os.chmod(backup_dir, 0o700)
-            append_audit("started", backup_name if backup_dir is not None else backup_name)
-            for index, (path, _count, value) in enumerate(planned):
-                if backup_dir is not None:
-                    backup = backup_dir / f"{index:04}.bak"
-                    descriptor = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                    with os.fdopen(descriptor, "wb") as stream:
-                        stream.write(path.read_bytes())
-                if isinstance(value, list):
-                    content = "\n".join(value)
-                    if not content.endswith("\n"):
-                        content += "\n"
-                    atomic_write(path, content)
+        left_names = 0
+        counted: set[Path] = set()
+
+        def count_path(path: Path, parent: Path | None) -> None:
+            # A root once, and each base or target only what its path adds
+            # to its parent's, so a literal spanning components counts too.
+            nonlocal left_names
+            if path in counted:
+                return
+            counted.add(path)
+            left_names += relative(path).count(literal) - (
+                relative(parent).count(literal) if parent is not None else 0
+            )
+
+        def real_directory(path: Path) -> bool:
+            try:
+                metadata = os.lstat(path)
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise AgentDeliveryError(
+                    f"cannot inspect {shown(path)}: {agent._os_error_text(exc)}"
+                ) from exc
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise AgentDeliveryError(
+                    f"cannot redact {shown(path)}: it is not a real directory — remedy: put a real directory there or remove it, then retry"
+                )
+            return True
+
+        def list_directory(path: Path) -> list[str] | None:
+            if not real_directory(path):
+                return None
+            try:
+                with os.scandir(path) as entries:
+                    return sorted(entry.name for entry in entries)
+            except OSError as exc:
+                raise AgentDeliveryError(
+                    f"cannot list {shown(path)}: {agent._os_error_text(exc)}"
+                ) from exc
+
+        def archive_dirs(record_name: str) -> list[Path]:
+            root = self.registry / "archive"
+            entries = list_directory(root)
+            if entries is None:
+                return []
+            prefix = f"{record_name}-"
+            dirs: list[Path] = []
+            for entry in entries:
+                if not entry.startswith(prefix):
+                    continue
+                rest = entry[len(prefix):]
+                if rest.startswith("stale-"):
+                    digest = rest[len("stale-"):]
+                    matching = len(digest) == 64 and all(
+                        character in "0123456789abcdef" for character in digest
+                    )
                 else:
-                    atomic_write(path, agent._json_text(value))  # type: ignore[arg-type]
-            append_audit("completed", backup_name)
-            return result(f"backups/{backup_name}" if backup_dir is not None else None)
+                    token = rest[:-len("-adopt-failed")] if rest.endswith("-adopt-failed") else rest
+                    parts = token.split("-")
+                    matching = len(parts) == 2 and all(
+                        part and part.isascii() and part.isdigit() for part in parts
+                    )
+                if matching:
+                    path = root / entry
+                    if not real_directory(path):
+                        raise AgentDeliveryError(f"cannot inspect {shown(path)}: it vanished")
+                    dirs.append(path)
+            return dirs
+
+        @dataclass
+        class Planned:
+            path: Path
+            matches: int
+            original: bytes
+            rewritten: bytes
+            mode: int
+            identity: tuple[int, int, int, int]
+            live_events: bool
+
+        def identity_of(metadata: os.stat_result) -> tuple[int, int, int, int]:
+            return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+
+        def owner_file(metadata: os.stat_result) -> bool:
+            return (
+                stat.S_ISREG(metadata.st_mode)
+                and metadata.st_uid == os.getuid()
+                and metadata.st_nlink == 1
+            )
+
+        def read_checked(path: Path) -> tuple[bytes, int, tuple[int, int, int, int]]:
+            flags = (
+                os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                descriptor = os.open(path, flags)
+            except OSError as exc:
+                raise AgentDeliveryError(
+                    f"cannot read {shown(path)}: {agent._os_error_text(exc)}"
+                ) from exc
+            try:
+                before = os.fstat(descriptor)
+                if not owner_file(before):
+                    raise AgentDeliveryError(
+                        f"cannot redact {shown(path)}: it is not one owner regular file at one link — remedy: replace the link or special file with the real file, then retry"
+                    )
+                with os.fdopen(descriptor, "rb") as stream:
+                    descriptor = -1
+                    data = stream.read()
+                    after = os.fstat(stream.fileno())
+            except OSError as exc:
+                raise AgentDeliveryError(
+                    f"cannot read {shown(path)}: {agent._os_error_text(exc)}"
+                ) from exc
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+            if len(data) != before.st_size or identity_of(before) != identity_of(after) \
+                    or stat.S_IMODE(before.st_mode) != stat.S_IMODE(after.st_mode):
+                raise AgentDeliveryError(
+                    f"cannot redact {shown(path)}: it changed while it was read — remedy: retry the redact"
+                )
+            return data, stat.S_IMODE(before.st_mode), identity_of(before)
+
+        def recheck(item: Planned) -> None:
+            try:
+                metadata = os.lstat(item.path)
+            except OSError as exc:
+                raise AgentDeliveryError(
+                    f"cannot redact {shown(item.path)}: it changed since it was scanned ({agent._os_error_text(exc)}) — remedy: retry the redact"
+                ) from exc
+            if not owner_file(metadata) or identity_of(metadata) != item.identity \
+                    or stat.S_IMODE(metadata.st_mode) != item.mode:
+                raise AgentDeliveryError(
+                    f"cannot redact {shown(item.path)}: it changed since it was scanned — remedy: retry the redact"
+                )
+
+        def literal_spans(text: str) -> list[tuple[int, int]]:
+            spans: list[tuple[int, int]] = []
+            start = 0
+            while (found := text.find(literal, start)) >= 0:
+                spans.append((found, found + len(literal)))
+                start = found + len(literal)
+            return spans
+
+        def raw_left(text: str, counted_spans: list[tuple[int, int]]) -> int:
+            # Each segment between counted spans, exactly: no subtraction
+            # can hide a separate raw form. An occurrence overlapping a
+            # counted span is excluded, and clean is already false there.
+            total = cursor = 0
+            for start, end in sorted(counted_spans):
+                total += text[cursor:start].count(literal)
+                cursor = end
+            return total + text[cursor:].count(literal)
+
+        def counted_token_spans(token: str, decoded: str,
+                                output_start: int) -> list[tuple[int, int]]:
+            """Output spans where a counted decoded match stands raw.
+
+            The token interior is unitised (an ordinary character, a
+            two-character escape, a ``\\uXXXX``, a surrogate pair as one
+            unit), each unit decoded on its own, so a decoded match maps
+            to its raw token span. Only a span holding the literal
+            exactly counts; an escaped match has no span, and a separate
+            raw form elsewhere in the token still counts as raw.
+            """
+            if literal not in decoded:
+                return []
+            units: list[tuple[int, int]] = []
+            index = 1
+            while index < len(token) - 1:
+                if token[index] != "\\":
+                    end = index + 1
+                elif token[index + 1] != "u":
+                    end = index + 2
+                else:
+                    end = index + 6
+                    if 0xD800 <= int(token[index + 2:end], 16) <= 0xDBFF \
+                            and token[end:end + 2] == "\\u" \
+                            and 0xDC00 <= int(token[end + 2:end + 6], 16) <= 0xDFFF:
+                        end += 6
+                for _ in json.loads('"' + token[index:end] + '"'):
+                    units.append((index, end))
+                index = end
+            spans: list[tuple[int, int]] = []
+            for start, end in literal_spans(decoded):
+                raw_start, raw_end = units[start][0], units[end - 1][1]
+                if token[raw_start:raw_end] == literal:
+                    spans.append((output_start + raw_start, output_start + raw_end))
+            return spans
+
+        def rewrite_json(
+            text: str, processed: bool,
+        ) -> tuple[str, int, int, int, list[tuple[int, int]]] | None:
+            """Rewrite string tokens, never the document; ``None`` is invalid.
+
+            Returns the text, its match, key and preserved-id counts, and
+            the counted raw spans in the output text. A string followed
+            by ``:`` is a key; a processed item's top-level ``id`` values
+            stand, duplicates included, because a stored identifier
+            equals its file name.
+            """
+            try:
+                json.loads(text, parse_constant=agent._reject_json_constant)
+            except (ValueError, RecursionError):
+                return None
+            out: list[str] = []
+            spans: list[tuple[int, int]] = []
+            output_length = 0
+
+            def emit(piece: str) -> None:
+                # A re-encoded value shifts every later coordinate.
+                nonlocal output_length
+                out.append(piece)
+                output_length += len(piece)
+
+            stack: list[str] = []
+            pending_id = False
+            matches = keys = identifiers = 0
+            index = 0
+            while index < len(text):
+                character = text[index]
+                if character != '"':
+                    if character in "{[":
+                        stack.append(character)
+                    elif character in "}]":
+                        stack.pop()
+                    emit(character)
+                    index += 1
+                    continue
+                end = index + 1
+                while text[end] != '"':
+                    end += 2 if text[end] == "\\" else 1
+                end += 1
+                token = text[index:end]
+                decoded = json.loads(token)
+                if not isinstance(decoded, str) or any(
+                    0xD800 <= ord(part) <= 0xDFFF for part in decoded
+                ):
+                    return None  # A lone surrogate, which the Rust parser refuses.
+                following = end
+                while following < len(text) and text[following] in " \t\n\r":
+                    following += 1
+                if following < len(text) and text[following] == ":":
+                    keys += decoded.count(literal)
+                    spans.extend(counted_token_spans(token, decoded, output_length))
+                    pending_id = stack == ["{"] and decoded == "id"
+                    emit(token)
+                elif processed and pending_id and stack == ["{"]:
+                    identifiers += decoded.count(literal)
+                    spans.extend(counted_token_spans(token, decoded, output_length))
+                    pending_id = False
+                    emit(token)
+                else:
+                    pending_id = False
+                    changed, count = fixpoint(decoded)
+                    matches += count
+                    emit(json.dumps(changed, ensure_ascii=False) if count else token)
+                index = end
+            return "".join(out), matches, keys, identifiers, spans
+
+        # The lock resolves a live alias; re-resolve under it, so the record
+        # judged is the one the lock holds, and refuse a name that moved.
+        # Quietly throughout: an alias note prints the old name, which may
+        # hold the literal, and records it for the result (#3040).
+        before_lock = self._resolve_alias(name, note=False)
+        with self._lock(name, note_alias=False):
+            record_name = self._resolve_alias(name, note=False)
+            if record_name != before_lock:
+                raise AgentDeliveryError(
+                    f"agent {scrub(name)!r} changed while its lifecycle lock was taken — remedy: retry the redact"
+                )
+            # Before absence is judged: a crashed rename or revive can
+            # leave the name absent with a live journal, and an archive
+            # must never clean in its place.
+            self._refuse_pending_rename(name, record_name)
+            agent_dir = self._directory(record_name)
+            record_absent = False
+            try:
+                os.lstat(agent_dir)
+            except FileNotFoundError:
+                record_absent = True
+            except OSError as exc:
+                raise AgentDeliveryError(
+                    f"cannot inspect {shown(agent_dir)}: {agent._os_error_text(exc)}"
+                ) from exc
+            if not record_absent:
+                agent._validate_private_directory(str(agent_dir), "agent directory")
+                try:
+                    os.lstat(agent_dir / "agent.json")
+                except FileNotFoundError:
+                    record_absent = True
+                except OSError as exc:
+                    raise AgentDeliveryError(
+                        f"cannot inspect {shown(agent_dir / 'agent.json')}: {agent._os_error_text(exc)}"
+                    ) from exc
+            stopped = True
+            if not record_absent:
+                # Every failure but absence propagates: a corrupt live
+                # record never cleans an archive in its place.
+                stopped = self._load(record_name, note_alias=False).lifecycle == "stopped"
+                real_directory(agent_dir / "queue")
+            with self._queue_locks(record_name) if not record_absent else nullcontext():
+                targets: list[tuple[Path, bool, bool]] = []
+
+                def scan_root(root: Path, live: bool) -> None:
+                    count_path(root, None)
+                    queue = root / "queue"
+                    if real_directory(queue):
+                        count_path(queue, root)
+                        base = queue / "processed"
+                        entries = list_directory(base)
+                        if entries is not None:
+                            count_path(base, queue)
+                            for entry in entries:
+                                if Path(entry).suffix == ".json":
+                                    count_path(base / entry, base)
+                                    targets.append((base / entry, True, False))
+                    events = root / "events"
+                    entries = list_directory(events)
+                    if entries is not None:
+                        count_path(events, root)
+                        for entry in entries:
+                            if Path(entry).suffix == ".jsonl":
+                                count_path(events / entry, events)
+                                targets.append((events / entry, False, live))
+
+                if record_absent:
+                    roots = archive_dirs(record_name)
+                    if not roots:
+                        raise AgentDeliveryError(
+                            f"unknown agent {record_name!r}; use list to inspect the registry"
+                        )
+                    for root in roots:
+                        scan_root(root, False)
+                else:
+                    queue = agent_dir / "queue"
+                    if real_directory(queue):
+                        count_path(agent_dir, None)
+                        count_path(queue, agent_dir)
+                        inflight = queue / "inflight"
+                        entries = list_directory(inflight)
+                        if entries is not None:
+                            count_path(inflight, queue)
+                            if any(Path(entry).suffix == ".json" for entry in entries):
+                                raise AgentDeliveryError(
+                                    f"agent {scrub(record_name)!r} is mid-delivery (an inflight entry exists); refusing to redact — remedy: wait for the delivery to finish, then retry"
+                                )
+                    scan_root(agent_dir, True)
+                    if include_archived:
+                        for root in archive_dirs(record_name):
+                            scan_root(root, False)
+                planned: list[Planned] = []
+                left_keys = 0
+                left_unparseable = 0
+                left_raw = 0
+                for path, processed, live_events in targets:
+                    data, mode, identity = read_checked(path)
+                    try:
+                        text = data.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise AgentDeliveryError(
+                            f"cannot redact {shown(path)}: it is not valid UTF-8"
+                        ) from exc
+                    matches = 0
+                    if processed:
+                        rewritten = rewrite_json(text, True)
+                        if rewritten is None:
+                            raise AgentDeliveryError(
+                                f"cannot redact {shown(path)}: it is not valid JSON"
+                            )
+                        text, matches, keys, identifiers, spans = rewritten
+                        left_keys += keys
+                        left_names += identifiers
+                        left_raw += raw_left(text, spans)
+                    else:
+                        lines: list[str] = []
+                        spans = []
+                        offset = 0
+                        for line in text.split("\n"):
+                            line_text = line
+                            line_spans: list[tuple[int, int]] = []
+                            if line:
+                                rewritten_line = rewrite_json(line, False)
+                                if rewritten_line is None:
+                                    left_unparseable += line.count(literal)
+                                    line_spans = literal_spans(line)
+                                else:
+                                    line_text, count, keys, _ids, line_spans = rewritten_line
+                                    matches += count
+                                    left_keys += keys
+                            lines.append(line_text)
+                            spans.extend((offset + start, offset + end)
+                                         for start, end in line_spans)
+                            offset += len(line_text) + 1  # The joining newline.
+                        text = "\n".join(lines)
+                        left_raw += raw_left(text, spans)
+                    if matches:
+                        planned.append(Planned(
+                            path, matches, data, text.encode("utf-8"),
+                            mode, identity, live_events,
+                        ))
+                if not dry_run and not stopped and any(item.live_events for item in planned):
+                    raise AgentDeliveryError(
+                        f"agent {scrub(record_name)!r} is not stopped and its events would be rewritten; the event log is appended live — remedy: stop the agent first (`agentctl stop {scrub(record_name)}`), then redact"
+                    )
+                total_matches = sum(item.matches for item in planned)
+                file_names = [scrub(relative(item.path)) for item in planned]
+                file_rows = [{"file": file_name, "matches": item.matches}
+                             for file_name, item in zip(file_names, planned)]
+
+                def result(backup: object) -> dict[str, object]:
+                    return {"name": record_name, "dry_run": dry_run, "files": file_rows,
+                            "total_matches": total_matches,
+                            "left_behind": {"keys": left_keys,
+                                            "unparseable_lines": left_unparseable,
+                                            "names": left_names, "raw": left_raw},
+                            "clean": left_keys == 0 and left_unparseable == 0
+                            and left_names == 0 and left_raw == 0,
+                            "backup": backup,
+                            "uncovered": [scrub(area) for area in uncovered]}
+
+                if dry_run or not planned:
+                    return result(None)
+                for item in planned:
+                    recheck(item)
+                now = int(time.time())
+                who = os.environ.get("USER", "unknown")
+                backups_root = self.registry / "backups"
+                try:
+                    backups_root.mkdir(mode=0o700)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise AgentDeliveryError(
+                        f"cannot create {shown(backups_root)}: {agent._os_error_text(exc)}"
+                    ) from exc
+                else:
+                    sync_directory(self.registry)
+                agent._validate_private_directory(
+                    str(backups_root), "redact backups directory", tighten=True
+                )
+                backup_name = scrub("none (--no-backup)")
+                backup_dir: Path | None = None
+                if not no_backup:
+                    tried: set[str] = set()
+                    for suffix in range(1000):
+                        raw = f"redact-{record_name}-{now}" + (f"-{suffix}" if suffix else "")
+                        candidate = scrub(raw)
+                        if candidate in tried:
+                            continue
+                        tried.add(candidate)
+                        try:
+                            (backups_root / candidate).mkdir(mode=0o700)
+                        except FileExistsError:
+                            continue
+                        except OSError as exc:
+                            raise AgentDeliveryError(
+                                f"cannot create a backup directory in {shown(backups_root)}: {agent._os_error_text(exc)}"
+                            ) from exc
+                        backup_name, backup_dir = candidate, backups_root / candidate
+                        try:
+                            os.chmod(backup_dir, 0o700)
+                        except OSError as exc:
+                            raise AgentDeliveryError(
+                                f"cannot create a backup directory in {shown(backups_root)}: {agent._os_error_text(exc)}"
+                            ) from exc
+                        sync_directory(backups_root)
+                        break
+                    if backup_dir is None:
+                        raise AgentDeliveryError(
+                            f"cannot create a backup directory in {shown(backups_root)}: every name is taken"
+                        )
+
+                def audit_line(phase: str) -> str:
+                    audit = {"schema": scrub("agentctl-redact-audit/v1"), "phase": scrub(phase),
+                             "agent": scrub(record_name), "who": scrub(who), "at": now,
+                             "files": [scrub(file_name) for file_name in file_names],
+                             "total_matches": total_matches, "backup": scrub(backup_name)}
+                    line = json.dumps(audit, ensure_ascii=False) + "\n"
+                    if literal in line:
+                        raise AgentDeliveryError(
+                            "cannot redact: the audit line would hold the literal itself — remedy: retry in a later second"
+                        )
+                    return line
+
+                def append_audit(line: str) -> None:
+                    path = backups_root / "redact-audit.jsonl"
+                    flags = (
+                        os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0)
+                        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    )
+                    try:
+                        descriptor = os.open(path, flags, 0o600)
+                    except OSError as exc:
+                        raise AgentDeliveryError(
+                            f"cannot open {shown(path)}: {agent._os_error_text(exc)}"
+                        ) from exc
+                    try:
+                        if not owner_file(os.fstat(descriptor)):
+                            raise AgentDeliveryError(
+                                f"cannot redact {shown(path)}: the audit is not one owner regular file at one link — remedy: replace the link or special file with the real file, then retry"
+                            )
+                        os.fchmod(descriptor, 0o600)
+                        with os.fdopen(descriptor, "ab") as stream:
+                            descriptor = -1
+                            stream.write(line.encode("utf-8"))
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    except OSError as exc:
+                        raise AgentDeliveryError(
+                            f"cannot write {shown(path)}: {agent._os_error_text(exc)}"
+                        ) from exc
+                    finally:
+                        if descriptor >= 0:
+                            os.close(descriptor)
+                    sync_directory(backups_root)
+
+                # Both lines are judged before anything is backed up or
+                # rewritten; every backup is synced before the first rewrite.
+                started, completed = audit_line("started"), audit_line("completed")
+                append_audit(started)
+                if backup_dir is not None:
+                    for index, item in enumerate(planned):
+                        backup = backup_dir / f"{index:04}.bak"
+                        flags = (
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0)
+                            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                        )
+                        try:
+                            descriptor = os.open(backup, flags, 0o600)
+                            os.fchmod(descriptor, 0o600)  # The umask may narrow the create mode.
+                            with os.fdopen(descriptor, "wb") as stream:
+                                stream.write(item.original)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        except OSError as exc:
+                            raise AgentDeliveryError(
+                                f"cannot create backup {shown(backup)}: {agent._os_error_text(exc)}"
+                            ) from exc
+                        sync_directory(backup_dir)
+                for item in planned:
+                    recheck(item)
+                for item in planned:
+                    recheck(item)
+                    try:
+                        descriptor, temporary_name = tempfile.mkstemp(
+                            prefix=".redact-", dir=item.path.parent
+                        )
+                    except OSError as exc:
+                        raise AgentDeliveryError(
+                            f"cannot write {shown(item.path)}: {agent._os_error_text(exc)}"
+                        ) from exc
+                    temporary = Path(temporary_name)
+                    try:
+                        os.fchmod(descriptor, item.mode)
+                        with os.fdopen(descriptor, "wb") as stream:
+                            descriptor = -1
+                            stream.write(item.rewritten)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(temporary, item.path)
+                    except OSError as exc:
+                        temporary.unlink(missing_ok=True)
+                        raise AgentDeliveryError(
+                            f"cannot write {shown(item.path)}: {agent._os_error_text(exc)}"
+                        ) from exc
+                    finally:
+                        if descriptor >= 0:
+                            os.close(descriptor)
+                    sync_directory(item.path.parent)
+                append_audit(completed)
+                return result(scrub(f"backups/{backup_name}") if backup_dir is not None else None)
 
     def _session_claims(
         self,

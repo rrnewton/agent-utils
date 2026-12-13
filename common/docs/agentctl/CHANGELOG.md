@@ -5,6 +5,30 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.25] - 2026-12-13
+
+### Fixed
+
+- `redact` never calls a scanned history clean while the literal stands
+  (#3040 redact-false-clean). The agent is resolved under its lifecycle
+  and queue locks and only a missing record is retired, so neither a
+  corrupt live record nor a pending rename or revive cleans an archive
+  in its place; a retired agent
+  scans every generation, adopt-failed and stale-registration archive,
+  an alias searches its own, and archived events clean while the live
+  agent runs. String tokens are rewritten in place, so a shadowed
+  duplicate is removed and order, numbers, whitespace and a missing
+  final newline stand, a processed identifier stays bound to its file
+  name, `left_behind.names` counts names and identifiers beside keys
+  and unparseable lines, and `left_behind.raw` counts the literal still
+  standing in a scanned file's final bytes outside decoded values —
+  quotes, numbers, whitespace, keywords or a boundary a re-encoding
+  recreated — so clean means it stands nowhere scanned. Wrong-shaped
+  or unreadable state refuses by name instead of reading as empty, the
+  literal appears in no row, alias note, error
+  or audit line, and private synced backups are all made before the
+  first rewrite. One plain ASCII decimal grammar governs both editions.
+
 ## [0.3.24] - 2026-12-13
 
 ### Fixed

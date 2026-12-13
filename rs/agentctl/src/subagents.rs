@@ -9663,10 +9663,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         self.lock_with_runtime(agent_name, &agent::SystemRuntime::default())
     }
 
+    /// [`Self::lock`] without the alias note (#3040 redact-false-clean):
+    /// a redact literal can be the kept old name itself, so resolving it
+    /// must neither print that name nor record it for a result row.
+    fn lock_quiet(&self, agent_name: &str) -> Result<LifecycleLock> {
+        self.lock_with_runtime_noted(agent_name, &agent::SystemRuntime::default(), false)
+    }
+
     fn lock_with_runtime(
         &self,
         agent_name: &str,
         runtime: &dyn agent::AgentRuntime,
+    ) -> Result<LifecycleLock> {
+        self.lock_with_runtime_noted(agent_name, runtime, true)
+    }
+
+    fn lock_with_runtime_noted(
+        &self,
+        agent_name: &str,
+        runtime: &dyn agent::AgentRuntime,
+        note: bool,
     ) -> Result<LifecycleLock> {
         name(agent_name)?;
         // The lifecycle lock belongs to the agent: locking by a kept old
@@ -9674,7 +9690,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let resolved;
         let agent_name = match self.resolve_alias(agent_name)? {
             Some((current, alias)) => {
-                self.note_alias(agent_name, &alias);
+                if note {
+                    self.note_alias(agent_name, &alias);
+                }
                 resolved = current;
                 resolved.as_str()
             }
@@ -10325,10 +10343,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         self.load_with_stop_advice(agent_name, None)
     }
 
+    /// [`Self::load`] without the alias note, for redact (#3040
+    /// redact-false-clean; see [`Self::lock_quiet`]).
+    fn load_quiet(&self, agent_name: &str) -> Result<AgentRecord> {
+        self.load_with_stop_advice_noted(agent_name, None, false)
+    }
+
     fn load_with_stop_advice(
         &self,
         agent_name: &str,
         recovery: Option<&mut RecoveryAction>,
+    ) -> Result<AgentRecord> {
+        self.load_with_stop_advice_noted(agent_name, recovery, true)
+    }
+
+    fn load_with_stop_advice_noted(
+        &self,
+        agent_name: &str,
+        recovery: Option<&mut RecoveryAction>,
+        note: bool,
     ) -> Result<AgentRecord> {
         // Every name-taking command funnels through here, so alias resolution
         // lives here rather than in each command (#1777): a live alias loads
@@ -10337,7 +10370,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Some((resolved, alias)) => (resolved, Some(alias)),
             None => (agent_name.to_owned(), None),
         };
-        if let Some(alias) = &alias {
+        if let Some(alias) = alias.as_ref().filter(|_| note) {
             self.note_alias(agent_name, alias);
         }
         let agent_name = effective.as_str();
