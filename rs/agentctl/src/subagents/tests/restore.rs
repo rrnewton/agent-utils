@@ -435,12 +435,19 @@ fn early_unit_failure_dry_run_and_certificate_gate_keep_todays_rules() {
     let host = ScriptedHost::new();
     host.answer("start bridge.service", 1, "", "bridge refused\n");
     let registry = fixture.root.join("registry");
-    let config = RestoreConfig {
+    let restore_config = RestoreConfig {
         early_units: vec!["bridge.service".to_owned()],
         units: vec!["late.service".to_owned()],
         ..config(&fixture, None)
     };
-    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
     assert_eq!(report["early_units"][0]["action"], "failed", "{report}");
     assert_eq!(report["early_units"][0]["detail"], "bridge refused");
     assert_eq!(agent_row(&report, "lane")["action"], "revived", "{report}");
@@ -452,7 +459,7 @@ fn early_unit_failure_dry_run_and_certificate_gate_keep_todays_rules() {
     dead_agent(&fixture);
     let host = ScriptedHost::new();
     let registry = fixture.root.join("registry");
-    let config = RestoreConfig {
+    let restore_config = RestoreConfig {
         early_units: vec!["bridge.service".to_owned()],
         units: vec!["bridge.service".to_owned(), "late.service".to_owned()],
         ..config(&fixture, None)
@@ -461,7 +468,7 @@ fn early_unit_failure_dry_run_and_certificate_gate_keep_todays_rules() {
         &fixture.client,
         &registry,
         &host,
-        &config,
+        &restore_config,
         &RestoreOptions {
             dry_run: true,
             ..options(None)
@@ -493,14 +500,21 @@ fn early_unit_failure_dry_run_and_certificate_gate_keep_todays_rules() {
     dead_agent(&fixture);
     let host = ScriptedHost::new();
     let registry = fixture.root.join("registry");
-    let config = RestoreConfig {
+    let restore_config = RestoreConfig {
         early_units: vec!["bridge.service".to_owned()],
         units: vec!["late.service".to_owned()],
         certificate_file: Some(fixture.root.join("missing-cert.pem")),
         certificate_wait_seconds: Some(0),
         ..config(&fixture, None)
     };
-    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
     assert_eq!(report["certificate"]["present"], false, "{report}");
     assert!(report["agents"]
         .as_array()
