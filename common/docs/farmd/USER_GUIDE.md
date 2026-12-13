@@ -233,6 +233,100 @@ keeps the reasons. Declared outputs that exist upload individually under
 the total cap; missing ones are named in the record. Undeclared files stay
 on the worker.
 
+## Governor, fractional CPU, disk, and network
+
+CPU is millicores everywhere admission decides: a job declares
+`cpu_millicores` (500 is half a core; `--cpu-millicores`, old whole-core
+records mean `cpus * 1000`), a worker may configure `cpu_millicores`, and
+container `--cpus` carries the fraction. An optional `governor` block in
+the worker config makes the box foreground-aware; absence preserves the
+ungoverned behaviour above.
+
+```json
+{"governor": {"profile": "devserver", "probe": {"kind": "login"},
+              "disk_quota": "ext4-image"}}
+```
+
+Levels are percents of the worker **base** — configured CPU/memory clamped
+by online CPUs, `MemTotal`, and ancestor cgroup `cpu.max`/`memory.max`/
+cpuset — so set the config to the machine if machine percents are wanted;
+`doctor` prints base and clamps. Defaults: devserver floor 50%, desktop
+floor 0%, both ceiling 90%, `idle_after_secs` 300, ramp step 10 points
+every 120 s (desktop 15 every 180 s), poll 1000 ms, external-CPU ramp
+block 30% (desktop 15%), host memory reserve 10% of `MemTotal`,
+`cpu_weight` 10, 8192 pids per job, no swap. Every one is an override
+(`cpu_floor_percent`, `cpu_ceiling_percent`, `memory_floor_percent`,
+`memory_ceiling_percent`, `ramp_step_percent`, `ramp_interval_secs`,
+`poll_ms`, `external_cpu_block_percent`, `host_memory_reserve_percent`,
+`cpu_weight`, `pids_per_job`, `presence_uids`, `allow_no_session_idle`,
+`probe_max_age_secs`, `host_lock_file`). Startup is always the floor.
+Presence, or a third consecutive unknown probe, sheds in the same tick
+with no debounce; proven idle past the threshold steps up unless external
+(non-farm) CPU is over its block, which holds rather than sheds.
+
+The `login` probe reads loginctl sessions and blocking idle inhibitors:
+graphical present wins, locked counts as absent, TTY idle is device atime
+age, and no-TTY sessions are ignored (they report not-idle forever).
+Desktop refuses a merely missing session; devserver may count absence.
+Weaknesses, named: a desktop environment may set its idle hint late or
+never (fails closed at the floor), and TTY atime can be polluted by
+automation. `file` (JSON `{"state":"present|idle|absent","idle_secs":N}`,
+stale past `probe_max_age_secs`, default 10) and `command` (argv, no
+shell, bounded) probes are the escape for X11/Wayland/editor helpers;
+`/dev/input` is not used. `farmd governor probe|status --config FILE`
+shows one observation or the published `governor.json` with staleness.
+
+Enforcement is a delegated cgroup v2 scope (`systemd-run --user --scope
+--slice-inherit -p Delegate=yes`, so an enclosing slot cap stays in
+force; unavailable is `governor-scope-unavailable`, never unboxed), the
+worker supervisor outside `jobs/`, hard aggregate `cpu.max`/`memory.high`/
+ratcheted `memory.max`, and per-job declared CPU/memory/pids with
+`memory.oom.group=1` — exceeding a declaration fails naming `oom_kill`.
+One governed worker per UID by default; a dead predecessor's jobs are
+killed before a successor claims. Devserver return throttles running jobs
+and admits nothing over the floor. Desktop return freezes each job
+(supervisor lease renewal continues; local timeout excludes frozen time,
+the server wall timeout plus grace still bounds it) and cancel thaws only
+that job before `cgroup.kill`, `setsid` descendants included. Memory is
+the honest exception: instant hard shed, no killing, and resident jobs
+are mutually exclusive, so admission stops, `memory.high` drops,
+`memory.max` ratchets down as resident falls, and `memory_shedding` says
+so until it arrives; frozen anonymous memory stays resident. Governed
+jobs must declare memory; host profiles only
+(`governor-container-nesting-unproven`); setup git and checkout are
+supervisor work outside the caps. Same-UID hostile code can modify
+delegated cgroups — cooperative enforcement, not a security boundary.
+Caps are written only on change: rewriting `cpu.max` each poll resets the
+CFS period (measured: a 2-core cap ran at 3.0 cores).
+
+Disk has no cgroup. With `disk_quota: "ext4-image"`, the attempt work
+directory is a real ext4 image of the declared bytes (minimum 16 MiB)
+mounted unprivileged over FUSE, so writes meet ENOSPC — hard, not
+polling, and not tmpfs spending memory. Costs: FUSE speed and POSIX
+quirks, ext4 overhead inside the declared bytes, checkout and log
+outside. Without a mechanism, a governed worker refuses disk-declaring
+jobs as `disk-quota-unenforceable`; btrfs qgroups and XFS project quotas
+need an administrator to enable and are not claimed. Ungoverned disk
+remains admission accounting only.
+
+Network is declared by the job and provided exactly by the
+administrator-configured profile, default `none` both sides, so `host`
+is never a submitter's choice alone. Container `none` is a namespace;
+host `none` seccomp-blocks IP/packet sockets and io_uring (Unix sockets
+stay — an accident boundary). `egress` means outbound IP and DNS with no
+published ports or inbound but established replies, podman/pasta only;
+other executors refuse by name. `host` is the host network, admin-only.
+
+Transport may be loopback TCP or `unix:/abs/path` (own mode-700 parent,
+own socket, stale socket unlinked under the state lock, a regular file
+refused). SSH stream-local forwarding of that socket exposes no loopback
+port another local user could squat or relay, which is the shared-box
+trial shape; see OPERATIONS.md. `ping` proves connectivity for any role
+without claiming, `token list|revoke` operate under the transaction lock
+(revocation does not stop a running attempt — drain first), and
+`unit-templates` prints systemd user units without installing anything.
+Claim errors back off to 30 s with one log line per streak.
+
 ## Wire, and what is not claimed
 
 One request per connection: a small single-line strict JSON header
@@ -243,7 +337,7 @@ most 100 rows and 8 MiB of serialized rows per page; the CLI follows
 sequence/worker cursors (a raw `offset` page remains), so a maximal record
 cannot pass the client cap and a pruned record skips nothing. Verbs: `submit`,
 `claim`, `renew`, `append-log`, `upload`, `get-blob`, `get-log`, `report`,
-`cancel`, `status`, `queue`. Transport stays separate from transactions so
+`cancel`, `status`, `queue`, `ping`. Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
 Malformed, oversize, or hash-mismatched input is refused before its
 transaction (an expired-lease sweep may still run).
@@ -251,19 +345,18 @@ transaction (an expired-lease sweep may still run).
 Named gaps: static worker capacity/profiles are advertised, not bound at
 enrollment (running work is server-derived; a leaked worker token can
 still lie about static capacity); bulk blobs are held in RAM under their
-per-verb caps and two bulk permits rather than streamed; declared
-host-profile checkout/CPU/memory limits are not enforced (container CPU/memory/pids are; disk is not); host custody is the proven process
-group plus a parent-death signal on the leader and bounded log-drain
-shutdown — a flooding `setsid` descendant cannot hang collection or leak
-the slot, but it and a killed worker's tree survive until the cgroup
-work; a persistent local flooder can deny the pre-auth pool; credits have no per-submitter class
+per-verb caps and two bulk permits rather than streamed; ungoverned
+host-profile CPU/memory limits are not enforced (governed and container
+CPU/memory/pids are; checkout and setup are not); ungoverned host custody
+is the proven process group plus a parent-death signal, so a `setsid`
+descendant can survive it (governed custody is the job cgroup); a persistent local flooder can deny the pre-auth pool; credits have no per-submitter class
 ACL beyond the active-job quota; `queue` shows worker records to any
 submitter; wall-clock steps move leases.
 
-Not yet, and not smuggled in as flags: a second machine, SSH transport,
-TLS, HTCondor, Docker live, deterministic-runner jobs, network tiers for
-profiles, the local governor (the veto file stands in for local
-admission; the scrubbed, staleness-bounded governor is a later input), gate
+Not yet, and not smuggled in as flags: a proven second-machine trial
+(the Unix/SSH shape and runbook exist; no fleet has run it), TLS or SSH
+forced-command stdio, HTCondor, Docker live, deterministic-runner jobs,
+governed containers, IO/GPU caps, gate
 or hub integration, real validation, runner populations, step-level
 distribution, Windows, unowned boxes, high availability. A full bundle of a
 large repository is knowingly wasteful; origin fetch or warm clones are a

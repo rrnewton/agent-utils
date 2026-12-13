@@ -545,7 +545,7 @@ fn docker_fake_cli_contract_and_doctor() {
         "--read-only",
         "--cap-drop=ALL",
         "no-new-privileges",
-        "--cpus=1",
+        "--cpus=1.000",
         "--memory=67108864",
         "--memory-swap=67108864",
         "--user=0:0",

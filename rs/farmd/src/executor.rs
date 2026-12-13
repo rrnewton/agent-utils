@@ -650,7 +650,7 @@ impl Executor {
                         match info.limits_error(&self.kind) {
                             Some(e) => lines.push(format!("  {e}: jobs refuse")),
                             None => lines.push(format!(
-                                "  capabilities: no network, read-only root, cap-drop ALL, CPU/memory (no swap)/pids limits{}; no enforced disk quota, farmd never pulls or prunes",
+                                "  capabilities: no network, read-only root, cap-drop ALL, CPU/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
                                 if self.kind == "docker" {
                                     " (cgroup v2; controllers unreported by docker info)"
                                 } else {
@@ -681,6 +681,9 @@ pub struct Plan {
     pub program: Command,
     /// The recorded container, for container profiles.
     pub container: Option<Container>,
+    /// Expanded host argv, so the worker can trampoline it through the
+    /// cgroup/network helper instead of spawning it directly.
+    pub host_argv: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -918,6 +921,7 @@ pub fn plan(
     attempt: &Path,
     work: &Path,
     checkout: &Path,
+    network: &str,
 ) -> Result<Plan, String> {
     let expand = |w: &str, c: &str| -> Vec<String> {
         argv.iter()
@@ -935,15 +939,30 @@ pub fn plan(
         return Ok(Plan {
             program: c,
             container: None,
+            host_argv: Some(argv),
         });
     }
     let r = &job.spec.resources;
-    if r.cpus == 0 || r.memory_bytes < 8 * 1024 * 1024 {
+    if r.millicores() == 0 || r.memory_bytes < 8 * 1024 * 1024 {
         return Err(format!(
-            "container-limits-undeclared: cpus {} memory_bytes {} (want cpus >= 1, memory >= 8 MiB)",
-            r.cpus, r.memory_bytes
+            "container-limits-undeclared: cpu_millicores {} memory_bytes {} (want millicores >= 1, memory >= 8 MiB)",
+            r.millicores(), r.memory_bytes
         ));
     }
+    // egress: podman/pasta outbound IP and DNS, no published ports and
+    // no inbound but established replies. Docker has no equivalent
+    // unprivileged shape farmd has proven, so it refuses by name.
+    let network_arg = match (network, ex.kind.as_str()) {
+        ("none", _) => "--network=none".to_string(),
+        ("host", _) => "--network=host".to_string(),
+        ("egress", "podman") => "--network=pasta".to_string(),
+        _ => {
+            return Err(format!(
+                "network-{network}-unenforceable: {} container",
+                ex.kind
+            ))
+        }
+    };
     ex.preflight()?;
     if let Some(e) = ex.ambient_error() {
         return Err(e);
@@ -982,7 +1001,6 @@ pub fn plan(
     let mut args: Vec<String> = [
         "run",
         "--pull=never",
-        "--network=none",
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt",
@@ -990,8 +1008,13 @@ pub fn plan(
     ]
     .map(String::from)
     .into();
+    args.push(network_arg);
     args.extend([
-        format!("--cpus={}", r.cpus),
+        format!(
+            "--cpus={}.{:03}",
+            r.millicores() / 1000,
+            r.millicores() % 1000
+        ),
         format!("--memory={}", r.memory_bytes),
         // Memory plus swap equals declared memory: no swap on top.
         format!("--memory-swap={}", r.memory_bytes),
@@ -1029,6 +1052,7 @@ pub fn plan(
             ex: ex.clone(),
             cidfile,
         }),
+        host_argv: None,
     })
 }
 

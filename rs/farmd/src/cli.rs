@@ -27,9 +27,13 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   cancel       cancel a queued job or tombstone a running one
   wait         poll until terminal (exit 0 only on succeeded)
   collect      write job.json, the log, and hashed artifacts to a directory
+  ping         connectivity and identity for any role (claims nothing)
+  governor     probe|status for a governed worker config
+  unit-templates  print-only systemd user units (server, tunnel, worker)
+  --version    version
 
 Client options on submit/status/queue/cancel/wait/collect/worker:
-  --server ADDR       default 127.0.0.1:7411
+  --server ADDR       default 127.0.0.1:7411, or unix:/abs/path
   --token-file FILE   mode-600 token file (required; tokens never ride argv)
   --server-key HEX    pinned server public key (required; farmd identity)
 ";
@@ -51,12 +55,15 @@ fn help(cmd: &str) -> Option<&'static str> {
         "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Loopback only: a non-loopback --listen refuses by name. Port 0 picks a free\n  port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
         "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}}}. Containers: no network or socket, only\n  /work (rw) and /checkout (ro), declared CPU/memory, farmd never pulls.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
         "doctor" => "farmd doctor [--config FILE]\n  Discovery only: runs no job, pulls nothing, starts no container. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, and every missing capability by name. Without one, host\n  plus podman/docker on PATH. Docker is unproven live in this tree; an\n  oci-runner's jobs refuse (limits unenforced). Exits nonzero when any\n  report cannot run jobs.\n",
-        "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
+        "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
         "status" => "farmd status --job ID --server ADDR --server-key HEX --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
         "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
         "cancel" => "farmd cancel --job ID --server ADDR --server-key HEX --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
         "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
         "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
+        "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
+        "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota none|ext4-image}. See userguide.\n",
+        "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n",
         _ => return None,
     })
 }
@@ -152,6 +159,9 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     let rest = &args[1..];
+    if cmd == "__exec" {
+        return governor::exec_helper(rest);
+    }
     if rest.iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", help(cmd).unwrap_or(USAGE));
         return Ok(());
@@ -178,16 +188,45 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "token" => {
-            if rest.first().map(|s| s.as_str()) != Some("mint") {
-                return Err("usage: farmd token mint --state DIR --id ID --role ROLE".into());
+            match rest.first().map(|s| s.as_str()) {
+                Some("mint") => {
+                    let o = parse_opts(&rest[1..], &["state", "id", "role"], &[])?;
+                    println!(
+                        "{}",
+                        server::mint(Path::new(o.req("state")?), o.req("id")?, o.req("role")?)?
+                    );
+                }
+                Some("list") => {
+                    let o = parse_opts(&rest[1..], &["state"], &[])?;
+                    for (id, role) in server::token_list(Path::new(o.req("state")?))? {
+                        println!("{id}\t{role}");
+                    }
+                }
+                Some("revoke") => {
+                    let o = parse_opts(&rest[1..], &["state", "id"], &[])?;
+                    server::token_revoke(Path::new(o.req("state")?), o.req("id")?)?;
+                    println!("revoked {}", o.req("id")?);
+                }
+                _ => {
+                    return Err(
+                        "usage: farmd token mint|list|revoke --state DIR [--id ID] [--role ROLE]"
+                            .into(),
+                    )
+                }
             }
-            let o = parse_opts(&rest[1..], &["state", "id", "role"], &[])?;
-            println!(
-                "{}",
-                server::mint(Path::new(o.req("state")?), o.req("id")?, o.req("role")?)?
-            );
             Ok(())
         }
+        "--version" | "version" => {
+            println!("farmd {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "ping" => {
+            let o = parse_opts(rest, &CLIENT, &[])?;
+            print(&call(&o, "ping", json!({}), &[])?.0);
+            Ok(())
+        }
+        "governor" => governor_cli(rest),
+        "unit-templates" => unit_templates(rest),
         "serve" => {
             let o = parse_opts(
                 rest,
@@ -239,13 +278,12 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "worker" => {
             let o = parse_opts(rest, &["config", CLIENT[0], CLIENT[1], CLIENT[2]], &[])?;
+            let cfg = worker::load_config(Path::new(o.req("config")?))?;
+            if cfg.governor.is_some() {
+                governor::ensure_scope(&cfg.state_dir, args)?;
+            }
             let (addr, token, key) = client(&o)?;
-            worker::run(
-                addr,
-                key,
-                token,
-                worker::load_config(Path::new(o.req("config")?))?,
-            )
+            worker::run(addr, key, token, cfg)
         }
         "doctor" => {
             let o = parse_opts(rest, &["config"], &[])?;
@@ -274,6 +312,17 @@ fn run(args: &[String]) -> Result<(), String> {
                     .collect(),
             };
             let mut healthy = true;
+            if let Some(f) = o.get("config") {
+                let cfg = worker::load_config(Path::new(f))?;
+                if let Some(g) = &cfg.governor {
+                    let (lines, ok) =
+                        governor::doctor_lines(&g.resolve()?, cfg.millicores(), cfg.memory_bytes);
+                    healthy &= ok;
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+            }
             for (label, ex) in reports {
                 let (lines, ok) = ex.doctor(&label);
                 healthy &= ok;
@@ -432,6 +481,8 @@ fn submit(rest: &[String]) -> Result<(), String> {
             "commit",
             "tree",
             "cpus",
+            "cpu-millicores",
+            "network",
             "memory-bytes",
             "disk-bytes",
             "require",
@@ -468,7 +519,14 @@ fn submit(rest: &[String]) -> Result<(), String> {
         profile: o.req("profile")?.into(),
         input,
         resources: Resources {
-            cpus: o.num("cpus", 1)?,
+            cpus: match o.get("cpu-millicores") {
+                Some(_) => o.num("cpu-millicores", 0)?.div_ceil(1000),
+                None => o.num("cpus", 1)?,
+            },
+            cpu_millicores: match o.get("cpu-millicores") {
+                Some(_) => Some(o.num("cpu-millicores", 0)?),
+                None => None,
+            },
             memory_bytes: o.num("memory-bytes", 0)?,
             disk_bytes: o.num("disk-bytes", 0)?,
             exclusive: o.flag("exclusive"),
@@ -477,6 +535,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
         timeout_secs: o.num("timeout-secs", 3600)?,
         max_attempts: o.num("max-attempts", 3)?,
         outputs: o.all("output"),
+        network: o.get("network").unwrap_or("none").into(),
     };
     print(&call(&o, "submit", serde_json::to_value(spec).unwrap(), &blob)?.0);
     Ok(())
@@ -520,5 +579,114 @@ fn collect(rest: &[String]) -> Result<(), String> {
         &json!({"job": id, "state": job.state, "out": out.display().to_string(),
                   "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
     );
+    Ok(())
+}
+
+fn governor_cli(rest: &[String]) -> Result<(), String> {
+    let o = parse_opts(rest.get(1..).unwrap_or(&[]), &["config"], &[])?;
+    let cfg = worker::load_config(Path::new(o.req("config")?))?;
+    let g = cfg
+        .governor
+        .as_ref()
+        .ok_or("governor: config has no governor block")?;
+    let r = g.resolve()?;
+    match rest.first().map(|s| s.as_str()) {
+        Some("probe") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&governor::probe(&r)).unwrap()
+            );
+            Ok(())
+        }
+        Some("status") => {
+            let path = cfg.state_dir.join("governor.json");
+            let mut v: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&path)
+                    .map_err(|e| format!("governor status {}: {e}", path.display()))?,
+            )
+            .map_err(|e| format!("governor status: {e}"))?;
+            let age = now_ms().saturating_sub(v["published_ms"].as_u64().unwrap_or(0));
+            v["age_ms"] = json!(age);
+            v["stale"] = json!(age > r.poll_ms * 3 + 1000);
+            print(&v);
+            Ok(())
+        }
+        _ => Err("usage: farmd governor probe|status --config FILE".into()),
+    }
+}
+
+/// Print-only systemd user units. Installing, enabling, moving tokens,
+/// and editing authorized_keys stay operator acts.
+fn unit_templates(rest: &[String]) -> Result<(), String> {
+    let o = parse_opts(
+        rest,
+        &[
+            "binary",
+            "state",
+            "config",
+            "socket",
+            "remote-socket",
+            "ssh-host",
+            "token-file",
+            "server-key",
+        ],
+        &[],
+    )?;
+    let bin = o.get("binary").unwrap_or("%h/.local/bin/farmd");
+    let state = o.get("state").unwrap_or("%h/.local/state/farmd/server");
+    let config = o.get("config").unwrap_or("%h/.config/farmd/worker.json");
+    let socket = o.get("socket").unwrap_or("%t/farmd/farmd.sock");
+    let remote = o
+        .get("remote-socket")
+        .unwrap_or("/run/user/UID/farmd/farmd.sock");
+    let host = o.get("ssh-host").unwrap_or("FARM_SERVER_SSH_ALIAS");
+    let token = o
+        .get("token-file")
+        .unwrap_or("%h/.config/farmd/worker.token");
+    let key = o.get("server-key").unwrap_or("PINNED_SERVER_KEY_HEX");
+    println!("\
+# farmd-server.service (server box; socket parent must be own mode 700)
+[Unit]
+Description=farmd queue server
+[Service]
+ExecStartPre=/usr/bin/install -d -m 700 %t/farmd
+ExecStart={bin} serve --state {state} --listen unix:{socket}
+Restart=on-failure
+RestartSec=2
+StartLimitIntervalSec=60
+StartLimitBurst=10
+[Install]
+WantedBy=default.target
+
+# farmd-tunnel.service (worker box; stream-local, no loopback port)
+[Unit]
+Description=farmd SSH stream-local tunnel
+After=network-online.target
+[Service]
+ExecStartPre=/usr/bin/install -d -m 700 %t/farmd
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -L {socket}:{remote} {host}
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+[Install]
+WantedBy=default.target
+
+# farmd-worker.service (worker box; drain via veto file before stopping)
+[Unit]
+Description=farmd pull worker
+Requires=farmd-tunnel.service
+After=farmd-tunnel.service
+[Service]
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart={bin} worker --config {config} --server unix:{socket} --server-key {key} --token-file {token}
+Restart=on-failure
+RestartSec=2
+StartLimitIntervalSec=60
+StartLimitBurst=10
+# A governed worker re-execs into its own delegated scope; no Delegate=
+# here, and TimeoutStopSec must cover lease-bounded reports.
+TimeoutStopSec=30
+[Install]
+WantedBy=default.target");
     Ok(())
 }

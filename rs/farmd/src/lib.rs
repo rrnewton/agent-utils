@@ -21,6 +21,8 @@
 pub mod cli;
 /// Host and per-job container executors.
 pub mod executor;
+/// Foreground-aware cgroup governor for a worker.
+pub mod governor;
 /// Queue server and its locked transactions.
 pub mod server;
 /// Pull worker.
@@ -186,14 +188,32 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resources {
-    /// CPUs.
+    /// Whole CPUs (legacy; `cpu_millicores` wins when present).
     pub cpus: u64,
+    /// Fractional CPU in millicores (500 = half a core). Absent on old
+    /// records, which mean `cpus * 1000`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millicores: Option<u64>,
     /// Memory, bytes.
     pub memory_bytes: u64,
     /// Disk, bytes.
     pub disk_bytes: u64,
     /// Needs an otherwise empty worker.
     pub exclusive: bool,
+}
+
+impl Resources {
+    /// Declared CPU in millicores, the only CPU unit admission uses.
+    pub fn millicores(&self) -> u64 {
+        self.cpu_millicores
+            .unwrap_or_else(|| self.cpus.saturating_mul(1000))
+    }
+}
+
+/// Network modes a job may declare and a profile may provide.
+pub const NETWORKS: [&str; 3] = ["none", "egress", "host"];
+fn network_none() -> String {
+    "none".into()
 }
 
 /// Job input: `none`, or a git bundle blob at an exact commit and tree.
@@ -239,6 +259,11 @@ pub struct SubmitBody {
     /// Declared output paths, relative to the attempt work directory.
     #[serde(default)]
     pub outputs: Vec<String>,
+    /// `none` (default), `egress`, or `host`. A job runs only on a
+    /// profile the worker administrator configured with exactly this
+    /// mode; `host` is therefore never a submitter's choice alone.
+    #[serde(default = "network_none")]
+    pub network: String,
 }
 
 /// One attempt in a job's history.
@@ -330,6 +355,42 @@ pub struct ProfileAd {
     pub name: String,
     /// Classes it may run.
     pub classes: Vec<String>,
+    /// Administrator-configured network mode (`none` on old records).
+    #[serde(default = "network_none")]
+    pub network: String,
+}
+
+/// A governed worker's live level, as advertised. Totals in the enclosing
+/// advertisement are the ceiling; these are the envelope now in force.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernorAd {
+    /// `devserver` or `desktop`.
+    pub profile: String,
+    /// State machine state.
+    pub state: String,
+    /// `present|idle|absent|unknown`.
+    pub presence: String,
+    /// Probe source.
+    pub source: String,
+    /// CPU percent of base now in force.
+    pub cpu_percent: u64,
+    /// Memory percent of base now targeted.
+    pub memory_percent: u64,
+    /// Admission CPU envelope, millicores.
+    pub envelope_cpu_millicores: u64,
+    /// Admission memory envelope, bytes.
+    pub envelope_memory_bytes: u64,
+    /// Jobs are frozen (desktop foreground).
+    pub frozen: bool,
+    /// Resident memory still exceeds the target; see the user guide.
+    pub memory_shedding: bool,
+    /// External (non-farm) CPU, percent of online CPUs.
+    pub external_cpu_percent: u64,
+    /// `none` or the hard disk-quota mechanism (`ext4-image`).
+    pub disk_quota: String,
+    /// Why this level, in one bounded line.
+    pub reason: String,
 }
 
 /// What a worker advertises on every claim poll, vetoed and full included,
@@ -363,6 +424,34 @@ pub struct Advertisement {
     pub vetoed: bool,
     /// A slot is free, no exclusive job runs, and no veto stands.
     pub can_claim: bool,
+    /// Total (ceiling when governed) CPU, millicores; 0 on old records.
+    #[serde(default)]
+    pub cpu_millicores: u64,
+    /// Free CPU now, millicores.
+    #[serde(default)]
+    pub free_cpu_millicores: u64,
+    /// Governor level, when this worker is governed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governor: Option<GovernorAd>,
+}
+
+impl Advertisement {
+    /// Total CPU in millicores, deriving an old record's whole cores.
+    pub fn millicores(&self) -> u64 {
+        if self.cpu_millicores == 0 {
+            self.cpus.saturating_mul(1000)
+        } else {
+            self.cpu_millicores
+        }
+    }
+    /// Free CPU in millicores, deriving an old record's whole cores.
+    pub fn free_millicores(&self) -> u64 {
+        if self.cpu_millicores == 0 {
+            self.free_cpus.saturating_mul(1000)
+        } else {
+            self.free_cpu_millicores
+        }
+    }
 }
 
 /// Durable worker record, one file per worker.
@@ -425,8 +514,11 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
         || !CLASSES.contains(&spec.class.as_str())
         || !(1..=7 * 86_400).contains(&spec.timeout_secs)
         || !(1..=20).contains(&spec.max_attempts)
-        || r.cpus == 0
+        || r.millicores() == 0
+        || r.millicores() > 100_000_000
         || r.cpus > 100_000
+        || r.cpu_millicores.is_some_and(|m| m == 0)
+        || !NETWORKS.contains(&spec.network.as_str())
         || r.memory_bytes > 1 << 55
         || r.disk_bytes > 1 << 55
         || spec.requirements.len() > 32
@@ -572,6 +664,21 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.cpus > 100_000
         || ad.memory_bytes > 1 << 55
         || ad.disk_bytes > 1 << 55
+        || ad.cpu_millicores > 100_000_000
+        || (ad.cpu_millicores != 0 && ad.free_cpu_millicores > ad.cpu_millicores)
+        || ad.governor.as_ref().is_some_and(|g| {
+            !matches!(g.profile.as_str(), "devserver" | "desktop")
+                || g.cpu_percent > 100
+                || g.memory_percent > 100
+                || g.external_cpu_percent > 100
+                || g.envelope_cpu_millicores > ad.millicores()
+                || g.envelope_memory_bytes > ad.memory_bytes
+                || !matches!(g.disk_quota.as_str(), "none" | "ext4-image")
+                || !bounded(&g.state, 64)
+                || !bounded(&g.presence, 64)
+                || !bounded(&g.source, 64)
+                || !bounded(&g.reason, 512)
+        })
         || ad.free_cpus > ad.cpus
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes
@@ -592,6 +699,7 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.profiles.iter().any(|p| {
             !safe_id(&p.name)
                 || p.classes.is_empty()
+                || !NETWORKS.contains(&p.network.as_str())
                 || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str()))
                 || !unique(&p.classes)
         })
@@ -851,10 +959,87 @@ pub(crate) struct ServerAuth {
     pub signature: String,
 }
 
+/// Loopback TCP or a Unix socket (the SSH stream-local forwarding shape).
+pub(crate) enum WireStream {
+    Tcp(TcpStream),
+    Unix(std::os::unix::net::UnixStream),
+}
+impl WireStream {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(d),
+            Self::Unix(s) => s.set_read_timeout(d),
+        }
+    }
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(d),
+            Self::Unix(s) => s.set_write_timeout(d),
+        }
+    }
+    pub(crate) fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+}
+impl Read for WireStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+impl Write for WireStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// Both parent and socket must be ours, parent 0700: another local user
+/// can then neither squat the path nor connect to it.
+pub(crate) fn check_unix_socket(path: &Path, must_exist: bool) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let parent = path
+        .parent()
+        .ok_or("bad-server: unix socket has no parent")?;
+    let uid = unsafe { libc::getuid() };
+    let m = std::fs::metadata(parent)
+        .map_err(|e| format!("unix-socket-parent: {}: {e}", parent.display()))?;
+    if !m.is_dir() || m.uid() != uid || m.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "unix-socket-parent: {} must be own directory mode 700 (uid {} mode {:03o})",
+            parent.display(),
+            m.uid(),
+            m.permissions().mode() & 0o777
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() && m.uid() == uid => Ok(()),
+        Ok(_) => Err(format!(
+            "unix-socket-path: {} is not an own socket",
+            path.display()
+        )),
+        Err(_) if !must_exist => Ok(()),
+        Err(e) => Err(format!("unix-socket-path: {}: {e}", path.display())),
+    }
+}
+
 /// A socket with an overall deadline: every read/write gets only the
 /// time remaining, so dripping a byte per timeout cannot extend it.
 pub(crate) struct DeadlineStream {
-    pub(crate) stream: TcpStream,
+    pub(crate) stream: WireStream,
     pub(crate) deadline: Instant,
 }
 impl DeadlineStream {
@@ -941,14 +1126,6 @@ pub fn request_with_deadline(
     overall: Duration,
 ) -> Result<(serde_json::Value, Vec<u8>), String> {
     let deadline = Instant::now() + overall;
-    let addr: SocketAddr = addr
-        .parse()
-        .map_err(|e| format!("bad-server: {addr} is not a numeric socket address: {e}"))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!(
-            "non-loopback-server: {addr} refused; slice 1 is loopback only, no TLS"
-        ));
-    }
     let pinned = ed25519_dalek::VerifyingKey::from_bytes(
         &unhex::<32>(server_key).ok_or("bad-server-key: want 64 lowercase hex")?,
     )
@@ -957,8 +1134,30 @@ pub fn request_with_deadline(
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or("overall deadline before connect")?;
-    let stream = TcpStream::connect_timeout(&addr, remaining.min(Duration::from_secs(10)))
-        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let stream = if let Some(path) = addr.strip_prefix("unix:") {
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            return Err(format!("bad-server: unix:{path:?} must be absolute"));
+        }
+        check_unix_socket(path, true)?;
+        WireStream::Unix(
+            std::os::unix::net::UnixStream::connect(path)
+                .map_err(|e| format!("connect unix:{}: {e}", path.display()))?,
+        )
+    } else {
+        let a: SocketAddr = addr.parse().map_err(|e| {
+            format!("bad-server: {addr} is not a numeric socket address or unix:PATH: {e}")
+        })?;
+        if !a.ip().is_loopback() {
+            return Err(format!(
+                "non-loopback-server: {a} refused; loopback or unix: only, no TLS"
+            ));
+        }
+        WireStream::Tcp(
+            TcpStream::connect_timeout(&a, remaining.min(Duration::from_secs(10)))
+                .map_err(|e| format!("connect {a}: {e}"))?,
+        )
+    };
     let mut r = BufReader::new(DeadlineStream { stream, deadline });
     let mut nonce = [0u8; 32];
     std::fs::File::open("/dev/urandom")

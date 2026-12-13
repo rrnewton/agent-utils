@@ -1,0 +1,63 @@
+# farmd OSS handoff
+
+Status first: a working single-binary prototype with measured local
+proof, not a fleet system and not a release. No second machine has run
+it, no signed static binary exists, Docker is unproven live, HTCondor has
+not been spiked, and untrusted donors are a different system.
+
+## Problem and ceiling
+
+Spread whole runs over pull workers that only dial out, where the farm
+decides placement and the box decides admission — including a
+foreground-aware governor (devserver 50% floor ramping to 90% on proven
+idle, desktop 0% frozen) so donated machines stay usable. The ceiling is
+a handful to a few dozen trusted boxes, file-per-record state, blobs in
+RAM under caps; see RELATED_WORK.md for why this exists beside HTCondor
+and other schedulers, and when to use them instead.
+
+Trust tiers: 0 loopback/Unix on one box; 1 internal SSH (stream-local
+forwarding today, forced-command stdio designed); 2 trusted mTLS (not
+built); 3 untrusted donors — public work, quorum or a checker, never a
+green check on one result. WAN, enrollment automation, a registry, and
+OSS packaging were never specified upstream; they are decisions to make,
+not inherited requirements.
+
+## Threat model
+
+Jobs name administrator-configured profiles, never commands. Host profiles
+are an accident boundary (same UID can read state and modify delegated
+cgroups); digest-pinned containers isolate filesystem and network.
+Network `host` needs an admin-configured profile. Tokens are 256-bit,
+hash-stored, role-bound; clients pin the server key, but the nonce proof
+is not channel binding, which is why shared boxes use Unix sockets, not
+forwarded loopback. A leaked worker token can lie about static capacity;
+revocation does not stop a running attempt. Results from a worker are
+trusted within its tier.
+
+## What is proven, with denominators
+
+Local integration tests (`rs/farmd/tests/`): queue, fencing, leases,
+bundles, artifacts, containers with a stub runtime plus doctor; governor
+measured on one many-core Linux host — present at 50% one 1.5-core job
+1.499 cores, idle two jobs 3.007, return to 50% both throttled to 1.999
+and none killed; 384 MiB under a 128 MiB declaration OOM-killed as a
+group; a 32 MiB disk image met ENOSPC at 24,117,248 bytes written;
+desktop freeze stopped a heartbeat while the lease renewed, and frozen
+cancel aborted. One host, one kernel, file probe: loginctl desktop
+behaviour, FUSE performance, and pasta egress are unproven live.
+
+## Missing for OSS
+
+Signed, reproducible static releases (x86_64 and aarch64; `git` and a
+runtime stay external), install documentation beyond build-from-source,
+an enrollment ledger and uninstall, token expiry and capacity binding,
+server-key rotation, SIGTERM drain, streamed blobs, governed containers,
+IO/GPU caps, vacate-after-freeze, Windows, high availability, NAT
+endpoints, flooding quotas beyond connection pools, and attestation.
+Operations as they exist are in OPERATIONS.md; every rule and refusal in
+USER_GUIDE.md.
+
+On HTCondor: the spike has not run (egress blocked it), any option shape
+is not adoption, and symmetric token signing may be decisive — an execute
+box that validates tokens may be able to mint them. Decide that with
+evidence before building an adapter.

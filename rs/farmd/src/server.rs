@@ -8,7 +8,7 @@ use crate::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -225,6 +225,27 @@ pub fn mint(state: &Path, id: &str, role: &str) -> Result<String, String> {
     Ok(token)
 }
 
+/// Token identities and roles, never hashes or tokens.
+pub fn token_list(state: &Path) -> Result<Vec<(String, String)>, String> {
+    let _lock = txn_lock(state)?;
+    Ok(token_records(state)?
+        .into_iter()
+        .map(|t| (t.id, t.role))
+        .collect())
+}
+
+/// Revoke one token under the transaction lock. Records reload per
+/// request, so new requests fail at once; a running attempt is not
+/// stopped by revocation (its report will refuse) — drain first.
+pub fn token_revoke(state: &Path, id: &str) -> Result<(), String> {
+    if !safe_id(id) {
+        return Err(format!("bad-id: {id:?}"));
+    }
+    let _lock = txn_lock(state)?;
+    let path = state.join("tokens").join(format!("{id}.json"));
+    std::fs::remove_file(&path).map_err(|e| format!("token-unknown: {id}: {e}"))
+}
+
 fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut diff = (a.len() ^ b.len()) as u8;
@@ -426,21 +447,34 @@ fn quota(
 fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str) -> bool {
     let r = &spec.resources;
     (ad.allowed_submitters.is_empty() || ad.allowed_submitters.iter().any(|s| s == submitter))
-        && ad
-            .profiles
-            .iter()
-            .any(|p| p.name == spec.profile && p.classes.contains(&spec.class))
+        && ad.profiles.iter().any(|p| {
+            p.name == spec.profile && p.classes.contains(&spec.class) && p.network == spec.network
+        })
         && spec.requirements.iter().all(|l| ad.labels.contains(l))
-        && r.cpus <= ad.cpus
+        && r.millicores() <= ad.millicores()
         && r.memory_bytes <= ad.memory_bytes
         && r.disk_bytes <= ad.disk_bytes
+        // Governed jobs declare memory, and disk only with a hard quota.
+        && ad.governor.as_ref().is_none_or(|g| {
+            r.memory_bytes > 0 && (r.disk_bytes == 0 || g.disk_quota != "none")
+        })
+}
+
+/// Fits the envelope in force now (not merely the ceiling): the test a
+/// protected job must pass before it may drain a worker.
+fn envelope_fit(ad: &Advertisement, j: &Job) -> bool {
+    let r = &j.spec.resources;
+    static_fit(ad, &j.spec, &j.submitter)
+        && ad.governor.as_ref().is_none_or(|g| {
+            r.millicores() <= g.envelope_cpu_millicores && r.memory_bytes <= g.envelope_memory_bytes
+        })
 }
 
 fn current_fit(ad: &Advertisement, j: &Job) -> bool {
     let r = &j.spec.resources;
     ad.can_claim
         && static_fit(ad, &j.spec, &j.submitter)
-        && r.cpus <= ad.free_cpus
+        && r.millicores() <= ad.free_millicores()
         && r.memory_bytes <= ad.free_memory_bytes
         && r.disk_bytes <= ad.free_disk_bytes
         && (!r.exclusive || ad.running == 0)
@@ -478,8 +512,8 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
         .collect();
     if fitting.is_empty() {
         return format!(
-            "no eligible worker: profile {} class {} needs {} cpus {} memory_bytes {} disk_bytes labels {:?}",
-            j.spec.profile, j.spec.class, j.spec.resources.cpus, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
+            "no eligible worker: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}",
+            j.spec.profile, j.spec.class, j.spec.resources.cpus, j.spec.resources.millicores(), j.spec.network, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
         );
     }
     if fitting.iter().all(|w| w.ad.vetoed) {
@@ -501,7 +535,30 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
         return "protected job ahead".into();
     }
     if fitting.iter().all(|w| !current_fit(&w.ad, j)) {
-        return "all fitting workers full or vetoed".into();
+        let gov: Vec<String> = fitting
+            .iter()
+            .filter_map(|w| {
+                w.ad.governor.as_ref().map(|g| {
+                    if g.frozen {
+                        format!("{} governor frozen ({})", w.id, g.state)
+                    } else {
+                        format!(
+                            "{} governor {} {}/{}% envelope {} millicores",
+                            w.id,
+                            g.state,
+                            g.cpu_percent,
+                            g.memory_percent,
+                            g.envelope_cpu_millicores
+                        )
+                    }
+                })
+            })
+            .collect();
+        return if gov.is_empty() {
+            "all fitting workers full or vetoed".into()
+        } else {
+            gov.join("; ")
+        };
     }
     "eligible: waiting for a worker claim poll".into()
 }
@@ -801,6 +858,12 @@ fn handle(
     let workers = worker_records(&cfg.state)?;
     let state = &cfg.state;
     match req.verb.as_str() {
+        // Any role: a worker token can prove connectivity without
+        // claiming work or reading the queue.
+        "ping" => Ok((
+            json!({"id": who.id, "role": who.role, "version": env!("CARGO_PKG_VERSION"), "wire": WIRE}),
+            no_blob(),
+        )),
         "submit" => {
             role(&who, "submit", &["submitter", "admin"])?;
             let mut spec: SubmitBody = parse(req.body, "submit")?;
@@ -851,8 +914,8 @@ fn handle(
                     })
                     .collect();
                 return Err(format!(
-                    "no-worker-can-fit: profile {} class {} needs {} cpus {} memory_bytes {} disk_bytes labels {:?}; registered {caps:?}",
-                    spec.profile, spec.class, r.cpus, r.memory_bytes, r.disk_bytes, spec.requirements
+                    "no-worker-can-fit: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}; registered {caps:?}",
+                    spec.profile, spec.class, r.cpus, r.millicores(), spec.network, r.memory_bytes, r.disk_bytes, spec.requirements
                 ));
             }
             let sequence = all
@@ -928,6 +991,14 @@ fn handle(
                     .fold(0u64, |n, j| n.saturating_add(f(&j.spec.resources)))
             };
             ad.free_cpus = ad.free_cpus.min(ad.cpus.saturating_sub(used(|r| r.cpus)));
+            if ad.cpu_millicores != 0 {
+                let used_milli = mine
+                    .iter()
+                    .fold(0u64, |n, j| n.saturating_add(j.spec.resources.millicores()));
+                ad.free_cpu_millicores = ad
+                    .free_cpu_millicores
+                    .min(ad.cpu_millicores.saturating_sub(used_milli));
+            }
             ad.free_memory_bytes = ad
                 .free_memory_bytes
                 .min(ad.memory_bytes.saturating_sub(used(|r| r.memory_bytes)));
@@ -966,7 +1037,7 @@ fn handle(
             if let Some(j) = all.iter().find(|j| {
                 j.state == "queued"
                     && protected(cfg, j, now)
-                    && static_fit(&ad, &j.spec, &j.submitter)
+                    && envelope_fit(&ad, j)
                     && !current_fit(&ad, j)
             }) {
                 return Ok((
@@ -1396,7 +1467,7 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
         "cancel" | "queue" => (&["submitter", "admin"], 0),
-        "status" | "get-log" | "get-blob" => (&["submitter", "worker", "admin"], 0),
+        "status" | "get-log" | "get-blob" | "ping" => (&["submitter", "worker", "admin"], 0),
         _ => return None,
     })
 }
@@ -1480,7 +1551,7 @@ fn connection(
     cfg: &ServerConfig,
     key: &ed25519_dalek::SigningKey,
     pools: &Pools,
-    stream: TcpStream,
+    stream: WireStream,
     preauth: Permit,
 ) {
     // Proof and header get a lease-sized slice, not the transfer bound.
@@ -1641,14 +1712,27 @@ fn connection(
 /// a loopback listener forever. Prints one JSON line naming the address.
 pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
     cfg.validate()?;
-    let addr: SocketAddr = listen
-        .parse()
-        .map_err(|e| format!("bad-listen: {listen}: {e}"))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!(
-            "non-loopback-listen: {listen} refused; slice 1 is loopback only, no TLS"
-        ));
-    }
+    let unix = listen.strip_prefix("unix:").map(PathBuf::from);
+    let addr: Option<SocketAddr> = match &unix {
+        Some(path) if path.is_absolute() => None,
+        Some(path) => {
+            return Err(format!(
+                "bad-listen: unix:{} must be absolute",
+                path.display()
+            ))
+        }
+        None => {
+            let a: SocketAddr = listen
+                .parse()
+                .map_err(|e| format!("bad-listen: {listen}: {e}"))?;
+            if !a.ip().is_loopback() {
+                return Err(format!(
+                    "non-loopback-listen: {listen} refused; loopback or unix: only, no TLS"
+                ));
+            }
+            Some(a)
+        }
+    };
     dirs(&cfg.state)?;
     let _ = jobs(&cfg.state)?;
     let _ = worker_records(&cfg.state)?;
@@ -1666,10 +1750,36 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
             cfg.state.display()
         ));
     }
-    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    // Unix: own 0700 parent, stale own socket unlinked under the state
+    // lock, a regular file refused. SSH stream-local forwarding then
+    // exposes no loopback port another local user could squat or relay.
+    enum Listener {
+        Tcp(TcpListener),
+        Unix(std::os::unix::net::UnixListener),
+    }
+    let (listener, shown) = match (&unix, addr) {
+        (Some(path), _) => {
+            check_unix_socket(path, false)?;
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("stale socket {}: {e}", path.display()))?;
+            }
+            let l = std::os::unix::net::UnixListener::bind(path)
+                .map_err(|e| format!("bind unix:{}: {e}", path.display()))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            (Listener::Unix(l), format!("unix:{}", path.display()))
+        }
+        (None, Some(a)) => {
+            let l = TcpListener::bind(a).map_err(|e| format!("bind {a}: {e}"))?;
+            let shown = l.local_addr().unwrap().to_string();
+            (Listener::Tcp(l), shown)
+        }
+        _ => unreachable!(),
+    };
     println!(
         "{}",
-        json!({"listening": listener.local_addr().unwrap().to_string(), "state": cfg.state.display().to_string(), "server_key": hex(key.verifying_key().as_bytes())})
+        json!({"listening": shown, "state": cfg.state.display().to_string(), "server_key": hex(key.verifying_key().as_bytes())})
     );
     std::io::stdout().flush().ok();
     // Crash-left staging is no live connection's once the server lock
@@ -1690,7 +1800,11 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
         small: sem(),
         lease: sem(),
     });
-    for stream in listener.incoming() {
+    loop {
+        let stream = match &listener {
+            Listener::Tcp(l) => l.accept().map(|(s, _)| WireStream::Tcp(s)),
+            Listener::Unix(l) => l.accept().map(|(s, _)| WireStream::Unix(s)),
+        };
         let Ok(stream) = stream else { continue };
         let Some(permit) = try_acquire(&preauth, 128) else {
             continue; // shed: dropping the socket is the refusal
@@ -1704,5 +1818,50 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
             eprintln!("farmd serve: shedding connection, cannot spawn thread: {e}");
         }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn protected_reservation_needs_current_envelope() {
+        let ad: Advertisement = serde_json::from_value(json!({
+            "labels": [], "profiles": [{"name": "p", "classes": ["ci"], "network": "none"}],
+            "allowed_submitters": [], "slots": 2, "cpus": 4, "memory_bytes": 1000,
+            "disk_bytes": 1000, "free_cpus": 2, "free_memory_bytes": 500, "free_disk_bytes": 1000,
+            "running": 0, "vetoed": false, "can_claim": true,
+            "cpu_millicores": 4000, "free_cpu_millicores": 2000,
+            "governor": {"profile": "devserver", "state": "foreground", "presence": "present",
+                "source": "file", "cpu_percent": 50, "memory_percent": 50,
+                "envelope_cpu_millicores": 2000, "envelope_memory_bytes": 500,
+                "frozen": false, "memory_shedding": false, "external_cpu_percent": 0,
+                "disk_quota": "none", "reason": "present"}}))
+        .unwrap();
+        let job = |milli: u64| -> Job {
+            serde_json::from_value(json!({
+                "schema": JOB_SCHEMA, "id": "job-1", "sequence": 1, "submitter": "me",
+                "body_sha256": "a".repeat(64),
+                "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": "p",
+                    "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "cpu_millicores": milli, "memory_bytes": 100,
+                        "disk_bytes": 0, "exclusive": false},
+                    "timeout_secs": 60, "max_attempts": 1},
+                "state": "queued", "submitted_ms": 0, "updated_ms": 0, "attempts": [],
+                "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
+                "artifacts": [], "missing_outputs": [], "stale_rejections": [],
+                "result_reason": null, "exit_code": null, "progress": null}))
+            .unwrap()
+        };
+        // Fits the ceiling but not the foreground envelope: no drain.
+        assert!(static_fit(&ad, &job(3000).spec, "me"));
+        assert!(!envelope_fit(&ad, &job(3000)));
+        assert!(envelope_fit(&ad, &job(1500)));
+        // Disk without a hard quota, and undeclared memory, do not fit.
+        let mut j = job(500);
+        j.spec.resources.disk_bytes = 1;
+        assert!(!static_fit(&ad, &j.spec, "me"));
+        j.spec.resources.disk_bytes = 0;
+        j.spec.resources.memory_bytes = 0;
+        assert!(!static_fit(&ad, &j.spec, "me"));
+    }
 }

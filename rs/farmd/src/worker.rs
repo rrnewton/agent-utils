@@ -25,6 +25,9 @@ fn renew_default() -> u64 {
 fn setup_default() -> u64 {
     600
 }
+fn network_default() -> String {
+    "none".into()
+}
 
 /// One worker-configured profile.
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +40,11 @@ pub struct Profile {
     /// Host (default) or a digest-pinned per-job container.
     #[serde(default)]
     pub executor: executor::Executor,
+    /// Administrator-configured network: `none` (default), `egress`
+    /// (podman/pasta outbound only), or `host`. Only this file can
+    /// grant `host`; a job merely declares what it needs.
+    #[serde(default = "network_default")]
+    pub network: String,
 }
 
 /// Strict worker configuration; unknown fields refuse.
@@ -47,8 +55,12 @@ pub struct WorkerConfig {
     pub state_dir: PathBuf,
     /// Concurrent slots.
     pub slots: u64,
-    /// Total CPUs.
+    /// Total CPUs (legacy whole cores).
+    #[serde(default)]
     pub cpus: u64,
+    /// Total CPU in millicores; wins over `cpus`.
+    #[serde(default)]
+    pub cpu_millicores: Option<u64>,
     /// Total memory, bytes.
     pub memory_bytes: u64,
     /// Total disk, bytes.
@@ -73,6 +85,17 @@ pub struct WorkerConfig {
     pub setup_timeout_secs: u64,
     /// Profiles by name.
     pub profiles: BTreeMap<String, Profile>,
+    /// Foreground governor; absence preserves ungoverned behaviour.
+    #[serde(default)]
+    pub governor: Option<governor::GovernorConfig>,
+}
+
+impl WorkerConfig {
+    /// Configured CPU in millicores.
+    pub fn millicores(&self) -> u64 {
+        self.cpu_millicores
+            .unwrap_or_else(|| self.cpus.saturating_mul(1000))
+    }
 }
 
 /// Load and validate strict JSON worker configuration.
@@ -104,7 +127,7 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         ));
     }
     // The advertisement this config will send must satisfy the server.
-    validate_ad(&advertise(&cfg, &[])).map_err(|e| format!("bad-config: {e}"))?;
+    validate_ad(&advertise(&cfg, &[], None)).map_err(|e| format!("bad-config: {e}"))?;
     for (name, p) in &cfg.profiles {
         if p.argv.is_empty()
             || p.argv.len() > 64
@@ -133,6 +156,23 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             }
         }
         p.executor.validate(name, &p.argv)?;
+        if !NETWORKS.contains(&p.network.as_str())
+            || (p.network == "egress" && p.executor.kind != "podman")
+        {
+            return Err(format!(
+                "network-{}-unenforceable: profile {name} executor {} (egress is podman/pasta outbound only)",
+                p.network, p.executor.kind
+            ));
+        }
+    }
+    if let Some(g) = &cfg.governor {
+        g.resolve()?;
+        if cfg.profiles.values().any(|p| p.executor.kind != "host") {
+            return Err("governor-container-nesting-unproven: governed workers run host profiles only until container cgroup nesting is proven by inspection".into());
+        }
+        if cfg.millicores() == 0 || cfg.memory_bytes == 0 {
+            return Err("governor-config: governed worker needs cpu and memory_bytes".into());
+        }
     }
     Ok(cfg)
 }
@@ -143,6 +183,7 @@ struct Ctx {
     server_key: String,
     token: String,
     cfg: WorkerConfig,
+    governor: Option<Arc<governor::Runtime>>,
 }
 
 impl Ctx {
@@ -241,7 +282,13 @@ enum Admission {
 /// CPU/memory/disk against all running work, and exclusivity. A refused
 /// or duplicate copy therefore has no accounting to erase, no attempt
 /// directory, and no lease thread.
-fn admit(cfg: &WorkerConfig, running: &mut Running, job: &Job, generation: u64) -> Admission {
+fn admit(
+    cfg: &WorkerConfig,
+    gov: Option<&Arc<governor::Runtime>>,
+    running: &mut Running,
+    job: &Job,
+    generation: u64,
+) -> Admission {
     if running.iter().any(|((id, _), _)| *id == job.id) {
         return Admission::Duplicate;
     }
@@ -250,12 +297,24 @@ fn admit(cfg: &WorkerConfig, running: &mut Running, job: &Job, generation: u64) 
         .profiles
         .get(&job.spec.profile)
         .filter(|p| p.classes.contains(&job.spec.class));
-    let over = |f: fn(&Resources) -> u64, cap: u64| {
-        f(r).saturating_add(
-            running
-                .iter()
-                .fold(0u64, |n, (_, o)| n.saturating_add(f(o))),
-        ) > cap
+    let used = |f: &dyn Fn(&Resources) -> u64| {
+        running
+            .iter()
+            .fold(0u64, |n, (_, o)| n.saturating_add(f(o)))
+    };
+    // Governed: the snapshot envelope (and host-available memory) is the
+    // cap, rechecked here so a relayed or racing claim cannot override it.
+    let (cpu_free, memory_free) = match gov {
+        Some(g) => (
+            g.snapshot()
+                .envelope_cpu_millicores
+                .saturating_sub(used(&|x| x.millicores())),
+            g.free_memory(used(&|x| x.memory_bytes)),
+        ),
+        None => (
+            cfg.millicores().saturating_sub(used(&|x| x.millicores())),
+            cfg.memory_bytes.saturating_sub(used(&|x| x.memory_bytes)),
+        ),
     };
     let refusal = if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
         Some("vetoed here: the local veto stands".to_string())
@@ -279,11 +338,28 @@ fn admit(cfg: &WorkerConfig, running: &mut Running, job: &Job, generation: u64) 
             "labels {:?} not carried here",
             job.spec.requirements
         ))
-    } else if over(|x| x.cpus, cfg.cpus)
-        || over(|x| x.memory_bytes, cfg.memory_bytes)
-        || over(|x| x.disk_bytes, cfg.disk_bytes)
+    } else if profile.is_some_and(|p| p.network != job.spec.network) {
+        Some(format!(
+            "network-{}-not-configured: profile {} provides {}",
+            job.spec.network,
+            job.spec.profile,
+            profile.map(|p| p.network.as_str()).unwrap_or("-")
+        ))
+    } else if gov.is_some() && r.memory_bytes == 0 {
+        Some("governor-limits-undeclared: governed jobs must declare memory_bytes".into())
+    } else if gov.is_some_and(|g| r.disk_bytes > 0 && g.r.disk_quota == "none") {
+        Some(
+            "disk-quota-unenforceable: job declares disk but this worker has no hard disk quota"
+                .into(),
+        )
+    } else if r.millicores() > cpu_free
+        || r.memory_bytes > memory_free
+        || r.disk_bytes.saturating_add(used(&|x| x.disk_bytes)) > cfg.disk_bytes
     {
-        Some("resources over this worker's free capacity".into())
+        Some(format!(
+            "resources over this worker's free capacity ({} millicores, {} memory bytes free)",
+            cpu_free, memory_free
+        ))
     } else if (r.exclusive && !running.is_empty()) || running.iter().any(|(_, o)| o.exclusive) {
         Some("exclusive attempt would not be alone".into())
     } else {
@@ -329,17 +405,28 @@ pub fn run(
     // attempt paths are mount sources and a cidfile for a runtime
     // spawned inside the work directory.
     cfg.state_dir = std::fs::canonicalize(&cfg.state_dir).map_err(|e| format!("state_dir: {e}"))?;
+    let governor = match &cfg.governor {
+        Some(g) => Some(governor::start(
+            g.resolve()?,
+            &cfg.state_dir,
+            cfg.millicores(),
+            cfg.memory_bytes,
+        )?),
+        None => None,
+    };
     let ctx = Ctx {
         addr,
         server_key,
         token,
         cfg,
+        governor,
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
+    let mut claim_errors: u32 = 0;
     loop {
-        let ad = advertise(&ctx.cfg, &running.lock().unwrap());
+        let ad = advertise(&ctx.cfg, &running.lock().unwrap(), ctx.governor.as_ref());
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
                 let claimed = (|| -> Result<(Job, Grant), String> {
@@ -374,6 +461,7 @@ pub fn run(
                         // refusal threads and claim rate stay bounded.
                         match admit(
                             &ctx.cfg,
+                            ctx.governor.as_ref(),
                             &mut running.lock().unwrap(),
                             &job,
                             grant.generation,
@@ -430,16 +518,63 @@ pub fn run(
                     Err(e) => eprintln!("farmd worker: refusing claim: {e}"),
                 }
             }
-            Ok(_) => {}
-            Err(e) => eprintln!("farmd worker: claim: {e}"),
+            Ok(_) => claim_errors = 0,
+            Err(e) => {
+                // A down tunnel backs off (to 30 s) and logs once per
+                // streak, instead of journal spam every poll.
+                if claim_errors == 0 {
+                    eprintln!("farmd worker: claim: {e}");
+                }
+                claim_errors = claim_errors.saturating_add(1).min(16);
+            }
         }
-        std::thread::sleep(Duration::from_millis(ctx.cfg.poll_ms));
+        // A claimed job also proved the path; only errors grow the sleep.
+        let backoff = ctx
+            .cfg
+            .poll_ms
+            .saturating_mul(1u64 << claim_errors.min(6))
+            .min(30_000);
+        std::thread::sleep(Duration::from_millis(if claim_errors == 0 {
+            ctx.cfg.poll_ms
+        } else {
+            backoff
+        }));
     }
 }
 
-fn advertise(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) -> Advertisement {
+fn advertise(
+    cfg: &WorkerConfig,
+    running: &[((String, u64), Resources)],
+    gov: Option<&Arc<governor::Runtime>>,
+) -> Advertisement {
     let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists());
-    let used = |f: fn(&Resources) -> u64| running.iter().map(|(_, r)| f(r)).sum::<u64>();
+    let used = |f: &dyn Fn(&Resources) -> u64| running.iter().map(|(_, r)| f(r)).sum::<u64>();
+    // Governed totals are the ceiling, so oversize submit refusal is
+    // honest; free is the envelope now in force.
+    let (total_milli, total_memory, free_milli, free_memory, governor) = match gov {
+        Some(g) => {
+            let (cm, cme) = g.ceiling();
+            let ad = g.snapshot();
+            (
+                cm,
+                cme,
+                ad.envelope_cpu_millicores
+                    .saturating_sub(used(&|r| r.millicores())),
+                g.free_memory(used(&|r| r.memory_bytes)),
+                Some(ad),
+            )
+        }
+        None => (
+            cfg.millicores(),
+            cfg.memory_bytes,
+            cfg.millicores().saturating_sub(used(&|r| r.millicores())),
+            cfg.memory_bytes.saturating_sub(used(&|r| r.memory_bytes)),
+            None,
+        ),
+    };
+    let frozen = governor
+        .as_ref()
+        .is_some_and(|g| g.envelope_cpu_millicores == 0);
     Advertisement {
         labels: cfg.labels.clone(),
         profiles: cfg
@@ -448,21 +583,26 @@ fn advertise(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) -> Adve
             .map(|(n, p)| ProfileAd {
                 name: n.clone(),
                 classes: p.classes.clone(),
+                network: p.network.clone(),
             })
             .collect(),
         allowed_submitters: cfg.allowed_submitters.clone(),
         slots: cfg.slots,
-        cpus: cfg.cpus,
-        memory_bytes: cfg.memory_bytes,
+        cpus: total_milli.div_ceil(1000),
+        memory_bytes: total_memory,
         disk_bytes: cfg.disk_bytes,
-        free_cpus: cfg.cpus.saturating_sub(used(|r| r.cpus)),
-        free_memory_bytes: cfg.memory_bytes.saturating_sub(used(|r| r.memory_bytes)),
-        free_disk_bytes: cfg.disk_bytes.saturating_sub(used(|r| r.disk_bytes)),
+        free_cpus: free_milli / 1000,
+        free_memory_bytes: free_memory.min(total_memory),
+        free_disk_bytes: cfg.disk_bytes.saturating_sub(used(&|r| r.disk_bytes)),
         running: running.len() as u64,
         vetoed,
         can_claim: !vetoed
+            && !frozen
             && (running.len() as u64) < cfg.slots
             && !running.iter().any(|(_, r)| r.exclusive),
+        cpu_millicores: total_milli,
+        free_cpu_millicores: free_milli.min(total_milli),
+        governor,
     }
 }
 
@@ -943,7 +1083,17 @@ pub(crate) fn stop_group(child: &mut Child, pid: i32) -> (bool, String) {
 }
 
 /// Stop an attempt by its custody: recorded container, or proven group.
-fn stop_attempt(c: &Option<executor::Container>, child: &mut Child, pid: i32) -> executor::Custody {
+fn stop_attempt(
+    c: &Option<executor::Container>,
+    cg: &Option<governor::JobCgroup>,
+    child: &mut Child,
+    pid: i32,
+) -> executor::Custody {
+    if let Some(cg) = cg {
+        let (proven, text) = cg.kill();
+        let _ = child.wait();
+        return executor::Custody { proven, text };
+    }
     match c {
         Some(c) => c.stop(child, pid),
         None => {
@@ -990,6 +1140,17 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         );
         let _ = log.push(ctx, job, generation, Duration::from_secs(30));
         report(ctx, &lease, "could_not_run", &e, None, vec![]);
+    };
+    // Hard disk size over work before anything writes there; the guard
+    // unmounts on every exit path, after artifacts are collected.
+    let _disk = match (&ctx.governor, job.spec.resources.disk_bytes) {
+        (Some(g), bytes) if bytes > 0 && g.r.disk_quota == "ext4-image" => {
+            match governor::DiskImage::mount(&attempt, &work, bytes) {
+                Ok(d) => Some(d),
+                Err(e) => return fail_setup(&mut log, e),
+            }
+        }
+        _ => None,
     };
     // Admission (profile, submitter, labels, resources, exclusivity)
     // was decided atomically with the accounting before this thread.
@@ -1049,6 +1210,7 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         &attempt,
         &work,
         &checkout,
+        &profile.network,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -1082,15 +1244,53 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         );
     }
     let container = plan.container;
-    let mut cmd = plan.program;
+    let job_cg = match &ctx.governor {
+        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log_stop.store(true, Ordering::SeqCst);
+                let _ = drain.join();
+                return fail_setup(&mut log, e);
+            }
+        },
+        None => None,
+    };
+    // Host payloads trampoline through __exec: job cgroup when governed,
+    // and the profile network mode either way.
+    let mut cmd = match plan.host_argv {
+        Some(argv) => {
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => {
+                    if let Some(c) = &job_cg {
+                        c.cleanup();
+                    }
+                    log_stop.store(true, Ordering::SeqCst);
+                    let _ = drain.join();
+                    return fail_setup(&mut log, format!("current_exe: {e}"));
+                }
+            };
+            let mut c = Command::new(exe);
+            c.args(["__exec", "--network", &profile.network]);
+            if let Some(cg) = &job_cg {
+                c.arg("--cgroup")
+                    .arg(&cg.leaf)
+                    .arg("--job-cgroup")
+                    .arg(&cg.root);
+            }
+            c.arg("--").args(&argv);
+            c
+        }
+        None => plan.program,
+    };
     cmd.current_dir(&work)
         .stdin(Stdio::null())
         .stdout(log_stdout)
         .stderr(log_file)
         .process_group(0);
     unsafe {
-        // The leader at least dies with the worker; cgroup custody for the
-        // whole tree is a named gap, not claimed here.
+        // The leader dies with the worker; governed jobs also have
+        // cgroup custody, ungoverned host trees do not (named gap).
         cmd.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             Ok(())
@@ -1102,6 +1302,9 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
             // The runtime CLI never started, so no container exists.
             if let Some(c) = &container {
                 c.discard_records();
+            }
+            if let Some(c) = &job_cg {
+                c.cleanup();
             }
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
@@ -1118,6 +1321,10 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         if let Some(c) = &custody {
             unproven.store(!c.proven, Ordering::SeqCst);
         }
+        if let Some(c) = &job_cg {
+            c.kill();
+            c.cleanup();
+        }
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
         return fail_setup(
@@ -1128,7 +1335,11 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
             ),
         );
     }
-    let (start, mut next_log) = (Instant::now(), Instant::now() + lease.interval);
+    let (mut start, mut next_log, mut last_tick) = (
+        Instant::now(),
+        Instant::now() + lease.interval,
+        Instant::now(),
+    );
     let (mut outcome, mut reason, exit) = loop {
         if let Ok(Some(status)) = child.try_wait() {
             let code = status.code().map(|c| c as i64);
@@ -1136,16 +1347,21 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
             // slot, and success needs proven custody: a container the
             // runtime cannot account for fails the attempt and keeps
             // the slot (see the thread's `unproven`).
-            let custody = match &container {
-                Some(c) => Some(c.finish()),
-                None if unsafe { libc::kill(-pid, 0) } == 0 => {
+            let custody = match (&container, &job_cg) {
+                (Some(c), _) => Some(c.finish()),
+                (None, Some(cg)) if cg.populated() || cg.oom_kills() > 0 => {
+                    let (proven, text) = cg.kill();
+                    Some(executor::Custody { proven, text })
+                }
+                (None, Some(_)) => None,
+                (None, None) if unsafe { libc::kill(-pid, 0) } == 0 => {
                     let (proven, text) = stop_group(&mut child, pid);
                     Some(executor::Custody {
                         proven,
                         text: format!("stopped remaining group: {text}"),
                     })
                 }
-                None => None,
+                (None, None) => None,
             };
             let proven = custody.as_ref().is_none_or(|c| c.proven);
             unproven.store(!proven, Ordering::SeqCst);
@@ -1163,20 +1379,29 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         if lease.stale.load(Ordering::SeqCst) {
             // Fenced out: another attempt owns the job. Stop ours, say
             // nothing; an unproven stop still keeps the slot.
-            let proof = stop_attempt(&container, &mut child, pid);
+            let proof = stop_attempt(&container, &job_cg, &mut child, pid);
             unproven.store(!proof.proven, Ordering::SeqCst);
+            if let Some(c) = &job_cg {
+                c.cleanup();
+            }
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
             lease.stop_renewal();
             return;
         }
         if lease.cancelled.load(Ordering::SeqCst) {
-            let proof = stop_attempt(&container, &mut child, pid);
+            let proof = stop_attempt(&container, &job_cg, &mut child, pid);
             unproven.store(!proof.proven, Ordering::SeqCst);
             break ("aborted", format!("cancelled; {}", proof.text), None);
         }
+        // Local timeout excludes frozen time; the server wall timeout
+        // plus attempt grace still bounds a frozen lease.
+        if ctx.governor.as_ref().is_some_and(|g| g.snapshot().frozen) {
+            start += last_tick.elapsed();
+        }
+        last_tick = Instant::now();
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
-            let proof = stop_attempt(&container, &mut child, pid);
+            let proof = stop_attempt(&container, &job_cg, &mut child, pid);
             unproven.store(!proof.proven, Ordering::SeqCst);
             break (
                 "failed",
@@ -1194,6 +1419,9 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    if let Some(c) = &job_cg {
+        c.cleanup();
+    }
     *lease.phase.lock().unwrap() = "collecting".into();
     log_stop.store(true, Ordering::SeqCst);
     let _ = drain.join();
