@@ -1,10 +1,10 @@
 //! Native thread discovery and the optional normalized bridge protocol.
 //!
-//! Native flat pages only follow a complete inventory. Archived collections have different sort
-//! keys, so each is exhausted before sorting by message activity. The inventory is pinned by the
-//! opaque cursor: an old page cannot silently use a different set of threads.
+//! Native pages pin their thread inventory by opaque cursor. Archive collections return newest
+//! first by Discord's archive keys, so each bounded scan sorts its results by message activity
+//! before serving them. The thread list can continue those scans.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,8 +27,12 @@ use crate::threads::{
     TimelineView,
 };
 
+// Bound the number of child histories All may open. Metadata is cheaper to discover, and the
+// thread list can serve it a page at a time without opening those histories.
 const MAX_THREADS: usize = 256;
-const MAX_ARCHIVE_PAGES: usize = 100;
+const MAX_ARCHIVE_PAGES: usize = 4;
+const OLDER_THREADS_NOTICE: &str = "Older threads not shown. Open the thread list to load more.";
+const THREAD_LIST_NOTICE: &str = "Older threads not shown. Load older threads to see more.";
 const SNAPSHOT_TTL: Duration = Duration::from_secs(300);
 const MAX_SNAPSHOTS: usize = 16;
 const TIMELINE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -76,6 +80,37 @@ struct Inventory {
     channel: String,
     parent_kind: u64,
     threads: Vec<NativeThread>,
+    archives: Vec<ArchiveCursor>,
+    next_archive: tokio::sync::Mutex<std::sync::Weak<Inventory>>,
+}
+
+#[derive(Clone, Debug)]
+struct ArchiveCursor {
+    private: bool,
+    joined: bool,
+    before: Option<String>,
+}
+
+impl Inventory {
+    fn notice(&self, view: TimelineView, more: bool) -> Option<String> {
+        let container = matches!(self.parent_kind, 15 | 16).then_some(THREAD_CONTAINER_NOTICE);
+        let older = match view {
+            TimelineView::Threads if more && self.is_bounded() => Some(THREAD_LIST_NOTICE),
+            TimelineView::Flat if self.is_bounded() => Some(OLDER_THREADS_NOTICE),
+            TimelineView::Main if container.is_some() && !self.archives.is_empty() => {
+                Some(OLDER_THREADS_NOTICE)
+            }
+            _ => None,
+        };
+        match (container, older) {
+            (Some(container), Some(older)) => Some(format!("{container} {older}")),
+            (notice, None) | (None, notice) => notice.map(str::to_owned),
+        }
+    }
+
+    fn is_bounded(&self) -> bool {
+        self.threads.len() > MAX_THREADS || !self.archives.is_empty()
+    }
 }
 
 /// One page of a native message history, and what Discord itself answered for it.
@@ -531,18 +566,16 @@ impl HttpDiscordClient {
     async fn archive_threads(
         &self,
         channel: &ChannelId,
-        private: bool,
-        joined: bool,
+        mut archive: ArchiveCursor,
         found: &mut BTreeMap<String, NativeThread>,
-    ) -> Result<(), ChatError> {
-        let mut before: Option<String> = None;
-        let mut seen = HashSet::new();
+    ) -> Result<Option<ArchiveCursor>, ChatError> {
+        let mut seen: HashSet<_> = archive.before.iter().cloned().collect();
         for _ in 0..MAX_ARCHIVE_PAGES {
             let mut query = vec![("limit", "100".to_owned())];
-            if let Some(before) = &before {
+            if let Some(before) = &archive.before {
                 query.push(("before", before.clone()));
             }
-            let path = if joined {
+            let path = if archive.joined {
                 vec![
                     "channels",
                     channel.as_str(),
@@ -558,7 +591,7 @@ impl HttpDiscordClient {
                     channel.as_str(),
                     "threads",
                     "archived",
-                    if private { "private" } else { "public" },
+                    if archive.private { "private" } else { "public" },
                 ]
             };
             let response = self.read_thread_json(&path, &query).await?;
@@ -574,21 +607,18 @@ impl HttpDiscordClient {
                     ));
                 }
                 found.entry(thread.id.clone()).or_insert(thread);
-                if found.len() > MAX_THREADS {
-                    return Err(refused("channel exceeds the 256-thread discovery budget; no partial timeline was returned"));
-                }
             }
             let has_more = response
                 .get("has_more")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| shape("archived thread response has no has_more flag"))?;
             if !has_more {
-                return Ok(());
+                return Ok(None);
             }
             let last = threads
                 .last()
                 .ok_or_else(|| shape("archived thread cursor did not advance"))?;
-            let next = if joined {
+            let next = if archive.joined {
                 string_field(last, "id")?
             } else {
                 last.get("thread_metadata")
@@ -600,9 +630,9 @@ impl HttpDiscordClient {
             if !seen.insert(next.clone()) {
                 return Err(shape("archived thread cursor did not advance"));
             }
-            before = Some(next);
+            archive.before = Some(next);
         }
-        Err(refused("thread archive exceeds the 100-page discovery budget; no partial timeline was returned"))
+        Ok(Some(archive))
     }
 
     async fn inventory(
@@ -635,6 +665,7 @@ impl HttpDiscordClient {
         }
         let parent_kind = self.noted_kind(channel, &parent)?;
         let mut found = BTreeMap::new();
+        let mut archives = Vec::new();
         if matches!(parent_kind, 0 | 5 | 15 | 16) {
             let guild = string_field(&parent, "guild_id")?;
             native_id(guild)?;
@@ -651,21 +682,55 @@ impl HttpDiscordClient {
                     found.insert(thread.id.clone(), thread);
                 }
             }
-            if found.len() > MAX_THREADS {
-                return Err(refused("channel exceeds the 256-thread discovery budget; no partial timeline was returned"));
-            }
-            self.archive_threads(channel, false, false, &mut found)
-                .await?;
+            archives.push(ArchiveCursor {
+                private: false,
+                joined: false,
+                before: None,
+            });
             if parent_kind == 0 {
-                if let Err(error) = self.archive_threads(channel, true, false, &mut found).await {
-                    if matches!(error.cause(), ChatError::Status { status: 403, .. }) {
-                        self.archive_threads(channel, true, true, &mut found)
-                            .await?;
-                    } else {
-                        return Err(error);
-                    }
-                }
+                archives.push(ArchiveCursor {
+                    private: true,
+                    joined: false,
+                    before: None,
+                });
             }
+        }
+        self.discover_archives(channel, parent_kind, found, archives)
+            .await
+    }
+
+    async fn discover_archives(
+        &self,
+        channel: &ChannelId,
+        parent_kind: u64,
+        mut found: BTreeMap<String, NativeThread>,
+        archives: Vec<ArchiveCursor>,
+    ) -> Result<Arc<Inventory>, ChatError> {
+        let mut remaining = Vec::new();
+        for archive in archives {
+            let next = match self
+                .archive_threads(channel, archive.clone(), &mut found)
+                .await
+            {
+                Err(error)
+                    if archive.private
+                        && !archive.joined
+                        && archive.before.is_none()
+                        && matches!(error.cause(), ChatError::Status { status: 403, .. }) =>
+                {
+                    self.archive_threads(
+                        channel,
+                        ArchiveCursor {
+                            joined: true,
+                            ..archive
+                        },
+                        &mut found,
+                    )
+                    .await?
+                }
+                result => result?,
+            };
+            remaining.extend(next);
         }
         let mut threads: Vec<_> = found.into_values().collect();
         threads.sort_by_key(|thread| (thread.last_message, thread.id.parse::<u64>().unwrap_or(0)));
@@ -675,6 +740,8 @@ impl HttpDiscordClient {
             channel: channel.0.clone(),
             parent_kind,
             threads,
+            archives: remaining,
+            next_archive: tokio::sync::Mutex::default(),
         });
         let mut snapshots = self
             .thread_inventory
@@ -1126,10 +1193,9 @@ impl HttpDiscordClient {
             page.thread = Some(summary);
             return Ok(page);
         }
-        let inventory = self.inventory(channel, cursor.as_ref()).await?;
-        let has_threads = !inventory.threads.is_empty();
+        let mut inventory = self.inventory(channel, cursor.as_ref()).await?;
         if request.view == TimelineView::Threads {
-            let end = cursor
+            let mut end = cursor
                 .as_ref()
                 .map(|cursor| cursor.boundary.parse::<usize>())
                 .transpose()
@@ -1137,6 +1203,27 @@ impl HttpDiscordClient {
                 .unwrap_or(inventory.threads.len());
             if end > inventory.threads.len() {
                 return Err(refused("invalid thread-list cursor"));
+            }
+            if end == 0 && !inventory.archives.is_empty() {
+                let next = {
+                    let mut cached = inventory.next_archive.lock().await;
+                    if let Some(next) = cached.upgrade() {
+                        next
+                    } else {
+                        let next = self
+                            .discover_archives(
+                                channel,
+                                inventory.parent_kind,
+                                BTreeMap::new(),
+                                inventory.archives.clone(),
+                            )
+                            .await?;
+                        *cached = Arc::downgrade(&next);
+                        next
+                    }
+                };
+                inventory = next;
+                end = inventory.threads.len();
             }
             let start = end.saturating_sub(limit);
             let parent_kind = inventory.parent_kind;
@@ -1150,7 +1237,7 @@ impl HttpDiscordClient {
             .buffered(4)
             .try_collect()
             .await?;
-            let next_before = if start > 0 {
+            let next_before = if start > 0 || !inventory.archives.is_empty() {
                 Some(
                     NativeCursor {
                         channel: channel.0.clone(),
@@ -1166,14 +1253,14 @@ impl HttpDiscordClient {
             };
             return Ok(TimelinePage {
                 threads,
-                has_threads,
+                has_threads: !inventory.threads.is_empty() || !inventory.archives.is_empty(),
                 has_more: next_before.is_some(),
+                notice: inventory.notice(request.view, next_before.is_some()),
                 next_before,
-                notice: matches!(inventory.parent_kind, 15 | 16)
-                    .then(|| THREAD_CONTAINER_NOTICE.to_owned()),
                 ..TimelinePage::default()
             });
         }
+        let has_threads = !inventory.threads.is_empty() || !inventory.archives.is_empty();
         let before = cursor.as_ref().map(|cursor| cursor.boundary.as_str());
         if let Some(before) = before {
             native_id(before)?;
@@ -1204,7 +1291,7 @@ impl HttpDiscordClient {
             .await?;
             let mut page = message_page(messages, channel, request, Some(inventory.serial), limit)?;
             page.has_threads = has_threads;
-            page.notice = Some(THREAD_CONTAINER_NOTICE.to_owned());
+            page.notice = inventory.notice(request.view, page.has_more);
             return Ok(page);
         }
         let mut sources = Vec::new();
@@ -1212,22 +1299,57 @@ impl HttpDiscordClient {
             sources.push(None);
         }
         if request.view == TimelineView::Flat {
-            sources.extend(inventory.threads.iter().cloned().map(Some));
+            sources.extend(
+                inventory
+                    .threads
+                    .iter()
+                    .rev()
+                    .take(MAX_THREADS)
+                    .cloned()
+                    .map(Some),
+            );
         }
-        let groups: Vec<Vec<Message>> =
-            stream::iter(sources.into_iter().map(|thread| async move {
-                // Cached discovery is not permission to read an arbitrary child after its parent has
-                // changed. Verify membership on every selected stream before fetching its messages.
-                if let Some(thread) = &thread {
-                    self.verified_thread(channel, &thread.id).await?;
+        let bounded_all = request.view == TimelineView::Flat && inventory.is_bounded();
+        let mut newest_ids = BTreeSet::new();
+        let mut cutoff = None;
+        let mut messages = Vec::new();
+        for batch in sources.chunks(4) {
+            let selected: Vec<_> = batch
+                .iter()
+                .filter(|source| {
+                    // A known last message below the extra row cannot enter this page.
+                    // Missing hints still require a read, as do ties (e.g. a mirrored root).
+                    match (source.as_ref().and_then(|thread| thread.last_said), cutoff) {
+                        (Some(last), Some(cutoff)) => last >= cutoff,
+                        _ => true,
+                    }
+                })
+                .cloned()
+                .collect();
+            let groups: Vec<Vec<Message>> =
+                stream::iter(selected.into_iter().map(|thread| async move {
+                    // A cached inventory is not permission to read a child after it has moved.
+                    if let Some(thread) = &thread {
+                        self.verified_thread(channel, &thread.id).await?;
+                    }
+                    self.native_messages(channel, thread.as_ref(), before, None, (limit + 1) as u16)
+                        .await
+                }))
+                .buffer_unordered(4)
+                .try_collect()
+                .await?;
+            messages.extend(groups.into_iter().flatten().inspect(|message| {
+                if bounded_all {
+                    newest_ids.extend(message.id.numeric());
+                    if newest_ids.len() > limit + 1 {
+                        newest_ids.pop_first();
+                    }
                 }
-                self.native_messages(channel, thread.as_ref(), before, None, (limit + 1) as u16)
-                    .await
-            }))
-            .buffer_unordered(4)
-            .try_collect()
-            .await?;
-        let mut messages: Vec<Message> = groups.into_iter().flatten().collect();
+            }));
+            if newest_ids.len() > limit {
+                cutoff = newest_ids.first().copied();
+            }
+        }
         for message in &mut messages {
             if let Some(thread) = inventory
                 .threads
@@ -1239,9 +1361,7 @@ impl HttpDiscordClient {
         }
         let mut page = message_page(messages, channel, request, Some(inventory.serial), limit)?;
         page.has_threads = has_threads;
-        if matches!(inventory.parent_kind, 15 | 16) {
-            page.notice = Some(THREAD_CONTAINER_NOTICE.to_owned());
-        }
+        page.notice = inventory.notice(request.view, page.has_more);
         Ok(page)
     }
 
@@ -2523,6 +2643,121 @@ mod tests {
             .expect("older thread");
         assert_eq!(page.threads[0].id, "301");
         assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn native_busy_channel_renders_and_loads_threads_past_the_archive_budget() {
+        let mut routes = inventory_routes();
+        ok(
+            &mut routes,
+            "/guilds/9/threads/active",
+            json!({"threads":[]}),
+        );
+        ok(
+            &mut routes,
+            "/channels/100/messages?limit=2",
+            json!([message("100", "800", "main")]),
+        );
+
+        let archive = "/channels/100/threads/archived/public?limit=100";
+        let timestamp = |day| format!("2026-09-{day:02}T10:00:00Z");
+        for page in 0..=MAX_ARCHIVE_PAGES {
+            let count = if page == MAX_ARCHIVE_PAGES { 1 } else { 100 };
+            let day = 20 - page;
+            let threads: Vec<_> = (0..count)
+                .map(|offset| {
+                    let id = 600 - page * 100 - offset;
+                    // One older archive was busier than the latest archived threads.
+                    let last = if id == 300 { 2500 } else { id + 800 };
+                    let mut value = thread(&id.to_string(), &last.to_string(), "100");
+                    value["thread_metadata"]["archive_timestamp"] = json!(timestamp(day));
+                    if [300, 599, 600].contains(&id) {
+                        ok(&mut routes, &format!("/channels/{id}"), value.clone());
+                        ok(
+                            &mut routes,
+                            &format!("/channels/{id}/messages?limit=2"),
+                            json!([message(&id.to_string(), &last.to_string(), "reply")]),
+                        );
+                    }
+                    value
+                })
+                .collect();
+            let path = if page == 0 {
+                archive.to_owned()
+            } else {
+                let before = timestamp(day + 1).replace(':', "%3A");
+                format!("{archive}&before={before}")
+            };
+            ok(
+                &mut routes,
+                &path,
+                json!({"threads":threads,"has_more":page < MAX_ARCHIVE_PAGES}),
+            );
+        }
+
+        let mock = mock(routes, ThreadApi::Native).await;
+        let channel = ChannelId("100".into());
+        for (view, newest) in [(TimelineView::Main, "800"), (TimelineView::Flat, "2500")] {
+            let page = mock
+                .client
+                .fetch_timeline(
+                    &channel,
+                    &TimelineRequest {
+                        view,
+                        limit: 1,
+                        ..TimelineRequest::default()
+                    },
+                )
+                .await
+                .expect("busy channel renders");
+            assert_eq!(page.messages[0].id.as_str(), newest);
+            if view == TimelineView::Main {
+                assert!(
+                    page.notice.is_none(),
+                    "Main still lists its complete message scope"
+                );
+                assert!(page.next_after.is_some());
+            } else {
+                assert_eq!(page.notice.as_deref(), Some(OLDER_THREADS_NOTICE));
+            }
+        }
+        let mut request = TimelineRequest {
+            view: TimelineView::Threads,
+            limit: 99,
+            ..TimelineRequest::default()
+        };
+        let mut ids = Vec::new();
+        loop {
+            let page = mock
+                .client
+                .fetch_timeline(&channel, &request)
+                .await
+                .expect("older thread page");
+            if ids.is_empty() {
+                assert_eq!(page.notice.as_deref(), Some(THREAD_LIST_NOTICE));
+            }
+            ids.extend(page.threads.into_iter().rev().map(|thread| thread.id));
+            if !page.has_more {
+                assert!(page.next_before.is_none());
+                break;
+            }
+            request.before = Some(page.next_before.expect("older cursor"));
+            assert!(ids.len() <= MAX_ARCHIVE_PAGES * 100);
+        }
+        assert_eq!(ids.first().map(String::as_str), Some("300"));
+        assert_eq!(ids.last().map(String::as_str), Some("200"));
+        assert_eq!(ids.len(), 401);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        assert_eq!(
+            mock.seen
+                .lock()
+                .expect("seen")
+                .iter()
+                .filter(|path| path.contains("before=2026-09-17"))
+                .count(),
+            1,
+            "only the thread list reaches the next archive batch"
+        );
     }
 
     #[tokio::test]
