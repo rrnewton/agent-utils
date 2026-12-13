@@ -11580,6 +11580,7 @@ mod tests {
                 &options,
                 &mut BTreeMap::new(),
                 &mut Default::default(),
+                &mut Default::default(),
             )
             .into_iter()
             .find(|r| r["check"] == "restore")
