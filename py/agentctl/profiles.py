@@ -145,7 +145,7 @@ def _settings_json(text: str) -> object:
 def direct_report_cap(registry: Path) -> tuple[int, str | None]:
     """The registry's ``direct_report_cap`` (#3015), else 8.
 
-    Read tolerantly, exactly as the Rust edition's settings keys: a
+    Read tolerantly, exactly as the other settings keys: a
     missing file, a missing key, or null is the default without
     comment, unknown keys are ignored, and an unreadable, oversized,
     non-JSON, or non-object file or an unusable value is also the

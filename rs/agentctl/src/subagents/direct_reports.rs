@@ -67,7 +67,7 @@ pub(super) struct TakesRequest {
     sender: Sender,
 }
 
-/// What a `--takes-reports` check planned, for post-launch revalidation.
+/// What a `--takes-reports` check settled, for post-launch revalidation.
 #[derive(Clone, Debug)]
 pub(super) struct TakesChecked {
     source: String,

@@ -270,7 +270,7 @@ def _has_record_entry(registry: Path, name: str) -> bool:
 
 
 def recorded_names(registry: Path) -> list[str]:
-    """Names with a record in either layout, sorted: the Rust ``names``.
+    """Names with a record in either layout, sorted.
 
     :func:`names` keeps every entry, so an existing-name check still
     sees a queue-only directory or a lone file. A registry-wide

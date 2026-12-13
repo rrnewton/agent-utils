@@ -8901,7 +8901,7 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
 /// before the lock wait proves nothing, because a stop and a same-name
 /// start can win that wait and leave the brief aimed at a generation
 /// the moved lanes' edges do not name. Exact, never [`token_matches`]:
-/// the caller holds the full token it planned against.
+/// the caller holds the full token it checked against.
 fn check_send_generation(record: &AgentRecord, expected_token: Option<&str>) -> Result<()> {
     if expected_token.is_some_and(|token| token != record.token) {
         return Err(fail(format!(

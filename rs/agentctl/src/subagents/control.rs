@@ -170,7 +170,7 @@ pub(super) struct StartEdges {
     pub(super) direct_warnings: Vec<String>,
     /// A `--takes-reports` request set by the CLI for the next start (#3015).
     pub(super) takes: Option<super::direct_reports::TakesRequest>,
-    /// What the last `--takes-reports` check planned: source and lane tokens (#3015).
+    /// What the last `--takes-reports` check settled: source and lane tokens (#3015).
     pub(super) takes_checked: Option<super::direct_reports::TakesChecked>,
     /// The token of the record this start created, set at its creation
     /// seam (#3015): an existing or replaced name never carries it, so

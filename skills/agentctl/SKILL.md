@@ -76,11 +76,11 @@ Use the installed command as the authority:
 - direct-report cap (#3015 agentctl-direct-report-cap): `direct_report_cap` in
   `REGISTRY/settings.json` caps one manager's live effective direct reports in both editions
   (default 8, 0 off, warning at 6; free-floating agents count at the designated coordinator, and
-  a Python start always counts there). No per-start bypass. Split with the Rust
+  a start that records no managing edge always counts there). No per-start bypass. Split with
   `agentctl delegate --to SUB NAME... --brief-file PATH [--dry-run]`, or while full
   `agentctl start SUB --file PATH --takes-reports A,B,C` (at least two counted live reports,
-  both managers inside the cap after the move); the guide's cap section has the counting,
-  refusals, and JSON
+  both managers inside the cap after the move); the guide's cap section says which edition
+  offers those split commands, and has the counting, refusals, and JSON
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks
   like, so `watch-agents` can tell activity from progress)
 - `agentctl read NAME --lines 500`
