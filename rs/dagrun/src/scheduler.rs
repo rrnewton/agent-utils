@@ -4001,26 +4001,21 @@ fn run_step(ctx: StepCtx) {
     // the bash leader still self-moves into the step cgroup from the host and
     // then `exec`s the wrapper: the reported PID is the wrapper host PID.
     // A reported opt-out is the only step a requested run leaves on the host.
-    // BASH_ENV is held out of the outer environment below -- the host bash
-    // would source it before the cgroup move and the exec, host PIDs and
-    // all -- and `wrap` reintroduces it immediately before the exec, so
-    // only the inner bash sources it. The step's own value wins over the
-    // ambient one, as it would in the spawn environment; a non-UTF-8
-    // ambient value cannot be quoted into the command and is dropped
-    // rather than sourced on the host.
-    let mut namespaced = false;
+    // The outer shell spawns below with an empty environment; the step's
+    // whole environment crosses on this pipe and PID 1 installs it only
+    // inside, so no ambient/step variable -- PATH shim, BASH_ENV, xtrace,
+    // exported function, loader variable -- executes or redirects anything
+    // on the host.
+    let mut namespace: Option<(PathBuf, crate::pid_namespace::StepEnvChannel)> = None;
     if let (true, None, Some(wrapper)) = (
         pid_namespaces,
         &step.pid_namespace_opt_out_reason,
         &pid_namespace_wrapper,
     ) {
-        namespaced = true;
-        let bash_env = step
-            .env
-            .get("BASH_ENV")
-            .cloned()
-            .or_else(|| std::env::var("BASH_ENV").ok());
-        base_cmd = wrapper.wrap(&base_cmd, bash_env.as_deref());
+        let channel = crate::pid_namespace::StepEnvChannel::new()
+            .expect("pid namespace step environment pipe");
+        base_cmd = wrapper.wrap(&base_cmd, channel.read_fd());
+        namespace = Some((wrapper.bash.clone(), channel));
     }
     // cpu.max core cap. `inner_jobs` (declared width) still keys the command's `-j` flag above;
     // the cgroup core cap falls back to the small default so an undeclared step is 1-core-boxed
@@ -4112,15 +4107,13 @@ fn run_step(ctx: StepCtx) {
     if let Some(path) = &test_counts_path {
         clear_structured_test_result_paths(path, &tag);
     }
-    let mut cmd = Command::new("bash");
+    let mut cmd = match &namespace {
+        Some((bash, _)) => Command::new(bash),
+        None => Command::new("bash"),
+    };
     cmd.arg("-c").arg(&run_cmd);
     for (k, v) in &step.env {
         cmd.env(k, v);
-    }
-    if namespaced {
-        // Held back above and reintroduced immediately before the namespace
-        // exec; the outer host bash must never source it.
-        cmd.env_remove("BASH_ENV");
     }
     // Delegation is one-step authority, not an ambient capability. An ordinary descendant must
     // not inherit its parent's path and silently bypass the nested-run refusal.
@@ -4170,8 +4163,27 @@ fn run_step(ctx: StepCtx) {
     if let Some(started_ns) = monotonic_now_ns() {
         cmd.env(STEP_STARTED_MONOTONIC_NS_ENV, started_ns.to_string());
     }
+    // Materialize the finished step environment (every runner-authority
+    // edit above included), then empty the outer one. Encoded before the
+    // spawn so an illegal name is a spawn failure, not a half-started step.
+    let env_delivery = namespace.map(|(_, channel)| {
+        let payload =
+            crate::pid_namespace::encode_step_env(&crate::pid_namespace::command_env(&cmd));
+        cmd.env_clear();
+        channel.inherit(&mut cmd);
+        (channel, payload)
+    });
+    let encode_error = env_delivery.as_ref().and_then(|(_, payload)| {
+        payload
+            .as_ref()
+            .err()
+            .map(|error| std::io::Error::new(error.kind(), error.to_string()))
+    });
     let (mut child, abort_after_spawn) =
-        match spawn_and_register_with(&shared, &tag, &nonce, || cmd.spawn()) {
+        match spawn_and_register_with(&shared, &tag, &nonce, move || match encode_error {
+            Some(error) => Err(error),
+            None => cmd.spawn(),
+        }) {
             Ok(registered) => registered,
             Err(e) => {
                 // Spawn failure: record a failed outcome so the run does not hang.
@@ -4213,6 +4225,9 @@ fn run_step(ctx: StepCtx) {
                 return;
             }
         };
+    if let Some((channel, Ok(payload))) = env_delivery {
+        channel.deliver(payload);
+    }
     let pid = child.id();
     crate::orphan_custody::register_step_leader(&tag, pid);
     // Bind the invocation before monitor startup; never reauthenticate a recycled PGID.

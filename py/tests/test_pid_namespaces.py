@@ -37,6 +37,8 @@ from dagrun.pid_namespace import (
     CANCELLATION_GRACE_S,
     PidNamespaceUnavailable,
     PidNamespaceWrapper,
+    StepEnvChannel,
+    encode_step_env,
     _unshare_on_path,
     preflight_pid_namespaces,
 )
@@ -231,12 +233,13 @@ def test_box_and_sweep_refuse_the_flag(
 def test_wrapper_argv_exact_and_shell_quoted() -> None:
     wrapper = PidNamespaceWrapper(
         unshare="/opt/my tools/unshare",
+        bash="/bin/bash",
         python="/usr/bin/python3",
         init_path="/pkg/pid_namespace_init.py",
     )
     cmd = "echo 'a b' \"$(danger)\"; exit 3"
     assert CANCELLATION_GRACE_S == REAP_TERM_GRACE_S + 2.0
-    assert wrapper.argv(cmd) == [
+    assert wrapper.argv(cmd, 7) == [
         "/opt/my tools/unshare",
         "--user",
         "--map-current-user",
@@ -252,24 +255,22 @@ def test_wrapper_argv_exact_and_shell_quoted() -> None:
         "/pkg/pid_namespace_init.py",
         "--cancellation-grace-seconds",
         f"{REAP_TERM_GRACE_S + 2.0:g}",
+        "--env-fd",
+        "7",
+        "--prefix-env",
+        "CARGO_BUILD_JOBS",
         "--",
-        "bash",
+        "/bin/bash",
         "-c",
         cmd,
     ]
-    assert shlex.split(wrapper.wrap(cmd)) == ["exec", *wrapper.argv(cmd)]
-    # A held-back BASH_ENV comes back quoted, immediately before the exec,
-    # never as shell syntax of its own.
-    bash_env = "/tmp/a b/$(danger)'quoted"
-    wrapped = wrapper.wrap(cmd, bash_env=bash_env)
-    assert shlex.split(wrapped) == [
-        "export",
-        f"BASH_ENV={bash_env}",
-        "exec",
-        *wrapper.argv(cmd),
-    ]
-    assert wrapped.index("export BASH_ENV=") < wrapped.index("\nexec ")
-
+    assert shlex.split(wrapper.wrap(cmd, 7)) == ["exec", *wrapper.argv(cmd, 7)]
+    # No environment value is in the command text (or so the journal):
+    # the whole step environment crosses on the pipe.
+    assert encode_step_env({}) == b"\0"
+    assert encode_step_env({"A": "x y", "B": ""}) == b"A=x y\0B=\0\0"
+    with pytest.raises(ValueError):
+        encode_step_env({"A=B": "x"})
 
 # --- preflight refusals (fakes) -------------------------------------------
 
@@ -320,6 +321,20 @@ def test_preflight_missing_token_proves_nothing(tmp_path: Path) -> None:
     )
 
 
+def test_preflight_token_must_be_an_exact_line(tmp_path: Path) -> None:
+    for body in ("echo xDAGRUN_PID_NAMESPACE_OKx", "echo ' DAGRUN_PID_NAMESPACE_OK '"):
+        with pytest.raises(PidNamespaceUnavailable) as raised:
+            preflight_pid_namespaces(
+                Lane.UNCONTAINED, unshare=_fake_unshare(tmp_path, body)
+            )
+        assert "did not prove" in raised.value.detail
+
+
+def test_hand_built_step_refuses_a_blank_opt_out_reason() -> None:
+    with pytest.raises(ValueError, match="must be non-empty"):
+        Step("g", "a", "", "true", pid_namespace_opt_out_reason=" ")
+
+
 def test_preflight_missing_unshare(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -327,6 +342,10 @@ def test_preflight_missing_unshare(
     with pytest.raises(PidNamespaceUnavailable) as raised:
         preflight_pid_namespaces(Lane.UNCONTAINED)
     assert raised.value.detail == "unshare was not found on PATH"
+    with pytest.raises(PidNamespaceUnavailable) as raised:
+        preflight_pid_namespaces(Lane.UNCONTAINED, unshare=str(tmp_path / "absent"))
+    assert raised.value.detail == "bash was not found on PATH"
+    monkeypatch.setenv("PATH", os.defpath)
     with pytest.raises(PidNamespaceUnavailable) as raised:
         preflight_pid_namespaces(Lane.UNCONTAINED, unshare=str(tmp_path / "absent"))
     assert raised.value.detail.startswith("unshare probe could not start: ")
@@ -342,9 +361,18 @@ def test_unshare_path_empty_entries_never_mean_the_current_directory(
         fake = directory / "unshare"
         fake.write_text("#!/bin/sh\nexit 0\n")
         fake.chmod(0o755)
+    (cwd / "bin").mkdir()
+    relative = cwd / "bin" / "unshare"
+    relative.write_text("#!/bin/sh\nexit 0\n")
+    relative.chmod(0o755)
     monkeypatch.chdir(cwd)
-    monkeypatch.setenv("PATH", ":")
+    monkeypatch.setenv("PATH", ":.:bin")
+    assert _unshare_on_path() is None, "relative entries resolve against the cwd"
+    # An execute bit this process cannot use is not X_OK.
+    (tools / "unshare").chmod(0o010)
+    monkeypatch.setenv("PATH", str(tools))
     assert _unshare_on_path() is None
+    (tools / "unshare").chmod(0o755)
     monkeypatch.setenv("PATH", f"::{tools}:")
     assert _unshare_on_path() == str(tools / "unshare")
     # Unset is the one case that gets the platform default, never the cwd.
@@ -373,7 +401,7 @@ def test_probe_runs_once_per_run_and_never_flag_off(
 
     def counting(lane: Lane) -> PidNamespaceWrapper:
         lanes.append(lane)
-        return PidNamespaceWrapper("/bin/unshare", PYTHON, "/pkg/init.py")
+        return PidNamespaceWrapper("/bin/unshare", "/bin/bash", PYTHON, "/pkg/init.py")
 
     monkeypatch.setattr(scheduler, "preflight_pid_namespaces", counting)
     cfg = DagConfig(steps=(_step("a", "true"), _step("b", "true")))
@@ -750,12 +778,24 @@ def test_scheduler_timeout_kills_setsid_leftover(
     _assert_flock_free(lock)
 
 
-def _init_argv(
+def _spawn_init(
     wrapper: PidNamespaceWrapper, cmd: str, grace: str
-) -> list[str]:
-    argv = wrapper.argv(cmd)
+) -> subprocess.Popen[str]:
+    channel = StepEnvChannel()
+    assert channel.read_fd is not None
+    argv = wrapper.argv(cmd, channel.read_fd)
     argv[argv.index("--cancellation-grace-seconds") + 1] = grace
-    return argv
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={},
+        pass_fds=(channel.read_fd,),
+        start_new_session=True,
+    )
+    channel.deliver(encode_step_env({}))
+    return proc
 
 
 def test_init_cancellation_escalates_after_its_grace(
@@ -770,13 +810,7 @@ def test_init_cancellation_escalates_after_its_grace(
         + "leftover(sys.argv[1], sys.argv[2], resist=True)\n"
         + "wait_ready(sys.argv[2])\nwhile True: time.sleep(0.05)\n",
     )
-    proc = subprocess.Popen(
-        _init_argv(live_wrapper, _exec_cmd(guest, lock, ready), "0.2"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    proc = _spawn_init(live_wrapper, _exec_cmd(guest, lock, ready), "0.2")
     try:
         _wait_for(ready, "resistant leftover")
         os.killpg(proc.pid, signal.SIGTERM)  # this test's own session
@@ -802,13 +836,7 @@ def test_init_cancellation_is_never_success(
         "pathlib.Path(sys.argv[1]).touch()\n"
         "while True: time.sleep(0.05)\n",
     )
-    proc = subprocess.Popen(
-        _init_argv(live_wrapper, _exec_cmd(guest, ready), "5"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    proc = _spawn_init(live_wrapper, _exec_cmd(guest, ready), "5")
     try:
         _wait_for(ready, "catching primary")
         os.killpg(proc.pid, signal.SIGTERM)  # this test's own session
@@ -829,7 +857,7 @@ def test_init_refuses_host_and_bad_usage(live_wrapper: PidNamespaceWrapper) -> N
     )
     assert host.returncode == 2
     assert "pid_namespace_init: refused: must run as namespace PID 1" in host.stderr
-    argv = live_wrapper.argv("true")
+    argv = live_wrapper.argv("true", 7)
     usage = subprocess.run(
         argv[: argv.index(live_wrapper.init_path) + 1],
         capture_output=True,
@@ -893,7 +921,7 @@ def test_fake_boxed_prefix_runs_before_the_namespace_exec(
             # The real manager's shape: host-pid self-move, exports, then
             # the command it was handed -- which must already be wrapped.
             seen["handed"] = cmd
-            seen["returned"] = f"export FAKE_BOXED=1\n{cmd}"
+            seen["returned"] = f"export CARGO_BUILD_JOBS=7\n{cmd}"
             return seen["returned"]
 
     out = tmp_path / "boxed.json"
@@ -902,14 +930,97 @@ def test_fake_boxed_prefix_runs_before_the_namespace_exec(
         "boxed.py",
         "import json, os, pathlib, sys\n"
         "pathlib.Path(sys.argv[1]).write_text(json.dumps(\n"
-        "    {'ppid': os.getppid(), 'boxed': os.environ.get('FAKE_BOXED')}))\n",
+        "    {'ppid': os.getppid(), 'boxed': os.environ.get('CARGO_BUILD_JOBS')}))\n",
     )
-    cfg = DagConfig(steps=(_step("boxed", _exec_cmd(guest, out)),))
+    # The step's own value loses to the prefix export, as it did when the
+    # environment was inherited through the outer shell.
+    cfg = DagConfig(steps=(Step(
+        "g", "boxed", "", _exec_cmd(guest, out), timeout=60,
+        env={"CARGO_BUILD_JOBS": "99"},
+    ),))
     assert _run(cfg, cgroups=FakeBoxed()).ok
     assert seen["handed"].startswith("exec ")
-    assert seen["returned"].index("FAKE_BOXED") < seen["returned"].index("exec ")
-    assert json.loads(out.read_text()) == {"ppid": 1, "boxed": "1"}
+    assert seen["returned"].index("CARGO_BUILD_JOBS") < seen["returned"].index("exec ")
+    assert json.loads(out.read_text()) == {"ppid": 1, "boxed": "7"}
     assert _record(log_dir, "containment")["state"] == "boxed"
+
+
+def test_preflight_ignores_ambient_bash_env_and_friends(
+    live_wrapper: PidNamespaceWrapper,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambient startup can neither fail (``exit 42``) nor spoof the probe.
+
+    The spoof prints the token and exits 0 without the payload; its marker
+    staying absent is what proves the pass was the payload's own.
+    """
+    marker = tmp_path / "ambient-ran"
+    for body in (
+        f"printf x >> {shlex.quote(str(marker))}; exit 42",
+        f"printf x >> {shlex.quote(str(marker))}; echo DAGRUN_PID_NAMESPACE_OK; exit 0",
+    ):
+        startup = _script(tmp_path, "ambient.sh", body + "\n")
+        monkeypatch.setenv("BASH_ENV", str(startup))
+        monkeypatch.setenv("SHELLOPTS", "xtrace")
+        monkeypatch.setenv("PS4", f"$(printf x >> {shlex.quote(str(marker))})")
+        monkeypatch.setenv("LD_PRELOAD", "/nonexistent-dagrun-2922.so")
+        assert preflight_pid_namespaces(Lane.UNCONTAINED) == live_wrapper
+        assert not marker.exists(), "ambient environment reached the probe"
+
+
+def test_step_environment_executes_only_inside_the_namespace(
+    live_wrapper: PidNamespaceWrapper, tmp_path: Path, log_dir: Path
+) -> None:
+    """The hostile classes an empty outer environment closes by construction.
+
+    A ``PATH`` bash shim, ``SHELLOPTS=xtrace`` with a command-substitution
+    ``PS4``, an exported ``BASH_FUNC_exec%%`` (which used to replace the
+    wrapper ``exec`` and still report PASS), and ``LD_PRELOAD``: every step
+    must really run, inside, with its environment intact.
+    """
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    shim_ran, exec_ran = tmp_path / "shim-ran", tmp_path / "exec-fn-ran"
+    shim = shim_dir / "bash"
+    shim.write_text(f"#!/bin/sh\nprintf x >> {shlex.quote(str(shim_ran))}\nexit 99\n")
+    shim.chmod(0o755)
+    traces = tmp_path / "traces"
+    outs = {n: tmp_path / f"hostile-{n}" for n in ("shim", "trace", "func", "loader", "big")}
+    report = "printf 'ppid=%s\\n' \"$PPID\" > "
+    steps = (
+        Step("g", "shim", "", report + shlex.quote(str(outs["shim"])), timeout=60,
+             env={"PATH": str(shim_dir), "IFS": "x", "CDPATH": str(tmp_path)}),
+        Step("g", "trace", "", "true; " + report + shlex.quote(str(outs["trace"])),
+             timeout=60,
+             env={"SHELLOPTS": "xtrace",
+                  "PS4": f"$(printf 'ppid=%s\\n' \"$PPID\" >> {shlex.quote(str(traces))})"}),
+        Step("g", "func", "", report + shlex.quote(str(outs["func"])), timeout=60,
+             env={"BASH_FUNC_exec%%": f"() {{ printf x >> {shlex.quote(str(exec_ran))}; }}",
+                  "DAGRUN_TEST_SECRET": "pipe-only-2922"}),
+        Step("g", "loader", "",
+             "printf 'ppid=%s ld=%s\\n' \"$PPID\" \"$LD_PRELOAD\" > "
+             + shlex.quote(str(outs["loader"])), timeout=60,
+             env={"LD_PRELOAD": "/nonexistent-dagrun-2922.so"}),
+        # Past the pipe buffer in total: the writer thread must not wedge.
+        Step("g", "big", "", report + shlex.quote(str(outs["big"])), timeout=60,
+             env={f"BIG{i}": "x" * 30000 for i in range(4)}),
+    )
+    assert _run(DagConfig(steps=steps)).ok
+    assert not shim_ran.exists(), "the step PATH shim ran as the mechanism shell"
+    assert not exec_ran.exists(), "the exported exec function replaced the wrapper exec"
+    for name in ("shim", "trace", "func", "big"):
+        assert outs[name].read_text() == "ppid=1\n", name
+    assert outs["loader"].read_text() == "ppid=1 ld=/nonexistent-dagrun-2922.so\n"
+    lines = traces.read_text().splitlines()
+    assert lines and set(lines) == {"ppid=1"}, lines
+    # At most the inner bash's own loader warning (glibc); a leaked outer
+    # environment warns for the outer shell, unshare, and PID 1 too.
+    logged = "".join(
+        path.read_text(errors="replace") for path in log_dir.rglob("*") if path.is_file()
+    )
+    assert logged.count("nonexistent-dagrun-2922.so") <= 1, logged
+    assert "pipe-only-2922" not in logged, "step environment leaked into logs/journal"
 
 
 def test_cli_run_flag_end_to_end(

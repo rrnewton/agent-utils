@@ -412,6 +412,14 @@ class Step:
     # the document position is immediately after ``delegated_children``.
     pid_namespace_opt_out_reason: str | None = None
 
+    def __post_init__(self) -> None:
+        # The loaders refuse a blank reason with a document error; a
+        # hand-built library Step gets the same refusal, not a silent
+        # unauditable opt-out.
+        reason = self.pid_namespace_opt_out_reason
+        if reason is not None and not reason.strip():
+            raise ValueError("pid_namespace_opt_out_reason must be non-empty")
+
     def explains_a_failure_in(self, failed: Container[str]) -> bool:
         """Whether this step is exempt from eager-exit given the set of tags that FAILED.
 

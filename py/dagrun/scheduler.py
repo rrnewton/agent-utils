@@ -79,6 +79,8 @@ from dagrun.model import (
 from dagrun.pid_namespace import (
     PidNamespaceUnavailable,
     PidNamespaceWrapper,
+    StepEnvChannel,
+    encode_step_env,
     pid_namespace_console_line,
     pid_namespace_journal_fields,
     preflight_pid_namespaces,
@@ -1995,21 +1997,25 @@ class Runner:
         if jobs_env:
             name, env_value = next(iter(jobs_env.items()))
             base_cmd = _checked_jobs_env_export(name, env_value) + base_cmd
-        if (
-            self._pid_namespace_wrapper is not None
-            and step.pid_namespace_opt_out_reason is None
-        ):
+        namespace_wrapper = (
+            self._pid_namespace_wrapper
+            if step.pid_namespace_opt_out_reason is None
+            else None
+        )
+        env_channel: StepEnvChannel | None = None
+        if namespace_wrapper is not None:
             # Inside the cgroup prefix below, never outside it: prepare_*
             # prepends the leader's host-pid self-move, then this execs
             # unshare, so the namespace is created in the step cgroup and
-            # the reported pid stays the wrapper host pid. BASH_ENV leaves
-            # the outer environment first -- the host bash would source it
-            # before the cgroup move and the exec, host pids and all --
-            # and wrap reintroduces it immediately before the exec, so
-            # only the inner bash sources it.
-            base_cmd = self._pid_namespace_wrapper.wrap(
-                base_cmd, bash_env=env.pop("BASH_ENV", None)
-            )
+            # the reported pid stays the wrapper host pid. The outer shell
+            # spawns below with an empty environment; the step's whole
+            # environment crosses on this pipe and PID 1 installs it only
+            # inside, so no ambient/step variable -- PATH shim, BASH_ENV,
+            # xtrace, exported function, loader variable -- executes or
+            # redirects anything on the host.
+            env_channel = StepEnvChannel()
+            assert env_channel.read_fd is not None
+            base_cmd = namespace_wrapper.wrap(base_cmd, env_channel.read_fd)
 
         # When per-step cgroups are enabled, prepare_command wraps the command so the bash
         # leader self-moves into the step's child cgroup BEFORE forking any grandchild (the
@@ -2063,15 +2069,32 @@ class Runner:
         # pid) so teardown can reap the whole tree (bash leader + any server/browser
         # grandchildren) without ever touching the runner's own group.
         try:
-            proc: subprocess.Popen[bytes] = subprocess.Popen(
-                ["bash", "-c", run_cmd],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            if namespace_wrapper is not None and env_channel is not None:
+                # Encoded before the spawn so an illegal name is a spawn
+                # failure, not a half-started step; delivered after it.
+                env_payload = encode_step_env(env)
+                assert env_channel.read_fd is not None
+                proc = subprocess.Popen(
+                    [namespace_wrapper.bash, "-c", run_cmd],
+                    env={},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    pass_fds=(env_channel.read_fd,),
+                )
+                env_channel.deliver(env_payload)
+            else:
+                proc = subprocess.Popen(
+                    ["bash", "-c", run_cmd],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             register_step_leader(step.tag, proc.pid)
         except (OSError, ValueError) as exc:
+            if env_channel is not None:
+                env_channel.close()
             # A thread that dies here without publishing a terminal outcome leaves the tag in
             # ``running`` forever, so the scheduler busy-waits and the thread traceback is the
             # only explanation. Convert process-creation failure into an ordinary failed step and

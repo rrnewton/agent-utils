@@ -22,27 +22,48 @@ Availability is proven once per run by running the exact wrapper, never
 inferred from a version or a sysctl, and an explicit request that cannot
 be honoured refuses the whole run: silently degrading to host processes
 would run the graph without the confinement the operator asked for.
+
+No ambient or step environment reaches a host-side process. The outer
+shell (an absolute path resolved in preflight, running only the trusted
+cgroup prefix's builtins and the ``exec``) and ``unshare`` start with an
+*empty* environment, so no variable class needs enumerating: ``PATH``
+shims, ``BASH_ENV``/``ENV``, ``SHELLOPTS``+``PS4``, exported
+``BASH_FUNC_*`` functions, loader variables (``LD_*``/``DYLD_*``),
+``IFS`` and friends, and ``PYTHON*`` are all absent by construction, not
+by a denylist that a new name could slip past. The step's whole
+environment travels instead over an inherited pipe -- never argv, so it
+cannot land in the journal or ``/proc`` cmdlines -- and PID 1 installs it
+only for the primary child, inside the namespace. The one name carried
+back from the outer shell is the cgroup prefix's own build-jobs export,
+named explicitly in the wrapper argv. The preflight probe is controlled
+the same way in both editions: empty outer and piped environments, null
+stdin, and the token accepted only as an exact output line.
 """
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from dagrun.capabilities import Lane, is_enforced
 from dagrun.model import Step
+from dagrun.sizing import BUILD_JOBS_ENV
 from dagrun.teardown import REAP_TERM_GRACE_S
 
 __all__ = [
     "CANCELLATION_GRACE_S",
     "PidNamespaceUnavailable",
     "PidNamespaceWrapper",
+    "StepEnvChannel",
+    "encode_step_env",
     "pid_namespace_console_line",
     "pid_namespace_journal_fields",
     "pid_namespace_state",
@@ -108,11 +129,18 @@ class PidNamespaceWrapper:
     """
 
     unshare: str
+    bash: str
     python: str
     init_path: str
 
-    def argv(self, base_cmd: str) -> list[str]:
-        """The exact wrapper argv running ``base_cmd`` under ``bash -c``."""
+    def argv(self, base_cmd: str, env_fd: int) -> list[str]:
+        """The exact wrapper argv running ``base_cmd`` under the resolved bash.
+
+        ``env_fd`` is the inherited pipe PID 1 reads the step environment
+        from (see :class:`StepEnvChannel`); both shells are the same
+        absolute, preflight-resolved ``bash``, so a step ``PATH`` shim
+        named ``bash`` runs on neither side of the boundary.
+        """
         return [
             self.unshare,
             "--user",
@@ -125,50 +153,114 @@ class PidNamespaceWrapper:
             "slave",
             "--",
             self.python,
-            # Isolated: PID 1 must not depend on the step's Python
-            # environment, which preflight (ambient only) never saw. A
-            # step PYTHONHOME would break the interpreter outright and a
-            # PYTHONPATH could customize it; -I ignores both here while
-            # leaving them in the environment the step itself inherits.
+            # Isolated, on top of the empty outer environment: PID 1 must
+            # not depend on a site or user customization either. The
+            # step's PYTHON* values reach only the step, over the pipe.
             "-I",
             self.init_path,
             "--cancellation-grace-seconds",
             f"{CANCELLATION_GRACE_S:g}",
+            "--env-fd",
+            str(env_fd),
+            # The one name the trusted cgroup prefix exports after the
+            # outer shell starts empty; PID 1 carries it over the piped
+            # step environment. A future prefix export must be named here.
+            "--prefix-env",
+            BUILD_JOBS_ENV,
             "--",
-            "bash",
+            self.bash,
             "-c",
             base_cmd,
         ]
 
-    def wrap(self, base_cmd: str, *, bash_env: str | None = None) -> str:
+    def wrap(self, base_cmd: str, env_fd: int) -> str:
         """``base_cmd`` as a shell command that ``exec``\\ s the wrapper.
 
         ``exec`` keeps the spawned pid the wrapper (unshare parent) host
         pid. Every argv element is shell-quoted, the command included, so
-        no step text becomes wrapper syntax.
-
-        ``bash_env`` is the ``BASH_ENV`` the caller held out of the outer
-        bash's environment, reintroduced quoted immediately before the
-        ``exec`` so only the inner bash sources it. Both shells are
-        non-interactive ``bash -c``, and ``BASH_ENV`` is the one file such
-        a bash sources at startup: ``ENV`` needs an interactive POSIX
-        shell, ``ZDOTDIR`` is zsh's, and POSIX mode suppresses
-        ``BASH_ENV`` itself. Quoting keeps a value holding expansions
-        literal until the inner bash expands it, as bash would anyway.
+        no step text becomes wrapper syntax, and no environment value is
+        in the text at all: it travels over ``env_fd``.
         """
-        command = "exec " + " ".join(shlex.quote(part) for part in self.argv(base_cmd))
-        if bash_env is None:
-            return command
-        return f"export BASH_ENV={shlex.quote(bash_env)}\n{command}"
+        return "exec " + " ".join(
+            shlex.quote(part) for part in self.argv(base_cmd, env_fd)
+        )
 
 
-def _unshare_on_path() -> str | None:
-    """``unshare`` from ``PATH``, the platform default only when it is unset.
+def encode_step_env(env: Mapping[str, str]) -> bytes:
+    """One step environment as NUL-separated ``key=value`` bytes.
+
+    A trailing empty entry marks a complete stream, so PID 1 can refuse a
+    truncated one instead of running with half an environment. Names an
+    ``exec`` could never carry (empty, ``=``, NUL) refuse here, before any
+    process spawns, as ``Popen`` itself would have refused them.
+    """
+    entries = []
+    for key, value in env.items():
+        raw_key, raw_value = os.fsencode(key), os.fsencode(value)
+        if not raw_key or b"=" in raw_key or b"\0" in raw_key or b"\0" in raw_value:
+            raise ValueError(f"illegal environment variable name or value: {key!r}")
+        entries.append(raw_key + b"=" + raw_value)
+    return b"\0".join(entries) + b"\0\0" if entries else b"\0"
+
+
+class StepEnvChannel:
+    """The inherited pipe one step's environment crosses the boundary on.
+
+    Created when the command is wrapped (the argv names its read fd),
+    delivered after the spawn from a writer thread, because an environment
+    can exceed the pipe buffer while PID 1 is still starting. Both ends are
+    close-on-exec in this process; ``pass_fds`` inherits only the read end,
+    and PID 1 closes it before spawning the step.
+    """
+
+    def __init__(self) -> None:
+        read_fd, self._write_fd = os.pipe()
+        if read_fd <= 2:  # a closed standard stream must not be reused
+            moved = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            os.close(read_fd)
+            read_fd = moved
+        self.read_fd: int | None = read_fd
+
+    def deliver(self, payload: bytes) -> None:
+        """Close the parent's read end and write ``payload`` off-thread."""
+        if self.read_fd is not None:
+            os.close(self.read_fd)
+            self.read_fd = None
+        write_fd, self._write_fd = self._write_fd, -1
+
+        def write_all() -> None:
+            try:
+                view = memoryview(payload)
+                while view:
+                    view = view[os.write(write_fd, view) :]
+            except BrokenPipeError:
+                pass  # the wrapper died first; its own failure is reported
+            except OSError as error:
+                print(f"dagrun: step environment pipe failed: {error}", file=sys.stderr)
+            finally:
+                os.close(write_fd)
+
+        threading.Thread(target=write_all, daemon=True).start()
+
+    def close(self) -> None:
+        """Drop both ends (a spawn that never happened)."""
+        if self.read_fd is not None:
+            os.close(self.read_fd)
+            self.read_fd = None
+        if self._write_fd >= 0:
+            os.close(self._write_fd)
+            self._write_fd = -1
+
+
+def _on_path(name: str) -> str | None:
+    """``name`` from ``PATH``, the platform default only when it is unset.
 
     The same default ``shutil.which`` would use (``confstr(CS_PATH)``,
-    then ``os.defpath``), but empty entries are skipped rather than read
-    as the current directory: the wrapper binary must never be whatever
-    a checkout happens to hold. A ``PATH`` set empty finds nothing.
+    then ``os.defpath``), but only absolute entries are searched: an empty
+    entry is the current directory and a relative one (``.``, ``bin``)
+    resolves against it, and a wrapper binary must never be whatever a
+    checkout happens to hold. ``shutil.which`` itself requires ``X_OK``.
+    A ``PATH`` set empty finds nothing.
     """
     raw = os.environ.get("PATH")
     if raw is None:
@@ -176,10 +268,14 @@ def _unshare_on_path() -> str | None:
             raw = os.confstr("CS_PATH") or os.defpath
         except (AttributeError, OSError, ValueError):
             raw = os.defpath
-    entries = [entry for entry in raw.split(os.pathsep) if entry]
+    entries = [e for e in raw.split(os.pathsep) if os.path.isabs(e)]
     if not entries:
         return None
-    return shutil.which("unshare", path=os.pathsep.join(entries))
+    return shutil.which(name, path=os.pathsep.join(entries))
+
+
+def _unshare_on_path() -> str | None:
+    return _on_path("unshare")
 
 
 def _resolved_wrapper(unshare: str | None) -> PidNamespaceWrapper:
@@ -188,11 +284,15 @@ def _resolved_wrapper(unshare: str | None) -> PidNamespaceWrapper:
         if found is None:
             raise PidNamespaceUnavailable("unshare was not found on PATH")
         unshare = found
+    bash = _on_path("bash")
+    if bash is None:
+        raise PidNamespaceUnavailable("bash was not found on PATH")
     python = os.path.realpath(sys.executable) if sys.executable else ""
     if not python:
         raise PidNamespaceUnavailable("unshare probe could not start: no python interpreter")
     return PidNamespaceWrapper(
         unshare=os.path.abspath(unshare),
+        bash=os.path.abspath(bash),
         python=python,
         init_path=str(Path(__file__).resolve().with_name("pid_namespace_init.py")),
     )
@@ -217,31 +317,43 @@ def preflight_pid_namespaces(
             f"the pid_namespace capability is not enforced on the {lane.value} lane"
         )
     wrapper = _resolved_wrapper(unshare)
+    # Controlled identically in both editions: empty outer and piped
+    # environments (ambient BASH_ENV can neither fail nor spoof the probe;
+    # the payload needs only bash builtins), null stdin, exact token line.
+    channel = StepEnvChannel()
+    assert channel.read_fd is not None
     try:
-        probe = subprocess.run(
-            wrapper.argv(_PROBE_PAYLOAD),
-            capture_output=True,
+        proc = subprocess.Popen(
+            wrapper.argv(_PROBE_PAYLOAD, channel.read_fd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
-            check=False,
+            env={},
+            pass_fds=(channel.read_fd,),
         )
+        channel.deliver(encode_step_env({}))
+        stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
         raise PidNamespaceUnavailable(
             f"unshare probe timed out after {timeout_s:g}s "
             "(no result; availability unknown)"
         ) from None
     except OSError as error:
+        channel.close()
         raise PidNamespaceUnavailable(f"unshare probe could not start: {error}") from None
-    if probe.returncode != 0:
+    if proc.returncode != 0:
         raise PidNamespaceUnavailable(
-            f"unshare probe exited {probe.returncode}: "
-            f"{probe.stderr.strip() or '<no stderr>'}"
+            f"unshare probe exited {proc.returncode}: "
+            f"{stderr.strip() or '<no stderr>'}"
         )
-    if _PROBE_TOKEN not in probe.stdout:
+    if _PROBE_TOKEN not in stdout.splitlines():
         raise PidNamespaceUnavailable(
             "unshare probe did not prove namespace PID 1 with its own /proc "
-            f"(stdout: {probe.stdout.strip() or '<empty>'}; "
-            f"stderr: {probe.stderr.strip() or '<empty>'})"
+            f"(stdout: {stdout.strip() or '<empty>'}; "
+            f"stderr: {stderr.strip() or '<empty>'})"
         )
     return wrapper
 

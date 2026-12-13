@@ -726,6 +726,14 @@ has `pid_namespaces` as `"true"` or `"false"`, and every `step_start` has
 `pid_namespace_opt_out_reason` on an opt-out. Without the flag there is no
 startup line and every step is `host-default`.
 
+Your environment runs only inside the step. The host-side wrapper shell and
+`unshare` start with an empty environment and absolute, preflight-resolved
+binaries, and the step's environment is handed to the namespace init over a
+pipe, so a step `PATH` shim, `BASH_ENV`, shell tracing, an exported shell
+function, or a loader variable such as `LD_PRELOAD` cannot execute on or
+redirect the host mechanism; inside the step they behave as usual, and no
+environment value appears in the wrapper command or the journal.
+
 **PID 1 is dagrun's init, not your command.** Your command runs as its child,
 so it keeps ordinary signal behaviour instead of PID 1's special rules. The
 init reaps descendants whose parents exit first, so orphaned grandchildren

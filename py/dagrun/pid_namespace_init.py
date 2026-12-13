@@ -20,6 +20,14 @@ the shutdown, that grace governs even if the primary then exits; if primary
 exit started it, the one-second grace governs. The command's exit code is
 preserved; a signal death is 128 + signal, as with a shell; cancellation
 cannot turn into success if the command catches it.
+
+The step environment arrives over ``--env-fd`` (NUL-separated
+``key=value`` bytes, a trailing empty entry marking a complete stream),
+never in this process's own environment, which starts empty apart from
+shell bookkeeping and the trusted cgroup prefix's exports. It is installed
+only for the primary child, with the one ``--prefix-env`` name the prefix
+exported carried over it; a truncated stream refuses rather than running
+with half an environment.
 """
 
 from __future__ import annotations
@@ -38,7 +46,7 @@ REAP_BATCH_SIZE = 128
 CANCELLATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _USAGE = (
     "usage: pid_namespace_init.py --cancellation-grace-seconds SECONDS "
-    "-- COMMAND [ARG ...]"
+    "--env-fd FD --prefix-env NAME -- COMMAND [ARG ...]"
 )
 
 
@@ -82,22 +90,54 @@ def _exit_code(status: int | None, cancellation: int | None) -> int:
     return code
 
 
-def _parse(argv: list[str]) -> tuple[float, list[str]] | None:
-    """The required grace and command, or ``None`` for any usage error.
+def _parse(argv: list[str]) -> tuple[float, int, bytes, list[str]] | None:
+    """The grace, env fd, prefix name, and command, or ``None`` on usage error.
 
     The grace has no default here: it is derived from the outer teardown
     grace by the caller, and a copied default would be a second place for
     that relationship to drift.
     """
-    if len(argv) < 4 or argv[0] != "--cancellation-grace-seconds" or argv[2] != "--":
+    if (
+        len(argv) < 8
+        or argv[0] != "--cancellation-grace-seconds"
+        or argv[2] != "--env-fd"
+        or argv[4] != "--prefix-env"
+        or argv[6] != "--"
+    ):
         return None
     try:
-        grace = float(argv[1])
+        grace, env_fd = float(argv[1]), int(argv[3])
     except ValueError:
         return None
-    if not math.isfinite(grace) or grace < 0:
+    if not math.isfinite(grace) or grace < 0 or env_fd <= 2 or not argv[5]:
         return None
-    return grace, argv[3:]
+    return grace, env_fd, os.fsencode(argv[5]), argv[7:]
+
+
+def _read_step_env(env_fd: int, prefix_name: bytes) -> dict[bytes, bytes] | None:
+    """The piped step environment, or ``None`` for a truncated/malformed one."""
+    chunks = []
+    try:
+        while chunk := os.read(env_fd, 65536):
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(env_fd)
+    entries = b"".join(chunks).split(b"\0")
+    # A complete stream ends with the empty terminator entry (and the split
+    # of its final NUL): exactly two trailing empties, no empty elsewhere.
+    if len(entries) < 2 or entries[-2:] != [b"", b""]:
+        return None
+    env: dict[bytes, bytes] = {}
+    for entry in entries[:-2]:
+        key, separator, value = entry.partition(b"=")
+        if not key or not separator:
+            return None
+        env[key] = value
+    if prefix_name in os.environb:
+        env[prefix_name] = os.environb[prefix_name]
+    return env
 
 
 def run_init(argv: list[str]) -> int:
@@ -110,7 +150,7 @@ def run_init(argv: list[str]) -> int:
     if parsed is None:
         print(_USAGE, file=sys.stderr)
         return 2
-    cancellation_grace, command = parsed
+    cancellation_grace, env_fd, prefix_name, command = parsed
     pending: list[int] = []
 
     def record_signal(signum: int, _frame: FrameType | None) -> None:
@@ -119,6 +159,12 @@ def run_init(argv: list[str]) -> int:
 
     for signum in CANCELLATION_SIGNALS:
         signal.signal(signum, record_signal)
+    # Handlers first: a cancellation during the pipe read is recorded,
+    # never dropped by PID 1's unhandled-signal rule.
+    step_env = _read_step_env(env_fd, prefix_name)
+    if step_env is None:
+        print("pid_namespace_init: step environment pipe was incomplete", file=sys.stderr)
+        return 1
     # Neither a fork-to-exec handler window nor PEP 475's restarted blocking
     # wait may discard cancellation. The loop below uses nonblocking waits.
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
@@ -133,7 +179,7 @@ def run_init(argv: list[str]) -> int:
             signal.signal(signum, signal.SIG_DFL)
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         try:
-            os.execvp(command[0], command)
+            os.execve(command[0], command, step_env)
         except OSError as error:
             print(
                 f"pid_namespace_init: cannot execute {command[0]}: {error}",

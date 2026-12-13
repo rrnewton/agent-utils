@@ -12,12 +12,29 @@
 //! filesystem remain shared. Availability is proven once per run before any
 //! step starts, and an unavailable namespace refuses the run rather than
 //! degrading it to host processes.
+//!
+//! No ambient or step environment reaches a host-side process. The outer
+//! shell (an absolute path resolved in preflight, running only the trusted
+//! cgroup prefix's builtins and the `exec`) and `unshare` start with an
+//! *empty* environment, so no variable class needs enumerating: `PATH`
+//! shims, `BASH_ENV`/`ENV`, `SHELLOPTS`+`PS4`, exported `BASH_FUNC_*`
+//! functions, loader variables (`LD_*`/`DYLD_*`), `IFS` and friends, and
+//! `PYTHON*` are all absent by construction, not by a denylist that a new
+//! name could slip past. The step's whole environment travels instead over
+//! an inherited pipe -- never argv, so it cannot land in the journal or
+//! `/proc` cmdlines -- and PID 1 installs it only for the primary child,
+//! inside the namespace. The one name carried back from the outer shell is
+//! the cgroup prefix's own build-jobs export, named explicitly in the
+//! wrapper argv. The preflight probe is controlled the same way in both
+//! editions: empty outer and piped environments, null stdin, and the token
+//! accepted only as an exact output line.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::io::FromRawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -46,6 +63,7 @@ const REAP_BATCH_SIZE: usize = 128;
 #[derive(Clone, Debug)]
 pub(crate) struct PidNamespaceWrapper {
     unshare: PathBuf,
+    pub(crate) bash: PathBuf,
     executable: PathBuf,
 }
 
@@ -55,7 +73,10 @@ impl PidNamespaceWrapper {
     /// The cancellation grace is derived from the scheduler's outer SIGTERM
     /// grace plus a two-second cushion, so the outer teardown always gets its
     /// full diagnostic window before the init escalates to SIGKILL itself.
-    fn argv(&self, base_cmd: &str) -> Vec<String> {
+    /// `env_fd` is the inherited pipe PID 1 reads the step environment
+    /// from; both shells are the same absolute, preflight-resolved bash,
+    /// so a step `PATH` shim named `bash` runs on neither side.
+    fn argv(&self, base_cmd: &str, env_fd: i32) -> Vec<String> {
         let grace = crate::scheduler::REAP_TERM_GRACE.as_secs() + 2;
         vec![
             self.unshare.display().to_string(),
@@ -72,8 +93,15 @@ impl PidNamespaceWrapper {
             PID_NAMESPACE_INIT_COMMAND.to_string(),
             "--cancellation-grace-seconds".to_string(),
             grace.to_string(),
+            "--env-fd".to_string(),
+            env_fd.to_string(),
+            // The one name the trusted cgroup prefix exports after the
+            // outer shell starts empty; PID 1 carries it over the piped
+            // step environment. A future prefix export must be named here.
+            "--prefix-env".to_string(),
+            crate::sizing::BUILD_JOBS_ENV.to_string(),
             "--".to_string(),
-            "bash".to_string(),
+            self.bash.display().to_string(),
             "-c".to_string(),
             base_cmd.to_string(),
         ]
@@ -83,22 +111,147 @@ impl PidNamespaceWrapper {
     ///
     /// `exec` replaces the step's bash leader, so the PID the runner reports
     /// is the wrapper (unshare parent) host PID: the process-group leader and
-    /// tree root, not a namespace PID.
-    ///
-    /// `bash_env` is the `BASH_ENV` the caller held out of the outer bash's
-    /// environment, reintroduced quoted immediately before the `exec` so
-    /// only the inner bash sources it. Both shells are non-interactive
-    /// `bash -c`, and `BASH_ENV` is the one file such a bash sources at
-    /// startup: `ENV` needs an interactive POSIX shell, `ZDOTDIR` is zsh's,
-    /// and POSIX mode suppresses `BASH_ENV` itself. Quoting keeps a value
-    /// holding expansions literal until the inner bash expands it, as bash
-    /// would anyway.
-    pub(crate) fn wrap(&self, base_cmd: &str, bash_env: Option<&str>) -> String {
-        let quoted: Vec<String> = self.argv(base_cmd).iter().map(|a| shell_quote(a)).collect();
-        let command = format!("exec {}", quoted.join(" "));
-        match bash_env {
-            Some(value) => format!("export BASH_ENV={}\n{command}", shell_quote(value)),
-            None => command,
+    /// tree root, not a namespace PID. No environment value is in the text:
+    /// it travels over `env_fd`.
+    pub(crate) fn wrap(&self, base_cmd: &str, env_fd: i32) -> String {
+        let quoted: Vec<String> = self
+            .argv(base_cmd, env_fd)
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect();
+        format!("exec {}", quoted.join(" "))
+    }
+}
+
+/// One step environment as NUL-separated `key=value` bytes.
+///
+/// A trailing empty entry marks a complete stream, so PID 1 can refuse a
+/// truncated one instead of running with half an environment. Names an
+/// `exec` could never carry (empty, `=`, NUL) refuse here, before any
+/// process spawns.
+pub(crate) fn encode_step_env(env: &[(OsString, OsString)]) -> std::io::Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    for (key, value) in env {
+        let (key, value) = (key.as_os_str().as_bytes(), value.as_os_str().as_bytes());
+        if key.is_empty() || key.contains(&b'=') || key.contains(&0) || value.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "illegal environment variable name or value",
+            ));
+        }
+        payload.extend(key);
+        payload.push(b'=');
+        payload.extend(value);
+        payload.push(0);
+    }
+    payload.push(0);
+    Ok(payload)
+}
+
+/// The environment `cmd` would spawn with: ambient, with its modifications.
+pub(crate) fn command_env(cmd: &Command) -> Vec<(OsString, OsString)> {
+    let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => env.insert(key.to_os_string(), value.to_os_string()),
+            None => env.remove(key),
+        };
+    }
+    env.into_iter().collect()
+}
+
+/// The inherited pipe one step's environment crosses the boundary on.
+///
+/// Created when the command is wrapped (the argv names its read fd),
+/// delivered after the spawn from a writer thread, because an environment
+/// can exceed the pipe buffer while PID 1 is still starting. Both ends are
+/// close-on-exec in this process; only the read end is inherited, and PID 1
+/// closes it before spawning the step.
+pub(crate) struct StepEnvChannel {
+    read_fd: Option<i32>,
+    write_fd: Option<i32>,
+}
+
+impl StepEnvChannel {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a live two-element array for pipe2 to fill.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut read_fd = fds[0];
+        if read_fd <= 2 {
+            // A closed standard stream must not be reused.
+            // SAFETY: `read_fd` is the live pipe end just created, and
+            // F_DUPFD_CLOEXEC with a floor of 3 is documented.
+            let moved = unsafe { libc::fcntl(read_fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if moved < 0 {
+                let error = std::io::Error::last_os_error();
+                // SAFETY: both are the live pipe ends just created.
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(error);
+            }
+            // SAFETY: the original end, now duplicated above 2.
+            unsafe { libc::close(read_fd) };
+            read_fd = moved;
+        }
+        Ok(Self {
+            read_fd: Some(read_fd),
+            write_fd: Some(fds[1]),
+        })
+    }
+
+    pub(crate) fn read_fd(&self) -> i32 {
+        self.read_fd.expect("env channel read end taken")
+    }
+
+    /// Inherit only the read end into `cmd`'s child.
+    pub(crate) fn inherit(&self, cmd: &mut Command) {
+        let read_fd = self.read_fd();
+        // SAFETY: the child-only closure calls async-signal-safe fcntl on
+        // the inherited read end before exec and captures only its number.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(read_fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(read_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// Close the parent's read end and write `payload` off-thread.
+    pub(crate) fn deliver(mut self, payload: Vec<u8>) {
+        if let Some(fd) = self.read_fd.take() {
+            // SAFETY: this channel owns the fd and takes it exactly once.
+            unsafe { libc::close(fd) };
+        }
+        let write_fd = self.write_fd.take().expect("env channel write end taken");
+        thread::spawn(move || {
+            // SAFETY: ownership of the write end moves into the File.
+            let mut pipe = unsafe { std::fs::File::from_raw_fd(write_fd) };
+            match pipe.write_all(&payload) {
+                Ok(()) => {}
+                // The wrapper died first; its own failure is reported.
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(error) => eprintln!("dagrun: step environment pipe failed: {error}"),
+            }
+        });
+    }
+}
+
+impl Drop for StepEnvChannel {
+    fn drop(&mut self) {
+        for fd in [self.read_fd.take(), self.write_fd.take()]
+            .into_iter()
+            .flatten()
+        {
+            // SAFETY: this channel owns each fd and takes it exactly once.
+            unsafe { libc::close(fd) };
         }
     }
 }
@@ -173,22 +326,31 @@ fn unshare_search_path(path_var: Option<OsString>) -> OsString {
     path_var.unwrap_or_else(platform_default_path)
 }
 
-fn find_unshare(path_var: &OsStr) -> Option<PathBuf> {
+fn find_on_path(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_var) {
-        // An empty entry is skipped, never read as the current directory:
-        // the wrapper binary must not be whatever a checkout holds.
-        if dir.as_os_str().is_empty() {
+        // Only absolute entries are searched: an empty entry is the current
+        // directory and a relative one (`.`, `bin`) resolves against it,
+        // and a wrapper binary must not be whatever a checkout holds.
+        if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join("unshare");
-        let executable = std::fs::metadata(&candidate)
-            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false);
+        let candidate = dir.join(name);
+        let Ok(path) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // X_OK for this process, not any execute bit.
+        // SAFETY: `path` is a live NUL-terminated string.
+        let executable =
+            candidate.is_file() && unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0;
         if executable {
-            return Some(absolute(candidate));
+            return Some(candidate);
         }
     }
     None
+}
+
+fn find_unshare(path_var: &OsStr) -> Option<PathBuf> {
+    find_on_path("unshare", path_var)
 }
 
 fn resolve_unshare(unshare_override: Option<&Path>) -> Result<PathBuf, String> {
@@ -228,18 +390,30 @@ fn preflight_with_timeout(
 ) -> Result<PidNamespaceWrapper, String> {
     let wrapper = PidNamespaceWrapper {
         unshare: resolve_unshare(unshare_override)?,
+        bash: find_on_path("bash", &unshare_search_path(std::env::var_os("PATH")))
+            .ok_or_else(|| "bash was not found on PATH".to_string())?,
         executable: std::env::current_exe()
             .map(absolute)
             .map_err(|error| format!("current executable could not be resolved: {error}"))?,
     };
-    let argv = wrapper.argv(PROBE_PAYLOAD);
-    let mut child = Command::new(&argv[0])
+    // Controlled identically in both editions: empty outer and piped
+    // environments (ambient BASH_ENV can neither fail nor spoof the probe;
+    // the payload needs only bash builtins), null stdin, exact token line.
+    let channel =
+        StepEnvChannel::new().map_err(|error| format!("unshare probe could not start: {error}"))?;
+    let argv = wrapper.argv(PROBE_PAYLOAD, channel.read_fd());
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    channel.inherit(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|error| format!("unshare probe could not start: {error}"))?;
+    channel.deliver(encode_step_env(&[]).expect("empty env encodes"));
     let stdout = child.stdout.take().map(spawn_reader);
     let stderr = child.stderr.take().map(spawn_reader);
     let started = Instant::now();
@@ -279,7 +453,7 @@ fn preflight_with_timeout(
         };
         return Err(format!("unshare probe exited {rc}: {detail}"));
     }
-    if !stdout.lines().any(|line| line.trim() == PROBE_TOKEN) {
+    if !stdout.lines().any(|line| line == PROBE_TOKEN) {
         let shown = |text: &str| {
             let text = text.trim();
             if text.is_empty() {
@@ -370,6 +544,42 @@ fn take_pending(pending: &Arc<Mutex<Vec<i32>>>) -> Vec<i32> {
     std::mem::take(&mut *pending)
 }
 
+/// The piped step environment, or `None` for a truncated/malformed one.
+///
+/// This process starts empty apart from shell bookkeeping and the trusted
+/// cgroup prefix's exports; the one `--prefix-env` name is carried over
+/// the piped environment, which is installed only for the primary child.
+fn read_step_env(env_fd: i32, prefix_name: &str) -> Option<Vec<(OsString, OsString)>> {
+    // SAFETY: ownership of the inherited read end moves into the File,
+    // which closes it before the primary spawns.
+    let mut pipe = unsafe { std::fs::File::from_raw_fd(env_fd) };
+    let mut raw = Vec::new();
+    pipe.read_to_end(&mut raw).ok()?;
+    let mut entries: Vec<&[u8]> = raw.split(|byte| *byte == 0).collect();
+    // A complete stream ends with the empty terminator entry (and the split
+    // of its final NUL): exactly two trailing empties, no empty elsewhere.
+    if entries.len() < 2 || entries[entries.len() - 2..] != [b"".as_slice(), b"".as_slice()] {
+        return None;
+    }
+    entries.truncate(entries.len() - 2);
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    for entry in entries {
+        let equals = entry.iter().position(|byte| *byte == b'=')?;
+        if equals == 0 {
+            return None;
+        }
+        env.push((
+            OsString::from_vec(entry[..equals].to_vec()),
+            OsString::from_vec(entry[equals + 1..].to_vec()),
+        ));
+    }
+    if let Some(value) = std::env::var_os(prefix_name) {
+        env.retain(|(key, _)| key != prefix_name);
+        env.push((OsString::from(prefix_name), value));
+    }
+    Some(env)
+}
+
 /// Execute the private PID 1 mode: reap adoptees around one primary command.
 ///
 /// Handlers are installed before the primary spawns. `Command` spawn is used
@@ -386,11 +596,17 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
     }
     let usage = || {
         eprintln!(
-            "usage: pid_namespace_init --cancellation-grace-seconds SECONDS -- COMMAND [ARG ...]"
+            "usage: pid_namespace_init --cancellation-grace-seconds SECONDS --env-fd FD --prefix-env NAME -- COMMAND [ARG ...]"
         );
         2
     };
-    if args.len() < 4 || args[0] != "--cancellation-grace-seconds" || args[2] != "--" {
+    if args.len() < 8
+        || args[0] != "--cancellation-grace-seconds"
+        || args[2] != "--env-fd"
+        || args[4] != "--prefix-env"
+        || args[5].is_empty()
+        || args[6] != "--"
+    {
         return usage();
     }
     let Ok(seconds) = args[1].parse::<f64>() else {
@@ -402,7 +618,13 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
     let Ok(cancellation_grace) = Duration::try_from_secs_f64(seconds) else {
         return usage();
     };
-    let command = &args[3..];
+    let Ok(env_fd) = args[3].parse::<i32>() else {
+        return usage();
+    };
+    if env_fd <= 2 {
+        return usage();
+    }
+    let command = &args[7..];
     let mut signals =
         match signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]) {
             Ok(signals) => signals,
@@ -423,7 +645,18 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
             }
         }
     });
-    let child = match Command::new(&command[0]).args(&command[1..]).spawn() {
+    // Handlers first: a cancellation during the pipe read is recorded,
+    // never dropped by PID 1's unhandled-signal rule.
+    let Some(step_env) = read_step_env(env_fd, &args[5]) else {
+        eprintln!("pid_namespace_init: step environment pipe was incomplete");
+        return 1;
+    };
+    let child = match Command::new(&command[0])
+        .args(&command[1..])
+        .env_clear()
+        .envs(step_env)
+        .spawn()
+    {
         Ok(child) => child,
         Err(error) => {
             eprintln!("pid_namespace_init: cannot execute {}: {error}", command[0]);
@@ -499,10 +732,12 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn wrapper() -> PidNamespaceWrapper {
         PidNamespaceWrapper {
             unshare: PathBuf::from("/usr/bin/unshare"),
+            bash: PathBuf::from("/bin/bash"),
             executable: PathBuf::from("/opt/dag run/dagrun"),
         }
     }
@@ -510,7 +745,7 @@ mod tests {
     #[test]
     fn wrapper_argv_and_quoting_are_exact() {
         assert_eq!(
-            wrapper().argv("echo hi"),
+            wrapper().argv("echo hi", 7),
             vec![
                 "/usr/bin/unshare",
                 "--user",
@@ -526,13 +761,17 @@ mod tests {
                 "__pid-namespace-init",
                 "--cancellation-grace-seconds",
                 "7",
+                "--env-fd",
+                "7",
+                "--prefix-env",
+                "CARGO_BUILD_JOBS",
                 "--",
-                "bash",
+                "/bin/bash",
                 "-c",
                 "echo hi",
             ]
         );
-        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", None);
+        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7);
         assert!(
             wrapped.starts_with("exec '/usr/bin/unshare' '--user' "),
             "{wrapped}"
@@ -544,19 +783,18 @@ mod tests {
             wrapped.ends_with("'echo '\"'\"'hi there'\"'\"'; x=$(y)'"),
             "{wrapped}"
         );
-        // A held-back BASH_ENV comes back quoted, immediately before the
-        // exec, never as shell syntax of its own.
-        let held = wrapper().wrap("true", Some("/tmp/a b/$(danger)'quoted"));
-        assert!(
-            held.starts_with(
-                "export BASH_ENV='/tmp/a b/$(danger)'\"'\"'quoted'\nexec '/usr/bin/unshare' "
-            ),
-            "{held}"
-        );
+        // No environment value is in the command text (or so the
+        // journal): the whole step environment crosses on the pipe.
+        assert_eq!(encode_step_env(&[]).unwrap(), b"\0");
         assert_eq!(
-            wrapper().wrap("true", Some("")).lines().next(),
-            Some("export BASH_ENV=''")
+            encode_step_env(&[
+                (OsString::from("A"), OsString::from("x y")),
+                (OsString::from("B"), OsString::new()),
+            ])
+            .unwrap(),
+            b"A=x y\0B=\0\0"
         );
+        assert!(encode_step_env(&[(OsString::from("A=B"), OsString::from("x"))]).is_err());
     }
 
     #[test]
@@ -574,7 +812,13 @@ mod tests {
         // Empty entries find nothing by themselves, whatever the current
         // directory holds, and do not shadow a real entry after them.
         assert_eq!(find_unshare(OsStr::new("::")), None);
+        // Relative entries resolve against the cwd, so they never search.
+        assert_eq!(find_unshare(OsStr::new(".:bin:./tools")), None);
         let (dir, script) = fake_unshare("path", "exit 0");
+        // An execute bit this process cannot use is not X_OK.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o010)).unwrap();
+        assert_eq!(find_unshare(dir.as_os_str()), None);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let search = OsString::from(format!("::{}:", dir.display()));
         assert_eq!(find_unshare(&search), Some(script));
         let _ = std::fs::remove_dir_all(&dir);
@@ -648,6 +892,17 @@ mod tests {
         );
         assert!(error.contains("stdout: hello"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+
+        // The token must be an exact line, never a substring.
+        for (name, body) in [
+            ("substring", "echo xDAGRUN_PID_NAMESPACE_OKx"),
+            ("padded", "echo ' DAGRUN_PID_NAMESPACE_OK '"),
+        ] {
+            let (dir, script) = fake_unshare(name, body);
+            let error = preflight(Some(&script)).unwrap_err();
+            assert!(error.contains("did not prove"), "{error}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         let error = preflight(Some(Path::new("/definitely/missing/unshare"))).unwrap_err();
         assert!(
