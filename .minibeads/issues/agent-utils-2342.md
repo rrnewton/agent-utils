@@ -7,7 +7,7 @@ assignee: unassigned
 labels:
 - agentctl
 created_at: 2026-11-26T21:05:00-05:00
-updated_at: 2026-11-29T00:17:00-05:00
+updated_at: 2026-12-13T13:54:35.000000000+00:00
 ---
 
 # Description
@@ -38,3 +38,50 @@ Plain `agentctl doctor` is read-only, so it does not help. It writes only with i
 # Notes
 
 Workaround given to the consumer on 2026-11-26: close the seat's pane yourself and check that it is gone, then archive the record with `agentctl stop --retire-dead-native` with the record's token and checksum, then check `status`. That came from the help text and the code, not from a test on a seat in this state. The consumer's lead asked to be told the commit when this lands.
+
+## Progress: live seat
+
+[spacecraft-preview] Both editions now recognise the live seat in the shared
+target resolver only. The ordinary cwd match comes first, so a real directory
+literally named `x (deleted)` is still itself. Otherwise one exact
+` (deleted)` suffix is accepted only when `lstat` proves the suffixed path
+not found. An existing literal directory or dangling link, ENOTDIR and every
+other error fail closed, and the stripped path must still be the recorded
+directory under the edition's existing real-path helper. Agent, session and
+workspace checks and the `cwd is ...` refusal wording are unchanged. No note
+field was added, because status already replaces the record cwd with Herdr's
+verbatim live cwd: a deleted seat shows `<recorded> (deleted)` and no probe
+error.
+
+Coverage in each edition pins a removed directory, one recreated at the same
+path, another deleted path, an existing and a recorded literal suffixed
+directory, one stripped level for a double suffix, a dangling link, ENOTDIR,
+a trailing space, an empty stripped path, and agent, session and workspace
+mismatches. A fake live agent in each edition then shows the verbatim status
+cwd, reads, refuses the native recipient check before typing, and stops by
+closing its pane.
+
+The rule lives in the shared resolver, so its other callers recognise the
+same proved identity under their own remaining checks. In particular,
+adoption into a recreated directory can now pass the resolver, because
+adoption already requires that directory to exist, and shared transport is
+not forked from the native rule. The native recipient check and the separate
+cwd ownership proofs are unchanged: foreign unregister,
+dead-pane, launch-failed shell or custom-process, native promote and custom
+anchor proofs stay strict. This therefore does not claim every stop case.
+Records are canonicalised at start and adoption. A legacy Rust record below
+a symlinked prefix can still fail closed after deletion, because its missing
+leaf falls back to lexical normalisation; no prefix resolver was built.
+
+What remains is the last acceptance clause. A real cwd mismatch can still
+point at `doctor`, because stop recovery is a generic `RecoveryAction::Doctor`
+and a live pane cannot yet use the dead-native retirement command. Naming a
+supported way out needs trusted refusal-site advice for that case. The issue
+stays open for that clause only.
+
+Evidence, focused only: the two new Python cases failed first on the deleted
+cwd, then `test_herdr_agent.py` and `test_herdr_subagents.py` passed 288 and
+strict mypy was clean on the three touched Python files. The two Rust lib
+cases passed in release and rustfmt check was clean on the touched Rust
+files. Issue-parse, issue-numbers, client-names and editions checks were
+clean. Clippy and the broad gate were not run here.

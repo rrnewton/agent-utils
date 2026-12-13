@@ -2114,6 +2114,36 @@ fn resolve_target_bounded<A: AgentApi + ?Sized>(
     Ok(info)
 }
 
+/// Whether a live pane cwd is the recorded directory (#2342
+/// agentctl-deleted-cwd-pane-identity).
+///
+/// The ordinary match comes first, so a real directory literally named
+/// `x (deleted)` is still itself. Otherwise only the kernel's one exact
+/// ` (deleted)` suffix is accepted, and only when `lstat` proves the
+/// suffixed path not found: an existing literal directory or dangling
+/// link, and every other error, fail closed. The stripped path is then
+/// compared as an ordinary cwd is, so a removed directory and one
+/// recreated at the same path both match, while another path never does.
+/// This resolver-only rule does not widen the recipient check before
+/// typing or any ownership proof elsewhere.
+fn pane_cwd_matches(reported: &str, recorded: &Path) -> AgentResult<bool> {
+    if real_path(Path::new(reported))? == real_path(recorded)? {
+        return Ok(true);
+    }
+    let Some(stripped) = reported.strip_suffix(" (deleted)") else {
+        return Ok(false);
+    };
+    if stripped.is_empty() {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(reported) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(real_path(Path::new(stripped))? == real_path(recorded)?)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn validate_target_with_runtime<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
@@ -2151,13 +2181,11 @@ fn validate_target_with_runtime<A: AgentApi + ?Sized>(
         }
     }
     if let Some(expected) = target.expected_cwd.as_deref() {
-        let actual = real_path(Path::new(&info.cwd))?;
-        let expected = real_path(expected)?;
-        if actual != expected {
+        if !pane_cwd_matches(&info.cwd, expected)? {
             failures.push(format!(
                 "cwd is {:?}, expected {:?}",
                 info.cwd,
-                expected.display().to_string()
+                real_path(expected)?.display().to_string()
             ));
         }
     }
@@ -11270,6 +11298,103 @@ mod tests {
         wanted.session_value = Some("session-1".to_owned());
         let error = resolve_target(&fake, &wanted).unwrap_err();
         assert!(error.to_string().contains("found 0"), "{error}");
+    }
+
+    #[test]
+    fn deleted_pane_cwd_matches_only_its_recorded_directory() {
+        // #2342 agentctl-deleted-cwd-pane-identity: the kernel suffix is
+        // one exact, directional spelling, never a general comparison.
+        fn resolve(
+            fake: &FakeAgent,
+            reported: &str,
+            recorded: &Path,
+        ) -> AgentResult<AgentPaneInfo> {
+            fake.state
+                .lock()
+                .unwrap()
+                .infos
+                .get_mut("w1:p1")
+                .unwrap()
+                .cwd = reported.to_owned();
+            let mut wanted = target();
+            wanted.expected_cwd = Some(recorded.to_path_buf());
+            resolve_target(fake, &wanted)
+        }
+        fn refusal(fake: &FakeAgent, reported: &str, recorded: &Path) -> String {
+            resolve(fake, reported, recorded).unwrap_err().to_string()
+        }
+
+        let directory = TestDirectory::new("deleted-cwd");
+        let base = fs::canonicalize(directory.path()).unwrap();
+        let fake = FakeAgent::new(&["idle"]);
+        let work = base.join("work");
+        fs::create_dir(&work).unwrap();
+        fs::remove_dir(&work).unwrap();
+        let deleted = format!("{} (deleted)", work.display());
+        assert_eq!(resolve(&fake, &deleted, &work).unwrap().cwd, deleted);
+        // Recreating the directory does not move the live process into it.
+        fs::create_dir(&work).unwrap();
+        assert_eq!(resolve(&fake, &deleted, &work).unwrap().cwd, deleted);
+        assert!(refusal(
+            &fake,
+            &format!("{} (deleted)", base.join("other").display()),
+            &work
+        )
+        .contains("cwd is"));
+
+        let literal = PathBuf::from(&deleted);
+        fs::create_dir(&literal).unwrap();
+        assert!(refusal(&fake, &deleted, &work).contains("cwd is"));
+        assert_eq!(resolve(&fake, &deleted, &literal).unwrap().cwd, deleted);
+        let double = format!("{deleted} (deleted)");
+        assert!(refusal(&fake, &double, &work).contains("cwd is"));
+        fs::remove_dir(&literal).unwrap();
+        // One level is stripped, so a deleted literal directory still matches.
+        assert_eq!(resolve(&fake, &double, &literal).unwrap().cwd, double);
+        symlink(base.join("missing-target"), &literal).unwrap();
+        assert!(refusal(&fake, &deleted, &work).contains("cwd is"));
+        fs::remove_file(&literal).unwrap();
+
+        let plain = base.join("plain");
+        fs::write(&plain, "not a directory\n").unwrap();
+        let child = plain.join("child");
+        // Only not-found proves the suffixed path absent; ENOTDIR fails closed.
+        assert!(
+            refusal(&fake, &format!("{} (deleted)", child.display()), &child).contains("cwd is")
+        );
+        assert!(refusal(&fake, &format!("{deleted} "), &work).contains("cwd is"));
+        assert!(refusal(&fake, " (deleted)", Path::new(".")).contains("cwd is"));
+
+        fs::remove_dir(&work).unwrap();
+        fake.state
+            .lock()
+            .unwrap()
+            .infos
+            .get_mut("w1:p1")
+            .unwrap()
+            .cwd = deleted.clone();
+        let mut wanted = target();
+        wanted.expected_cwd = Some(work.clone());
+        wanted.expected_workspace = Some("other".to_owned());
+        assert!(resolve_target(&fake, &wanted)
+            .unwrap_err()
+            .to_string()
+            .contains("workspace is"));
+        fake.state
+            .lock()
+            .unwrap()
+            .infos
+            .get_mut("w1:p1")
+            .unwrap()
+            .agent = Some("claude".to_owned());
+        assert!(refusal(&fake, &deleted, &work).contains("agent is"));
+        {
+            let mut state = fake.state.lock().unwrap();
+            let info = state.infos.get_mut("w1:p1").unwrap();
+            info.agent = Some("codex".to_owned());
+            info.session_value = Some("other".to_owned());
+        }
+        assert!(refusal(&fake, &deleted, &work).contains("found 0"));
     }
 
     /// A runtime that keeps `FakeRuntime`'s clock and notes each prompt reported printed, with

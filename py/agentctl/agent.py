@@ -292,6 +292,36 @@ def _real(path: str) -> str:
     return os.path.realpath(os.path.abspath(path))
 
 
+def _pane_cwd_matches(reported: str, recorded: str) -> bool:
+    """Whether a live pane cwd is the recorded directory (#2342).
+
+    The ordinary match comes first, so a real directory literally named
+    ``x (deleted)`` is still itself. Otherwise only the kernel's one exact
+    `` (deleted)`` suffix is accepted, and only when ``lstat`` proves the
+    suffixed path not found: an existing literal directory or dangling
+    link, and every other error, fail closed. The stripped path is then
+    compared as an ordinary cwd is, so a removed directory and one
+    recreated at the same path both match, while another path never does.
+    This resolver-only rule does not widen the recipient check before
+    typing or any ownership proof elsewhere.
+    """
+    if _real(reported) == _real(recorded):
+        return True
+    suffix = " (deleted)"
+    if not reported.endswith(suffix):
+        return False
+    stripped = reported[:-len(suffix)]
+    if not stripped:
+        return False
+    try:
+        os.lstat(reported)
+    except FileNotFoundError:
+        return _real(stripped) == _real(recorded)
+    except OSError:
+        return False
+    return False
+
+
 def _validate(client: HerdrClient, info: AgentPaneInfo, target: Target) -> None:
     failures: list[str] = []
     if target.expected_agent is not None and info.agent != target.expected_agent:
@@ -304,7 +334,7 @@ def _validate(client: HerdrClient, info: AgentPaneInfo, target: Target) -> None:
         label = client.workspace_label(info.workspace_id)
         if label != target.expected_workspace:
             failures.append(f"workspace is {label!r}, expected {target.expected_workspace!r}")
-    if target.expected_cwd is not None and _real(info.cwd) != _real(target.expected_cwd):
+    if target.expected_cwd is not None and not _pane_cwd_matches(info.cwd, target.expected_cwd):
         failures.append(f"cwd is {info.cwd!r}, expected {_real(target.expected_cwd)!r}")
     if failures:
         raise AgentDeliveryError(f"refusing pane {info.pane_id}: " + "; ".join(failures))

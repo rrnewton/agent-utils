@@ -3128,3 +3128,46 @@ fn rename_journal_exists_error_masks_the_journal_token() {
     assert!(error.to_string().contains(&token_marker(token)), "{error}");
     assert!(!error.to_string().contains(token), "{error}");
 }
+
+#[test]
+fn live_agent_with_a_deleted_cwd_can_be_read_and_stopped() {
+    // #2342 agentctl-deleted-cwd-pane-identity: status keeps Herdr's
+    // verbatim cwd, read and native stop work, and typing stays refused.
+    let fixture = Fixture::new();
+    let work = fixture.root.join("work");
+    fs::create_dir(&work).unwrap();
+    *fixture.client.reported_cwd.lock().unwrap() = Some(work.display().to_string());
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &work,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                brief: None,
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let manager = fixture.manager();
+    let record = manager.load("worker").unwrap();
+    let deleted = format!("{} (deleted)", record.cwd);
+    fs::remove_dir(&work).unwrap();
+    *fixture.client.reported_cwd.lock().unwrap() = Some(deleted.clone());
+
+    let status = manager.status("worker").unwrap();
+    assert_eq!(status["cwd"].as_str(), Some(deleted.as_str()));
+    assert_eq!(status["probe_error"], Value::Null);
+    assert_eq!(manager.read("worker", 10).unwrap(), "visible output");
+    let error = manager
+        .workspace_client(&record)
+        .verify_recipient(record.pane_id.as_deref().unwrap(), true)
+        .unwrap_err();
+    assert!(error.to_string().contains("cwd is"), "{error}");
+    assert_eq!(manager.stop("worker").unwrap()["pane_closed"], true);
+    assert_eq!(
+        *fixture.client.closed.lock().unwrap(),
+        [record.pane_id.clone().unwrap()]
+    );
+}

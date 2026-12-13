@@ -24631,6 +24631,7 @@ pub(crate) mod tests {
                     restart_foreign_on_read: AtomicBool::new(false),
                     leave_idle_shell_on_read: AtomicBool::new(false),
                     wrong_foreign_cwd: AtomicBool::new(false),
+                    reported_cwd: Mutex::new(None),
                     move_name_follows: AtomicBool::new(true),
                     move_return_matches: AtomicBool::new(true),
                     move_fails_before_change: AtomicBool::new(false),
@@ -25205,6 +25206,8 @@ pub(crate) mod tests {
         restart_foreign_on_read: AtomicBool,
         leave_idle_shell_on_read: AtomicBool,
         wrong_foreign_cwd: AtomicBool,
+        /// The cwd every pane reports, when set; the fixture root otherwise.
+        reported_cwd: Mutex<Option<String>>,
         move_name_follows: AtomicBool,
         move_return_matches: AtomicBool,
         move_fails_before_change: AtomicBool,
@@ -25829,6 +25832,8 @@ pub(crate) mod tests {
                 workspace_id,
                 cwd: if self.wrong_foreign_cwd.load(Ordering::Relaxed) {
                     self.root.join("other").display().to_string()
+                } else if let Some(cwd) = self.reported_cwd.lock().unwrap().clone() {
+                    cwd
                 } else {
                     self.root.display().to_string()
                 },

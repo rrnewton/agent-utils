@@ -177,6 +177,63 @@ def target(**changes: str) -> Target:
     return Target(**values)
 
 
+def test_deleted_pane_cwd_matches_only_its_recorded_directory(tmp_path: Path) -> None:
+    # #2342 agentctl-deleted-cwd-pane-identity: the kernel suffix is one
+    # exact, directional spelling, never a general directory comparison.
+    base = tmp_path.resolve()
+    fake = FakeAgentHerdr()
+
+    def resolve(reported: str, recorded: Path | str) -> AgentPaneInfo:
+        fake.cwd = reported
+        return agent_api.resolve_target(
+            client(fake), target(expected_cwd=str(recorded)))
+
+    def refused(reported: str, recorded: Path | str) -> str:
+        with pytest.raises(AgentDeliveryError) as error:
+            resolve(reported, recorded)
+        return str(error.value)
+
+    work = base / "work"
+    work.mkdir()
+    work.rmdir()
+    deleted = f"{work} (deleted)"
+    assert resolve(deleted, work).cwd == deleted
+    # Recreating the directory does not move the live process into it.
+    work.mkdir()
+    assert resolve(deleted, work).cwd == deleted
+    assert "cwd is" in refused(f"{base / 'other'} (deleted)", work)
+
+    literal = Path(deleted)
+    literal.mkdir()
+    assert "cwd is" in refused(deleted, work)
+    assert resolve(deleted, literal).cwd == deleted
+    double = f"{deleted} (deleted)"
+    assert "cwd is" in refused(double, work)
+    literal.rmdir()
+    # One level is stripped, so a deleted literal directory still matches.
+    assert resolve(double, literal).cwd == double
+    literal.symlink_to(base / "missing-target")
+    assert "cwd is" in refused(deleted, work)
+    literal.unlink()
+
+    plain = base / "plain"
+    plain.write_text("not a directory\n")
+    # Only not-found proves the suffixed path absent; ENOTDIR fails closed.
+    assert "cwd is" in refused(f"{plain}/child (deleted)", f"{plain}/child")
+    assert "cwd is" in refused(f"{work} (deleted) ", work)
+    assert "cwd is" in refused(" (deleted)", ".")
+
+    work.rmdir()
+    fake.workspace = "other"
+    assert "workspace is" in refused(deleted, work)
+    fake.workspace = "acme"
+    fake.agent = "claude"
+    assert "agent is" in refused(deleted, work)
+    fake.agent = "codex"
+    fake.session = "other"
+    assert "found 0" in refused(deleted, work)
+
+
 @pytest.mark.parametrize("proof", ["receipt", "working", "none"])
 def test_drain_stamps_only_a_proved_submission(tmp_path: Path, proof: str) -> None:
     """#2615 chat-receipt-reaction-missing: the processed record carries the

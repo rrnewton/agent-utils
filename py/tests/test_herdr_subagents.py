@@ -2838,3 +2838,29 @@ def test_bind_profile_accepts_the_printed_marker(
     assert "was replaced" in message
     assert old_token not in message and "replacement-generation" not in message
     assert manager.get("second").profile is None
+
+
+def test_live_agent_with_a_deleted_cwd_can_be_read_and_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2342 agentctl-deleted-cwd-pane-identity: status keeps Herdr's
+    # verbatim cwd, read and native stop work, and typing stays refused.
+    manager, fake = setup(tmp_path, monkeypatch)
+    work = tmp_path / "work"
+    work.mkdir()
+    manager.start("worker", cwd=str(work), harness="codex")
+    record = manager.get("worker")
+    assert record.pane_id is not None
+    deleted = f"{record.cwd} (deleted)"
+    work.rmdir()
+    fake.infos[record.pane_id] = replace(fake.infos[record.pane_id], cwd=deleted)
+
+    status = manager.status("worker")
+    assert status["cwd"] == deleted
+    assert status["probe_error"] is None
+    assert manager.read("worker", lines=10) == "human and coordinator transcript\n"
+    with pytest.raises(HerdrUnavailable, match="cwd is"):
+        _WorkspaceClient(
+            cast(HerdrClient, fake), record).verify_recipient(record.pane_id)
+    assert manager.stop("worker")["pane_closed"] is True
+    assert fake.closed == [record.tab_id]
