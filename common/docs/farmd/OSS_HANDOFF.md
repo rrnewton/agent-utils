@@ -48,7 +48,17 @@ group; a 32 MiB disk image met ENOSPC at 24,117,248 bytes written;
 desktop freeze stopped a heartbeat while the lease renewed, and frozen
 cancel aborted. One host, one kernel, file probe: loginctl desktop
 behaviour, FUSE performance, and pasta egress (experimental, pinned) are
-unproven live.
+unproven live. Governed Podman `network: "none"` on that host (Podman
+5.8.5, crun 1.29.1): CLI and conmon in the split `runtime`, payload and
+storage beside them under a 384 MiB root (58,900,480 bytes resident
+idle), in-box `cpu.max`/`memory.max` 268,435,456/swap 0/`pids.max` 128
+exact, cgroup write `EROFS`, root cpuset `0-1` inherited at 1500
+millicores, payload OOM reported by the CLI as 137 with `oom_kill 1`,
+ENOSPC at 24,117,248 bytes in a 32 MiB ext4 `/work` (FUSE `allow_other`
+measured necessary for the bind), and a desktop freeze whose cancel
+proved the cgroup empty and the container gone. Shed burners in the
+shipped suite, reserve overflow, a cold store, and other Podman/crun
+versions remain unproven.
 
 Separately, and not governor evidence: two **ungoverned** container
 workers on one host built a public Ubuntu package (`ed` 1.20.1-1, chosen for
@@ -79,8 +89,8 @@ server-key rotation, SIGTERM drain, and config reload; image pull,
 distribution, and wired cache eviction (the GC policy module has no
 runtime adapter or worker pass); streamed or resumable blobs and warm
 clones (reference have/want only skips re-uploading a bundle the server
-already stores for that submitter); governed containers and a hard
-container disk quota, IO/GPU caps, vacate-after-freeze; metrics and an
+already stores for that submitter); governed Docker/egress/host-network containers and a hard
+ungoverned-container disk quota, IO/GPU caps, vacate-after-freeze; metrics and an
 audit log, a secrets channel, fair-share shares and quotas beyond class
 credits, flooding quotas beyond connection pools, and wired quorum, a
 checker, or attestation for results (the manifest decisions are not

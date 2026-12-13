@@ -2922,21 +2922,29 @@ fn exec_custody_refuses_a_cgroup_and_a_record_it_cannot_write() {
             .output()
             .unwrap()
     };
-    // One custody per attempt: governed custody stays the cgroup's.
-    let o = run(vec![
-        "__exec".into(),
-        "--network".into(),
-        "host".into(),
-        "--cgroup".into(),
-        "/sys/fs/cgroup/nope".into(),
-        "--custody".into(),
-        f.dir.join("host-group.json").display().to_string(),
-    ]);
-    assert!(!o.status.success(), "{o:?}");
-    assert!(
-        String::from_utf8_lossy(&o.stderr).contains("--custody with a job cgroup"),
-        "{o:?}"
-    );
+    // No host record beside a cgroup, host or governed-container
+    // runtime (whose second custody is the container record) alike.
+    for runtime in [vec![], vec!["--runtime".to_string()]] {
+        let mut args = vec![
+            "__exec".into(),
+            "--network".into(),
+            "host".into(),
+            "--cgroup".into(),
+            "/sys/fs/cgroup/nope".into(),
+        ];
+        args.extend(runtime);
+        args.extend([
+            "--custody".into(),
+            f.dir.join("host-group.json").display().to_string(),
+        ]);
+        let o = run(args);
+        assert!(!o.status.success(), "{o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("--custody with a job cgroup"),
+            "{o:?}"
+        );
+        assert!(!f.dir.join("host-group.json").exists(), "{o:?}");
+    }
     // A record that cannot be written means the payload never runs:
     // no unrecorded payload can exist.
     std::fs::write(f.dir.join("blocker"), "").unwrap();

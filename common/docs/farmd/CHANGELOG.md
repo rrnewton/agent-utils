@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+
+- Governed Podman `network: "none"` profiles: `--cgroups=split` inside
+  the job cgroup (runtime, payload, and storage under the declaration,
+  payload memory minus a 128 MiB runtime reserve, ext4-image `/work`,
+  read-only in-box cgroup), both-custody cancel and successor reaping by
+  recorded ID or name, and doctor split/reserve lines. Docker,
+  `oci-runner`, `egress`/`host`, a `CONTAINER_HOST` service, and a Podman
+  without split refuse by name. Gaps in USER_GUIDE.md.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

@@ -103,6 +103,11 @@ profile name per image per box (config never reloads), keep the previous
 digest for rollback, and budget disk for root plus attempt work; farmd
 owns no wired cache eviction. Unproven: whether `save`/`load` archives preserve
 the digest naming farmd requires, cached-digest advertisement, and
-cold-cost measurement. Governed workers are host-only until container
-cgroup nesting is proven by inspection, so a governed donor and a
-container worker are different configs today.
+cold-cost measurement. A governed donor may run host profiles and Podman
+`network: "none"` profiles in one config (`--cgroups=split` inside the
+job cgroup, payload memory the declaration minus 128 MiB); Docker,
+`oci-runner`, and `egress`/`host` containers refuse, `CONTAINER_HOST`
+must be unset, and `doctor` names split support and the reserve before
+a box is trusted with it. Split on other Podman/crun versions, a cold
+store's runtime peak, and fuse2fs build performance are per-box trials,
+not claims.

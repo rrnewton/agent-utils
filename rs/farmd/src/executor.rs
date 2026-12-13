@@ -8,9 +8,14 @@
 //! Containers get the profile's network mode (`none` by default), no runtime
 //! socket, a read-only root, a bounded tmpfs `/tmp`, and exactly two
 //! host bind mounts: the attempt work directory (writable) and the
-//! verified checkout (read-only). Container disk has no hard quota.
-//! Only the ID the runtime recorded for the attempt farmd
-//! spawned is ever stopped or removed — never a name search or a prune.
+//! verified checkout (read-only). Ungoverned container disk has no
+//! hard quota; a governed Podman job (`network="none"` only) runs
+//! with `--cgroups=split` inside its job cgroup, over the ext4-image
+//! `/work`. Only the ID the runtime recorded for the attempt farmd
+//! spawned is ever stopped or removed — or, governed only, the exact
+//! deterministic name recorded before spawn where no ID was written
+//! (a desktop-frozen trampoline never execs Podman); never a name
+//! search or a prune.
 //! Docker shares the CLI shape and is unproven live; a deterministic OCI
 //! runner whose limits are not enforced is discovered and refused.
 
@@ -88,6 +93,64 @@ pub fn digest_pinned(image: &str) -> bool {
 /// Pinned pasta egress (see `plan`): no forwarding, no host mapping.
 const EGRESS_PASTA: &str = "--network=pasta:--no-map-gw,--map-host-loopback,none,\
 --map-guest-addr,none,-t,none,-u,none,-T,none,-U,none";
+
+/// Declared memory a governed container keeps back for the runtime
+/// beside its payload (Podman CLI, conmon, crun, the storage daemon):
+/// `--memory` is the declaration minus this, so a payload OOM is the
+/// payload cgroup's, not the job root's. Measured idle footprint on
+/// the probe box was ~29 MB for the whole job root; 128 MiB is about
+/// 4x that, named so acceptance on a new box can check it rather than
+/// hope. A runtime that outgrows it OOMs the root instead.
+pub const CONTAINER_RUNTIME_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Smallest payload a governed container may declare past the reserve.
+pub const CONTAINER_MIN_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
+/// Root `pids.max` headroom over a governed profile's `--pids-limit`,
+/// for runtime and storage threads inside the same root.
+pub const CONTAINER_RUNTIME_PIDS: u64 = 64;
+
+/// A governed job's cgroup shape for [`plan`]: the leaf the runtime
+/// trampoline enters, and what mints the recorded container name.
+pub struct GovernedJob {
+    /// Payload leaf (`JobCgroup::leaf`); crun splits it into
+    /// `runtime` and `libpod-payload-<id>`.
+    pub leaf: PathBuf,
+    /// Fencing generation, part of the recorded name.
+    pub generation: u64,
+    /// The farmd binary carrying `__exec` (the worker's `current_exe`).
+    pub exe: PathBuf,
+}
+
+/// Why a governed container profile refuses, if so. The nesting
+/// proven by inspection is Podman `--cgroups=split` with
+/// `network="none"` and no Podman service: a service would create
+/// the container in its own cgroup, not the leaf the CLI entered,
+/// and pasta's placement under split is unprobed. Config load
+/// refuses the profile shapes; `plan` rechecks them so no
+/// construction path governs by accident.
+pub fn governed_container_error(kind: &str, network: &str, container_host: bool) -> Option<String> {
+    if kind != "podman" {
+        return Some(format!(
+            "governor-container-nesting-unproven: governed {kind} containers are unproven; governed workers run host profiles, or podman --cgroups=split with network none"
+        ));
+    }
+    if network != "none" {
+        return Some(format!(
+            "governor-container-network-unproven: governed podman network {network:?}; only network none is proven inside the job cgroup (pasta/host placement unprobed)"
+        ));
+    }
+    container_host.then(|| {
+        "governor-container-host-refused: CONTAINER_HOST names a podman service, which would create the container in the service's cgroup, not the governed job leaf; unset it".to_string()
+    })
+}
+
+/// Whether `podman run --help` names `split` among the `--cgroups`
+/// values — read from that flag's own text, not any `split` the
+/// help happens to carry elsewhere.
+fn help_names_split(help: &str) -> bool {
+    help.split("--cgroups")
+        .nth(1)
+        .is_some_and(|rest| rest.chars().take(300).collect::<String>().contains("split"))
+}
 
 /// The non-empty local-unix value of a runtime host variable, if it
 /// has one: `unix://` (the runtime's own local socket) or
@@ -248,6 +311,14 @@ impl Executor {
     fn command(&self, args: &[String]) -> Result<Command, String> {
         let mut c = Command::new(self.binary());
         c.args(self.base_args()).args(args);
+        self.pin_command(&mut c)?;
+        Ok(c)
+    }
+    /// The endpoint pin alone, so a governed spawn can carry it on
+    /// the `__exec` trampoline that execs the runtime: the
+    /// containers.conf fd has CLOEXEC cleared in `pre_exec`, so
+    /// `/proc/self/fd/N` is still the sealed memfd after both execs.
+    fn pin_command(&self, c: &mut Command) -> Result<(), String> {
         match self.kind.as_str() {
             "docker" => match local_host("DOCKER_HOST") {
                 // DOCKER_HOST outranks every context, persisted or
@@ -302,7 +373,7 @@ impl Executor {
             }
             _ => {}
         }
-        Ok(c)
+        Ok(())
     }
     /// One bounded runtime CLI call: an overall deadline covering the
     /// child and its pipes, capped output, its own process group so a
@@ -579,11 +650,29 @@ impl Executor {
             d["Size"].as_u64().unwrap_or(0)
         ))
     }
+    /// Whether this Podman names `--cgroups=split` in `run --help`.
+    /// Split is Podman/crun-version-dependent, and there is no silent
+    /// fallback to `disabled`: its OOM group-kills CLI, conmon, and
+    /// payload together, a different contract nobody configured.
+    fn split_error(&self) -> Option<String> {
+        let unavailable = |why: String| {
+            Some(format!(
+                "governor-container-split-unavailable: podman run --help does not name split among the --cgroups values ({why}); no fallback to --cgroups=disabled"
+            ))
+        };
+        match self.call(&["run".into(), "--help".into()]) {
+            Ok((true, out)) if help_names_split(&out) => None,
+            Ok((true, _)) => unavailable("flag values read".into()),
+            Ok((false, out)) => unavailable(truncate_str(&clean_text(out.trim()), 200)),
+            Err(e) => unavailable(e),
+        }
+    }
     /// Preflight one container attempt: present, rootless, pinned image
     /// present for this architecture, the `cpuset` controller too
-    /// where the profile opted in. Failure is could-not-run by name,
+    /// where the profile opted in, and `--cgroups=split` where
+    /// governed. Failure is could-not-run by name,
     /// never a pull, a tag, or a host fallback.
-    pub fn preflight(&self, cpuset: bool) -> Result<RuntimeInfo, String> {
+    pub fn preflight(&self, cpuset: bool, governed: bool) -> Result<RuntimeInfo, String> {
         if self.kind == "oci-runner" {
             return Err("oci-runner-unenforced-limits: its memory setting does not enforce a bound, its CPU count is a presented shape, and it has no pids limit; jobs refuse until an outer cgroup enforces declared resources".into());
         }
@@ -597,6 +686,11 @@ impl Executor {
         if let Some(e) = info.limits_error(&self.kind, cpuset) {
             return Err(e);
         }
+        if governed {
+            if let Some(e) = self.split_error() {
+                return Err(e);
+            }
+        }
         self.image_present(&info)?;
         Ok(info)
     }
@@ -605,9 +699,24 @@ impl Executor {
     /// job, pulls nothing, starts no container; the gaps it can see
     /// are named lines. It does not prove SSH, the server, Git, a
     /// profile program, or a real job.
-    pub fn doctor(&self, label: &str, network: &str, cpuset: bool) -> (Vec<String>, bool) {
+    pub fn doctor(
+        &self,
+        label: &str,
+        network: &str,
+        cpuset: bool,
+        governed: bool,
+    ) -> (Vec<String>, bool) {
         let mut healthy = self.kind == "host";
         let mut lines = vec![format!("{label}: executor {}", self.kind)];
+        // A governed container's own refusals, read before any
+        // capability is claimed for it.
+        let container_host = std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty());
+        let governed_error = (governed && self.kind != "host")
+            .then(|| {
+                governed_container_error(&self.kind, network, container_host)
+                    .or_else(|| self.split_error())
+            })
+            .flatten();
         match self.kind.as_str() {
             "host" => lines.push(format!(
                 "  host processes, proven process group recorded for a successor when ungoverned (setsid descendants and the no-successor window survive it); {}; cpuset {}; accident boundary, trusted code only",
@@ -675,7 +784,7 @@ impl Executor {
                         match info.limits_error(&self.kind, cpuset) {
                             Some(e) => lines.push(format!("  {e}: jobs refuse")),
                             None => lines.push(format!(
-                                "  capabilities: {}, read-only root, cap-drop ALL, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
+                                "  capabilities: {}, read-only root, cap-drop ALL, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; {}, farmd never pulls or prunes",
                                 network_capability(network),
                                 if cpuset {
                                     "+cpuset"
@@ -686,6 +795,11 @@ impl Executor {
                                     " (cgroup v2; controllers unreported by docker info)"
                                 } else {
                                     ""
+                                },
+                                if governed && governed_error.is_none() {
+                                    "/work is the declared ext4 image (checkout, log, and image store outside the declaration)"
+                                } else {
+                                    "no enforced container disk quota"
                                 }
                             )),
                         }
@@ -696,8 +810,18 @@ impl Executor {
                 }
             }
         }
-        if network == "egress" && std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty())
-        {
+        if governed && self.kind != "host" {
+            match &governed_error {
+                Some(e) => {
+                    lines.push(format!("  {e}: jobs refuse"));
+                    healthy = false;
+                }
+                None => lines.push(format!(
+                    "  governed podman (network none): --cgroups=split named by run --help, runtime+payload+storage in the job cgroup, payload memory is the declaration minus a {CONTAINER_RUNTIME_RESERVE_BYTES}-byte runtime reserve, read-only in-box cgroup (no delegated nesting), setup/checkout outside caps, /work FUSE allow_other (needs user_allow_other in /etc/fuse.conf; state root stays 700)"
+                )),
+            }
+        }
+        if network == "egress" && container_host {
             lines.push(
                 "  network-egress-unenforceable: CONTAINER_HOST names a podman service the pasta_options pin cannot reach; jobs refuse"
                     .into(),
@@ -708,11 +832,13 @@ impl Executor {
     }
 }
 
-/// A recorded container: the runtime that made it and the cidfile the
-/// runtime wrote its ID into. The only container farmd may stop.
+/// A recorded container: the runtime that made it, the cidfile the
+/// runtime wrote its ID into, and governed only the exact name
+/// recorded before spawn. The only container farmd may stop.
 pub struct Container {
     ex: Executor,
     cidfile: PathBuf,
+    name: Option<String>,
 }
 
 /// What the worker spawns for one attempt.
@@ -729,6 +855,21 @@ pub struct Plan {
 #[derive(Serialize, Deserialize)]
 struct Recorded {
     executor: Executor,
+    /// Governed only; absent on old and ungoverned records, which
+    /// stay ID-only exactly as they were written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// A name this tree could have minted, and nothing a record could
+/// smuggle into a removal: `farmd-` plus safe characters, never a
+/// flag. Anything else is a corrupt record, retained unproven.
+fn recorded_name_ok(name: &str) -> bool {
+    name.starts_with("farmd-")
+        && name.len() <= 255
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 /// What stopping or removing a container proved. Only an inspect the
@@ -766,6 +907,15 @@ impl Container {
         // Runtime IDs are hex; anything else in the file is not an ID
         // farmd may signal by.
         (id.len() >= 12 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
+    }
+    /// What removal keys on: the cidfile ID where the runtime wrote
+    /// one, else the governed recorded name — a trampoline frozen
+    /// before exec, or a crash mid-create, left no cidfile, and
+    /// inspect's "no such container" proves both. Ungoverned
+    /// attempts carry no name and stay ID-only.
+    fn target(&self) -> Option<String> {
+        self.id()
+            .or_else(|| self.name.clone().filter(|n| recorded_name_ok(n)))
     }
     /// Forget the custody records: only once removal is proven, or the
     /// container provably never spawned. `container.json` goes first:
@@ -838,16 +988,19 @@ impl Container {
             Err(e) => unproven(format!("{action}; {e}")),
         }
     }
-    /// Remove the recorded container after a natural exit.
+    /// Remove the recorded container after a natural exit, a cgroup
+    /// kill, or a predecessor's death: by ID, else governed name.
     pub fn finish(&self) -> Custody {
-        let Some(id) = self.id() else {
+        let Some(id) = self.target() else {
             return unproven("no container ID was recorded".into());
         };
         self.remove_and_prove(&id, format!("removed recorded container {id}"), vec![])
     }
     /// Stop the recorded container: grace, then kill, then remove. If
-    /// the runtime never recorded an ID, only the CLI's own proven group
-    /// is stopped and custody stays unproven.
+    /// the runtime never recorded an ID and no governed name stands,
+    /// only the CLI's own proven group is stopped and custody stays
+    /// unproven. (Governed cancel does not come here: the cgroup
+    /// kill is its SIGKILL, as for host.)
     pub fn stop(&self, child: &mut Child, pid: i32) -> Custody {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut id = self.id();
@@ -858,7 +1011,7 @@ impl Container {
             std::thread::sleep(Duration::from_millis(20));
             id = self.id();
         }
-        let Some(id) = id else {
+        let Some(id) = id.or_else(|| self.target()) else {
             return unproven(format!(
                 "no container ID recorded; {}",
                 crate::worker::stop_group(child, pid).1
@@ -897,11 +1050,15 @@ impl Container {
 }
 
 /// Remove containers a dead worker recorded in its attempt directories,
-/// by recorded ID only. Called before a worker claims anything; one
+/// by recorded ID, else the governed recorded name. Called before a
+/// worker claims anything — after scope recovery killed the job
+/// cgroups, an order the probe proved safe: removal and inspect-gone
+/// still answer with the job root gone; one
 /// worker owns a state directory, as attempt directories already
 /// assumed. A record is deleted only when removal is proven: an
-/// unparsable, ID-less, or unanswered record refuses the start by
-/// name, because that container may still be running unaccounted.
+/// unparsable, ID-and-name-less, or unanswered record refuses the
+/// start by name, because that container may still be running
+/// unaccounted.
 pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
     let entries = match std::fs::read_dir(state_dir.join("attempts")) {
         Ok(e) => e,
@@ -920,9 +1077,12 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
                 continue;
             }
         };
-        let recorded = serde_json::from_str::<Recorded>(&text)
-            .ok()
-            .filter(|r| matches!(r.executor.kind.as_str(), "podman" | "docker"));
+        let recorded = serde_json::from_str::<Recorded>(&text).ok().filter(|r| {
+            matches!(r.executor.kind.as_str(), "podman" | "docker")
+                && r.name
+                    .as_ref()
+                    .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
+        });
         let Some(r) = recorded else {
             bad.push(format!(
                 "{}: unparsable or non-container container.json, retained",
@@ -933,6 +1093,7 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
         let c = Container {
             ex: r.executor,
             cidfile: dir.join("container.id"),
+            name: r.name,
         };
         let custody = c.finish();
         eprintln!("farmd worker: reaping {}: {}", dir.display(), custody.text);
@@ -1023,7 +1184,10 @@ pub struct AttemptDirs<'a> {
 /// paths for `host` and to `/work` and `/checkout` in a container.
 /// `cpus` is the set admission allocated where the profile opted
 /// into a cpuset; `None` (the default) is quota plus the thread-cap
-/// environment, no `--cpuset-cpus` at all.
+/// environment, no `--cpuset-cpus` at all. `governed` is the job
+/// cgroup a container must live inside (Podman `--cgroups=split`,
+/// network none; the root already carries quota, cpuset, and caps),
+/// `None` for host and ungoverned attempts.
 pub fn plan(
     ex: &Executor,
     argv: &[String],
@@ -1031,6 +1195,7 @@ pub fn plan(
     dirs: &AttemptDirs,
     network: &str,
     cpus: Option<&[u32]>,
+    governed: Option<&GovernedJob>,
 ) -> Result<Plan, String> {
     let (attempt, work, checkout) = (dirs.attempt, dirs.work, dirs.checkout);
     let expand = |w: &str, c: &str| -> Vec<String> {
@@ -1072,12 +1237,28 @@ pub fn plan(
     // is not a destination firewall: a routable LAN or secondary host
     // address may still answer outbound. Docker has no equivalent
     // unprivileged shape farmd has proven, so it refuses by name.
-    let network_arg = network_arg(
-        network,
-        &ex.kind,
-        std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty()),
-    )?;
-    ex.preflight(cpus.is_some())?;
+    let container_host = std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty());
+    // Governed refusals before any runtime call: the wrong kind,
+    // network, or a Podman service runs nothing, and a declaration
+    // the runtime reserve would swallow is named, not trimmed.
+    let memory = match governed {
+        Some(_) => {
+            if let Some(e) = governed_container_error(&ex.kind, network, container_host) {
+                return Err(e);
+            }
+            let floor = CONTAINER_RUNTIME_RESERVE_BYTES + CONTAINER_MIN_PAYLOAD_BYTES;
+            if r.memory_bytes < floor {
+                return Err(format!(
+                    "governor-container-memory-under-reserve: memory_bytes {} under the {CONTAINER_RUNTIME_RESERVE_BYTES}-byte runtime reserve plus {CONTAINER_MIN_PAYLOAD_BYTES} payload bytes",
+                    r.memory_bytes
+                ));
+            }
+            r.memory_bytes - CONTAINER_RUNTIME_RESERVE_BYTES
+        }
+        None => r.memory_bytes,
+    };
+    let network_arg = network_arg(network, &ex.kind, container_host)?;
+    ex.preflight(cpus.is_some(), governed.is_some())?;
     if let Some(e) = ex.ambient_error() {
         return Err(e);
     }
@@ -1098,6 +1279,19 @@ pub fn plan(
     }
     let cidfile = attempt.join("container.id");
     let _ = std::fs::remove_file(&cidfile);
+    // Governed only, a deterministic name: a trampoline frozen in
+    // the leaf never execs Podman and a crash mid-create may write
+    // no cidfile, so custody needs an exact name known before spawn.
+    // The attempt hash keeps two state directories on one store
+    // apart; the job and generation keep attempts apart.
+    let name = governed.map(|g| {
+        format!(
+            "farmd-{}-g{}-{}",
+            job.id,
+            g.generation,
+            &sha256_hex(attempt.display().to_string().as_bytes())[..16]
+        )
+    });
     // Recorded before spawn, so a dead worker's successor can remove
     // exactly this attempt's container and nothing else.
     // Crash-custody state, so atomic like every other record.
@@ -1105,13 +1299,16 @@ pub fn plan(
         &attempt.join("container.json"),
         serde_json::to_string(&Recorded {
             executor: ex.clone(),
+            name: name.clone(),
         })
         .unwrap()
         .as_bytes(),
     )
     .map_err(|e| format!("record container runtime: {e}"))?;
     let argv = expand("/work", "/checkout");
-    let tmpfs = (r.memory_bytes / 4).clamp(8 * 1024 * 1024, 256 * 1024 * 1024);
+    // Sized from payload memory, not the declaration: tmpfs pages
+    // are charged to the payload cgroup the reserve already left.
+    let tmpfs = (memory / 4).clamp(8 * 1024 * 1024, 256 * 1024 * 1024);
     let mut args: Vec<String> = [
         "run",
         "--pull=never",
@@ -1124,15 +1321,40 @@ pub fn plan(
     .into();
     args.push(network_arg);
     args.extend(podman_isolation_args(&ex.kind, network));
+    if let Some(name) = &name {
+        // Split, never the default: default Podman asks the user
+        // manager for a scope outside the worker entirely. Split
+        // divides the leaf the CLI entered into `runtime` (CLI and
+        // conmon) and the payload carrying the limits below, so the
+        // job root's quota, shed, freeze, and kill reach all of it
+        // and a payload OOM leaves the CLI to report 137. The other
+        // writable tmpfs a read-only root still offers are pinned
+        // small and bounded, charged to the same payload memory.
+        args.extend([
+            "--cgroups=split".to_string(),
+            "--name".into(),
+            name.clone(),
+            format!(
+                "--tmpfs=/run:rw,noexec,nosuid,nodev,size={}",
+                (memory / 16).clamp(1024 * 1024, 16 * 1024 * 1024)
+            ),
+            format!(
+                "--tmpfs=/var/tmp:rw,noexec,nosuid,nodev,size={}",
+                (memory / 8).clamp(4 * 1024 * 1024, 64 * 1024 * 1024)
+            ),
+        ]);
+    }
     args.extend([
         format!(
             "--cpus={}.{:03}",
             r.millicores() / 1000,
             r.millicores() % 1000
         ),
-        format!("--memory={}", r.memory_bytes),
-        // Memory plus swap equals declared memory: no swap on top.
-        format!("--memory-swap={}", r.memory_bytes),
+        format!("--memory={memory}"),
+        // Memory plus swap equals payload memory: no swap on top.
+        // Governed, the root carries the whole declaration (swap 0)
+        // and this leaves the runtime reserve beside the payload.
+        format!("--memory-swap={memory}"),
         format!("--pids-limit={}", ex.pids),
         format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={tmpfs}"),
         "--cidfile".into(),
@@ -1147,8 +1369,10 @@ pub fn plan(
     // Quota above, width here: the thread caps every enforced job
     // gets, and the visible set only where the profile opted in
     // (--cpus alone bounds CPU time while affinity still reports
-    // the host; see `cpuset`).
-    if let Some(cpus) = cpus {
+    // the host; see `cpuset`). Governed, no flag: the job root's
+    // cpuset is inherited by the split payload, measured, and a
+    // second copy could only disagree with the root.
+    if let Some(cpus) = cpus.filter(|_| governed.is_none()) {
         args.push(format!("--cpuset-cpus={}", cpuset::render(cpus)));
     }
     for (k, v) in cpuset::thread_env(r.millicores()) {
@@ -1171,11 +1395,29 @@ pub fn plan(
         ex.image.clone().unwrap_or_default(),
     ]);
     args.extend(argv[1..].iter().cloned());
+    let program = match governed {
+        // The CLI itself trampolines into the leaf, endpoint pin
+        // and all: split only governs what the CLI's own cgroup
+        // already holds, so spawning Podman from the supervisor
+        // would split the supervisor.
+        Some(g) => {
+            let mut c = Command::new(&g.exe);
+            c.args(["__exec", "--cgroup"])
+                .arg(&g.leaf)
+                .args(["--runtime", "--", &ex.binary()])
+                .args(ex.base_args())
+                .args(&args);
+            ex.pin_command(&mut c)?;
+            c
+        }
+        None => ex.command(&args)?,
+    };
     Ok(Plan {
-        program: ex.command(&args)?,
+        program,
         container: Some(Container {
             ex: ex.clone(),
             cidfile,
+            name,
         }),
         host_argv: None,
     })
@@ -1274,6 +1516,7 @@ mod tests {
                 ..Default::default()
             },
             cidfile: attempt.join("container.id"),
+            name: None,
         };
         std::fs::write(&c.cidfile, "c".repeat(64)).unwrap();
         // An unlink of container.json that fails (here it is a
@@ -1291,5 +1534,62 @@ mod tests {
         c.discard_records();
         assert!(!attempt.join("container.json").exists() && !c.cidfile.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn governed_refusals_and_split_help() {
+        assert!(governed_container_error("podman", "none", false).is_none());
+        for (kind, network, host, why) in [
+            (
+                "docker",
+                "none",
+                false,
+                "governor-container-nesting-unproven",
+            ),
+            (
+                "oci-runner",
+                "none",
+                false,
+                "governor-container-nesting-unproven",
+            ),
+            (
+                "podman",
+                "egress",
+                false,
+                "governor-container-network-unproven",
+            ),
+            (
+                "podman",
+                "host",
+                false,
+                "governor-container-network-unproven",
+            ),
+            // A local unix service included: it still creates the
+            // container in its own cgroup.
+            ("podman", "none", true, "governor-container-host-refused"),
+        ] {
+            let e = governed_container_error(kind, network, host).unwrap();
+            assert!(e.starts_with(why), "{kind} {network} {host}: {e}");
+        }
+        assert!(help_names_split(
+            "      --cgroups string   (\"enabled\"|\"disabled\"|\"no-conmon\"|\"split\")\n"
+        ));
+        assert!(!help_names_split(
+            "      --cgroups string   (\"enabled\"|\"disabled\")\n"
+        ));
+        // A `split` elsewhere in the help is not the flag's value.
+        assert!(!help_names_split(&format!(
+            "--cgroups string (enabled){}\n--other split a thing\n",
+            " ".repeat(320)
+        )));
+        assert!(recorded_name_ok("farmd-j1-g2-0123456789abcdef"));
+        for bad in ["-f", "other", "farmd-x;rm", "farmd- x", "farmd-/x"] {
+            assert!(!recorded_name_ok(bad), "{bad}");
+        }
+        // Old records carry no name and still parse ID-only.
+        let r: Recorded = serde_json::from_str(
+            r#"{"executor":{"kind":"docker","image":null,"binary":null,"pids":32,"storage_root":null}}"#,
+        )
+        .unwrap();
+        assert!(r.name.is_none());
     }
 }

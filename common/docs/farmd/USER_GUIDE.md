@@ -157,14 +157,15 @@ or prunes, so registry credentials stay in the runtime's auth store and
 the store is the operator's. A locally built Docker image has no
 `RepoDigests`, so it must arrive by digest. Cancel, timeout, and fencing
 stop only the container ID the runtime recorded for that attempt (grace,
-kill, remove with anonymous volumes); only an inspect answered "no such
+kill, remove with anonymous volumes; governed attempts take the cgroup
+kill and the recorded name where no ID was written, below); only an inspect answered "no such
 container" proves removal. A down daemon, absent binary, or timeout is
 `container-custody-unproven`: the attempt fails rather than succeeds,
 its records and slot are retained, and a successor on the same state
 directory refuses to claim until it can prove every recorded container
 removed. Proven records drop `container.json` before the cidfile, so a
 crash between the unlinks cannot brick a successor with an ID-less
-record. Disk is not an enforced
+record. Ungoverned disk is not an enforced
 quota, advertisements do not yet carry runtime health, and one worker
 owns a state directory.
 
@@ -191,8 +192,10 @@ unkillable record is `host-custody-unproven`: the successor refuses
 to claim by name, nothing unproven is signalled, and retention never
 prunes the record. The live worker deletes it only once the group is
 proven gone, on natural exit, cancel, timeout, and fencing alike.
-One custody per attempt: a governed job's is its cgroup, a
-container's its record, so neither carries a host record or token.
+No host record rides beside another custody: a governed job's is its
+cgroup (plus the container record for a governed Podman attempt,
+below) and an ungoverned container's its record, so none of those
+carries a host record or token.
 
 ## State and scheduling
 
@@ -420,8 +423,50 @@ included, is never the aggregate's OOM victim, shedding is
 admission-only, and `memory_shedding`
 says so until the declarations fall; frozen anonymous memory stays
 resident. Governed jobs must declare memory and disk (the declaration
-covers the storage daemon too); host profiles only
-(`governor-container-nesting-unproven`). Desktop 0% is payload CPU:
+covers the storage daemon too).
+
+A governed **Podman** profile with `network: "none"` runs inside the
+job cgroup; every other container shape refuses by name (Docker and
+`oci-runner` as `governor-container-nesting-unproven`, `egress`/`host`
+as `governor-container-network-unproven`, a `CONTAINER_HOST` service —
+local unix included, it would create the container in its own cgroup —
+as `governor-container-host-refused`, and a Podman whose `run --help`
+does not name `split` as `governor-container-split-unavailable`, with
+no silent `--cgroups=disabled` fallback; HTCondor refuses a governed
+config whole). Default Podman asks the user manager for a scope outside
+the worker, so farmd trampolines the CLI into the job leaf and passes
+`--cgroups=split`: crun divides the leaf into `runtime` (CLI, conmon)
+and the payload carrying the exact limits, with `storage` beside them,
+so quota, shed, freeze, and kill reach all of it. The root carries the
+declaration; the payload gets the declared CPU, declared memory minus
+a 128 MiB runtime reserve (under reserve plus 32 MiB refuses as
+`governor-container-memory-under-reserve`; the probe measured about
+29 MB idle for a whole job root on one box, and a runtime that outgrows
+the reserve OOMs the root instead), no swap, the profile pids limit
+(config refuses a limit the root cannot hold beside 64 runtime pids),
+the root's cpuset by inheritance, and bounded tmpfs `/tmp`, `/run`,
+and `/var/tmp` sized from payload memory. A payload OOM kills the
+payload and the CLI reports 137 with the root's `oom_kill` in the
+reason; multi-process partial OOM keeps ordinary container behaviour.
+The in-box cgroup is read-only (`EROFS`), so no delegated nesting or
+`FARMD/DAGRUN_DELEGATED_CGROUP` is promised in a container — quota and
+thread caps only. Custody is both sides: cancel is the cgroup SIGKILL
+(no graceful `podman stop`, as host), then removal by cidfile ID or,
+where a frozen trampoline never exec'd Podman or a crash left no
+cidfile, the exact deterministic name recorded before spawn; proven
+only where the cgroup is empty and inspect says the container is gone,
+and a successor reaps the same record after scope recovery. Setup,
+checkout, log, and the image store stay outside the caps and the disk
+declaration. The container's `/work` FUSE mount adds `allow_other`
+(measured necessary: crun stats the bind source as its user-namespace
+root, a subuid, and owner-only FUSE answers EACCES), so the box needs
+`user_allow_other` in `/etc/fuse.conf`; the mode-700 state root still
+bars other local users from the path, and host jobs keep the owner-only
+mount. Unproven: pasta/`host` placement, reserve overflow and a
+cold store's runtime peak, a pids bomb and shed burners in the shipped
+suite (shed was measured in the probe), fuse2fs performance and POSIX
+for a real build under the bind, split on other Podman/crun versions
+and boxes, `io.max`, and D-state custody. Desktop 0% is payload CPU:
 setup git and checkout, mkfs, and collection/hashing are timed (the
 output walk under the setup bound, a hung storage daemon included) but
 uncapped supervisor work, so a user returning mid-setup still sees that
@@ -440,8 +485,9 @@ memory. The daemon serving job I/O lives in the job's own cgroup, inside
 its caps and never frozen; mkfs, mount, and unmount are all timed.
 Costs: FUSE speed and POSIX quirks, ext4 overhead inside the declared
 bytes, checkout and log outside. Btrfs qgroups and XFS project quotas
-need an administrator to enable and are not claimed. Ungoverned and
-container disk remains admission accounting only (confirmed live: see
+need an administrator to enable and are not claimed. Ungoverned
+container disk remains admission accounting only (governed `/work`
+is the image above, checkout/log/store still outside) (confirmed live: see
 the reproducible-build measurement linked from OSS_HANDOFF.md).
 
 Network is declared by the job and provided exactly by the
@@ -628,7 +674,7 @@ submitter; wall-clock steps move leases.
 Not yet, and not smuggled in as flags: a proven second-machine trial
 (the Unix/SSH shape and runbook exist; no fleet has run it), TLS or SSH
 forced-command stdio, HTCondor on an intended network (the loopback backend and demo exist), Docker live, deterministic-runner jobs,
-governed containers, IO/GPU caps, CI-service integration, real
+governed Docker/egress/host-network containers, IO/GPU caps, CI-service integration, real
 validation, runner populations, step-level distribution, macOS or
 Windows, unowned boxes, high availability. A full bundle of a large
 repository is knowingly wasteful; origin fetch or warm clones are a

@@ -3,7 +3,7 @@
 Work stays on the machine that wanted it, even when another machine is
 idle. `farmd` spreads whole runs over pull workers that only dial out. The
 farm decides placement. Each worker decides admission from its config,
-veto file, current accounting, and, for governed host profiles, foreground
+veto file, current accounting, and, for governed profiles, foreground
 presence. Jobs name a worker-configured profile, never a command. Fenced
 leases, capped durable logs, and declared artifacts bring the result back.
 
@@ -134,10 +134,12 @@ wide-area proof.
   The job must declare CPU and at least 8 MiB of memory. Network `none` is
   the default, no runtime socket is mounted, `/work` is writable,
   `/checkout` is read-only, the image root is read-only, and `/tmp` is a
-  bounded tmpfs. Container disk has no hard quota. The shipped worker
+  bounded tmpfs. Ungoverned container disk has no hard quota. The shipped worker
   never pulls or prunes an image (the image-GC policy module is unwired),
   so the operator seeds the exact digest first. Docker is unproved live,
-  egress is experimental, and governed containers do not exist yet.
+  egress is experimental; governed Podman `network: "none"` runs
+  `--cgroups=split` in the job cgroup over the ext4-image `/work`, and
+  governed Docker/egress/`host` containers refuse by name.
 - `farmd doctor --config FILE` starts no job or container and pulls
   nothing. It inspects configured runtimes and images and names the gaps
   it can see. It does not prove SSH, the server, Git, a profile program,

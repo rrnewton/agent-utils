@@ -215,6 +215,8 @@ const GUEST: &str = r#"
 #include <unistd.h>
 #include <net/if.h>
 #include <sys/wait.h>
+#include <errno.h>
+#include <fcntl.h>
 static void dump(FILE *f, const char *dir, const char *name) {
     char path[640], buf[256] = "unreadable";
     snprintf(path, sizeof path, "%s/%s", dir, name);
@@ -224,6 +226,24 @@ static void dump(FILE *f, const char *dir, const char *name) {
     fprintf(f, "%s=%s\n", name, buf);
 }
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "heart")) {
+        for (long n = 0;; n++) {
+            FILE *f = fopen("/work/heart", "w"); fprintf(f, "%ld", n); fclose(f);
+            usleep(50000);
+        }
+    }
+    if (argc > 1 && !strcmp(argv[1], "hog")) {
+        size_t n = 512UL * 1024 * 1024;
+        char *x = malloc(n);
+        for (size_t i = 0; x && i < n; i += 4096) x[i] = 1;
+        printf("hog survived %zu\n", n); return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "disk")) {
+        FILE *f = fopen("/work/big", "wb"); long n = 0; char buf[1048576];
+        memset(buf, 'x', sizeof buf);
+        while (fwrite(buf, 1, sizeof buf, f) == sizeof buf && !fflush(f) && !fsync(fileno(f))) n += sizeof buf;
+        printf("ENOSPC=%d wrote=%ld\n", errno, n); return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "long")) {
         FILE *f = fopen("/work/started", "w"); fputs("1", f); fclose(f);
         for (;;) sleep(60);
@@ -243,6 +263,13 @@ int main(int argc, char **argv) {
         FILE *f = fopen("/work/out.txt", "w");
         dump(f, dir, "cpu.max"); dump(f, dir, "cpuset.cpus");
         dump(f, dir, "cpuset.cpus.effective");
+        dump(f, dir, "memory.max"); dump(f, dir, "memory.swap.max");
+        dump(f, dir, "pids.max");
+        char w[640]; snprintf(w, sizeof w, "%s/cpu.max", dir);
+        int fd = open(w, O_WRONLY);
+        fprintf(f, "cgroup_write_errno=%d\ndelegated=%s\n", fd < 0 ? errno : 0,
+            (getenv("FARMD_DELEGATED_CGROUP") || getenv("DAGRUN_DELEGATED_CGROUP")) ? "set" : "unset");
+        if (fd >= 0) close(fd);
         fprintf(f, "OMP_NUM_THREADS=%s\nRAYON_NUM_THREADS=%s\n"
                    "TOKIO_WORKER_THREADS=%s\nCARGO_BUILD_JOBS=%s\nMAKEFLAGS=%s\n",
             getenv("OMP_NUM_THREADS") ?: "unset", getenv("RAYON_NUM_THREADS") ?: "unset",
@@ -640,10 +667,15 @@ open({log:?}, "a").write(json.dumps(a) + "\n")
 e = {{k: os.environ.get(k) for k in (
     "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "CONTAINER_HOST",
     "CONTAINER_CONNECTION", "CONTAINERS_CONF", "CONTAINERS_CONF_OVERRIDE",
-    "CONTAINERS_STORAGE_CONF", "PODMAN_CONNECTIONS_CONF")}}
+    "CONTAINERS_STORAGE_CONF", "PODMAN_CONNECTIONS_CONF",
+    "FARMD_DELEGATED_CGROUP", "DAGRUN_DELEGATED_CGROUP")}}
 o = os.environ.get("CONTAINERS_CONF_OVERRIDE")
 e["CONTAINERS_CONF_OVERRIDE_CONTENT"] = open(o).read() if o else None
 open({log:?} + ".env", "a").write(json.dumps(e) + "\n")
+while a[:1] in (["--root"], ["--runroot"]): a = a[2:]
+if a == ["run", "--help"]:
+    print('      --cgroups string   ("enabled"|"disabled"' + ("" if mode == "podman-no-split" else '|"split"') + ")")
+    sys.exit(0)
 if mode == "daemon-down" and a[:1] in (["rm"], ["container"], ["stop"], ["kill"]):
     print("Cannot connect to the Docker daemon", file=sys.stderr); sys.exit(1)
 if a[:1] == ["info"] and mode.startswith("podman"):
@@ -1111,7 +1143,7 @@ fn relative_state_dir_mounts_absolute_and_call_is_bounded() {
         ..Default::default()
     };
     let t = Instant::now();
-    let (lines, healthy) = ex.doctor("helper", "none", false);
+    let (lines, healthy) = ex.doctor("helper", "none", false, false);
     assert!(healthy, "{lines:?}");
     assert!(
         t.elapsed() < Duration::from_secs(4),
@@ -1433,4 +1465,580 @@ fn bare_doctor_reports_only_runtimes_on_path() {
         text.contains("executor host") && !text.contains("podman"),
         "{text}"
     );
+}
+
+fn governed_job(memory: u64) -> farmd::Job {
+    serde_json::from_value(json!({
+        "schema": "farmd/job/v1", "id": "j1", "sequence": 1, "submitter": "me",
+        "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+        "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+        "log_truncated": false, "artifacts": [], "missing_outputs": [],
+        "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+        "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": "boxed",
+            "input": {"kind": "none"},
+            "resources": {"cpus": 2, "cpu_millicores": 2000, "memory_bytes": memory,
+                "disk_bytes": 32*1024*1024u64, "exclusive": false},
+            "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+    .unwrap()
+}
+
+/// The governed split contract against a fake Podman, spawned through
+/// the real `__exec --runtime` trampoline into a stand-in leaf: argv,
+/// the endpoint pin fd after two execs, recorded-name custody where
+/// nothing was created, capability refusals, and doctor. The real
+/// nesting is `governed_podman_in_the_job_cgroup`.
+#[test]
+fn governed_split_plan_custody_and_doctor() {
+    if !amd64() {
+        return;
+    }
+    let farm = Farm::new("govfake");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_cli(&farm.dir, "podman", "podman-ok", &image);
+    let ex = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image.clone()),
+        binary: Some(bin.to_string_lossy().into_owned()),
+        pids: 128,
+        storage_root: Some(farm.dir.join("storage")),
+    };
+    let dirs = |name: &str| {
+        let attempt = farm.dir.join(name);
+        for d in ["work", "checkout", "leaf"] {
+            std::fs::create_dir_all(attempt.join(d)).unwrap();
+        }
+        attempt
+    };
+    let plan = |ex: &farmd::executor::Executor, attempt: &Path, memory: u64, network: &str| {
+        farmd::executor::plan(
+            ex,
+            &["/guest".to_string()],
+            &governed_job(memory),
+            &farmd::executor::AttemptDirs {
+                attempt,
+                work: &attempt.join("work"),
+                checkout: &attempt.join("checkout"),
+            },
+            network,
+            Some(&[200, 201]),
+            Some(&farmd::executor::GovernedJob {
+                leaf: attempt.join("leaf"),
+                generation: 3,
+                exe: PathBuf::from(BIN),
+            }),
+        )
+    };
+    let attempt = dirs("a-g3");
+    let mut p = plan(&ex, &attempt, 384 << 20, "none").unwrap();
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(attempt.join("container.json")).unwrap())
+            .unwrap();
+    let name = record["name"].as_str().unwrap().to_string();
+    assert!(
+        name.starts_with("farmd-j1-g3-") && name.len() == 12 + 16,
+        "{name}"
+    );
+    // Inherited delegation must not reach the runtime.
+    p.program
+        .env("FARMD_DELEGATED_CGROUP", "/sys/fs/cgroup/elsewhere")
+        .env("DAGRUN_DELEGATED_CGROUP", "/sys/fs/cgroup/elsewhere");
+    let out = p.program.output().unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert!(
+        !std::fs::read_to_string(attempt.join("leaf/cgroup.procs"))
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "trampoline never entered the leaf"
+    );
+    let run = calls(&log)
+        .into_iter()
+        .find(|a| a.iter().any(|x| x == "--cgroups=split"))
+        .expect("no split run call");
+    println!("governed run argv: {run:?}");
+    for want in [
+        "--network=none",
+        "--cpus=2.000",
+        &format!("--memory={}", 256 << 20),
+        &format!("--memory-swap={}", 256 << 20),
+        "--pids-limit=128",
+        &format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={}", 64 << 20),
+        &format!("--tmpfs=/run:rw,noexec,nosuid,nodev,size={}", 16 << 20),
+        &format!("--tmpfs=/var/tmp:rw,noexec,nosuid,nodev,size={}", 32 << 20),
+        "--root",
+        "--runroot",
+    ] {
+        assert!(run.iter().any(|x| x == want), "{want} in {run:?}");
+    }
+    assert_eq!(
+        run[run.iter().position(|x| x == "--name").unwrap() + 1],
+        name
+    );
+    assert!(
+        !run.iter().any(|x| x.starts_with("--cpuset-cpus")),
+        "root cpuset copied into the container: {run:?}"
+    );
+    let envs: Vec<Value> = std::fs::read_to_string(format!("{}.env", log.display()))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let env = envs.last().unwrap();
+    assert!(
+        env["CONTAINERS_CONF_OVERRIDE_CONTENT"]
+            .as_str()
+            .is_some_and(|c| c.contains("remote=false")),
+        "pin fd lost across the trampoline: {env}"
+    );
+    assert!(env["CONTAINER_HOST"].is_null(), "{env}");
+    assert!(env["FARMD_DELEGATED_CGROUP"].is_null(), "{env}");
+    assert!(env["DAGRUN_DELEGATED_CGROUP"].is_null(), "{env}");
+    // ID custody where the runtime wrote one.
+    let custody = p.container.as_ref().unwrap().finish();
+    assert!(custody.proven, "{}", custody.text);
+    assert!(calls(&log)
+        .iter()
+        .any(|a| a.contains(&"rm".to_string()) && a.contains(&"c".repeat(64))));
+
+    // Frozen before exec / crash mid-create: no cidfile, the exact
+    // recorded name removes and inspect proves it gone.
+    let attempt = dirs("b-g3");
+    let p = plan(&ex, &attempt, 384 << 20, "none").unwrap();
+    assert!(!attempt.join("container.id").exists());
+    let custody = p.container.as_ref().unwrap().finish();
+    assert!(custody.proven, "{}", custody.text);
+    assert!(!attempt.join("container.json").exists());
+    assert!(
+        calls(&log)
+            .iter()
+            .any(|a| a.contains(&"rm".to_string())
+                && a.iter().any(|x| x.starts_with("farmd-j1-g3-"))),
+        "{:?}",
+        calls(&log)
+    );
+
+    // Refusals, before any record: under the reserve, no split on
+    // this Podman, and the unproven shapes (a nonexistent binary
+    // proves those two never called a runtime).
+    let attempt = dirs("c-g3");
+    let e = plan(&ex, &attempt, 159 << 20, "none").err().unwrap();
+    assert!(
+        e.starts_with("governor-container-memory-under-reserve"),
+        "{e}"
+    );
+    assert!(!attempt.join("container.json").exists());
+    let (nosplit, _) = fake_cli(&farm.dir, "podman-old", "podman-no-split", &image);
+    let old = farmd::executor::Executor {
+        binary: Some(nosplit.to_string_lossy().into_owned()),
+        ..ex.clone()
+    };
+    let e = plan(&old, &dirs("d-g3"), 384 << 20, "none").err().unwrap();
+    assert!(e.starts_with("governor-container-split-unavailable"), "{e}");
+    let absent = farmd::executor::Executor {
+        binary: Some("/nonexistent/podman".into()),
+        ..ex.clone()
+    };
+    let e = plan(&absent, &dirs("e-g3"), 384 << 20, "host")
+        .err()
+        .unwrap();
+    assert!(e.starts_with("governor-container-network-unproven"), "{e}");
+    let docker = farmd::executor::Executor {
+        kind: "docker".into(),
+        storage_root: None,
+        ..absent.clone()
+    };
+    let e = plan(&docker, &dirs("f-g3"), 384 << 20, "none")
+        .err()
+        .unwrap();
+    assert!(e.starts_with("governor-container-nesting-unproven"), "{e}");
+
+    // Doctor claims split, the reserve, and the ext4 /work only
+    // where the CLI names split; otherwise it refuses by name.
+    let (lines, healthy) = ex.doctor("boxed", "none", true, true);
+    let text = lines.join("\n");
+    assert!(healthy, "{text}");
+    for want in [
+        "--cgroups=split",
+        "134217728-byte runtime reserve",
+        "runtime+payload+storage in the job cgroup",
+        "setup/checkout outside caps",
+        "/work is the declared ext4 image",
+        "checkout, log, and image store outside",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    assert!(!text.contains("no enforced container disk quota"), "{text}");
+    let (lines, healthy) = old.doctor("boxed", "none", false, true);
+    assert!(
+        !healthy
+            && lines
+                .join("\n")
+                .contains("governor-container-split-unavailable")
+    );
+
+    // A successor reaps by recorded name; a name this tree could
+    // not have minted is a corrupt record, retained.
+    for (dir, name, ok) in [
+        ("reap-name", "farmd-j1-g3-0123456789abcdef", true),
+        ("reap-bad", "-f", false),
+    ] {
+        let state = farm.dir.join(dir);
+        let attempt = state.join("attempts/j1-g3");
+        std::fs::create_dir_all(&attempt).unwrap();
+        std::fs::write(
+            attempt.join("container.json"),
+            json!({"executor": {"kind": "podman", "image": image,
+                "binary": bin.to_string_lossy(), "pids": 128},
+                "name": name})
+            .to_string(),
+        )
+        .unwrap();
+        let r = farmd::executor::reap_recorded(&state);
+        assert_eq!(r.is_ok(), ok, "{dir}: {r:?}");
+        assert_eq!(attempt.join("container.json").exists(), !ok, "{dir}");
+    }
+}
+
+/// Delegated-scope controllers where this box can run the governed
+/// container proof at all (scope, FUSE tools, a 4-core/512MiB base,
+/// Podman naming split); a named skip, or a failure under
+/// `FARMD_GOVERNOR_REQUIRED=1`, where it cannot.
+fn governed_container_scope() -> Option<Vec<String>> {
+    let scope = Command::new("systemd-run")
+        .args([
+            "--user", "--scope", "--collect", "--quiet", "--slice-inherit",
+            "--slice=farmd", "-p", "Delegate=yes", "--", "python3", "-c",
+            "rel=[l[3:].strip() for l in open('/proc/self/cgroup') if l.startswith('0::')][0]; print(open('/sys/fs/cgroup'+rel+'/cgroup.controllers').read())",
+        ])
+        .stderr(Stdio::null())
+        .output();
+    let controllers: Vec<String> = scope
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let own = std::fs::read_to_string("/proc/self/cgroup")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("0::").map(str::to_string))
+        .unwrap_or_default();
+    let (milli, memory, _) = farmd::governor::base(
+        4000,
+        512 * 1024 * 1024,
+        &PathBuf::from("/sys/fs/cgroup").join(own.trim_start_matches('/')),
+    );
+    let on_path = |t: &str| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|d| d.join(t).exists())
+    };
+    let split = Command::new("podman")
+        .args(["run", "--help"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("\"split\""));
+    let ok = ["cpu", "memory", "pids"]
+        .iter()
+        .all(|c| controllers.iter().any(|x| x == c))
+        && PathBuf::from("/dev/fuse").exists()
+        && on_path("fuse2fs")
+        && (on_path("fusermount3") || on_path("fusermount"))
+        && (PathBuf::from("/usr/sbin/mkfs.ext4").exists() || on_path("mkfs.ext4"))
+        && on_path("podman")
+        && split
+        && milli >= 4000
+        && memory >= 512 * 1024 * 1024;
+    if !ok {
+        assert!(
+            std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),
+            "governor required but governed-container scope unfit (controllers {controllers:?}, base {milli}/{memory}, split {split})"
+        );
+        eprintln!(
+            "SKIP governed container: scope/tools/base/split unfit (controllers {controllers:?}, base {milli}/{memory}, split {split})"
+        );
+        return None;
+    }
+    Some(controllers)
+}
+
+/// Real governed Podman: runtime, payload, and storage inspected
+/// inside the job cgroup while it runs, exact in-box caps over a
+/// read-only cgroup, a payload-only OOM the CLI reports, ENOSPC in
+/// the ext4 `/work`, and a desktop freeze whose cancel proves the
+/// cgroup empty and the container gone. Shed burners, pids bombs,
+/// reserve overflow, and a killed worker's successor are not claimed
+/// here (the host governor suite and the fake custody tests carry
+/// their parts; the probe measured shed on one box).
+#[test]
+fn governed_podman_in_the_job_cgroup() {
+    let Some(controllers) = governed_container_scope() else {
+        return;
+    };
+    let mut farm = Farm::new("govpodman");
+    // Kill the recorded scope on the way out, frozen leaves thawed
+    // first: the worker re-exec'd into it.
+    struct Scope(PathBuf);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            if let Ok(v) = std::fs::read_to_string(&self.0) {
+                if let Ok(v) = serde_json::from_str::<Value>(&v) {
+                    if let Some(cg) = v["cgroup"].as_str() {
+                        if let Ok(es) = std::fs::read_dir(format!("{cg}/jobs")) {
+                            for e in es.flatten() {
+                                for d in [e.path(), e.path().join("supervisor")] {
+                                    let _ = std::fs::write(d.join("cgroup.freeze"), "0");
+                                }
+                            }
+                        }
+                        let _ = std::fs::write(format!("{cg}/cgroup.kill"), "1");
+                    }
+                }
+            }
+        }
+    }
+    let _scope = Scope(farm.dir.join("w1-state/governor.json"));
+    let storage = farm.dir.join("storage");
+    let Some(image) = scratch_image(&farm.dir, &storage) else {
+        assert!(
+            std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),
+            "governor required but no scratch image"
+        );
+        return;
+    };
+    let ex = json!({"kind": "podman", "image": image, "pids": 128, "storage_root": storage});
+    let boxed = |mode: &str| {
+        profile(
+            vec!["/guest".into(), mode.into(), "/x".into(), "/y".into()],
+            ex.clone(),
+        )
+    };
+    let cpuset = controllers.iter().any(|c| c == "cpuset") && host_nproc().is_some();
+    let mut profiles = json!({
+        "long": boxed("long"), "caps": boxed("nproc"), "hog": boxed("hog"),
+        "disk": boxed("disk"), "heart": boxed("heart")});
+    if cpuset {
+        profiles["pinned"] = pinned(boxed("nproc"));
+    }
+    let probe = farm.dir.join("probe.json");
+    std::fs::write(&probe, r#"{"state":"idle","idle_secs":999}"#).unwrap();
+    let cfg = json!({"state_dir": farm.dir.join("w1-state"), "slots": 2, "cpus": 4,
+        "memory_bytes": 512*1024*1024u64, "disk_bytes": 1024*1024*1024u64,
+        "poll_ms": 50, "renew_ms": 200, "profiles": profiles,
+        "governor": {"profile": "desktop",
+            "probe": {"kind": "file", "path": probe}, "probe_max_age_secs": 600,
+            "idle_after_secs": 1, "ramp_interval_secs": 1, "poll_ms": 100,
+            "external_cpu_block_percent": 95, "host_memory_reserve_percent": 0,
+            "disk_quota": "ext4-image", "host_lock_file": farm.dir.join("gov.lock"),
+            "cpu_ceiling_percent": 100, "memory_ceiling_percent": 100,
+            "ramp_step_percent": 100}});
+    let f = farm.dir.join("w1.json");
+    std::fs::write(&f, cfg.to_string()).unwrap();
+    let worker = farm.spawn_worker(&f, None);
+    farm.workers.push(worker);
+    let submit = |farm: &Farm, key: &str, prof: &str, milli: u64, outputs: Value| {
+        farm.call(
+            "submit",
+            json!({"idempotency_key": key, "label": key, "class": "ci", "profile": prof,
+                "input": {"kind": "none"},
+                "resources": {"cpus": milli.div_ceil(1000), "cpu_millicores": milli,
+                    "memory_bytes": 384*1024*1024u64, "disk_bytes": 32*1024*1024u64,
+                    "exclusive": false},
+                "requirements": [], "timeout_secs": 120, "max_attempts": 1,
+                "outputs": outputs}),
+        )["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let reason = |s: &Value| s["job"]["result_reason"].as_str().unwrap_or("").to_string();
+    let governor = |farm: &Farm| -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(farm.dir.join("w1-state/governor.json")).unwrap_or_default(),
+        )
+        .unwrap_or(json!({}))
+    };
+
+    // Inspection while it runs: the split leaf holds runtime and
+    // payload, storage beside them, all under the declared root.
+    let id = submit(&farm, "long", "long", 1000, json!([]));
+    let work = farm.dir.join(format!("w1-state/attempts/{id}-g1/work"));
+    wait_until("governed container started", || {
+        let s = farm.call("status", json!({"job_id": id}));
+        assert!(
+            !matches!(
+                s["job"]["state"].as_str(),
+                Some("failed" | "could_not_run" | "succeeded" | "aborted")
+            ),
+            "governed container ended before starting: {s}; log: {}; worker err: {}",
+            std::fs::read_to_string(work.parent().unwrap().join("job.log")).unwrap_or_default(),
+            std::fs::read_to_string(farm.dir.join("w1.err")).unwrap_or_default()
+        );
+        work.join("started").exists().then_some(())
+    });
+    let root = PathBuf::from(format!(
+        "{}/job-{id}-g1",
+        governor(&farm)["jobs_cgroup"].as_str().unwrap()
+    ));
+    let leaf = root.join("supervisor");
+    let children: Vec<String> = std::fs::read_dir(&leaf)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let payload = children
+        .iter()
+        .find(|c| c.starts_with("libpod-payload-"))
+        .unwrap_or_else(|| panic!("no split payload under {leaf:?}: {children:?}"));
+    let read = |p: PathBuf| {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let runtime_procs = read(leaf.join("runtime/cgroup.procs"));
+    let cmdlines: String = runtime_procs
+        .lines()
+        .map(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .unwrap_or_default()
+                .replace('\0', " ")
+        })
+        .collect();
+    println!(
+        "MEASURED governed split: root={root:?} children={children:?} runtime={cmdlines:?} root cpu.max={} memory.max={} payload cpu.max={} memory.max={} memory.current={}",
+        read(root.join("cpu.max")),
+        read(root.join("memory.max")),
+        read(leaf.join(payload).join("cpu.max")),
+        read(leaf.join(payload).join("memory.max")),
+        read(root.join("memory.current")),
+    );
+    assert!(children.iter().any(|c| c == "runtime"), "{children:?}");
+    assert!(
+        cmdlines.contains("conmon"),
+        "runtime holds no conmon: {cmdlines:?}"
+    );
+    assert!(!read(leaf.join(payload).join("cgroup.procs")).is_empty());
+    assert!(
+        !read(root.join("storage/cgroup.procs")).is_empty(),
+        "storage daemon outside"
+    );
+    assert_eq!(read(root.join("memory.max")), (384 << 20).to_string());
+    assert_eq!(
+        read(leaf.join(payload).join("memory.max")),
+        (256 << 20).to_string()
+    );
+    farm.call("cancel", json!({"job_id": id}));
+    let s = farm.wait_state(&id, &["aborted"]);
+    assert!(reason(&s).contains("populated=0: true"), "{s}");
+    assert!(reason(&s).contains("gone: true"), "{s}");
+    assert_eq!(containers_left(&storage), "");
+
+    // Exact in-box caps, a read-only cgroup, no delegation promise;
+    // the root cpuset inherited where the profile opted in.
+    if host_nproc().is_some() {
+        for (prof, milli, width) in [("caps", 1000u64, 1usize)]
+            .into_iter()
+            .chain(cpuset.then_some(("pinned", 1500, 2)))
+        {
+            let id = submit(&farm, prof, prof, milli, json!(["out.txt"]));
+            let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+            assert_eq!(s["job"]["state"], "succeeded", "{prof}: {s}");
+            let text = farm.out_text(&id, &s);
+            println!("MEASURED governed {prof} {milli}: {text:?}");
+            for want in [
+                &format!("cpu.max={} 100000", milli * 100),
+                &format!("memory.max={}", 256 << 20),
+                "memory.swap.max=0",
+                "pids.max=128",
+                "cgroup_write_errno=30",
+                "delegated=unset",
+                "proxy=unset",
+            ] {
+                assert!(text.contains(want), "{want} in {text}");
+            }
+            if prof == "pinned" {
+                let set = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("cpuset.cpus.effective="))
+                    .unwrap();
+                assert_eq!(farmd::cpuset::parse(set).unwrap().len(), width, "{text}");
+            }
+            assert_eq!(containers_left(&storage), "");
+        }
+    }
+
+    // A payload OOM kills the payload only: the CLI survives to
+    // report 137, the root's oom_kill is in the reason, and the
+    // recorded container is proven gone.
+    let id = submit(&farm, "hog", "hog", 1000, json!([]));
+    let s = farm.wait_state(&id, &["failed", "succeeded", "could_not_run"]);
+    println!("MEASURED governed oom: {}", reason(&s));
+    assert_eq!(s["job"]["state"], "failed", "{s}");
+    assert!(
+        reason(&s).contains("137"),
+        "CLI did not report the OOM: {s}"
+    );
+    let oom: u64 = reason(&s)
+        .split("oom_kill ")
+        .nth(1)
+        .unwrap()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(oom > 0, "{s}");
+    assert!(reason(&s).contains("gone: true"), "{s}");
+    assert_eq!(containers_left(&storage), "");
+
+    // The ext4 image under the bind: ENOSPC inside the declaration.
+    let id = submit(&farm, "disk", "disk", 1000, json!([]));
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    let (_, log) = farmd::request(
+        &farm.addr,
+        &farm.key,
+        Some(&farm.tokens["me"]),
+        "get-log",
+        json!({"job_id": id, "offset": 0}),
+        &[],
+    )
+    .unwrap();
+    let log = String::from_utf8_lossy(&log).into_owned();
+    println!("MEASURED governed disk: {log}");
+    assert_eq!(s["job"]["state"], "succeeded", "{s} {log}");
+    assert!(log.contains("ENOSPC=28"), "{log}");
+
+    // Desktop return freezes runtime and payload together; the
+    // frozen cancel proves both custodies.
+    let id = submit(&farm, "heart", "heart", 1000, json!([]));
+    let heart = farm
+        .dir
+        .join(format!("w1-state/attempts/{id}-g1/work/heart"));
+    wait_until("container heartbeat", || {
+        std::fs::read_to_string(&heart)
+            .ok()
+            .filter(|v| v.trim().parse::<u64>().unwrap_or(0) > 3)
+    });
+    std::fs::write(&probe, r#"{"state":"present"}"#).unwrap();
+    wait_until("frozen", || {
+        (governor(&farm)["frozen"] == true).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let n0 = std::fs::read_to_string(&heart).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    println!("MEASURED governed desktop frozen: heartbeat {n0} unchanged");
+    assert_eq!(
+        std::fs::read_to_string(&heart).unwrap(),
+        n0,
+        "frozen container ran"
+    );
+    farm.call("cancel", json!({"job_id": id}));
+    let s = farm.wait_state(&id, &["aborted"]);
+    assert!(reason(&s).contains("populated=0: true"), "{s}");
+    assert!(reason(&s).contains("gone: true"), "{s}");
+    assert_eq!(containers_left(&storage), "");
 }

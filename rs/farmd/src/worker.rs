@@ -1,5 +1,5 @@
 //! Pull worker: dials out only, claims only when local admission allows
-//! (config, veto file, current accounting, and, for governed host
+//! (config, veto file, current accounting, and, for governed
 //! profiles, foreground presence; no farm lease overrides it), and runs
 //! worker-configured profile argv with no shell in the job's
 //! own proven process group. Host profiles are trusted code only, an
@@ -194,9 +194,35 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         }
     }
     if let Some(g) = &cfg.governor {
-        g.resolve()?;
-        if cfg.profiles.values().any(|p| p.executor.kind != "host") {
-            return Err("governor-container-nesting-unproven: governed workers run host profiles only until container cgroup nesting is proven by inspection".into());
+        let resolved = g.resolve()?;
+        // The refusal narrows, never vanishes: Podman split with
+        // network none is the nesting proven by inspection; Docker,
+        // oci-runner, egress, and host-network containers refuse by
+        // name. (HTCondor refuses a governed config whole, in its
+        // wrapper.) CONTAINER_HOST is an environment, not a config,
+        // so plan and doctor refuse it where it can be seen.
+        for (name, p) in &cfg.profiles {
+            if p.executor.kind == "host" {
+                continue;
+            }
+            if let Some(e) = executor::governed_container_error(&p.executor.kind, &p.network, false)
+            {
+                return Err(format!("{e} (profile {name})"));
+            }
+            // The root pids.max holds runtime and storage threads
+            // beside the payload's own limit.
+            if p.executor.pids
+                > resolved
+                    .pids_per_job
+                    .saturating_sub(executor::CONTAINER_RUNTIME_PIDS)
+            {
+                return Err(format!(
+                    "governor-container-pids-over-root: profile {name} pids {} over pids_per_job {} minus {} runtime pids",
+                    p.executor.pids,
+                    resolved.pids_per_job,
+                    executor::CONTAINER_RUNTIME_PIDS
+                ));
+            }
         }
         if cfg.millicores() == 0 || cfg.memory_bytes == 0 {
             return Err("governor-config: governed worker needs cpu and memory_bytes".into());
@@ -1251,7 +1277,32 @@ pub(crate) fn stop_group(child: &mut Child, pid: i32) -> (bool, String) {
     )
 }
 
-/// Stop an attempt by its custody: recorded container, or proven group.
+/// Both custodies, in order: the container record is removed only
+/// once the cgroup payload is proven empty (a record discarded over
+/// a populated cgroup would leave a successor nothing to reap by),
+/// and custody is proven only where both sides are.
+pub(crate) fn container_after_cgroup(
+    gone: bool,
+    text: String,
+    finish: impl FnOnce() -> executor::Custody,
+) -> executor::Custody {
+    if !gone {
+        return executor::Custody {
+            proven: false,
+            text: format!(
+                "{text}; container-custody-unproven: cgroup payload not proven empty, container records retained"
+            ),
+        };
+    }
+    let c = finish();
+    executor::Custody {
+        proven: c.proven,
+        text: format!("{text}; {}", c.text),
+    }
+}
+
+/// Stop an attempt by its custody: cgroup then any recorded
+/// container, a recorded container, or the proven group.
 pub(crate) fn stop_attempt(
     c: &Option<executor::Container>,
     cg: &Option<governor::JobCgroup>,
@@ -1280,9 +1331,18 @@ pub(crate) fn stop_attempt(
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
         };
-        return executor::Custody {
-            proven: gone && exited,
-            text: format!("group {pid} SIGKILL then {text}; leader exited: {exited}"),
+        let text = format!("group {pid} SIGKILL then {text}; leader exited: {exited}");
+        // Governed container cancel is this SIGKILL, no graceful
+        // `podman stop` (as host), then the recorded removal: the
+        // freeze/kill/thaw above emptied runtime and payload, and
+        // removal keys on the cidfile ID or the recorded name where
+        // a frozen trampoline never created anything.
+        return match c {
+            Some(c) => container_after_cgroup(gone && exited, text, || c.finish()),
+            None => executor::Custody {
+                proven: gone && exited,
+                text,
+            },
         };
     }
     match c {
@@ -1423,7 +1483,13 @@ fn execute(
     };
     let _disk = match (&job_cg, job.spec.resources.disk_bytes) {
         (Some(cg), bytes) => {
-            match governor::DiskImage::mount(&attempt, &work, bytes, &cg.storage) {
+            match governor::DiskImage::mount(
+                &attempt,
+                &work,
+                bytes,
+                &cg.storage,
+                profile.executor.kind != "host",
+            ) {
                 Ok(d) => Some(d),
                 Err(e) => return fail_setup(&mut log, e),
             }
@@ -1481,6 +1547,22 @@ fn execute(
     if profile.executor.kind != "host" {
         unproven.store(true, Ordering::SeqCst);
     }
+    let governed = match (&job_cg, profile.executor.kind.as_str()) {
+        (Some(cg), kind) if kind != "host" => match std::env::current_exe() {
+            Ok(exe) => Some(executor::GovernedJob {
+                leaf: cg.leaf.clone(),
+                generation,
+                exe,
+            }),
+            Err(e) => {
+                unproven.store(false, Ordering::SeqCst);
+                log_stop.store(true, Ordering::SeqCst);
+                let _ = drain.join();
+                return fail_setup(&mut log, format!("current_exe: {e}"));
+            }
+        },
+        _ => None,
+    };
     let plan = match executor::plan(
         &profile.executor,
         &profile.argv,
@@ -1492,6 +1574,7 @@ fn execute(
         },
         &profile.network,
         cpus.as_deref(),
+        governed.as_ref(),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -1525,9 +1608,10 @@ fn execute(
         );
     }
     let container = plan.container;
-    // One custody per attempt: a governed job's cgroup, a container's
-    // record, or — only here — a recorded host group a successor can
-    // reap when this worker dies with the pgid in its memory.
+    // A governed job's cgroup (plus a governed container's record),
+    // an ungoverned container's record, or — only here — a recorded
+    // host group a successor can reap when this worker dies with the
+    // pgid in its memory.
     let mut host_record: Option<PathBuf> = None;
     // Host payloads trampoline through __exec: job cgroup when governed,
     // and the profile network mode either way.
@@ -1610,8 +1694,20 @@ fn execute(
     if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
         let _ = child.kill();
         let _ = child.wait();
-        // A killed runtime CLI may already have made the container.
-        let custody = container.as_ref().map(|c| c.finish());
+        // A killed runtime CLI may already have made the container;
+        // governed, the cgroup empties first, then the record.
+        let custody = match (&container, &job_cg) {
+            (Some(c), Some(cg)) => {
+                let (gone, text) = cg.kill();
+                Some(container_after_cgroup(gone, text, || c.finish()))
+            }
+            (Some(c), None) => Some(c.finish()),
+            (None, Some(cg)) => {
+                cg.kill();
+                None
+            }
+            (None, None) => None,
+        };
         if let Some(c) = &custody {
             unproven.store(!c.proven, Ordering::SeqCst);
         } else if host_record.is_some() {
@@ -1619,9 +1715,6 @@ fn execute(
             // no payload ran; still, only a proven-gone group frees
             // the slot and the record.
             settle(host_custody::group_gone(pid).unwrap_or(false));
-        }
-        if let Some(c) = &job_cg {
-            c.kill();
         }
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
@@ -1646,7 +1739,27 @@ fn execute(
             // runtime cannot account for fails the attempt and keeps
             // the slot (see the thread's `unproven`).
             let custody = match (&container, &job_cg) {
-                (Some(c), _) => Some(c.finish()),
+                // Both custodies: a populated payload the CLI left
+                // behind is killed, the root's oom_kill reaches the
+                // reason (a payload OOM exits the CLI 137), then the
+                // recorded container goes. Finish alone would drop
+                // the OOM attribution and the leftover proof.
+                (Some(c), Some(cg)) => {
+                    let (gone, text) = if cg.populated() {
+                        cg.kill()
+                    } else {
+                        (
+                            true,
+                            format!(
+                                "cgroup payload under {} empty; oom_kill {}",
+                                cg.root.display(),
+                                cg.oom_kills()
+                            ),
+                        )
+                    };
+                    Some(container_after_cgroup(gone, text, || c.finish()))
+                }
+                (Some(c), None) => Some(c.finish()),
                 (None, Some(cg)) if cg.populated() || cg.oom_kills() > 0 => {
                     let (proven, text) = cg.kill();
                     Some(executor::Custody { proven, text })
@@ -1870,5 +1983,31 @@ mod tests {
         );
         assert!(attempts.join("done20-g1").exists());
         let _ = std::fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    #[test]
+    fn both_custodies_must_prove() {
+        // Cgroup unproven: the container record is not even touched.
+        let c = container_after_cgroup(false, "cgroup populated".into(), || {
+            panic!("container removed over a populated cgroup")
+        });
+        assert!(
+            !c.proven && c.text.contains("records retained"),
+            "{}",
+            c.text
+        );
+        // Cgroup empty, container unproven: still unproven.
+        let c = container_after_cgroup(true, "cgroup empty; oom_kill 1".into(), || {
+            executor::Custody {
+                proven: false,
+                text: "container-custody-unproven: daemon down".into(),
+            }
+        });
+        assert!(!c.proven && c.text.contains("oom_kill 1"), "{}", c.text);
+        let c = container_after_cgroup(true, "cgroup empty".into(), || executor::Custody {
+            proven: true,
+            text: "removed recorded container x; gone: true".into(),
+        });
+        assert!(c.proven, "{}", c.text);
     }
 }

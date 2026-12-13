@@ -1875,7 +1875,7 @@ pub fn doctor_lines(
         format!("  base {milli} millicores {memory} bytes (configured {cfg_milli}/{cfg_memory}); {}", notes.join("; ")),
         format!("  scope: systemd-run slice-inherit={scope_ok} controllers={carried:?} cpuset={}", if cpuset { "opted in" } else { "off (quota+thread-cap env; nproc may report the host)" }),
         format!("  probe {}: {} idle_secs={:?} {}", r.probe.kind, o.state, o.idle_secs, o.reason),
-        format!("  disk_quota {} (tools ok={quota_ok}); host profiles only, setup/checkout outside caps", r.disk_quota),
+        format!("  disk_quota {} (tools ok={quota_ok}); host profiles, or podman --cgroups=split network none (docker/oci-runner and egress/host containers refuse), setup/checkout outside caps", r.disk_quota),
     ], scope_ok && quota_ok
         && controllers(cpuset).iter().all(|c| carried.split_whitespace().any(|x| x == *c)))
 }
@@ -1919,6 +1919,7 @@ impl DiskImage {
         work: &Path,
         bytes: u64,
         storage: &Path,
+        container: bool,
     ) -> Result<DiskImage, String> {
         if bytes < DISK_QUOTA_MIN_BYTES {
             return Err(format!(
@@ -1955,7 +1956,21 @@ impl DiskImage {
             vec![
                 fuse2fs,
                 "-o".into(),
-                "rw,fakeroot".into(),
+                // A container bind needs allow_other, measured: crun
+                // stats the bind source as its user-namespace root
+                // (a subuid, not the mount owner), and FUSE without
+                // it answers EACCES before the payload starts. The
+                // mode-700 state root still bars every other local
+                // user from the path; crun holds the fd Podman
+                // opened as the owner. A box whose /etc/fuse.conf
+                // lacks user_allow_other refuses here by name, with
+                // fusermount's own words. Host jobs keep the tighter
+                // owner-only mount.
+                if container {
+                    "rw,fakeroot,allow_other".into()
+                } else {
+                    "rw,fakeroot".into()
+                },
                 image.display().to_string(),
                 work.display().to_string(),
             ],
@@ -2091,10 +2106,22 @@ fn block_ip_sockets() -> Result<(), String> {
 /// record an ungoverned host group for its successor, and only then
 /// exec argv without a shell. Cooperative nested tools inherit the job
 /// cgroup through the delegated-cgroup environment.
+///
+/// `--runtime` is the governed container shape: enter the leaf and
+/// exec the Podman CLI with no seccomp (Podman needs netlink to build
+/// the network namespace; the container's `none` is that namespace,
+/// not the CLI's socket filter) and no delegated-cgroup environment
+/// (the in-box cgroup is read-only, so exporting one would promise
+/// delegation EROFS refuses — inherited values go too).
 pub fn exec_helper(args: &[String]) -> Result<(), String> {
-    let (mut network, mut leaf, mut root, mut custody, mut i) =
-        ("none".to_string(), None, None, None, 0usize);
+    let (mut network, mut leaf, mut root, mut custody, mut runtime, mut i) =
+        ("none".to_string(), None, None, None, false, 0usize);
     while i < args.len() && args[i] != "--" {
+        if args[i] == "--runtime" {
+            runtime = true;
+            i += 1;
+            continue;
+        }
         let v = args.get(i + 1).ok_or("__exec: missing value")?.clone();
         match args[i].as_str() {
             "--network" => network = v,
@@ -2106,13 +2133,19 @@ pub fn exec_helper(args: &[String]) -> Result<(), String> {
         i += 2;
     }
     if custody.is_some() && (leaf.is_some() || root.is_some()) {
-        // One custody per attempt: a governed job's is its cgroup.
+        // No host record beside a cgroup (a governed container's
+        // second custody is its container record, never this one);
+        // this also refuses --runtime with --custody, as --runtime
+        // needs the leaf.
         return Err("__exec: --custody with a job cgroup".into());
     }
     let argv = args
         .get(i + 1..)
         .filter(|a| !a.is_empty())
         .ok_or("__exec: no argv")?;
+    if runtime && (leaf.is_none() || root.is_some()) {
+        return Err("__exec: --runtime needs --cgroup and no --job-cgroup".into());
+    }
     if let Some(leaf) = &leaf {
         let _ = std::fs::write("/proc/self/oom_score_adj", "500");
         cg_write(
@@ -2120,13 +2153,19 @@ pub fn exec_helper(args: &[String]) -> Result<(), String> {
             &std::process::id().to_string(),
         )?;
     }
-    if network == "none" {
+    // Runtime: no filter, no delegation promise; the namespace is
+    // Podman's.
+    if !runtime && network == "none" {
         block_ip_sockets()?;
-    } else if network != "host" {
+    } else if !runtime && network != "host" {
         return Err(format!("network-{network}-unenforceable: host payload"));
     }
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
+    if runtime {
+        cmd.env_remove("FARMD_DELEGATED_CGROUP")
+            .env_remove("DAGRUN_DELEGATED_CGROUP");
+    }
     if let Some(root) = root {
         cmd.env("FARMD_DELEGATED_CGROUP", &root)
             .env("DAGRUN_DELEGATED_CGROUP", &root);

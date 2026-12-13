@@ -2,7 +2,7 @@
 //!
 //! The reference server holds durable file-per-record state; workers dial
 //! out, claim only when local admission allows (config, veto file, current
-//! accounting, and, for governed host profiles, foreground presence), run
+//! accounting, and, for governed profiles, foreground presence), run
 //! worker-configured profiles (a job record never carries a command),
 //! renew a fenced lease, and return logs and declared artifacts. The same
 //! client verbs also run on HTCondor (see `htcondor`). No wide-area safety
@@ -18,7 +18,8 @@
 //! current/last attempt's (a fresh claim resets log and artifacts; attempt
 //! history keeps the reasons), and a `get-log` verb joins the plan's verb
 //! list because collecting a durable log needs it. The optional
-//! foreground-aware governor ([`governor`]) governs host profiles only;
+//! foreground-aware governor ([`governor`]) governs host profiles and
+//! Podman `network="none"` profiles (`--cgroups=split` in the job cgroup);
 //! a worker without a governor block admits from its config, veto file,
 //! and accounting alone.
 

@@ -1752,6 +1752,8 @@ fn wrapper_run(
         },
         &profile.network,
         None,
+        // A governed config refused above, whole.
+        None,
     )
     .inspect_err(|_| {
         log_stop.store(true, Ordering::SeqCst);

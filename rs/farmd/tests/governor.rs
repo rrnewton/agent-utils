@@ -946,13 +946,74 @@ fn governed_config_refusals() {
         "profiles": profiles, "governor": gov})
     };
     let d = "a".repeat(64);
-    let e = load(base(
-        json!({"c": {"argv": ["/bin/true"], "classes": ["ci"],
-        "executor": {"kind": "podman", "image": format!("x/y@sha256:{d}")}}}),
-        json!({"profile": "devserver"}),
+    // The refusal narrows: governed podman network none loads
+    // (disk mechanism and all); every other container shape, and a
+    // pids limit the root cannot hold beside the runtime, refuse.
+    let boxed = |ex: Value, extra: Value| {
+        let mut p = json!({"argv": ["/bin/true"], "classes": ["ci"], "executor": ex});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        json!({"c": p})
+    };
+    let gov = json!({"profile": "desktop", "disk_quota": "ext4-image"});
+    let img = format!("x/y@sha256:{d}");
+    assert!(load(base(
+        boxed(json!({"kind": "podman", "image": img}), json!({})),
+        gov.clone()
     ))
-    .unwrap_err();
-    assert!(e.starts_with("governor-container-nesting-unproven"), "{e}");
+    .is_ok());
+    for (profiles, g, why) in [
+        (
+            boxed(json!({"kind": "docker", "image": img}), json!({})),
+            gov.clone(),
+            "governor-container-nesting-unproven",
+        ),
+        (
+            boxed(
+                json!({"kind": "oci-runner", "image": img, "binary": "/bin/true"}),
+                json!({}),
+            ),
+            gov.clone(),
+            "governor-container-nesting-unproven",
+        ),
+        (
+            boxed(
+                json!({"kind": "podman", "image": img}),
+                json!({"network": "egress"}),
+            ),
+            gov.clone(),
+            "governor-container-network-unproven",
+        ),
+        (
+            boxed(
+                json!({"kind": "podman", "image": img}),
+                json!({"network": "host"}),
+            ),
+            gov.clone(),
+            "governor-container-network-unproven",
+        ),
+        (
+            boxed(
+                json!({"kind": "podman", "image": img, "pids": 65}),
+                json!({}),
+            ),
+            json!({"profile": "desktop", "disk_quota": "ext4-image", "pids_per_job": 128}),
+            "governor-container-pids-over-root",
+        ),
+    ] {
+        let e = load(base(profiles, g)).unwrap_err();
+        assert!(e.starts_with(why), "{why}: {e}");
+    }
+    // Exactly at the root minus the runtime headroom loads.
+    assert!(load(base(
+        boxed(
+            json!({"kind": "podman", "image": img, "pids": 64}),
+            json!({})
+        ),
+        json!({"profile": "desktop", "disk_quota": "ext4-image", "pids_per_job": 128}),
+    ))
+    .is_ok());
     let e = load(base(
         json!({"c": {"argv": ["/bin/true"], "classes": ["ci"], "network": "egress"}}),
         json!({"profile": "devserver"}),
