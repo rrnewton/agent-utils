@@ -89,6 +89,18 @@ pub trait ProcView {
     fn cgroup(&self, _pid: u32) -> Option<String> {
         None
     }
+    /// The process's kernel name (`/proc/PID/comm`), when readable:
+    /// how a lock holder is named, never by its command line (#2290).
+    fn comm(&self, _pid: u32) -> Option<String> {
+        None
+    }
+    /// The process's argument vector with its true boundaries, when
+    /// readable. Read only to derive an agentctl holder's subcommand
+    /// and target agent (#2290); never split out of [`Self::cmdline`],
+    /// whose spaces invent boundaries an argument may itself contain.
+    fn argv(&self, _pid: u32) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// The production [`ProcView`].
@@ -133,6 +145,12 @@ impl ProcView for PassProc {
     }
     fn cgroup(&self, pid: u32) -> Option<String> {
         LinuxProc.cgroup(pid)
+    }
+    fn comm(&self, pid: u32) -> Option<String> {
+        LinuxProc.comm(pid)
+    }
+    fn argv(&self, pid: u32) -> Option<Vec<String>> {
+        LinuxProc.argv(pid)
     }
 }
 
@@ -215,6 +233,14 @@ impl ProcView for LinuxProc {
         let text = String::from_utf8_lossy(&bytes);
         let joined = text.trim_end_matches('\0').replace('\0', " ");
         (!joined.is_empty()).then_some(joined)
+    }
+
+    fn comm(&self, pid: u32) -> Option<String> {
+        crate::lock_wait::comm_of(u64::from(pid))
+    }
+
+    fn argv(&self, pid: u32) -> Option<Vec<String>> {
+        crate::lock_wait::arguments_of(u64::from(pid))
     }
 
     fn fds(&self, pid: u32) -> Vec<FdTarget> {
@@ -421,6 +447,18 @@ fn waits_on(view: &dyn ProcView, table: &Table, pids: &[u32], locks: &str) -> Op
                 .map_or_else(|| "?".to_owned(), |text| bounded(&text))
         )
     };
+    // The waiting process is the sampled tool or step itself, so it
+    // keeps its bounded label. A lock holder can be any process on
+    // the host, so it is always named by pid, comm and, for an
+    // agentctl process, its derived action (#2290) — no tree
+    // membership is proved, and its command line never appears.
+    let holder_named = |pid: u32| {
+        crate::lock_wait::who(&crate::lock_wait::report_for(
+            u64::from(pid),
+            view.comm(pid),
+            view.argv(pid).as_deref(),
+        ))
+    };
     let rows = lock_rows(locks);
     // Lower rank wins: the most specific cause anywhere in the tree explains it.
     let mut best: Option<(u8, String)> = None;
@@ -452,7 +490,7 @@ fn waits_on(view: &dyn ProcView, table: &Table, pids: &[u32], locks: &str) -> Op
                     Some(holder) => format!(
                         "{} waits on a file lock on {path} held by {}",
                         named(pid),
-                        named(holder)
+                        holder_named(holder)
                     ),
                     None => format!("{} waits on a file lock on {path}", named(pid)),
                 },
@@ -826,6 +864,12 @@ pub(crate) mod fake {
         pub io: BTreeMap<u32, u64>,
         pub wchan: BTreeMap<u32, String>,
         pub cmdline: BTreeMap<u32, String>,
+        /// Kernel name per process (#2290); `spawn` derives it from
+        /// the command's first word, as the kernel names a process.
+        pub comm: BTreeMap<u32, String>,
+        /// True argument boundaries, only where a test sets them
+        /// (#2290); never split out of the joined command string.
+        pub argv: BTreeMap<u32, Vec<String>>,
         pub fds: BTreeMap<u32, Vec<FdTarget>>,
         pub locks: String,
         pub files: BTreeMap<String, String>,
@@ -855,6 +899,30 @@ pub(crate) mod fake {
                 session,
             });
             self.cmdline.insert(pid, command.to_owned());
+            if let Some(name) = command
+                .split_whitespace()
+                .next()
+                .and_then(|first| Path::new(first).file_name())
+                .and_then(|name| name.to_str())
+            {
+                // The kernel's visible comm limit, 15 characters.
+                self.comm.insert(pid, name.chars().take(15).collect());
+            }
+            self
+        }
+
+        /// Give a spawned process true argument boundaries (#2290),
+        /// which a joined command string cannot carry.
+        pub fn with_argv(&mut self, pid: u32, argv: &[&str]) -> &mut Self {
+            self.argv
+                .insert(pid, argv.iter().map(|item| (*item).to_owned()).collect());
+            self
+        }
+
+        /// Make a spawned process's comm unreadable, as a vanished
+        /// holder's is (#2290).
+        pub fn comm_unreadable(&mut self, pid: u32) -> &mut Self {
+            self.comm.remove(&pid);
             self
         }
 
@@ -912,6 +980,12 @@ pub(crate) mod fake {
         }
         fn cmdline(&self, pid: u32) -> Option<String> {
             self.cmdline.get(&pid).cloned()
+        }
+        fn comm(&self, pid: u32) -> Option<String> {
+            self.comm.get(&pid).cloned()
+        }
+        fn argv(&self, pid: u32) -> Option<Vec<String>> {
+            self.argv.get(&pid).cloned()
         }
         fn fds(&self, pid: u32) -> Vec<FdTarget> {
             self.fds.get(&pid).cloned().unwrap_or_default()
@@ -1024,20 +1098,78 @@ mod tests {
         assert!(sample(&proc, 999, None).is_none());
     }
 
-    #[test]
-    fn a_tool_blocked_on_a_file_lock_names_the_holder() {
+    /// The harness tool asleep on a file lock held by PID 900, whose
+    /// joined command string is `holder`.
+    fn lock_waiter(holder: &str) -> FakeProc {
         let mut proc = harness();
         proc.spawn(201, 200, 'S', "cargo build --release")
             .sleep_in(200, "do_wait")
             .sleep_in(201, "locks_lock_inode_wait")
             .open(201, 3, "/work/target/release/.cargo-lock", Some("00:2e:77"))
-            .spawn(900, 1, 'S', "cargo test --workspace");
+            .spawn(900, 1, 'S', holder);
         proc.locks = "7: FLOCK  ADVISORY  WRITE 900 00:2e:77 0 EOF\n7: -> FLOCK  ADVISORY  WRITE 201 00:2e:77 0 EOF\n".to_owned();
+        proc
+    }
+
+    #[test]
+    fn a_tool_blocked_on_a_file_lock_names_the_holder() {
+        // #2290: the holder can be any host process, so only its pid
+        // and comm appear; the sampled tool keeps its bounded label.
+        let mut proc = lock_waiter("cargo test SENTINEL-private-argument");
+        proc.with_argv(
+            900,
+            &[
+                "cargo",
+                "test",
+                "a path with spaces",
+                "SENTINEL-private-argument",
+            ],
+        );
         let tool = &sample(&proc, 100, None).unwrap().items[0];
         assert_eq!(
             tool.waits_on.as_deref(),
-            Some("`cargo build --release` (PID 201) waits on a file lock on /work/target/release/.cargo-lock held by `cargo test --workspace` (PID 900)")
+            Some("`cargo build --release` (PID 201) waits on a file lock on /work/target/release/.cargo-lock held by PID 900 (cargo)")
         );
+        assert!(!tool.waits_on.as_deref().unwrap().contains("SENTINEL"));
+    }
+
+    #[test]
+    fn an_agentctl_lock_holder_is_named_by_its_action_and_a_vanished_one_by_pid() {
+        // #2290: true argv boundaries carry the space inside the
+        // registry path, which splitting the joined command line on
+        // whitespace would misread as the subcommand.
+        let argv = [
+            "/opt/bin/agentctl",
+            "--registry",
+            "/some where",
+            "send",
+            "liaison",
+            "--file",
+            "SENTINEL-private-argument",
+        ];
+        let mut proc = lock_waiter(
+            "/opt/bin/agentctl --registry /some where send liaison --file SENTINEL-private-argument",
+        );
+        proc.with_argv(900, &argv);
+        let waits = sample(&proc, 100, None).unwrap().items[0]
+            .waits_on
+            .clone()
+            .unwrap();
+        assert_eq!(
+            waits,
+            "`cargo build --release` (PID 201) waits on a file lock on /work/target/release/.cargo-lock held by PID 900 (agentctl send liaison)"
+        );
+        assert!(!waits.contains("SENTINEL"), "{waits}");
+
+        // A holder whose comm cannot be read is its pid alone, even
+        // when its argv would name an action (#2217's rendering).
+        proc.comm_unreadable(900);
+        let waits = sample(&proc, 100, None).unwrap().items[0]
+            .waits_on
+            .clone()
+            .unwrap();
+        assert!(waits.ends_with("held by PID 900"), "{waits}");
+        assert!(!waits.contains("SENTINEL"), "{waits}");
     }
 
     #[test]

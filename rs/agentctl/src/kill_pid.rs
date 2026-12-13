@@ -27,6 +27,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 /// Signal names `kill-pid` accepts; anything else is a usage error.
 pub const SIGNALS: [(&str, i32); 8] = [
@@ -69,6 +70,16 @@ impl ProcessInfo {
     }
 }
 
+/// Full lowercase hex SHA-256 of the UTF-8 bytes of `argv` joined by
+/// one NUL, with no trailing NUL (#2290), identical in both editions.
+/// The NUL keeps `["a b", "c"]` apart from `["a", "b c"]`, which a
+/// space-joined digest would collide. This digests the already-lossy
+/// decoded argv [`ProcessInfo`] holds, not the raw `/proc` bytes, and
+/// it proves no identity: matching and the pidfd recheck do that.
+fn cmdline_sha256(argv: &[String]) -> String {
+    format!("{:x}", Sha256::digest(argv.join("\0").as_bytes()))
+}
+
 /// One systemd user unit and its main PID (0 when it has none).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitInfo {
@@ -96,8 +107,11 @@ pub struct KillReport {
     pub pid: u64,
     /// Signal name that was sent.
     pub signal_name: String,
-    /// Command line that was verified.
-    pub cmdline: String,
+    /// Kernel command name of the signalled process (#2290).
+    pub comm: String,
+    /// SHA-256 of the verified argv (#2290): enough to tell two runs
+    /// apart, never the command line itself.
+    pub cmdline_sha256: String,
     /// Start time that was verified.
     pub starttime: u64,
     /// Working directory that was verified.
@@ -111,7 +125,8 @@ pub struct KillReport {
 pub struct KillRefused {
     /// Stable refusal reason, the same in both editions.
     pub reason: &'static str,
-    /// Human detail naming the process and the expectation it failed.
+    /// Human detail naming the process and why it was refused, never
+    /// its command line (#2290).
     pub detail: String,
 }
 
@@ -438,12 +453,20 @@ pub fn evaluate(
         ));
     }
     if !process.cmdline().contains(expect_cmdline) {
+        // #2290: this check runs before start time and ownership, so
+        // a wrong or reused pid is exactly the case protected. The
+        // detail names pid and comm only; neither the target's
+        // command line nor the expectation is echoed.
         return Err(refused(
             "cmdline-mismatch",
-            format!(
-                "pid {pid} runs {:?}, which does not contain the expected {expect_cmdline:?}",
-                process.cmdline()
-            ),
+            if process.comm.is_empty() {
+                format!("pid {pid} does not contain the expected command-line text")
+            } else {
+                format!(
+                    "pid {pid} ({}) does not contain the expected command-line text",
+                    process.comm
+                )
+            },
         ));
     }
     if process.starttime != expect_start {
@@ -600,12 +623,17 @@ pub fn guarded_kill(
     let actor = request.actor.map(str::to_owned).unwrap_or_else(|| {
         std::env::var("AGENTCTL_AGENT").unwrap_or_else(|_| "unknown".to_owned())
     });
+    let digest = cmdline_sha256(&checked.argv);
+    // v2 (#2290): v1 always carried the raw command line. An
+    // append-only log may hold v1 lines before v2 lines; old lines
+    // are not rewritten or scrubbed, this stops new disclosure.
     let record = json!({
-        "schema": "agentctl-kill-pid/v1",
+        "schema": "agentctl-kill-pid/v2",
         "time": stamp,
         "pid": request.pid,
         "signal": request.signal_name,
-        "cmdline": checked.cmdline(),
+        "comm": checked.comm,
+        "cmdline_sha256": digest,
         "starttime": checked.starttime,
         "cwd": checked.cwd,
         "actor": actor,
@@ -635,7 +663,8 @@ pub fn guarded_kill(
     Ok(KillReport {
         pid: request.pid,
         signal_name: request.signal_name.to_owned(),
-        cmdline: checked.cmdline(),
+        comm: checked.comm,
+        cmdline_sha256: digest,
         starttime: checked.starttime,
         cwd: checked.cwd,
         log_path,
@@ -837,7 +866,7 @@ mod tests {
         assert_eq!(killer.sent.borrow().as_slice(), [(4242, libc::SIGTERM)]);
         let log = fs::read_to_string(registry.join(LOG_NAME)).expect("log");
         assert!(log.contains("\"pid\":4242"), "{log}");
-        assert!(log.contains("agentctl-kill-pid/v1"), "{log}");
+        assert!(log.contains("agentctl-kill-pid/v2"), "{log}");
     }
 
     #[test]
@@ -965,5 +994,107 @@ mod tests {
         let error = run(&registry, &proc, Vec::new(), &killer, 1, "sleep 60", 111)
             .expect_err("pid 1 must be refused");
         assert_eq!(error.reason, "protected-pid");
+    }
+
+    #[test]
+    fn refusal_report_and_log_never_carry_the_command_line() {
+        // #2290: a wrong pid must not print another process's argv, and
+        // the expectation is not echoed either; a performed kill records
+        // comm plus a digest of the verified argv, never the argv.
+        let (_dir, registry) = temp_registry();
+        let team_root = registry
+            .parent()
+            .expect("team root")
+            .to_string_lossy()
+            .into_owned();
+        let target = process(
+            4242,
+            &["sleep", "SENTINEL-private-argument"],
+            111,
+            Some(&team_root),
+        );
+        let proc = FakeProc {
+            processes: RefCell::new(BTreeMap::from([(4242, target)])),
+        };
+        let killer = FakeKiller::default();
+        let error = run(
+            &registry,
+            &proc,
+            Vec::new(),
+            &killer,
+            4242,
+            "SENTINEL-expected-text",
+            111,
+        )
+        .expect_err("mismatch must be refused");
+        assert_eq!(error.reason, "cmdline-mismatch");
+        assert_eq!(
+            error.detail,
+            "pid 4242 (sleep) does not contain the expected command-line text"
+        );
+        assert!(!error.detail.contains("SENTINEL"), "{}", error.detail);
+        assert!(killer.sent.borrow().is_empty());
+        assert!(!registry.join(LOG_NAME).exists(), "a refusal logs nothing");
+
+        // An empty comm leaves the pid alone.
+        let mut nameless = process(
+            4243,
+            &["sleep", "SENTINEL-private-argument"],
+            111,
+            Some(&team_root),
+        );
+        nameless.comm.clear();
+        let nameless = FakeProc {
+            processes: RefCell::new(BTreeMap::from([(4243, nameless)])),
+        };
+        let error = run(
+            &registry,
+            &nameless,
+            Vec::new(),
+            &killer,
+            4243,
+            "SENTINEL-expected-text",
+            111,
+        )
+        .expect_err("mismatch must be refused");
+        assert_eq!(
+            error.detail,
+            "pid 4243 does not contain the expected command-line text"
+        );
+
+        let report = run(&registry, &proc, Vec::new(), &killer, 4242, "sleep", 111)
+            .expect("owned target must be signalled");
+        assert_eq!(report.pid, 4242);
+        assert_eq!(report.comm, "sleep");
+        assert_eq!(
+            report.cmdline_sha256,
+            "6f4ed57472ade184efc0e49063419281f0abcf1c3bab7f7d8e9749533b7a23ed"
+        );
+        assert!(!format!("{report:?}").contains("SENTINEL"), "{report:?}");
+        let log = fs::read_to_string(registry.join(LOG_NAME)).expect("log");
+        assert!(!log.contains("SENTINEL"), "{log}");
+        let record: Value = serde_json::from_str(log.trim()).expect("log line");
+        assert_eq!(record["schema"], "agentctl-kill-pid/v2");
+        assert_eq!(record["comm"], "sleep");
+        // SHA-256 of "sleep\0SENTINEL-private-argument", no trailing NUL.
+        assert_eq!(
+            record["cmdline_sha256"],
+            "6f4ed57472ade184efc0e49063419281f0abcf1c3bab7f7d8e9749533b7a23ed"
+        );
+        assert_eq!(record["starttime"], 111);
+        assert_eq!(record["cwd"], team_root);
+        assert!(record.get("cmdline").is_none(), "{record}");
+
+        // The NUL join keeps argument boundaries a space join loses.
+        let argv = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<String>>()
+        };
+        assert_ne!(
+            cmdline_sha256(&argv(&["a b", "c"])),
+            cmdline_sha256(&argv(&["a", "b c"]))
+        );
     }
 }

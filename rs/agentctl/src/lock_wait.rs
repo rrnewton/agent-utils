@@ -112,7 +112,7 @@ pub(crate) fn comm_of(pid: u64) -> Option<String> {
 
 /// The argument vector of process `pid`, read only to derive the fields
 /// [`agentctl_action`] returns; it is never itself put in a report (#2217).
-fn arguments_of(pid: u64) -> Option<Vec<String>> {
+pub(crate) fn arguments_of(pid: u64) -> Option<Vec<String>> {
     let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let words: Vec<String> = raw
         .split(|byte| *byte == 0)
@@ -164,7 +164,7 @@ fn process_report(pid: u64) -> Value {
 }
 
 /// [`process_report`] from its read pieces, so tests can plant arguments.
-fn report_for(pid: u64, comm: Option<String>, arguments: Option<&[String]>) -> Value {
+pub(crate) fn report_for(pid: u64, comm: Option<String>, arguments: Option<&[String]>) -> Value {
     let mut report = json!({"pid": pid});
     if let Some(comm) = comm {
         report["comm"] = json!(comm);
@@ -410,7 +410,7 @@ pub fn longest_wait(report: &Value) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn who(process: &Value) -> String {
+pub(crate) fn who(process: &Value) -> String {
     let pid = process["pid"].as_u64().unwrap_or_default();
     let mut name = format!("PID {pid}");
     if let Some(comm) = process["comm"].as_str() {

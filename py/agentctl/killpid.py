@@ -20,6 +20,7 @@ only reach the exact process that was checked.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -82,6 +83,18 @@ class ProcessInfo:
         return " ".join(self.argv)
 
 
+def _cmdline_sha256(argv: tuple[str, ...]) -> str:
+    """Full lowercase hex SHA-256 of argv joined by one NUL (#2290).
+
+    No trailing NUL, identical in both editions. The NUL keeps
+    ``("a b", "c")`` apart from ``("a", "b c")``, which a space-joined
+    digest would collide. This digests the already-lossy decoded argv
+    :class:`ProcessInfo` holds, not the raw ``/proc`` bytes, and it
+    proves no identity: matching and the pidfd recheck do that.
+    """
+    return hashlib.sha256("\0".join(argv).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class UnitInfo:
     """One systemd user unit and its main PID (0 when it has none)."""
@@ -105,7 +118,8 @@ class KillReport:
 
     pid: int
     signal_name: str
-    cmdline: str
+    comm: str
+    cmdline_sha256: str
     starttime: int
     cwd: str | None
     log_path: Path
@@ -325,9 +339,14 @@ def evaluate(
     if pid <= 1 or pid == context.self_pid:
         raise KillRefused("protected-pid", f"pid {pid} is never a kill-pid target")
     if expect_cmdline not in process.cmdline:
+        # #2290: this check runs before start time and ownership, so
+        # a wrong or reused pid is exactly the case protected. The
+        # detail names pid and comm only; neither the target's
+        # command line nor the expectation is echoed.
+        named = f"pid {pid} ({process.comm})" if process.comm else f"pid {pid}"
         raise KillRefused(
             "cmdline-mismatch",
-            f"pid {pid} runs {process.cmdline!r}, which does not contain the expected {expect_cmdline!r}",
+            f"{named} does not contain the expected command-line text",
         )
     if process.starttime != expect_start:
         raise KillRefused(
@@ -404,12 +423,17 @@ def guarded_kill(
     )
     killer.send(pid, SIGNALS[signal_name], proc, checked)
     stamp = time.time() if now is None else now
+    digest = _cmdline_sha256(checked.argv)
+    # v2 (#2290): v1 always carried the raw command line. An
+    # append-only log may hold v1 lines before v2 lines; old lines
+    # are not rewritten or scrubbed, this stops new disclosure.
     record = {
-        "schema": "agentctl-kill-pid/v1",
+        "schema": "agentctl-kill-pid/v2",
         "time": stamp,
         "pid": pid,
         "signal": signal_name,
-        "cmdline": checked.cmdline,
+        "comm": checked.comm,
+        "cmdline_sha256": digest,
         "starttime": checked.starttime,
         "cwd": checked.cwd,
         "actor": os.environ.get("AGENTCTL_AGENT") or "unknown",
@@ -422,8 +446,9 @@ def guarded_kill(
     finally:
         os.close(descriptor)
     return KillReport(
-        pid=pid, signal_name=signal_name, cmdline=checked.cmdline,
-        starttime=checked.starttime, cwd=checked.cwd, log_path=log_path,
+        pid=pid, signal_name=signal_name, comm=checked.comm,
+        cmdline_sha256=digest, starttime=checked.starttime,
+        cwd=checked.cwd, log_path=log_path,
     )
 
 

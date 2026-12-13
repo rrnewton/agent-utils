@@ -199,9 +199,16 @@ pub struct ActionReceipt {
     pub finished_at: f64,
     /// Process exit the requesting CLI reports.
     pub exit_code: i32,
-    /// Command line the guarded kill verified, for a kill-pid action.
+    /// Kernel name of the signalled process, for a kill-pid action
+    /// (#2290). The evidence was always optional, so these fields
+    /// stay within v1: a legacy `matched_cmdline` is ignored on load
+    /// and dropped on the next rewrite, never surfaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matched_cmdline: Option<String>,
+    pub matched_comm: Option<String>,
+    /// SHA-256 of the argv the guarded kill verified, never the
+    /// command line itself (#2290).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_cmdline_sha256: Option<String>,
     /// Start ticks the guarded kill verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_start: Option<u64>,
@@ -280,9 +287,14 @@ pub struct ActionRecord {
     /// Process exit the requesting CLI reports when terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    /// Command line the guarded kill verified, for a kill-pid action.
+    /// Kernel name of the signalled process, for a kill-pid action
+    /// (#2290); a legacy `matched_cmdline` is ignored on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matched_cmdline: Option<String>,
+    pub matched_comm: Option<String>,
+    /// SHA-256 of the argv the guarded kill verified, never the
+    /// command line itself (#2290).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_cmdline_sha256: Option<String>,
     /// Start ticks the guarded kill verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_start: Option<u64>,
@@ -297,8 +309,10 @@ pub struct ActionRecord {
 /// What one performed guarded kill verified, for its receipt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KillEvidence {
-    /// Command line that was verified.
-    pub cmdline: String,
+    /// Kernel name of the signalled process (#2290).
+    pub comm: String,
+    /// SHA-256 of the verified argv, never the command line (#2290).
+    pub cmdline_sha256: String,
     /// Start ticks that were verified.
     pub starttime: u64,
     /// Working directory that was verified.
@@ -821,7 +835,8 @@ fn receipt_of(action: &ActionRecord) -> Option<ActionReceipt> {
         exit_code: action
             .exit_code
             .unwrap_or_else(|| terminal_exit_code(action)),
-        matched_cmdline: action.matched_cmdline.clone(),
+        matched_comm: action.matched_comm.clone(),
+        matched_cmdline_sha256: action.matched_cmdline_sha256.clone(),
         matched_start: action.matched_start,
         matched_cwd: action.matched_cwd.clone(),
         kill_log: action.kill_log.clone(),
@@ -894,7 +909,8 @@ fn reconcile_action_requests(directory: &Path, record: &mut DriverRecord) {
                     seen.started_at = receipt.started_at;
                     seen.finished_at = Some(receipt.finished_at);
                     seen.exit_code = Some(receipt.exit_code);
-                    seen.matched_cmdline = receipt.matched_cmdline;
+                    seen.matched_comm = receipt.matched_comm;
+                    seen.matched_cmdline_sha256 = receipt.matched_cmdline_sha256;
                     seen.matched_start = receipt.matched_start;
                     seen.matched_cwd = receipt.matched_cwd;
                     seen.kill_log = receipt.kill_log;
@@ -918,7 +934,8 @@ fn reconcile_action_requests(directory: &Path, record: &mut DriverRecord) {
             verify_ok: None,
             explicit_yes: None,
             exit_code: None,
-            matched_cmdline: None,
+            matched_comm: None,
+            matched_cmdline_sha256: None,
             matched_start: None,
             matched_cwd: None,
             kill_log: None,
@@ -936,7 +953,8 @@ fn reconcile_action_requests(directory: &Path, record: &mut DriverRecord) {
             entry.started_at = receipt.started_at;
             entry.finished_at = Some(receipt.finished_at);
             entry.exit_code = Some(receipt.exit_code);
-            entry.matched_cmdline = receipt.matched_cmdline;
+            entry.matched_comm = receipt.matched_comm;
+            entry.matched_cmdline_sha256 = receipt.matched_cmdline_sha256;
             entry.matched_start = receipt.matched_start;
             entry.matched_cwd = receipt.matched_cwd;
             entry.kill_log = receipt.kill_log;
@@ -1364,7 +1382,8 @@ fn run_queued_action<E: DriverEffects>(
         }
     };
     if let Some(kill) = &outcome.kill {
-        record.actions[index].matched_cmdline = Some(kill.cmdline.clone());
+        record.actions[index].matched_comm = Some(kill.comm.clone());
+        record.actions[index].matched_cmdline_sha256 = Some(kill.cmdline_sha256.clone());
         record.actions[index].matched_start = Some(kill.starttime);
         record.actions[index].matched_cwd = kill.cwd.clone();
         record.actions[index].kill_log = Some(kill.log_path.clone());
@@ -2400,7 +2419,8 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
                         detail: "process signalled".to_owned(),
                         escalation: None,
                         kill: Some(KillEvidence {
-                            cmdline: report.cmdline,
+                            comm: report.comm,
+                            cmdline_sha256: report.cmdline_sha256,
                             starttime: report.starttime,
                             cwd: report.cwd,
                             log_path: report.log_path.display().to_string(),
@@ -3077,6 +3097,127 @@ mod tests {
         assert_eq!(lost_row.status, "unknown");
         assert_eq!(lost_row.requester.proof, "claimed");
         assert_eq!(fake.acted.len(), 4, "the lost kill never re-ran");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_performed_kill_persists_comm_and_digest_never_the_command_line() {
+        // #2290: kick and restore-driver print the whole record, so a
+        // performed team kill must persist the same comm-plus-digest
+        // evidence as the direct CLI, within the v1 schemas.
+        const DIGEST: &str = "6f4ed57472ade184efc0e49063419281f0abcf1c3bab7f7d8e9749533b7a23ed";
+        let root = temp_root("kill-evidence");
+        let registry = root.join("registry");
+        let directory = prepare_driver_dir(&registry, Some(&root.join("state"))).unwrap();
+        let mut record = DriverRecord::new(&registry, &epoch("boot-a", None), 100.0);
+        record.abstract_state.driver = State::Verify;
+        save_record(&directory, &mut record, 100.0).unwrap();
+        let request = new_action_request(
+            &record.incident,
+            record.epoch.clone(),
+            "kill-1",
+            &TeamAction::KillPid {
+                pid: 4242,
+                expect_cmdline: "sleep".to_owned(),
+                expect_start: "111".to_owned(),
+                boot_id: "boot-a".to_owned(),
+                signal: None,
+            },
+            false,
+            RequesterRecord {
+                kind: "agent".to_owned(),
+                label: "test".to_owned(),
+                proof: "claimed".to_owned(),
+            },
+            100.0,
+        )
+        .unwrap();
+        let path = enqueue_action(&directory, &request).unwrap();
+        reconcile_action_requests(&directory, &mut record);
+        let queued = record.clone();
+        let mut fake = Fake::default();
+        fake.act_outcomes.push_back(ActionOutcome {
+            status: "done".to_owned(),
+            detail: "process signalled".to_owned(),
+            escalation: None,
+            kill: Some(KillEvidence {
+                comm: "sleep".to_owned(),
+                cmdline_sha256: DIGEST.to_owned(),
+                starttime: 111,
+                cwd: Some("/work/team".to_owned()),
+                log_path: "/work/team/.agentctl/kill-pid.jsonl".to_owned(),
+            }),
+        });
+        run_queued_action(&directory, &mut record, &mut fake, 100.0).unwrap();
+        save_record(&directory, &mut record, 100.0).unwrap();
+        assert_eq!(record.actions[0].status, "done", "{:?}", record.actions[0]);
+
+        let mut state: Value =
+            serde_json::from_str(&fs::read_to_string(directory.join("state.json")).unwrap())
+                .unwrap();
+        let mut request_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(state["schema"], "agentctl-team-driver/v1");
+        assert_eq!(request_doc["schema"], "agentctl-team-act-request/v1");
+        for row in [&state["actions"][0], &request_doc["receipt"]] {
+            assert_eq!(row["matched_comm"], "sleep", "{row}");
+            assert_eq!(row["matched_cmdline_sha256"], DIGEST, "{row}");
+            assert_eq!(row["matched_start"], 111, "{row}");
+            assert_eq!(row["matched_cwd"], "/work/team", "{row}");
+            assert_eq!(
+                row["kill_log"], "/work/team/.agentctl/kill-pid.jsonl",
+                "{row}"
+            );
+            assert!(row.get("matched_cmdline").is_none(), "{row}");
+        }
+
+        // Both reconcile branches restore the evidence from the
+        // request file alone: an entry state lost, and a queued
+        // entry whose terminal receipt it never saw.
+        let mut lost = record.clone();
+        lost.actions.clear();
+        reconcile_action_requests(&directory, &mut lost);
+        let mut seen = queued;
+        reconcile_action_requests(&directory, &mut seen);
+        for restored in [&lost.actions[0], &seen.actions[0]] {
+            assert_eq!(restored.status, "done");
+            assert_eq!(restored.matched_comm.as_deref(), Some("sleep"));
+            assert_eq!(restored.matched_cmdline_sha256.as_deref(), Some(DIGEST));
+            assert_eq!(restored.matched_start, Some(111));
+            assert_eq!(restored.matched_cwd.as_deref(), Some("/work/team"));
+            assert_eq!(
+                restored.kill_log.as_deref(),
+                Some("/work/team/.agentctl/kill-pid.jsonl")
+            );
+        }
+
+        // A legacy state and request carrying the raw command line
+        // load, and re-serializing either drops the field and its
+        // text; the files on disk are not retroactively scrubbed.
+        for row in [
+            state["actions"][0].as_object_mut().unwrap(),
+            request_doc["receipt"].as_object_mut().unwrap(),
+        ] {
+            row.remove("matched_comm");
+            row.remove("matched_cmdline_sha256");
+            row.insert(
+                "matched_cmdline".to_owned(),
+                json!("sleep SENTINEL-private-argument"),
+            );
+        }
+        fs::write(directory.join("state.json"), state.to_string()).unwrap();
+        fs::write(&path, request_doc.to_string()).unwrap();
+        let loaded = load_record(&directory, &registry).unwrap().unwrap();
+        assert_eq!(loaded.actions[0].matched_comm, None);
+        let reread = read_action_request(&path).unwrap();
+        assert_eq!(reread.receipt.as_ref().unwrap().matched_comm, None);
+        for text in [
+            serde_json::to_string(&loaded).unwrap(),
+            serde_json::to_string(&reread).unwrap(),
+        ] {
+            assert!(!text.contains("matched_cmdline"), "{text}");
+            assert!(!text.contains("SENTINEL"), "{text}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

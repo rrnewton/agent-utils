@@ -1738,7 +1738,10 @@ a dry run), 75 while queued/running or done with recovery still
 pending, 1 refused, failed, or unknown. The requester is proved from
 process ancestry when an agent, never from an environment claim. The
 driver record gains the latest manifest and an actions ledger mirrored
-from the request files; older readers ignore both fields.
+from the request files; older readers ignore both fields. A performed
+kill-pid action's evidence in that ledger and its request receipt is the
+matched comm plus a SHA-256 of the verified command line, never the
+command line itself.
 
 `agentctl team kick` starts or reports that driver, and
 `agentctl team restore-driver` runs it in the foreground:
@@ -2925,13 +2928,15 @@ commands the harness runs (the shells it starts them in), and the gate steps of
 any step runner among them that keeps an evidence journal (`journal.jsonl`, one
 `step_start` and `step_end` record per step) open. Between two passes a tool that used CPU or moved bytes is progressing,
 whatever the screen shows. One that did neither is blocked, and the kernel's
-wait channel and the tool's open files say on what: a file lock (the holder's
-PID and command come from `/proc/locks`), terminal input, a network socket, a
-pipe, or a child that is itself idle. A gate step is judged on its own, so one
-step stuck behind a lock is reported while its siblings run:
+wait channel and the tool's open files say on what: a file lock (the holder
+from `/proc/locks` is named by PID and comm, plus its derived subcommand
+and target agent for an agentctl process, never by its command line),
+terminal input, a network socket, a pipe, or a child that is itself idle.
+A gate step is judged on its own, so one step stuck behind a lock is
+reported while its siblings run:
 
 ```text
-- lane-a: gate step unit-tests blocked 40 min: `make unit-tests` (PID 300) waits on a file lock on /work/build/.lock held by `make release` (PID 900)
+- lane-a: gate step unit-tests blocked 40 min: `make unit-tests` (PID 300) waits on a file lock on /work/build/.lock held by PID 900 (make)
 ```
 
 With no tool running, a screen and token counter that have not moved for

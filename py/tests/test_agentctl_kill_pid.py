@@ -88,7 +88,7 @@ def test_owned_child_is_signalled_and_logged(registry: Path) -> None:
     assert killer.sent == [(4242, int(signal.SIGTERM))]
     log = (registry / "kill-pid.jsonl").read_text(encoding="utf-8")
     record = json.loads(log)
-    assert record["schema"] == "agentctl-kill-pid/v1"
+    assert record["schema"] == "agentctl-kill-pid/v2"
     assert record["pid"] == 4242
     assert record["signal"] == "TERM"
     assert record["starttime"] == 111
@@ -172,3 +172,50 @@ def test_cli_parses_kill_pid() -> None:
     assert args.expect_cmdline == "sleep 60"
     assert args.expect_start == 111
     assert args.signal_name == "TERM"
+
+
+def test_refusal_report_and_log_never_carry_the_command_line(registry: Path) -> None:
+    # #2290, the same table as the Rust edition: a wrong pid must not
+    # print another process's argv, and the expectation is not echoed
+    # either; a performed kill records comm plus a digest of the
+    # verified argv, never the argv.
+    team_root = str(registry.parent)
+    view = FakeProc({4242: proc(
+        4242, ("sleep", "SENTINEL-private-argument"), 111, team_root)})
+    killer = FakeKiller()
+    with pytest.raises(KillRefused) as caught:
+        kill(registry, view, FakeUnits(), killer, 4242, "SENTINEL-expected-text", 111)
+    assert caught.value.reason == "cmdline-mismatch"
+    assert caught.value.detail == (
+        "pid 4242 (sleep) does not contain the expected command-line text")
+    assert "SENTINEL" not in caught.value.detail
+    assert killer.sent == []
+    assert not (registry / "kill-pid.jsonl").exists()
+
+    # An empty comm leaves the pid alone.
+    nameless = FakeProc({4243: ProcessInfo(
+        pid=4243, argv=("sleep", "SENTINEL-private-argument"), starttime=111,
+        cwd=team_root, cgroup="", comm="")})
+    with pytest.raises(KillRefused) as caught:
+        kill(registry, nameless, FakeUnits(), killer, 4243,
+             "SENTINEL-expected-text", 111)
+    assert caught.value.detail == (
+        "pid 4243 does not contain the expected command-line text")
+
+    report = kill(registry, view, FakeUnits(), killer, 4242, "sleep", 111)
+    assert getattr(report, "pid") == 4242
+    assert getattr(report, "comm") == "sleep"
+    assert getattr(report, "cmdline_sha256") == (
+        "6f4ed57472ade184efc0e49063419281f0abcf1c3bab7f7d8e9749533b7a23ed")
+    assert "SENTINEL" not in repr(report)
+    log = (registry / "kill-pid.jsonl").read_text(encoding="utf-8")
+    assert "SENTINEL" not in log
+    record = json.loads(log)
+    assert record["schema"] == "agentctl-kill-pid/v2"
+    assert record["comm"] == "sleep"
+    # SHA-256 of "sleep\0SENTINEL-private-argument", no trailing NUL.
+    assert record["cmdline_sha256"] == (
+        "6f4ed57472ade184efc0e49063419281f0abcf1c3bab7f7d8e9749533b7a23ed")
+    assert record["starttime"] == 111
+    assert record["cwd"] == team_root
+    assert "cmdline" not in record

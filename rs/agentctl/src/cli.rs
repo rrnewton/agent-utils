@@ -261,7 +261,7 @@ enum Commands {
     /// Signal one PID only when its command line and start time match what you recorded, and never the user manager, a user@ service, the Herdr server, another unit's main process, or a process this team cannot prove it owns. Use this instead of a raw kill
     #[command(
         name = "kill-pid",
-        after_help = "Example: agentctl kill-pid 1234 --expect-cmdline 'sleep 60' --expect-start 987654\n\nRefusals print the reason and exit 1; every kill is logged to REGISTRY/kill-pid.jsonl. Record the expectations from /proc/PID/cmdline and field 22 of /proc/PID/stat before you need them: a reused PID fails the start-time check and is refused."
+        after_help = "Example: agentctl kill-pid 1234 --expect-cmdline 'sleep 60' --expect-start 987654\n\nRefusals print the reason and exit 1; every kill is logged to REGISTRY/kill-pid.jsonl. A command-line mismatch names only pid and comm, and the success report and log record pid, comm and a command-line SHA-256, never the command line. Record the expectations from /proc/PID/cmdline and field 22 of /proc/PID/stat before you need them: a reused PID fails the start-time check and is refused."
     )]
     KillPid(KillPid),
     /// Relaunch a dead local agent by replaying its recorded launch spec and conversation, carrying its queued prompts into the new generation
@@ -5746,7 +5746,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         serde_json::json!({
                             "pid": report.pid,
                             "signal": report.signal_name,
-                            "cmdline": report.cmdline,
+                            "comm": report.comm,
+                            "cmdline_sha256": report.cmdline_sha256,
                             "starttime": report.starttime,
                             "cwd": report.cwd,
                             "log": report.log_path.display().to_string(),
@@ -7281,7 +7282,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         serde_json::json!({
                             "pid": report.pid,
                             "signal": report.signal_name,
-                            "cmdline": report.cmdline,
+                            "comm": report.comm,
+                            "cmdline_sha256": report.cmdline_sha256,
                             "starttime": report.starttime,
                             "cwd": report.cwd,
                             "log": report.log_path.display().to_string(),

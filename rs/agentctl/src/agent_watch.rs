@@ -17969,7 +17969,8 @@ mod tests {
     }
 
     /// A harness (PID 100) running `cargo build` (PID 201, under shell 200) that sleeps on a
-    /// file lock held by `cargo test` (PID 900).
+    /// file lock held by a `cargo` process (PID 900) carrying a sentinel
+    /// argument no notice may repeat (#2290).
     fn lock_waiter() -> FakeProc {
         let mut proc = FakeProc::default();
         proc.spawn(100, 1, 'S', "claude")
@@ -17978,7 +17979,7 @@ mod tests {
             .sleep_in(200, "do_wait")
             .sleep_in(201, "locks_lock_inode_wait")
             .open(201, 3, "/work/target/release/.cargo-lock", Some("00:2e:77"))
-            .spawn(900, 1, 'S', "cargo test --workspace");
+            .spawn(900, 1, 'S', "cargo test SENTINEL-private-argument");
         proc.locks = "7: FLOCK  ADVISORY  WRITE 900 00:2e:77 0 EOF\n7: -> FLOCK  ADVISORY  WRITE 201 00:2e:77 0 EOF\n".to_owned();
         proc
     }
@@ -18015,7 +18016,11 @@ mod tests {
         assert_eq!(report["episodes"][0]["kind"], "tool-blocked", "{report}");
         assert_eq!(
             only_notice(&notifier).lines().nth(1).unwrap(),
-            "- lane-a: tool blocked 31 min: `cargo build --release` (PID 201) waits on a file lock on /work/target/release/.cargo-lock held by `cargo test --workspace` (PID 900)"
+            "- lane-a: tool blocked 31 min: `cargo build --release` (PID 201) waits on a file lock on /work/target/release/.cargo-lock held by PID 900 (cargo)"
+        );
+        assert!(
+            !only_notice(&notifier).contains("SENTINEL"),
+            "the holder's argv never reaches the notice (#2290)"
         );
         pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
         let healthy = pass(&mut probe, &mut notifier, &mut state, 1_860.0, &options);
@@ -18079,7 +18084,7 @@ mod tests {
         assert_eq!(report["episodes"][0]["kind"], "tool-blocked", "{report}");
         assert_eq!(
             only_notice(&notifier).lines().nth(1).unwrap(),
-            "- lane-a: gate step rust-agentctl blocked 40 min: `cargo test -p agentctl` (PID 300) waits on a file lock on /work/rs/target/debug/.cargo-lock held by `cargo build --release` (PID 900)"
+            "- lane-a: gate step rust-agentctl blocked 40 min: `cargo test -p agentctl` (PID 300) waits on a file lock on /work/rs/target/debug/.cargo-lock held by PID 900 (cargo)"
         );
     }
 

@@ -654,7 +654,9 @@ def parser() -> argparse.ArgumentParser:
     kill_pid = command("kill-pid", "Signal one PID only when its command line and start time match what you "
         "recorded, and never the user manager, a user@ service, the Herdr server, another unit's main "
         "process, or a process this team cannot prove it owns. Refusals print the reason; every kill is "
-        "logged to REGISTRY/kill-pid.jsonl. Use this instead of a raw kill.",
+        "logged to REGISTRY/kill-pid.jsonl. A command-line mismatch names only pid and comm, and the "
+        "success report and log record pid, comm and a command-line SHA-256, never the command "
+        "line. Use this instead of a raw kill.",
         "agentctl kill-pid 1234 --expect-cmdline 'sleep 60' --expect-start 987654")
     kill_pid.add_argument("pid", type=_u64, metavar="PID", help="the single process to signal")
     kill_pid.add_argument("--expect-cmdline", required=True, metavar="TEXT",
@@ -839,7 +841,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
             print(json.dumps({
                 "pid": killed.pid, "signal": killed.signal_name,
-                "cmdline": killed.cmdline, "starttime": killed.starttime,
+                "comm": killed.comm, "cmdline_sha256": killed.cmdline_sha256,
+                "starttime": killed.starttime,
                 "cwd": killed.cwd, "log": str(killed.log_path),
             }, indent=2, sort_keys=True))
             return 0
