@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.12] - 2026-12-13
+
+### Fixed
+
+- Chat latency summaries now keep their profile and refuse corrupt state
+  (#3026 chat-latency-state-failures). A summary directory carries a
+  digest of every raw stamp in a name that always fits a path component,
+  so two model names a slug would join no longer share one summary and a
+  long-named profile folds; old directories still read and merge by the
+  stamps in their files. A summary that is present but truncated, of
+  another schema, profile or day, with a stage vector no fold wrote, or
+  past 1 MiB is refused with its bytes left alone instead of being reset,
+  and a pipe, link or directory where a summary, the jam file or a day's
+  rows belong can no longer hang a fold under the state lock. The weekly
+  export refuses an in-window summary it cannot read where a listing skips
+  it, a pipe at the export's path no longer stops the upkeep, and a day is
+  a real `YYYY-MM-DD` date, so 31 February is refused rather than read as
+  March. `chat_latency::load` returns a `Result`.
+
 ## [0.3.11] - 2026-12-13
 
 ### Fixed

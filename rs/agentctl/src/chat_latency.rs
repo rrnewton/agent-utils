@@ -13,6 +13,13 @@
 //! keeps one row of timings and stamps (no message text) per folded request,
 //! `latency-exports/<week>.json` the weekly export, and `latency-jams.jsonl`
 //! the jam windows. Everything is pruned after [`RETENTION_DAYS`].
+//!
+//! A summary directory is keyed by every raw stamp, in a name that always
+//! fits a path component, and a summary that is present but corrupt is
+//! refused with its bytes left alone rather than reset (#3026
+//! chat-latency-state-failures). The weekly export refuses an in-window
+//! summary it cannot read where a listing skips it, the jam and row files
+//! cannot hang a fold, and a day is a real `YYYY-MM-DD` date.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,9 +60,11 @@ pub fn bucket_of(millis: u64) -> usize {
         .unwrap_or(EDGES_MS.len())
 }
 
-/// A human bucket range such as `10-25 s`.
+/// A human bucket range such as `10-25 s`. A bucket past the last one is
+/// the last bucket, which is open-ended.
 #[must_use]
 pub fn bucket_label(bucket: usize) -> String {
+    let bucket = bucket.min(EDGES_MS.len());
     let lo = if bucket == 0 { 0 } else { EDGES_MS[bucket - 1] };
     if bucket >= EDGES_MS.len() {
         return format!("{}+", human(lo));
@@ -197,48 +206,245 @@ pub struct Summary {
     pub folded: u64,
 }
 
-/// The directory a summary lives in: `<state>/latency/<key>/`. A key whose #897 stamps are all
-/// unknown keeps the original `bridge+coordinator+model+effort+adapter` name; any other adds a
-/// digest of the stamps, so the name stays short whatever they hold.
+/// The directory a summary lives in: `<state>/latency/<key>/` (#3026
+/// chat-latency-state-failures). The readable part is the five original
+/// slugs, each cut to 43 characters here, and every name then carries a
+/// digest of the whole raw key: bridge, coordinator, model, effort,
+/// adapter, harness, launch profile, role and protocol, each
+/// length-prefixed so no separator a value can hold joins two keys, and
+/// the jammed flag. A slug alone cannot name a profile, because it
+/// lowercases, folds punctuation and non-ASCII away and truncates, so
+/// two ordinary model names shared one directory and the second folded
+/// into the first's raw values. The cut slugs and the 32 hex digits keep
+/// the longest name at 252 bytes, inside a path component. The digest is
+/// 128 bits of a hash, not the key itself, so it separates keys without
+/// naming them.
+///
+/// Old directories are not renamed, and a directory two profiles already
+/// shared cannot be unmixed. Readers scan every directory and group by
+/// the raw stamps in the files, so a day split between an old and a new
+/// directory merges in a listing and an export, prune judges both by
+/// their file days, and the old names age out under [`RETENTION_DAYS`].
 #[must_use]
 pub fn summary_dir(state: &Path, key: &FoldKey) -> PathBuf {
-    // "+" cannot appear in a slug, so key parts cannot collide.
+    use sha2::{Digest, Sha256};
+    // A slug is ASCII, so this cuts characters, and a plus cannot appear
+    // in one, so the readable parts stay readable as parts.
+    let cut = |value: &str| {
+        let slug = slug(value);
+        slug[..slug.len().min(43)].trim_end_matches('-').to_owned()
+    };
     let mut name = format!(
         "{}+{}+{}+{}+{}",
-        slug(&key.bridge),
-        slug(&key.coordinator),
-        slug(&key.model),
-        slug(&key.effort),
-        slug(&key.adapter)
+        cut(&key.bridge),
+        cut(&key.coordinator),
+        cut(&key.model),
+        cut(&key.effort),
+        cut(&key.adapter)
     );
-    let stamps = [&key.harness, &key.profile, &key.role, &key.protocol];
-    if key.jammed || stamps.iter().any(|stamp| stamp.as_str() != UNKNOWN) {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
-        for stamp in stamps {
-            digest.update(stamp.as_bytes());
-            digest.update([0]);
-        }
-        digest.update([u8::from(key.jammed)]);
-        let digest = digest.finalize();
-        name.push('+');
-        for byte in &digest[..8] {
-            name.push_str(&format!("{byte:02x}"));
-        }
+    let mut digest = Sha256::new();
+    digest.update(b"agentctl.chat-latency-summary-dir/1");
+    for field in [
+        &key.bridge,
+        &key.coordinator,
+        &key.model,
+        &key.effort,
+        &key.adapter,
+        &key.harness,
+        &key.profile,
+        &key.role,
+        &key.protocol,
+    ] {
+        digest.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.update([u8::from(key.jammed)]);
+    let digest = digest.finalize();
+    name.push('+');
+    for byte in &digest[..16] {
+        name.push_str(&format!("{byte:02x}"));
     }
     state.join("latency").join(name)
 }
 
-/// Load one summary file, or a fresh empty one.
-#[must_use]
-pub fn load(path: &Path, key: &FoldKey, day: &str) -> Summary {
-    if let Ok(raw) = std::fs::read(path) {
-        if let Ok(summary) = serde_json::from_slice(&raw) {
-            return summary;
+const SUMMARY_SCHEMA: &str = "agentctl.chat-latency/1";
+// One summary, at most. Every raw stamp comes out of a request record
+// capped at 512 KiB, the bridge is one path component and the histograms
+// are fixed, so a summary a record can ask this module to write is well
+// inside it. The well-under-a-kilobyte day in the module doc is a typical
+// size, not a bound, and a fold refuses an encoded summary past this
+// before writing, so it never writes a file its reader refuses.
+const MAX_SUMMARY_BYTES: usize = 1_024 * 1_024;
+
+/// One regular file of this account, or `None` when it is missing
+/// (#3026). No link is followed, so a dangling link is not missing, and
+/// `O_NONBLOCK` means a pipe where a summary or the jam file belongs is
+/// refused by the type check instead of blocking a fold under the state
+/// lock, and with it every bridge writer. The type and owner are asked
+/// through the descriptor. A capped summary, replaced by atomic rename,
+/// has its cap refused from the opened length before any byte is read,
+/// at most the cap plus one byte read, and any length change while it is
+/// read refused rather than returned in part. The uncapped jam file is
+/// appended in place, by the operator outside a fold's lock too, so it
+/// is a snapshot instead: exactly the opened length is read, bytes
+/// appended after that length was taken are ignored, and only a short
+/// read, which is shrinkage, is refused. A concurrent jam append can
+/// therefore not turn every jam into none; a partly visible final line
+/// is left for [`read_jams`] to skip as unparseable. No mode or
+/// link-count claim: summaries are written at the umask's mode inside
+/// the private state root, so the private contract the other state
+/// readers keep would refuse every summary already there. A same-length
+/// in-place rewrite during a read is not detected.
+fn read_regular_file(path: &Path, maximum: Option<usize>) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "{} is not a regular file of this account",
+            path.display()
+        ));
+    }
+    if let Some(maximum) =
+        maximum.filter(|maximum| metadata.len() > u64::try_from(*maximum).unwrap_or(u64::MAX))
+    {
+        return Err(format!(
+            "{} is {} bytes, over the {maximum}-byte latency limit",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    // Capped, one byte past the cap, so a summary that grows while it
+    // is read shows a length of its own instead of a torn copy.
+    // Uncapped, exactly the opened length, so the length check below
+    // can fail only on a short read and an append after the snapshot
+    // is ignored.
+    let limit = maximum.map_or(metadata.len(), |maximum| {
+        u64::try_from(maximum).unwrap_or(u64::MAX).saturating_add(1)
+    });
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+        return Err(format!("{} changed while it was read", path.display()));
+    }
+    Ok(Some(bytes))
+}
+
+/// A day that may be a path component: a real `YYYY-MM-DD` date.
+fn require_day(day: &str) -> Result<(), String> {
+    if day_number(day).is_some() {
+        Ok(())
+    } else {
+        Err(format!("{day:?} is not a YYYY-MM-DD date"))
+    }
+}
+
+/// Strict JSON judged as a summary (#3026): duplicate keys are refused
+/// rather than last-wins, the schema is exactly this one, the day is a
+/// real date, and every stage vector present has the fixed buckets and
+/// sums to at most `folded`. Missing known stages stay legal and unknown
+/// stages are kept, because the stage list has grown under this schema
+/// with the edges unchanged, so an old summary reads and a newer stage is
+/// not dropped by a fold. An unknown top-level key still goes at the next
+/// fold, which writes the fields it knows.
+fn decode_summary(path: &Path, bytes: &[u8]) -> Result<Summary, String> {
+    let summary: Summary = chat_subscription_plugin::decode_strict_json(bytes)
+        .map_err(|error| format!("{} is not a chat latency summary: {error}", path.display()))?;
+    if summary.schema != SUMMARY_SCHEMA {
+        return Err(format!(
+            "{} has schema {:?}, expected {SUMMARY_SCHEMA}",
+            path.display(),
+            summary.schema
+        ));
+    }
+    if day_number(&summary.day).is_none() {
+        return Err(format!(
+            "{} is for {:?}, which is not a YYYY-MM-DD date",
+            path.display(),
+            summary.day
+        ));
+    }
+    for (stage, counts) in &summary.stages {
+        if counts.len() != EDGES_MS.len() + 1 {
+            return Err(format!(
+                "{} stage {stage:?} has {} buckets, expected {}",
+                path.display(),
+                counts.len(),
+                EDGES_MS.len() + 1
+            ));
+        }
+        let total: u64 = counts.iter().map(|count| u64::from(*count)).sum();
+        if total > summary.folded {
+            return Err(format!(
+                "{} stage {stage:?} counts {total} requests of {} folded",
+                path.display(),
+                summary.folded
+            ));
         }
     }
-    Summary {
-        schema: "agentctl.chat-latency/1".to_owned(),
+    Ok(summary)
+}
+
+/// Load one summary file, or a fresh empty one when it is missing.
+/// Absence alone is fresh (#3026): a summary that is present but
+/// truncated, corrupt, unreadable, of another schema, another profile
+/// or another day, or with a stage vector no fold wrote, is refused with
+/// its bytes left alone instead of being reset or folded into.
+///
+/// # Errors
+/// `day` is not a real date, or the file is present and cannot be read
+/// as `key`'s summary of `day`.
+pub fn load(path: &Path, key: &FoldKey, day: &str) -> Result<Summary, String> {
+    require_day(day)?;
+    if let Some(bytes) = read_regular_file(path, Some(MAX_SUMMARY_BYTES))? {
+        let summary = decode_summary(path, &bytes)?;
+        let raw = [
+            &summary.bridge,
+            &summary.coordinator,
+            &summary.model,
+            &summary.effort,
+            &summary.adapter,
+            &summary.harness,
+            &summary.profile,
+            &summary.role,
+            &summary.protocol,
+        ];
+        let wanted = [
+            &key.bridge,
+            &key.coordinator,
+            &key.model,
+            &key.effort,
+            &key.adapter,
+            &key.harness,
+            &key.profile,
+            &key.role,
+            &key.protocol,
+        ];
+        if raw != wanted || summary.jammed != key.jammed || summary.day != day {
+            return Err(format!(
+                "{} is a summary of another profile or day",
+                path.display()
+            ));
+        }
+        return Ok(summary);
+    }
+    Ok(Summary {
+        schema: SUMMARY_SCHEMA.to_owned(),
         bridge: key.bridge.clone(),
         coordinator: key.coordinator.clone(),
         model: key.model.clone(),
@@ -255,7 +461,7 @@ pub fn load(path: &Path, key: &FoldKey, day: &str) -> Summary {
             .map(|stage| ((*stage).to_owned(), vec![0; EDGES_MS.len() + 1]))
             .collect(),
         folded: 0,
-    }
+    })
 }
 
 /// Write `bytes` to `path` through a unique temporary file, synced before the rename.
@@ -276,64 +482,170 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Fold one request's stage durations (milliseconds, missing = skipped)
-/// into its day file. Atomic tmp-plus-rename write.
+/// into its day file. Atomic tmp-plus-rename write. A summary already
+/// there that cannot be read as this profile's day is refused with its
+/// bytes left alone (#3026), and a bucket or `folded` at its maximum is
+/// an error rather than a panic under the caller's state lock.
 ///
 /// # Errors
-/// Returns an I/O or serialization error string.
+/// `day` is not a real date, the summary present is refused, a count is
+/// at its maximum, the encoded summary is past the reader's limit, or an
+/// I/O or serialization error.
 pub fn fold(
     state: &Path,
     key: &FoldKey,
     day: &str,
     durations: &[Option<u64>; STAGES.len()],
 ) -> Result<(), String> {
+    require_day(day)?;
     let dir = summary_dir(state, key);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{day}.json"));
-    let mut summary = load(&path, key, day);
+    let mut summary = load(&path, key, day)?;
     for (stage, duration) in STAGES.iter().zip(durations.iter()) {
         if let Some(millis) = duration {
-            summary
+            let bucket = &mut summary
                 .stages
                 .entry((*stage).to_owned())
-                .or_insert_with(|| vec![0; EDGES_MS.len() + 1])[bucket_of(*millis)] += 1;
+                .or_insert_with(|| vec![0; EDGES_MS.len() + 1])[bucket_of(*millis)];
+            *bucket = bucket
+                .checked_add(1)
+                .ok_or_else(|| format!("{} stage {stage:?} is at its maximum", path.display()))?;
         }
     }
-    summary.folded += 1;
+    summary.folded = summary
+        .folded
+        .checked_add(1)
+        .ok_or_else(|| format!("{} is at its maximum folded count", path.display()))?;
     let bytes = serde_json::to_vec(&summary).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_SUMMARY_BYTES {
+        return Err(format!(
+            "{} would be {} bytes, over the {MAX_SUMMARY_BYTES}-byte latency limit",
+            path.display(),
+            bytes.len()
+        ));
+    }
     write_atomic(&path, &bytes)
 }
 
-/// Every summary in the window, for the CLI.
-#[must_use]
-pub fn read_window(state: &Path, since: &str, until: &str) -> Vec<Summary> {
-    let mut out = Vec::new();
+/// The summary a scan found at `path`, which must carry its file's day.
+/// A scan cannot judge an old directory name, so a summary copied into a
+/// second directory is still counted twice.
+fn read_summary(path: &Path, day: &str) -> Result<Summary, String> {
+    let bytes = read_regular_file(path, Some(MAX_SUMMARY_BYTES))?
+        .ok_or_else(|| format!("cannot read {}: it is missing", path.display()))?;
+    let summary = decode_summary(path, &bytes)?;
+    if summary.day != day {
+        return Err(format!(
+            "{} is a summary of {}, not its file's day {day}",
+            path.display(),
+            summary.day
+        ));
+    }
+    Ok(summary)
+}
+
+/// Every summary in the window, in one scan behind the listing and the
+/// export (#3026). A missing `latency/` is empty, a non-directory entry
+/// and a file that is not a real day's `.json` are not summaries, and an
+/// in-window summary must read through the bounded regular-file reader,
+/// validate, and carry its file's day. The strict form errors on a
+/// directory it cannot list or a summary it cannot read, naming the
+/// path; the listing's form skips what fails. Ties in the sort break on
+/// the whole raw key and then the path, so the order is the same on every
+/// run, an old and a new directory for one day included. No cap on
+/// directories or files in a scan.
+fn scan_window(
+    state: &Path,
+    since: &str,
+    until: &str,
+    strict: bool,
+) -> Result<Vec<Summary>, String> {
     let root = state.join("latency");
-    let Ok(dirs) = std::fs::read_dir(&root) else {
-        return out;
+    let dirs = match std::fs::read_dir(&root) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if strict => {
+            return Err(format!("cannot list {}: {error}", root.display()));
+        }
+        Err(_) => return Ok(Vec::new()),
     };
-    for dir in dirs.flatten() {
-        let Ok(files) = std::fs::read_dir(dir.path()) else {
-            continue;
+    let mut out: Vec<(PathBuf, Summary)> = Vec::new();
+    for dir in dirs {
+        let dir = match dir {
+            Ok(dir) => dir,
+            Err(error) if strict => {
+                return Err(format!("cannot list {}: {error}", root.display()));
+            }
+            Err(_) => continue,
         };
-        for file in files.flatten() {
-            let name = file.file_name().to_string_lossy().into_owned();
-            let Some(day) = name.strip_suffix(".json") else {
+        match dir.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if strict => {
+                return Err(format!("cannot list {}: {error}", dir.path().display()));
+            }
+            Err(_) => continue,
+        }
+        let files = match std::fs::read_dir(dir.path()) {
+            Ok(files) => files,
+            Err(error) if strict => {
+                return Err(format!("cannot list {}: {error}", dir.path().display()));
+            }
+            Err(_) => continue,
+        };
+        for file in files {
+            let file = match file {
+                Ok(file) => file,
+                Err(error) if strict => {
+                    return Err(format!("cannot list {}: {error}", dir.path().display()));
+                }
+                Err(_) => continue,
+            };
+            let name = file.file_name();
+            let Some(day) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
                 continue;
             };
-            if day < since || day > until {
+            if day_number(day).is_none() || day < since || day > until {
                 continue;
             }
-            if let Ok(raw) = std::fs::read(file.path()) {
-                if let Ok(summary) = serde_json::from_slice::<Summary>(&raw) {
-                    out.push(summary);
-                }
+            let path = file.path();
+            match read_summary(&path, day) {
+                Ok(summary) => out.push((path, summary)),
+                Err(error) if strict => return Err(error),
+                Err(_) => {}
             }
         }
     }
+    fn fields(summary: &Summary) -> [&String; 10] {
+        [
+            &summary.model,
+            &summary.effort,
+            &summary.adapter,
+            &summary.day,
+            &summary.bridge,
+            &summary.coordinator,
+            &summary.harness,
+            &summary.profile,
+            &summary.role,
+            &summary.protocol,
+        ]
+    }
     out.sort_by(|a, b| {
-        (&a.model, &a.effort, &a.adapter, &a.day).cmp(&(&b.model, &b.effort, &b.adapter, &b.day))
+        fields(&a.1)
+            .cmp(&fields(&b.1))
+            .then(a.1.jammed.cmp(&b.1.jammed))
+            .then(a.0.cmp(&b.0))
     });
-    out
+    Ok(out.into_iter().map(|(_, summary)| summary).collect())
+}
+
+/// Every summary in the window, for a listing. A summary that cannot be
+/// read is skipped in silence here, where the weekly export refuses it
+/// (#3026).
+#[must_use]
+pub fn read_window(state: &Path, since: &str, until: &str) -> Vec<Summary> {
+    scan_window(state, since, until, false).unwrap_or_default()
 }
 
 /// Merge summaries of one profile across days: stage counts summed.
@@ -350,7 +662,7 @@ pub fn merge(summaries: &[&Summary]) -> BTreeMap<String, Vec<u32>> {
                 .or_insert_with(|| vec![0; EDGES_MS.len() + 1]);
             for (i, count) in counts.iter().enumerate() {
                 if i < target.len() {
-                    target[i] += count;
+                    target[i] = target[i].saturating_add(*count);
                 }
             }
         }
@@ -472,7 +784,7 @@ pub fn stages_json(group: &[&Summary]) -> serde_json::Map<String, serde_json::Va
             (
                 stage.clone(),
                 serde_json::json!({
-                    "n": counts.iter().sum::<u32>(),
+                    "n": counts.iter().map(|count| u64::from(*count)).sum::<u64>(),
                     "median": quantile_bucket(counts, 0.5).map(bucket_label),
                     "p90": quantile_bucket(counts, 0.9).map(bucket_label),
                     "counts": counts,
@@ -526,16 +838,31 @@ pub struct Jam {
     pub note: Option<String>,
 }
 
-/// Append one line to `path`, creating it private (0600).
+/// Append one line to `path`, creating it private (0600). No link is
+/// followed and `O_NONBLOCK` keeps a pipe at the jam file or a day's rows
+/// from blocking the open until a reader comes, under the caller's state
+/// lock (#3026); what was opened must be a regular file of this account
+/// before a byte is written.
 fn append_line(path: &Path, line: &str) -> Result<(), String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "{} is not a regular file of this account",
+            path.display()
+        ));
+    }
     file.write_all(format!("{line}\n").as_bytes())
         .map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -560,15 +887,25 @@ pub fn append_jam(state: &Path, jam: &Jam) -> Result<(), String> {
 }
 
 /// Every readable jam window; a line that does not parse is skipped.
+/// Missing, a pipe, a link or another account's file is no jams, so a
+/// pipe here cannot hang the fold that reads the jams first (#3026). No
+/// cap: the file is [`RETENTION_DAYS`] of blocked deliveries and operator
+/// notes and no writer bounds it, so a number here would be invented.
+/// It is read as a snapshot of its opened length, because the operator
+/// appends in place outside a fold's lock, so an append racing the read
+/// is ignored rather than turning every jam into none. A jam line is
+/// not revalidated.
 #[must_use]
 pub fn read_jams(state: &Path) -> Vec<Jam> {
-    std::fs::read_to_string(state.join(JAMS_FILE))
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    let Ok(Some(bytes)) = read_regular_file(&state.join(JAMS_FILE), None) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
 }
 
 /// Whether `at_millis` falls inside any of `jams`.
@@ -625,8 +962,9 @@ pub fn jam_cause(error: &str) -> Option<&'static str> {
 /// Append one stamped request row (timings and stamps, no text) to its day's archive.
 ///
 /// # Errors
-/// An I/O or serialization error.
+/// `day` is not a real date, or an I/O or serialization error.
 pub fn append_record(state: &Path, day: &str, row: &serde_json::Value) -> Result<(), String> {
+    require_day(day)?;
     let dir = state.join(RECORDS_DIR);
     create_private_dir(&dir)?;
     let line = serde_json::to_string(row).map_err(|e| e.to_string())?;
@@ -642,14 +980,36 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-/// The day number (days since 1970-01-01) of `YYYY-MM-DD`.
+/// The day number (days since 1970-01-01) of a real `YYYY-MM-DD` date
+/// (#3026): exactly ten bytes, digits and the two hyphens, a year from 1
+/// to 9999 and the real month lengths under the Gregorian leap rule, so
+/// 31 February is refused rather than read as a day in March.
 #[must_use]
 pub fn day_number(day: &str) -> Option<i64> {
-    let mut parts = day.splitn(3, '-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next()?.parse().ok()?;
-    let date: i64 = parts.next()?.parse().ok()?;
-    ((1..=12).contains(&month) && (1..=31).contains(&date)).then(|| days(year, month, date))
+    let bytes = day.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let number = |held: &[u8]| -> Option<i64> {
+        held.iter().try_fold(0i64, |value, byte| {
+            byte.is_ascii_digit()
+                .then(|| value * 10 + i64::from(byte - b'0'))
+        })
+    };
+    let (year, month, date) = (
+        number(&bytes[..4])?,
+        number(&bytes[5..7])?,
+        number(&bytes[8..])?,
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let length = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    ((1..=9999).contains(&year) && (1..=length).contains(&date)).then(|| days(year, month, date))
 }
 
 /// `YYYY-MM-DD` of a day number.
@@ -672,14 +1032,19 @@ pub fn iso_week(number: i64) -> (i64, String) {
 }
 
 /// Write the export of the ISO week starting on day number `monday`: every summary of its days,
-/// grouped by every stamp and by whether it was jammed. Timings only.
+/// grouped by every stamp and by whether it was jammed. Timings only. A
+/// summary in the week that cannot be read is an error naming it, and
+/// nothing is written (#3026), because an export of what was left would
+/// be kept for good and pruned on schedule. A missing `latency/` exports
+/// empty.
 ///
 /// # Errors
-/// An I/O or serialization error.
+/// A summary directory cannot be listed, an in-window summary cannot be
+/// read, or an I/O or serialization error.
 pub fn export_week(state: &Path, monday: i64, now_millis: u64) -> Result<PathBuf, String> {
     let (monday, label) = iso_week(monday);
     let (from, until) = (day_string(monday), day_string(monday + 6));
-    let summaries = read_window(state, &from, &until);
+    let summaries = scan_window(state, &from, &until, true)?;
     let mut dimensions = DIMENSIONS[1..].to_vec();
     dimensions.retain(|name| *name != "coordinator");
     let mut groups: BTreeMap<(Vec<String>, bool), Vec<&Summary>> = BTreeMap::new();
@@ -703,7 +1068,9 @@ pub fn export_week(state: &Path, monday: i64, now_millis: u64) -> Result<PathBuf
             row.insert("jammed".to_owned(), serde_json::json!(jammed));
             row.insert(
                 "folded".to_owned(),
-                serde_json::json!(group.iter().map(|s| s.folded).sum::<u64>()),
+                serde_json::json!(group
+                    .iter()
+                    .fold(0u64, |total, summary| total.saturating_add(summary.folded))),
             );
             row.insert(
                 "stages".to_owned(),
@@ -805,7 +1172,10 @@ pub fn prune(state: &Path, today: &str) -> usize {
 }
 
 /// The weekly upkeep the service runs (#897): once the export of the last full ISO week before
-/// `now_millis` is missing, write it, then prune. Returns the export written, if any.
+/// `now_millis` is missing, write it, then prune. Returns the export written, if any. Only a
+/// regular file, no link followed, counts as a written export (#3026), so a pipe at its path is
+/// replaced by the atomic rename instead of stopping the week and the prune; a regular but
+/// corrupt export still counts as written.
 ///
 /// # Errors
 /// The export cannot be written.
@@ -816,11 +1186,8 @@ pub fn maintain(state: &Path, now_millis: u64) -> Result<Option<PathBuf>, String
     };
     let (this_monday, _) = iso_week(number);
     let (last_monday, label) = iso_week(this_monday - 7);
-    if state
-        .join(EXPORTS_DIR)
-        .join(format!("{label}.json"))
-        .exists()
-    {
+    let held = state.join(EXPORTS_DIR).join(format!("{label}.json"));
+    if std::fs::symlink_metadata(&held).is_ok_and(|metadata| metadata.file_type().is_file()) {
         return Ok(None);
     }
     let path = export_week(state, last_monday, now_millis)?;
@@ -907,9 +1274,15 @@ mod tests {
             adapter: "tui".into(),
             ..FoldKey::unstamped("a-b", "c")
         };
-        assert!(summary_dir(Path::new("/s"), &key)
-            .to_string_lossy()
-            .ends_with("latency/a-b+c+m+e+tui"));
+        // #3026: the readable slugs, then 32 hex digits of whole-key digest.
+        let held = summary_dir(Path::new("/s"), &key);
+        let name = held.file_name().unwrap().to_str().unwrap();
+        let (readable, digest) = name.rsplit_once('+').unwrap();
+        assert_eq!(readable, "a-b+c+m+e+tui");
+        assert_eq!(digest.len(), 32);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(bucket_label(15), bucket_label(14), "past the last bucket");
+        assert_eq!(bucket_label(100), bucket_label(14));
         assert_eq!(slug(""), "unknown");
         let mut counts = vec![0; 15];
         counts[7] = 10;
@@ -1158,6 +1531,501 @@ mod tests {
         assert!(state.join(RECORDS_DIR).join("2026-11-05.jsonl").exists());
         assert_eq!(read_jams(&state).len(), 1);
         assert!(path.exists(), "a recent export stays");
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    /// One summary as a fold would have written it (#3026 fixtures).
+    fn held(key: &FoldKey, day: &str, folded: u64) -> Summary {
+        Summary {
+            schema: SUMMARY_SCHEMA.into(),
+            bridge: key.bridge.clone(),
+            coordinator: key.coordinator.clone(),
+            model: key.model.clone(),
+            effort: key.effort.clone(),
+            adapter: key.adapter.clone(),
+            harness: key.harness.clone(),
+            profile: key.profile.clone(),
+            role: key.role.clone(),
+            protocol: key.protocol.clone(),
+            jammed: key.jammed,
+            day: day.into(),
+            stages: STAGES
+                .iter()
+                .map(|stage| ((*stage).to_owned(), vec![0; EDGES_MS.len() + 1]))
+                .collect(),
+            folded,
+        }
+    }
+
+    fn key_of(summary: &Summary) -> FoldKey {
+        FoldKey {
+            bridge: summary.bridge.clone(),
+            coordinator: summary.coordinator.clone(),
+            model: summary.model.clone(),
+            effort: summary.effort.clone(),
+            adapter: summary.adapter.clone(),
+            harness: summary.harness.clone(),
+            profile: summary.profile.clone(),
+            role: summary.role.clone(),
+            protocol: summary.protocol.clone(),
+            jammed: summary.jammed,
+        }
+    }
+
+    fn put(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn make_fifo(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// On a thread, so a pipe regression fails a test instead of hanging
+    /// the suite in the open.
+    fn without_hanging<T: Send + 'static>(
+        what: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{what} must not hang"))
+    }
+
+    #[test]
+    fn raw_keys_a_slug_would_join_fold_apart() {
+        // #3026, through fold and the scan, not the name alone: every key
+        // here shared a slug or a stamp digest with another, under the
+        // same stamps where that is the point.
+        let state = scratch("raw-keys");
+        let stamped = FoldKey {
+            harness: "claude".into(),
+            profile: "coordinator".into(),
+            role: "liaison".into(),
+            protocol: "hands-delegating".into(),
+            ..key()
+        };
+        let model = |model: String| FoldKey {
+            model,
+            ..stamped.clone()
+        };
+        let opus = model("Claude Opus 4.5".into());
+        let keys = vec![
+            opus.clone(),
+            model("claude-opus-4-5".into()),
+            model(String::new()),
+            model("モデル".into()),
+            model("unknown".into()),
+            model(format!("{}one", "a".repeat(48))),
+            model(format!("{}two", "a".repeat(48))),
+            // A NUL separator joins these two stamp pairs into one input.
+            FoldKey {
+                model: "nul".into(),
+                harness: "a\0b".into(),
+                profile: "c".into(),
+                ..stamped.clone()
+            },
+            FoldKey {
+                model: "nul".into(),
+                harness: "a".into(),
+                profile: "b\0c".into(),
+                ..stamped.clone()
+            },
+            FoldKey {
+                jammed: true,
+                ..opus
+            },
+        ];
+        for (at, fold_key) in keys.iter().enumerate() {
+            for _ in 0..=at {
+                fold(&state, fold_key, "2026-11-05", &first(Some(10))).unwrap();
+            }
+        }
+        let all = read_window(&state, "2026-11-01", "2026-11-30");
+        assert_eq!(all.len(), keys.len(), "one summary a raw key: {all:?}");
+        for (at, fold_key) in keys.iter().enumerate() {
+            let summary = all
+                .iter()
+                .find(|summary| key_of(summary) == *fold_key)
+                .unwrap_or_else(|| panic!("no summary of {fold_key:?}"));
+            assert_eq!(summary.folded, at as u64 + 1, "{fold_key:?}");
+            assert_eq!(summary.stages["posted_to_admitted"][0], at as u32 + 1);
+        }
+        let by_model = group(&all, &["model"], false);
+        assert_eq!(by_model.len(), 8, "the jammed and NUL pairs share a model");
+        assert_eq!(by_model[&vec!["Claude Opus 4.5".to_owned()]].len(), 2);
+        assert_eq!(by_model[&vec!["claude-opus-4-5".to_owned()]].len(), 1);
+        // Five long parts still fit a path component, and fold.
+        let long = FoldKey {
+            bridge: "a".repeat(200),
+            coordinator: "b".repeat(200),
+            model: "c".repeat(200),
+            effort: "d".repeat(200),
+            adapter: "e".repeat(200),
+            ..stamped
+        };
+        let name = summary_dir(&state, &long);
+        assert_eq!(name.file_name().unwrap().len(), 252);
+        assert!(name.file_name().unwrap().len() <= 255);
+        fold(&state, &long, "2026-11-05", &first(Some(10))).unwrap();
+        assert_eq!(read_window(&state, "2026-11-01", "2026-11-30").len(), 11);
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn old_names_and_six_stages_still_read_and_merge() {
+        // #3026: old directories are not renamed. A day split between an
+        // old name, a six-stage summary with no #897 stamps and a new fold
+        // merges by the raw stamps in the files.
+        let state = scratch("old-names");
+        let mut old = held(&key(), "2026-11-05", 2);
+        old.stages.get_mut("posted_to_admitted").unwrap()[0] = 2;
+        put(
+            &state.join("latency/b+c+m+high+tui/2026-11-05.json"),
+            &serde_json::to_vec(&old).unwrap(),
+        );
+        let mut six = held(&key(), "2026-11-05", 3);
+        six.stages.get_mut("posted_to_admitted").unwrap()[0] = 3;
+        let mut six = serde_json::to_value(&six).unwrap();
+        let document = six.as_object_mut().unwrap();
+        for stamp in ["harness", "profile", "role", "protocol", "jammed"] {
+            document.remove(stamp);
+        }
+        document["stages"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|stage, _| STAGES[..6].contains(&stage.as_str()));
+        put(
+            &state.join("latency/older/2026-11-05.json"),
+            six.to_string().as_bytes(),
+        );
+        fold(&state, &key(), "2026-11-05", &first(Some(10))).unwrap();
+        let all = read_window(&state, "2026-11-01", "2026-11-30");
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(all.iter().any(|summary| summary.stages.len() == 6));
+        assert!(all.iter().all(|summary| key_of(summary) == key()));
+        let merged = merge(&all.iter().collect::<Vec<_>>());
+        assert_eq!(merged["posted_to_admitted"][0], 6);
+        assert_eq!(group(&all, &["model"], false).len(), 1);
+        // Counts a merge cannot hold saturate, and a stage total is u64.
+        let mut most = held(&key(), "2026-11-05", u64::from(u32::MAX) + 1);
+        most.stages.get_mut("posted_to_admitted").unwrap()[..2].copy_from_slice(&[u32::MAX, 1]);
+        let other = most.clone();
+        assert_eq!(merge(&[&most, &other])["posted_to_admitted"][0], u32::MAX);
+        assert_eq!(
+            stages_json(&[&most])["posted_to_admitted"]["n"],
+            u64::from(u32::MAX) + 1
+        );
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn a_present_summary_that_is_wrong_is_refused_alone() {
+        // #3026: absence alone is fresh. Each case leaves its bytes alone.
+        let state = scratch("refusals");
+        let path = summary_dir(&state, &key()).join("2026-11-05.json");
+        let valid = serde_json::to_value(held(&key(), "2026-11-05", 1)).unwrap();
+        let changed = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut document = valid.clone();
+            change(&mut document);
+            document.to_string().into_bytes()
+        };
+        let padded = |target: usize| {
+            let mut document = valid.clone();
+            document["pad"] = serde_json::json!("");
+            let room = target - document.to_string().len();
+            document["pad"] = serde_json::json!("x".repeat(room));
+            let bytes = document.to_string().into_bytes();
+            assert_eq!(bytes.len(), target);
+            bytes
+        };
+        let duplicate = valid
+            .to_string()
+            .replacen(
+                "\"stages\":{",
+                &format!("\"stages\":{{\"posted_to_admitted\":{:?},", vec![0; 15]),
+                1,
+            )
+            .into_bytes();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("truncated", b"{truncated".to_vec()),
+            (
+                "schema",
+                changed(&|d| d["schema"] = serde_json::json!("agentctl.chat-latency/2")),
+            ),
+            (
+                "another profile",
+                changed(&|d| d["model"] = serde_json::json!("other")),
+            ),
+            (
+                "another day",
+                changed(&|d| d["day"] = serde_json::json!("2026-11-06")),
+            ),
+            (
+                "short vector",
+                changed(&|d| d["stages"]["posted_to_admitted"] = serde_json::json!(vec![0; 14])),
+            ),
+            (
+                "long vector",
+                changed(&|d| d["stages"]["posted_to_admitted"] = serde_json::json!(vec![0; 16])),
+            ),
+            (
+                "past folded",
+                changed(&|d| d["stages"]["posted_to_admitted"][0] = serde_json::json!(2)),
+            ),
+            ("duplicate stage", duplicate),
+            ("over the cap", padded(MAX_SUMMARY_BYTES + 1)),
+            (
+                "folded at its maximum",
+                changed(&|d| d["folded"] = serde_json::json!(u64::MAX)),
+            ),
+        ];
+        for (what, bytes) in cases {
+            put(&path, &bytes);
+            let error = fold(&state, &key(), "2026-11-05", &first(Some(10))).expect_err(what);
+            assert!(
+                error.contains(&path.display().to_string()),
+                "{what}: {error}"
+            );
+            if what == "over the cap" {
+                assert!(error.contains(&MAX_SUMMARY_BYTES.to_string()), "{error}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what} bytes");
+        }
+        // At the cap, in a field this module does not know, it still reads.
+        put(&path, &padded(MAX_SUMMARY_BYTES));
+        assert_eq!(read_window(&state, "2026-11-01", "2026-11-30").len(), 1);
+        // A newer stage survives a fold, and a maximum bucket is an error.
+        let mut newer = held(&key(), "2026-11-05", 1);
+        newer.stages.insert("future_stage".into(), {
+            let mut counts = vec![0; 15];
+            counts[0] = 1;
+            counts
+        });
+        put(&path, &serde_json::to_vec(&newer).unwrap());
+        fold(&state, &key(), "2026-11-05", &first(Some(10))).unwrap();
+        let all = read_window(&state, "2026-11-01", "2026-11-30");
+        assert_eq!(all[0].stages["future_stage"][0], 1);
+        assert_eq!(all[0].folded, 2);
+        let mut most = held(&key(), "2026-11-05", u64::from(u32::MAX));
+        most.stages.get_mut("posted_to_admitted").unwrap()[0] = u32::MAX;
+        let bytes = serde_json::to_vec(&most).unwrap();
+        put(&path, &bytes);
+        let error = fold(&state, &key(), "2026-11-05", &first(Some(10))).unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn a_pipe_link_or_directory_summary_is_refused() {
+        use std::os::unix::fs::FileTypeExt;
+        let state = scratch("summary-kinds");
+        let path = summary_dir(&state, &key()).join("2026-11-05.json");
+        make_fifo(&path);
+        let worker = state.clone();
+        let error = without_hanging("a FIFO summary", move || {
+            fold(&worker, &key(), "2026-11-05", &first(Some(10)))
+        })
+        .unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        std::fs::remove_file(&path).unwrap();
+        // A link to a valid summary is not that summary.
+        let target = state.join("valid.json");
+        let bytes = serde_json::to_vec(&held(&key(), "2026-11-05", 1)).unwrap();
+        put(&target, &bytes);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(fold(&state, &key(), "2026-11-05", &first(Some(10))).is_err());
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = fold(&state, &key(), "2026-11-05", &first(Some(10))).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(path.is_dir());
+        // A fold never writes a summary its reader would refuse.
+        let huge = FoldKey {
+            model: "m".repeat(MAX_SUMMARY_BYTES),
+            ..key()
+        };
+        let error = fold(&state, &huge, "2026-11-05", &first(Some(10))).unwrap_err();
+        assert!(error.contains(&MAX_SUMMARY_BYTES.to_string()), "{error}");
+        assert!(!summary_dir(&state, &huge).join("2026-11-05.json").exists());
+        std::fs::remove_dir_all(&state).ok();
+        // A day that is not a date writes nothing, in either writer.
+        let state = scratch("bad-day");
+        assert!(fold(&state, &key(), "2026-02-31", &first(Some(10))).is_err());
+        assert!(append_record(&state, "../2026-11-05", &serde_json::json!({})).is_err());
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn the_export_refuses_what_a_listing_skips() {
+        // #3026: an export of what was left was kept for good.
+        let state = scratch("export-refuses");
+        fold(&state, &key(), "2026-11-05", &first(Some(10))).unwrap();
+        let corrupt = state.join("latency/corrupt/2026-11-05.json");
+        put(&corrupt, b"{truncated");
+        let monday = day_number("2026-11-02").unwrap();
+        let error = export_week(&state, monday, 1).unwrap_err();
+        assert!(error.contains(&corrupt.display().to_string()), "{error}");
+        assert!(!state.join(EXPORTS_DIR).exists(), "nothing written");
+        // The same file outside the week does not stop it.
+        std::fs::rename(&corrupt, state.join("latency/corrupt/2026-11-20.json")).unwrap();
+        let path = export_week(&state, monday, 1).unwrap();
+        let export: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(export["groups"].as_array().unwrap().len(), 1);
+        // A listing skips the corrupt, pipe, wrong-day and not-a-date
+        // files, and a loose entry that is no directory, and reads the rest.
+        make_fifo(&state.join("latency/pipe/2026-11-05.json"));
+        put(
+            &state.join("latency/wrong/2026-11-05.json"),
+            &serde_json::to_vec(&held(&key(), "2026-11-06", 1)).unwrap(),
+        );
+        put(&state.join("latency/old/2026-02-31.json"), b"{truncated");
+        put(&state.join("latency/loose.json"), b"{truncated");
+        let worker = state.clone();
+        let all = without_hanging("a listing past a pipe", move || {
+            read_window(&worker, "2026-11-01", "2026-11-30")
+        });
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].folded, 1);
+        std::fs::remove_dir_all(&state).ok();
+        // A missing latency root exports empty; one that cannot be listed
+        // in a summary directory is an error, not an empty week.
+        let state = scratch("export-empty");
+        let path = export_week(&state, monday, 1).unwrap();
+        let export: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(export["groups"].as_array().unwrap().len(), 0);
+        let locked = state.join("latency/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let error = export_week(&state, monday, 1).unwrap_err();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(error.contains(&locked.display().to_string()), "{error}");
+        }
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn pipes_cannot_stop_the_upkeep_or_hang_jams_and_rows() {
+        // #3026: a pipe at the export was a written export, and a pipe at
+        // the jams or a day's rows held the state lock.
+        let state = scratch("upkeep-pipe");
+        fold(&state, &key(), "2026-10-28", &first(Some(10))).unwrap();
+        make_fifo(&state.join(EXPORTS_DIR).join("2026-W44.json"));
+        // 2026-11-05 12:00 ET, as in the weekly test: last week is W44.
+        let path = maintain(&state, 1_793_898_000_000).unwrap().unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        let export: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(export["groups"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(&state).ok();
+
+        let state = scratch("jam-row-pipes");
+        let jam = Jam {
+            start_millis: 1_000,
+            end_millis: 5_000,
+            cause: "other".into(),
+            source: "operator".into(),
+            request: None,
+            note: Some("held".into()),
+        };
+        append_jam(&state, &jam).unwrap();
+        let jams = state.join(JAMS_FILE);
+        let mut text = std::fs::read_to_string(&jams).unwrap();
+        text.push_str("no jam here\n");
+        std::fs::write(&jams, &text).unwrap();
+        assert_eq!(read_jams(&state), std::slice::from_ref(&jam), "a bad line");
+        append_record(&state, "2026-11-05", &serde_json::json!({"key": "k"})).unwrap();
+        assert!(state.join(RECORDS_DIR).join("2026-11-05.jsonl").is_file());
+        // A pipe at the jams reads as none and refuses an append, by name.
+        std::fs::remove_file(&jams).unwrap();
+        make_fifo(&jams);
+        let worker = state.clone();
+        let held_jam = jam.clone();
+        let (read, appended) = without_hanging("a FIFO jam file", move || {
+            (read_jams(&worker), append_jam(&worker, &held_jam))
+        });
+        assert!(read.is_empty());
+        let error = appended.unwrap_err();
+        assert!(error.contains(&jams.display().to_string()), "{error}");
+        // So does a link, and a pipe at a day's rows refuses the row.
+        std::fs::remove_file(&jams).unwrap();
+        put(&state.join("elsewhere.jsonl"), text.as_bytes());
+        std::os::unix::fs::symlink(state.join("elsewhere.jsonl"), &jams).unwrap();
+        assert!(read_jams(&state).is_empty());
+        assert!(append_jam(&state, &jam).is_err());
+        assert_eq!(
+            std::fs::read_to_string(state.join("elsewhere.jsonl")).unwrap(),
+            text
+        );
+        let rows = state.join(RECORDS_DIR).join("2026-11-06.jsonl");
+        make_fifo(&rows);
+        let worker = state.clone();
+        let error = without_hanging("a FIFO day of rows", move || {
+            append_record(&worker, "2026-11-06", &serde_json::json!({"key": "k"}))
+        })
+        .unwrap_err();
+        assert!(error.contains(&rows.display().to_string()), "{error}");
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn a_day_is_a_real_date() {
+        // #3026, at the numbers the old function gave the real dates.
+        for (day, number) in [
+            ("2000-02-29", 11_016),
+            ("0001-01-01", -719_162),
+            ("9999-12-31", 2_932_896),
+            ("2026-11-05", 20_762),
+        ] {
+            assert_eq!(day_number(day), Some(number), "{day}");
+            assert_eq!(day_string(number), day);
+        }
+        for day in [
+            "2026-02-31",
+            "1900-02-29",
+            "2026-02-29",
+            "2026-04-31",
+            "0000-01-01",
+            "10000-01-01",
+            "2026-2-3",
+            "+2026-02-03",
+            "2026-+2-+3",
+            "2026-00-10",
+            "2026-01-00",
+            "2026-13-01",
+        ] {
+            assert_eq!(day_number(day), None, "{day}");
+        }
+        // Prune leaves a file named for 31 February alone, where the old
+        // day judged it as one named for March.
+        let state = scratch("prune-february");
+        let february = state.join("latency/old/2026-02-31.json");
+        put(&february, b"{}");
+        put(&state.join("latency/old/2026-01-01.json"), b"{}");
+        assert_eq!(prune(&state, "2026-11-05"), 1);
+        assert!(february.is_file());
         std::fs::remove_dir_all(&state).ok();
     }
 }
