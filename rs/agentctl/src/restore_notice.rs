@@ -5,9 +5,10 @@
 //! the restore revived gets one standard catch-up prompt. Everything is queued with
 //! `queue_identified`, never drained: a restore must not sit inside a send while a lane
 //! is mid-turn. Each kind carries a supersede key (#1372, on #1156), so a later
-//! boot's prompt replaces an earlier boot's still-undelivered one untyped instead
-//! of stacking in the inbox; the per-boot message ID still makes a same-boot
-//! rerun a no-op.
+//! epoch's prompt replaces an earlier epoch's still-undelivered one untyped instead
+//! of stacking in the inbox; the per-epoch message ID (#3039) still makes a
+//! same-epoch rerun a no-op, while a user-manager restart in the same boot gets
+//! identities of its own.
 //! is mid-turn, and a message that matters arrives with the next drain. Agents are
 //! addressed in the report's own order, which the restore built managers-first.
 
@@ -15,7 +16,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::restore::{resume_brief_template, RestoreConfig};
+use crate::restore::{resume_brief_template, RestoreConfig, RestoreEpoch};
 use crate::subagents::{ManagedAgents, ManagedApi};
 
 /// One queued message's outcome, as the report records it.
@@ -40,9 +41,9 @@ fn queued(
     }
 }
 
-/// The boot-scoped stable ID of one after-restore message.
-fn message_id(kind: &str, boot_id: &str, name: &str) -> String {
-    format!("restore-{kind}-{}-{name}", &boot_id[..8.min(boot_id.len())])
+/// The epoch-scoped stable ID of one after-restore message (#3039).
+fn message_id(kind: &str, epoch: &RestoreEpoch, name: &str) -> String {
+    format!("restore-{kind}-{}-{name}", epoch.message_key())
 }
 
 /// Post the restore summary to each bridge registry and queue each revived agent's
@@ -54,12 +55,12 @@ pub fn after_restore<A: ManagedApi + ?Sized>(
     config: &RestoreConfig,
     report: &Value,
     summary: Option<&str>,
-    boot_id: &str,
+    epoch: &RestoreEpoch,
 ) -> Value {
     let mut bridges = Vec::new();
     if let Some(summary) = summary {
         for other in &config.also_registered {
-            let id = message_id("imback", boot_id, &other.name);
+            let id = message_id("imback", epoch, &other.name);
             let result = (|| -> crate::subagents::Result<crate::agent::QueueResult> {
                 let manager = ManagedAgents::new(client, &other.registry)?;
                 manager.queue_identified(
@@ -91,8 +92,8 @@ pub fn after_restore<A: ManagedApi + ?Sized>(
                 let Some(name) = row["name"].as_str() else {
                     continue;
                 };
-                let id = message_id("catchup", boot_id, name);
-                let text = catch_up_text(name, row, boot_id);
+                let id = message_id("catchup", epoch, name);
+                let text = catch_up_text(name, row, report, epoch);
                 catch_up.push(queued(
                     name,
                     &id,
@@ -105,8 +106,8 @@ pub fn after_restore<A: ManagedApi + ?Sized>(
 }
 
 /// Queue the configured resume brief once per revived or promoted lane
-/// (#1131), under a per-boot message ID a same-boot rerun recognises as
-/// already queued. Returns the per-lane outcomes for the report, or
+/// (#1131), under a per-epoch message ID a same-epoch rerun recognises
+/// (#3039). Returns the per-lane outcomes for the report, or
 /// `Value::Null` when no template is in force. Skipped, excluded, and
 /// refused lanes receive nothing: they never came back to brief. The
 /// coordinator gets the recovery notice, not a brief.
@@ -115,7 +116,7 @@ pub fn resume_briefs<A: ManagedApi + ?Sized>(
     registry: &Path,
     config: &RestoreConfig,
     report: &Value,
-    boot_id: &str,
+    epoch: &RestoreEpoch,
 ) -> Value {
     let Some(template) = resume_brief_template(config) else {
         return Value::Null;
@@ -141,36 +142,61 @@ pub fn resume_briefs<A: ManagedApi + ?Sized>(
         let Some(name) = row["name"].as_str() else {
             continue;
         };
-        let id = message_id("brief", boot_id, name);
+        let id = message_id("brief", epoch, name);
         let text = render_resume_brief(template, config, report, row);
-        // A same-boot rerun recognises its brief by the id's definite state (#2874):
+        // A same-epoch rerun recognises its brief by the id's definite state (#2874):
         // a send naming an existing id answers that state instead of refusing the
-        // duplicate, so the receipt decides already-queued before anything queues.
-        let already = manager
+        // duplicate, so the receipt decides before anything queues. Only a brief
+        // in transit, held or delivered is already-queued (#3039): a failed or
+        // cancelled one briefed nobody, so it refuses by name and the coordinator
+        // counts the lane unbriefed. An unknown or unreadable receipt leaves the
+        // queue itself to answer.
+        let existing = manager
             .receipt(name, &id)
             .ok()
-            .filter(|(document, _)| document["state"] != "unknown");
-        let row_outcome = if already.is_some() {
-            json!({
+            .map(|(document, _)| document);
+        let row_outcome = match existing
+            .as_ref()
+            .and_then(|document| document["state"].as_str())
+        {
+            Some("pending" | "held" | "inflight" | "delivered") => json!({
                 "name": name,
                 "action": "already-queued",
                 "message_id": id,
                 "outcome": "already-queued",
-            })
-        } else {
-            match manager.queue_identified(name, &text, None, Some("restore-brief"), Some(&id)) {
-                Ok(result) => json!({
-                    "name": name,
-                    "action": "queued",
-                    "message_id": id,
-                    "outcome": json!(result)["outcome"],
-                }),
-                Err(error) => json!({
+            }),
+            Some(state @ ("failed" | "cancelled")) => {
+                let detail = existing
+                    .as_ref()
+                    .and_then(|document| {
+                        ["detail", "reason", "resend"]
+                            .into_iter()
+                            .find_map(|key| document[key].as_str().filter(|text| !text.is_empty()))
+                    })
+                    .unwrap_or("no reason recorded");
+                json!({
                     "name": name,
                     "action": "refused",
                     "message_id": id,
-                    "reason": error.to_string(),
-                }),
+                    "reason": format!("this epoch's brief is already {state}: {detail}"),
+                })
+            }
+            _ => {
+                match manager.queue_identified(name, &text, None, Some("restore-brief"), Some(&id))
+                {
+                    Ok(result) => json!({
+                        "name": name,
+                        "action": "queued",
+                        "message_id": id,
+                        "outcome": json!(result)["outcome"],
+                    }),
+                    Err(error) => json!({
+                        "name": name,
+                        "action": "refused",
+                        "message_id": id,
+                        "reason": error.to_string(),
+                    }),
+                }
             }
         };
         briefs.push(row_outcome);
@@ -212,11 +238,27 @@ fn render_resume_brief(
             report["report"].as_str().unwrap_or("?").to_owned(),
         ),
     ];
-    let mut rendered = template.to_owned();
-    for (name, value) in &values {
-        rendered = rendered.replace(&format!("{{{{{name}}}}}"), value);
-        rendered = rendered.replace(&format!("{{{{ {name} }}}}"), value);
+    // One pass over the template, exactly as validation reads it
+    // (#3039): any whitespace inside the braces renders, and a value
+    // is never rescanned, so a placeholder a slot reason happens to
+    // carry stays the reason's own text. A placeholder validation
+    // would have refused (unknown or unclosed) stays as written.
+    let mut rendered = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            break;
+        };
+        let name = after[..close].trim();
+        rendered.push_str(&rest[..open]);
+        match values.iter().find(|(known, _)| *known == name) {
+            Some((_, value)) => rendered.push_str(value),
+            None => rendered.push_str(&rest[open..open + 2 + close + 2]),
+        }
+        rest = &after[close + 2..];
     }
+    rendered.push_str(rest);
     rendered
 }
 
@@ -246,10 +288,21 @@ fn slot_outcome(row: &Value) -> (String, String) {
 }
 
 /// The one standard catch-up prompt. Fixed wording, so a lane can recognise it.
-fn catch_up_text(name: &str, row: &Value, boot_id: &str) -> String {
+/// What restarted follows the report (#3039), as the coordinator's notice
+/// does: a user-manager restart is never called a host restart, and a run
+/// that detected no restart claims none.
+fn catch_up_text(name: &str, row: &Value, report: &Value, epoch: &RestoreEpoch) -> String {
     let fresh = row["action"].as_str() == Some("revived-fresh");
+    let boot_id = &epoch.boot_id;
+    let restored = if report["manager_restart_detected"] == true {
+        format!("after the user manager restarted (boot {boot_id})")
+    } else if report["restart_detected"] == true {
+        format!("after the host restarted (boot {boot_id})")
+    } else {
+        format!("on the current boot {boot_id}")
+    };
     format!(
-        "[agentctl restore] {name}: you were restored after the host restarted (boot {boot_id}). \
+        "[agentctl restore] {name}: you were restored {restored}. \
          Read your queued messages first, then check the state of your work and continue where \
          you left off.{}",
         if fresh {
@@ -264,16 +317,90 @@ fn catch_up_text(name: &str, row: &Value, boot_id: &str) -> String {
 mod tests {
     use super::*;
 
+    fn epoch(manager: Option<&str>) -> RestoreEpoch {
+        RestoreEpoch {
+            boot_id: "boot-123456789".to_owned(),
+            user_manager: manager.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn catch_up_text_is_fixed_and_names_the_fresh_start() {
         let revived = json!({"name": "lane", "action": "revived"});
-        assert!(catch_up_text("lane", &revived, "boot-1").contains("continue where"));
-        assert!(!catch_up_text("lane", &revived, "boot-1").contains("started fresh"));
+        let host = json!({"restart_detected": true});
+        let text = catch_up_text("lane", &revived, &host, &epoch(None));
+        assert!(
+            text.contains("after the host restarted (boot boot-123456789)"),
+            "{text}"
+        );
+        assert!(text.contains("continue where"), "{text}");
+        assert!(!text.contains("started fresh"), "{text}");
         let fresh = json!({"name": "lane", "action": "revived-fresh"});
-        assert!(catch_up_text("lane", &fresh, "boot-1").contains("started fresh"));
+        assert!(catch_up_text("lane", &fresh, &host, &epoch(None)).contains("started fresh"));
+        // #3039: a user-manager restart is not a host restart, and a
+        // run that detected no restart claims none.
+        let manager = json!({"restart_detected": true, "manager_restart_detected": true});
+        let text = catch_up_text("lane", &fresh, &manager, &epoch(Some("invocation:m2")));
+        assert!(
+            text.contains("after the user manager restarted (boot boot-123456789)"),
+            "{text}"
+        );
+        assert!(!text.contains("host restarted"), "{text}");
+        assert!(text.contains("started fresh"), "{text}");
+        let text = catch_up_text("lane", &revived, &json!({}), &epoch(None));
+        assert!(
+            text.contains("on the current boot boot-123456789"),
+            "{text}"
+        );
+        assert!(!text.contains("restarted"), "{text}");
+        // An unknown manager keeps the legacy ID; a known one appends
+        // the epoch hash, never the manager identity.
         assert_eq!(
-            message_id("catchup", "boot-123456789", "lane"),
+            message_id("catchup", &epoch(None), "lane"),
             "restore-catchup-boot-123-lane"
+        );
+        assert_eq!(
+            message_id("catchup", &epoch(Some("invocation:m1")), "lane"),
+            "restore-catchup-boot-123-11dc89c0f1c7-lane"
+        );
+        assert_ne!(
+            message_id("catchup", &epoch(Some("invocation:m1")), "lane"),
+            message_id("catchup", &epoch(Some("invocation:m2")), "lane")
+        );
+    }
+
+    #[test]
+    fn a_brief_renders_every_legal_spacing_in_one_pass() {
+        // #3039: validation trims any whitespace inside the braces, so
+        // rendering does too, and a value is never rescanned.
+        let config = RestoreConfig::load(Path::new("/nonexistent-agentctl-3039")).unwrap();
+        let report = json!({
+            "boot_id": "boot-1", "boot_time": 10, "finished_at": 20,
+            "report": "/reports/boot-1.json",
+        });
+        let row = json!({
+            "name": "lane", "action": "revived",
+            "slot_owner": {
+                "slot": "slot01", "action": "refused",
+                "reason": "held {{report}} and {{ agent }}",
+                "remedy": "agentctl rebind-slot lane",
+            },
+        });
+        let text = render_resume_brief(
+            "{{  agent  }}|{{\tagent\n}}|{{slot_outcome}}|{{ report }}",
+            &config,
+            &report,
+            &row,
+        );
+        assert_eq!(
+            text,
+            "lane|lane|slot rebind REFUSED: held {{report}} and {{ agent }}; \
+             run agentctl rebind-slot lane|/reports/boot-1.json"
+        );
+        // What validation would have refused stays as written.
+        assert_eq!(
+            render_resume_brief("{{bogus}} {{agent", &config, &report, &row),
+            "{{bogus}} {{agent"
         );
     }
 }

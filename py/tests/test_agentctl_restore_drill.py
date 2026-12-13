@@ -44,6 +44,7 @@ asserts it is gone.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1303,21 +1304,30 @@ def test_restore_drill_happy_path_fresh_pane_slot_and_rerun(tmp_path: Path) -> N
         slot_owner = cast(dict[str, object], agent_rows["slotlane"]["slot_owner"])
         assert slot_owner["action"] == "transferred", report
         assert slot_owner["owner_pid"] == new_slot_pid
-        # One brief and one catch-up per revived lane, queued exactly once.
-        boot8 = _host_boot_id()[:8]
+        # One brief and one catch-up per revived lane, queued exactly once,
+        # under this epoch's IDs (#3039): the boot's first eight
+        # characters, plus the epoch hash when the manager is known.
+        boot = _host_boot_id()
+        manager = cast(dict[str, object], report["epoch"])["user_manager"]
+        epoch_key = boot[:8]
+        if isinstance(manager, str):
+            digest = hashlib.sha256(
+                boot.encode() + b"\0" + manager.encode()
+            ).hexdigest()
+            epoch_key = f"{epoch_key}-{digest[:12]}"
         for name in ("cheap", "prof", "slotlane"):
             assert drill.queued(name) == [
-                f"restore-brief-{boot8}-{name}.json",
-                f"restore-catchup-{boot8}-{name}.json",
+                f"restore-brief-{epoch_key}-{name}.json",
+                f"restore-catchup-{epoch_key}-{name}.json",
             ], name
             brief = json.loads(
                 drill.queued_path(
-                    name, f"restore-brief-{boot8}-{name}.json",
+                    name, f"restore-brief-{epoch_key}-{name}.json",
                 ).read_text(encoding="utf-8"),
             )
             assert name in cast(str, brief["text"])
             assert _host_boot_id() in cast(str, brief["text"])
-        assert drill.queued("coord") == [f"restore-{boot8}.json"]
+        assert drill.queued("coord") == [f"restore-{epoch_key}.json"]
 
         # An immediate rerun is a truthful no-op at the same exit class:
         # replayed rows, no second launch, no second brief.
@@ -1331,8 +1341,8 @@ def test_restore_drill_happy_path_fresh_pane_slot_and_rerun(tmp_path: Path) -> N
             assert len(drill.launches(session)) == 2, name
         for name in ("cheap", "prof", "slotlane"):
             assert drill.queued(name) == [
-                f"restore-brief-{boot8}-{name}.json",
-                f"restore-catchup-{boot8}-{name}.json",
+                f"restore-brief-{epoch_key}-{name}.json",
+                f"restore-catchup-{epoch_key}-{name}.json",
             ], name
         assert "(replayed)" in table
 

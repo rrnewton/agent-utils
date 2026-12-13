@@ -2116,41 +2116,48 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
             if let Some(lead) = self.config.coordinator.as_deref() {
                 let status = manager.status(lead).map_err(|error| error.to_string());
                 lead_up = self.coordinator_live(&[(lead.to_owned(), status)]);
-                let notice_id =
-                    format!("restore-{}", &record.boot_id[..8.min(record.boot_id.len())]);
-                let pending = matches!(
-                    manager.message_state(lead, &notice_id),
-                    Ok(Some(
-                        crate::agent::QueueMessageState::Pending
-                            | crate::agent::QueueMessageState::Inflight
-                    ))
-                );
-                if pending {
-                    let epoch = RestoreEpoch::from_report(&serde_json::json!({
-                        "boot_id": record.boot_id,
-                        "epoch": record.epoch,
-                    }));
-                    if let Some(epoch) = epoch {
-                        let shared_dir = crate::restore::default_report_dir();
-                        let finished = crate::restore::candidate_report_paths(
+                // #3039: the deadline is this record's epoch's notice,
+                // or the ID that epoch's own report records for a
+                // pre-upgrade one, timed from that report alone; an
+                // earlier epoch's pending notice or finish time in the
+                // same boot sets no deadline. A record whose epoch is
+                // unreadable (its load refuses one) sets none either.
+                // The incident ID stays deliberately boot-only.
+                if let Some(epoch) = RestoreEpoch::from_report(&serde_json::json!({
+                    "boot_id": record.boot_id,
+                    "epoch": record.epoch,
+                })) {
+                    let shared_dir = crate::restore::default_report_dir();
+                    let boot_report = crate::restore::candidate_report_paths(
+                        &self.registry,
+                        &self.config,
+                        &epoch.boot_id,
+                    )
+                    .into_iter()
+                    .find_map(|path| {
+                        let report = crate::restore::read_report(&path)?;
+                        crate::restore::report_counts_for_registry(
                             &self.registry,
                             &self.config,
-                            &epoch.boot_id,
+                            &path,
+                            &report,
+                            shared_dir.as_deref(),
                         )
-                        .into_iter()
-                        .find_map(|path| {
-                            let report = crate::restore::read_report(&path)?;
-                            crate::restore::report_counts_for_registry(
-                                &self.registry,
-                                &self.config,
-                                &path,
-                                &report,
-                                shared_dir.as_deref(),
-                            )
-                            .then_some(report)
-                        })
-                        .and_then(|found| found["finished_at"].as_f64());
-                        ack_deadline = finished
+                        .then_some(report)
+                    });
+                    let notice_id = epoch.notice_message_id(boot_report.as_ref());
+                    let pending = matches!(
+                        manager.message_state(lead, &notice_id),
+                        Ok(Some(
+                            crate::agent::QueueMessageState::Pending
+                                | crate::agent::QueueMessageState::Inflight
+                        ))
+                    );
+                    if pending {
+                        ack_deadline = boot_report
+                            .as_ref()
+                            .filter(|found| epoch.matches_report(found))
+                            .and_then(|found| found["finished_at"].as_f64())
                             .map(|when| when + self.verify_options.ack_timeout_seconds as f64);
                     }
                 }

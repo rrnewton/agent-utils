@@ -1475,8 +1475,11 @@ In order, it:
    a rerun reading already-restored;
 9. runs `systemctl --user reset-failed` and `start` for each of `units`;
 10. queues one recovery notice for the coordinator (message ID
-   `restore-` and the first 8 characters of the boot ID, so it is sent once per
-   boot): what was revived and where, what started fresh and why, what was
+   `restore-` and this epoch's key: the first 8 characters of the boot ID,
+   plus a short hash of the full boot and the user manager when the manager
+   is known, so it is sent once per epoch and a user-manager restart in the
+   same boot gets its own; an unknown manager keeps the boot-only ID): what
+   was revived and where, what started fresh and why, what was
    promoted or refused and why, the units, the slot images, and the report path.
 
 Names in `exclude` are left alone and not counted (the coordinator cannot be
@@ -1497,8 +1500,11 @@ start its unit and succeed.
 
 With a `resume_brief` template in `restore.json`, every revived,
 revived-fresh, or promoted lane also gets its rendered copy queued once per
-boot (message ID `restore-brief-BOOT8-NAME`; a rerun reports
-`already-queued`). Skipped, excluded, and refused lanes get none, and the
+epoch (message ID `restore-brief-EPOCH-NAME`; a same-epoch rerun reports
+`already-queued` while the brief is in transit, held, or delivered, and
+`refused` when it failed or was set aside). The bridge summary and each
+catch-up carry the same epoch key, and the catch-up says what restarted.
+Skipped, excluded, and refused lanes get none, and the
 coordinator gets the recovery notice instead, which lists the briefed and
 unbriefed lanes; the report records each brief under `resume_briefs`.
 Variables are written with double curly braces around the name (this guide
@@ -1512,11 +1518,11 @@ at load, and an absent or blank template sends no briefs, as before. A
 useful default to copy from the help text and adapt:
 
 ```
-[agentctl restore] {agent}: the host rebooted (boot {boot_id}, kernel
-boot at Unix time {boot_time}; restore finished at {finished_at}).
+[agentctl restore] {agent}: restore ran for this epoch (boot {boot_id},
+kernel boot at Unix time {boot_time}; restore finished at {finished_at}).
 Slot {slot}: {slot_outcome}. Check wrkslots status and your slot tip
-against your notes, restart only the step the reboot interrupted, and
-leave pre-boot admission tickets to their reaper — never delete them by
+against your notes, restart only the step the restart interrupted, and
+leave earlier admission tickets to their reaper — never delete them by
 hand. Coordinator: {coordinator}. Report: {report}.
 ```
 
@@ -1711,7 +1717,7 @@ queued counts; anything archived undelivered fails),
 health fresh this boot and ok), `pane-at-prompt` (no revived pane stuck
 behind a dialog; the one allowlisted dialog is dismissed and re-read,
 `--check-only` only reports it; agentcloud and headless agents are skipped
-by record backend, viewer pane or not), and `coordinator-ack` (this boot's restore notice processed in
+by record backend, viewer pane or not), and `coordinator-ack` (this epoch's restore notice processed in
 the coordinator's queue). A check that cannot apply is `skipped` and says
 why; missing evidence fails. Apart from that one dialog dismiss it writes
 nothing. The team driver runs the same checks as its VERIFY state.
@@ -3650,8 +3656,9 @@ are absent when no chat prompt waits. Defer behind a pending chat prompt at
 most your own cap, then deliver through the bridge's queue or raise your
 alarm — do not wait for the prompt to clear on its own. Restore prompts
 (`restore-notice`, `restore-imback`, `restore-catchup`, `restore-brief`)
-carry supersede keys, so a new boot's prompt replaces an earlier boot's
-still-undelivered one untyped instead of stacking after every restore.
+carry supersede keys and per-epoch IDs, so a new epoch's prompt replaces
+an earlier epoch's still-undelivered one untyped instead of stacking
+after every restore.
 
 
 A chat-bridge prompt that stays pending wedges every sender behind it, so it
@@ -3670,8 +3677,9 @@ are absent when no chat prompt waits. Defer behind a pending chat prompt at
 most your own cap, then deliver through the bridge's queue or raise your
 alarm — do not wait for the prompt to clear on its own. Restore prompts
 (`restore-notice`, `restore-imback`, `restore-catchup`, `restore-brief`)
-carry supersede keys, so a new boot's prompt replaces an earlier boot's
-still-undelivered one untyped instead of stacking after every restore.
+carry supersede keys and per-epoch IDs, so a new epoch's prompt replaces
+an earlier epoch's still-undelivered one untyped instead of stacking
+after every restore.
  The
 coordinator is told about an agent's held queue. When the held queue is the
 coordinator's own, where that notice would wait too, each local agent with a

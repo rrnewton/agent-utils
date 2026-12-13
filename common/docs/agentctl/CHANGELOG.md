@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.24] - 2026-12-13
+
+### Fixed
+
+- Restore messages belong to their epoch (#3039
+  restore-epoch-message-ids). The coordinator notice, bridge summary,
+  catch-ups and resume briefs key on the boot's first eight characters
+  plus, when the user manager is known, a short hash of the full boot
+  and manager, so a user-manager restart in the same boot sends its own
+  text instead of being answered by an earlier epoch's delivered,
+  pending, failed or cancelled item; an unknown manager keeps the
+  boot-only ID, and verify and the team driver judge this epoch's
+  notice, or the ID its own report records for a pre-upgrade one. A
+  failed or cancelled brief refuses by name instead of reporting
+  `already-queued`, the catch-up says what restarted, and a brief
+  renders every legal template spacing in one pass. The driver
+  incident ID stays boot-only.
+
 ## [0.3.23] - 2026-12-13
 
 ### Fixed

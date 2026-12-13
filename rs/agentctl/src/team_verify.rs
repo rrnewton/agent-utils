@@ -545,7 +545,7 @@ pub(crate) fn ack_row(
             "coordinator-ack",
             "skipped",
             Some(name),
-            format!("no restore notice for {name} this boot"),
+            format!("no restore notice for {name} this epoch"),
             None,
         ),
         Some(QueueMessageState::Processed) => row(
@@ -1168,9 +1168,13 @@ pub(crate) fn verify_team_from_snapshot<A: ManagedApi + ?Sized>(
             None,
         )),
         Some(coordinator) => {
-            let notice_id = format!("restore-{}", &boot_id[..8.min(boot_id.len())]);
+            // #3039: this epoch's notice, or the ID this epoch's own
+            // report records for a pre-upgrade one; an earlier epoch's
+            // processed notice and finish time prove nothing here.
+            let notice_id = epoch.notice_message_id(boot_report.as_ref());
             let finished = boot_report
                 .as_ref()
+                .filter(|found| epoch.matches_report(found))
                 .and_then(|found| found["finished_at"].as_f64());
             let age = finished.map(|when| (now - when).max(0.0));
             match manager.message_state(coordinator, &notice_id) {
@@ -1575,6 +1579,50 @@ mod tests {
             "fail"
         );
         assert_eq!(ack_row("coord", None, None, 1800)["status"], "skipped");
+    }
+
+    #[test]
+    fn an_earlier_epochs_notice_never_acknowledges_this_one() {
+        // #3039: the ID verify judges is this epoch's, through the
+        // real queue state; a pre-upgrade boot-only ID counts only
+        // when this epoch's own report records it.
+        let registry = temp_registry("epoch-ack");
+        let queue = registry.join("queue");
+        crate::agent::create_private_directory(&queue.join("processed"), "test queue", true, false)
+            .unwrap();
+        for id in ["restore-11111111-fbf4ca933315", "restore-11111111"] {
+            fs::write(
+                queue.join("processed").join(format!("{id}.json")),
+                json!({"id": id, "text": "earlier notice"}).to_string(),
+            )
+            .unwrap();
+        }
+        let epoch = |manager: &str| RestoreEpoch {
+            boot_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            user_manager: Some(manager.to_owned()),
+        };
+        let earlier = epoch("invocation:manager-a");
+        let current = epoch("invocation:manager-b");
+        let ack = |epoch: &RestoreEpoch, report: Option<&Value>| {
+            let id = epoch.notice_message_id(report);
+            let state = crate::agent::message_state(&queue, &id).unwrap();
+            ack_row("coord", state, None, 1800)
+        };
+        assert_eq!(ack(&earlier, None)["status"], "pass");
+        let earlier_report = json!({
+            "boot_id": earlier.boot_id.clone(), "epoch": earlier.as_json(),
+            "notice": {"message_id": "restore-11111111-fbf4ca933315"},
+        });
+        assert_eq!(ack(&current, Some(&earlier_report))["status"], "skipped");
+        assert_eq!(ack(&current, None)["status"], "skipped");
+        // The same boot-only filing, recorded by this epoch's own
+        // report, is the pre-upgrade notice and still passes.
+        let own_report = json!({
+            "boot_id": current.boot_id.clone(), "epoch": current.as_json(),
+            "notice": {"message_id": "restore-11111111"},
+        });
+        assert_eq!(ack(&current, Some(&own_report))["status"], "pass");
+        let _ = fs::remove_dir_all(&registry);
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //! 6. Revive every other dead agent one at a time with a startup delay; promote a live
 //!    `launch_failed` record; record every refusal with its reason.
 //! 7. `systemctl --user reset-failed` and `start` each configured unit (the chat bridge).
-//! 8. Queue one deterministic recovery notice for the coordinator, once per boot.
+//! 8. Queue one deterministic recovery notice for the coordinator, once per epoch.
 //!
 //! A live harness is skipped and a published revive is never repeated, so a rerun only does
 //! what is still missing. The configuration is `<registry>/restore.json`.
@@ -495,7 +495,7 @@ pub struct RestoreConfig {
     #[serde(default = "default_true")]
     pub close_bare_shells: bool,
     /// Optional per-lane resume brief template (#1131): rendered once per
-    /// revived or promoted lane and queued under a per-boot message ID.
+    /// revived or promoted lane and queued under a per-epoch message ID.
     /// Variables are double-curly-braced names drawn only from the facts
     /// restore knows (see the resume-brief variable list); an unknown one
     /// refuses the configuration at load. Absent or blank means no briefs,
@@ -1071,6 +1071,45 @@ impl RestoreEpoch {
     /// under this manager is never replayed under a known one.
     pub fn matches_report(&self, report: &Value) -> bool {
         Self::from_report(report).is_some_and(|recorded| recorded == *self)
+    }
+
+    /// The epoch's key in a restore message ID (#3039
+    /// restore-epoch-message-ids): the first eight characters of the
+    /// boot, plus, when the user manager is known, the first twelve hex
+    /// of the SHA-256 of the full boot and the manager, NUL-separated.
+    /// An unknown manager keeps the boot-only key exactly, so a
+    /// manager-less host sees no identity change; a known one gives a
+    /// user-manager restart in the same boot (and a boot that merely
+    /// shares the first eight characters) identities of its own, so an
+    /// earlier epoch's delivered, pending, failed or cancelled item can
+    /// never answer for the new epoch's text before its supersede key
+    /// runs. The manager identity itself never rides in an ID.
+    pub(crate) fn message_key(&self) -> String {
+        let boot: String = self.boot_id.chars().take(8).collect();
+        let Some(manager) = &self.user_manager else {
+            return boot;
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(self.boot_id.as_bytes());
+        hasher.update([0]);
+        hasher.update(manager.as_bytes());
+        format!("{boot}-{}", &format!("{:x}", hasher.finalize())[..12])
+    }
+
+    /// The coordinator notice's message ID for this epoch (#3039). A
+    /// report that provably belongs to this epoch and records the ID
+    /// its notice was queued under wins, so a notice an earlier build
+    /// queued under the boot-only ID is still the one verify and the
+    /// driver judge; a report from another epoch, or one recording no
+    /// usable ID, falls back to this epoch's own key, so an earlier
+    /// epoch's processed notice can never acknowledge this one.
+    pub(crate) fn notice_message_id(&self, report: Option<&Value>) -> String {
+        report
+            .filter(|report| self.matches_report(report))
+            .and_then(|report| report["notice"]["message_id"].as_str())
+            .filter(|id| agent_queue::queue::validate_message_id(id).is_ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("restore-{}", self.message_key()))
     }
 
     /// As [`RestoreEpoch::matches_report`], plus the manager-start proof: a
@@ -6169,7 +6208,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // The standard per-lane resume brief (#1131), queued before the
     // coordinator's notice so the notice can name the unbriefed lanes.
     report["resume_briefs"] = if !options.dry_run && herdr_ready {
-        crate::restore_notice::resume_briefs(client, registry, config, &report, &boot_id)
+        crate::restore_notice::resume_briefs(client, registry, config, &report, &epoch)
     } else {
         Value::Null
     };
@@ -6179,7 +6218,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
         .map(|_| notice_text(&report, host.boot_time(), &path));
     if !options.dry_run && herdr_ready && coordinator_ok {
         if let (Some(name), Some(text)) = (config.coordinator.as_deref(), summary.clone()) {
-            let message_id = format!("restore-{}", &boot_id[..8.min(boot_id.len())]);
+            let message_id = epoch.notice_message_id(None);
             let options = DrainOptions {
                 ready_timeout: Duration::from_secs(60),
                 deliver_while_working: true,
@@ -6190,7 +6229,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 &text,
                 options,
                 Some(&message_id),
-                // #1372: a later boot's notice replaces an undelivered earlier one.
+                // #1372/#3039: a later epoch's notice replaces an undelivered earlier one.
                 Some("restore-notice"),
             ) {
                 Ok(result) => {
@@ -6211,7 +6250,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
             config,
             &report,
             summary.as_deref(),
-            &boot_id,
+            &epoch,
         ))
     } else {
         Value::Null
@@ -11403,6 +11442,80 @@ mod tests {
         assert!(managerless.matches_report(&json!({
             "boot_id": "boot-a", "epoch": managerless.as_json(), "complete": true
         })));
+    }
+
+    #[test]
+    fn epoch_message_ids_separate_managers_and_keep_the_legacy_key() {
+        // #3039 restore-epoch-message-ids, with the hash computed
+        // independently of this code.
+        let epoch = RestoreEpoch {
+            boot_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            user_manager: Some("invocation:manager-a".to_owned()),
+        };
+        assert_eq!(epoch.message_key(), "11111111-fbf4ca933315");
+        assert_eq!(
+            epoch.notice_message_id(None),
+            "restore-11111111-fbf4ca933315"
+        );
+        let restarted = RestoreEpoch {
+            user_manager: Some("invocation:manager-b".to_owned()),
+            ..epoch.clone()
+        };
+        assert_eq!(restarted.message_key(), "11111111-a1b7e5850f72");
+        // A boot sharing only the first eight characters is its own
+        // epoch when the manager is known; an unknown manager keeps
+        // the legacy boot-only identity exactly, short boots included.
+        let sharing = RestoreEpoch {
+            boot_id: "11111111-9999-3333-4444-555555555555".to_owned(),
+            ..epoch.clone()
+        };
+        assert_eq!(sharing.message_key(), "11111111-c028c8948f55");
+        let managerless = RestoreEpoch {
+            user_manager: None,
+            ..epoch.clone()
+        };
+        assert_eq!(managerless.message_key(), "11111111");
+        assert_eq!(managerless.notice_message_id(None), "restore-11111111");
+        assert_eq!(
+            RestoreEpoch {
+                boot_id: "boot-a".to_owned(),
+                user_manager: None,
+            }
+            .message_key(),
+            "boot-a"
+        );
+        // A report of this epoch recording a pre-upgrade boot-only ID
+        // keeps that ID; another epoch's report, a pre-epoch report
+        // under a known manager, and an unusable ID all fall
+        // back to this epoch's own.
+        let recorded = |epoch: &RestoreEpoch, id: Value| {
+            json!({"boot_id": epoch.boot_id.clone(), "epoch": epoch.as_json(),
+                   "notice": {"message_id": id, "outcome": "delivered"}})
+        };
+        assert_eq!(
+            epoch.notice_message_id(Some(&recorded(&epoch, json!("restore-11111111")))),
+            "restore-11111111"
+        );
+        assert_eq!(
+            restarted.notice_message_id(Some(&recorded(&epoch, json!("restore-11111111")))),
+            "restore-11111111-a1b7e5850f72"
+        );
+        assert_eq!(
+            epoch.notice_message_id(Some(
+                &json!({"boot_id": epoch.boot_id.clone(), "notice": {"message_id": "restore-11111111"}})
+            )),
+            "restore-11111111-fbf4ca933315"
+        );
+        for id in [json!(""), json!(null), json!(7), json!("../outside")] {
+            assert_eq!(
+                epoch.notice_message_id(Some(&recorded(&epoch, id))),
+                "restore-11111111-fbf4ca933315"
+            );
+        }
+        assert_eq!(
+            epoch.notice_message_id(Some(&json!({"epoch": epoch.as_json()}))),
+            "restore-11111111-fbf4ca933315"
+        );
     }
 
     #[test]

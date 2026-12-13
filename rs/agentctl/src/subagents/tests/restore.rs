@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::restore::{
-    restore, restore_exit_code, watch_once, CommandOutcome, Host, RestoreConfig, RestoreOptions,
-    TimerWatch, WatchOptions,
+    restore, restore_exit_code, watch_once, CommandOutcome, Host, RestoreConfig, RestoreEpoch,
+    RestoreOptions, TimerWatch, WatchOptions,
 };
 use std::cell::{Cell, RefCell};
 
@@ -902,6 +902,10 @@ fn restore_manager_restart_same_boot_runs_for_real_and_then_replays_the_new_epoc
         "{first}"
     );
     assert_eq!(agent_row(&first, "lane")["action"], "revived", "{first}");
+    assert_eq!(
+        first["im_back"]["catch_up"][0]["message_id"], "restore-catchup-11111111-fbf4ca933315-lane",
+        "{first}"
+    );
 
     kill_lane_again(&fixture);
     host.restart_manager("invocation:manager-b");
@@ -920,6 +924,30 @@ fn restore_manager_restart_same_boot_runs_for_real_and_then_replays_the_new_epoc
     );
     assert_eq!(agent_row(&second, "lane")["action"], "revived", "{second}");
     assert_eq!(second["complete"], true, "{second}");
+    // #3039: the new epoch's catch-up is its own message, queued for
+    // real rather than answered by the earlier epoch's item.
+    assert_eq!(
+        second["im_back"]["catch_up"][0]["message_id"],
+        "restore-catchup-11111111-a1b7e5850f72-lane",
+        "{second}"
+    );
+    assert_eq!(
+        second["im_back"]["catch_up"][0]["action"], "queued",
+        "{second}"
+    );
+    assert_eq!(
+        second["im_back"]["catch_up"][0]["outcome"], "pending",
+        "{second}"
+    );
+    assert!(
+        fixture
+            .manager()
+            .pending_prompts("lane")
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == "restore-catchup-11111111-a1b7e5850f72-lane"),
+        "{second}"
+    );
 
     let third = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
     assert_eq!(third["action"], "already-restored", "{third}");
@@ -1246,17 +1274,21 @@ fn restore_queues_a_catch_up_for_each_revived_agent_without_blocking() {
     assert_eq!(catch_up[0]["name"], "lane");
     assert_eq!(catch_up[0]["action"], "queued");
     assert_eq!(catch_up[0]["outcome"], "pending");
-    // The prompt is durable in the lane's queue under its boot-scoped ID, and says
+    // The prompt is durable in the lane's queue under its epoch ID (#3039), and says
     // to continue.
     let queue = fixture.manager().queue("lane").unwrap();
     let prompts = agent::queued_prompts(&queue).unwrap();
-    assert_eq!(prompts, ["restore-catchup-11111111-lane"], "{prompts:?}");
+    assert_eq!(
+        prompts,
+        ["restore-catchup-11111111-fbf4ca933315-lane"],
+        "{prompts:?}"
+    );
     // #1372: superseded kinds queue in inbox.v2/, which current drainers read.
     let item: Value = serde_json::from_slice(
         &fs::read(
             queue
                 .join("inbox.v2")
-                .join("restore-catchup-11111111-lane.json"),
+                .join("restore-catchup-11111111-fbf4ca933315-lane.json"),
         )
         .unwrap(),
     )
@@ -1435,13 +1467,17 @@ fn a_second_boots_catch_up_supersedes_the_first_boots_undelivered_one() {
     let registry = fixture.root.join("registry");
     let config = config(&fixture, None);
     let report = json!({"agents": [{"name": "lane", "action": "revived"}]});
+    let managerless = |boot: &str| RestoreEpoch {
+        boot_id: boot.to_owned(),
+        user_manager: None,
+    };
     let first = crate::restore_notice::after_restore(
         &fixture.client,
         &registry,
         &config,
         &report,
         None,
-        "boot-aaaaaaaa",
+        &managerless("boot-aaaaaaaa"),
     );
     assert_eq!(first["catch_up"][0]["action"], "queued", "{first}");
     assert_eq!(fixture.manager().pending_prompts("lane").unwrap().len(), 1);
@@ -1451,12 +1487,255 @@ fn a_second_boots_catch_up_supersedes_the_first_boots_undelivered_one() {
         &config,
         &report,
         None,
-        "boot-bbbbbbbb",
+        &managerless("boot-bbbbbbbb"),
     );
     assert_eq!(second["catch_up"][0]["action"], "queued", "{second}");
     let pending = fixture.manager().pending_prompts("lane").unwrap();
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0].0, "restore-catchup-boot-bbb-lane");
+}
+
+/// This boot under one user manager (#3039).
+fn epoch_of(manager: &str) -> RestoreEpoch {
+    RestoreEpoch {
+        boot_id: BOOT.to_owned(),
+        user_manager: Some(manager.to_owned()),
+    }
+}
+
+/// One live agent in `registry`, for the after-restore queues: the
+/// [`dead_named`] start, without the kill.
+fn live_named(fixture: &Fixture, registry: &Path, name: &str) {
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    ManagedAgents::new(&fixture.client, registry)
+        .unwrap()
+        .start(
+            name,
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                resume: Some(format!("{name}-conversation")),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+}
+
+fn queued_text(queue: &Path, message_id: &str) -> String {
+    let item: Value = serde_json::from_slice(
+        &fs::read(queue.join("inbox.v2").join(format!("{message_id}.json"))).unwrap(),
+    )
+    .unwrap();
+    item["text"].as_str().unwrap().to_owned()
+}
+
+/// File a queued item under `state`, with `fields` stamped on it.
+fn file_queue_item(queue: &Path, message_id: &str, state: &str, fields: &Value) {
+    let from = queue.join("inbox.v2").join(format!("{message_id}.json"));
+    let mut item: Value = serde_json::from_slice(&fs::read(&from).unwrap()).unwrap();
+    for (key, value) in fields.as_object().unwrap() {
+        item[key] = value.clone();
+    }
+    agent::create_private_directory(&queue.join(state), "test queue lane", true, false).unwrap();
+    fs::write(
+        queue.join(state).join(format!("{message_id}.json")),
+        item.to_string(),
+    )
+    .unwrap();
+    fs::remove_file(&from).unwrap();
+}
+
+#[test]
+fn a_manager_restart_bridge_notice_is_not_answered_by_the_earlier_epoch() {
+    // #3039: the bridge queue is not archived by the coordinator's
+    // revive, so a pending earlier summary is superseded by the new
+    // epoch's text and a delivered one never answers for it.
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let bridge = fixture.root.join("bridge-registry");
+    live_named(&fixture, &bridge, "bridge-coordinator");
+    let config = RestoreConfig {
+        also_registered: vec![crate::restore::AlsoRegistered {
+            unknown: Default::default(),
+            registry: bridge.clone(),
+            name: "bridge-coordinator".to_owned(),
+        }],
+        ..config(&fixture, None)
+    };
+    let report = json!({"agents": []});
+    let queue = ManagedAgents::new(&fixture.client, &bridge)
+        .unwrap()
+        .queue("bridge-coordinator")
+        .unwrap();
+    let post = |manager: &str, summary: &str| {
+        crate::restore_notice::after_restore(
+            &fixture.client,
+            &registry,
+            &config,
+            &report,
+            Some(summary),
+            &epoch_of(manager),
+        )
+    };
+    let first = post("invocation:manager-a", "epoch a summary");
+    assert_eq!(
+        first["bridges"][0]["message_id"],
+        "restore-imback-11111111-fbf4ca933315-bridge-coordinator",
+        "{first}"
+    );
+    assert_eq!(first["bridges"][0]["action"], "queued", "{first}");
+    let second = post("invocation:manager-b", "epoch b summary");
+    let second_id = "restore-imback-11111111-a1b7e5850f72-bridge-coordinator";
+    assert_eq!(second["bridges"][0]["message_id"], second_id, "{second}");
+    assert_eq!(second["bridges"][0]["outcome"], "pending", "{second}");
+    assert_eq!(agent::queued_prompts(&queue).unwrap(), [second_id]);
+    assert!(queued_text(&queue, second_id).contains("epoch b summary"));
+    // The same epoch again queues nothing new and keeps its text.
+    let again = post("invocation:manager-b", "epoch b rewritten");
+    assert_eq!(again["bridges"][0]["message_id"], second_id, "{again}");
+    assert_eq!(agent::queued_prompts(&queue).unwrap(), [second_id]);
+    assert!(queued_text(&queue, second_id).contains("epoch b summary"));
+    // Delivered, it still cannot answer for the next epoch.
+    file_queue_item(&queue, second_id, "processed", &json!({}));
+    let third = post("invocation:manager-c", "epoch c summary");
+    let third_id = third["bridges"][0]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(third_id, second_id, "{third}");
+    assert_eq!(third["bridges"][0]["action"], "queued", "{third}");
+    assert_eq!(third["bridges"][0]["outcome"], "pending", "{third}");
+    assert_eq!(agent::queued_prompts(&queue).unwrap(), [third_id.as_str()]);
+    assert!(queued_text(&queue, &third_id).contains("epoch c summary"));
+}
+
+#[test]
+fn a_manager_restart_brief_and_fresh_catch_up_carry_the_new_facts() {
+    // #3039: a pending brief is superseded by the new epoch's finish
+    // time, a same-epoch rerun is already-queued, and a fresh lane's
+    // catch-up names the user manager, not the host.
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    live_named(&fixture, &registry, "lane");
+    let config = RestoreConfig {
+        resume_brief: Some("Brief {{  agent  }} finished {{finished_at}}".to_owned()),
+        ..config(&fixture, None)
+    };
+    let queue = fixture.manager().queue("lane").unwrap();
+    let report = |finished: u64, action: &str| {
+        json!({
+            "boot_id": BOOT, "boot_time": 10, "finished_at": finished,
+            "report": "/reports/boot.json", "restart_detected": true,
+            "manager_restart_detected": finished > 20,
+            "agents": [{"name": "lane", "action": action}],
+        })
+    };
+    let first = crate::restore_notice::resume_briefs(
+        &fixture.client,
+        &registry,
+        &config,
+        &report(20, "revived"),
+        &epoch_of("invocation:manager-a"),
+    );
+    assert_eq!(first[0]["action"], "queued", "{first}");
+    let second = crate::restore_notice::resume_briefs(
+        &fixture.client,
+        &registry,
+        &config,
+        &report(30, "revived-fresh"),
+        &epoch_of("invocation:manager-b"),
+    );
+    let brief_id = "restore-brief-11111111-a1b7e5850f72-lane";
+    assert_eq!(second[0]["message_id"], brief_id, "{second}");
+    assert_eq!(second[0]["action"], "queued", "{second}");
+    assert_eq!(agent::queued_prompts(&queue).unwrap(), [brief_id]);
+    assert!(queued_text(&queue, brief_id).contains("Brief lane finished 30"));
+    let again = crate::restore_notice::resume_briefs(
+        &fixture.client,
+        &registry,
+        &config,
+        &report(40, "revived-fresh"),
+        &epoch_of("invocation:manager-b"),
+    );
+    assert_eq!(again[0]["action"], "already-queued", "{again}");
+    assert!(queued_text(&queue, brief_id).contains("finished 30"));
+    let catch_up = crate::restore_notice::after_restore(
+        &fixture.client,
+        &registry,
+        &config,
+        &report(30, "revived-fresh"),
+        None,
+        &epoch_of("invocation:manager-b"),
+    );
+    let catch_up_id = "restore-catchup-11111111-a1b7e5850f72-lane";
+    assert_eq!(
+        catch_up["catch_up"][0]["message_id"], catch_up_id,
+        "{catch_up}"
+    );
+    let text = queued_text(&queue, catch_up_id);
+    assert!(text.contains("after the user manager restarted"), "{text}");
+    assert!(!text.contains("host restarted"), "{text}");
+    assert!(text.contains("started fresh"), "{text}");
+}
+
+#[test]
+fn a_failed_or_cancelled_brief_is_refused_never_already_queued() {
+    // #3039: the receipt's state decides, so the coordinator counts
+    // a lane whose brief failed or was set aside as unbriefed.
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    live_named(&fixture, &registry, "lane");
+    live_named(&fixture, &registry, "lane-b");
+    let config = RestoreConfig {
+        resume_brief: Some("Brief {{agent}}".to_owned()),
+        ..config(&fixture, None)
+    };
+    let report = json!({
+        "boot_id": BOOT, "finished_at": 20, "report": "/reports/boot.json",
+        "agents": [
+            {"name": "lane", "action": "revived"},
+            {"name": "lane-b", "action": "promoted"},
+        ],
+    });
+    let epoch = epoch_of("invocation:manager-a");
+    let first =
+        crate::restore_notice::resume_briefs(&fixture.client, &registry, &config, &report, &epoch);
+    assert_eq!(first[0]["action"], "queued", "{first}");
+    assert_eq!(first[1]["action"], "queued", "{first}");
+    file_queue_item(
+        &fixture.manager().queue("lane").unwrap(),
+        first[0]["message_id"].as_str().unwrap(),
+        "failed",
+        &json!({"delivery_error": "pane gone"}),
+    );
+    file_queue_item(
+        &fixture.manager().queue("lane-b").unwrap(),
+        first[1]["message_id"].as_str().unwrap(),
+        "cancelled",
+        &json!({"cancel_reason": "expired", "cancel_detail": "never typed"}),
+    );
+    let again =
+        crate::restore_notice::resume_briefs(&fixture.client, &registry, &config, &report, &epoch);
+    assert_eq!(again[0]["action"], "refused", "{again}");
+    assert!(
+        again[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("already failed: pane gone"),
+        "{again}"
+    );
+    assert_eq!(again[1]["action"], "refused", "{again}");
+    assert!(
+        again[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("already cancelled: never typed"),
+        "{again}"
+    );
 }
 
 #[test]
@@ -2165,7 +2444,10 @@ fn restore_revives_the_coordinator_first_re_registers_it_and_queues_one_notice()
         .unwrap();
     assert_eq!(json!(bridged.pane_id), pane);
     assert_eq!(report["complete"], true);
-    assert_eq!(report["notice"]["message_id"], "restore-11111111");
+    assert_eq!(
+        report["notice"]["message_id"],
+        "restore-11111111-fbf4ca933315"
+    );
     let text = fixture.client.runs.lock().unwrap().join("\n");
     assert!(
         text.contains(
@@ -4230,7 +4512,7 @@ fn brief_text(fixture: &Fixture, name: &str, message_id: &str) -> String {
 #[test]
 fn restore_queues_one_resume_brief_per_revived_lane_and_never_twice() {
     // #1131 restore-resume-brief: rendered once per revived lane under a
-    // per-boot message ID; a same-boot rerun that revives the lane again
+    // per-epoch message ID (#3039); a same-epoch rerun that revives the lane again
     // reports already-queued instead of sending a second brief.
     let fixture = Fixture::new();
     dead_named(&fixture, "lead");
@@ -4246,9 +4528,12 @@ fn restore_queues_one_resume_brief_per_revived_lane_and_never_twice() {
     assert_eq!(briefs.len(), 1, "{report}");
     assert_eq!(briefs[0]["name"], "lane");
     assert_eq!(briefs[0]["action"], "queued");
-    assert_eq!(briefs[0]["message_id"], "restore-brief-11111111-lane");
+    assert_eq!(
+        briefs[0]["message_id"],
+        "restore-brief-11111111-fbf4ca933315-lane"
+    );
     assert_eq!(briefs[0]["outcome"], "pending");
-    let text = brief_text(&fixture, "lane", "restore-brief-11111111-lane");
+    let text = brief_text(&fixture, "lane", "restore-brief-11111111-fbf4ca933315-lane");
     assert!(text.contains("Resume lane: boot 11111111"), "{text}");
     assert!(text.contains("coordinator lead"), "{text}");
     assert!(text.contains("reports/11111111"), "{text}");
@@ -4319,7 +4604,11 @@ fn restore_brief_names_a_refused_slot_transfer_instead_of_claiming_rebind() {
     )
     .unwrap();
     assert_eq!(report["resume_briefs"][0]["action"], "queued", "{report}");
-    let text = brief_text(&fixture, "slotted", "restore-brief-11111111-slotted");
+    let text = brief_text(
+        &fixture,
+        "slotted",
+        "restore-brief-11111111-fbf4ca933315-slotted",
+    );
     assert!(text.contains("slot slotted-slot"), "{text}");
     assert!(text.contains("REFUSED"), "{text}");
     assert!(text.contains("agentctl rebind-slot slotted"), "{text}");
@@ -4344,7 +4633,7 @@ fn restore_without_a_resume_brief_template_queues_none() {
     let queue = fixture.manager().queue("lane").unwrap();
     assert_eq!(
         agent::queued_prompts(&queue).unwrap(),
-        ["restore-catchup-11111111-lane"]
+        ["restore-catchup-11111111-fbf4ca933315-lane"]
     );
 }
 
