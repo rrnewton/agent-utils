@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.2 — 2026-12-13
+
+WTF candidate terms: clean and partial selections trim deterministically where they stand; only neighbouring-word, sentence or clumsy-edge selections ask the model (#3211).
+
 ## 0.5.1 — 2026-12-13
 
 About's commit/date/uptime stands below the server line, which keeps its one-line height on a phone.

@@ -1053,7 +1053,7 @@ async fn candidate_usage_guard_extract_and_delete() {
     )
     .await;
     assert_eq!(body["term"], json!("frobnicator"), "{body}");
-    summarizer.answer_with("{\"term\":\"frobnicator\",\"why\":\"jargon\"}");
+    summarizer.answer_with("frobnicator");
     let (_, body) = post(
         &app,
         &format!("{base}/candidate"),

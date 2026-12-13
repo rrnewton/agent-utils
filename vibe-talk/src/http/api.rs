@@ -4263,7 +4263,8 @@ pub struct GlossaryCandidateRequest {
     pub asked_ms: Option<i64>,
 }
 
-/// `POST .../glossary/candidate`: trim locally; a long span is narrowed by the model.
+/// `POST .../glossary/candidate`: trim locally; only an uncertain span
+/// (over four words, or a clumsy edge) is narrowed by the model.
 pub async fn glossary_candidate_term(
     State(state): State<AppState>,
     _scope: WriteScope,
@@ -4273,7 +4274,7 @@ pub async fn glossary_candidate_term(
     let _ = ops::allowed_channel(&state, &channel_id).await?;
     let context = request.context.unwrap_or_default();
     let local = crate::glossary_dynamic::candidate_term(&request.selected, &context);
-    if request.selected.split_whitespace().count() <= 8 {
+    if !crate::glossary_dynamic::candidate_uncertain(&request.selected, &context) {
         return Ok(Json(
             serde_json::json!({"term": local, "why": "trimmed selection"}),
         ));
@@ -4286,24 +4287,21 @@ pub async fn glossary_candidate_term(
             serde_json::json!({"term": local, "why": "no model; edit the candidate"}),
         ));
     };
-    let prompt = format!("Narrow this selection to the one unknown jargon term (multiword allowed, at most 8 words). Answer ONLY JSON {{\"term\":\"...\",\"why\":\"...\"}}. Selection: {}\nContext: {}", request.selected.chars().take(500).collect::<String>(), context.chars().take(1000).collect::<String>());
+    let prompt = format!("The user dragged a rough selection around a term they don\'t understand in this text. The selection may include neighbouring words, articles, punctuation, or partial words from clumsy fingers; the unknown jargon term is near its centre. Expand a partial term to whole words using the context, drop neighbouring words. What term is the user asking about? State the term alone without any extra participles or context/sentence around it.\nSelection: {}\nContext: {}", request.selected.chars().take(500).collect::<String>(), context.chars().take(1000).collect::<String>());
     let raw = summarizer
-        .complete_prompt("You narrow glossary terms.", &prompt)
+        .complete_prompt("", &prompt)
         .await
         .unwrap_or_default();
-    let parsed: Option<serde_json::Value> = raw
-        .find('{')
-        .zip(raw.rfind('}'))
-        .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
-    let term = parsed
-        .as_ref()
-        .and_then(|v| v["term"].as_str())
-        .map(|t| crate::glossary_dynamic::candidate_term(t, &context))
+    let term = raw
+        .lines()
+        .next()
+        .map(|t| {
+            t.trim_matches(|c: char| c.is_whitespace() || "\"`".contains(c))
+                .to_owned()
+        })
         .filter(|t| !t.is_empty() && t.split_whitespace().count() <= 8)
         .unwrap_or(local);
-    Ok(Json(
-        serde_json::json!({"term": term, "why": parsed.as_ref().and_then(|v| v["why"].as_str()).unwrap_or("narrowed")}),
-    ))
+    Ok(Json(serde_json::json!({"term": term, "why": "narrowed"})))
 }
 
 /// `POST .../glossary/delete`: tombstone a dynamic entry (redo).

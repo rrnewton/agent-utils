@@ -281,43 +281,118 @@ mod tests {
     }
 }
 
-/// `#3211`: trim a selection to its candidate term: strip leading articles
-/// and surrounding punctuation, expand partial fragments to whole tokens in
-/// `context` (hyphenated/dotted/camelCase identifiers stay whole).
+fn candidate_token_char(c: char) -> bool {
+    c.is_alphanumeric() || "_-.".contains(c)
+}
+
+fn candidate_clean(selected: &str) -> String {
+    let mut s = selected
+        .trim_matches(|c: char| c.is_whitespace() || "\"'“”‘’()[]{}<>|,;:!?".contains(c))
+        .to_owned();
+    while s.split_whitespace().count() > 1
+        && matches!(
+            s.split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_lowercase()
+                .as_str(),
+            "the" | "a" | "an" | "this" | "that" | "these" | "those"
+        )
+    {
+        s = s.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+    }
+    s
+}
+
+/// Where the cleaned selection stands in `context`, as char offsets.
+fn candidate_locate(selected: &str, context: &str) -> (String, Option<usize>) {
+    let cleaned = candidate_clean(selected);
+    let ctx: Vec<char> = context.chars().collect();
+    let want: Vec<char> = cleaned.chars().collect();
+    let at = (!want.is_empty() && want.len() <= ctx.len())
+        .then(|| {
+            (0..=ctx.len() - want.len())
+                .filter(|&i| {
+                    ctx[i..i + want.len()]
+                        .iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+                })
+                .min_by_key(|&i| {
+                    let end = i + want.len();
+                    usize::from(i > 0 && candidate_token_char(ctx[i - 1]))
+                        + usize::from(end < ctx.len() && candidate_token_char(ctx[end]))
+                })
+        })
+        .flatten();
+    (cleaned, at)
+}
+
+/// `#3211`, measured 2026-12-13: a selection is uncertain when it has over
+/// four words (neighbours or a sentence) or at least three words with a
+/// boundary inside a context token (a clumsy drag into adjacent words).
+/// Clean, article, punctuation and partial-term selections are resolved
+/// deterministically; only uncertain ones ask the model.
+#[must_use]
+pub fn candidate_uncertain(selected: &str, context: &str) -> bool {
+    let (cleaned, at) = candidate_locate(selected, context);
+    let words = cleaned.split_whitespace().count();
+    if words > 4 {
+        return true;
+    }
+    let Some(at) = at else { return false };
+    if words < 3 {
+        return false;
+    }
+    let ctx: Vec<char> = context.chars().collect();
+    let end = at + cleaned.chars().count();
+    (at > 0 && candidate_token_char(ctx[at - 1]))
+        || (end < ctx.len() && candidate_token_char(ctx[end]))
+}
+
+/// `#3211`: trim a selection to its candidate term. Articles go first, then
+/// the selection is located in `context` and its edges expanded to whole
+/// tokens there (not the first token elsewhere containing a fragment);
+/// hyphenated/dotted identifiers stay whole, other punctuation separates.
 #[must_use]
 pub fn candidate_term(selected: &str, context: &str) -> String {
+    let (cleaned, at) = candidate_locate(selected, context);
+    if let Some(at) = at {
+        let ctx: Vec<char> = context.chars().collect();
+        let (mut a, mut b) = (at, at + cleaned.chars().count());
+        while a > 0 && candidate_token_char(ctx[a - 1]) {
+            a -= 1;
+        }
+        while b < ctx.len() && candidate_token_char(ctx[b]) {
+            b += 1;
+        }
+        return ctx[a..b]
+            .iter()
+            .collect::<String>()
+            .trim_matches(|c| c == '.' || c == '-')
+            .to_owned();
+    }
     let tokens: Vec<&str> = context
-        .split(|c: char| c.is_whitespace() || "\"'“”‘’()[]{}<>|,;:!?".contains(c))
+        .split(|c: char| !candidate_token_char(c))
         .map(|t| t.trim_matches(|c| c == '.' || c == '-'))
         .filter(|t| !t.is_empty())
         .collect();
-    let mut words: Vec<String> = selected
+    cleaned
         .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| "\"'“”‘’()[]{}<>|,;:!?".contains(c))
-                .to_owned()
-        })
+        .map(|w| w.trim_matches(|c: char| "\"'“”‘’()[]{}<>|,;:!?".contains(c)))
         .filter(|w| !w.is_empty())
         .map(|w| {
-            if tokens.iter().any(|t| t.eq_ignore_ascii_case(&w)) {
-                w
+            if tokens.iter().any(|t| t.eq_ignore_ascii_case(w)) {
+                w.to_owned()
             } else {
                 tokens
                     .iter()
                     .find(|t| t.to_lowercase().contains(&w.to_lowercase()) && t.len() > w.len())
-                    .map_or(w, |t| (*t).to_owned())
+                    .map_or_else(|| w.to_owned(), |t| (*t).to_owned())
             }
         })
-        .collect();
-    while words.len() > 1
-        && matches!(
-            words[0].to_lowercase().as_str(),
-            "the" | "a" | "an" | "this" | "that" | "these" | "those"
-        )
-    {
-        words.remove(0);
-    }
-    words.join(" ")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `#3211`: a definition that is just a usage site: a long verbatim word run
@@ -354,7 +429,7 @@ pub fn definition_is_usage(definition: &str, usages: &[&str]) -> bool {
 
 #[cfg(test)]
 mod candidate_tests {
-    use super::{candidate_term, definition_is_usage};
+    use super::{candidate_term, candidate_uncertain, definition_is_usage};
     #[test]
     fn trims_and_expands() {
         assert_eq!(candidate_term("the Foo", "the Foo broke"), "Foo");
@@ -366,6 +441,20 @@ mod candidate_tests {
             candidate_term("the nightly build check", "the nightly build check ran"),
             "nightly build check"
         );
+    }
+    #[test]
+    fn uncertain_only_for_neighbours_sentences_and_clumsy_edges() {
+        let ctx = "the nightly frobnicator exploded during the deploy run yesterday evening";
+        assert!(!candidate_uncertain("robnicator", ctx));
+        assert!(!candidate_uncertain("the frobnicator", ctx));
+        assert!(candidate_uncertain(
+            "nightly frobnicator exploded during the deploy",
+            ctx
+        ));
+        assert!(candidate_uncertain(ctx, ctx));
+        assert!(candidate_uncertain("ly frobnicator ex", ctx));
+        // The fragment expands where it stands, not into an earlier token.
+        assert_eq!(candidate_term("gate", "gatekeeper said gate"), "gate");
     }
     #[test]
     fn usage_guard() {
