@@ -42,6 +42,7 @@ use crate::submission::{GuardedInput, GuardedPrompt, Submission};
 mod cloud;
 pub(crate) use cloud::pane_views_session;
 mod control;
+mod direct_reports;
 mod headless;
 mod idle_rows;
 mod launch_spec;
@@ -1110,7 +1111,13 @@ impl RenameJournal {
 ///
 /// Lock order, everywhere: this lock first; then, in a rename only,
 /// the sorted agent name locks, the identity lock, and the queue
-/// and pane locks; then one bridge state lock at a time. Binds take
+/// and pane locks; then one bridge state lock at a time. A real
+/// delegate (#3015) also takes this lock first and re-canonicalises
+/// its target and lanes under it, so a rename's aliases cannot
+/// reorder the sorted lifecycle locks that follow, then the leaf
+/// direct-report lock, dropping all three before its brief send; a
+/// dry run takes no lock, and no path takes this lock inside a
+/// lifecycle or direct-report lock. Binds take
 /// this lock and then their bridge's state lock and no name lock;
 /// the dead-binding sweep tries the same two locks in that order and
 /// defers to a later round when either is busy, because an owner
@@ -13934,7 +13941,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Start one fresh tab and retain failed launch artifacts for diagnosis.
     pub fn start(&self, agent_name: &str, cwd: &Path, options: StartOptions) -> Result<Value> {
-        self.start_inner(agent_name, cwd, options, None)
+        let brief = options.brief.clone();
+        let result = self.start_inner(agent_name, cwd, options, None);
+        self.finish_direct_report_start(agent_name, brief, result)
     }
 
     /// Record a new reasoning effort for a live agent (#1216 agentctl-effort-option).
@@ -14014,7 +14023,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         reasoning_effort: &str,
         options: StartOptions,
     ) -> Result<Value> {
-        self.start_inner(agent_name, cwd, options, Some(reasoning_effort))
+        let brief = options.brief.clone();
+        let result = self.start_inner(agent_name, cwd, options, Some(reasoning_effort));
+        self.finish_direct_report_start(agent_name, brief, result)
     }
 
     /// Load the project workspace policy and check an explicit workspace against it.
@@ -14078,6 +14089,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         {
             return Err(fail("profile must match [a-z][a-z0-9-]{0,31}"));
         }
+        // #3015: the cap preflight, unlocked, before the cloud
+        // branch, any slot query, settings render, pane, or record.
+        self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
         if options.harness == cloud::CLOUD_HARNESS {
             if options.slot.is_some() {
                 return Err(fail("--slot does not apply to harness agentcloud"));
@@ -14437,6 +14451,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "agent {agent_name:?} already registered; stop it before reusing the name"
             )));
         }
+        // #3015: authoritative cap check under the leaf lock, dropped
+        // after the first record save below, before launch or brief.
+        let (direct_lock, prepared) = self.direct_report_authoritative(
+            agent_name,
+            options.record_edges,
+            options.brief.as_deref(),
+        )?;
         self.create_agent_directory(&directory)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14506,7 +14527,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             goal_messages: BTreeMap::new(),
             goal_message_id: None,
         };
-        self.creation_edges(&mut record, options.record_edges);
+        self.apply_prepared_edges(&mut record, &prepared);
         if let Some(pinned) = options.pinned {
             record.set_pinned(Some(pinned));
         }
@@ -14540,6 +14561,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .map(|native| (native.value.as_str(), "asserted")),
         })?);
         self.save(&record)?;
+        drop(direct_lock);
         let launched = self.launch(
             &mut record,
             &options,
@@ -15299,6 +15321,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 }
                 if let Some(warning) = native_warning {
                     result["native_session_warning"] = Value::String(warning);
+                }
+                let warnings = self.adopt_direct_report_warnings(&record);
+                if !warnings.is_empty() {
+                    result["direct_report_warnings"] = json!(warnings);
                 }
                 Ok(result)
             }
@@ -35316,6 +35342,8 @@ fi
     mod dead_adoption;
     /// Recipient checks around input, anchors, rename transactions and doctor.
     mod definite_hold;
+    /// The direct-report cap, delegate, and --takes-reports (#3015).
+    mod direct_reports;
     /// Launch and live effort options, and their per-harness refusal.
     mod effort;
     /// `/goal` commands typed raw and proved by the harness's answer.

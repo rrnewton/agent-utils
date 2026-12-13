@@ -126,7 +126,17 @@
 //! pane is the one pane waited for under another, and only for two seconds. Binding is only ever
 //! waited for alone (the first send's bind, which acquires nothing while holding it) or
 //! after delivery (queue lock pairs, binding moves) — never while holding the pane lock,
-//! and no path waits for delivery while holding binding. A queue
+//! and no path waits for delivery while holding binding. The registry direct-report
+//! lock (`.direct_reports.lock`, #3015) is a leaf outside that chain: it is waited for
+//! only under lifecycle lock(s), with identity or chat-binding where that path already
+//! holds them, never under delivery, binding, or a pane lock; nothing inside it waits
+//! for or tries a lifecycle, identity, queue, pane, chat-binding, or designation lock
+//! (only registry file reads and record saves), and it is dropped before any launch,
+//! brief, delegate send, or drain. A drain's delivery yield and pane retake, a
+//! countermand's second pane, and the nonblocking tries above therefore add no edge
+//! to or from it \u2014 layout migration tries only lock files inside an agent directory,
+//! and the cap lock is a fixed registry file \u2014 so a cap waiter waits only on a holder
+//! that itself waits for no lock. A queue
 //! lock this thread already holds is held, never re-taken: flock belongs to the open file
 //! description, so re-taking through a second `open()` blocks the thread on itself
 //! (#1723); [`fsio::already_held`] and [`fsio::HeldLock::reentrant`] make queue-lock

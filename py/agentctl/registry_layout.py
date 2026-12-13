@@ -6,7 +6,8 @@ however many agents have come and gone (layout 2)::
 
     REGISTRY/
       profiles.json, coordinator.json, restore.json, landing-queue.json    fixed
-      .identity.lock, .coordinator.lock, .restore.lock, .chat_binding.lock fixed, registry-wide
+      .identity.lock, .coordinator.lock, .restore.lock, .chat_binding.lock,
+      .direct_reports.lock                                             fixed, registry-wide
       agents/<name>/            one directory per active agent
       agents/agent.json         the layout tripwire; never an agent
       locks/<name>.lock           the agent's lifecycle lock
@@ -85,9 +86,12 @@ ALIASES = "aliases"
 #: into ``agents/`` as if it were an agent.
 RESERVED_NAMES = ("archive", AGENTS, LOCKS, BRIDGES, ALIASES, "turnover-pins", "restore", "restore-reports", "lean-settings")
 #: Registry-wide ``.<stem>.lock`` files that are fixed items, not agents' layout-1 locks.
-#: ``chat_binding`` holds an underscore no agent name may, so it can never be a
-#: layout-1 agent's lock; ``.chat-binding.lock`` is that agent's.
-FIXED_LOCK_STEMS = ("identity", "coordinator", "restore", "chat_binding")
+#: ``chat_binding`` and ``direct_reports`` hold an underscore no agent name may, so
+#: they can never be a layout-1 agent's lock; ``.chat-binding.lock`` is that agent's.
+#: ``.direct_reports.lock`` is the direct-report cap's leaf lock (#3015): taken only
+#: after any lifecycle locks and the identity lock a path already holds, and no
+#: lifecycle, identity, queue, pane, or designation lock is taken inside it.
+FIXED_LOCK_STEMS = ("identity", "coordinator", "restore", "chat_binding", "direct_reports")
 LEGACY_SUPPORT_ENDS = "2026-11-26"
 REMOVAL_ISSUE = "#597 registry-old-layout-removal"
 AUTO_MIGRATE_VARIABLE = "AGENTCTL_LAYOUT_AUTO_MIGRATE"
@@ -243,6 +247,39 @@ def record_directories(registry: Path, name: str) -> list[Path]:
 def names(registry: Path) -> list[str]:
     """Every agent name in either layout, sorted, each once."""
     return sorted(set(legacy_names(registry)) | set(current_names(registry)))
+
+
+def _has_record_entry(registry: Path, name: str) -> bool:
+    """Whether either layout holds an ``agent.json`` entry under ``name``.
+
+    A missing entry, or a file where the agent directory should be
+    (``ENOTDIR`` under it), is no record in that layout, exactly as
+    the Rust edition's ``has_record_entry`` reads it; any other
+    inspection failure refuses rather than guessing.
+    """
+    for entry in (current_directory(registry, name), legacy_directory(registry, name)):
+        try:
+            os.stat(entry / "agent.json", follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise AgentDeliveryError(
+                f"cannot inspect agent directory {entry / 'agent.json'}: {exc}") from exc
+        return True
+    return False
+
+
+def recorded_names(registry: Path) -> list[str]:
+    """Names with a record in either layout, sorted: the Rust ``names``.
+
+    :func:`names` keeps every entry, so an existing-name check still
+    sees a queue-only directory or a lone file. A registry-wide
+    record scan wants this list instead: a directory or file with
+    no ``agent.json`` in either layout is no agent, while a recorded
+    name stays listed however the other layout obstructs it, so
+    :func:`locate` can report that conflict when it is read.
+    """
+    return [name for name in names(registry) if _has_record_entry(registry, name)]
 
 
 def legacy_lock_files(registry: Path) -> list[tuple[str, Path]]:
@@ -1048,5 +1085,5 @@ __all__ = [
     "ALIASES", "BRIDGES", "LOCKS", "LockPaths", "REMOVAL_ISSUE", "RENAMES_TRIPWIRE", "RENAMES_TRIPWIRE_TEXT", "RESERVED_NAMES", "TRIPWIRE", "TRIPWIRE_TEXT", "agents_directory", "alias_path", "aliases_directory",
     "auto_migrate", "current_directory", "current_names", "directory", "directory_at", "is_agent_name",
     "is_tripwire", "legacy_directory", "nested_agents_registry", "legacy_lock_files", "legacy_names", "locate", "lock_paths",
-    "lock_still_current", "locks_directory", "migrate", "names", "notice", "prepare", "prepare_locks", "record_directories", "stray_names",
+    "lock_still_current", "locks_directory", "migrate", "names", "notice", "prepare", "prepare_locks", "record_directories", "recorded_names", "stray_names",
 ]

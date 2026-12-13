@@ -86,23 +86,53 @@ being warm helps.
   lane; do not keep it busy with other work.
 - **Transient and interrupt work goes to a new, short-lived agent**: a red check on main, a
   one-off fix, a cleanup, someone else's failing change. Start a fresh agent with a complete
-  brief and stop it when the work is done. Do this even when a long-term lane knows the area.
-  If its knowledge is needed, ask it a question or have it write a brief, and leave it on its
-  workstream.
+  brief and stop it when the work is done, subject to the span and pacing rules below: related
+  issues in one workstream are bundled into one lane brief rather than one fresh lane each, and
+  no fresh lane starts while the skip rule holds. Unrelated work still gets fresh context. Do
+  this even when a long-term lane knows the area. If its knowledge is needed, ask it a question
+  or have it write a brief, and leave it on its workstream.
 - **Reuse a warm context only for the same task, or when its warmth clearly helps.** The same
   task continues through compaction or a session resumed by ID. Warmth clearly helps when a
-  pull request's reviewer reviews that pull request's later heads (a delta review), or when a
-  change's author takes a follow-up on that same change: review findings, a rebase, a CI
-  failure on that change. An agent being idle, or already running, is never a reason to reuse
-  it.
+  pull request's reviewer reviews that pull request's later heads (a delta review), when a
+  change's author takes a follow-up on that same change (review findings, a rebase, a CI
+  failure on that change), or when a same-workstream follow-up is queued to that workstream's
+  warm lane. An agent being idle, or already running, is never a reason to reuse it.
 - **Never reuse a context that does not match the task.** Sending an unrelated task to an
   existing agent makes every later turn carry context that does not help, and it pulls that
   agent off its own work. If an earlier agent's context matters to a new task, have it write a
   handoff brief and start the new agent from that brief. Then stop the earlier agent, or let it
   get back to its own work. A stopped session stays resumable by ID.
-- **Reviewers are allocated per pull request**: one fresh reviewer agent per pull request. It
-  stays for that pull request's later heads and is stopped when the pull request lands or
-  closes. Context from one review is mostly noise for the next.
+- **Reviewers are allocated per pull request**: one fresh reviewer agent per pull request, or
+  one reviewer for a stack where independence allows it (the same stack's related changes,
+  never a review that must be independent of the context that reviewer already holds). It
+  stays for those later heads and is stopped when the pull request or stack lands or closes.
+  Context from one unrelated review is mostly noise for the next.
+
+## Span and pacing
+
+`direct_report_cap` in `REGISTRY/settings.json` caps one manager's live effective direct
+reports in both editions (#3015 agentctl-direct-report-cap): default 8, 0 off, a warning at 6
+or more. Free-floating agents count at the designated coordinator, so an unrecorded edge is
+still your load. There is no per-start bypass: retire a report, split the team, or deliberately
+change the setting. The cap is code; the pacing below is guidance, and it binds before the cap
+forces anything.
+
+- **Skip.** Start nothing new at the cap, or while three or more finished direct reports are
+  unretired. Review, land, or retire first. A notice digest is a work list: each line is acted
+  on, retired, or delegated before anything new starts. Finished is not verified, so a finish
+  line still gets its diff and test output read before the lane is retired.
+- **Sibling.** Plan the split at 6 reports and add or promote a sibling sub-coordinator by area
+  at 8, with its own digest and its own tick config, state directory, and recipient. Move an
+  existing subset with the Rust `agentctl delegate --to SUB NAME... --brief-file PATH`
+  (`--dry-run` first), or, while full, `agentctl start SUB --file PATH --takes-reports A,B,C`
+  with at least two counted live reports. The top reads sub-coordinator summaries, not lane
+  traffic. Workers send to their direct manager; skip-level sends stay marked and rare.
+- **Wider before more.** Before adding a lane, widen one whose context matches: bundle related
+  issues in one workstream into one lane brief, let a lane use its own harness subagents for
+  read-only fan-out, queue same-workstream follow-ups to the warm lane, give one reviewer a
+  stack where independence allows, and batch validation. Width must not merge unrelated
+  contexts. Fresh context stays the rule for unrelated work and for an independent review, and
+  a long-term lane is still not diverted to interrupt work.
 
 ## Tab gardening
 

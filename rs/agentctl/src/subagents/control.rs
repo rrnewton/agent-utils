@@ -65,7 +65,7 @@ pub(crate) fn validated_purpose(text: &str) -> Result<String> {
 /// A purpose taken from a stored source (a slot record, a brief): cleaned the
 /// same way, but an unusable value yields `None` instead of an error, so the
 /// next source is tried and a start never fails over a purpose.
-fn cleaned_purpose(text: &str) -> Option<String> {
+pub(super) fn cleaned_purpose(text: &str) -> Option<String> {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     validated_purpose(&collapsed).ok().or_else(|| {
         let truncated: String = collapsed.chars().take(PURPOSE_MAX_CHARS).collect();
@@ -162,8 +162,21 @@ pub(crate) struct Edge {
 /// An explicit start manager and the warning creation produced (#2996).
 #[derive(Clone, Debug, Default)]
 pub(super) struct StartEdges {
-    explicit: Option<Edge>,
-    warning: Option<String>,
+    pub(super) explicit: Option<Edge>,
+    pub(super) warning: Option<String>,
+    /// Edges prepared once per start, shared by the cap checks and record creation (#3015).
+    pub(super) prepared: Option<super::direct_reports::PreparedCreation>,
+    /// Direct-report warnings the authoritative cap check produced (#3015).
+    pub(super) direct_warnings: Vec<String>,
+    /// A `--takes-reports` request set by the CLI for the next start (#3015).
+    pub(super) takes: Option<super::direct_reports::TakesRequest>,
+    /// What the last `--takes-reports` check planned: source and lane tokens (#3015).
+    pub(super) takes_checked: Option<super::direct_reports::TakesChecked>,
+    /// The token of the record this start created, set at its creation
+    /// seam (#3015): an existing or replaced name never carries it, so
+    /// a retained-agent remedy or post-launch delegate can name only
+    /// the generation this start made.
+    pub(super) created_token: Option<String>,
 }
 
 /// Why a start's management needs saying (#2996): detected ancestry and
@@ -1086,7 +1099,7 @@ impl ControlNode {
 
 /// Every record as a control node: its name, its tokens, and its
 /// well-formed `managed_by` edge.
-fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
+pub(super) fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
     records
         .iter()
         .map(|record| ControlNode {
@@ -1104,7 +1117,7 @@ fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
 /// privately ([`read_designation`]): a loose, linked or foreign
 /// designation file is an error here, which best-effort readers
 /// answer as no designation.
-fn designated_record_from(
+pub(super) fn designated_record_from(
     registry: &Path,
     records: &[AgentRecord],
 ) -> Result<Option<(Designation, Option<AgentRecord>)>> {
@@ -1238,7 +1251,11 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
 }
 
 /// The node `edge` names among `nodes`, when the edge belongs to `registry`.
-fn resolve<'n>(nodes: &'n [ControlNode], registry: &Path, edge: &Edge) -> Option<&'n ControlNode> {
+pub(super) fn resolve<'n>(
+    nodes: &'n [ControlNode],
+    registry: &Path,
+    edge: &Edge,
+) -> Option<&'n ControlNode> {
     if Path::new(&edge.registry) != registry {
         return None;
     }
@@ -1289,6 +1306,75 @@ fn tree_parent<'n>(
         .as_ref()
         .and_then(|edge| resolve(nodes, registry, edge))
         .filter(|parent| parent.name != node.name)
+}
+
+/// The effective control tree `tree` prints (#3015): raw resolved
+/// parents, the parents after cycle cuts and root fallback, and the
+/// note for each agent. The direct-report cap counts exactly this
+/// tree, so a free-floating, stale-token, other-registry, or cycle-cut
+/// agent counts where `tree` hangs it.
+pub(super) struct EffectiveTree {
+    pub(super) raw: BTreeMap<String, Option<String>>,
+    pub(super) parents: BTreeMap<String, Option<String>>,
+    pub(super) notes: BTreeMap<String, &'static str>,
+}
+
+/// [`EffectiveTree`] of `nodes`, verbatim the algorithm `tree` used:
+/// raw resolved `managed_by` parents in node order, a cycle cut only
+/// at a walked node that is itself on the cycle, the designated
+/// coordinator forced to no parent, and every other parentless agent
+/// hung under it. Callers keep `nodes` in name order, as records
+/// arrive, so the first sorted cycle member is the one cut.
+pub(super) fn effective_tree(
+    nodes: &[ControlNode],
+    registry: &Path,
+    designated: Option<&str>,
+) -> EffectiveTree {
+    // Each agent's parent, or `None` for a root. An edge into a cycle is cut at the agent
+    // where the cycle was found.
+    let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut notes: BTreeMap<String, &'static str> = BTreeMap::new();
+    for node in nodes {
+        let parent = tree_parent(nodes, registry, node).map(|parent| parent.name.clone());
+        let note = match (&node.managed_by, &parent) {
+            (None, _) => "unmanaged",
+            (Some(_), None) => "manager-not-here",
+            (Some(_), Some(_)) => "managed",
+        };
+        notes.insert(node.name.clone(), note);
+        parents.insert(node.name.clone(), parent);
+    }
+    let raw = parents.clone();
+    for node in nodes {
+        let mut seen = BTreeSet::from([node.name.clone()]);
+        let mut current = parents.get(&node.name).cloned().flatten();
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                // Cut the cycle at the agent the walk started from only when that agent is
+                // on it; one that merely leads into a cycle keeps its parent.
+                if name == node.name {
+                    parents.insert(node.name.clone(), None);
+                    notes.insert(node.name.clone(), "cycle");
+                }
+                break;
+            }
+            current = parents.get(&name).cloned().flatten();
+        }
+    }
+    // Agents with no parent other than the coordinator itself hang under the coordinator.
+    if let Some(root) = designated {
+        parents.insert(root.to_owned(), None);
+        for (name, parent) in parents.iter_mut() {
+            if parent.is_none() && name != root {
+                *parent = Some(root.to_owned());
+            }
+        }
+    }
+    EffectiveTree {
+        raw,
+        parents,
+        notes,
+    }
 }
 
 /// The `managed_by` chain above `agent`, nearest first: its direct manager,
@@ -1806,7 +1892,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// The registry's canonical path, as edges record it.
-    fn registry_text(&self) -> String {
+    pub(super) fn registry_text(&self) -> String {
         fs::canonicalize(&self.registry)
             .unwrap_or_else(|_| self.registry.clone())
             .display()
@@ -3083,32 +3169,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if edge.agent == record.name || record.answers_to(&edge.token) {
                 return Err(fail(format!("agent {agent_name:?} cannot manage itself")));
             }
-            let registry = self.registry_text();
-            let mut nodes = Self::control_nodes(&self.readable_records()?);
-            if let Some(node) = nodes.iter_mut().find(|node| node.name == record.name) {
-                node.managed_by = Some(edge.clone());
-            }
-            let mut current = nodes.iter().find(|node| node.name == record.name);
-            let mut seen = BTreeSet::new();
-            while let Some(node) = current {
-                if !seen.insert(node.name.clone()) {
-                    return Err(fail(format!(
-                        "making {:?} the manager of {agent_name:?} would make a cycle",
-                        edge.agent
-                    )));
-                }
-                current = tree_parent(&nodes, Path::new(&registry), node);
-            }
         }
+        // #3015: lifecycle, then the leaf direct-report lock through
+        // the save; pin and unpin above are exempt.
+        let _direct_lock = self.direct_reports_lock()?;
+        let warnings = self.manage_direct_report_warnings(agent_name, &record, edge.as_ref())?;
         let previous = record.edge(MANAGED_BY);
         record.set_edge(MANAGED_BY, edge.as_ref());
         self.save(&record)?;
-        Ok(json!({
+        let mut result = json!({
             "name": record.name,
             "token": record.token,
             "managed_by": edge,
             "previous": previous,
-        }))
+        });
+        if !warnings.is_empty() {
+            result["direct_report_warnings"] = json!(warnings);
+        }
+        Ok(result)
     }
 
     /// Name the Herdr viewer tab of `agent_name`, or clear it (#1225
@@ -4654,46 +4732,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let nodes = Self::control_nodes(&records);
         let registry = self.registry_text();
         let boot = agent_queue::identity::current_boot_id().ok();
-        // Each agent's parent, or `None` for a root. An edge into a cycle is cut at the agent
-        // where the cycle was found.
-        let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut notes: BTreeMap<String, &'static str> = BTreeMap::new();
-        for node in &nodes {
-            let parent =
-                tree_parent(&nodes, Path::new(&registry), node).map(|parent| parent.name.clone());
-            let note = match (&node.managed_by, &parent) {
-                (None, _) => "unmanaged",
-                (Some(_), None) => "manager-not-here",
-                (Some(_), Some(_)) => "managed",
-            };
-            notes.insert(node.name.clone(), note);
-            parents.insert(node.name.clone(), parent);
-        }
-        for node in &nodes {
-            let mut seen = BTreeSet::from([node.name.clone()]);
-            let mut current = parents.get(&node.name).cloned().flatten();
-            while let Some(name) = current {
-                if !seen.insert(name.clone()) {
-                    // Cut the cycle at the agent the walk started from only when that agent is
-                    // on it; one that merely leads into a cycle keeps its parent.
-                    if name == node.name {
-                        parents.insert(node.name.clone(), None);
-                        notes.insert(node.name.clone(), "cycle");
-                    }
-                    break;
-                }
-                current = parents.get(&name).cloned().flatten();
-            }
-        }
-        // Agents with no parent other than the coordinator itself hang under the coordinator.
-        if let Some(root) = designated.as_deref() {
-            parents.insert(root.to_owned(), None);
-            for (name, parent) in parents.iter_mut() {
-                if parent.is_none() && name != root {
-                    *parent = Some(root.to_owned());
-                }
-            }
-        }
+        let EffectiveTree { parents, notes, .. } =
+            effective_tree(&nodes, Path::new(&registry), designated.as_deref());
         let restore_agents = restore_agent_names(&self.registry);
         let facts = self.ordering_facts_from(&records, designated.clone());
         let counts = facts.counts();

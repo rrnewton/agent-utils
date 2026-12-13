@@ -979,6 +979,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 attached_self: false,
             },
             recorded_arguments,
+            true,
         )?;
 
         let run = match run_tool(
@@ -1187,6 +1188,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 attached_self: true,
             },
             Vec::new(),
+            false,
         )?;
         record.session_agent = Some(CLOUD_HARNESS.to_owned());
         record.session_value = Some(session.clone());
@@ -1255,6 +1257,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Reserve the name and save a fresh `starting` record for an agentcloud session; the
     /// returned lock must be held until the launch finishes.
+    #[allow(clippy::too_many_arguments)]
     fn register_cloud_record(
         &self,
         agent_name: &str,
@@ -1263,14 +1266,31 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         reasoning_effort: Option<&str>,
         cloud: CloudRecord,
         arguments: Vec<String>,
+        // #3015: a capped start, never `attach-self` recovery or root
+        // registration, which is exempt by this explicit flag.
+        cap_check: bool,
     ) -> Result<(super::LifecycleLock, AgentRecord)> {
         let lock = self.lock(agent_name)?;
+        // As the headless and interactive starts do (#3015), and for
+        // `attach-self` through this same registration: a name a live
+        // alias owns is refused before any directory, or the new
+        // record's queue and status would resolve to the renamed agent.
+        self.refuse_live_alias(agent_name)?;
         let directory = self.directory(agent_name)?;
         if fs::symlink_metadata(&directory).is_ok() {
             return Err(fail(format!(
                 "agent {agent_name:?} already registered; stop it before reusing the name"
             )));
         }
+        let direct = if cap_check {
+            Some(self.direct_report_authoritative(
+                agent_name,
+                options.record_edges,
+                options.brief.as_deref(),
+            )?)
+        } else {
+            None
+        };
         self.create_agent_directory(&directory)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1333,7 +1353,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             goal_messages: BTreeMap::new(),
             goal_message_id: None,
         };
-        self.creation_edges(&mut record, options.record_edges);
+        match &direct {
+            Some((_, prepared)) => self.apply_prepared_edges(&mut record, prepared),
+            None => self.creation_edges(&mut record, options.record_edges),
+        }
         // #1342 agent-purpose-line: the cloud launch purpose (explicit
         // `--purpose`, else the profile's) is also the recorded purpose.
         let cloud_purpose = options.purpose.clone().or_else(|| {
@@ -1350,6 +1373,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record.set_purpose(Some(&purpose));
         }
         self.save(&record)?;
+        drop(direct);
         Ok((lock, record))
     }
 
@@ -1450,7 +1474,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// `agentctl --registry REGISTRY ...`, so a printed command addresses this exact registry.
-    fn agentctl_command(&self, arguments: &[&str]) -> String {
+    pub(super) fn agentctl_command(&self, arguments: &[&str]) -> String {
         let registry = self.registry.display().to_string();
         let mut words = vec!["agentctl", "--registry", registry.as_str()];
         words.extend_from_slice(arguments);
@@ -5613,5 +5637,116 @@ exit 0
         assert!(fixture.calls().is_empty());
         assert!(fixture.herdr.commands.lock().unwrap().is_empty());
         assert!(!fixture.root.join("registry/agents/sub-worker").exists());
+    }
+
+    #[test]
+    fn direct_report_cloud_start_refuses_before_create() {
+        let fixture = Fixture::new();
+        fixture.list_row(true);
+        fixture.start(Some("First.")).unwrap();
+        // Copy the running record for a coordinator and eight reports.
+        let template = fixture.record();
+        for name in [
+            "coord", "lane-a", "lane-b", "lane-c", "lane-d", "lane-e", "lane-f", "lane-g",
+        ] {
+            let mut value = template.clone();
+            value["name"] = json!(name);
+            value["token"] = json!(format!("{name}-generation"));
+            value["pane_id"] = json!(format!("{name}-pane"));
+            value["tab_id"] = json!(format!("{name}-tab"));
+            value["session_value"] = Value::Null;
+            value["native_session"] = Value::Null;
+            value.as_object_mut().unwrap().remove("managed_by");
+            value.as_object_mut().unwrap().remove("created_by");
+            let directory = fixture.root.join(format!("registry/agents/{name}"));
+            DirBuilder::new().mode(0o700).create(&directory).unwrap();
+            agent::atomic_json(&directory.join("agent.json"), &value).unwrap();
+        }
+        let manager = fixture.manager();
+        manager.coordinator_set("coord").unwrap();
+        let calls = fixture.calls().len();
+        let error = manager
+            .start_with_reasoning_effort(
+                "ninth",
+                &fixture.root,
+                "high",
+                fixture.options(Some("Ninth.")),
+            )
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 1, "{error}");
+        assert_eq!(fixture.calls().len(), calls, "no agentcloudctl create call");
+        assert!(!fixture.root.join("registry/agents/ninth").exists());
+    }
+
+    #[test]
+    fn direct_report_cloud_delegate_size_and_other_sender_retry() {
+        let fixture = Fixture::new();
+        fixture.list_row(true);
+        fixture.start(None).unwrap();
+        fixture.respond("send-message", Some("msg-7\n"), None, None);
+        let template = fixture.record();
+        for name in ["coord", "lane-a", "lane-b"] {
+            let mut value = template.clone();
+            value["name"] = json!(name);
+            value["token"] = json!(format!("{name}-generation"));
+            value["pane_id"] = json!(format!("{name}-pane"));
+            value["tab_id"] = json!(format!("{name}-tab"));
+            value["session_value"] = Value::Null;
+            value["native_session"] = Value::Null;
+            value.as_object_mut().unwrap().remove("managed_by");
+            value.as_object_mut().unwrap().remove("created_by");
+            let directory = fixture.root.join(format!("registry/agents/{name}"));
+            DirBuilder::new().mode(0o700).create(&directory).unwrap();
+            agent::atomic_json(&directory.join("agent.json"), &value).unwrap();
+        }
+        fixture.manager().coordinator_set("coord").unwrap();
+        let names = strings(&["lane-a", "lane-b"]);
+        let brief = fixture.root.join("brief.md");
+        let sender = crate::sender_header::Sender::Agent("coord".to_owned());
+        // Raw under the cloud limit; shown as escapes, over it, and
+        // refused before any lane moves or tool runs.
+        let oversized = format!("Take them.\n{}", "\u{1b}".repeat(20_000));
+        fs::write(&brief, &oversized).unwrap();
+        let calls = fixture.calls().len();
+        let error = fixture
+            .manager()
+            .delegate("sub-worker", &names, &oversized, &brief, &sender, false)
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 1, "{error}");
+        assert!(error.to_string().contains("shown as escapes"), "{error}");
+        assert_eq!(fixture.calls().len(), calls);
+        let lane =
+            agent::read_private_json(&fixture.root.join("registry/agents/lane-a/agent.json"))
+                .unwrap();
+        assert!(lane.get("managed_by").is_none(), "{lane}");
+
+        // A peer send succeeds; a human retry of the same brief finds
+        // the delivered receipt and journals no second brief, though
+        // agentcloud's own key is scoped to the first sender.
+        fs::write(&brief, "Take them.\n").unwrap();
+        let peer = ManagedAgents::new(&fixture.herdr, &fixture.root.join("registry"))
+            .unwrap()
+            .with_cloud_tools(CloudTools {
+                caller_session: Some("c0ffee00-0000-4000-8000-000000000001".to_owned()),
+                ..fixture.tools()
+            });
+        let result = peer
+            .delegate("sub-worker", &names, "Take them.\n", &brief, &sender, false)
+            .unwrap();
+        assert_eq!(result["moved"], json!(names), "{result}");
+        let sends = |fixture: &Fixture| {
+            fixture
+                .verbs()
+                .iter()
+                .filter(|verb| matches!(verb.as_str(), "send" | "send-message"))
+                .count()
+        };
+        assert_eq!(sends(&fixture), 1, "{:?}", fixture.verbs());
+        let again = fixture
+            .manager()
+            .delegate("sub-worker", &names, "Take them.\n", &brief, &sender, false)
+            .unwrap();
+        assert_eq!(again["message"]["state"], "delivered", "{again}");
+        assert_eq!(sends(&fixture), 1, "{:?}", fixture.verbs());
     }
 }

@@ -351,6 +351,7 @@ files stay easy to find however many agents have come and gone (layout 2):
 REGISTRY/
   profiles.json  settings.json  coordinator.json  restore.json  landing-queue.json
   .identity.lock  .coordinator.lock  .restore.lock  .chat_binding.lock
+  .direct_reports.lock
   agents/NAME/           one directory per active agent: agent.json, queue/, logs
   agents/agent.json      the layout tripwire; not an agent
   locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock,
@@ -486,6 +487,17 @@ a new watcher defers to it, an old ordinary sender ignores the watcher gate,
 and an old Python build can race everyone. A program that flocks the lifecycle
 file directly stays outside the guarantee. Upgrade every bridge, watcher, and
 sender that shares a registry to get the whole rule.
+
+The registry's `.direct_reports.lock` is a leaf in this order (#3015
+agentctl-direct-report-cap): it is taken only after any lifecycle locks and
+the identity lock a path already holds, and no lifecycle, identity, queue,
+pane, or designation lock is taken inside it. A real Rust `delegate` first
+takes the chat-binding lock a rename holds, re-canonicalises its target and
+lanes under it, then takes the sorted lifecycle locks and this leaf, so a
+rename's aliases cannot reorder the lifecycle locks part way. It is dropped
+before any launch, brief delivery, or delegate send; the direct-report cap
+section below says what it serialises and what can still change the tree
+outside it.
 
 Workers run in the directory given by `--cwd` (default: the current directory).
 They share its files and credentials. Separate Git worktrees are an operator
@@ -765,6 +777,12 @@ agentctl list
 agentctl status reviewer
 agentctl send reviewer 'Focus on cancellation and restart behavior'
 ```
+
+Every record-creating `start` in either edition first passes the registry's
+direct-report cap: a manager already full refuses the start before any pane,
+record, slot claim, or brief, and the Rust edition's `delegate` and
+`start --takes-reports` are the way to split the team instead. See "The
+coordinator, the control tree, and the direct-report cap" below.
 
 `--model` selects an accessible model; omission preserves the harness default.
 `--reasoning-effort` maps to the selected harness's structured effort option.
@@ -1887,10 +1905,17 @@ checks its health, and rolls it back if the check fails. Neither `refresh` nor
 file whose move needs one is skipped and named. `agentctl services
 userguide` documents the whole flow.
 
-### The coordinator and the control tree (Rust edition)
+### The coordinator, the control tree, and the direct-report cap
 
-One agent of a registry can be designated its coordinator, and every agent
-records who started it and who controls it now:
+The direct-report cap is in both editions, because a start that ignored it
+would be the bypass. Designation, the control commands (`coordinator`,
+`tree`, `manage`), `delegate`, and `start --takes-reports` are Rust edition
+only; the Python edition refuses them by name, records no control edge, and
+reads the tree the Rust edition recorded when it orders agents and counts
+the cap.
+
+One agent of a registry can be designated its coordinator, and in the Rust
+edition every agent records who started it and who controls it now:
 
 ```sh
 agentctl coordinator set coordinator
@@ -1954,8 +1979,8 @@ rather than a script), so a stand-in Herdr never moves the real server's tabs.
 The move is best-effort: with no socket nothing happens, and a failure is
 reported on standard error and never fails the command.
 
-Each agent record can carry two edges, each `{"agent", "registry", "token",
-"proof"}`:
+**Control edges (Rust edition).** Each agent record can carry two edges,
+each `{"agent", "registry", "token", "proof"}`:
 
 - `created_by`, provenance: the agent that ran `agentctl start`, set once and
   never changed.
@@ -1977,10 +2002,193 @@ Control is a tree, not a star: the designated coordinator is the root, a
 lieutenant whose `managed_by` names the coordinator manages workers whose
 `managed_by` names the lieutenant, and so on to any depth. `agentctl tree`
 prints it, with `--json` for tokens, edges and each agent's `harness_pid`. An
-agent with no manager, a stopped manager, or a manager in another registry hangs
-under the coordinator. Every control decision follows `managed_by`, never
-`created_by`: whom `watch-agents` tells about an agent, and the order in which
-`restore` revives agents.
+agent with no manager, a manager no record here answers to, a manager in
+another registry, or a cycle cut hangs under the coordinator, while a
+stopped readable manager keeps its children in the tree. Every control
+decision follows `managed_by`, never `created_by`: whom `watch-agents` tells
+about an agent, and the order in which `restore` revives agents.
+
+#### The direct-report cap (both editions, #3015 agentctl-direct-report-cap)
+
+Nothing else bounds how flat a team gets, so one manager's live direct
+reports are capped. The `direct_report_cap` default is 8, and a span
+warning prints at 6 or more effective direct reports after a change, so a
+split can be arranged before the cap forces one. The setting is
+`direct_report_cap` in `REGISTRY/settings.json`:
+
+```json
+{"direct_report_cap": 8}
+```
+
+Only a JSON integer from 0 to 1000000 is usable, and 0 turns the cap off.
+A missing file, a missing key, or `null` is the default without comment.
+An unreadable, oversized (over 64 KiB), non-JSON, or non-object file, or an
+unusable value — a boolean, `8.0`, a string, a negative or too-large
+integer — warns and uses the default. The warning at 6 is fixed: it prints
+whatever enabled cap is set, a larger cap included. With the cap off, a
+plain `start`, `manage`, or `adopt` prints no cap warning at all;
+`delegate` and `start --takes-reports` still name an unreadable record or
+an unresolved designation, because they judge a move in a tree read
+without it.
+
+Counted reports are `running` or `starting` records whose effective parent
+is the manager, in exactly the tree `agentctl tree` prints. An edge
+resolves only in this registry, by the manager's current or former token,
+and never to the agent itself. So a free-floating agent counts at the
+designated coordinator: no edge, a stale token or other edge no record
+here answers to, another registry's edge, and the member a cycle is cut at
+(the first member in name order; an agent that merely leads into a cycle
+keeps its parent). The coordinator never counts under itself, and a
+sub-coordinator's reports do not count at the root. A stopped readable
+parent keeps its live children, so they count under it rather than at the
+root. Stopped, stopping, and launch-failed records count nowhere. An
+unreadable record counts for nobody and is named in a warning rather than
+guessed. With no designated coordinator, free-floating agents have no root
+to count under; a designation file that exists but does not resolve to a
+readable record is named in a warning and designates nobody for the cap.
+Each change is judged on the whole simulated graph, because moving one
+lane can move a cycle cut and other lanes with it.
+
+The effective manager of a Rust create is an explicit `--managed-by`, else
+the ancestry-proved caller when edges are recorded, else the designated
+coordinator. `--no-edges`, `"record_edges": false`, and an unproved caller
+still count at the root, because that is who reads the notices; an explicit
+manager whose token no longer resolves refuses the start rather than
+counting it at the root. With no proved or explicit manager and no root
+there is nobody to cap. The Python edition records no edge and never
+consults caller ancestry for the cap, so its start always counts at the
+designated coordinator, and with no root there is nobody to cap. That is a
+known cost, stated in its refusal: a Python start can refuse where a Rust
+start under a sub-coordinator would allow, until a manager is recorded with
+the Rust `agentctl manage NAME --by MANAGER`.
+
+A plain `start` is strict: the effective manager must stay at or below the
+cap after the create, in every mode that creates a record (interactive,
+headless, and, in the Rust edition, cloud). An unlocked preflight runs
+before slot and settings effects where feasible, and the authoritative
+check runs again under the cap lock; an over-cap start refuses with exit 1
+before any pane, record, slot claim, or brief. An already-registered name
+is no create, so that error stands instead. There is no per-start bypass
+flag. The refusal names the manager, its reports, the count now and the
+count the start would make, the cap, and the settings file, and prints a
+`stop` command with a report filled in, a `delegate` command with the
+first one or two reports filled in (`SUB` and `BRIEF_FILE` to choose), and
+the setting to change deliberately. It claims no lane is finished or idle,
+because a record alone does not prove that. Success warnings print on
+standard error and as `direct_report_warnings` in the JSON when there are
+any.
+
+`adopt` warns instead of refusing, because it is often recovery of a live
+pane: at 6 or more reports, and also when it leaves the manager over a
+smaller cap. `restore`, `revive`, `rename`, `stop`, `promote`, and
+`attach-self` are not cap-checked. A `manage` move (caller, `--by`, or
+`--clear`, whose destination is the root when one is designated) and a
+`delegate` refuse with exit 1 only when the destination would both exceed
+the cap and increase. So a stopped lane, a retry, and any no-increase move
+are allowed even while the destination is over the cap; `manage --pin` and
+`--unpin` are exempt.
+
+**Serialisation, and the race that remains.** The cap check and the change
+it judges run under `REGISTRY/.direct_reports.lock`, the leaf lock above,
+in both editions. A start holds it from the authoritative check through its
+first record save, then drops it before launch and brief, so the new
+record is visible to the next participant and two starts at the
+boundary cannot both pass on the same tree. `manage` holds it through its
+save. `delegate` takes the chat-binding lock a rename holds and
+re-canonicalises its target and lanes under it, then their lifecycle locks
+in name order, then the cap lock, revalidates in full, writes the edges, and
+drops every lock before it sends the brief. A dry run takes no lock and
+prunes no expired alias. That
+serialises cap participants only: `stop`, `rename`, a designation change,
+`adopt`, and `restore` can still change the tree outside the lock, and
+adopt and restore may exceed the cap by design. The bound is that no two
+cap-checked changes pass on one stale tree; the next participant counts
+whatever those other commands left.
+
+#### Delegate a subset, or create the exit while full (Rust edition)
+
+```sh
+agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md --dry-run
+agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md
+agentctl start lieutenant --cwd /work/project --profile coordinator \
+  --file brief.md --takes-reports lane-a,lane-b,lane-c
+```
+
+`delegate --to SUB NAME... --brief-file PATH [--dry-run]` moves a subset
+under an existing agent in one command. `SUB` is a live, sendable agent of
+this registry in any mode — interactive with a confirmed pane, headless and
+running, or cloud with a recorded session — and not paused; creating one
+stays `start`. The brief file is required, UTF-8, and nonempty, and at
+least one name is given. Every name is validated before any write, by name
+or kept alias: a readable record, no duplicate, neither the root nor the
+target, no cycle, and the target not increasing past the cap. Reports not
+already under the target by a resolved edge must share one effective
+parent, so a free-floating lane can be delegated from the root without
+recording an edge by hand, and a lane with no effective parent refuses.
+Stopped lanes may move; they count nowhere, but their edge and roster row
+still move. One bad name refuses the whole command with exit 1 and moves
+nothing. Edges are written in name order with proof `assigned`, and
+`created_by` never changes. A write failure part way exits 75, reports
+exactly who moved and who did not, sends no brief, and prints the command
+to repeat; a send failure exits 75 and names who moved and the message id.
+Repeating the command accepts lanes already under the target.
+
+One sender-stamped message is queued to the target only, through its mode's
+durable queue: the caller's brief, then a generated roster (name, purpose
+when recorded, lifecycle, and slot or directory), then what the
+sub-coordinator owns — its reports' digests and questions, retirement, and
+a summary to its manager instead of lane traffic. Moved lanes get no
+prompt; their next watcher notice and `agentctl send --to-manager` resolve
+the new edge. The message id derives from the target, the sorted report
+names, and the raw brief only, and a headless or cloud copy the receipt
+already shows is never sent again, so a retry briefs nobody twice and an
+intentional later repeat of the same brief is the same message. A failed or
+cancelled headless copy is an error, not a success: change the brief file to
+send a new roster. The cloud residual is an attempt whose outcome was
+unknown and that the session history does not show, because agentcloud
+deduplicates its idempotency key only for the same sender and verb:
+repeating that attempt from the same sender is deduplicated, from another
+sender it may journal a second brief. `--dry-run` prints the validated move
+and writes and sends nothing, lock files included. Output is one JSON
+document either way:
+`dry_run`, `to`, `source`, `reports`, `moving`, `moved`, `already`,
+`counts` (`source` and `target`, each `name`, `before`, and `after`;
+`source` is null when every lane was already under the target),
+`direct_report_cap` (0 when off), `roster` rows (`name`, `purpose`,
+`lifecycle`, `slot`, `directory`), `message_id`, `message` (null on a dry
+run), and `warnings`, which also print on standard error.
+
+`start SUB --takes-reports A,B,C` is the exit for a coordinator already
+full or over the cap, who could not plain-start the agent that fixes the
+shape. It requires at least two counted live effective direct reports of
+the new agent's effective manager — stopped lanes do not qualify here, and
+one lane cannot become a bypass that adds a layer — and it is judged
+strictly on the tree after the move: both managers at or below the cap. A
+coordinator with 9 reports at a cap of 8 can start a sub-coordinator taking
+two, ending at 8 and 2. The subset is validated before launch, in the
+preflight and again under the cap lock. `--file PATH` is required and must
+be nonempty; `--brief` or no brief refuses, because the file's content
+identifies the roster message and its path is named in the finishing
+`delegate` command if the move fails. A launch failure moves nothing; a
+live agent retained beside a start error is named with that finishing
+command. After a successful start the subset is revalidated (source and
+lane generations included), moved, and sent the roster message, whose
+opening says the start brief was already delivered or queued and does not
+repeat it. The start JSON carries the delegate document as `delegation`. A
+move or send failure after launch exits 75 and names the started agent, who
+is under it now, and the `delegate` command that finishes the job.
+
+Pacing is guidance, not code. Start nothing new at the cap or while three
+or more finished direct reports are unretired; a notice digest is a work
+list, acted on, retired, or delegated line by line first. Arrange the split
+at 6 reports and add or promote a sibling sub-coordinator by area at 8,
+with its own digest and tick config, so the top reads summaries rather than
+lane traffic. Widen a lane before adding one where the context matches:
+bundle related work in one workstream, use a lane's own harness subagents
+for read-only fan-out, queue same-workstream follow-ups to the warm lane,
+give one reviewer a stack where independence allows, and batch validation.
+Fresh context stays the rule for unrelated work and an independent review,
+and a long-term lane is not diverted to interrupt work.
 
 **Messaging by relationship (Rust edition only, #1904).** `agentctl send
 --to-manager [--file F | TEXT]` delivers to the calling agent's recorded
@@ -3537,6 +3745,8 @@ lock, so it is safe to send again. The deadline is `--deadline SECONDS` on the
 call, else `send_deadline_seconds` in the registry's `settings.json`, else 600
 seconds. `settings.json` is read tolerantly: keys a build does not know are
 ignored, and an unusable file or value falls back to 600 seconds with a warning.
+The same file holds `direct_report_cap`, with its own tolerant reading and
+fallback; see "The direct-report cap" above.
 While the pane is not ready, a send or drain holds no lock: it queues the
 prompt and checks readiness under the locks, then releases them and checks
 again every half second until the pane is ready or the smaller of

@@ -5224,6 +5224,153 @@ def _rename_alias(harness: Harness, report: Report) -> None:
         for outcome in outcomes), f"the removed alias still resolved: {outcomes!r}")
 
 
+def _direct_reports(harness: Harness, report: Report) -> None:
+    """The direct-report cap and `delegate` (#3015 agentctl-direct-report-cap).
+
+    Both editions refuse the same over-cap start, and a valid Rust
+    `delegate --dry-run` is pinned through `_rust_only`, so the Python
+    edition refuses it by name. The harness gives each edition its own
+    root, so this is not literally one registry: the same synthetic
+    registry is cloned identically per edition (a started lead, its
+    designation, and eight live free-floating reports cloned from the
+    lead's record, as the ordering group clones its fleet, with no
+    settings file, so the default cap applies), and the refusal core
+    is compared exactly after the harness normalises each root. The
+    one intended difference is stated in the check: Python adds its
+    root-cost sentence, because it records no manager edge. Counting
+    corners, successful starts, and the move itself are edition unit
+    tests; this group pins only what must agree across editions.
+    """
+    case = harness.case(
+        "direct-reports",
+        state={"empty_environment": ["AGENTCTL_CHAT_BRIDGE_INDEX"]})
+    outcomes = _pair(harness, report, case, "direct-reports/start-lead", (
+        "start", "lead", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness", "claude", "--model", "chosen-model",
+        "--resume", "session-lead",
+        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+    if not all(outcome.returncode == 0 for outcome in outcomes):
+        return
+    reports = ["lane-a", "lane-b", "lane-c", "lane-d",
+               "lane-e", "lane-f", "lane-g", "sub"]
+
+    def record(root: Path, name: str) -> dict[str, object]:
+        return cast("dict[str, object]", json.loads(
+            (root / "registry/agents" / name / "agent.json").read_text(encoding="utf-8")))
+
+    for root in (case.python_root, case.rust_root):
+        registry = root / "registry"
+        template = record(root, "lead")
+        for index, name in enumerate(reports):
+            document = dict(template)
+            document.update({
+                "name": name,
+                "token": f"{name}-generation",
+                "pane_id": f"w1:p{100 + index}",
+                "tab_id": f"w1:t{100 + index}",
+                "terminal_id": None,
+                "native_session": None,
+                "session_agent": None,
+                "session_value": None,
+            })
+            document.pop("created_by", None)
+            document.pop("managed_by", None)
+            directory = registry / "agents" / name
+            directory.mkdir(mode=0o700)
+            (directory / "agent.json").write_text(
+                json.dumps(document), encoding="utf-8")
+            os.chmod(directory / "agent.json", 0o600)
+        (registry / "coordinator.json").write_text(json.dumps({
+            "schema": "agentctl-coordinator/v1", "name": "lead",
+            "token": record(root, "lead")["token"], "set_at": 0,
+        }), encoding="utf-8")
+        os.chmod(registry / "coordinator.json", 0o600)
+        (root / "delegate-brief.md").write_text(
+            "Own the parser lanes and summarise to lead.\n", encoding="utf-8")
+
+    python, rust = harness.invoke(case, (
+        "start", "ninth", "--effort", "medium", "--cwd", "<ROOT>",
+        "--workspace-id", "w1", "--harness", "claude",
+        "--model", "chosen-model", "--resume", "session-ninth",
+        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+    core = (
+        'direct-report cap refused start of "ninth": manager "lead" has 8 '
+        "effective direct reports (lane-a, lane-b, lane-c, lane-d, lane-e, "
+        "lane-f, lane-g, sub); this start would make 9, over "
+        "direct_report_cap 8 in <ROOT>/registry/settings.json. Retire a "
+        "report that is no longer needed ('agentctl --registry "
+        "<ROOT>/registry stop lane-a', or another name above), delegate a "
+        "subset ('agentctl --registry <ROOT>/registry delegate --to SUB "
+        "lane-a lane-b --brief-file BRIEF_FILE'), or deliberately change "
+        "direct_report_cap in <ROOT>/registry/settings.json")
+    python_cost = (
+        "Python records no manager edge, so this start counts at the "
+        "designated coordinator; a manager is recorded with the Rust "
+        "'agentctl --registry <ROOT>/registry manage ninth --by MANAGER'.")
+    report.require(
+        "direct-reports/over-cap-start",
+        python.returncode == rust.returncode == 1
+        and not python.stdout and not rust.stdout
+        and core in python.stderr and core in rust.stderr
+        and python_cost in python.stderr and python_cost not in rust.stderr
+        and all("finished" not in outcome.stderr and "idle" not in outcome.stderr
+                for outcome in (python, rust))
+        and all(not (root / "registry/agents/ninth").exists()
+                for root in (case.python_root, case.rust_root)),
+        f"the editions did not refuse the same over-cap start: "
+        f"python={python!r} rust={rust!r}")
+
+    def snapshot(root: Path) -> dict[str, bytes]:
+        registry = root / "registry"
+        return {str(path.relative_to(registry)): path.read_bytes()
+                for path in sorted(registry.rglob("*")) if path.is_file()}
+
+    before = {root: snapshot(root)
+              for root in (case.python_root, case.rust_root)}
+    rust = _rust_only(
+        harness, report, case, "direct-reports/delegate-dry-run",
+        ("delegate", "--to", "sub", "lane-a", "lane-b",
+         "--brief-file", "<ROOT>/delegate-brief.md", "--dry-run", *_COMMON))
+    document = _json(rust)
+    warning = ('direct reports: manager "lead" now has 6 effective direct '
+               "reports (direct_report_cap 8); plan a sub-coordinator split "
+               "before the cap forces one")
+    roster = document.get("roster") if isinstance(document, dict) else None
+    report.require(
+        "direct-reports/delegate-dry-run/report",
+        rust.returncode == 0 and warning in rust.stderr
+        and isinstance(document, dict)
+        and document.get("dry_run") is True
+        and document.get("to") == "sub" and document.get("source") == "lead"
+        and document.get("reports") == ["lane-a", "lane-b"]
+        and document.get("moving") == ["lane-a", "lane-b"]
+        and document.get("moved") == [] and document.get("already") == []
+        and document.get("counts") == {
+            "source": {"name": "lead", "before": 8, "after": 6},
+            "target": {"name": "sub", "before": 0, "after": 2},
+        }
+        and document.get("direct_report_cap") == 8
+        and isinstance(roster, list)
+        and [row.get("name") for row in roster if isinstance(row, dict)]
+        == ["lane-a", "lane-b"]
+        and all(isinstance(row, dict) and row.get("lifecycle") == "running"
+                and row.get("slot") is None
+                and isinstance(row.get("directory"), str) and row["directory"]
+                and set(row) == {"name", "purpose", "lifecycle", "slot", "directory"}
+                for row in roster)
+        and isinstance(document.get("message_id"), str)
+        and re.fullmatch(r"delegate-[0-9a-f]{64}",
+                         str(document["message_id"])) is not None
+        and document.get("message") is None
+        and document.get("warnings") == [warning],
+        f"the Rust delegate dry run diverged: {rust!r}")
+    report.require(
+        "direct-reports/delegate-dry-run/writes-nothing",
+        all(snapshot(root) == before[root]
+            for root in (case.python_root, case.rust_root)),
+        "a delegate dry run, or the Python refusal, wrote registry state")
+
+
 def _groups() -> list[tuple[str, object]]:
     # Imported here: the group's module imports this one's helpers.
     from agentctl_nested_records import nested_records
@@ -5248,7 +5395,7 @@ def _groups() -> list[tuple[str, object]]:
         ("identity", _identity_and_rename), ("rename-alias", _rename_alias), ("nested-records", nested_records),
         ("invalid-cli", _invalid_cli), ("watch", _watch_services),
         ("model-override", _model_override_edition),
-        ("raw-slash", _raw_slash_edition),
+        ("raw-slash", _raw_slash_edition), ("direct-reports", _direct_reports),
         ("restore", _restore_team), ("mcp", _mcp_stdio),
     ]
 

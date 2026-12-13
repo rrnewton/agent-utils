@@ -224,9 +224,35 @@ def parser() -> argparse.ArgumentParser:
         help="with --slot: wrkslots project root (default: --cwd, searched upward for .wrkslots.yml)")
     start.add_argument("--startup-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="interactive startup deadline, greater than 0 and at most 300 (default: 30)")
+    start.add_argument("--takes-reports", metavar="A,B,C",
+        help="Rust edition only; this edition refuses it by name (exit 2): start a sub-coordinator "
+             "taking at least two counted live effective direct reports of the new agent's effective "
+             "manager, "
+             "comma-separated, judged on the tree after the move with both managers at or below "
+             "direct_report_cap (default 8 in REGISTRY/settings.json, 0 turns the cap off); after a "
+             "successful start the subset moves and one roster brief queues to the new agent; it "
+             "requires --file, whose content identifies the roster message, and a "
+             "launch failure moves nothing (default: no reports are taken and the plain cap applies)")
     _delivery(start)
+    start.epilog = (start.epilog or "") + (
+        "\n\nDirect-report cap: direct_report_cap in REGISTRY/settings.json bounds one manager's live "
+        "(running or starting) effective direct reports (a JSON integer from 0 to 1000000; default 8 "
+        "when absent or null, 0 turns the cap off, and an unusable value warns and uses 8). A warning "
+        "prints at 6 or more effective direct reports, whatever enabled cap is set. Free-floating "
+        "agents (no manager edge, a stale token, another registry's edge, or a cycle cut) count under "
+        "the designated coordinator, a sub-coordinator's reports do not count at the root, and stopped, "
+        "stopping, launch-failed, and unreadable records count nowhere (unreadable ones are named). "
+        "This edition records no manager edge, so its start always counts at the designated coordinator "
+        "and can refuse where a Rust start under a sub-coordinator would allow; with no designated "
+        "coordinator there is nobody to cap. A start over the cap refuses with exit 1 before any pane, "
+        "record, slot claim, or brief, naming the manager, reports, and the stop and Rust delegate "
+        "commands; there is no per-start bypass. Retire a report, delegate a subset with the Rust "
+        "`agentctl delegate --to SUB NAME... --brief-file PATH [--dry-run]`, start the exit with the "
+        "Rust --takes-reports A,B,C, record a manager with the Rust `agentctl manage NAME --by MANAGER`, "
+        "or deliberately change the setting. Adopt warns instead of refusing; restore, revive, rename, "
+        "stop, and promote are exempt.")
 
-    adopt = command("adopt", "Register an existing Herdr agent without taking ownership of its runtime; Muse requires a pinned foreground process.",
+    adopt = command("adopt", "Register an existing Herdr agent without taking ownership of its runtime; Muse requires a pinned foreground process. Adopt never refuses for the direct-report cap (direct_report_cap in REGISTRY/settings.json, default 8, 0 off): on success it warns at 6 or more live effective direct reports under the designated coordinator, and also when it leaves that manager over a smaller cap.",
         "agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex")
     adopt.add_argument("name", metavar="NAME",
         help="new local registry name you choose for this agent (lowercase letters, digits, hyphens); not a Herdr name, and an already-registered name is refused")
@@ -531,8 +557,31 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl hold cl-ingest --after cl-dedupe"),
         ("coordinator", "Show, set, or clear this registry's designated coordinator (Rust edition only; this "
          "edition refuses).", "agentctl coordinator show"),
-        ("manage", "Change which agent controls a registered agent (Rust edition only; this edition refuses).",
-         "agentctl manage worker-1 --by lieutenant"),
+        ("manage", "Change which agent controls a registered agent (Rust edition only; this edition refuses): "
+                   "`agentctl manage NAME [--by MANAGER | --clear] [--pin | --unpin]`, where neither "
+                   "manager flag means the "
+                   "ancestry-proved calling agent takes over and --clear leaves the agent answering to "
+                   "the designated coordinator. A move that would both increase the destination "
+                   "manager's live effective direct reports and leave it over direct_report_cap in "
+                   "REGISTRY/settings.json (default 8, 0 off, warning at 6) refuses with exit 1; a "
+                   "no-increase move, a stopped agent, or a retry is allowed, and --pin and --unpin are "
+                   "exempt.",
+         "agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n  agentctl manage worker-1"),
+        ("delegate", "Move a subset of one manager's effective direct reports (stopped lanes may move) "
+                     "to an existing live "
+                     "sub-coordinator with one brief (Rust edition only; this edition refuses): "
+                     "`agentctl delegate --to SUB NAME... --brief-file PATH [--dry-run]`. --to SUB and "
+                     "--brief-file PATH are required and at least one NAME is given; reports not already "
+                     "under SUB must share one effective parent and be "
+                     "neither the root nor SUB, with no duplicate and no cycle, and one bad name moves "
+                     "nothing. A move that would both increase SUB's live effective direct reports and "
+                     "leave it over direct_report_cap in REGISTRY/settings.json (default 8, 0 off, "
+                     "warning at 6) refuses with exit 1. One message with the caller's brief and a "
+                     "generated roster queues to SUB only, a retry briefs nobody twice, and --dry-run "
+                     "(default: off) prints the validated move and counts and writes and sends nothing. "
+                     "Output is one JSON document either way.",
+         "agentctl delegate --to lieutenant worker-1 worker-2 --brief-file brief.md\n"
+         "  agentctl delegate --to lieutenant worker-1 worker-2 --brief-file brief.md --dry-run"),
         ("set", "Change a registered agent's durable settings, such as whether it is a standing agent (Rust "
          "edition only; this edition refuses).", "agentctl set reviewer-1 --standing"),
         ("purpose", "Show, set, or clear the one-line purpose recorded for an agent (Rust edition only; this "
@@ -660,7 +709,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
-_RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "set",
+_RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "set",
               "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
@@ -715,6 +764,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     root = parser()
     args = root.parse_args(arguments)
+    if args.command == "start" and getattr(args, "takes_reports", None) is not None:
+        # Rust-only (#3015), refused before registry resolution, layout
+        # migration, and any start effect: this edition records no
+        # control edges, so it can neither move the subset nor judge the
+        # cap on the tree after the move.
+        print("agentctl: --takes-reports is implemented only by the Rust edition of agentctl; "
+              "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)", file=sys.stderr)
+        return 2
     if args.command == "send" and getattr(args, "raw_slash", False):
         # Rust-only (#2838), refused before registry resolution, the slot
         # relay (whose frame names only known fields, so the flag would be

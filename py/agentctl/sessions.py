@@ -150,6 +150,9 @@ class Sessions(ManagedAgents):
         root = str(Path(cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")
+        # #3015: an unlocked cap preflight before any further launch
+        # effects; the authoritative check runs under the cap lock below.
+        self._check_direct_report_cap(name)
         _req_registry, _req_profile, _req_profiles = required_env_for_launch(root, self.registry, profile)
         check_required_env(harness, effective_environment(()),
                            registry_required=_req_registry, profile=_req_profile, profiles=_req_profiles)
@@ -158,16 +161,20 @@ class Sessions(ManagedAgents):
                 directory = self._directory(name)
                 if os.path.lexists(directory):
                     raise AgentDeliveryError(f"agent {name!r} already registered; stop it before reusing the name")
-                self._create_agent_directory(directory)
-                record = AgentRecord(name, uuid.uuid4().hex, harness, root, time.time(), model=model,
-                    profile=profile, reasoning_effort=reasoning_effort, user_args=list(harness_args),
-                    adapter="turn-runner", mode=mode, backend=backend, runtime_home=str(directory / "runtime"))
-                if purpose is not None:
-                    purpose = validated_purpose(purpose)
-                resolved_purpose = resolve_purpose(purpose, None, brief)
-                if resolved_purpose is not None:
-                    record.set_purpose(resolved_purpose)
-                self._save(record)
+                # #3015: lifecycle, then identity, then the cap leaf;
+                # dropped after the first save, before the worker and brief.
+                with self._direct_reports_lock():
+                    direct_report_warnings = self._check_direct_report_cap(name)
+                    self._create_agent_directory(directory)
+                    record = AgentRecord(name, uuid.uuid4().hex, harness, root, time.time(), model=model,
+                        profile=profile, reasoning_effort=reasoning_effort, user_args=list(harness_args),
+                        adapter="turn-runner", mode=mode, backend=backend, runtime_home=str(directory / "runtime"))
+                    if purpose is not None:
+                        purpose = validated_purpose(purpose)
+                    resolved_purpose = resolve_purpose(purpose, None, brief)
+                    if resolved_purpose is not None:
+                        record.set_purpose(resolved_purpose)
+                    self._save(record)
                 try:
                     response = self._worker(record, "start", cwd=root, harness=harness,
                                             model=model, backend=backend, brief=brief,
@@ -197,7 +204,9 @@ class Sessions(ManagedAgents):
                     record.lifecycle, record.error = "launch_failed", str(exc)
                     self._save(record)
                     raise
-            return self.status(name)
+            result = self.status(name)
+            self._publish_direct_report_warnings(result, direct_report_warnings)
+            return result
 
     def _sync_worker_record(
         self, record: AgentRecord, response: dict[str, object], *, save: bool = True,

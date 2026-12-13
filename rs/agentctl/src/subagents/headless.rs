@@ -668,6 +668,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         cwd: &Path,
         options: HeadlessStart,
     ) -> Result<Value> {
+        let brief = options.brief.clone();
+        let result = self.start_headless_inner(agent_name, cwd, options);
+        self.finish_direct_report_start(agent_name, brief, result)
+    }
+
+    fn start_headless_inner(
+        &self,
+        agent_name: &str,
+        cwd: &Path,
+        options: HeadlessStart,
+    ) -> Result<Value> {
+        name(agent_name)?;
         // #2590: a brief's sender is refused before any record or queue
         // change, never after the agent is half registered.
         if options
@@ -711,6 +723,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let cwd = fs::canonicalize(cwd)
             .map_err(|error| fail(format!("working directory {}: {error}", cwd.display())))?;
+        // #3015: the cap preflight, unlocked, before any record or queue.
+        self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
         {
             let (registry_required, selected, profiles) =
                 crate::profiles::required_env_for_launch(&cwd, &self.registry, None)?;
@@ -742,12 +756,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         arguments.extend(options.arguments.iter().cloned());
         let lock = self.lock(agent_name)?;
+        // The lock resolved a kept alias to the renamed agent; the
+        // old name itself must not be registered while the alias
+        // lives, or this directory's queue and status would resolve
+        // through it to that agent (#3015).
+        self.refuse_live_alias(agent_name)?;
         let directory = self.directory(agent_name)?;
         if fs::symlink_metadata(&directory).is_ok() {
             return Err(fail(format!(
                 "agent {agent_name:?} already registered; stop it before reusing the name"
             )));
         }
+        let (direct_lock, prepared) = self.direct_report_authoritative(
+            agent_name,
+            options.record_edges,
+            options.brief.as_deref(),
+        )?;
         self.create_agent_directory(&directory)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -830,7 +854,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             goal_messages: BTreeMap::new(),
             goal_message_id: None,
         };
-        self.creation_edges(&mut record, options.record_edges);
+        self.apply_prepared_edges(&mut record, &prepared);
         if let Some(purpose) = super::control::resolve_purpose(
             options.purpose.as_deref(),
             None,
@@ -839,6 +863,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record.set_purpose(Some(&purpose));
         }
         self.save(&record)?;
+        drop(direct_lock);
         let queue_root = self.queue(agent_name)?;
         agent_queue::queue::prepare(&queue_root)?;
         let brief_id = match options.brief.as_deref().filter(|text| !text.is_empty()) {

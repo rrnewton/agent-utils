@@ -204,6 +204,52 @@ PINS: tuple[Pin, ...] = (
         ),
     ),
     Pin(
+        "direct-report-cap",
+        "`direct_report_cap`: one manager's live effective direct reports (#3015)",
+        code=(
+            Site(
+                "rs/agentctl/src/profiles.rs",
+                r"(?m)^pub\(crate\) const DEFAULT_DIRECT_REPORT_CAP: usize = (?P<value>[\d_]+);$",
+                "the Rust cap default",
+            ),
+            Site(
+                "py/agentctl/profiles.py",
+                r"(?m)^DEFAULT_DIRECT_REPORT_CAP = (?P<value>[\d_]+)$",
+                "the Python cap default",
+            ),
+        ),
+        docs=(
+            Site(
+                "py/agentctl/USER_GUIDE.md",
+                r"The `direct_report_cap` default is (?P<value>[\d,]+),",
+                "the cap the agent guide promises",
+            ),
+        ),
+    ),
+    Pin(
+        "direct-report-warning-at",
+        "effective direct reports at which the span warning prints (#3015)",
+        code=(
+            Site(
+                "rs/agentctl/src/profiles.rs",
+                r"(?m)^pub\(crate\) const DIRECT_REPORT_WARNING_AT: usize = (?P<value>[\d_]+);$",
+                "the Rust span warning",
+            ),
+            Site(
+                "py/agentctl/profiles.py",
+                r"(?m)^DIRECT_REPORT_WARNING_AT = (?P<value>[\d_]+)$",
+                "the Python span warning",
+            ),
+        ),
+        docs=(
+            Site(
+                "py/agentctl/USER_GUIDE.md",
+                r"span\s+warning prints at (?P<value>[\d,]+) or more effective direct reports",
+                "the span warning the agent guide promises",
+            ),
+        ),
+    ),
+    Pin(
         "command-timeout-seconds",
         "`timeout_seconds`: the wait for a command's exit code",
         code=(

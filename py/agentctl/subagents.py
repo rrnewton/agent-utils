@@ -61,11 +61,13 @@ from agentctl.errors import (
     MisrouteRecovered, ProbableMisroute, RecipientChanged, RecoveryAction, _with_recovery,
 )
 from agentctl.profiles import (
+    DIRECT_REPORT_WARNING_AT,
     blocking_question_warning,
     check_required_env,
     check_stored_override,
     check_strict_mcp_file,
     configuration_root,
+    direct_report_cap,
     effective_environment,
     enforce_safety_arguments,
     hooks_trust_policy,
@@ -4023,6 +4025,22 @@ def _proc_pids() -> list[int]:
     return [int(name) for name in os.listdir("/proc") if name.isdigit()]
 
 
+@dataclass(frozen=True)
+class _DirectReportAssessment:
+    """One direct-report snapshot (#3015): the configured cap and its
+    settings warning, the designated root when one resolves, every
+    readable manager's live effective direct reports in name order,
+    the unreadable records that count for nobody, and whether a
+    designation file exists that resolves to nobody."""
+
+    cap: int
+    settings_warning: str | None
+    root: str | None
+    reports: dict[str, tuple[str, ...]]
+    corrupt: tuple[str, ...]
+    designation_unresolved: bool
+
+
 class ManagedAgents:
     """Registry-backed API for a coordinator's visible foreign-harness workers."""
 
@@ -4149,6 +4167,196 @@ class ManagedAgents:
         finally:
             agent._release_flock(descriptor, took)
             os.close(descriptor)
+
+    @contextmanager
+    def _direct_reports_lock(self) -> Iterator[None]:
+        """Hold the registry's direct-report cap lock (#3015), the same
+        ``.direct_reports.lock`` flock the Rust edition holds. It is a
+        leaf: taken only after any lifecycle locks and the identity
+        lock a path already holds, and no lifecycle, identity, queue,
+        pane, or designation lock is taken inside it. A start drops it
+        after its first record save, before launch and brief, so the
+        check and the record creation are serialised across editions
+        without serialising launches. The underscore is load-bearing:
+        no agent name holds one."""
+        self._prepare()
+        descriptor = agent._open_private_lock(
+            str(self.registry / ".direct_reports.lock"), "direct-report cap lock"
+        )
+        took = False
+        try:
+            took = agent._acquire_flock(descriptor)
+            yield
+        finally:
+            agent._release_flock(descriptor, took)
+            os.close(descriptor)
+
+    def _direct_report_assessment(self) -> _DirectReportAssessment:
+        """The effective control tree's live direct reports (#3015).
+
+        The scan accepts every record class a registry scan reads
+        (tmux, wrapper, and cloud records included, which the ordering
+        documents drop). Names and reads follow the Rust snapshot
+        (``registry::names``, then ``registry::directory`` and its
+        one record read): a name is corrupt only when a record entry
+        exists and cannot be read as one agent, so a layout-1 record
+        beside a layout-2 queue-only directory, a file obstructing
+        the other layout's record, a loose or unsafe directory, and
+        an invalid record are all unreadable, while a layout-1 stray
+        beside a layout-2 record still reads that record. A
+        queue-only directory or a lone file is no agent. Parents
+        resolve as `_order_parents` resolves them (canonical
+        registry, current or former token, no self-edge), then the Rust tree
+        algorithm runs verbatim over all readable lifecycles in name
+        order: a cycle is cut at the first walked member on it, an
+        agent that merely leads into a cycle keeps its parent, the
+        designated root's parent is cleared, and every other
+        parentless agent hangs under the root. Only then are running
+        or starting reports kept, so a stopped sub-coordinator keeps
+        its live children and stopped, stopping, and launch-failed
+        records count nowhere."""
+        cap, settings_warning = direct_report_cap(self.registry)
+        documents: dict[str, dict[str, object]] = {}
+        corrupt: list[str] = []
+        for other in registry_layout.recorded_names(self.registry):
+            try:
+                directory = registry_layout.directory(self.registry, other)
+                agent._validate_private_directory(str(directory), "agent directory")
+                documents[other] = AgentRecord._load_for_scan(
+                    directory / "agent.json", other).to_document()
+            except Exception:
+                corrupt.append(other)
+        root = self._designated_name(documents)
+        resolved = self._order_parents(documents)
+        parents: dict[str, str | None] = {
+            name: resolved.get(name) for name in sorted(documents)
+        }
+        for node in sorted(documents):
+            seen = {node}
+            current = parents[node]
+            while current is not None:
+                if current in seen:
+                    if current == node:
+                        parents[node] = None
+                    break
+                seen.add(current)
+                current = parents.get(current)
+        if root is not None:
+            parents[root] = None
+            for name, parent in parents.items():
+                if parent is None and name != root:
+                    parents[name] = root
+        reports = {
+            manager: tuple(sorted(
+                child for child, parent in parents.items()
+                if parent == manager
+                and documents[child].get("lifecycle") in ("running", "starting")
+            ))
+            for manager in sorted(documents)
+        }
+        return _DirectReportAssessment(
+            cap=cap, settings_warning=settings_warning, root=root,
+            reports=reports, corrupt=tuple(sorted(corrupt)),
+            designation_unresolved=root is None
+            and os.path.lexists(self.registry / "coordinator.json"),
+        )
+
+    @staticmethod
+    def _direct_report_snapshot_warnings(
+            assessment: _DirectReportAssessment) -> list[str]:
+        """Settings, corrupt-record, and unresolved-designation warnings
+        of one snapshot, whenever the cap is enabled (#3015): a corrupt
+        record or a designation that resolves to nobody is named even
+        when there is no root to cap."""
+        if assessment.cap == 0:
+            return []
+        warnings: list[str] = []
+        if assessment.settings_warning is not None:
+            warnings.append(assessment.settings_warning)
+        if assessment.corrupt:
+            warnings.append(
+                "direct reports: unreadable records count for nobody and "
+                f"were not guessed: {', '.join(assessment.corrupt)}")
+        if assessment.designation_unresolved:
+            warnings.append(
+                "direct reports: the designated coordinator does not resolve "
+                "to a readable record, so free-floating agents have no root "
+                "to count under")
+        return warnings
+
+    @classmethod
+    def _direct_report_warnings(
+            cls, assessment: _DirectReportAssessment, after: int | None,
+            *, adopt: bool = False) -> list[str]:
+        """Snapshot warnings plus the span warning (#3015): at six or
+        more effective direct reports after the change, whatever enabled
+        cap is configured, and for an adopt also when it leaves the
+        manager over a smaller cap."""
+        warnings = cls._direct_report_snapshot_warnings(assessment)
+        if assessment.cap == 0 or assessment.root is None or after is None:
+            return warnings
+        if adopt and after > assessment.cap:
+            warnings.append(
+                f'direct reports: adopt leaves manager "{assessment.root}" '
+                f"with {after} effective direct reports, over "
+                f"direct_report_cap {assessment.cap}; plan a sub-coordinator "
+                "split before the cap forces one")
+        elif after >= DIRECT_REPORT_WARNING_AT:
+            warnings.append(
+                f'direct reports: manager "{assessment.root}" now has {after} '
+                f"effective direct reports (direct_report_cap {assessment.cap}); "
+                "plan a sub-coordinator split before the cap forces one")
+        return warnings
+
+    def _check_direct_report_cap(self, name: str) -> list[str]:
+        """Refuse a new agent over the cap, else its success warnings.
+
+        This edition records no manager edge and never consults caller
+        ancestry for the cap, so the effective manager is always the
+        designated coordinator; with no root there is nobody to cap. An
+        already-registered name is no create at all, so the caller's
+        own already-registered error stands. Callers run this unlocked
+        before slot or settings effects where feasible and again under
+        `_direct_reports_lock` before the directory and record."""
+        if name in self._registered_names():
+            return []
+        assessment = self._direct_report_assessment()
+        if assessment.cap == 0 or assessment.root is None:
+            return self._direct_report_warnings(assessment, None)
+        reports = assessment.reports.get(assessment.root, ())
+        after = len(reports) + 1
+        if after <= assessment.cap:
+            return self._direct_report_warnings(assessment, after)
+        settings = self.registry / "settings.json"
+        registry = shlex.quote(str(self.registry))
+        subset = " ".join(reports[:2])
+        refusal = (
+            f'direct-report cap refused start of "{name}": manager '
+            f'"{assessment.root}" has {len(reports)} effective direct reports '
+            f"({', '.join(reports)}); this start would make {after}, over "
+            f"direct_report_cap {assessment.cap} in {settings}. Retire a report "
+            f"that is no longer needed ('agentctl --registry {registry} stop "
+            f"{reports[0]}', or another name above), delegate a subset "
+            f"('agentctl --registry {registry} delegate --to SUB {subset} "
+            f"--brief-file BRIEF_FILE'), or deliberately change "
+            f"direct_report_cap in {settings}. Python records no manager "
+            "edge, so this start counts at the designated coordinator; a "
+            f"manager is recorded with the Rust 'agentctl --registry "
+            f"{registry} manage {name} --by MANAGER'."
+        )
+        for warning in self._direct_report_snapshot_warnings(assessment):
+            refusal += f" Warning: {warning}."
+        raise AgentRefused(refusal)
+
+    @staticmethod
+    def _publish_direct_report_warnings(
+            result: dict[str, object], warnings: list[str]) -> None:
+        """Print success warnings and carry them in the result (#3015)."""
+        if not warnings:
+            return
+        for warning in warnings:
+            print(f"agentctl: warning: {warning}", file=sys.stderr)
+        result["direct_report_warnings"] = list(warnings)
 
     def _directory(self, name: str) -> Path:
         """The agent's directory in whichever registry layout holds it; a new agent's is in layout 2."""
@@ -5958,6 +6166,11 @@ class ManagedAgents:
             raise AgentDeliveryError("brief must not be empty")
         if purpose is not None:
             purpose = validated_purpose(purpose)
+        # #3015: an unlocked cap preflight before the workspace probe and
+        # any wrkslots shell-command query, so an over-cap start has no
+        # slot, pane, record, or brief effect; the authoritative check
+        # runs again under the cap lock below.
+        self._check_direct_report_cap(name)
         project_workspace = self._project_workspace()
         if project_workspace is not None and workspace_id is not None:
             actual_label = self.client.workspace_label(workspace_id)
@@ -6031,34 +6244,38 @@ class ManagedAgents:
                 self._refuse_live_alias(name)
                 if os.path.lexists(directory):
                     raise AgentDeliveryError(f"agent {name!r} already registered; stop it before reusing the name")
-                self._create_agent_directory(directory)
-                record = AgentRecord(name, uuid.uuid4().hex, harness, root, time.time(),
-                                     model=model, resume=resume, arguments=list(arguments),
-                                     user_args=list(harness_args),
-                                     native_session=None if conversation is None else _native_session(harness, conversation, "asserted"),
-                                     profile=profile, reasoning_effort=reasoning_effort,
-                                     slot=slot, slot_project=launch_project,
-                                     slot_isolation=effective_isolation,
-                                     environment_names=sorted({entry.partition("=")[0] for entry in environment}),
-                                     adapter="herdr-relay" if relay_command is not None
-                                     else "herdr-pane" if harness == "muse" else "herdr")
-                # #1342: what this agent is for, display-only. Explicit and
-                # brief-derived purposes are recorded now; the slot's purpose
-                # (from the owner bind below) outranks the brief line.
-                resolved_purpose = resolve_purpose(purpose, None, brief)
-                if resolved_purpose is not None:
-                    record.set_purpose(resolved_purpose)
-                # The spec is durable before Herdr starts anything, so a launch that never
-                # reports back can still be replayed exactly.
-                record.set_launch_spec(launch_spec.build(
-                    source="start", captured_at=record.created_at, harness=harness,
-                    executable=relay_executable, argv=arguments, cwd=root, profile=profile,
-                    environment_names=record.environment_names, slot=slot,
-                    slot_project=launch_project, slot_isolation=effective_isolation,
-                    workspace_label=project_workspace,
-                    native_session=None if conversation is None else (conversation, "asserted"),
-                ))
-                self._save(record)
+                # #3015: lifecycle, then identity, then the cap leaf;
+                # dropped after the first save, before launch and brief.
+                with self._direct_reports_lock():
+                    direct_report_warnings = self._check_direct_report_cap(name)
+                    self._create_agent_directory(directory)
+                    record = AgentRecord(name, uuid.uuid4().hex, harness, root, time.time(),
+                                         model=model, resume=resume, arguments=list(arguments),
+                                         user_args=list(harness_args),
+                                         native_session=None if conversation is None else _native_session(harness, conversation, "asserted"),
+                                         profile=profile, reasoning_effort=reasoning_effort,
+                                         slot=slot, slot_project=launch_project,
+                                         slot_isolation=effective_isolation,
+                                         environment_names=sorted({entry.partition("=")[0] for entry in environment}),
+                                         adapter="herdr-relay" if relay_command is not None
+                                         else "herdr-pane" if harness == "muse" else "herdr")
+                    # #1342: what this agent is for, display-only. Explicit and
+                    # brief-derived purposes are recorded now; the slot's purpose
+                    # (from the owner bind below) outranks the brief line.
+                    resolved_purpose = resolve_purpose(purpose, None, brief)
+                    if resolved_purpose is not None:
+                        record.set_purpose(resolved_purpose)
+                    # The spec is durable before Herdr starts anything, so a launch that never
+                    # reports back can still be replayed exactly.
+                    record.set_launch_spec(launch_spec.build(
+                        source="start", captured_at=record.created_at, harness=harness,
+                        executable=relay_executable, argv=arguments, cwd=root, profile=profile,
+                        environment_names=record.environment_names, slot=slot,
+                        slot_project=launch_project, slot_isolation=effective_isolation,
+                        workspace_label=project_workspace,
+                        native_session=None if conversation is None else (conversation, "asserted"),
+                    ))
+                    self._save(record)
                 try:
                     self._launch_interactive(
                         record, workspace_id, environment, project_workspace,
@@ -6138,6 +6355,7 @@ class ManagedAgents:
             status = self.status(name)
             if slot_owner is not None:
                 status["slot_owner"] = slot_owner
+            self._publish_direct_report_warnings(status, direct_report_warnings)
             return status
 
     def _pretrust_muse_hooks(
@@ -6426,14 +6644,27 @@ class ManagedAgents:
                     if not profile or "\0" in profile:
                         raise AgentDeliveryError("launch profile name must be nonempty and contain no NUL")
                     self._validate_attach_profile(root, profile, harness, "interactive")
+                # #3015: adopt warns rather than refusing, because it is
+                # often recovery of a live pane. The snapshot runs under
+                # lifecycle, identity, then the cap leaf, dropped before
+                # the pane lock; its warnings publish only on success.
+                with self._direct_reports_lock():
+                    assessment = self._direct_report_assessment()
+                direct_report_warnings = self._direct_report_warnings(
+                    assessment,
+                    None if assessment.root is None
+                    else len(assessment.reports.get(assessment.root, ())) + 1,
+                    adopt=True)
                 target_lock, _locked_pane, info = agent._lock_resolved_target(self.client, target)
                 try:
-                    return self._adopt_locked(
+                    result = self._adopt_locked(
                         name, directory, root, harness, pane_id, info,
                         expected_workspace, profile=profile,
                     )
                 finally:
                     target_lock.close()
+                self._publish_direct_report_warnings(result, direct_report_warnings)
+                return result
 
     def _adopt_locked(
         self, name: str, directory: Path, root: str, harness: str,

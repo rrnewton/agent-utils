@@ -98,6 +98,7 @@
         "py/tests/test_agentctl_client_launch.py",
         "py/tests/test_agentctl_differential_normalization.py",
         "py/tests/test_agentctl_differential_shards.py",
+        "py/tests/test_agentctl_direct_reports.py",
         "py/tests/test_agentctl_identity.py",
         "py/tests/test_agentctl_kill_pid.py",
         "py/tests/test_agentctl_launch_spec.py",

@@ -102,7 +102,7 @@ enum Commands {
     Capabilities,
     /// Launch an interactive agent, or an agentcloud session viewed through agentterm, in its own Herdr tab
     #[command(
-        after_help = "Examples:\n  agentctl start reviewer --cwd . --harness codex --brief 'Review the changes'\n  agentctl start sub-cloud-worker --harness agentcloud --cloud-harness claude-code \\\n    --provision --envspec ENVSPEC --brief 'Run hostname, then reply DONE.'\n  agentctl start sub-cloud-worker --cwd . --profile cloud-worker --brief 'Investigate the failure'\n\nWith --harness agentcloud, agentctl runs `agentcloudctl create` (title = NAME, the brief is its\ndurable --prompt), records the printed session ID, then runs `agentterm -s SESSION_ID` in the\nnew tab. Both receive the same --ws-url: --agentcloud-url, else $AGENTCLOUD_ORCHESTRATOR_URL, else\nagentcloudctl's documented production endpoint; it is recorded for every later command. --model and --reasoning-effort map to create --model and --effort; --harness-arg adds\nliteral long create options written as --option=value. `agentcloudctl create` is bounded at\n300 seconds; --startup-timeout bounds the wait for agentterm to become the tab's foreground\nprocess. --env applies to the tab only, never to agentcloudctl."
+        after_help = "Examples:\n  agentctl start reviewer --cwd . --harness codex --brief 'Review the changes'\n  agentctl start sub-cloud-worker --harness agentcloud --cloud-harness claude-code \\\n    --provision --envspec ENVSPEC --brief 'Run hostname, then reply DONE.'\n  agentctl start sub-cloud-worker --cwd . --profile cloud-worker --brief 'Investigate the failure'\n\nWith --harness agentcloud, agentctl runs `agentcloudctl create` (title = NAME, the brief is its\ndurable --prompt), records the printed session ID, then runs `agentterm -s SESSION_ID` in the\nnew tab. Both receive the same --ws-url: --agentcloud-url, else $AGENTCLOUD_ORCHESTRATOR_URL, else\nagentcloudctl's documented production endpoint; it is recorded for every later command. --model and --reasoning-effort map to create --model and --effort; --harness-arg adds\nliteral long create options written as --option=value. `agentcloudctl create` is bounded at\n300 seconds; --startup-timeout bounds the wait for agentterm to become the tab's foreground\nprocess. --env applies to the tab only, never to agentcloudctl.\n\nDirect reports (#3015): direct_report_cap in REGISTRY/settings.json caps effective direct reports (absent 8, 0 off, an unusable value warns and uses 8; a warning prints at 6 or more). Counted are running or starting records where `agentctl tree` hangs them, free-floating, stale-token, other-registry, and cycle-cut agents at the designated coordinator included; stopped and launch-failed records count nowhere and a corrupt record is named, never guessed. The effective manager is --managed-by, else the ancestry-proved caller when edges are recorded, else the designated coordinator, so --no-edges still counts at the root. A start that would exceed the cap refuses before any pane, record, slot claim, or brief, in interactive, headless, and cloud modes, exit 1, naming the manager, reports, and the retire and delegate commands; there is no per-start bypass. --takes-reports A,B,C is the exit while full: at least two counted reports of the effective manager, both managers inside the cap after the move, --file required (see --takes-reports). Adopt warns only; restore, revive, rename, stop, and attach-self are exempt."
     )]
     Start(Box<Start>),
     /// List safe metadata for ignored private launch profiles
@@ -112,7 +112,7 @@ enum Commands {
     Skill(Skill),
     /// Register an existing agent in a Herdr or tmux pane without taking ownership of its runtime; Muse requires a pinned foreground process
     #[command(
-        after_help = "Examples:\n  herdr pane list\n  herdr pane get w1:p2\n  herdr workspace get w1\n  agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl --registry /work/project/.agentctl status reviewer\n  tmux list-panes -a -F '#{pane_id} #{session_name} #{pane_current_path}'\n  agentctl --registry /work/project/.agentctl --term-backend tmux adopt reviewer --pane %2 --workspace project --cwd /work/project --harness claude\n\nThe first three Herdr commands are read-only discovery for an existing tab. `herdr pane list` lists every pane with its pane_id, tab_id and workspace_id; a tab can hold several panes, so --pane takes the exact agent pane's pane_id, never the tab_id or a tab or pane title. `herdr pane get w1:p2` confirms that pane and reports its workspace_id, tab_id, cwd, and agent (the harness kind) and agent_session when Herdr knows them. `herdr workspace get w1` takes that backend workspace ID and reports its label: adopt --workspace takes the label (project above), not the workspace ID (w1). Assert --cwd as pane get reports it and --harness as its agent when one is reported (the --harness help covers a pane with no recognised agent), and give --session only an ID that exact pane already reports; omit it when pane get reports no native session. For tmux, list-panes reports the exact pane_id, the session_name that is the --workspace label, and the pane path.\n\nNAME (reviewer above) is a new local registry name you choose, not a name the backend already has. Adoption renames nothing in the backend: not the tab, pane, workspace, agent or process, and it restarts nothing. Use the same --registry for adopt and every later command for the agent (status, send, goal, stop), as above, or the later command looks in another registry."
+        after_help = "Examples:\n  herdr pane list\n  herdr pane get w1:p2\n  herdr workspace get w1\n  agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl --registry /work/project/.agentctl status reviewer\n  tmux list-panes -a -F '#{pane_id} #{session_name} #{pane_current_path}'\n  agentctl --registry /work/project/.agentctl --term-backend tmux adopt reviewer --pane %2 --workspace project --cwd /work/project --harness claude\n\nThe first three Herdr commands are read-only discovery for an existing tab. `herdr pane list` lists every pane with its pane_id, tab_id and workspace_id; a tab can hold several panes, so --pane takes the exact agent pane's pane_id, never the tab_id or a tab or pane title. `herdr pane get w1:p2` confirms that pane and reports its workspace_id, tab_id, cwd, and agent (the harness kind) and agent_session when Herdr knows them. `herdr workspace get w1` takes that backend workspace ID and reports its label: adopt --workspace takes the label (project above), not the workspace ID (w1). Assert --cwd as pane get reports it and --harness as its agent when one is reported (the --harness help covers a pane with no recognised agent), and give --session only an ID that exact pane already reports; omit it when pane get reports no native session. For tmux, list-panes reports the exact pane_id, the session_name that is the --workspace label, and the pane path.\n\nNAME (reviewer above) is a new local registry name you choose, not a name the backend already has. Adoption renames nothing in the backend: not the tab, pane, workspace, agent or process, and it restarts nothing. Use the same --registry for adopt and every later command for the agent (status, send, goal, stop), as above, or the later command looks in another registry.\n\nDirect reports (#3015): adopt warns instead of refusing when the adopted agent leaves its manager at 6 or more effective direct reports or over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off), because adoption is often recovery of a live pane; the warnings print on standard error and as direct_report_warnings in the JSON."
     )]
     Adopt(Adopt),
     /// Show, set, or clear this registry's designated coordinator: the root of the control tree, the agent watch-agents and restore notify when no nearer manager is recorded
@@ -122,9 +122,13 @@ enum Commands {
     Coordinator(Coordinator),
     /// Change which agent controls a registered agent: the calling agent (proved by process ancestry), a named agent, or none
     #[command(
-        after_help = "Examples:\n  agentctl manage worker-1\n  agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n\nmanaged_by decides who controls an agent: whom watch-agents tells about it, and where it sits in\n`agentctl tree`. start records the calling agent as both created_by (provenance, never changed) and\nmanaged_by; adopt records the adopting agent as managed_by. --pin and --unpin only change the\npinned flag, never managed_by. With no --by, --clear, --pin or --unpin, the calling agent\ntakes over: it must be a registered agent of this registry whose pinned harness is an\nancestor of this process. A manager that would make a cycle is refused. An agent with no manager\nanswers to the designated coordinator. Related: `agentctl send --to-manager` sends to the calling\nagent's manager without naming it, and `agentctl send --to-children` sends to every agent it manages."
-    )]
+        after_help = "Examples:\n  agentctl manage worker-1\n  agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n\nmanaged_by decides who controls an agent: whom watch-agents tells about it, and where it sits in\n`agentctl tree`. start records the calling agent as both created_by (provenance, never changed) and\nmanaged_by; adopt records the adopting agent as managed_by. --pin and --unpin only change the\npinned flag, never managed_by. With no --by, --clear, --pin or --unpin, the calling agent\ntakes over: it must be a registered agent of this registry whose pinned harness is an\nancestor of this process. A manager that would make a cycle is refused. An agent with no manager\nanswers to the designated coordinator. Related: `agentctl send --to-manager` sends to the calling\nagent's manager without naming it, and `agentctl send --to-children` sends to every agent it manages.\n\nDirect reports (#3015): a caller, --by, or --clear move that would put the destination over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) and increase it refuses, exit 1, before any write; a no-increase or stopped-lane move is allowed, --pin and --unpin are exempt, and a warning prints at 6 or more effective direct reports. Counted are running or starting records where `agentctl tree` hangs them. `agentctl delegate` moves a subset with one brief."    )]
     Manage(Manage),
+    /// Delegate a subset of reports to an existing live sub-coordinator with one generated-roster brief
+    #[command(
+        after_help = "Examples:\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md --dry-run\n\nEvery name is validated before any write: the target is a live, sendable agent of this registry; reports not already under it share one effective parent (a free-floating lane's is the designated coordinator), are not the root or the target, make no cycle, and the target does not increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off; warning at 6 or more effective direct reports). Stopped lanes may move. One bad name refuses the whole command, exit 1, and moves nothing. Edges are written in name order with proof assigned; created_by never changes. A write failure part way reports who moved and who did not, and repeating the command accepts lanes already under the target. One sender-stamped message is queued to the target only: your brief, a generated roster (name, purpose when recorded, lifecycle, slot or directory), and what the sub-coordinator owns (digests, questions, retirement, a summary to its manager). Its message id derives from target, report names, and raw brief, so a retry briefs nobody twice; moved lanes get no prompt. --dry-run prints the validated move, counts, and roster and writes and sends nothing. Output is one JSON document either way. Exit 1 for a cap or bad-subset refusal, 75 for a write or send failure after validation."
+    )]
+    Delegate(Delegate),
     /// Change a registered agent's durable settings: whether it is a standing agent, or which tab views it
     #[command(
         after_help = "Examples:\n  agentctl set reviewer-1 --standing\n  agentctl set reviewer-1 --no-standing\n  agentctl set coordinator --viewer-tab w1:t2\n  agentctl set coordinator --no-viewer-tab\n\nA standing agent rests idle between requests by design, such as a standing reviewer. watch-agents\nsends no idle-without-verdict notice about it; it still reports an approval or permission prompt, a\nguardrail refusal, a dead harness, a stall while working, input queued behind a turn, and owner\nrequests left undelivered. The setting is kept in the agent's record, so it follows the agent through\nrename, restore and revive; list and status show `standing: true`, and a watch-agents pass lists\nstanding agents under \"standing\". Prints the agent, the new setting and the previous one as JSON.\n\n--viewer-tab names the Herdr tab viewing a headless agent (its tail --follow or console tab):\nthe watch tab hygiene ranks that tab with the agent under the owner ordering, so a designated\ncoordinator's or liaison's viewer stays at the front and a worker's viewer ranks as that worker,\nwhere an unnamed viewer tab\nwould sort last as unmanaged. It names a tab only; no pane id is read or changed. tail --follow\nrun inside Herdr records its own tab this way; --no-viewer-tab clears the name."
@@ -137,7 +141,7 @@ enum Commands {
     Purpose(PurposeArgs),
     /// Print the control tree: the designated coordinator at the root and every agent under the agent that manages it, at any depth
     #[command(
-        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stopped\nmanager, or a manager in another registry hangs under the designated coordinator. created_by is shown\nwhere it differs from managed_by. --json adds token markers (exact values with --show-tokens), edges and each agent's pinned harness process."
+        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stale token, a manager in another registry, or a cycle cut hangs under the designated coordinator, while a stopped readable manager keeps its children. This is the tree the direct-report cap counts (#3015: direct_report_cap in REGISTRY/settings.json, absent 8, 0 off, warning at 6; running or starting records only). created_by is shown\nwhere it differs from managed_by. --json adds token markers (exact values with --show-tokens), edges and each agent's pinned harness process."
     )]
     Tree(Tree),
     /// Move a running owned native Herdr agent into an existing configured workspace; adopted, custom-pane, and multi-pane tabs are refused
@@ -565,6 +569,22 @@ struct Manage {
     /// Remove the explicit pinned flag; the derived classification applies again
     #[arg(long)]
     unpin: bool,
+}
+
+#[derive(Args)]
+struct Delegate {
+    /// Existing live agent of this registry that takes the reports (required); creating one stays `start`, with --takes-reports while full
+    #[arg(long, value_name = "SUB")]
+    to: String,
+    /// Reports to move, by name or kept alias, at least one; duplicates, the root, the target, mixed effective parents, and cycles refuse the whole command
+    #[arg(value_name = "NAME", num_args = 1..)]
+    names: Vec<String>,
+    /// UTF-8 file holding the sub-coordinator's brief (required, nonempty); its raw content identifies the roster message, so a retry with the same file briefs nobody twice
+    #[arg(long, value_name = "PATH")]
+    brief_file: PathBuf,
+    /// Print the validated move, counts before and after for both managers, and the roster as one JSON document; write and send nothing, lock files included
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -2330,6 +2350,9 @@ struct Start {
     /// Record this registered agent as managed_by, with proof assigned, as `agentctl manage NAME --by MANAGER` would; created_by still records only a caller proved by process ancestry, and the result warns (managed_by_warning) when ancestry disagrees or proves no caller. An unauthenticated environment name is never proof. Conflicts with --no-edges, and wins over a profile's "record_edges": false (default: the ancestry-proved caller, when one can be proved)
     #[arg(long, value_name = "MANAGER")]
     managed_by: Option<String>,
+    /// Start a sub-coordinator that takes these comma-separated reports (A,B,C): at least two counted live effective direct reports of the new agent's effective manager, validated as `delegate` validates before launch, with both managers inside direct_report_cap after the move, so a coordinator already over the cap can create the exit. Requires --file: the brief file's content identifies the roster message and its path is named in the finishing delegate command if the move fails, and the roster message does not repeat the start brief. A launch failure moves nothing (default: the plain cap applies)
+    #[arg(long, value_name = "A,B,C")]
+    takes_reports: Option<String>,
     /// Record the agent as pinned, a persistent lane (default: the profile's "pinned", else unpinned) (#917 chat-bang-commands)
     #[arg(long)]
     pinned: bool,
@@ -5355,6 +5378,68 @@ fn run_tail(registry: &Path, herdr_bin: &Path, value: Tail) -> Result<i32, Failu
     Ok(0)
 }
 
+/// `start --takes-reports A,B,C` as names (#3015): an empty item, a
+/// duplicate, or a bad agent name refuses before anything starts.
+fn parse_takes_reports(value: &str) -> Result<Vec<String>, Failure> {
+    let mut names = Vec::new();
+    for name in value.split(',') {
+        if name.is_empty() {
+            return Err(Failure::Agent(AgentError::Refused(
+                "--takes-reports refused: the comma-separated list holds an empty name; \
+                 spell it --takes-reports A,B,C"
+                    .to_owned(),
+            )));
+        }
+        crate::subagents::name(name).map_err(|error| {
+            Failure::Agent(AgentError::Refused(format!(
+                "--takes-reports refused: {name:?}: {error}"
+            )))
+        })?;
+        if names.iter().any(|seen| seen == name) {
+            return Err(Failure::Agent(AgentError::Refused(format!(
+                "--takes-reports refused: agent {name:?} is named more than once"
+            ))));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+/// Print a result's direct-report warnings on standard error (#3015),
+/// beside the JSON field that carries them.
+fn print_direct_report_warnings(result: &Value, field: &str) {
+    if let Some(warnings) = result.get(field).and_then(Value::as_array) {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            eprintln!("agentctl: warning: {warning}");
+        }
+    }
+}
+
+/// After a successful `--as-coordinator` designation, replace a
+/// result's direct-report warnings with the new root's (#3015): the
+/// designation is what hangs every free-floating agent under it, so
+/// warnings computed before it (adopt's, or attach-self's none) can
+/// miss its span entirely.
+fn refresh_direct_report_warnings_after_designation<A: crate::subagents::ManagedApi + ?Sized>(
+    manager: &crate::subagents::ManagedAgents<'_, A>,
+    result: &mut Value,
+    name: &str,
+    as_coordinator: bool,
+) {
+    if !as_coordinator || result["coordinator"]["designated"] != true {
+        return;
+    }
+    let root = result["coordinator"]["name"].as_str().unwrap_or(name);
+    let warnings = manager.designated_direct_report_warnings(root);
+    if warnings.is_empty() {
+        if let Some(object) = result.as_object_mut() {
+            object.remove("direct_report_warnings");
+        }
+    } else {
+        result["direct_report_warnings"] = json!(warnings);
+    }
+}
+
 /// Whether `command` changes agents' state, so that [`crate::registry_layout::auto_migrate`]
 /// runs before it. Everything else, including every read, dry run, and service whose own writes
 /// are not agents' state (chat, inbox, hold, progress), leaves the registry's layout alone.
@@ -5362,6 +5447,7 @@ fn writes_registry(command: &Commands) -> bool {
     match command {
         Commands::Restore(value) => !value.dry_run && !(value.migrate_reports && !value.apply),
         Commands::Revive(value) => !value.dry_run,
+        Commands::Delegate(value) => !value.dry_run,
         Commands::RetireStaleRegistration(value) => !value.dry_run,
         Commands::Coordinator(value) => !matches!(value.command, CoordinatorCommand::Show),
         Commands::Alias(value) => matches!(value.command, AliasCommand::Rm(_)),
@@ -7185,6 +7271,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             ));
         }
         Commands::Start(value) => {
+            let agent_environment = environment("AGENTCTL_AGENT");
             let masked_override = if value.masked_paths.is_empty() {
                 None
             } else {
@@ -7371,6 +7458,26 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 record_edges = true;
             }
             manager.set_start_managed_by(&value.agent.name, value.managed_by.as_deref())?;
+            if let Some(takes) = &value.takes_reports {
+                let names = parse_takes_reports(takes)?;
+                let Some(brief_file) = value.file.clone() else {
+                    return Err(Failure::Agent(AgentError::Refused(
+                        "--takes-reports requires --file PATH: the brief file's content \
+                         identifies the roster message, so a retry briefs nobody twice, and \
+                         its path is named in the delegate command that finishes a failed \
+                         move; put the brief in a file and repeat with --file PATH instead \
+                         of --brief or no brief"
+                            .to_owned(),
+                    )));
+                };
+                let sender = crate::relay::proved_sender().unwrap_or_else(|| {
+                    sender_header::resolve_current(
+                        manager.caller_edge().map(|edge| edge.agent),
+                        agent_environment.clone(),
+                    )
+                });
+                manager.set_start_takes_reports(names, brief_file, sender);
+            }
             let mut started = if mode == "headless" {
                 // #1879 E: refuse up front, naming the matrix row, before any
                 // record, unit or tab change.
@@ -7524,6 +7631,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 eprintln!("agentctl: warning: {warning}");
                 started["managed_by_warning"] = json!(warning);
             }
+            let warnings = manager.take_direct_report_warnings();
+            if !warnings.is_empty() {
+                started["direct_report_warnings"] = json!(warnings);
+                print_direct_report_warnings(&started, "direct_report_warnings");
+            }
+            if let Some(delegation) = started.get("delegation").cloned() {
+                print_direct_report_warnings(&delegation, "warnings");
+            }
             started
         }
         Commands::Adopt(value) => {
@@ -7540,6 +7655,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 },
             )?;
             manager.designate_after(&mut result, &value.name, value.as_coordinator);
+            refresh_direct_report_warnings_after_designation(
+                &manager,
+                &mut result,
+                &value.name,
+                value.as_coordinator,
+            );
+            print_direct_report_warnings(&result, "direct_report_warnings");
             manager.bring_coordinator_tab_forward(&value.name, tab_socket);
             result
         }
@@ -7626,16 +7748,46 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Purpose(value) => {
             manager.purpose(&value.agent.name, value.text.as_deref(), value.clear)?
         }
-        Commands::Manage(value) => manager.manage(
-            &value.agent.name,
-            match (value.by, value.clear, value.pin, value.unpin) {
-                (_, _, true, _) => ManageAction::Pin,
-                (_, _, _, true) => ManageAction::Unpin,
-                (Some(manager), _, _, _) => ManageAction::By(manager),
-                (None, true, _, _) => ManageAction::Clear,
-                (None, false, _, _) => ManageAction::Caller,
-            },
-        )?,
+        Commands::Manage(value) => {
+            let result = manager.manage(
+                &value.agent.name,
+                match (value.by, value.clear, value.pin, value.unpin) {
+                    (_, _, true, _) => ManageAction::Pin,
+                    (_, _, _, true) => ManageAction::Unpin,
+                    (Some(manager), _, _, _) => ManageAction::By(manager),
+                    (None, true, _, _) => ManageAction::Clear,
+                    (None, false, _, _) => ManageAction::Caller,
+                },
+            )?;
+            print_direct_report_warnings(&result, "direct_report_warnings");
+            result
+        }
+        Commands::Delegate(value) => {
+            let brief = fs::read_to_string(&value.brief_file).map_err(|error| {
+                Failure::Usage(format!(
+                    "cannot read brief file {}: {error}",
+                    value.brief_file.display()
+                ))
+            })?;
+            // The sender `send` resolves, so the roster message opens
+            // with the mandatory sender header (#609).
+            let sender = crate::relay::proved_sender().unwrap_or_else(|| {
+                sender_header::resolve_current(
+                    manager.caller_edge().map(|edge| edge.agent),
+                    environment("AGENTCTL_AGENT"),
+                )
+            });
+            let result = manager.delegate(
+                &value.to,
+                &value.names,
+                &brief,
+                &value.brief_file,
+                &sender,
+                value.dry_run,
+            )?;
+            print_direct_report_warnings(&result, "warnings");
+            result
+        }
         Commands::Tree(value) => {
             let tree = manager.tree()?;
             if value.json {
@@ -8657,6 +8809,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 },
             )?;
             manager.designate_after(&mut result, &value.agent.name, value.as_coordinator);
+            refresh_direct_report_warnings_after_designation(
+                &manager,
+                &mut result,
+                &value.agent.name,
+                value.as_coordinator,
+            );
+            print_direct_report_warnings(&result, "direct_report_warnings");
             manager.bring_coordinator_tab_forward(&value.agent.name, tab_socket);
             result
         }
@@ -13417,4 +13576,83 @@ fn ordinary_session_control_does_not_discover_plugins() {
         show_argv: false,
         message: None,
     })));
+}
+
+#[test]
+fn direct_report_delegate_and_takes_reports_parse_and_help() {
+    let cli = Cli::try_parse_from([
+        "agentctl",
+        "delegate",
+        "--to",
+        "sub",
+        "lane-a",
+        "lane-b",
+        "--brief-file",
+        "b.md",
+        "--dry-run",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(value)) = cli.command else {
+        panic!("delegate");
+    };
+    assert_eq!(value.to, "sub");
+    assert_eq!(value.names, ["lane-a", "lane-b"]);
+    assert!(value.dry_run);
+    assert!(!writes_registry(&Commands::Delegate(Delegate {
+        to: "sub".to_owned(),
+        names: vec!["lane-a".to_owned()],
+        brief_file: PathBuf::from("b.md"),
+        dry_run: true,
+    })));
+    assert!(writes_registry(&Commands::Delegate(Delegate {
+        to: "sub".to_owned(),
+        names: vec!["lane-a".to_owned()],
+        brief_file: PathBuf::from("b.md"),
+        dry_run: false,
+    })));
+    assert!(Cli::try_parse_from(["agentctl", "delegate", "--to", "sub", "lane-a"]).is_err());
+    assert!(Cli::try_parse_from([
+        "agentctl",
+        "start",
+        "sub",
+        "--takes-reports",
+        "lane-a,lane-b",
+        "--file",
+        "b.md",
+    ])
+    .is_ok());
+    assert_eq!(parse_takes_reports("a,b-c").ok().unwrap(), ["a", "b-c"]);
+    for bad in ["", "a,,b", "a,a", "Bad", "a,"] {
+        assert!(parse_takes_reports(bad).is_err(), "{bad:?}");
+    }
+    for (command, needles) in [
+        (
+            "start",
+            &[
+                "direct_report_cap",
+                "--takes-reports",
+                "Requires --file",
+                "exit 1",
+            ][..],
+        ),
+        (
+            "delegate",
+            &["--brief-file", "--dry-run", "created_by", "exit 1"][..],
+        ),
+        ("manage", &["direct_report_cap"][..]),
+        ("adopt", &["direct_report_cap"][..]),
+        ("tree", &["direct_report_cap"][..]),
+    ] {
+        let help = Cli::try_parse_from(["agentctl", command, "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in needles {
+            assert!(
+                flat.contains(needle),
+                "{command} help lacks {needle}: {flat}"
+            );
+        }
+    }
 }

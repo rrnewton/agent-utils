@@ -548,7 +548,15 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
                 no_mcp_servers: false,
                 skip_pretrust: false,
             };
-            write_json(&manager.start(name, cwd, options)?)?;
+            let mut started = manager.start(name, cwd, options)?;
+            let warnings = manager.take_direct_report_warnings();
+            if !warnings.is_empty() {
+                for warning in &warnings {
+                    eprintln!("agentctl: warning: {warning}");
+                }
+                started["direct_report_warnings"] = serde_json::json!(warnings);
+            }
+            write_json(&started)?;
         }
         "stop" => write_json(&stop_managed(&manager, name, &args)?)?,
         "list" => {

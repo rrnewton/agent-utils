@@ -2619,6 +2619,15 @@ pub(crate) const DEFAULT_QUEUE_STALE: Duration = Duration::from_secs(600);
 /// Longest `queue_stale_seconds` accepted: one day.
 const MAX_QUEUE_STALE_SECONDS: f64 = 86_400.0;
 
+/// The `settings.json` key that caps effective direct reports (#3015).
+pub(crate) const DIRECT_REPORT_CAP_KEY: &str = "direct_report_cap";
+/// Effective direct reports allowed when the setting is absent (#3015).
+pub(crate) const DEFAULT_DIRECT_REPORT_CAP: usize = 8;
+/// Effective direct reports at which a split warning is printed (#3015).
+pub(crate) const DIRECT_REPORT_WARNING_AT: usize = 6;
+/// Largest `direct_report_cap` accepted (#3015).
+pub(crate) const MAX_DIRECT_REPORT_CAP: u64 = 1_000_000;
+
 /// The registry's send deadline from `registry/settings.json` (`send_deadline_seconds`, positive
 /// seconds, at most one day), else [`DEFAULT_SEND_DEADLINE`]. A missing file or key is the
 /// default without comment. A file or value that cannot be used is also the default, with a
@@ -2677,44 +2686,100 @@ fn seconds_setting(
             )),
         )
     };
+    let value = match setting_value(registry, key) {
+        SettingValue::Absent => return (default, None),
+        SettingValue::Problem(problem) => return fallback(problem),
+        SettingValue::Value(value) => value,
+    };
+    match value
+        .as_f64()
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .filter(|seconds| *seconds <= maximum)
+    {
+        Some(seconds) => (Duration::from_secs_f64(seconds), None),
+        None => fallback(format!(
+            "{key} in {} must be a positive number of seconds, at most {maximum}, got {value}",
+            path.display()
+        )),
+    }
+}
+
+/// One key of `registry/settings.json`, read tolerantly: a missing file,
+/// key, or `null` is absent; an unreadable, oversized, non-JSON, or
+/// non-object file is a problem for the caller to warn about.
+enum SettingValue {
+    Absent,
+    Value(Value),
+    Problem(String),
+}
+
+fn setting_value(registry: &Path, key: &str) -> SettingValue {
+    let path = registry.join(SETTINGS_FILE);
     let mut text = String::new();
     match fs::File::open(&path) {
         Ok(file) => {
             if let Err(error) = file.take(MAX_SETTINGS_BYTES + 1).read_to_string(&mut text) {
-                return fallback(format!("cannot read {}: {error}", path.display()));
+                return SettingValue::Problem(format!("cannot read {}: {error}", path.display()));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (default, None);
+            return SettingValue::Absent;
         }
-        Err(error) => return fallback(format!("cannot read {}: {error}", path.display())),
+        Err(error) => {
+            return SettingValue::Problem(format!("cannot read {}: {error}", path.display()))
+        }
     }
     if text.len() as u64 > MAX_SETTINGS_BYTES {
-        return fallback(format!(
+        return SettingValue::Problem(format!(
             "{} is larger than {MAX_SETTINGS_BYTES} bytes",
             path.display()
         ));
     }
     let document: Value = match serde_json::from_str(&text) {
         Ok(document) => document,
-        Err(error) => return fallback(format!("{} is not JSON: {error}", path.display())),
+        Err(error) => {
+            return SettingValue::Problem(format!("{} is not JSON: {error}", path.display()))
+        }
     };
     let Some(settings) = document.as_object() else {
-        return fallback(format!("{} is not a JSON object", path.display()));
+        return SettingValue::Problem(format!("{} is not a JSON object", path.display()));
     };
     match settings.get(key) {
-        None | Some(Value::Null) => (default, None),
-        Some(value) => match value
-            .as_f64()
-            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .filter(|seconds| *seconds <= maximum)
-        {
-            Some(seconds) => (Duration::from_secs_f64(seconds), None),
-            None => fallback(format!(
-                "{key} in {} must be a positive number of seconds, at most {maximum}, got {value}",
-                path.display()
+        None | Some(Value::Null) => SettingValue::Absent,
+        Some(value) => SettingValue::Value(value.clone()),
+    }
+}
+
+/// The registry's direct-report cap (#3015): `direct_report_cap` in
+/// `settings.json`, a JSON integer from 0 to 1000000 only (no boolean,
+/// no `8.0`). Absent or `null` is [`DEFAULT_DIRECT_REPORT_CAP`] without
+/// comment, 0 turns the cap off (`None`), and an unusable file or value
+/// is the default with a warning for the caller to print.
+pub(crate) fn direct_report_cap(registry: &Path) -> (Option<usize>, Option<String>) {
+    let fallback = |problem: String| {
+        (
+            Some(DEFAULT_DIRECT_REPORT_CAP),
+            Some(format!(
+                "{problem}; using the default direct-report cap of {DEFAULT_DIRECT_REPORT_CAP}"
             )),
-        },
+        )
+    };
+    let value = match setting_value(registry, DIRECT_REPORT_CAP_KEY) {
+        SettingValue::Absent => return (Some(DEFAULT_DIRECT_REPORT_CAP), None),
+        SettingValue::Problem(problem) => return fallback(problem),
+        SettingValue::Value(value) => value,
+    };
+    match value
+        .as_u64()
+        .filter(|cap| *cap <= MAX_DIRECT_REPORT_CAP)
+        .and_then(|cap| usize::try_from(cap).ok())
+    {
+        Some(0) => (None, None),
+        Some(cap) => (Some(cap), None),
+        None => fallback(format!(
+            "{DIRECT_REPORT_CAP_KEY} in {} must be an integer from 0 to {MAX_DIRECT_REPORT_CAP} (0 turns the cap off), got {value}",
+            registry.join(SETTINGS_FILE).display()
+        )),
     }
 }
 

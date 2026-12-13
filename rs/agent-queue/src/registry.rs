@@ -109,10 +109,16 @@ pub const RESERVED_NAMES: [&str; 9] = [
 ];
 /// The registry-wide lock files, `REGISTRY/.<stem>.lock`, that are fixed items, not agents'
 /// layout-1 locks. Layout 1 shared `.coordinator.lock` between the designation and an agent
-/// named `coordinator`; it stays, as the designation lock. `chat_binding` holds an underscore
+/// named `coordinator`; it stays, as the designation lock. `chat_binding` and `direct_reports` hold an underscore
 /// no agent name may, so it can never be a layout-1 agent's lock; `.chat-binding.lock` is that
 /// agent's, and is listed and migrated as one.
-pub const FIXED_LOCK_STEMS: [&str; 4] = ["identity", "coordinator", "restore", "chat_binding"];
+pub const FIXED_LOCK_STEMS: [&str; 5] = [
+    "identity",
+    "coordinator",
+    "restore",
+    "chat_binding",
+    "direct_reports",
+];
 /// The last day on which readers accept layout 1 (#593 registry-agents-subdir).
 pub const LEGACY_SUPPORT_ENDS: &str = "2026-11-26";
 /// The issue that removes layout-1 support after [`LEGACY_SUPPORT_ENDS`].

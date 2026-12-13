@@ -47,6 +47,82 @@ def pending_expiry_seconds(registry: Path) -> float:
     return seconds
 
 
+#: The direct-report cap when ``settings.json`` does not set one (#3015).
+DEFAULT_DIRECT_REPORT_CAP = 8
+#: Effective direct reports at which a split warning is printed, whatever
+#: enabled cap is configured (#3015).
+DIRECT_REPORT_WARNING_AT = 6
+#: Largest ``direct_report_cap`` accepted; 0 turns the cap off.
+MAX_DIRECT_REPORT_CAP = 1000000
+#: Largest ``settings.json`` read for the cap, as in the Rust edition.
+_MAX_SETTINGS_BYTES = 64 * 1024
+
+
+def direct_report_cap(registry: Path) -> tuple[int, str | None]:
+    """The registry's ``direct_report_cap`` (#3015), else 8.
+
+    Read tolerantly, exactly as the Rust edition's settings keys: a
+    missing file, a missing key, or null is the default without
+    comment, unknown keys are ignored, and an unreadable, oversized,
+    non-JSON, or non-object file or an unusable value is also the
+    default, with a warning for the caller to print. Only a JSON
+    integer from 0 to 1000000 is usable (0 turns the cap off); a
+    boolean or an integral float such as 8.0 is not an integer here.
+    """
+    path = registry / "settings.json"
+
+    def fallback(problem: str) -> tuple[int, str | None]:
+        return DEFAULT_DIRECT_REPORT_CAP, (
+            f"{problem}; using the default direct-report cap of "
+            f"{DEFAULT_DIRECT_REPORT_CAP}"
+        )
+
+    try:
+        with path.open("rb") as source:
+            raw = source.read(_MAX_SETTINGS_BYTES + 1)
+    except FileNotFoundError:
+        return DEFAULT_DIRECT_REPORT_CAP, None
+    except OSError as exc:
+        return fallback(f"cannot read {path}: {exc.strerror or exc}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return fallback(f"cannot read {path}: {exc}")
+    if len(raw) > _MAX_SETTINGS_BYTES:
+        return fallback(f"{path} is larger than {_MAX_SETTINGS_BYTES} bytes")
+
+    def refuse_constant(value: str) -> object:
+        raise ValueError(value)
+
+    try:
+        document: object = json.loads(text, parse_constant=refuse_constant)
+    except ValueError as exc:
+        return fallback(f"{path} is not JSON: {exc}")
+    except RecursionError:
+        # Nesting within the size bound can still exhaust the decoder
+        # on some interpreters; that is an unusable file, not a crash.
+        return fallback(f"{path} is not JSON: nesting is too deep")
+    if not isinstance(document, dict):
+        return fallback(f"{path} is not a JSON object")
+    settings = cast(dict[str, object], document)
+    value = settings.get("direct_report_cap")
+    if value is None:
+        return DEFAULT_DIRECT_REPORT_CAP, None
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 0 <= value <= MAX_DIRECT_REPORT_CAP:
+        try:
+            shown = json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                               sort_keys=True)
+        except RecursionError:
+            # A value the decoder accepted can still exhaust the encoder.
+            shown = "a deeply nested value"
+        return fallback(
+            f"direct_report_cap in {path} must be an integer from 0 to "
+            f"{MAX_DIRECT_REPORT_CAP} (0 turns the cap off), got {shown}"
+        )
+    return value, None
+
+
 SCHEMA = "agentctl-profiles/v1"
 PROFILE_PATH = Path(".agentctl/profiles.json")
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
