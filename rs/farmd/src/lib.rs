@@ -25,6 +25,8 @@ pub mod cpuset;
 pub mod executor;
 /// Foreground-aware cgroup governor for a worker.
 pub mod governor;
+/// Host object-store trait and process plugin; credentials stay on the host.
+pub mod host_store;
 /// Canonical hash-addressed job, profile, and result manifests.
 pub mod manifest;
 /// Untrusted uploads: one quota-bounded capability per attempt, quarantined.
