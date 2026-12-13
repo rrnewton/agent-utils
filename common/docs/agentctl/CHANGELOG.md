@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.4] - 2026-12-13
+
+### Fixed
+
+- The Slack plugin's locks no longer read busy after their holder lets go
+  while a child forked by any thread sits between fork and exec
+  (chat-subscription-slack 0.1.1, #1032 flock-guards-unlock-on-drop): the
+  rejection journal and the warm worker try-locks and the blocking listing
+  budget lock unlock explicitly on drop instead of releasing by close
+  alone, early error returns included, so a same-UUID rejection retry and
+  a warm worker restart are refused only by a live holder. Lock lifetimes,
+  messages and the one-call error behaviour are unchanged.
+
 ## [0.3.3] - 2026-12-13
 
 ### Fixed

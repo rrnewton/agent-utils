@@ -23,6 +23,8 @@
 
 #![deny(unsafe_code)]
 
+mod held_lock;
+
 pub mod budget;
 pub mod cli;
 pub mod diag;

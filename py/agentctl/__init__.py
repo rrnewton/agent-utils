@@ -1,3 +1,3 @@
 """Persistent coding-agent control, independent of shell execution."""
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"

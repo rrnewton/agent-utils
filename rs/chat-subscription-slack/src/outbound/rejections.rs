@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use super::{exact_keys, valid_operation_uuid, OutboundConfig, Refusal};
 use crate::diag::Diagnostics;
+use crate::held_lock::HeldLock;
 use crate::ids::{self, AppId};
 use crate::transport::{Outcome, SlackTransport, TransportError};
 
@@ -103,7 +104,7 @@ impl Record {
 struct Journal {
     directory: File,
     // Keep the independent open-file-description lock until all reads, writes and Slack calls end.
-    _lock: File,
+    _lock: HeldLock,
     filename: CString,
 }
 
@@ -127,16 +128,19 @@ impl Journal {
             Ok(file)
         })
         .map_err(unreadable)?;
-        if let Err(error) = try_lock(&lock) {
-            return Err(if error.kind() == io::ErrorKind::WouldBlock {
-                Refusal::unknown(
-                    "rejection_ledger_busy",
-                    "another helper is handling this rejection operation; retry the same UUID",
-                )
-            } else {
-                unreadable(error)
-            });
-        }
+        let lock = match HeldLock::try_lock_exclusive(lock) {
+            Ok(lock) => lock,
+            Err(error) => {
+                return Err(if error.kind() == io::ErrorKind::WouldBlock {
+                    Refusal::unknown(
+                        "rejection_ledger_busy",
+                        "another helper is handling this rejection operation; retry the same UUID",
+                    )
+                } else {
+                    unreadable(error)
+                });
+            }
+        };
         Ok(Self {
             directory,
             _lock: lock,
@@ -226,17 +230,6 @@ fn open_at(parent: &File, component: &CStr, flags: i32) -> io::Result<File> {
     } else {
         // SAFETY: openat returned a new owned descriptor, transferred exactly once to File.
         Ok(unsafe { File::from_raw_fd(descriptor) })
-    }
-}
-
-#[allow(unsafe_code)]
-fn try_lock(file: &File) -> io::Result<()> {
-    // SAFETY: file owns a live descriptor. This nonblocking advisory lock belongs to the
-    // independent open file description and is released by dropping the File.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 

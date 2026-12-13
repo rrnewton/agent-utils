@@ -41,7 +41,7 @@
 //! itself blocks in `accept` and on a condition variable; it polls nothing.
 
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -59,6 +59,7 @@ use serde_json::{json, Value};
 
 use crate::cli::{self, CliTransport, ClientIdentity, Completed};
 use crate::diag::Diagnostics;
+use crate::held_lock::HeldLock;
 use crate::ids::{self, AppId};
 use crate::transport::{
     bounded, EventStream, ListQuery, ListedMessage, Outcome, PostMessage, SlackTransport,
@@ -704,8 +705,7 @@ pub fn serve(
     Err("the warm worker socket stopped accepting connections".to_owned())
 }
 
-#[allow(unsafe_code)]
-fn lock_socket(socket: &Path) -> Result<File, String> {
+fn lock_socket(socket: &Path) -> Result<HeldLock, String> {
     let mut path = socket.as_os_str().to_owned();
     path.push(".lock");
     let file = OpenOptions::new()
@@ -716,15 +716,12 @@ fn lock_socket(socket: &Path) -> Result<File, String> {
         .mode(0o600)
         .open(&path)
         .map_err(|error| format!("the warm worker lock file cannot be opened: {error}"))?;
-    // SAFETY: `flock` takes a descriptor this function owns and flags; it reads no memory.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!(
-            "another warm worker holds {}: {}",
-            Path::new(&path).display(),
-            io::Error::last_os_error()
-        ));
-    }
-    Ok(file)
+    HeldLock::try_lock_exclusive(file).map_err(|error| {
+        format!(
+            "another warm worker holds {}: {error}",
+            Path::new(&path).display()
+        )
+    })
 }
 
 /// Make every file this process creates private from its creation, so the socket is never

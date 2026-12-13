@@ -17,12 +17,14 @@
 //! or written refuses nothing: it is advisory, and the rescan's own rate-limit handling still
 //! applies.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+
+use crate::held_lock::HeldLock;
 
 /// One minute, the budget's window.
 const WINDOW_MILLIS: u64 = 60_000;
@@ -251,14 +253,14 @@ impl CallBudget {
                 .mode(0o700)
                 .create(parent)?;
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .open(&self.path)?;
-        lock_exclusive(&file)?;
+        let mut file = HeldLock::lock_exclusive(file)?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let mut state = parse(&text);
@@ -274,7 +276,6 @@ impl CallBudget {
             file.set_len(0)?;
             file.write_all(&bytes)?;
         }
-        // Closing the file releases the lock.
         Ok(())
     }
 
@@ -317,17 +318,6 @@ fn fingerprint(identity: &str) -> String {
 fn current_uid() -> u32 {
     // SAFETY: `getuid` takes no arguments, reads no memory and cannot fail.
     unsafe { libc::getuid() }
-}
-
-#[allow(unsafe_code)]
-fn lock_exclusive(file: &File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: `flock` takes a descriptor `file` owns for the call and flags; it reads no memory.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 #[cfg(test)]
