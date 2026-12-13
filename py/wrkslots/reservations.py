@@ -241,12 +241,24 @@ def load_sidecars(control: Path) -> tuple[Sidecar, ...]:
         info = os.lstat(directory)
     except FileNotFoundError:
         return ()
+    except OSError as exc:
+        raise ReservationError(
+            f"reservation-sidecar-malformed: {directory} cannot be read: {exc}"
+        ) from exc
     if not stat.S_ISDIR(info.st_mode):
         raise ReservationError(
             f"reservation-sidecar-malformed: {directory} is not a directory"
         )
+    try:
+        paths = sorted(directory.iterdir())
+    except OSError as exc:
+        # Unreadable (or vanished mid-read) is never absence: status
+        # names it and admission pauses, neither gets a traceback.
+        raise ReservationError(
+            f"reservation-sidecar-malformed: {directory} cannot be read: {exc}"
+        ) from exc
     found: list[Sidecar] = []
-    for path in sorted(directory.iterdir()):
+    for path in paths:
         if path.name.startswith(".tmp-"):
             continue  # a writer's torn temp; the rename is the record
         try:

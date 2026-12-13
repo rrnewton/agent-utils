@@ -101,3 +101,5 @@ and a named stack in status, timezone.utc for the 3.10 target, and st_blocks act
 Explicitly substrate, proof pending, key still undeployable: no sudo/root throwaway proof was
 run, admission has no lane caller yet, and grow, qgroup-limit application, two-edition sidecar
 parity and writers-outside reporting remain later work.
+The throwaway proof must also confirm a real empty nested subvolume's referenced bytes: one
+reading 0 is stale-zero at zero, not a pause (detection, not prevention).

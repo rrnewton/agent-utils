@@ -965,7 +965,8 @@ def _reservation_settings(
     args: argparse.Namespace,
 ) -> "tuple[cli.Config, worktreesimage.ReservationImageSettings]":
     # Bind-free: create must run before the image exists, and status
-    # must never mount. Create establishes explicitly afterwards.
+    # must never mount. Create mounts the image itself; the next
+    # establishing load establishes any binds.
     config = _config(args, mount_images=False, establish_binds=False)
     if config.reservation_image is None:
         if config.reservation_image_skipped is not None:

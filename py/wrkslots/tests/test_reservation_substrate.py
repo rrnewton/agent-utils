@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
 import json
 import os
 import shutil
@@ -114,6 +115,10 @@ def test_fifo_image_sidecar_and_lock_refuse_without_hanging(tmp_path: Path) -> N
     os.mkfifo(image)
     result = worktreesimage.attest_reservation_image(image, 1000)
     assert any("not a regular file" in p for p in result.problems)
+    with pytest.raises(worktreesimage.WorktreesImageError, match="not a regular"):
+        worktreesimage.ensure_reservation_image_mounted(
+            tmp_path, tmp_path / "c", SETTINGS
+        )
     directory = reservations.sidecars_dir(tmp_path)
     directory.mkdir(parents=True)
     os.mkfifo(directory / ("a" * 32 + ".json"))
@@ -194,6 +199,57 @@ def test_create_refuses_silent_nocow_and_removes_unproven(
     assert not (tmp_path / "res.img").exists()
 
 
+def test_create_holds_reservation_lock_through_mkfs_and_ensure(
+    tmp_path: Path, create_world: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # After fallocate an unformatted file passes attestation, so a
+    # concurrent establishing load must block on the reservation
+    # records lock (ensure's lock), never mount it during mkfs.
+    control = tmp_path / "c"
+    lock = control / "reservations" / "bind-records.json.lock"
+    held: list[str] = []
+
+    def probe(step: str) -> None:
+        if not lock.exists():
+            return
+        descriptor = os.open(lock, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(descriptor)
+        held.append(step)
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        probe(argv[0])
+        return create_world(argv, **kwargs)  # type: ignore[arg-type]
+
+    def ensure(_root: Path, ctl: Path, _settings: object) -> None:
+        probe("ensure")
+        with worktreesimage._records_lock(ctl, reservation=True):
+            pass  # the real ensure re-enters; it must not self-deadlock
+
+    monkeypatch.setattr(worktreesimage, "_run", run)
+    monkeypatch.setattr(worktreesimage, "ensure_reservation_image_mounted", ensure)
+    worktreesimage.create_reservation_image(tmp_path, control, SMALL)
+    assert held == ["chattr", "mkfs.btrfs", "ensure"]
+
+
+def test_create_o_excl_race_is_the_named_refusal(
+    tmp_path: Path, create_world: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+
+    def racing_open(path: object, flags: int, mode: int = 0o777) -> int:
+        if Path(str(path)) == tmp_path / "res.img" and flags & os.O_EXCL:
+            raise FileExistsError("appeared after the existence check")
+        return real_open(path, flags, mode)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", racing_open)
+    with pytest.raises(worktreesimage.WorktreesImageError, match="already exists"):
+        worktreesimage.create_reservation_image(tmp_path, tmp_path / "c", SMALL)
+
+
 def test_ensure_refuses_underallocated_before_privilege(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -245,6 +301,29 @@ def test_load_sidecars_absence_tmp_and_malformed(tmp_path: Path) -> None:
     (directory / ("a" * 32 + ".json")).symlink_to(directory / ".tmp-torn")
     with pytest.raises(reservations.ReservationError, match="sidecar-malformed"):
         reservations.load_sidecars(tmp_path)
+
+
+def test_unreadable_sidecars_directory_is_named_not_a_crash(
+    tmp_path: Path,
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root reads through the mode bits")
+    directory = reservations.sidecars_dir(tmp_path)
+    directory.mkdir(parents=True)
+    directory.chmod(0o111)  # lstat works, listing refuses
+    try:
+        with pytest.raises(reservations.ReservationError, match="sidecar-malformed"):
+            reservations.load_sidecars(tmp_path)
+        report = reservations.status_report(tmp_path, tmp_path, SETTINGS)
+        assert any("sidecar-malformed" in str(p) for p in _problems(report))
+    finally:
+        directory.chmod(0o755)
+    directory.parent.chmod(0o000)  # now lstat itself refuses
+    try:
+        with pytest.raises(reservations.ReservationError, match="sidecar-malformed"):
+            reservations.load_sidecars(tmp_path)
+    finally:
+        directory.parent.chmod(0o755)
 
 
 def _sysfs(root: Path, qgroups: list[Qgroup], **flags: str) -> Path:

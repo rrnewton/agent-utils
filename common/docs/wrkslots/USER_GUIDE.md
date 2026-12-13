@@ -4341,7 +4341,7 @@ image beside the worktrees image. **Do not deploy this key anywhere yet.** S1 sh
 below and S2 the substrate: `wrkslots reservation-image create` (a zero-byte owner-only file,
 `chattr +C` with NOCOW read back, `fallocate` over the whole `size_bytes`, attestation,
 `mkfs.btrfs -K`, attestation again, then the explicit-loop ensure; it refuses anything already at
-the path and an allocation that would leave the host below its provisioning floor), extent
+the path and, when a provisioning floor is configured, an allocation that would leave the host below it), extent
 attestation on every ensure, admission and launch (allocated blocks covering the budget plus
 FIEMAP coverage of `[0, N)` with only LAST/UNWRITTEN flags allowed, plus NOCOW — a gap, a shared
 or inline extent, or a FIFO or symlink at the path refuses by name), versioned reservation

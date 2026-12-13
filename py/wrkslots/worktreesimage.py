@@ -1310,7 +1310,7 @@ def ensure_reservation_image_mounted(
 
     mount_dir = reservation_image_mount_dir(control)
     image_file = settings.image_file(root)
-    if not image_file.is_file():
+    if not os.path.lexists(image_file):
         raise WorktreesImageError(
             f"reservation image file does not exist: {image_file}; "
             "create it with 'wrkslots reservation-image create'"
@@ -1417,7 +1417,26 @@ def create_reservation_image(
     a failure before the formatted image is proven removes only the
     file this call created. A mount failure after that keeps the
     valid image, which any establishing load retries.
+
+    The whole create holds the reservation records lock ensure
+    takes: after ``fallocate`` an unformatted or being-formatted
+    file already passes attestation, so without it a concurrent
+    establishing load could loop-attach and try to mount the image
+    during ``mkfs``. Under the lock it waits (or refuses by name
+    when the lock timeout runs out) and reclassifies afterwards,
+    and a second create reaches the already-exists refusal. The
+    lock is thread-reentrant, so the final ensure cannot
+    self-deadlock.
     """
+
+    with _records_lock(control, reservation=True):
+        return _create_reservation_image_locked(root, control, settings)
+
+
+def _create_reservation_image_locked(
+    root: Path, control: Path, settings: ReservationImageSettings
+) -> Path:
+    """Create under the reservation records lock; see the caller."""
 
     image_file = settings.image_file(root)
     if os.path.lexists(image_file):
@@ -1426,9 +1445,16 @@ def create_reservation_image(
             "overwrite anything"
         )
     image_file.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(
-        image_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600
-    )
+    try:
+        descriptor = os.open(
+            image_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600
+        )
+    except FileExistsError:
+        # Something outside wrkslots won the gap after the check.
+        raise WorktreesImageError(
+            f"reservation image already exists: {image_file}; refusing to "
+            "overwrite anything"
+        ) from None
     try:
         try:
             _run(["chattr", "+C", str(image_file)])
