@@ -4361,8 +4361,9 @@ then `nodiscard`. That queue setting is one-way for a loop device's lifetime, so
 device is detached and removed from the pool in one verified helper operation
 (`detach-remove-loop`, `LOOP_CTL_REMOVE`) rather than returned trim-incapable, and a failed
 removal is reported, never suppressed. Establishing loads and every launch re-prove a standing
-mount and refuse by name a wrong backing, a second attachment, foreign or read-only mount
-(`reservation-image-identity-mismatch`), a discard queue or `discard` superblock option
+mount and refuse by name a wrong backing, a second attachment, a foreign root, a read-only
+mount, or more than one mount stacked at the image or slot point (table order is not stacking
+evidence) (`reservation-image-identity-mismatch`), a discard queue or `discard` superblock option
 (`reservation-image-discard-capable`), or quotas that are not simple
 (`reservation-image-quota-mode`; ensure enables `--simple` when quotas are off, full qgroups
 refuse with no fallback). Read-only loads only classify and run no privileged call, and an
@@ -4372,7 +4373,9 @@ Bind records live in `<control>/reservations/bind-records.json`, separate from t
 image's. Only a missing path is absence: a symlink, directory or other non-regular record
 refuses in both editions, and a reservation record must be a shape the binder could write (a
 slot name, that slot as its subvolume, a normalized target naming the slot or its fenced
-sibling under one of the project's slot roots) before any privileged bind. A recorded slot
+sibling under one of the project's slot roots), and a real directory (never an existing symlink
+or non-directory) must stand at the bind's source and target, before any privileged bind; a root
+unmounted while its slot binds live is simply mounted again beside them. A recorded slot
 launches only when its mount-table identity (filesystem major:minor, recorded subvolume root,
 inode 256, read-write, kernel-verified loop backing, simple quotas) matches, judged by target
 as well as by name; a coordinator `box` or `shell-command --box` whose working directory is

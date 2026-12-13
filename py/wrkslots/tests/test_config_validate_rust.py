@@ -656,6 +656,22 @@ def test_reservation_config_refusals_match_python(
     assert fragment in result.stderr
 
 
+def test_reservation_dangling_symlink_into_slots_refuses_in_both(
+    tmp_path: Path,
+) -> None:
+    # Path.resolve follows a dangling link (#2814 review): the Rust
+    # reader must not accept a path Python refuses.
+    root = _root(tmp_path, _RESERVATION)
+    (root / "res.img").symlink_to("worktrees/res.img")
+    fragment = "must live outside the slots directory"
+    with pytest.raises(wrkslots_cli.StateError) as caught:
+        wrkslots_cli._load_config(str(root), None)
+    assert fragment in str(caught.value)
+    result = _rust(root)
+    assert result.returncode == 1
+    assert fragment in result.stderr
+
+
 def _rust_verb(root: Path, *argv: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(rust_wrkslotsd()), *(str(root) if a == "{root}" else a for a in argv)],
@@ -724,7 +740,11 @@ def test_rust_writers_refuse_non_regular_reservation_records(
 
 @pytest.mark.parametrize(
     "records",
-    ['{"binds": {"lane-a": {"subvolume": "lane-a"}}}', "{not json"],
+    [
+        '{"binds": {"lane-a": {"subvolume": "lane-a"}}}',
+        "{not json",
+        '{"binds": {}, "extra": 1}',  # malformed in Python, not no records
+    ],
 )
 def test_rust_writers_refuse_reservation_records_without_key(
     tmp_path: Path, records: str

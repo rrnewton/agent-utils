@@ -1107,27 +1107,68 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
     }))
 }
 
-/// Resolve symlinks in the longest existing prefix, as Python
-/// `Path.resolve` does for a not-yet-created image file.
+/// Resolve `path` as Python `Path.resolve` does for a
+/// not-yet-created image file: component by component, following
+/// dangling symlinks too (canonicalizing the existing prefix kept a
+/// dangling link's own spelling, so a link into the slots directory
+/// was accepted here and refused in Python, #2814 review). A `..`
+/// after a link leaves the link's target; a repeated link stops
+/// the chase instead of spinning.
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = path;
-    loop {
-        if let Ok(resolved) = cursor.canonicalize() {
-            let mut out = resolved;
-            for part in suffix.iter().rev() {
-                out.push(part);
-            }
-            return out;
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+    let parts = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .filter_map(|part| match part {
+                Component::RootDir => Some(OsString::from("/")),
+                Component::ParentDir => Some(OsString::from("..")),
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    };
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut pending: VecDeque<OsString> = parts(&absolute).into();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut resolved = PathBuf::new();
+    while let Some(part) = pending.pop_front() {
+        if part.as_os_str() == "/" {
+            resolved = PathBuf::from("/");
+            continue;
         }
-        match (cursor.parent(), cursor.file_name()) {
-            (Some(parent), Some(name)) => {
-                suffix.push(name.to_os_string());
-                cursor = parent;
-            }
-            _ => return path.to_path_buf(),
+        if part.as_os_str() == ".." {
+            resolved.pop();
+            continue;
         }
+        let candidate = resolved.join(&part);
+        let link = std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && !seen.contains(&candidate);
+        let target = if link {
+            std::fs::read_link(&candidate).ok()
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            seen.insert(candidate);
+            // A relative target reads from the link's parent,
+            // which `resolved` still is; an absolute one's
+            // leading `/` resets it.
+            for part in parts(&target).into_iter().rev() {
+                pending.push_front(part);
+            }
+            continue;
+        }
+        resolved = candidate;
     }
+    resolved
 }
 
 fn reservation_image_settings(
@@ -1304,10 +1345,14 @@ fn reservation_records_detail(control: &Path) -> Option<String> {
         Err(error) => return Some(format!("{} cannot be read ({error})", path.display())),
     };
     let parsed: std::result::Result<Value, _> = serde_json::from_str(&text);
+    // Exactly {"binds": ...}, as the Python loader demands: an
+    // extra top-level key is malformed even beside empty binds.
     let binds = parsed
         .as_ref()
         .ok()
-        .and_then(|value| value.get("binds"))
+        .and_then(Value::as_object)
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("binds"))
         .and_then(Value::as_object);
     match binds {
         Some(binds) if binds.is_empty() => None,
@@ -3228,5 +3273,79 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn reservation_resolve_follows_dangling_symlinks_like_python() {
+        // #2814 review: Python Path.resolve follows a dangling link
+        // into the slots directory and refuses; canonicalize of the
+        // existing prefix alone kept the link's own spelling.
+        let dir = std::env::temp_dir().join(format!(
+            "wrkslots-reservation-resolve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("slots")).unwrap();
+        let base = dir.canonicalize().unwrap();
+        let link =
+            |target: &str, name: &str| std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        link("slots/img", "res.img"); // dangling final link
+        link("slots/gone", "mid"); // dangling intermediate
+        link("res.img", "chain.img"); // through another dangling link
+        link("slots/sub", "deep");
+        link("loop-b", "loop-a");
+        link("loop-a", "loop-b");
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("res.img")),
+            base.join("slots/img")
+        );
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("mid/x.img")),
+            base.join("slots/gone/x.img")
+        );
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("chain.img")),
+            base.join("slots/img")
+        );
+        // A `..` after a link leaves the link's target, as in Python.
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("deep/../x.img")),
+            base.join("slots/x.img")
+        );
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("missing/../x.img")),
+            base.join("x.img")
+        );
+        // A loop stops at the repeated link instead of spinning.
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("loop-a")),
+            base.join("loop-a")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reservation_records_extra_top_level_key_is_malformed() {
+        // #2814 review: {"binds":{},"extra":1} refused in Python
+        // but read as no records here, so a Rust writer proceeded.
+        let dir = std::env::temp_dir().join(format!(
+            "wrkslots-reservation-records-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("reservations/bind-records.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{\"binds\": {}}").unwrap();
+        assert_eq!(reservation_records_detail(&dir), None);
+        for text in [
+            "{\"binds\": {}, \"extra\": 1}",
+            "{\"binds\": {\"lane-a\": {\"subvolume\": \"lane-a\"}}, \"extra\": 1}",
+            "{\"extra\": 1}",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let detail = reservation_records_detail(&dir).expect(text);
+            assert!(detail.contains("malformed"), "{text}: {detail}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

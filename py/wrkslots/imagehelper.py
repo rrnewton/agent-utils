@@ -562,7 +562,13 @@ def _loop_number(device: str) -> int:
     """The number of a whole ``/dev/loopN`` device, or refuse."""
 
     name = os.path.basename(device)
-    if device != f"/dev/{name}" or not name.startswith("loop") or not name[4:].isdigit():
+    # ASCII only: isdigit alone accepts e.g. "loop²", which int() refuses.
+    if (
+        device != f"/dev/{name}"
+        or not name.startswith("loop")
+        or not name[4:].isascii()
+        or not name[4:].isdigit()
+    ):
         raise HelperError(f"{device} is not a whole loop device")
     return int(name[4:])
 

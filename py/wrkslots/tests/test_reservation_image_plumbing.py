@@ -820,7 +820,7 @@ def test_helper_loop_status_is_kernel_identity(tmp_path: Path) -> None:
         with pytest.raises(imagehelper.HelperError):
             imagehelper._check_loop_status("/dev/loop7", status, str(image), info)
     assert imagehelper._loop_number("/dev/loop7") == 7
-    for device in ("/dev/sda", "/dev/loop7p1", "loop7", "/dev/loop"):
+    for device in ("/dev/sda", "/dev/loop7p1", "loop7", "/dev/loop", "/dev/loop²"):
         with pytest.raises(imagehelper.HelperError, match="whole loop"):
             imagehelper._loop_number(device)
     # No unverified removal operation survives in the helper table.
@@ -1172,3 +1172,129 @@ def test_standing_second_attachment_refuses(
         worktreesimage.assert_reservation_launch_ok(
             control, "lane-a", slot_path, _settings(), tmp_path
         )
+
+
+@pytest.mark.parametrize("reservation", [False, True])
+def test_fifo_record_refuses_without_blocking(
+    tmp_path: Path, reservation: bool
+) -> None:
+    # Opening a FIFO for read blocks until a writer appears, so the
+    # non-regular check must be reachable: both record files refuse
+    # at once, the key-absent old image included (#2814 review).
+    import os
+
+    control = tmp_path / "worktrees"
+    path = worktreesimage.record_path(control, reservation=reservation)
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path)
+    with pytest.raises(worktreesimage.WorktreesImageError, match="not a regular"):
+        worktreesimage.load_bind_records(control, reservation=reservation)
+
+
+def test_ensure_remounts_root_while_slot_binds_live(
+    tmp_path: Path, fake_run: FakeRun, sys_block: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unmounting the root leaves the image's own subvolume binds
+    # keeping the superblock and loop alive; those binds are not a
+    # foreign mount, so ensure mounts the root again instead of
+    # demanding healthy slots be unbound first. A second root
+    # elsewhere still refuses with no tee (the mounted-elsewhere
+    # test above, whose entry's root is "/").
+    control = tmp_path / "worktrees"
+    slot_path = control / "slots" / "lane-a"
+    slot_path.mkdir(parents=True)
+    image = tmp_path / "reservations.img"
+    image.write_bytes(b"x")
+    fake_run.losetup_j = _losetup_j("/dev/loop9", image)
+    _loop_sysfs(sys_block, "loop9", "0", image)
+    monkeypatch.setattr(
+        worktreesimage,
+        "host_mount_table",
+        lambda: [_entry(slot_path, source="/dev/loop9", device="0:85", root="/lane-a")],
+    )
+    worktreesimage.ensure_reservation_image_mounted(tmp_path, control, _settings())
+    mounts = [call[0] for call in fake_run.calls if call[0][0] == "mount"]
+    assert mounts and mounts[0][3:] == [
+        "/dev/loop9",
+        str(control / ".reservations-image"),
+    ]
+    assert not any(
+        call[0][:3] == ["losetup", "--find", "--show"] for call in fake_run.calls
+    )
+
+
+def test_stacked_image_or_slot_mounts_refuse_in_either_table_order(
+    tmp_path: Path, sys_block: Path
+) -> None:
+    # Mountinfo table order is not stacking evidence (#2178), so a
+    # wrong layer listed before the correct one must not pass as
+    # the topmost: more than one entry at either point refuses,
+    # identical duplicates included.
+    control, mount_dir, slot_path = _mounted_pair(tmp_path, sys_block)
+    image = _entry(mount_dir, source="/dev/loop7", device="0:85")
+    slot = _entry(slot_path, source="/dev/loop7", device="0:85", root="/lane-a")
+    wrong_image = _entry(mount_dir, source="/dev/loop8", device="0:86", root="/other")
+    wrong_slot = _entry(slot_path, source="/dev/loop8", device="0:86", root="/other")
+    for entries in (
+        [wrong_image, image, slot],
+        [image, wrong_image, slot],
+        [image, wrong_slot, slot],
+        [image, slot, wrong_slot],
+        [image, slot, slot],
+    ):
+        reason = worktreesimage.reservation_slot_identity(
+            slot_path, control, _settings(), tmp_path, entries=entries, ino=256
+        )
+        assert reason is not None and "stacked" in reason, entries
+
+
+@pytest.mark.parametrize(
+    "kind", ["symlink-target", "dangling-target", "file-target", "symlink-source"]
+)
+def test_reservation_bind_symlink_or_non_directory_refuses_before_sudo(
+    tmp_path: Path, fake_run: FakeRun, kind: str
+) -> None:
+    # Lexical containment is not enough: sudo mount --bind would
+    # follow a symlink at the recorded target, or at the subvolume
+    # source, onto a directory outside the slot roots.
+    control = tmp_path / "worktrees"
+    slots = control / "slots"
+    mount_dir = control / ".reservations-image"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    slots.mkdir(parents=True)
+    if kind == "symlink-source":
+        mount_dir.mkdir(parents=True)
+        (mount_dir / "lane-a").symlink_to(outside)
+    else:
+        (mount_dir / "lane-a").mkdir(parents=True)
+        if kind == "symlink-target":
+            (slots / "lane-a").symlink_to(outside)
+        elif kind == "dangling-target":
+            (slots / "lane-a").symlink_to(tmp_path / "missing")
+        else:
+            (slots / "lane-a").write_bytes(b"x")
+    worktreesimage._update_bind_records(
+        control,
+        lambda r: {
+            "lane-a": worktreesimage.BindRecord("lane-a", target=str(slots / "lane-a"))
+        },
+        reservation=True,
+    )
+    with pytest.raises(worktreesimage.WorktreesImageError, match="real directory"):
+        worktreesimage.ensure_binds(control, mount_dir, slots, reservation=True)
+    assert fake_run.calls == []  # no privileged call happened
+
+
+def test_reservation_bind_file_source_refuses_before_sudo(
+    tmp_path: Path, fake_run: FakeRun
+) -> None:
+    control = tmp_path / "worktrees"
+    mount_dir = control / ".reservations-image"
+    mount_dir.mkdir(parents=True)
+    (mount_dir / "lane-a").write_bytes(b"x")
+    with pytest.raises(worktreesimage.WorktreesImageError, match="real directory"):
+        worktreesimage.bind_slot(
+            control, mount_dir, "lane-a", control / "slots" / "lane-a", reservation=True
+        )
+    assert fake_run.calls == []

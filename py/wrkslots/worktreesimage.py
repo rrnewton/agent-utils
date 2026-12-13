@@ -847,9 +847,13 @@ def attach_loop(
     """Attach ``image_file`` to a loop device with discard disabled.
 
     Census first (``losetup -j``, matched by the kernel on backing
-    dev+ino): one unmounted attachment is reused, one mounted
+    dev+ino): one attachment is reused, one whose *root* is mounted
     elsewhere (not at ``mount_point``) refuses by name, more than
-    one refuses by name. A fresh attach is deliberately *not*
+    one refuses by name. Subvolume binds alone do not refuse: they
+    keep the superblock and loop alive after the root is unmounted,
+    and re-mounting the root beside them is the recovery, exactly as
+    :func:`_reservation_mount_refusal` refuses only a second root.
+    A fresh attach is deliberately *not*
     ``--nooverlap``: that flag returns an attachment another hand
     made in the census-to-attach race, indistinguishable from this
     call's own, so a later cleanup could detach somebody else's
@@ -874,12 +878,13 @@ def attach_loop(
     attached_here = False
     if devices:
         device = devices[0]
-        mounted_at = [
+        foreign = [
             entry.mount_point
             for entry in host_mount_table()
             if entry.source == device
+            and entry.root == "/"
+            and entry.mount_point != mount_point
         ]
-        foreign = [point for point in mounted_at if point != mount_point]
         if foreign:
             raise WorktreesImageError(
                 f"reservation-image-identity-mismatch: {image_file} is attached as {device} and "
@@ -975,12 +980,18 @@ def _reservation_mount_refusal(
     only warned and left the classified state ``mounted``.
     """
 
-    top = None
-    for entry in entries:
-        if entry.mount_point == mount_dir:
-            top = entry
-    if top is None:
+    standing = [entry for entry in entries if entry.mount_point == mount_dir]
+    if not standing:
         return None
+    if len(standing) > 1:
+        # Table order is not stacking evidence (#2178), and S1 does
+        # not collapse duplicates: any stack refuses rather than
+        # guessing which layer writes would reach.
+        return (
+            f"reservation-image-identity-mismatch: {len(standing)} mounts "
+            f"stacked at {mount_dir}; refusing to guess which is on top"
+        )
+    top = standing[0]
     if top.fstype != "btrfs" or top.root != "/":
         return (
             f"reservation-image-identity-mismatch: mount at {mount_dir} is "
@@ -1147,9 +1158,11 @@ def reservation_slot_identity(
 ) -> str | None:
     """None when ``slot_path`` provably is its reservation subvolume.
 
-    Identity is the mount-table entry: the topmost mount at the
-    slot path, on the reservation image's filesystem (major:minor
-    equal to the image mount's, whose loop backing is verified by
+    Identity is the mount-table entry: the one mount at the slot
+    path (a stack at either point refuses; table order is not
+    stacking evidence, #2178), on the reservation image's
+    filesystem (major:minor equal to the image mount's, whose loop
+    backing is verified by
     LOOP_GET_STATUS64, simple quotas re-proved), showing the
     recorded subvolume as its root, read-write, at a
     subvolume root (inode 256). ``st_dev`` is never compared: btrfs
@@ -1178,20 +1191,23 @@ def reservation_slot_identity(
         return f"no reservation bind record names {slot_path}"
     table = list(entries) if entries is not None else host_mount_table()
     mount_dir = reservation_image_mount_dir(control)
-    image_entry = None
-    slot_entry = None
-    for entry in table:
-        if entry.mount_point == mount_dir:
-            image_entry = entry
-        if entry.mount_point == slot_path:
-            slot_entry = entry
-    if image_entry is None:
+    image_entries = [entry for entry in table if entry.mount_point == mount_dir]
+    slot_entries = [entry for entry in table if entry.mount_point == slot_path]
+    if not image_entries:
         return f"reservation image is not mounted at {mount_dir}"
+    # Also refuses a stack at the image point, so one entry remains.
     refusal = _reservation_mount_refusal(mount_dir, table, settings.image_file(root))
     if refusal is not None:
         return refusal
-    if slot_entry is None:
+    image_entry = image_entries[0]
+    if len(slot_entries) > 1:
+        return (
+            f"reservation-image-identity-mismatch: {len(slot_entries)} mounts "
+            f"stacked at {slot_path}; refusing to guess which is on top"
+        )
+    if not slot_entries:
         return f"reservation slot {slot_path.name} is not mounted at {slot_path}"
+    slot_entry = slot_entries[0]
     if _read_only(slot_entry):
         return (
             f"reservation-image-identity-mismatch: mount at {slot_path} "
@@ -1956,7 +1972,12 @@ def load_bind_records(
     path = record_path(control, reservation=reservation)
     label = "reservation bind record" if reservation else "worktrees image record"
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        # O_NONBLOCK so a FIFO reaches the regular-file check below
+        # instead of blocking every load until a writer appears; it
+        # is harmless for a regular file.
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        )
     except FileNotFoundError:
         return {}
     except OSError as exc:
@@ -3079,6 +3100,32 @@ def mount_id_at(mount_point: Path, mountinfo: Path | None = None) -> int | None:
     return found
 
 
+def _reservation_bind_dir(path: Path, label: str) -> bool:
+    """Whether ``path`` exists, refusing anything but a real directory.
+
+    ``lstat``, never a followed check: an existing symlink (dangling
+    included) or non-directory at a reservation bind's source or
+    target must refuse before any privileged call, because sudo
+    ``mount --bind`` would follow the link onto a directory the
+    lexical containment check never approved (#2814 review).
+    """
+
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise WorktreesImageError(
+            f"reservation bind {label} {path} cannot be inspected ({exc}); refusing"
+        ) from exc
+    if not stat.S_ISDIR(mode):
+        raise WorktreesImageError(
+            f"reservation bind {label} {path} is not a real directory "
+            "(a symlink or non-directory); refusing before any privileged call"
+        )
+    return True
+
+
 def bind_slot(
     control: Path,
     mount_dir: Path,
@@ -3100,7 +3147,11 @@ def bind_slot(
 
     with _records_lock_for(control, reservation):
         source = mount_dir / slot
-        if not source.is_dir():
+        if reservation:
+            if not _reservation_bind_dir(source, "source"):
+                raise WorktreesImageError(f"slot subvolume is missing: {source}")
+            _reservation_bind_dir(slot_path, "target")
+        elif not source.is_dir():
             raise WorktreesImageError(f"slot subvolume is missing: {source}")
         slot_path.mkdir(parents=True, exist_ok=True)
         _bind_private(source, slot_path)
