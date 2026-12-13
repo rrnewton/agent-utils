@@ -866,6 +866,74 @@ fn thaw_tree(p: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+/// Kill split-container payloads before their runtime, and give the
+/// runtime a bounded chance to leave on its own. Killing conmon and
+/// the container init in one `cgroup.kill` leaves nobody whose job
+/// it is to reap the init or record its exit: under a supervisor
+/// that is a child subreaper and rightly reaps only adoptees it can
+/// identify (a validation runner, whose step cgroup the farmd scope
+/// is a sibling of), the init stays a zombie, Podman reads its pid
+/// as still running, and `rm -f` spends its stop grace on SIGTERM
+/// and SIGKILL to a dead process, then refuses — custody unproven
+/// over a cgroup already proven empty, deterministic (reproduced
+/// solo under a holding subreaper: guest and conmon zombies, the
+/// same refusal and busy overlay/shm mounts). Payload first is the
+/// same SIGKILL, by cgroup, with no graceful `podman stop` asked
+/// for and no cooperation needed for the kill itself: conmon then
+/// reaps the init, records the exit, and runs its cleanup while the
+/// storage daemon still serves the bind. Only the wait is bounded
+/// (all roots killed first, so a successor's jobs drain in
+/// parallel); a wedged or already-dead runtime falls through to
+/// the whole-payload kill that follows, and inspect still decides
+/// custody, fail-closed. Host jobs have no such child and pay
+/// nothing.
+fn kill_container_payloads_first(roots: &[PathBuf]) {
+    let mut leaves = vec![];
+    for root in roots {
+        let leaf = root.join("supervisor");
+        let containers = |leaf: &Path| {
+            child_cgroups(leaf)
+                .into_iter()
+                .filter(|c| {
+                    c.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("libpod-payload-"))
+                        && populated(c)
+                })
+                .collect::<Vec<_>>()
+        };
+        if containers(&leaf).is_empty() {
+            continue;
+        }
+        // Freeze stable first, as the whole-payload kill does, then
+        // re-enumerate: a container created between the two looks
+        // is killed here, not left running beside a dead runtime.
+        // Best effort: an unprovable freeze (D-state) still gets
+        // the kill, and the loop after this re-enumerates.
+        let _ = freeze_payload(root, Duration::from_secs(1));
+        for c in containers(&leaf) {
+            let _ = cg_write(&c.join("cgroup.kill"), "1");
+        }
+        for c in payload_cgroups(root) {
+            let _ = thaw_tree(&c);
+        }
+        leaves.push(leaf);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while leaves.iter().any(|l| populated(l)) && Instant::now() < deadline {
+        // A governor tick that had already cloned the registered
+        // roots when this job was unregistered can refreeze the
+        // leaf once; the payload is already SIGKILLed, so thawing
+        // again frees only the runtime's exit work. On a frozen
+        // desktop the aggregate is 10 millicores and conmon's
+        // cleanup may not finish inside the bound — the reap and
+        // the recorded exit, which come first, are what removal
+        // needs, and the whole-payload kill follows either way.
+        for l in &leaves {
+            let _ = thaw_tree(l);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 /// Remove a cgroup and every descendant, deepest first: an empty
 /// nested run must not leak its job root.
 fn remove_cgroup_tree(p: &Path) -> bool {
@@ -1240,6 +1308,19 @@ impl JobCgroup {
     /// delegated runs, unlike a process group; the storage daemon
     /// survives for artifact collection.
     pub fn kill(&self) -> (bool, String) {
+        // Unregistered for the kill: the governor tick refreezes
+        // every registered payload on a frozen desktop, which
+        // would freeze conmon between the payload's death and its
+        // reap (measured: the frozen cancel kept the zombie). The
+        // job root's caps and the aggregate still bind; a payload
+        // not proven gone is registered again below, so the
+        // governor keeps freezing it while its slot is held.
+        self.runtime
+            .registered
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| p != &self.root);
+        kill_container_payloads_first(std::slice::from_ref(&self.root));
         let deadline = Instant::now() + Duration::from_secs(5);
         while payload_populated(&self.root) && Instant::now() < deadline {
             // Best effort: an unprovable freeze (D-state) still gets
@@ -1258,6 +1339,12 @@ impl JobCgroup {
             std::thread::sleep(Duration::from_millis(10));
         }
         let gone = !payload_populated(&self.root);
+        if !gone {
+            let mut registered = self.runtime.registered.lock().unwrap();
+            if !registered.iter().any(|(p, _)| p == &self.root) {
+                registered.push((self.root.clone(), self.leaf.clone()));
+            }
+        }
         (
             gone,
             format!(
@@ -1778,9 +1865,13 @@ pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
     }
     let jobs = scope.join("jobs");
     if populated(&jobs) {
-        // Frozen payloads (nested runs included) must thaw to die;
-        // the storage daemons beside them die with the same `jobs/`
-        // kill, so a predecessor killed mid-attempt refuses no successor.
+        // Container payloads first, while their conmon can still
+        // reap and record them (the successor's recorded removal
+        // meets the same zombie otherwise); then frozen payloads
+        // (nested runs included) must thaw to die, and the storage
+        // daemons beside them die with the same `jobs/` kill, so a
+        // predecessor killed mid-attempt refuses no successor.
+        kill_container_payloads_first(&child_cgroups(&jobs));
         for e in child_cgroups(&jobs) {
             let _ = thaw_tree(&e);
         }

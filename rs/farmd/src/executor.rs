@@ -970,10 +970,14 @@ impl Container {
     /// Remove (with any anonymous volumes, as defence behind the
     /// image-volume refusal), then let inspect decide custody.
     /// Removal gets a longer bound than a probe: after a governed
-    /// cgroup kill it must reconcile a SIGKILLed conmon and unmount
-    /// the overlay, shm, and FUSE `/work` bind, which a loaded box
-    /// measured past 15s while run and inspect answered in under a
-    /// second. Killing `rm` at the probe bound leaves those mounts
+    /// cgroup kill it must reconcile the recorded exit and unmount
+    /// the overlay, shm, and FUSE `/work` bind on a loaded box.
+    /// (The past-15s measurement that first named this bound was
+    /// not load: conmon had been SIGKILLed with its payload, so
+    /// the unreaped init zombie made `rm` spend its whole stop
+    /// grace and refuse; the governor now kills the payload
+    /// first. The bound stays, unbumped, for the unmount itself.)
+    /// Killing `rm` at the probe bound leaves those mounts
     /// busy and custody unproven (the slot held) over a container
     /// already proven empty; the lease renews on its own thread, so
     /// waiting here costs only the slot custody would hold anyway.
