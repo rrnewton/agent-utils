@@ -4,7 +4,7 @@
 //! with a guessable credential. Every secret is required, is read from file or environment, and is
 //! wrapped in [`Secret`] so it cannot be printed by accident.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -229,6 +229,10 @@ pub struct Config {
 pub struct DocumentsConfig {
     /// File holding the least-privilege GitHub token, when private repos are fetched.
     pub github_token_file: Option<PathBuf>,
+    /// Token files keyed by lowercase GitHub repository owner.
+    pub github_token_files: BTreeMap<String, PathBuf>,
+    /// Repository requests allowed when set. An empty set disables GitHub fetches.
+    pub github_allowed_repositories: Option<BTreeSet<String>>,
     /// Command printing the GitHub token on stdout (an alternative to the file).
     pub github_token_command: Vec<String>,
     /// Fallback helper programs tried in order when the configured helper
@@ -263,6 +267,8 @@ impl Default for DocumentsConfig {
     fn default() -> Self {
         Self {
             github_token_file: None,
+            github_token_files: BTreeMap::new(),
+            github_allowed_repositories: None,
             github_token_command: Vec::new(),
             github_token_helper_fallbacks: None,
             github_token_helper_denylist: Vec::new(),
@@ -2104,6 +2110,8 @@ struct FileConfig {
 #[serde(deny_unknown_fields)]
 struct FileDocuments {
     github_token_file: Option<String>,
+    github_token_files: Option<BTreeMap<String, String>>,
+    github_allowed_repositories: Option<Vec<String>>,
     #[serde(default)]
     github_token_command: Vec<String>,
     github_token_helper_fallbacks: Option<Vec<String>>,
@@ -3018,12 +3026,67 @@ fn documents_config(
             )),
         }
     };
-    if file.github_token_file.is_some() && !file.github_token_command.is_empty() {
+    if [
+        file.github_token_file.is_some(),
+        file.github_token_files.is_some(),
+        !file.github_token_command.is_empty(),
+    ]
+    .into_iter()
+    .filter(|set| *set)
+    .count()
+        > 1
+    {
         return Err(invalid(
             "github_token_command",
-            "set github_token_file OR github_token_command, not both".to_owned(),
+            "set only one of github_token_file, github_token_files, or github_token_command"
+                .to_owned(),
         ));
     }
+    let mut owner_files = BTreeMap::new();
+    for (owner, value) in file.github_token_files.unwrap_or_default() {
+        if !crate::documents::valid_repository_part(&owner) {
+            return Err(invalid(
+                "github_token_files",
+                "expected an owner name".to_owned(),
+            ));
+        }
+        let token_path = path("github_token_files", Some(value))?.ok_or_else(|| {
+            invalid(
+                "github_token_files",
+                "expected a nonempty absolute path".to_owned(),
+            )
+        })?;
+        if owner_files
+            .insert(owner.to_ascii_lowercase(), token_path)
+            .is_some()
+        {
+            return Err(invalid(
+                "github_token_files",
+                "duplicate owner name".to_owned(),
+            ));
+        }
+    }
+    let allowed_repositories = file
+        .github_allowed_repositories
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let valid = entry.split_once('/').is_some_and(|(owner, repo)| {
+                        crate::documents::valid_repository_part(owner)
+                            && crate::documents::valid_repository_part(repo)
+                    });
+                    if !valid {
+                        return Err(invalid(
+                            "github_allowed_repositories",
+                            "expected owner/repository".to_owned(),
+                        ));
+                    }
+                    Ok(entry.to_ascii_lowercase())
+                })
+                .collect::<Result<BTreeSet<_>, _>>()
+        })
+        .transpose()?;
     let helper_fallbacks = match file.github_token_helper_fallbacks {
         None => None,
         Some(list) => {
@@ -3043,6 +3106,8 @@ fn documents_config(
     };
     Ok(DocumentsConfig {
         github_token_file: path("github_token_file", file.github_token_file)?,
+        github_token_files: owner_files,
+        github_allowed_repositories: allowed_repositories,
         github_token_command: file.github_token_command,
         github_token_helper_fallbacks: helper_fallbacks,
         github_token_helper_denylist: file
@@ -5633,6 +5698,37 @@ provider = "slack"
             error.to_string().contains("github_token_command"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn documents_scoped_github_configuration_validates_and_normalizes_names() {
+        let documents = r#"
+[documents]
+github_token_files = { Octo = "/run/secrets/octo", Widgets = "/run/secrets/widgets" }
+github_allowed_repositories = ["Octo/Notes", "Widgets/Docs"]
+"#;
+        let parse =
+            |documents: &str| Config::from_toml_and_env(&format!("{FULL}{documents}"), &env(&[]));
+        let config = parse(documents).expect("valid scoped config").documents;
+        assert_eq!(
+            config.github_token_files["octo"],
+            Path::new("/run/secrets/octo")
+        );
+        assert_eq!(
+            config
+                .github_allowed_repositories
+                .expect("repository allowlist"),
+            ["octo/notes".to_owned(), "widgets/docs".to_owned()].into()
+        );
+        for invalid in [
+            format!("{documents}github_token_file = \"/run/secrets/shared\""),
+            format!("{documents}github_token_command = [\"gh\", \"auth\", \"token\"]"),
+            documents.replace("/run/secrets/octo", "relative"),
+            documents.replace("Octo/Notes", "Octo/../Notes"),
+            documents.replace("Widgets =", "octo ="),
+        ] {
+            assert!(parse(&invalid).is_err(), "invalid scoped config accepted");
+        }
     }
 
     #[test]
