@@ -3826,6 +3826,50 @@ mod tests {
     }
 
     #[test]
+    fn driver_alarm_past_its_cap_fails_the_effect_and_stays_pending() {
+        // #3043 changed this writer, not the driver's readers: an
+        // undelivered detail the alarm cap refuses is the effect's
+        // error, with no unreadable alarm completed in its place and
+        // the effect still pending for whoever bounds the detail.
+        let root = temp_root("alarm-cap");
+        let host = FakeHost::new(1000.0);
+        let mut fake = Fake {
+            missing: true,
+            lead_up: true,
+            verifies: VecDeque::from([
+                vfail(&["desired-live"], true, None),
+                vfail(&["desired-live"], true, None),
+            ]),
+            // The alarm quotes the detail in its text and records it
+            // beside that text, so half its cap already crosses it
+            // while the driver's own state still reads back.
+            escalations: VecDeque::from([EscalationOutcome::Failed("x".repeat(
+                usize::try_from(crate::team_escalate::MAX_ALARM_BYTES).unwrap() / 2 + 1024,
+            ))]),
+            ..Fake::default()
+        };
+        let record = run(&root, &host, &mut fake).unwrap();
+        assert_eq!(record.state, "HANDOFF");
+        host.now.set(record.deadline.unwrap());
+        let error = run(&root, &host, &mut fake).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{}-byte", crate::team_escalate::MAX_ALARM_BYTES)),
+            "{error}"
+        );
+        let directory =
+            prepare_driver_dir(&root.join("registry"), Some(&root.join("state"))).unwrap();
+        assert!(
+            !directory.join("alarm.json").exists(),
+            "no alarm no reader takes"
+        );
+        let saved = load_record(&directory, &root.join("registry"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.pending_effects.first(), Some(&Effect::WriteAlarm));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn driver_crash_resumes_and_second_runner_only_reports() {
         let root = temp_root("crash");
         let registry = root.join("registry");

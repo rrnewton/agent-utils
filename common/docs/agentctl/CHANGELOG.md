@@ -5,6 +5,42 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.0] - 2026-12-13
+
+### Changed
+
+- Breaking: `team_shepherd::restore_running` answers a `Result<bool>`
+  instead of a `bool` (#3043 shepherd-state-failures), so a claim
+  that cannot be proved is an error by path rather than a quiet
+  `false`. The public library signature is why this is a minor bump
+  below 1.0, not a patch.
+
+### Fixed
+
+- A corrupt recovery claim, state or stamp refuses instead of
+  repeating or inventing recovery (#3043 shepherd-state-failures).
+  The claim, state, stamp and alarm are read through one bounded
+  private regular-file reader, so only an absent file is absent and
+  a damaged, unreadable, linked, piped, oversized or foreign one
+  errors by path, left byte for byte; state and stamp must match
+  this boot and incident, a live claim from before the epoch key,
+  pid ticks and pending flag still blocks, and every writer refuses
+  past its reader's cap, the wrapper judge token bounded before it
+  is recorded. Damaged state no longer resets the rounds, restore
+  record or pages, a schema-less `YES` is no verdict, a supervisor
+  failure whose state cannot be proved pages the restore as
+  unknown, and `recovery status` proves and shows all four files,
+  falling back beside the claim only when the incident alarm is
+  absent. A run first proves a proved state still has room for its
+  restore, judgement and pages, and a claim it would own for its
+  heartbeat, so no restore spawns unrecorded and no claim is owned
+  that its heartbeat cannot rewrite; loader errors echo no unproved
+  value, so a damaged stamp's failure alarm still lands, and proved
+  counts saturate instead of wrapping. The shared alarm cap also
+  reaches the team driver: an undelivered detail past it fails the
+  alarm effect and leaves it pending, instead of completing with an
+  alarm no reader takes.
+
 ## [0.3.27] - 2026-12-13
 
 ### Fixed

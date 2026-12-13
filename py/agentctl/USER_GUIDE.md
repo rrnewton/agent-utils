@@ -1888,8 +1888,25 @@ the shepherd itself through the escalation routes
 (`escalation.toml`: ordered `[[route]]` argv commands, incident on
 stdin, first exit 0 delivers; configure at least one route that does
 not depend on this team, for example a peer team's coordinator).
-`recovery status` headlines the verdict and page result and exits
-non-zero when a page failed or is unconfigured.
+`recovery status` headlines the verdict and page result, shows the
+claim, state, stamp and alarm, and exits non-zero when a page failed
+or is unconfigured. Those four incident files are proved before any
+of them is believed (#3043 shepherd-state-failures): only an absent
+file is absent, and a present one must be a bounded private regular
+file carrying its schema, with state and stamp matching this boot
+and incident. A damaged, unreadable, linked, piped, oversized or
+foreign file refuses by path and is left byte for byte, so a live
+claim is never taken because it could not be read, damaged state
+never resets the rounds, restore record or pages, a schema-less
+`YES` is no verdict, and a damaged incident alarm never falls back
+to the one beside the claim. A live claim from before the epoch key,
+pid ticks and pending flag still blocks, a heartbeat read failure
+stays transient, and a supervisor failure whose state cannot be
+proved pages that the restore is unknown. A run also refuses, before
+it acts, a proved state with no room left to record its restore,
+judgement and pages, and a claim it would own with no room for its
+heartbeat; the errors name the path without echoing the damaged
+value, so the failure alarm still lands.
 
 `recovery install` validates the profile file, renders the optional
 `start-recovery` boot unit without enabling it (the operator enables

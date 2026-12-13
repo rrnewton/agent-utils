@@ -25,6 +25,11 @@
 //! (`<state root>/shepherd/<team-key>/<boot-id>@<manager-start-ticks>/`): `state.json` (resumable round
 //! bookkeeping) and `stamp.json` (the terminal verdict). No older
 //! reader opens either path, and no driver record field changes.
+//! The claim, state, stamp and alarm are read through one bounded
+//! private regular-file reader (#3043): only an absent file is
+//! absent, and a present one that cannot be proved this incident's
+//! refuses by path, left alone, instead of repeating or inventing
+//! recovery.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +53,43 @@ pub const SHEPHERD_STAMP_SCHEMA: &str = "agentctl-team-shepherd-stamp/v1";
 pub const SHEPHERD_STATE_SCHEMA: &str = "agentctl-team-shepherd-state/v1";
 /// Schema of the `team shepherd` run report printed on stdout.
 pub const SHEPHERD_REPORT_SCHEMA: &str = "agentctl-team-shepherd/v1";
+/// Largest incident claim read or written (#3043): one bound, so a
+/// write can never leave a claim the reader refuses. A written claim
+/// is well under a kilobyte beside its registry path, so this is
+/// headroom for a long path and unknown v1 fields, not a new policy.
+const MAX_CLAIM_BYTES: u64 = 64 * 1024;
+/// Largest shepherd state read or written (#3043), on the same terms:
+/// fixed bookkeeping, at most one delivered kind per page kind, and a
+/// judge the wrapper bound below already keeps short.
+const MAX_STATE_BYTES: u64 = 64 * 1024;
+/// Largest shepherd stamp read or written (#3043). The stamp is the
+/// one incident file that grows with use: a summary row keyed by
+/// registry path per judged team. This holds thousands of such rows
+/// at real path lengths, and the writer refuses past it by name
+/// instead of leaving a stamp no reader will take.
+const MAX_STAMP_BYTES: u64 = 16 << 20;
+/// Longest judge identity kept from a wrapper attempt line (#3043).
+/// The token comes from subprocess output, so without a bound a
+/// profile name could grow state and stamp past their caps; a
+/// longer token is no identity, and the attempt's harness answers.
+const MAX_JUDGE_BYTES: usize = 256;
+/// Bytes left for a timestamp in a recordability candidate whose
+/// timestamp is `0.0`: past the longest finite `f64` serde_json
+/// writes, so the time a restore or heartbeat actually records can
+/// never be the field that crosses a cap (#3043).
+const TIMESTAMP_JSON_RESERVE: usize = 32;
+/// The page kinds one shepherd run can deliver, named once so the
+/// state recordability candidate can hold every one of them.
+const PAGE_SUPERVISOR_FAILED: &str = "supervisor-failed";
+const PAGE_WEDGED: &str = "wedged";
+const PAGE_CLAIM_LOSS: &str = "claim-loss";
+const PAGE_GIVE_UP: &str = "give-up";
+const SHEPHERD_PAGE_KINDS: [&str; 4] = [
+    PAGE_SUPERVISOR_FAILED,
+    PAGE_WEDGED,
+    PAGE_CLAIM_LOSS,
+    PAGE_GIVE_UP,
+];
 
 type Result<T> = std::result::Result<T, AgentError>;
 
@@ -190,22 +232,287 @@ fn state_root(state_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// One incident file as one bounded private regular file, or `None`
+/// when the file or its directory is missing (#3043). This is the one
+/// reader for the claim, state, stamp and alarm: only a truly absent
+/// file is absent. A dangling link is not missing, because
+/// `O_NOFOLLOW` refuses it, as it refuses a link to a valid file.
+/// `O_NONBLOCK` means a pipe where an incident file belongs is
+/// rejected by the type check instead of blocking its reader for
+/// ever, under the claim flock included. Private mode is the
+/// writers' own contract, because the atomic temporary has always
+/// been created `0o600`. No links left means a writer renamed a
+/// replacement over the file after it was opened, so what was opened
+/// is a complete earlier copy; more than one link is a hard link to
+/// the file, and is refused. The cap is refused from the opened
+/// length, naming the size and the cap, before any byte is read, and
+/// a file that changes length while it is read is refused rather
+/// than returned in part. Duplicate JSON keys are refused instead of
+/// last-wins, the document must be an object, and its bytes are left
+/// alone whatever is wrong.
+fn read_incident_object(path: &Path, cap: u64, kind: &str) -> Result<Option<Value>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(fail(format!("cannot read {}: {error}", path.display()))),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| fail(format!("cannot read {}: {error}", path.display())))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.file_type().is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() > 1
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(fail(format!(
+            "{} is not a private owner-only regular file",
+            path.display()
+        )));
+    }
+    if metadata.len() > cap {
+        return Err(fail(format!(
+            "{} is {} bytes, over the {cap}-byte {kind} limit",
+            path.display(),
+            metadata.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| fail(format!("cannot read {}: {error}", path.display())))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+        return Err(fail(format!(
+            "{} changed while it was read",
+            path.display()
+        )));
+    }
+    let value: Value = chat_subscription_plugin::decode_strict_json(&bytes)
+        .map_err(|error| fail(format!("{} is not a {kind}: {error}", path.display())))?;
+    if !value.is_object() {
+        return Err(fail(format!("{} is not a JSON object", path.display())));
+    }
+    Ok(Some(value))
+}
+
+/// What `atomic_json` writes for `value`: the pretty document and
+/// its newline, counted before any file is touched.
+fn incident_encoded_len(value: &Value) -> Result<usize> {
+    Ok(serde_json::to_vec_pretty(value)
+        .map_err(|error| fail(error.to_string()))?
+        .len()
+        + 1)
+}
+
+/// Write one incident file atomically, refusing the exact document
+/// past its reader's cap, naming the size and the cap and leaving
+/// the file alone (#3043), so no writer leaves what no reader takes.
+fn write_incident_object(path: &Path, value: &Value, cap: u64, kind: &str) -> Result<()> {
+    let encoded = incident_encoded_len(value)?;
+    if u64::try_from(encoded).unwrap_or(u64::MAX) > cap {
+        return Err(fail(format!(
+            "{} would be {encoded} bytes, over the {cap}-byte {kind} limit",
+            path.display()
+        )));
+    }
+    crate::agent::atomic_json(path, value).map_err(|error| fail(error.to_string()))
+}
+
+/// Whether `value` is an incident id as `incident_id` writes one:
+/// twelve lowercase hex characters.
+fn valid_incident(value: &str) -> bool {
+    value.len() == 12
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Whether `value` is `/proc` start ticks as a writer records them:
+/// the kernel's unsigned long long, so twenty digits at most.
+fn valid_ticks(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 20 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The incident claim at `path`, or `None` when absent (#3043). A
+/// present claim must carry the claim schema and the fields the
+/// claiming and status decisions use: a real incident and boot, a
+/// pid that could own it, and a finite, non-negative heartbeat. The
+/// fields a later build added stay optional, because a live claim
+/// from before `epoch_key`, `pid_start` or `supervisor_pending`
+/// must still block; when one is present it must be what its writer
+/// writes, an epoch key a directory could be named for included.
+/// The recorded registry is not judged: callers spell one registry
+/// differently, and the claim's directory already names the team.
+/// Unknown v1 fields ride along, so a heartbeat keeps them. No
+/// loader error echoes an unproved value (#3043): a value inside
+/// its file's cap can still be far past the alarm a failure page
+/// leaves, so the error names the path and the term alone.
+pub(crate) fn load_claim(path: &Path) -> Result<Option<Value>> {
+    let Some(claim) = read_incident_object(path, MAX_CLAIM_BYTES, "recovery claim")? else {
+        return Ok(None);
+    };
+    let bad = |detail: &str| fail(format!("{} {detail}", path.display()));
+    if claim["schema"] != CLAIM_SCHEMA {
+        return Err(bad(&format!("does not carry the {CLAIM_SCHEMA} schema")));
+    }
+    if !claim["incident"].as_str().is_some_and(valid_incident) {
+        return Err(bad("records no valid incident"));
+    }
+    if !claim["boot_id"]
+        .as_str()
+        .is_some_and(|boot| !boot.is_empty())
+    {
+        return Err(bad("records no boot"));
+    }
+    if !claim["pid"]
+        .as_u64()
+        .is_some_and(|pid| (1..=u64::from(u32::MAX)).contains(&pid))
+    {
+        return Err(bad("records no pid that could own the incident"));
+    }
+    if !claim["heartbeat_at"]
+        .as_f64()
+        .is_some_and(|at| at.is_finite() && at >= 0.0)
+    {
+        return Err(bad("records no finite, non-negative heartbeat"));
+    }
+    if let Some(epoch_key) = claim.get("epoch_key") {
+        if !epoch_key
+            .as_str()
+            .is_some_and(|key| !key.is_empty() && key != "." && key != "..")
+        {
+            return Err(bad("records no usable epoch key"));
+        }
+    }
+    if let Some(start) = claim.get("pid_start").filter(|value| !value.is_null()) {
+        if !start.as_str().is_some_and(valid_ticks) {
+            return Err(bad("records pid start ticks no process could have"));
+        }
+    }
+    if let Some(pending) = claim.get("supervisor_pending") {
+        if !pending.is_boolean() {
+            return Err(bad("records a supervisor_pending that is no boolean"));
+        }
+    }
+    Ok(Some(claim))
+}
+
+/// Bytes `claim` can need once a heartbeat rewrites it (#3043): the
+/// exact pretty document, unknown fields kept, with the pending
+/// flag a heartbeat always records and room for its timestamp. A
+/// claim the reader takes can still sit close enough to the cap
+/// that this resave crosses it, in a compact spelling above all.
+fn claim_heartbeat_len(claim: &Value) -> Result<usize> {
+    let mut candidate = claim.clone();
+    candidate["heartbeat_at"] = json!(0.0);
+    candidate["supervisor_pending"] = json!(false);
+    Ok(incident_encoded_len(&candidate)? + TIMESTAMP_JSON_RESERVE)
+}
+
+/// Refuse a claim this process would own but could never heartbeat
+/// (#3043), by path and before it is owned or written, instead of
+/// a heartbeat answering transient for ever. A live foreign claim
+/// is never held to this: it blocks as it stands, and a claim
+/// rewritten past this headroom under its owner keeps the
+/// heartbeat's transient retry rule.
+fn ensure_claim_heartbeatable(path: &Path, claim: &Value) -> Result<()> {
+    let needed = claim_heartbeat_len(claim)?;
+    if u64::try_from(needed).unwrap_or(u64::MAX) > MAX_CLAIM_BYTES {
+        return Err(fail(format!(
+            "{} would need {needed} bytes, over the {MAX_CLAIM_BYTES}-byte recovery claim \
+             limit, to heartbeat",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The escalation alarm at `path`, or `None` when absent (#3043): the
+/// alarm schema, the string fields status shows, an incident that
+/// is empty only as a start failure paged before an epoch could be
+/// derived writes it, and a finite, non-negative time.
+pub(crate) fn load_alarm(path: &Path) -> Result<Option<Value>> {
+    let Some(alarm) = read_incident_object(
+        path,
+        crate::team_escalate::MAX_ALARM_BYTES,
+        "recovery alarm",
+    )?
+    else {
+        return Ok(None);
+    };
+    let bad = |detail: &str| fail(format!("{} {detail}", path.display()));
+    if alarm["schema"] != crate::team_escalate::ALARM_SCHEMA {
+        return Err(bad(&format!(
+            "does not carry the {} schema",
+            crate::team_escalate::ALARM_SCHEMA
+        )));
+    }
+    for field in ["host", "team", "text", "detail"] {
+        if !alarm[field].is_string() {
+            return Err(bad(&format!("records no {field} string")));
+        }
+    }
+    if !alarm["incident"]
+        .as_str()
+        .is_some_and(|incident| incident.is_empty() || valid_incident(incident))
+    {
+        return Err(bad("records no valid incident"));
+    }
+    if !alarm["at"]
+        .as_f64()
+        .is_some_and(|at| at.is_finite() && at >= 0.0)
+    {
+        return Err(bad("records no finite, non-negative time"));
+    }
+    Ok(Some(alarm))
+}
+
 /// Whether start-recovery's restore child is still running, from
-/// the claim's recorded restore pid plus start ticks.
-pub fn restore_running(claim_path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(claim_path) else {
-        return false;
+/// the claim's recorded restore pid plus start ticks, as a build
+/// that recorded the child in the claim wrote them. An absent claim,
+/// or one recording no restore, is not running; a present claim
+/// that cannot be proved is the reader's error by path, never a
+/// quiet `false` (#3043).
+pub fn restore_running(claim_path: &Path) -> Result<bool> {
+    let Some(claim) = load_claim(claim_path)? else {
+        return Ok(false);
     };
-    let Ok(claim) = serde_json::from_str::<Value>(&text) else {
-        return false;
+    let Some(recorded) = claim.get("restore_pid") else {
+        return Ok(false);
     };
-    let Some(pid) = claim["restore_pid"].as_u64() else {
-        return false;
+    let Some(pid) = recorded
+        .as_u64()
+        .filter(|pid| (1..=u64::from(u32::MAX)).contains(pid))
+    else {
+        return Err(fail(format!(
+            "{} records no pid that could be the restore",
+            claim_path.display()
+        )));
     };
-    match (claim["restore_pid_start"].as_str(), pid_start_ticks(pid)) {
+    let start = match claim.get("restore_pid_start") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) => match value.as_str().filter(|ticks| valid_ticks(ticks)) {
+            Some(ticks) => Some(ticks),
+            None => {
+                return Err(fail(format!(
+                    "{} records restore start ticks no process could have",
+                    claim_path.display()
+                )))
+            }
+        },
+    };
+    Ok(match (start, pid_start_ticks(pid)) {
         (Some(recorded), Some(current)) => recorded == current,
         _ => Path::new(&format!("/proc/{pid}")).exists(),
-    }
+    })
 }
 
 /// The epoch key for one boot plus manager start: `boot@ticks`,
@@ -393,7 +700,10 @@ fn run_bounded(
 
 /// Which profile answered, from the wrapper's stderr attempt lines
 /// (`run-agent-prompt: profile=NAME harness=muse status=answered ...`).
-/// Without profiles, the harness name is the judge identity.
+/// Without profiles, the harness name is the judge identity. The
+/// token is subprocess output, so an empty one, or one past
+/// `MAX_JUDGE_BYTES`, is no identity and the next word answers
+/// (#3043): what state and stamp record stays inside their caps.
 pub fn judge_of(stderr: &str) -> Option<String> {
     stderr.lines().find_map(|line| {
         if !line.contains("status=answered") {
@@ -402,6 +712,7 @@ pub fn judge_of(stderr: &str) -> Option<String> {
         let word = |prefix: &str| {
             line.split_whitespace()
                 .find_map(|word| word.strip_prefix(prefix))
+                .filter(|word| !word.is_empty() && word.len() <= MAX_JUDGE_BYTES)
                 .map(str::to_owned)
         };
         word("profile=").or_else(|| word("harness="))
@@ -424,30 +735,210 @@ fn lock_state(dir: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-fn load_state(dir: &Path) -> ShepherdState {
-    let Ok(text) = std::fs::read_to_string(dir.join("state.json")) else {
-        return ShepherdState::default();
+/// This incident's shepherd state, or `None` when absent (#3043).
+/// A present state must carry the state schema, this boot and this
+/// incident exactly, and the typed fields the loop decides from: a
+/// manifest hash that is empty or a SHA-256, restore ticks a process
+/// could have, a finite, non-negative restore start, and delivered
+/// page kinds named once each. The fields a later build added keep
+/// their serde defaults, so a state from before them resumes. There
+/// is deliberately no bound on the round or the counts and no rule
+/// between fields: a high round is an operator's bound, the counts
+/// saturate in the loop, a restore recorded done beside its pid is
+/// left to the loop's own polls, and the judge is the wrapper's word
+/// as recorded, bounded only by the whole file. Whether a proved
+/// state still has room for what a run records is the run's own
+/// preflight, so status can show a state no run may act on. Bad
+/// present state is the reader's error by path and is never
+/// overwritten with defaults.
+pub(crate) fn load_state(
+    dir: &Path,
+    boot_id: &str,
+    incident: &str,
+) -> Result<Option<ShepherdState>> {
+    let path = dir.join("state.json");
+    let Some(value) = read_incident_object(&path, MAX_STATE_BYTES, "shepherd state")? else {
+        return Ok(None);
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    // The serde error is not echoed either: it can quote the very
+    // value that failed its field's type (#3043).
+    let state: ShepherdState = serde_json::from_value(value).map_err(|_| {
+        fail(format!(
+            "{} is not a shepherd state document",
+            path.display()
+        ))
+    })?;
+    let bad = |detail: String| fail(format!("{} {detail}", path.display()));
+    if state.schema != SHEPHERD_STATE_SCHEMA {
+        return Err(bad(format!(
+            "does not carry the {SHEPHERD_STATE_SCHEMA} schema"
+        )));
+    }
+    if state.boot_id != boot_id || state.incident != incident {
+        return Err(bad("does not belong to this boot and incident".to_owned()));
+    }
+    if !state.last_manifest_hash.is_empty()
+        && !(state.last_manifest_hash.len() == 64
+            && state
+                .last_manifest_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    {
+        return Err(bad("records no manifest hash a round could have".to_owned()));
+    }
+    if !state.restore_pid_start.is_empty() && !valid_ticks(&state.restore_pid_start) {
+        return Err(bad(
+            "records restore start ticks no process could have".to_owned()
+        ));
+    }
+    if !state.restore_started_at.is_finite() || state.restore_started_at < 0.0 {
+        return Err(bad(
+            "records no finite, non-negative restore start".to_owned()
+        ));
+    }
+    let mut kinds = std::collections::BTreeSet::new();
+    for kind in &state.page_delivered {
+        if kind.is_empty() || !kinds.insert(kind.as_str()) {
+            return Err(bad(
+                "records a delivered page kind empty or twice".to_owned()
+            ));
+        }
+    }
+    Ok(Some(state))
 }
 
 fn save_state(dir: &Path, state: &ShepherdState) -> Result<()> {
     let _lock = lock_state(dir)?;
     let value = serde_json::to_value(state).map_err(|error| fail(error.to_string()))?;
-    crate::agent::atomic_json(&dir.join("state.json"), &value)
-        .map_err(|error| fail(error.to_string()))
+    write_incident_object(
+        &dir.join("state.json"),
+        &value,
+        MAX_STATE_BYTES,
+        "shepherd state",
+    )
 }
 
-fn load_stamp(dir: &Path) -> Option<Value> {
-    std::fs::read_to_string(dir.join("stamp.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+/// Bytes `state` can need at any save in one run (#3043): every
+/// field the loop can change at its longest, over the state as
+/// proved. The round, counts and restore pid are `u32::MAX`, the
+/// hash a SHA-256, the ticks the kernel's twenty digits or the
+/// ticks already recorded, every flag `false`, every page kind the
+/// run can deliver beside the kinds already recorded, and the
+/// judge the word already recorded or a whole wrapper token in
+/// its longest JSON escaping, whichever encodes longer. The
+/// restore time is `0.0` with its reserve beside it.
+fn state_recordable_len(state: &ShepherdState) -> Result<usize> {
+    let mut worst = state.clone();
+    worst.round = u32::MAX;
+    worst.last_manifest_hash = "a".repeat(64);
+    worst.no_progress = u32::MAX;
+    worst.restore_done = false;
+    worst.restore_pid = u32::MAX;
+    if worst.restore_pid_start.len() < 20 {
+        worst.restore_pid_start = "9".repeat(20);
+    }
+    worst.restore_started_at = 0.0;
+    worst.wedged_escalated = false;
+    for kind in SHEPHERD_PAGE_KINDS {
+        if !worst.page_delivered.iter().any(|known| known == kind) {
+            worst.page_delivered.push(kind.to_owned());
+        }
+    }
+    worst.page_attempts = u32::MAX;
+    worst.restore_settle = false;
+    let longest_judge = "\u{1}".repeat(MAX_JUDGE_BYTES);
+    let encoded = |word: &str| serde_json::to_vec(word).map_or(0, |bytes| bytes.len());
+    if encoded(&worst.judge) < encoded(&longest_judge) {
+        worst.judge = longest_judge;
+    }
+    let value = serde_json::to_value(&worst).map_err(|error| fail(error.to_string()))?;
+    Ok(incident_encoded_len(&value)? + TIMESTAMP_JSON_RESERVE)
+}
+
+/// Refuse a state a run could not keep recording (#3043), by path
+/// and before the first save, page, act or restore spawn. A proved
+/// state can sit close enough to the cap, on its recorded judge or
+/// page kinds, that recording a spawned restore crosses it: the
+/// child would keep running unrecorded, the failure page would
+/// rule it out from the standing state, and a rerun could spawn a
+/// second. Proving the whole run's headroom first leaves no save
+/// in the loop to refuse for size.
+fn ensure_state_recordable(dir: &Path, state: &ShepherdState) -> Result<()> {
+    let needed = state_recordable_len(state)?;
+    if u64::try_from(needed).unwrap_or(u64::MAX) > MAX_STATE_BYTES {
+        return Err(fail(format!(
+            "{} would need {needed} bytes, over the {MAX_STATE_BYTES}-byte shepherd state \
+             limit, to record this incident's restore, judgement and pages",
+            dir.join("state.json").display()
+        )));
+    }
+    Ok(())
+}
+
+/// This incident's terminal stamp, or `None` when absent (#3043).
+/// A present stamp must carry the stamp schema, this boot and this
+/// incident exactly, a verdict the loop stamps, and the fields the
+/// resume and status decisions use: the judge and rounds they
+/// report, the judged teams and epoch as objects, and a registry
+/// string, never judged for its spelling. `reason` and `escalation`
+/// stay optional, because a stamp from before them is still
+/// terminal; when present each must be a string, and neither is
+/// held to today's words. Any other JSON, a schema-less `YES`
+/// included, is the reader's error by path, never a verdict and
+/// never absent.
+pub(crate) fn load_stamp(dir: &Path, boot_id: &str, incident: &str) -> Result<Option<Value>> {
+    let path = dir.join("stamp.json");
+    let Some(stamp) = read_incident_object(&path, MAX_STAMP_BYTES, "shepherd stamp")? else {
+        return Ok(None);
+    };
+    let bad = |detail: &str| fail(format!("{} {detail}", path.display()));
+    if stamp["schema"] != SHEPHERD_STAMP_SCHEMA {
+        return Err(bad(&format!(
+            "does not carry the {SHEPHERD_STAMP_SCHEMA} schema"
+        )));
+    }
+    if stamp["boot_id"].as_str() != Some(boot_id) || stamp["incident"].as_str() != Some(incident) {
+        return Err(bad("does not belong to this boot and incident"));
+    }
+    if !matches!(stamp["verdict"].as_str(), Some("YES" | "GAVE-UP")) {
+        return Err(bad("records no verdict the shepherd stamps"));
+    }
+    if !stamp["judge"].is_string() {
+        return Err(bad("records no judge string"));
+    }
+    if !stamp["rounds"]
+        .as_u64()
+        .is_some_and(|rounds| rounds <= u64::from(u32::MAX))
+    {
+        return Err(bad("records rounds no incident could have run"));
+    }
+    if !stamp["teams"].is_object() || !stamp["epoch"].is_object() {
+        return Err(bad("records its teams and epoch as no objects"));
+    }
+    if !stamp["registry"]
+        .as_str()
+        .is_some_and(|registry| !registry.is_empty())
+    {
+        return Err(bad("records no registry"));
+    }
+    for field in ["reason", "escalation"] {
+        if let Some(value) = stamp.get(field) {
+            if !value.is_string() {
+                return Err(bad(&format!("records no {field} string")));
+            }
+        }
+    }
+    Ok(Some(stamp))
 }
 
 fn save_stamp(dir: &Path, stamp: &Value) -> Result<()> {
     let _lock = lock_state(dir)?;
-    crate::agent::atomic_json(&dir.join("stamp.json"), stamp)
-        .map_err(|error| fail(error.to_string()))
+    write_incident_object(
+        &dir.join("stamp.json"),
+        stamp,
+        MAX_STAMP_BYTES,
+        "shepherd stamp",
+    )
 }
 
 fn append_log(dir: &Path, line: &str) {
@@ -657,7 +1148,10 @@ pub fn page(
         append_log(dir, "page unconfigured: no escalation routes");
         return "unconfigured".to_owned();
     }
-    state.page_attempts += 1;
+    // A proved count can already stand at `u32::MAX` (#3043): it
+    // saturates, never panics past the failure page or wraps to a
+    // fresh incident's attempts.
+    state.page_attempts = state.page_attempts.saturating_add(1);
     let incident_record = crate::team_escalate::Incident {
         host: std::fs::read_to_string("/etc/hostname")
             .map(|text| text.trim().to_owned())
@@ -699,6 +1193,34 @@ pub fn page(
     }
 }
 
+/// No-progress bookkeeping on the owning team's manifest. Never
+/// count while the own restore is still running, in the first round
+/// after it finishes, or while a live lead is mid-handoff (pending
+/// ack is progress, NB1): a normal slow boot must not read as no
+/// progress. A proved count at `u32::MAX` saturates (#3043), never
+/// panicking past the failure page or wrapping its evidence away.
+fn record_no_progress(
+    state: &mut ShepherdState,
+    restore_live: bool,
+    lead_live: bool,
+    hash: String,
+) {
+    if restore_live || lead_live {
+        state.no_progress = 0;
+        state.last_manifest_hash = hash;
+        state.restore_settle = true;
+    } else if state.restore_settle {
+        state.restore_settle = false;
+        state.no_progress = 0;
+        state.last_manifest_hash = hash;
+    } else if hash == state.last_manifest_hash {
+        state.no_progress = state.no_progress.saturating_add(1);
+    } else {
+        state.no_progress = 0;
+        state.last_manifest_hash = hash;
+    }
+}
+
 /// Run one shepherd incident to its stamp. `own` is the only registry
 /// ever acted on; `judged` registries are read-only. Exit semantics
 /// ride in the report's `exit_code`: 0 every team YES, 75 gave up with
@@ -717,35 +1239,53 @@ pub fn run_shepherd<A: ManagedApi + ?Sized>(
 ) -> Result<Value> {
     let result = run_shepherd_inner(client, own, judged, host, inputs, options);
     if let Err(error) = &result {
-        // Best-effort page: it needs no writable state dir.
+        // Best-effort page: it needs no writable state dir. The
+        // state is reread through the one proved reader (#3043), so
+        // a damaged state pages as unknown by path instead of
+        // defaults claiming no restore is running; only a proved
+        // state can name, or rule out, the recorded restore. A
+        // damaged state still pages, from the default bookkeeping
+        // this page alone mutates and never saves.
         let mut state = ShepherdState::default();
         let mut dir = PathBuf::from("/nonexistent");
         let mut incident = String::new();
+        let mut restore_note =
+            "the shepherd state could not be located, so whether a restore is running is unknown"
+                .to_owned();
         if let Ok(epoch) = host.epoch() {
             incident = crate::team_driver::incident_id(own, &epoch);
             if let Ok(key) = epoch_identity(host, &epoch) {
                 if let Some(found) = shepherd_dir(options.state_dir.as_deref(), own, &key) {
                     dir = found;
-                    if let Ok(text) = std::fs::read_to_string(dir.join("state.json")) {
-                        if let Ok(saved) = serde_json::from_str::<ShepherdState>(&text) {
+                    match load_state(&dir, &epoch.boot_id, &incident) {
+                        Ok(Some(saved)) => {
+                            restore_note = if saved.restore_pid != 0
+                                && recorded_restore_alive(
+                                    saved.restore_pid,
+                                    &saved.restore_pid_start,
+                                ) {
+                                format!("restore pid {} is still running", saved.restore_pid)
+                            } else {
+                                "no restore is running".to_owned()
+                            };
                             state = saved;
+                        }
+                        Ok(None) => restore_note = "no restore is recorded".to_owned(),
+                        Err(problem) => {
+                            restore_note = format!(
+                                "the shepherd state cannot be proved ({problem}), so whether a \
+                                 restore is running is unknown"
+                            );
                         }
                     }
                 }
             }
         }
-        let restore_note = if state.restore_pid != 0
-            && recorded_restore_alive(state.restore_pid, &state.restore_pid_start)
-        {
-            format!("restore pid {} is still running", state.restore_pid)
-        } else {
-            "no restore is running".to_owned()
-        };
         let _ = page(
             host,
             options,
             &mut state,
-            "supervisor-failed",
+            PAGE_SUPERVISOR_FAILED,
             &format!("shepherd failed: {error}; {restore_note}"),
             own,
             &incident,
@@ -775,9 +1315,11 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
         .ok_or_else(|| fail("cannot determine the agentctl state directory"))?;
     agent_queue::fsio::create_private_directory(&dir, "shepherd state directory", true, true)
         .map_err(|error| fail(error.to_string()))?;
-    if let Some(stamp) = load_stamp(&dir) {
-        // A terminal stamp for this boot: resume means report, never
-        // repeat effects.
+    let incident = crate::team_driver::incident_id(own, &epoch);
+    if let Some(stamp) = load_stamp(&dir, &boot_id, &incident)? {
+        // A proved terminal stamp for this boot and incident:
+        // resume means report, never repeat effects. A damaged or
+        // foreign stamp was the reader's error above (#3043).
         return Ok(json!({
             "schema": SHEPHERD_REPORT_SCHEMA,
             "boot_id": boot_id,
@@ -789,7 +1331,6 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
             "exit_code": if stamp["verdict"] == "YES" { 0 } else { 75 },
         }));
     }
-    let incident = crate::team_driver::incident_id(own, &epoch);
     // Own the incident before touching state (B2 nit): a manual
     // `team shepherd` takes the claim itself; a start-recovery
     // supervisor adopts its starter's pending claim. A live foreign
@@ -835,13 +1376,23 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
             }));
         }
     }
-    let mut state = load_state(&dir);
-    if state.schema.is_empty() {
-        state.schema = SHEPHERD_STATE_SCHEMA.to_owned();
-        state.boot_id = boot_id.clone();
-        state.judge = "none".to_owned();
-    }
-    state.incident = incident.clone();
+    // Only absent state starts fresh (#3043): present state was
+    // proved this boot's and incident's above, and a damaged one
+    // errors by path, left byte for byte instead of defaults
+    // resetting the rounds, the restore record and the pages.
+    let mut state = match load_state(&dir, &boot_id, &incident)? {
+        Some(saved) => saved,
+        None => ShepherdState {
+            schema: SHEPHERD_STATE_SCHEMA.to_owned(),
+            boot_id: boot_id.clone(),
+            incident: incident.clone(),
+            judge: "none".to_owned(),
+            ..ShepherdState::default()
+        },
+    };
+    // The whole run's recording headroom, before the first save and
+    // long before a restore child could spawn unrecorded (#3043).
+    ensure_state_recordable(&dir, &state)?;
     save_state(&dir, &state)?;
     // Heartbeat independently of rounds: rounds can legitimately
     // outrun the stale interval, so a thread refreshes the claim and
@@ -1047,7 +1598,7 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
                 host,
                 options,
                 &mut state,
-                "wedged",
+                PAGE_WEDGED,
                 "restore is still running past its bound",
                 own,
                 &incident,
@@ -1174,27 +1725,12 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
                 }
             }
         }
-        // No-progress bookkeeping on the owning team's manifest.
-        // Never count while the own restore is still running, in the
-        // first round after it finishes, or while a live lead is
-        // mid-handoff (pending ack is progress, NB1): a normal slow
-        // boot must not read as no progress.
-        let restore_live = restore_alive;
-        let hash = progress_hash(&own_round.manifest);
-        if restore_live || own_round.lead_live {
-            state.no_progress = 0;
-            state.last_manifest_hash = hash;
-            state.restore_settle = true;
-        } else if state.restore_settle {
-            state.restore_settle = false;
-            state.no_progress = 0;
-            state.last_manifest_hash = hash;
-        } else if hash == state.last_manifest_hash {
-            state.no_progress += 1;
-        } else {
-            state.no_progress = 0;
-            state.last_manifest_hash = hash;
-        }
+        record_no_progress(
+            &mut state,
+            restore_alive,
+            own_round.lead_live,
+            progress_hash(&own_round.manifest),
+        );
         state.round = round;
         save_state(&dir, &state)?;
         if claim_lost.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1235,7 +1771,7 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
             host,
             options,
             &mut state,
-            "claim-loss",
+            PAGE_CLAIM_LOSS,
             &format!("shepherd lost its claim; {restore_note}"),
             own,
             &incident,
@@ -1260,7 +1796,7 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
             host,
             options,
             &mut state,
-            "give-up",
+            PAGE_GIVE_UP,
             "shepherd gave up without a deterministic YES",
             own,
             &incident,
@@ -1819,9 +2355,11 @@ pub fn acquire_claim(
         .map_err(|error| fail(format!("cannot open the claim lock: {error}")))?;
     lock.lock_exclusive()
         .map_err(|error| fail(format!("cannot take the claim lock: {error}")))?;
-    let existing: Option<Value> = std::fs::read_to_string(claim_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok());
+    // The proved reader under the flock (#3043): a damaged,
+    // unreadable, linked or piped claim errors by path here, left
+    // alone, instead of reading as no claimant and being taken and
+    // overwritten through the atomic rename its mode cannot stop.
+    let existing = load_claim(claim_path)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d: Duration| d.as_secs_f64())
@@ -1830,6 +2368,9 @@ pub fn acquire_claim(
     if let Some(claim) = &existing {
         let same_incident = claim["incident"].as_str() == Some(incident);
         if same_incident && claim["pid"].as_u64() == Some(u64::from(me)) {
+            // Ours as it stands, unknown fields included, so it must
+            // still have room for its heartbeat (#3043).
+            ensure_claim_heartbeatable(claim_path, claim)?;
             return Ok(ClaimOutcome::Owned(ClaimDecision::Take));
         }
         // Adoption (supervisors only): the starter that claimed for
@@ -1917,7 +2458,8 @@ fn write_claim(
         "supervisor_pending": supervisor_pending,
         "takeover": takeover,
     });
-    crate::agent::atomic_json(claim_path, &claim).map_err(|error| fail(error.to_string()))
+    ensure_claim_heartbeatable(claim_path, &claim)?;
+    write_incident_object(claim_path, &claim, MAX_CLAIM_BYTES, "recovery claim")
 }
 
 /// Refresh a claim's heartbeat under its short flock: constant-time
@@ -1950,10 +2492,11 @@ pub fn heartbeat_claim_result(path: &Path, incident: &str) -> Heartbeat {
     if file.lock_exclusive().is_err() {
         return Heartbeat::Transient;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Heartbeat::Transient;
-    };
-    let Ok(mut record) = serde_json::from_str::<Value>(&text) else {
+    // The bounded proved reader (#3043): a pipe refuses by type
+    // instead of holding the claim flock for ever, and every read
+    // failure, an absent claim included, keeps `Transient`, so the
+    // retry rule stands and only a proved foreign owner is `Lost`.
+    let Ok(Some(mut record)) = load_claim(path) else {
         return Heartbeat::Transient;
     };
     if record["incident"].as_str() != Some(incident)
@@ -1967,7 +2510,7 @@ pub fn heartbeat_claim_result(path: &Path, incident: &str) -> Heartbeat {
         .unwrap_or(0.0);
     record["heartbeat_at"] = json!(now);
     record["supervisor_pending"] = json!(false);
-    if crate::agent::atomic_json(path, &record).is_ok() {
+    if write_incident_object(path, &record, MAX_CLAIM_BYTES, "recovery claim").is_ok() {
         Heartbeat::Owned
     } else {
         Heartbeat::Transient
@@ -2196,7 +2739,7 @@ pub fn start_recovery(
             host,
             &page_options,
             &mut state,
-            "supervisor-failed",
+            PAGE_SUPERVISOR_FAILED,
             &format!("start-recovery failed: {error}"),
             registry,
             &incident,
@@ -2401,5 +2944,1097 @@ mod profile_tests {
         ));
         assert!(!smoke_passed("{\"marker\": \"other\"}"));
         assert!(!smoke_passed("no marker"));
+    }
+}
+
+#[cfg(test)]
+mod incident_state_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const BOOT: &str = "boot-a";
+    const INCIDENT: &str = "abc123abc123";
+
+    fn scratch(label: &str) -> PathBuf {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "agentctl-shepherd-incident-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    fn put(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).expect("fixture");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+
+    fn put_json(path: &Path, value: &Value) {
+        put(path, &serde_json::to_vec(value).expect("fixture JSON"));
+    }
+
+    fn claim() -> Value {
+        json!({
+            "schema": CLAIM_SCHEMA, "registry": "/teams/own", "incident": INCIDENT,
+            "boot_id": BOOT, "epoch": {"boot_id": BOOT, "user_manager": null},
+            "epoch_key": "boot-a@nomgr", "pid": std::process::id(),
+            "pid_start": pid_start_ticks(u64::from(std::process::id())),
+            "heartbeat_at": 10.0, "started_at": 10.0,
+            "supervisor_pending": false, "takeover": "Take",
+        })
+    }
+
+    fn state() -> Value {
+        json!({
+            "schema": SHEPHERD_STATE_SCHEMA, "boot_id": BOOT, "incident": INCIDENT,
+            "round": 3, "last_manifest_hash": "a".repeat(64), "no_progress": 1,
+            "restore_done": false, "restore_pid": 4242, "restore_pid_start": "12345",
+            "restore_started_at": 10.0, "wedged_escalated": false,
+            "page_delivered": ["wedged"], "page_attempts": 1,
+            "restore_settle": false, "judge": "local-claude",
+        })
+    }
+
+    fn stamp() -> Value {
+        json!({
+            "schema": SHEPHERD_STAMP_SCHEMA, "reason": "verified",
+            "escalation": "none", "boot_id": BOOT,
+            "epoch": {"boot_id": BOOT, "user_manager": null},
+            "incident": INCIDENT, "registry": "/teams/own", "verdict": "YES",
+            "judge": "local-claude", "rounds": 3,
+            "teams": {"/teams/own": {"yes": true, "lead_live": true,
+                       "facts_unknown": false, "record_gaps": 0}},
+        })
+    }
+
+    fn alarm() -> Value {
+        json!({
+            "schema": crate::team_escalate::ALARM_SCHEMA, "host": "host-a",
+            "team": "/teams/own", "incident": INCIDENT,
+            "text": "shepherd gave up", "detail": "route 0 exited 1", "at": 10.0,
+        })
+    }
+
+    fn changed(mut value: Value, key: &str, field: Value) -> Value {
+        value[key] = field;
+        value
+    }
+
+    fn missing(mut value: Value, key: &str) -> Value {
+        value.as_object_mut().expect("fixture object").remove(key);
+        value
+    }
+
+    fn refused<T: std::fmt::Debug>(path: &Path, result: Result<T>) -> String {
+        let error = result.expect_err("a damaged incident file must refuse");
+        let error = error.to_string();
+        assert!(
+            error.contains(&path.display().to_string()),
+            "the error names its path: {error}"
+        );
+        error
+    }
+
+    /// One reader on a timed thread, so a pipe regression fails by
+    /// name instead of holding the suite.
+    fn promptly<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("an incident pipe must refuse, never hang")
+    }
+
+    fn fifo(path: &Path) {
+        assert!(Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo")
+            .success());
+    }
+
+    #[test]
+    fn absent_is_absent_and_every_writer_shape_resumes() {
+        let dir = scratch("valid");
+        let claim_path = dir.join("claim.json");
+        assert_eq!(load_claim(&claim_path).expect("absent claim"), None);
+        assert_eq!(
+            load_state(&dir, BOOT, INCIDENT).expect("absent state"),
+            None
+        );
+        assert_eq!(
+            load_stamp(&dir, BOOT, INCIDENT).expect("absent stamp"),
+            None
+        );
+        assert_eq!(
+            load_alarm(&dir.join("alarm.json")).expect("absent alarm"),
+            None
+        );
+        // A missing directory is absent too, never an error.
+        assert_eq!(
+            load_state(&dir.join("gone"), BOOT, INCIDENT).expect("absent directory"),
+            None
+        );
+
+        put_json(&claim_path, &claim());
+        assert_eq!(load_claim(&claim_path).expect("claim"), Some(claim()));
+        // The first claim shape: no epoch key, pid ticks or pending
+        // flag, and a registry spelled however its caller spelled it.
+        let legacy = missing(
+            missing(
+                missing(
+                    changed(claim(), "registry", json!("own/../own")),
+                    "epoch_key",
+                ),
+                "pid_start",
+            ),
+            "supervisor_pending",
+        );
+        put_json(&claim_path, &legacy);
+        assert_eq!(load_claim(&claim_path).expect("legacy claim"), Some(legacy));
+        put_json(&claim_path, &changed(claim(), "pid_start", Value::Null));
+        assert!(load_claim(&claim_path).expect("null ticks").is_some());
+        // Exactly the cap is a claim; the next test refuses one past it.
+        let mut padded = changed(claim(), "pad", json!(""));
+        let room = usize::try_from(MAX_CLAIM_BYTES).expect("cap")
+            - serde_json::to_vec(&padded).expect("padded").len();
+        padded["pad"] = json!("x".repeat(room));
+        put_json(&claim_path, &padded);
+        assert_eq!(
+            std::fs::metadata(&claim_path).expect("claim").len(),
+            MAX_CLAIM_BYTES
+        );
+        assert!(load_claim(&claim_path).expect("exact cap").is_some());
+
+        put_json(&dir.join("state.json"), &state());
+        let loaded = load_state(&dir, BOOT, INCIDENT)
+            .expect("state")
+            .expect("present");
+        assert_eq!((loaded.round, loaded.restore_pid), (3, 4242));
+        assert_eq!(loaded.page_delivered, ["wedged"]);
+        // The first state shape resumes on its serde defaults, and a
+        // high round is an operator's bound, not damage.
+        let legacy = json!({
+            "schema": SHEPHERD_STATE_SCHEMA, "boot_id": BOOT, "incident": INCIDENT,
+            "round": 999, "last_manifest_hash": "", "no_progress": 0,
+            "restore_done": true, "judge": "none",
+        });
+        put_json(&dir.join("state.json"), &legacy);
+        let loaded = load_state(&dir, BOOT, INCIDENT)
+            .expect("legacy state")
+            .expect("present");
+        assert_eq!((loaded.round, loaded.restore_pid), (999, 0));
+
+        put_json(&dir.join("stamp.json"), &stamp());
+        assert_eq!(
+            load_stamp(&dir, BOOT, INCIDENT).expect("stamp"),
+            Some(stamp())
+        );
+        // A stamp from before its reason and escalation is terminal.
+        let legacy = missing(missing(stamp(), "reason"), "escalation");
+        put_json(&dir.join("stamp.json"), &legacy);
+        assert_eq!(
+            load_stamp(&dir, BOOT, INCIDENT).expect("legacy stamp"),
+            Some(legacy)
+        );
+
+        put_json(&dir.join("alarm.json"), &alarm());
+        assert_eq!(
+            load_alarm(&dir.join("alarm.json")).expect("alarm"),
+            Some(alarm())
+        );
+        // A start failure paged before an epoch could be derived.
+        put_json(
+            &dir.join("alarm.json"),
+            &changed(alarm(), "incident", json!("")),
+        );
+        assert!(load_alarm(&dir.join("alarm.json"))
+            .expect("incident-less alarm")
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_incident_files_refuse_by_path_and_stay_byte_for_byte() {
+        let dir = scratch("damaged");
+        let claim_path = dir.join("claim.json");
+        let mut claims: Vec<(&str, Vec<u8>)> = vec![
+            ("corrupt", b"{not json".to_vec()),
+            ("empty object", b"{}".to_vec()),
+            ("array", b"[]".to_vec()),
+            (
+                "duplicate keys",
+                format!("{{\"schema\": \"{CLAIM_SCHEMA}\", \"schema\": \"{CLAIM_SCHEMA}\"}}")
+                    .into_bytes(),
+            ),
+        ];
+        for (label, value) in [
+            (
+                "wrong schema",
+                changed(claim(), "schema", json!("bogus/v99")),
+            ),
+            ("no incident", missing(claim(), "incident")),
+            ("short incident", changed(claim(), "incident", json!("abc"))),
+            (
+                "upper incident",
+                changed(claim(), "incident", json!("ABC123ABC123")),
+            ),
+            ("empty boot", changed(claim(), "boot_id", json!(""))),
+            ("boot number", changed(claim(), "boot_id", json!(1))),
+            ("pid zero", changed(claim(), "pid", json!(0))),
+            ("pid string", changed(claim(), "pid", json!("1"))),
+            (
+                "pid past a pid",
+                changed(claim(), "pid", json!(u64::from(u32::MAX) + 1)),
+            ),
+            (
+                "heartbeat string",
+                changed(claim(), "heartbeat_at", json!("10")),
+            ),
+            (
+                "heartbeat negative",
+                changed(claim(), "heartbeat_at", json!(-1.0)),
+            ),
+            ("epoch number", changed(claim(), "epoch_key", json!(1))),
+            ("epoch empty", changed(claim(), "epoch_key", json!(""))),
+            ("epoch parent", changed(claim(), "epoch_key", json!(".."))),
+            ("epoch null", changed(claim(), "epoch_key", Value::Null)),
+            ("ticks word", changed(claim(), "pid_start", json!("soon"))),
+            (
+                "pending word",
+                changed(claim(), "supervisor_pending", json!("true")),
+            ),
+        ] {
+            claims.push((label, serde_json::to_vec(&value).expect("fixture")));
+        }
+        for (label, bytes) in claims {
+            put(&claim_path, &bytes);
+            refused(&claim_path, load_claim(&claim_path));
+            assert_eq!(
+                std::fs::read(&claim_path).expect("left alone"),
+                bytes,
+                "{label}"
+            );
+        }
+
+        let state_path = dir.join("state.json");
+        let mut states: Vec<(&str, Vec<u8>)> = vec![
+            ("corrupt", b"{not json".to_vec()),
+            ("array", b"[]".to_vec()),
+        ];
+        for (label, value) in [
+            (
+                "wrong schema",
+                changed(state(), "schema", json!("bogus/v99")),
+            ),
+            (
+                "other boot",
+                changed(state(), "boot_id", json!("other-boot")),
+            ),
+            (
+                "other incident",
+                changed(state(), "incident", json!("def456def456")),
+            ),
+            ("no incident", missing(state(), "incident")),
+            ("round string", changed(state(), "round", json!("3"))),
+            (
+                "restore word",
+                changed(state(), "restore_done", json!("true")),
+            ),
+            (
+                "hash word",
+                changed(state(), "last_manifest_hash", json!("soon")),
+            ),
+            (
+                "ticks word",
+                changed(state(), "restore_pid_start", json!("soon")),
+            ),
+            (
+                "ticks past the kernel's",
+                changed(state(), "restore_pid_start", json!("9".repeat(21))),
+            ),
+            (
+                "start negative",
+                changed(state(), "restore_started_at", json!(-1.0)),
+            ),
+            (
+                "page twice",
+                changed(state(), "page_delivered", json!(["wedged", "wedged"])),
+            ),
+            (
+                "page empty",
+                changed(state(), "page_delivered", json!([""])),
+            ),
+        ] {
+            states.push((label, serde_json::to_vec(&value).expect("fixture")));
+        }
+        for (label, bytes) in states {
+            put(&state_path, &bytes);
+            refused(&state_path, load_state(&dir, BOOT, INCIDENT));
+            assert_eq!(
+                std::fs::read(&state_path).expect("left alone"),
+                bytes,
+                "{label}"
+            );
+        }
+
+        let stamp_path = dir.join("stamp.json");
+        let mut stamps: Vec<(&str, Vec<u8>)> = vec![
+            ("corrupt", b"{not json".to_vec()),
+            ("schema-less YES", br#"{"verdict": "YES"}"#.to_vec()),
+            ("array", b"[]".to_vec()),
+        ];
+        for (label, value) in [
+            (
+                "wrong schema",
+                changed(stamp(), "schema", json!("bogus/v99")),
+            ),
+            (
+                "other boot",
+                changed(stamp(), "boot_id", json!("other-boot")),
+            ),
+            (
+                "other incident",
+                changed(stamp(), "incident", json!("def456def456")),
+            ),
+            ("verdict word", changed(stamp(), "verdict", json!("MAYBE"))),
+            ("verdict number", changed(stamp(), "verdict", json!(1))),
+            ("judge number", changed(stamp(), "judge", json!(1))),
+            ("rounds negative", changed(stamp(), "rounds", json!(-1))),
+            (
+                "rounds past a round",
+                changed(stamp(), "rounds", json!(u64::from(u32::MAX) + 1)),
+            ),
+            ("teams array", changed(stamp(), "teams", json!([]))),
+            ("epoch array", changed(stamp(), "epoch", json!([]))),
+            ("registry empty", changed(stamp(), "registry", json!(""))),
+            ("reason number", changed(stamp(), "reason", json!(1))),
+            (
+                "escalation number",
+                changed(stamp(), "escalation", json!(1)),
+            ),
+        ] {
+            stamps.push((label, serde_json::to_vec(&value).expect("fixture")));
+        }
+        for (label, bytes) in stamps {
+            put(&stamp_path, &bytes);
+            refused(&stamp_path, load_stamp(&dir, BOOT, INCIDENT));
+            assert_eq!(
+                std::fs::read(&stamp_path).expect("left alone"),
+                bytes,
+                "{label}"
+            );
+        }
+
+        let alarm_path = dir.join("alarm.json");
+        for (label, value) in [
+            (
+                "wrong schema",
+                changed(alarm(), "schema", json!("bogus/v99")),
+            ),
+            ("host number", changed(alarm(), "host", json!(1))),
+            ("team number", changed(alarm(), "team", json!(1))),
+            ("text number", changed(alarm(), "text", json!(1))),
+            ("detail number", changed(alarm(), "detail", json!(1))),
+            ("incident word", changed(alarm(), "incident", json!("soon"))),
+            ("time string", changed(alarm(), "at", json!("10"))),
+            ("time negative", changed(alarm(), "at", json!(-1.0))),
+        ] {
+            let bytes = serde_json::to_vec(&value).expect("fixture");
+            put(&alarm_path, &bytes);
+            refused(&alarm_path, load_alarm(&alarm_path));
+            assert_eq!(
+                std::fs::read(&alarm_path).expect("left alone"),
+                bytes,
+                "{label}"
+            );
+        }
+        put(&alarm_path, b"{not json");
+        refused(&alarm_path, load_alarm(&alarm_path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipes_links_public_files_and_caps_refuse() {
+        let dir = scratch("shapes");
+        // A pipe at every incident path refuses promptly by type.
+        for name in ["claim.json", "state.json", "stamp.json", "alarm.json"] {
+            fifo(&dir.join(name));
+        }
+        let claim_dir = dir.clone();
+        let error = promptly(move || {
+            load_claim(&claim_dir.join("claim.json"))
+                .expect_err("pipe claim")
+                .to_string()
+        });
+        assert!(error.contains("claim.json"), "{error}");
+        let state_dir = dir.clone();
+        let error = promptly(move || {
+            load_state(&state_dir, BOOT, INCIDENT)
+                .expect_err("pipe state")
+                .to_string()
+        });
+        assert!(error.contains("state.json"), "{error}");
+        let stamp_dir = dir.clone();
+        let error = promptly(move || {
+            load_stamp(&stamp_dir, BOOT, INCIDENT)
+                .expect_err("pipe stamp")
+                .to_string()
+        });
+        assert!(error.contains("stamp.json"), "{error}");
+        let alarm_dir = dir.clone();
+        let error = promptly(move || {
+            load_alarm(&alarm_dir.join("alarm.json"))
+                .expect_err("pipe alarm")
+                .to_string()
+        });
+        assert!(error.contains("alarm.json"), "{error}");
+        for name in ["claim.json", "state.json", "stamp.json", "alarm.json"] {
+            std::fs::remove_file(dir.join(name)).expect("pipe gone");
+        }
+
+        // No link is followed, a dangling one included, and a hard
+        // link, a public mode and a directory are no incident file.
+        let claim_path = dir.join("claim.json");
+        let target = dir.join("target.json");
+        put_json(&target, &claim());
+        std::os::unix::fs::symlink(&target, &claim_path).expect("link");
+        refused(&claim_path, load_claim(&claim_path));
+        std::fs::remove_file(&claim_path).expect("link gone");
+        std::os::unix::fs::symlink(dir.join("gone.json"), &claim_path).expect("dangling");
+        refused(&claim_path, load_claim(&claim_path));
+        std::fs::remove_file(&claim_path).expect("dangling gone");
+        put_json(&claim_path, &claim());
+        std::fs::hard_link(&claim_path, dir.join("copy.json")).expect("hard link");
+        refused(&claim_path, load_claim(&claim_path));
+        std::fs::remove_file(dir.join("copy.json")).expect("copy gone");
+        std::fs::set_permissions(&claim_path, std::fs::Permissions::from_mode(0o644))
+            .expect("public");
+        refused(&claim_path, load_claim(&claim_path));
+        std::fs::remove_file(&claim_path).expect("public gone");
+        std::fs::create_dir(&claim_path).expect("directory");
+        refused(&claim_path, load_claim(&claim_path));
+        std::fs::remove_dir(&claim_path).expect("directory gone");
+
+        // Each cap is refused from the opened length, naming it,
+        // before a byte is read: a sparse file past it is enough.
+        let sized = |path: &Path, len: u64| {
+            let file = std::fs::File::create(path).expect("sized");
+            file.set_len(len).expect("length");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        };
+        sized(&claim_path, MAX_CLAIM_BYTES + 1);
+        let error = refused(&claim_path, load_claim(&claim_path));
+        assert!(
+            error.contains(&format!("{MAX_CLAIM_BYTES}-byte")),
+            "{error}"
+        );
+        sized(&dir.join("state.json"), MAX_STATE_BYTES + 1);
+        let error = refused(&dir.join("state.json"), load_state(&dir, BOOT, INCIDENT));
+        assert!(
+            error.contains(&format!("{MAX_STATE_BYTES}-byte")),
+            "{error}"
+        );
+        sized(&dir.join("stamp.json"), MAX_STAMP_BYTES + 1);
+        let error = refused(&dir.join("stamp.json"), load_stamp(&dir, BOOT, INCIDENT));
+        assert!(
+            error.contains(&format!("{MAX_STAMP_BYTES}-byte")),
+            "{error}"
+        );
+        sized(
+            &dir.join("alarm.json"),
+            crate::team_escalate::MAX_ALARM_BYTES + 1,
+        );
+        let error = refused(&dir.join("alarm.json"), load_alarm(&dir.join("alarm.json")));
+        assert!(
+            error.contains(&format!("{}-byte", crate::team_escalate::MAX_ALARM_BYTES)),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_claim_blocks_and_a_damaged_one_is_never_taken() {
+        let dir = scratch("ownership");
+        let claim_path = dir.join("claim.json");
+        let epoch = RestoreEpoch {
+            boot_id: BOOT.to_owned(),
+            user_manager: None,
+        };
+        let acquire = |path: &Path| {
+            acquire_claim(
+                path,
+                Path::new("/teams/own"),
+                INCIDENT,
+                &epoch,
+                "boot-a@nomgr",
+                180.0,
+                false,
+                ClaimRole::Supervisor,
+            )
+        };
+        // This process is the live owner, under the first claim
+        // shape and another spelling of the registry: it still
+        // blocks, whatever the epoch words say.
+        let live = missing(
+            missing(
+                missing(
+                    changed(
+                        changed(claim(), "incident", json!("def456def456")),
+                        "registry",
+                        json!("own/../own"),
+                    ),
+                    "epoch_key",
+                ),
+                "pid_start",
+            ),
+            "supervisor_pending",
+        );
+        put_json(&claim_path, &live);
+        assert_eq!(
+            acquire(&claim_path).expect("live legacy claim"),
+            ClaimOutcome::AlreadyRunning
+        );
+        assert_eq!(
+            load_claim(&claim_path).expect("left alone"),
+            Some(live.clone())
+        );
+
+        // The same live claim unreadable errors by path instead of
+        // being taken and overwritten, and stays byte for byte.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let bytes = std::fs::read(&claim_path).expect("claim bytes");
+            std::fs::set_permissions(&claim_path, std::fs::Permissions::from_mode(0o000))
+                .expect("sealed");
+            refused(&claim_path, acquire(&claim_path));
+            std::fs::set_permissions(&claim_path, std::fs::Permissions::from_mode(0o600))
+                .expect("restored");
+            assert_eq!(std::fs::read(&claim_path).expect("left alone"), bytes);
+        }
+        put(&claim_path, b"{}");
+        refused(&claim_path, acquire(&claim_path));
+        assert_eq!(std::fs::read(&claim_path).expect("left alone"), b"{}");
+        std::fs::remove_file(&claim_path).expect("gone");
+        fifo(&claim_path);
+        let piped = claim_path.clone();
+        let piped_epoch = epoch.clone();
+        let error = promptly(move || {
+            acquire_claim(
+                &piped,
+                Path::new("/teams/own"),
+                INCIDENT,
+                &piped_epoch,
+                "boot-a@nomgr",
+                180.0,
+                false,
+                ClaimRole::Supervisor,
+            )
+            .expect_err("pipe claim")
+            .to_string()
+        });
+        assert!(error.contains("claim.json"), "{error}");
+        std::fs::remove_file(&claim_path).expect("pipe gone");
+
+        // A proved previous-boot claim never blocks, as before.
+        put_json(
+            &claim_path,
+            &changed(
+                changed(
+                    changed(claim(), "incident", json!("def456def456")),
+                    "boot_id",
+                    json!("previous-boot"),
+                ),
+                "epoch_key",
+                json!("previous-boot@nomgr"),
+            ),
+        );
+        assert_eq!(
+            acquire(&claim_path).expect("previous boot"),
+            ClaimOutcome::Owned(ClaimDecision::TakeOverPreviousBoot)
+        );
+
+        // Heartbeat: a proved foreign owner alone is lost. Ours is
+        // refreshed with its unknown fields, and absent, damaged
+        // and piped claims keep the transient retry rule.
+        let ours = changed(
+            changed(claim(), "supervisor_pending", json!(true)),
+            "later_field",
+            json!("kept"),
+        );
+        put_json(&claim_path, &ours);
+        assert_eq!(
+            heartbeat_claim_result(&claim_path, INCIDENT),
+            Heartbeat::Owned
+        );
+        let after = load_claim(&claim_path)
+            .expect("heartbeated")
+            .expect("present");
+        assert_eq!(after["supervisor_pending"], false);
+        assert_eq!(after["later_field"], "kept");
+        put_json(
+            &claim_path,
+            &changed(claim(), "pid", json!(u64::from(std::process::id()) + 1)),
+        );
+        assert_eq!(
+            heartbeat_claim_result(&claim_path, INCIDENT),
+            Heartbeat::Lost
+        );
+        put(&claim_path, b"{not json");
+        assert_eq!(
+            heartbeat_claim_result(&claim_path, INCIDENT),
+            Heartbeat::Transient
+        );
+        std::fs::remove_file(&claim_path).expect("gone");
+        assert_eq!(
+            heartbeat_claim_result(&claim_path, INCIDENT),
+            Heartbeat::Transient
+        );
+        fifo(&claim_path);
+        let piped = claim_path.clone();
+        assert_eq!(
+            promptly(move || heartbeat_claim_result(&piped, INCIDENT)),
+            Heartbeat::Transient
+        );
+        std::fs::remove_file(&claim_path).expect("pipe gone");
+
+        // The recorded restore child: absent is not running, this
+        // process with its ticks is, and damage errors by path.
+        assert!(!restore_running(&claim_path).expect("absent"));
+        put_json(&claim_path, &claim());
+        assert!(!restore_running(&claim_path).expect("no restore"));
+        put_json(
+            &claim_path,
+            &changed(
+                changed(claim(), "restore_pid", json!(std::process::id())),
+                "restore_pid_start",
+                json!(pid_start_ticks(u64::from(std::process::id()))),
+            ),
+        );
+        assert!(restore_running(&claim_path).expect("recorded restore"));
+        put_json(&claim_path, &changed(claim(), "restore_pid", json!("soon")));
+        refused(&claim_path, restore_running(&claim_path));
+        put(&claim_path, b"{}");
+        refused(&claim_path, restore_running(&claim_path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writers_agree_with_the_caps_and_the_judge_is_bounded() {
+        let dir = scratch("writers");
+        let epoch = RestoreEpoch {
+            boot_id: BOOT.to_owned(),
+            user_manager: None,
+        };
+        // Every writer's ordinary document reads back proved, a
+        // stamp judging thousands of teams included.
+        let claim_path = dir.join("claim.json");
+        write_claim(
+            &claim_path,
+            Path::new("/teams/own"),
+            INCIDENT,
+            &epoch,
+            "boot-a@nomgr",
+            10.0,
+            false,
+            "Take",
+        )
+        .expect("claim written");
+        assert!(load_claim(&claim_path).expect("claim").is_some());
+        let saved: ShepherdState = serde_json::from_value(state()).expect("fixture state");
+        save_state(&dir, &saved).expect("state written");
+        assert_eq!(
+            load_state(&dir, BOOT, INCIDENT).expect("state"),
+            Some(saved.clone())
+        );
+        let mut teams = serde_json::Map::new();
+        for team in 0..2_000 {
+            teams.insert(
+                format!("/teams/team-{team:04}/.agentctl"),
+                json!({"yes": true, "lead_live": true,
+                       "facts_unknown": false, "record_gaps": 0}),
+            );
+        }
+        let many = changed(stamp(), "teams", Value::Object(teams));
+        save_stamp(&dir, &many).expect("stamp written");
+        assert_eq!(load_stamp(&dir, BOOT, INCIDENT).expect("stamp"), Some(many));
+        crate::team_escalate::write_alarm(
+            &dir,
+            &crate::team_escalate::Incident {
+                host: "host-a".to_owned(),
+                team: "/teams/own".to_owned(),
+                incident: INCIDENT.to_owned(),
+                text: "shepherd gave up".to_owned(),
+            },
+            "route 0 exited 1",
+            10.0,
+        )
+        .expect("alarm written");
+        assert!(load_alarm(&dir.join("alarm.json"))
+            .expect("alarm")
+            .is_some());
+
+        // Past each cap the writer refuses by name and leaves the
+        // proved file standing.
+        let before = std::fs::read(&claim_path).expect("claim");
+        let long = PathBuf::from("x".repeat(usize::try_from(MAX_CLAIM_BYTES).expect("cap")));
+        let error = refused(
+            &claim_path,
+            write_claim(
+                &claim_path,
+                &long,
+                INCIDENT,
+                &epoch,
+                "boot-a@nomgr",
+                10.0,
+                false,
+                "Take",
+            ),
+        );
+        assert!(
+            error.contains(&format!("{MAX_CLAIM_BYTES}-byte")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&claim_path).expect("left alone"), before);
+
+        let mut huge = saved;
+        huge.judge = "x".repeat(usize::try_from(MAX_STATE_BYTES).expect("cap"));
+        let error = refused(&dir.join("state.json"), save_state(&dir, &huge));
+        assert!(
+            error.contains(&format!("{MAX_STATE_BYTES}-byte")),
+            "{error}"
+        );
+        assert!(load_state(&dir, BOOT, INCIDENT)
+            .expect("state stands")
+            .is_some());
+
+        let huge = changed(
+            stamp(),
+            "judge",
+            json!("x".repeat(usize::try_from(MAX_STAMP_BYTES).expect("cap"))),
+        );
+        let error = refused(&dir.join("stamp.json"), save_stamp(&dir, &huge));
+        assert!(
+            error.contains(&format!("{MAX_STAMP_BYTES}-byte")),
+            "{error}"
+        );
+        assert!(load_stamp(&dir, BOOT, INCIDENT)
+            .expect("stamp stands")
+            .is_some());
+
+        let error = refused(
+            &dir.join("alarm.json"),
+            crate::team_escalate::write_alarm(
+                &dir,
+                &crate::team_escalate::Incident {
+                    host: "host-a".to_owned(),
+                    team: "/teams/own".to_owned(),
+                    incident: INCIDENT.to_owned(),
+                    text: "shepherd gave up".to_owned(),
+                },
+                &"x".repeat(usize::try_from(crate::team_escalate::MAX_ALARM_BYTES).expect("cap")),
+                10.0,
+            ),
+        );
+        assert!(
+            error.contains(&format!("{}-byte", crate::team_escalate::MAX_ALARM_BYTES)),
+            "{error}"
+        );
+        assert!(load_alarm(&dir.join("alarm.json"))
+            .expect("alarm stands")
+            .is_some());
+
+        // The judge token itself: exactly the bound answers, and an
+        // empty or longer profile word falls to the harness.
+        let exact = "p".repeat(MAX_JUDGE_BYTES);
+        assert_eq!(
+            judge_of(&format!(
+                "run-agent-prompt: profile={exact} harness=muse status=answered"
+            ))
+            .as_deref(),
+            Some(exact.as_str())
+        );
+        assert_eq!(
+            judge_of(&format!(
+                "run-agent-prompt: profile={} harness=muse status=answered",
+                "p".repeat(MAX_JUDGE_BYTES + 1)
+            ))
+            .as_deref(),
+            Some("muse")
+        );
+        assert_eq!(
+            judge_of("run-agent-prompt: profile= harness=claude status=answered").as_deref(),
+            Some("claude")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_errors_echo_no_unproved_value() {
+        let dir = scratch("unproved");
+        // Every value sits inside its own file's cap, and the stamp's
+        // cross the alarm's: echoed whole, one would leave a failure
+        // page no alarm writer takes. The path and the term are all
+        // an error may say.
+        let small = |label: &str, error: String| {
+            assert!(
+                error.len() < 1024 && !error.contains(&"x".repeat(100)),
+                "{label}: {} bytes",
+                error.len()
+            );
+        };
+        let claim_path = dir.join("claim.json");
+        put_json(
+            &claim_path,
+            &changed(claim(), "schema", json!("x".repeat(60_000))),
+        );
+        small(
+            "claim schema",
+            refused(&claim_path, load_claim(&claim_path)),
+        );
+        let alarm_path = dir.join("alarm.json");
+        put_json(
+            &alarm_path,
+            &changed(alarm(), "schema", json!("x".repeat(1_000_000))),
+        );
+        small(
+            "alarm schema",
+            refused(&alarm_path, load_alarm(&alarm_path)),
+        );
+        let state_path = dir.join("state.json");
+        for (label, field) in [
+            ("state schema", "schema"),
+            ("state boot", "boot_id"),
+            ("state incident", "incident"),
+            ("state round word", "round"),
+        ] {
+            put_json(
+                &state_path,
+                &changed(state(), field, json!("x".repeat(60_000))),
+            );
+            small(
+                label,
+                refused(&state_path, load_state(&dir, BOOT, INCIDENT)),
+            );
+        }
+        let stamp_path = dir.join("stamp.json");
+        for (label, field) in [
+            ("stamp schema", "schema"),
+            ("stamp boot", "boot_id"),
+            ("stamp incident", "incident"),
+        ] {
+            let huge = changed(stamp(), field, json!("x".repeat(2 << 20)));
+            put_json(&stamp_path, &huge);
+            assert!(
+                std::fs::metadata(&stamp_path).expect("stamp").len() < MAX_STAMP_BYTES,
+                "{label} is reader-sized"
+            );
+            small(
+                label,
+                refused(&stamp_path, load_stamp(&dir, BOOT, INCIDENT)),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_proves_its_recording_headroom_first() {
+        let dir = scratch("headroom");
+        let cap = usize::try_from(MAX_STATE_BYTES).expect("cap");
+        // A proved state at the exact headroom boundary, on a page
+        // kind already recorded: one byte past it is reader-valid
+        // and still no run may act on it, and at it the longest save
+        // the loop can make still lands inside the cap.
+        let mut proved: ShepherdState = serde_json::from_value(state()).expect("fixture state");
+        proved.restore_pid = 0;
+        proved.restore_pid_start.clear();
+        proved.restore_started_at = 0.0;
+        proved.judge = "none".to_owned();
+        proved.page_delivered = vec!["x".repeat(4_000)];
+        let room = cap - state_recordable_len(&proved).expect("candidate");
+        proved.page_delivered[0].push_str(&"x".repeat(room));
+        assert_eq!(state_recordable_len(&proved).expect("candidate"), cap);
+        ensure_state_recordable(&dir, &proved).expect("the boundary records");
+        let mut past = proved.clone();
+        past.page_delivered[0].push('x');
+        put_json(
+            &dir.join("state.json"),
+            &serde_json::to_value(&past).expect("past"),
+        );
+        assert!(
+            load_state(&dir, BOOT, INCIDENT).expect("proved").is_some(),
+            "the reader alone takes it"
+        );
+        let error = refused(
+            &dir.join("state.json"),
+            ensure_state_recordable(&dir, &past),
+        );
+        assert!(
+            error.contains(&format!("{MAX_STATE_BYTES}-byte")),
+            "{error}"
+        );
+        let mut worst = proved;
+        worst.round = u32::MAX;
+        worst.no_progress = u32::MAX;
+        worst.restore_pid = u32::MAX;
+        worst.restore_pid_start = "9".repeat(20);
+        worst.restore_started_at = 1_799_999_999.123_456_7;
+        worst
+            .page_delivered
+            .extend(SHEPHERD_PAGE_KINDS.iter().map(|kind| (*kind).to_owned()));
+        worst.page_attempts = u32::MAX;
+        worst.judge = "\u{1}".repeat(MAX_JUDGE_BYTES);
+        save_state(&dir, &worst).expect("the longest save records");
+        assert!(
+            std::fs::metadata(dir.join("state.json"))
+                .expect("state")
+                .len()
+                <= MAX_STATE_BYTES
+        );
+
+        // The claim beside it, on the same terms: at the boundary a
+        // heartbeat keeps its unknown field inside the cap, and a
+        // compact claim at the reader's exact cap is refused before
+        // this process owns it, byte for byte, instead of transient
+        // for ever.
+        let claim_path = dir.join("claim.json");
+        let cap = usize::try_from(MAX_CLAIM_BYTES).expect("cap");
+        let mut ours = changed(claim(), "pad", json!("x".repeat(4_000)));
+        let room = cap - claim_heartbeat_len(&ours).expect("candidate");
+        let pad = ours["pad"].as_str().expect("pad").to_owned() + &"x".repeat(room);
+        ours["pad"] = json!(pad);
+        assert_eq!(claim_heartbeat_len(&ours).expect("candidate"), cap);
+        ensure_claim_heartbeatable(&claim_path, &ours).expect("the boundary heartbeats");
+        let mut past = ours.clone();
+        past["pad"] = json!(format!("{}x", past["pad"].as_str().expect("pad")));
+        refused(&claim_path, ensure_claim_heartbeatable(&claim_path, &past));
+        put_json(&claim_path, &ours);
+        assert_eq!(
+            heartbeat_claim_result(&claim_path, INCIDENT),
+            Heartbeat::Owned
+        );
+        assert!(std::fs::metadata(&claim_path).expect("claim").len() <= MAX_CLAIM_BYTES);
+        assert_eq!(
+            load_claim(&claim_path).expect("claim").expect("present")["pad"],
+            ours["pad"]
+        );
+        let mut padded = changed(claim(), "pad", json!(""));
+        let room = cap - serde_json::to_vec(&padded).expect("padded").len();
+        padded["pad"] = json!("x".repeat(room));
+        put_json(&claim_path, &padded);
+        let bytes = std::fs::read(&claim_path).expect("exact cap");
+        assert!(load_claim(&claim_path).expect("proved").is_some());
+        let epoch = RestoreEpoch {
+            boot_id: BOOT.to_owned(),
+            user_manager: None,
+        };
+        refused(
+            &claim_path,
+            acquire_claim(
+                &claim_path,
+                Path::new("/teams/own"),
+                INCIDENT,
+                &epoch,
+                "boot-a@nomgr",
+                180.0,
+                false,
+                ClaimRole::Supervisor,
+            ),
+        );
+        assert_eq!(std::fs::read(&claim_path).expect("left alone"), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proved_counts_saturate_instead_of_wrapping() {
+        /// A host whose one route always delivers, in process.
+        struct DeliveredHost;
+        impl Host for DeliveredHost {
+            fn boot_id(&self) -> Result<String> {
+                Ok(BOOT.to_owned())
+            }
+            fn boot_time(&self) -> Option<u64> {
+                None
+            }
+            fn now(&self) -> f64 {
+                1_000.0
+            }
+            fn sleep(&self, _duration: Duration) {}
+            fn run(
+                &self,
+                _argv: &[String],
+                _cwd: Option<&Path>,
+                _timeout: Duration,
+            ) -> crate::restore::CommandOutcome {
+                crate::restore::CommandOutcome {
+                    status: Some(0),
+                    ..crate::restore::CommandOutcome::default()
+                }
+            }
+            fn run_stdin(
+                &self,
+                _argv: &[String],
+                _cwd: Option<&Path>,
+                _timeout: Duration,
+                _stdin: &str,
+            ) -> crate::restore::CommandOutcome {
+                crate::restore::CommandOutcome {
+                    status: Some(0),
+                    ..crate::restore::CommandOutcome::default()
+                }
+            }
+        }
+        let dir = scratch("counts");
+        // Both counts at the top of their type, beside the high
+        // round the reader already takes: a delivered page and an
+        // identical manifest keep them there, in a debug build too.
+        let counted = changed(
+            changed(
+                changed(state(), "round", json!(999)),
+                "no_progress",
+                json!(u32::MAX),
+            ),
+            "page_attempts",
+            json!(u32::MAX),
+        );
+        put_json(&dir.join("state.json"), &counted);
+        let mut proved = load_state(&dir, BOOT, INCIDENT)
+            .expect("proved")
+            .expect("present");
+        assert_eq!(proved.round, 999);
+        let config = dir.join("escalation.toml");
+        put(
+            &config,
+            b"[[route]]\nargv = [\"/fixture/notify\"]\ntimeout_seconds = 30\n",
+        );
+        let options = ShepherdOptions {
+            escalation_config: Some(config),
+            ..ShepherdOptions::default()
+        };
+        proved.page_delivered.clear();
+        assert_eq!(
+            page(
+                &DeliveredHost,
+                &options,
+                &mut proved,
+                PAGE_GIVE_UP,
+                "shepherd gave up",
+                Path::new("/teams/own"),
+                INCIDENT,
+                &dir,
+            ),
+            "delivered:0"
+        );
+        assert_eq!(proved.page_attempts, u32::MAX);
+        let hash = proved.last_manifest_hash.clone();
+        proved.restore_settle = false;
+        record_no_progress(&mut proved, false, false, hash);
+        assert_eq!(proved.no_progress, u32::MAX);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

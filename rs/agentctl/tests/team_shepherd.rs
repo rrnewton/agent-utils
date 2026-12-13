@@ -786,15 +786,17 @@ fn recovery_smoke_records_profiles_and_start_recovery_claims_once() {
     assert_eq!(rows.len(), 2, "{report}");
     assert!(rows.iter().all(|row| row["status"] == "pass"), "{report}");
 
-    // A claim from a previous boot never blocks a new start.
+    // A claim from a previous boot never blocks a new start, in the
+    // first claim shape: no epoch key, pid ticks or pending flag
+    // (#3043 keeps a live one blocking, and this dead one takeable).
     let recovery = state
         .join("recovery")
         .join(crate_team_key(&scratch.root.join("own")));
     fs::create_dir_all(&recovery).expect("recovery dir");
     write_private(
         &recovery.join("claim.json"),
-        "{\"schema\": \"agentctl-recovery-claim/v1\", \"boot_id\": \"previous-boot\", \
-         \"pid\": 999999, \"heartbeat_at\": 1.0}",
+        "{\"schema\": \"agentctl-recovery-claim/v1\", \"incident\": \"abc123abc123\", \
+         \"boot_id\": \"previous-boot\", \"pid\": 999999, \"heartbeat_at\": 1.0}",
     );
     let mut args = scratch.base_args();
     args.extend([
@@ -1673,5 +1675,307 @@ fn flipped_systemctl_answers_still_share_one_incident_dir() {
         1,
         "epoch split into two incident dirs: {dirs:?}"
     );
+    scratch.reap();
+}
+
+/// One real binary run that may refuse: stdout and stderr kept apart,
+/// under an outer timeout so a pipe regression fails by name (#3043).
+fn run_incident_command(scratch: &Scratch, args: &[String], seconds: u64) -> (i32, String, String) {
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let mut command = Command::new("timeout");
+    command
+        .arg(seconds.to_string())
+        .arg(env!("CARGO_BIN_EXE_agentctl"))
+        .current_dir(&scratch.root)
+        .env("HOME", &home)
+        .env("AGENTCTL_TEST_HARNESS", "1")
+        .env("AGENTCTL_SYSTEMCTL", scratch.root.join("systemd-refuse"))
+        .env("AGENTCTL_SYSTEMD_RUN", scratch.root.join("systemd-refuse"))
+        .env_remove("HERDR_SOCKET_PATH")
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("AGENTCTL_AGENT")
+        .args(args)
+        .stdin(Stdio::null());
+    let output = scratch.spawn_grouped(&mut command);
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn recovery_status_proves_every_incident_file() {
+    let scratch = Scratch::new("incident-status");
+    let state_root = scratch.root.join("state");
+    let mut args = scratch.base_args();
+    args.extend([
+        "recovery".to_owned(),
+        "status".to_owned(),
+        "--state-dir".to_owned(),
+        state_root.display().to_string(),
+    ]);
+    // Absent is absent, exactly as before.
+    let (code, report) = scratch.run_agentctl(&args);
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        report["claim"].is_null() && report["state"].is_null(),
+        "{report}"
+    );
+
+    let key = crate_team_key(&scratch.root.join("own"));
+    let recovery = state_root.join("recovery").join(&key);
+    let incident = state_root.join("shepherd").join(&key).join("boot-a@1");
+    fs::create_dir_all(&recovery).expect("recovery dir");
+    fs::create_dir_all(&incident).expect("incident dir");
+    let claim = json!({
+        "schema": "agentctl-recovery-claim/v1", "incident": "abc123abc123",
+        "boot_id": "boot-a", "epoch_key": "boot-a@1",
+        "pid": std::process::id(), "heartbeat_at": 10.0,
+    });
+    let state = json!({
+        "schema": "agentctl-team-shepherd-state/v1", "boot_id": "boot-a",
+        "incident": "abc123abc123", "round": 3, "last_manifest_hash": "",
+        "no_progress": 0, "restore_done": true, "judge": "none",
+    });
+    let stamp = json!({
+        "schema": "agentctl-team-shepherd-stamp/v1", "reason": "verified",
+        "escalation": "none", "boot_id": "boot-a",
+        "epoch": {"boot_id": "boot-a", "user_manager": null},
+        "incident": "abc123abc123", "registry": "/teams/own",
+        "verdict": "YES", "judge": "none", "rounds": 3, "teams": {},
+    });
+    let alarm = json!({
+        "schema": "agentctl-team-alarm/v1", "host": "host-a",
+        "team": "/teams/own", "incident": "abc123abc123",
+        "text": "start failed", "detail": "fallback alarm", "at": 10.0,
+    });
+    // Even with no claim, a damaged alarm beside it is no null.
+    write_private(&recovery.join("alarm.json"), "{not json");
+    let (code, _, stderr) = run_incident_command(&scratch, &args, 30);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stderr.contains("alarm.json"), "{stderr}");
+    fs::remove_file(recovery.join("alarm.json")).expect("alarm gone");
+    write_private(&recovery.join("claim.json"), &claim.to_string());
+    write_private(&incident.join("state.json"), &state.to_string());
+    write_private(&incident.join("stamp.json"), &stamp.to_string());
+    let (code, report) = scratch.run_agentctl(&args);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["state"]["round"], 3, "{report}");
+    assert_eq!(report["stamp"]["verdict"], "YES", "{report}");
+
+    // A damaged incident alarm errors by path above a proved
+    // fallback, never past it; absent, the fallback answers.
+    write_private(&incident.join("alarm.json"), "{not json");
+    write_private(&recovery.join("alarm.json"), &alarm.to_string());
+    let (code, stdout, stderr) = run_incident_command(&scratch, &args, 30);
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stderr.contains(&incident.join("alarm.json").display().to_string()),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("fallback alarm"), "{stdout}");
+    fs::remove_file(incident.join("alarm.json")).expect("incident alarm gone");
+    let (code, report) = scratch.run_agentctl(&args);
+    assert_eq!(code, 75, "{report}");
+    assert_eq!(report["alarm"]["detail"], "fallback alarm", "{report}");
+    fs::remove_file(recovery.join("alarm.json")).expect("fallback gone");
+
+    // A schema-less YES, damaged state, a piped stamp and a damaged
+    // claim each refuse by path instead of a headline and exit 0.
+    write_private(&incident.join("stamp.json"), "{\"verdict\": \"YES\"}");
+    let (code, _, stderr) = run_incident_command(&scratch, &args, 30);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stderr.contains("stamp.json"), "{stderr}");
+    write_private(&incident.join("stamp.json"), &stamp.to_string());
+    write_private(&incident.join("state.json"), "{not json");
+    let (code, _, stderr) = run_incident_command(&scratch, &args, 30);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stderr.contains("state.json"), "{stderr}");
+    write_private(&incident.join("state.json"), &state.to_string());
+    fs::remove_file(incident.join("stamp.json")).expect("stamp gone");
+    assert!(Command::new("mkfifo")
+        .arg(incident.join("stamp.json"))
+        .status()
+        .expect("mkfifo")
+        .success());
+    let (code, _, stderr) = run_incident_command(&scratch, &args, 30);
+    assert!(
+        code != 0 && code != 124,
+        "a pipe refused, not hung: {code} {stderr}"
+    );
+    assert!(stderr.contains("stamp.json"), "{stderr}");
+    fs::remove_file(incident.join("stamp.json")).expect("pipe gone");
+    write_private(&recovery.join("claim.json"), "{}");
+    let (code, _, stderr) = run_incident_command(&scratch, &args, 30);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stderr.contains("claim.json"), "{stderr}");
+    scratch.reap();
+}
+
+#[test]
+fn a_damaged_stamp_or_state_repeats_no_recovery() {
+    let scratch = Scratch::new("incident-drill");
+    let state_root = scratch.root.join("state");
+    let (code, report) = scratch.run_shepherd(&state_root, &wrapper());
+    assert_eq!(code, 75, "{report}");
+    fn find_named(dir: &Path, name: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()? {
+            let path = entry.ok()?.path();
+            if path.is_dir() {
+                if let Some(found) = find_named(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|found| found == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let stamp_path = find_named(&state_root.join("shepherd"), "stamp.json").expect("real stamp");
+    let state_path = find_named(&state_root.join("shepherd"), "state.json").expect("real state");
+    let real_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).expect("real state"))
+            .expect("state JSON");
+    let mut args = scratch.base_args();
+    args.extend([
+        "team".to_owned(),
+        "shepherd".to_owned(),
+        "--config".to_owned(),
+        scratch.root.join("teams.json").display().to_string(),
+        "--state-dir".to_owned(),
+        state_root.display().to_string(),
+        "--escalation-config".to_owned(),
+        scratch.page_config().display().to_string(),
+        "--max-rounds".to_owned(),
+        "3".to_owned(),
+        "--round-delay-seconds".to_owned(),
+        "0".to_owned(),
+        "--run-agent-prompt".to_owned(),
+        wrapper().display().to_string(),
+    ]);
+    // A schema-less YES where the real stamp stood is no verdict:
+    // the run refuses by path and leaves it byte for byte.
+    write_private(&stamp_path, "{\"verdict\": \"YES\"}");
+    let (code, stdout, stderr) = run_incident_command(&scratch, &args, 180);
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    assert!(stderr.contains("stamp.json"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&stamp_path).expect("left alone"),
+        "{\"verdict\": \"YES\"}"
+    );
+
+    // A reader-sized stamp whose schema alone crosses the alarm cap:
+    // the error echoes none of it, so the failing route's real alarm
+    // still lands inside that cap, naming the stamp.
+    write_private(
+        &stamp_path,
+        &json!({"schema": "x".repeat(2 << 20), "verdict": "YES"}).to_string(),
+    );
+    let mut failing = args.clone();
+    let config_at = failing
+        .iter()
+        .position(|arg| arg == "--escalation-config")
+        .expect("config flag")
+        + 1;
+    failing[config_at] = scratch.failing_page_config().display().to_string();
+    let (code, stdout, stderr) = run_incident_command(&scratch, &failing, 180);
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    assert!(stderr.contains("stamp.json"), "{stderr}");
+    assert!(stderr.len() < 8192, "the error echoed the schema");
+    let alarm_path = stamp_path
+        .parent()
+        .expect("incident dir")
+        .join("alarm.json");
+    assert!(
+        fs::metadata(&alarm_path).expect("real alarm").len() <= 1 << 20,
+        "the failure alarm crossed its cap"
+    );
+    let alarm: Value =
+        serde_json::from_str(&fs::read_to_string(&alarm_path).expect("alarm")).expect("alarm JSON");
+    let text = alarm["text"].as_str().expect("alarm text");
+    assert!(text.contains("stamp.json"), "{alarm}");
+    assert!(!text.contains(&"x".repeat(100)), "{alarm}");
+    fs::remove_file(&alarm_path).expect("alarm gone");
+
+    // Damaged state under a stale claim: no defaults are saved over
+    // it, no stamp is written, and the failure page says the restore
+    // is unknown instead of claiming none is running.
+    fs::remove_file(&stamp_path).expect("stamp gone");
+    write_private(&state_path, "{not json");
+    let claim_path = state_root
+        .join("recovery")
+        .join(crate_team_key(&scratch.root.join("own")))
+        .join("claim.json");
+    let mut claim: Value =
+        serde_json::from_str(&fs::read_to_string(&claim_path).expect("real claim"))
+            .expect("claim JSON");
+    claim["heartbeat_at"] = json!(1.0);
+    write_private(&claim_path, &claim.to_string());
+    let _ = fs::remove_file(scratch.root.join("page-stdin.txt"));
+    let (code, stdout, stderr) = run_incident_command(&scratch, &args, 180);
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    assert!(stderr.contains("state.json"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&state_path).expect("left alone"),
+        "{not json"
+    );
+    assert!(!stamp_path.exists(), "damaged state stamped an incident");
+    let paged = fs::read_to_string(scratch.root.join("page-stdin.txt"))
+        .expect("supervisor-failed page was delivered");
+    assert!(paged.contains("cannot be proved"), "{paged}");
+    assert!(paged.contains("unknown"), "{paged}");
+    assert!(!paged.contains("no restore is running"), "{paged}");
+
+    // A proved state at its reader's exact cap, with a restore still
+    // to spawn: the run proves its recording headroom first and
+    // refuses by path, so no restore child can run unrecorded. The
+    // log a spawn opens is the witness.
+    let mut near = real_state;
+    near["round"] = json!(0);
+    near["last_manifest_hash"] = json!("");
+    near["no_progress"] = json!(0);
+    near["restore_done"] = json!(false);
+    near["restore_pid"] = json!(0);
+    near["restore_pid_start"] = json!("");
+    near["restore_started_at"] = json!(0.0);
+    near["wedged_escalated"] = json!(false);
+    near["page_delivered"] = json!([]);
+    near["page_attempts"] = json!(0);
+    near["restore_settle"] = json!(false);
+    near["judge"] = json!("");
+    let room = 64 * 1024
+        - (serde_json::to_string_pretty(&near)
+            .expect("near state")
+            .len()
+            + 1);
+    near["judge"] = json!("x".repeat(room));
+    let near_bytes = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&near).expect("near state")
+    );
+    assert_eq!(near_bytes.len(), 64 * 1024);
+    write_private(&state_path, &near_bytes);
+    let mut claim: Value =
+        serde_json::from_str(&fs::read_to_string(&claim_path).expect("real claim"))
+            .expect("claim JSON");
+    claim["heartbeat_at"] = json!(1.0);
+    write_private(&claim_path, &claim.to_string());
+    let restore_log = state_path
+        .parent()
+        .expect("incident dir")
+        .join("restore.log");
+    let _ = fs::remove_file(&restore_log);
+    let (code, stdout, stderr) = run_incident_command(&scratch, &args, 180);
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    assert!(stderr.contains("state.json"), "{stderr}");
+    assert!(stderr.contains("65536-byte"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&state_path).expect("left alone"),
+        near_bytes
+    );
+    assert!(!restore_log.exists(), "a restore spawned unrecorded");
+    assert!(!stamp_path.exists(), "an unrecordable state stamped");
     scratch.reap();
 }

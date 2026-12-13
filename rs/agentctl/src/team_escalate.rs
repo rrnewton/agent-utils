@@ -56,6 +56,12 @@ pub const ALARM_FILE: &str = "alarm.json";
 pub const DEFAULT_ROUTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest snippet of one failed route's output kept in a failure detail.
 const DETAIL_CHARS: usize = 300;
+/// Largest alarm read or written (#3043): one bound, so a write can
+/// never leave an alarm the shepherd's proved reader refuses, or
+/// the driver's report reader truncates at the same mebibyte. One
+/// route's failure is a few hundred bytes, so this is thousands of
+/// routes at their snippet bound, incident text included.
+pub(crate) const MAX_ALARM_BYTES: u64 = 1 << 20;
 
 fn fail(message: impl Into<String>) -> AgentError {
     AgentError::Delivery(message.into())
@@ -429,9 +435,11 @@ pub const fn backoff_seconds(attempts_before_retry: u8) -> u64 {
 /// delivered `incident`, with the failure `detail` and the time `now` in
 /// Unix seconds. The write is atomic (see `crate::agent::atomic_json`);
 /// `dir` is created when missing, and its privacy stays the caller's.
+/// The exact document past `MAX_ALARM_BYTES` is refused by name and
+/// the file left alone (#3043), so no alarm is written unreadable.
 pub fn write_alarm(dir: &Path, incident: &Incident, detail: &str, now: f64) -> AgentResult<()> {
-    if !now.is_finite() {
-        return Err(fail("alarm time must be finite"));
+    if !now.is_finite() || now < 0.0 {
+        return Err(fail("alarm time must be finite and non-negative"));
     }
     fs::create_dir_all(dir).map_err(|error| {
         fail(format!(
@@ -448,7 +456,19 @@ pub fn write_alarm(dir: &Path, incident: &Incident, detail: &str, now: f64) -> A
         "detail": detail,
         "at": now,
     });
-    crate::agent::atomic_json(&dir.join(ALARM_FILE), &value)
+    let path = dir.join(ALARM_FILE);
+    // What `atomic_json` writes: the pretty document and its newline.
+    let encoded = serde_json::to_vec_pretty(&value)
+        .map_err(|error| fail(error.to_string()))?
+        .len()
+        + 1;
+    if u64::try_from(encoded).unwrap_or(u64::MAX) > MAX_ALARM_BYTES {
+        return Err(fail(format!(
+            "{} would be {encoded} bytes, over the {MAX_ALARM_BYTES}-byte recovery alarm limit",
+            path.display()
+        )));
+    }
+    crate::agent::atomic_json(&path, &value)
 }
 
 /// Remove `dir/alarm.json`; `true` when there was one. A missing alarm is

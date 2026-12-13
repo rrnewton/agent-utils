@@ -179,7 +179,7 @@ enum Commands {
     Team(Team),
     /// Install, smoke-test, and report this registry's recovery configuration: ordered harness/model profiles (REGISTRY/recovery-profiles.toml), the install-time real smoke round trips they must pass, and the trigger that starts recovery
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl recovery install --write-unit --unit-dest ~/.config/systemd/user\n  agentctl --registry ~/project/.agentctl recovery smoke\n  agentctl --registry ~/project/.agentctl recovery status\n\nEvery subcommand prints a versioned JSON report. install validates (and, with --profiles PATH, copies) the ordered profile file, renders the optional start-recovery unit without enabling it, and runs a full smoke; it reports done only when every enabled profile passed. smoke runs one real tiny structured round trip per enabled profile plus one whole-chain run and records install-smoke.json (no prompt, answer, or secret is recorded). status reads the incident claim and stamp and changes nothing."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl recovery install --write-unit --unit-dest ~/.config/systemd/user\n  agentctl --registry ~/project/.agentctl recovery smoke\n  agentctl --registry ~/project/.agentctl recovery status\n\nEvery subcommand prints a versioned JSON report. install validates (and, with --profiles PATH, copies) the ordered profile file, renders the optional start-recovery unit without enabling it, and runs a full smoke; it reports done only when every enabled profile passed. smoke runs one real tiny structured round trip per enabled profile plus one whole-chain run and records install-smoke.json (no prompt, answer, or secret is recorded). status proves the incident claim, state, stamp and alarm and changes nothing: only an absent file is absent, and a damaged, unreadable, linked, piped, oversized or foreign one errors by path instead of a null claim and exit 0 (#3043)."
     )]
     Recovery(Recovery),
     /// Start recovery for this registry NOW: claim the incident and launch deterministic restore and the recovery-agent supervisor together. The one trigger-neutral entry point for a service unit, a startup script, a container foreground process, or a human
@@ -759,7 +759,7 @@ enum TeamCommand {
     Kick(TeamKick),
     /// Shepherd this registry's team back after a boot: judge team manifest facts with stateless run-agent-prompt one-shots (muse, then claude, then codex) and effect only through team act, one incident per restore epoch, until a deterministic YES (lead running, bridge healthy, handoff acked) or bounded give-up escalates and stamps. A live lead means judge-only. Prints schema agentctl-team-shepherd/v1; exit 0 every judged team YES, 75 gave up, 1 refused
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team shepherd\n  agentctl --registry ~/project/.agentctl team shepherd --config ~/.config/agentctl/teams.json --max-rounds 5\n\nOne incident per restore epoch (kernel boot plus user-manager identity): a rerun in the same epoch reports the existing stamp and repeats no effect. Inside the incident the loop gathers team manifest facts each round, spawns and owns the restore child for its own team only while its lead is down, watches it (no acts, no give-up, no stamp until it exits), and accepts at most one own-team team act proposal per round from the one-shot's final JSON line; acts only enqueue, never kick a driver. Teams named by --config are judged read-only, as is its own team while its lead is live (team-restore step 0). Bounds: --max-rounds/--max-minutes per incident, --call-timeout-seconds per one-shot chain, early give-up after --no-progress-rounds identical manifests. The per-incident stamp and state live under <state root>/shepherd/<team-key>/<boot-id>-<epoch-tag>/ (stamp.json schema agentctl-team-shepherd-stamp/v1). Install the boot unit with install-units --shepherd; installing never enables it."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team shepherd\n  agentctl --registry ~/project/.agentctl team shepherd --config ~/.config/agentctl/teams.json --max-rounds 5\n\nOne incident per restore epoch (kernel boot plus user-manager identity): a rerun in the same epoch reports the existing stamp and repeats no effect. Inside the incident the loop gathers team manifest facts each round, spawns and owns the restore child for its own team only while its lead is down, watches it (no acts, no give-up, no stamp until it exits), and accepts at most one own-team team act proposal per round from the one-shot's final JSON line; acts only enqueue, never kick a driver. Teams named by --config are judged read-only, as is its own team while its lead is live (team-restore step 0). Bounds: --max-rounds/--max-minutes per incident, --call-timeout-seconds per one-shot chain, early give-up after --no-progress-rounds identical manifests. The per-incident stamp and state live under <state root>/shepherd/<team-key>/<boot-id>-<epoch-tag>/ (stamp.json schema agentctl-team-shepherd-stamp/v1). The claim, state and stamp are proved bounded private files matching this boot and incident (#3043): a damaged or foreign one refuses by path, left alone, instead of repeating or inventing recovery, and a live claim from before the epoch key still blocks. Install the boot unit with install-units --shepherd; installing never enables it."
     )]
     Shepherd(TeamShepherd),
 }
@@ -949,7 +949,7 @@ enum RecoveryCommand {
     Install(RecoveryInstall),
     /// Run one real tiny structured round trip per enabled profile plus one whole-chain run, and record install-smoke.json
     Smoke(RecoverySmoke),
-    /// Print the current incident claim and terminal stamp; changes nothing
+    /// Print the proved incident claim, state, terminal stamp and alarm; a damaged one errors by path, and nothing changes
     Status(RecoveryStatus),
 }
 
@@ -6920,62 +6920,66 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     .ok_or_else(|| {
                         Failure::Usage("cannot determine the agentctl state directory".to_owned())
                     })?;
-                    let claim: Value = std::fs::read_to_string(dir.join("claim.json"))
-                        .ok()
-                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                        .unwrap_or(Value::Null);
-                    let stamp = claim["boot_id"].as_str().and_then(|boot| {
+                    // Every incident file through the shepherd's one
+                    // proved reader (#3043): a damaged, unreadable,
+                    // linked, piped or foreign claim, state, stamp or
+                    // alarm errors by path instead of a null claim, a
+                    // `no-stamp` headline and exit 0. Only an absent
+                    // file is absent.
+                    let claim = crate::team_shepherd::load_claim(&dir.join("claim.json"))?;
+                    let mut state = None;
+                    let mut stamp = None;
+                    let mut incident_dir = None;
+                    if let Some(claim) = &claim {
+                        let boot = claim["boot_id"].as_str().expect("a proved claim's boot");
+                        let incident = claim["incident"]
+                            .as_str()
+                            .expect("a proved claim's incident");
                         let epoch_key = claim["epoch_key"]
                             .as_str()
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("{boot}@nomgr"));
-                        crate::team_shepherd::shepherd_dir(
+                        incident_dir = crate::team_shepherd::shepherd_dir(
                             status.state_dir.as_deref(),
                             &args.registry,
                             &epoch_key,
-                        )
-                        .and_then(|boot_dir| {
-                            std::fs::read_to_string(boot_dir.join("stamp.json")).ok()
-                        })
-                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                    });
+                        );
+                        if let Some(boot_dir) = &incident_dir {
+                            state = crate::team_shepherd::load_state(boot_dir, boot, incident)?;
+                            stamp = crate::team_shepherd::load_stamp(boot_dir, boot, incident)?;
+                        }
+                    }
                     // The page writes its alarm into the shepherd
                     // incident dir of the claim's epoch (S1), not
                     // beside the claim: read it from there, falling
-                    // back to beside the claim for a start failure
-                    // paged before an incident dir existed.
-                    let incident_dir = claim["epoch_key"].as_str().and_then(|epoch_key| {
-                        crate::team_shepherd::shepherd_dir(
-                            status.state_dir.as_deref(),
-                            &args.registry,
-                            epoch_key,
-                        )
-                    });
-                    let read_alarm = |path: &Path| -> Option<Value> {
-                        std::fs::read_to_string(path)
-                            .ok()
-                            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    // back to beside the claim only when the incident
+                    // alarm is absent, for a start failure paged
+                    // before an incident dir existed. A damaged
+                    // incident alarm errors above the fallback, never
+                    // past it (#3043).
+                    let alarm = match &incident_dir {
+                        Some(boot_dir) => {
+                            match crate::team_shepherd::load_alarm(&boot_dir.join("alarm.json"))? {
+                                Some(alarm) => Some(alarm),
+                                None => crate::team_shepherd::load_alarm(&dir.join("alarm.json"))?,
+                            }
+                        }
+                        None => crate::team_shepherd::load_alarm(&dir.join("alarm.json"))?,
                     };
-                    let alarm: Value = incident_dir
-                        .as_ref()
-                        .and_then(|boot_dir| read_alarm(&boot_dir.join("alarm.json")))
-                        .or_else(|| read_alarm(&dir.join("alarm.json")))
-                        .unwrap_or(Value::Null);
-                    let owner_dead = !claim.is_null()
-                        && stamp.is_none()
-                        && claim["boot_id"].as_str().is_some_and(|_boot| {
+                    let owner_dead = stamp.is_none()
+                        && claim.as_ref().is_some_and(|claim| {
                             let current =
                                 <crate::restore::SystemHost as crate::restore::Host>::boot_id(
                                     &crate::restore::SystemHost,
                                 )
                                 .unwrap_or_default();
-                            !crate::team_shepherd::claim_owner_alive(&claim, &current)
+                            !crate::team_shepherd::claim_owner_alive(claim, &current)
                         });
                     let escalation = stamp
                         .as_ref()
                         .and_then(|stamp| stamp["escalation"].as_str().map(str::to_owned))
                         .unwrap_or_else(|| {
-                            if alarm.is_null() {
+                            if alarm.is_none() {
                                 "unknown".to_owned()
                             } else {
                                 "failed:alarm".to_owned()
@@ -6991,7 +6995,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     };
                     let headline = format!("recovery: verdict={verdict} page={escalation}");
                     let code = if owner_dead
-                        || !alarm.is_null()
+                        || alarm.is_some()
                         || escalation.starts_with("failed")
                         || escalation.contains("unconfigured")
                     {
@@ -7003,7 +7007,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     Ok((
                         json!({"schema": "agentctl-recovery-status/v1",
                                 "headline": headline, "alarm": alarm,
-                                "claim": claim, "stamp": stamp, "exit_code": code}),
+                                "claim": claim, "state": state, "stamp": stamp,
+                                "exit_code": code}),
                         code,
                     ))
                 }
