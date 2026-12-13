@@ -1,6 +1,6 @@
 //! Canonical, hash-addressed job manifests: the cache and verification
-//! identity of a hermetic run (#3008 job-farm-prototype; design in
-//! `ai_docs/plans/2026-12-13-farmd-hash-addressed-manifest.md`).
+//! identity of a run, hermetic or otherwise (#3008 job-farm-prototype;
+//! design in `ai_docs/plans/2026-12-13-farmd-hash-addressed-manifest.md`).
 //!
 //! Three records, three hashes. A worker's [`ProfileManifest`] (argv,
 //! image digest, environment, executor, platform, sandbox recipe) never
@@ -17,6 +17,10 @@
 //! and a cache key must not change when a serializer does. Records may be
 //! *stored* as JSON; they are validated, then re-encoded to be hashed.
 //!
+//! Run modes ([`RunMode`]) say what shared state a profile may touch —
+//! none, a kache store and target root, or a Buck RE gateway — and
+//! therefore what its result may be credited as.
+//!
 //! Nothing here is wired into scheduling yet. This module is the pure
 //! contract — encoding, validation, cache-hit and quorum decisions — so
 //! the wiring slices argue about leases and records, not identity.
@@ -32,10 +36,29 @@ pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 pub const RESULT_SCHEMA: &str = "farmd/result-manifest/v1";
 
 /// Network modes a manifest may name: the landed executor's
-/// [`NETWORKS`], not a second list to drift from it. Only `none` is
-/// ever cacheable: with a network the real inputs include whatever
-/// answered, undeclared.
-pub const MANIFEST_NETWORKS: [&str; 3] = NETWORKS;
+/// [`NETWORKS`] plus `re-gateway`, so the first three cannot drift
+/// from what a container can actually be given. Only hermetic `none`
+/// is ever farm-cacheable: with a network the real inputs include
+/// whatever answered, undeclared. `re-gateway` is deliberately not
+/// in `NETWORKS` and not general egress — it is the one
+/// worker-administered Buck remote-execution gateway of a `buck-re`
+/// profile, no other mode may name it, and no executor honours it
+/// yet, so no worker configuration can claim that mode today.
+pub const MANIFEST_NETWORKS: [&str; 4] = [NETWORKS[0], NETWORKS[1], NETWORKS[2], "re-gateway"];
+
+/// Run modes a profile may name (see [`RunMode`]).
+pub const RUN_MODES: [&str; 3] = ["hermetic", "cached-dev", "buck-re"];
+
+/// The three kache switches a `cached-dev` profile must pin to `0`, the
+/// settled shared-store rule (#2946 slot-build-cache-roots): no rustc or
+/// C path normalisation, and no build-script cache. Normalisation would
+/// let the store answer for a path the job did not run at, and a cached
+/// build script is undeclared code execution from a mutable store.
+pub const KACHE_OFF_VARS: [&str; 3] = [
+    "KACHE_RUSTC_PATH_NORMALIZE",
+    "KACHE_CC_PATH_NORMALIZE",
+    "KACHE_BUILD_SCRIPT_CACHE",
+];
 
 // ---------------------------------------------------------------------------
 // Canonical encoding: domain + NUL, then fields in the order each
@@ -113,6 +136,330 @@ pub struct EnvVar {
     pub value: String,
 }
 
+/// The shared kache compiler store of a `cached-dev` profile. Logical
+/// identity only: the host path is worker configuration and never travels
+/// or hashes (it differs per box and leaks layout), while `id` is the
+/// administrator's name for one store per filesystem. The store is the
+/// daemon's custody, never farmd's: its custody setup creates the store,
+/// farmd never starts, creates, prunes, or repairs it, and wiring must
+/// refuse the claim — not degrade — when the unit is inactive or the
+/// store is missing, because building plain over a target root built
+/// wrapped is exactly the silent stale answer cargo cannot detect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KacheStore {
+    /// Administrator-asserted store identity, one store per filesystem.
+    pub id: String,
+    /// In-container mount under `/cache/` (writable).
+    pub mount: String,
+    /// systemd user unit serving the store (`*.service`), whose custody
+    /// setup owns it; farmd only asks whether it is active.
+    pub daemon_unit: String,
+}
+
+/// The persistent cargo target root of a `cached-dev` profile. Worker
+/// wiring derives the host directory from worker slot, profile fingerprint, and the
+/// submitter *credential* — never a payload — so one submitter's target
+/// is never another's and no two live attempts share a root. It is the
+/// one cache farmd may bound and clear, because it made it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetCache {
+    /// In-container mount under `/cache/` (writable), disjoint from kache.
+    pub mount: String,
+    /// Ceiling, bytes, enforced by the worker between attempts.
+    pub max_bytes: u64,
+}
+
+/// The one network a `buck-re` job gets: a worker-administered gateway
+/// to named Buck remote-execution destinations. The container gets no
+/// default route, no DNS, and no credential — only the gateway (a socket
+/// or a veth to a farmd proxy); the gateway resolves, dials exactly
+/// these destinations, and authenticates them against the pinned CA.
+/// Anything a submitter could widen would be general egress with a
+/// nicer name, so destinations live only here, on the worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuckReGateway {
+    /// Administrator-asserted gateway identity.
+    pub id: String,
+    /// Exact `host:port` (or `[v6]:port`) RE destinations — action, CAS,
+    /// and materialisation where they differ. No scheme, path, userinfo,
+    /// or wildcard: a pattern is an egress policy, a list is a gateway.
+    pub destinations: Vec<String>,
+    /// SHA-256 of the CA the gateway verifies destinations against.
+    pub ca_sha256: String,
+}
+
+/// How a profile runs, and what its result may ever be credited as.
+///
+/// - `hermetic`: pinned image, no shared mutable state. Network stays a
+///   separate axis (`none|egress|host`), and only `none` earns farm
+///   cache or reproducible credit.
+/// - `cached-dev`: shared kache store plus a persistent target root,
+///   network `none`. Cache *contents* are undeclared mutable inputs a
+///   hash of the store's name cannot pin, so this is a developer
+///   iteration speed-up for trusted submitters only, never a
+///   reproducible result: no farm cache entry, no verification replica,
+///   no ledger credit, however many replicas agree (one poisoned or
+///   stale store can make them all agree).
+/// - `buck-re`: no local caches, network `re-gateway` only. Buck's RE
+///   keeps its own content-addressed cache; farmd does not cache the
+///   answer again, and credits it as remote execution, not as a farm
+///   reproduction, until RE action and platform digests are recorded.
+///
+/// Detailed payloads stay on the worker, inside the profile fingerprint;
+/// a job manifest repeats only the kind, as it repeats the network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunMode {
+    /// One of [`RUN_MODES`].
+    pub kind: String,
+    /// Shared kache store; `cached-dev` only, and required there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kache: Option<KacheStore>,
+    /// Persistent target root; `cached-dev` only, and required there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetCache>,
+    /// RE gateway; `buck-re` only, and required there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<BuckReGateway>,
+}
+
+impl RunMode {
+    /// The payload-free mode.
+    pub fn hermetic() -> Self {
+        Self {
+            kind: "hermetic".into(),
+            kache: None,
+            target: None,
+            gateway: None,
+        }
+    }
+}
+
+/// What a job's result may be credited as. Deliberately not a boolean:
+/// `buck-re` is real evidence of a different kind, and collapsing it
+/// either way overclaims a reproduction or discards the run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResultCredit {
+    /// Hermetic, network `none`: farm-cacheable, replica-verifiable.
+    Reproducible,
+    /// `cached-dev`: a fast developer answer, never reproducible credit.
+    DevOnly,
+    /// `buck-re`: RE computed or cache-answered it; farmd did neither.
+    RemoteExecution,
+    /// Hermetic image, undeclared network inputs.
+    UndeclaredNetwork,
+}
+
+fn check_mode_network(kind: &str, network: &str) -> Result<(), String> {
+    if !RUN_MODES.contains(&kind) {
+        return Err(format!("mode-unknown: {kind:?}, want one of {RUN_MODES:?}"));
+    }
+    let ok = match kind {
+        "cached-dev" => network == "none",
+        "buck-re" => network == "re-gateway",
+        _ => network != "re-gateway",
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "mode-network: {kind} may not run on network {network:?} \
+             (cached-dev is none, buck-re is re-gateway only, re-gateway is buck-re only)"
+        ))
+    }
+}
+
+fn exact_destination(s: &str) -> bool {
+    // host:port or [v6]:port, nothing else — no scheme, path, userinfo,
+    // wildcard, or trailing anything a proxy might interpret twice.
+    let (_host, port) = match s.strip_prefix('[') {
+        Some(rest) => match rest.split_once("]:") {
+            Some((h, p)) if h.parse::<std::net::Ipv6Addr>().is_ok() => (h, p),
+            _ => return false,
+        },
+        None => match s.rsplit_once(':') {
+            Some((h, p))
+                if !h.is_empty()
+                    && h.len() <= 253
+                    && h.split('.').all(|l| {
+                        !l.is_empty()
+                            && l.len() <= 63
+                            && !l.starts_with('-')
+                            && !l.ends_with('-')
+                            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    }) =>
+            {
+                (h, p)
+            }
+            _ => return false,
+        },
+    };
+    !port.starts_with('0') && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+impl RunMode {
+    /// Payload, mount, environment, and gateway rules, each refusal
+    /// named. The profile environment is checked, not trusted to agree:
+    /// a `cached-dev` profile whose env omits an off switch or points
+    /// kache elsewhere is a different cache than its fingerprint says.
+    /// Wiring must likewise drop every inherited `RUSTC_WRAPPER`/`KACHE_*`
+    /// before setting exactly this env, so inheritance cannot widen it.
+    fn validate(&self, network: &str, env: &[EnvVar]) -> Result<(), String> {
+        check_mode_network(&self.kind, network)?;
+        let get = |k: &str| env.iter().find(|e| e.key == k).map(|e| e.value.as_str());
+        let cache_mount = |m: &str| safe_mount(m) && m.starts_with("/cache/");
+        match self.kind.as_str() {
+            "cached-dev" => {
+                let (Some(k), Some(t), None) = (&self.kache, &self.target, &self.gateway) else {
+                    return Err(
+                        "mode-payload: cached-dev requires kache and target, no gateway".into(),
+                    );
+                };
+                if !safe_id(&k.id)
+                    || !(k.daemon_unit.len() <= 128
+                        && k.daemon_unit.strip_suffix(".service").is_some_and(|u| {
+                            !u.is_empty()
+                                && !u.starts_with('.')
+                                && u.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c))
+                        }))
+                {
+                    return Err(format!(
+                        "mode-kache-daemon: store {:?} unit {:?} (a *.service custody unit, never farmd-started)",
+                        k.id, k.daemon_unit
+                    ));
+                }
+                if !cache_mount(&k.mount)
+                    || !cache_mount(&t.mount)
+                    || k.mount == t.mount
+                    || t.mount.starts_with(&format!("{}/", k.mount))
+                    || k.mount.starts_with(&format!("{}/", t.mount))
+                {
+                    return Err(format!(
+                        "mode-cache-mount: kache {:?} target {:?} (disjoint, under /cache/)",
+                        k.mount, t.mount
+                    ));
+                }
+                if t.max_bytes == 0 || t.max_bytes > 1 << 55 {
+                    return Err(format!(
+                        "mode-target: max_bytes {} (a persistent root with no ceiling is a disk leak)",
+                        t.max_bytes
+                    ));
+                }
+                let want = [
+                    ("KACHE_CACHE_DIR", k.mount.clone()),
+                    ("KACHE_CONFIG", format!("{}/kache.toml", k.mount)),
+                    ("KACHE_RUNTIME_DIR", format!("{}/run", k.mount)),
+                    ("CARGO_TARGET_DIR", t.mount.clone()),
+                ];
+                let off_bad = KACHE_OFF_VARS.iter().find(|v| get(v) != Some("0"));
+                let stray = env.iter().find(|e| {
+                    e.key.starts_with("KACHE_")
+                        && !KACHE_OFF_VARS.contains(&e.key.as_str())
+                        && !want[..3].iter().any(|(w, _)| *w == e.key)
+                });
+                if let Some(v) = off_bad {
+                    return Err(format!(
+                        "mode-kache-env: {v} is {:?}, must be \"0\" (all of {KACHE_OFF_VARS:?})",
+                        get(v)
+                    ));
+                }
+                if let Some(e) = stray {
+                    return Err(format!(
+                        "mode-kache-env: {} is not in the settled set; an unmodelled kache switch is an undeclared input",
+                        e.key
+                    ));
+                }
+                if !get("RUSTC_WRAPPER").is_some_and(|w| w == "kache" || w.ends_with("/kache"))
+                    || want.iter().any(|(k, v)| get(k) != Some(v))
+                {
+                    return Err(format!(
+                        "mode-kache-env: RUSTC_WRAPPER {:?}, want kache with {want:?} (never kache's default store)",
+                        get("RUSTC_WRAPPER")
+                    ));
+                }
+                Ok(())
+            }
+            "buck-re" => {
+                let (None, None, Some(g)) = (&self.kache, &self.target, &self.gateway) else {
+                    return Err(
+                        "mode-payload: buck-re requires a gateway, no kache or target".into(),
+                    );
+                };
+                if !safe_id(&g.id)
+                    || g.destinations.is_empty()
+                    || g.destinations.len() > 8
+                    || !distinct(&g.destinations)
+                    || g.destinations.iter().any(|d| !exact_destination(d))
+                    || !sha256_id(&g.ca_sha256)
+                {
+                    return Err(format!(
+                        "mode-re-gateway: {:?} destinations {:?} (1..=8 exact host:port, no wildcard or scheme, CA pinned)",
+                        g.id, g.destinations
+                    ));
+                }
+                check_no_ambient_cache(&self.kind, env)
+            }
+            _ => {
+                if self.kache.is_some() || self.target.is_some() || self.gateway.is_some() {
+                    return Err("mode-payload: hermetic takes no kache, target, or gateway".into());
+                }
+                check_no_ambient_cache(&self.kind, env)
+            }
+        }
+    }
+
+    fn encode(&self, e: &mut Enc) {
+        e.str(&self.kind);
+        match &self.kache {
+            None => {
+                e.bool(false);
+            }
+            Some(k) => {
+                e.bool(true).str(&k.id).str(&k.mount).str(&k.daemon_unit);
+            }
+        }
+        match &self.target {
+            None => {
+                e.bool(false);
+            }
+            Some(t) => {
+                e.bool(true).str(&t.mount).u64(t.max_bytes);
+            }
+        }
+        match &self.gateway {
+            None => {
+                e.bool(false);
+            }
+            Some(g) => {
+                let mut d: Vec<&String> = g.destinations.iter().collect();
+                d.sort();
+                e.bool(true).str(&g.id).count(d.len());
+                for x in d {
+                    e.str(x);
+                }
+                e.hash(&g.ca_sha256);
+            }
+        }
+    }
+}
+
+fn check_no_ambient_cache(kind: &str, env: &[EnvVar]) -> Result<(), String> {
+    match env
+        .iter()
+        .find(|e| e.key == "RUSTC_WRAPPER" || e.key.starts_with("KACHE_"))
+    {
+        Some(e) => Err(format!(
+            "mode-ambient-cache: {kind} profile sets {}; a compiler cache is cached-dev, said out loud",
+            e.key
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Everything about a worker profile that can change what a job computes.
 /// Built and kept on the worker; [`Self::fingerprint`] is what travels.
 ///
@@ -145,10 +492,12 @@ pub struct ProfileManifest {
     /// The explicit environment farmd sets, on top of the image's own
     /// (which the digest already covers).
     pub env: Vec<EnvVar>,
-    /// `none`, `egress`, or `host`.
+    /// One of [`MANIFEST_NETWORKS`], as the mode allows.
     pub network: String,
     /// Container pids limit: a job can observe it by hitting it.
     pub pids: u64,
+    /// Hermetic, cached-dev, or buck-re, with the worker-only payload.
+    pub mode: RunMode,
 }
 
 impl ProfileManifest {
@@ -209,7 +558,21 @@ impl ProfileManifest {
                 self.executor
             ));
         }
-        Ok(())
+        // Thread caps are the landed executor's, derived per job
+        // from keyed millicores (`cpuset::thread_env`, set over the
+        // image); a profile pinning one would fingerprint an
+        // environment the job does not run with.
+        if let Some(e) = self
+            .env
+            .iter()
+            .find(|e| cpuset::thread_env(1000).iter().any(|(k, _)| *k == e.key))
+        {
+            return Err(format!(
+                "profile-thread-cap-env: {} is set per job from cpu_millicores, never by a profile",
+                e.key
+            ));
+        }
+        self.mode.validate(&self.network, &self.env)
     }
 
     /// SHA-256 of the canonical encoding: the only part of a profile an
@@ -232,6 +595,7 @@ impl ProfileManifest {
             e.str(&v.key).str(&v.value);
         }
         e.str(&self.network).u64(self.pids);
+        self.mode.encode(&mut e);
         Ok(sha256_hex(&e.0))
     }
 }
@@ -308,6 +672,11 @@ pub struct JobManifest {
     /// refuse a cache hit without seeing the profile. The worker checks
     /// the two agree before running; a disagreement is a bug, not a mode.
     pub network: String,
+    /// Run-mode kind, repeated from the profile for the same reason:
+    /// the coordinator refuses cache and credit without seeing store or
+    /// gateway payloads. The worker checks kind and network agree with
+    /// its profile before running; a disagreement is a bug, not a mode.
+    pub mode: String,
     /// Requirement labels. Keyed conservatively: a label may select
     /// hardware (a CPU feature) the platform string does not name.
     pub requirements: Vec<String>,
@@ -336,9 +705,14 @@ impl JobManifest {
     /// Semantic validation, including disjoint mounts and exact
     /// per-kind input fields.
     pub fn validate(&self) -> Result<(), String> {
+        check_mode_network(&self.mode, &self.network)?;
         let r = &self.resources;
         let input_ok = |i: &InputRef| {
             safe_mount(&i.mount)
+                // /cache is the run mode's, in every mode: an input there
+                // would shadow a store or inherit a stale one.
+                && i.mount != "/cache"
+                && !i.mount.starts_with("/cache/")
                 && sha256_id(&i.sha256)
                 && i.bytes <= 1 << 55
                 && match i.kind.as_str() {
@@ -393,11 +767,26 @@ impl JobManifest {
         Ok(())
     }
 
-    /// Whether a result for this manifest may ever be cached or served.
-    /// Network-off only; everything else about a hit (verification,
-    /// expiry, who asks) is [`cache_hit`]'s.
+    /// Whether a result for this manifest may ever be cached or served
+    /// by the farm. Hermetic network-off only — cached-dev contents are
+    /// undeclared and buck-re already has RE's cache; everything else
+    /// about a hit (verification, expiry, who asks) is [`cache_hit`]'s.
     pub fn cacheable(&self) -> bool {
-        self.network == "none"
+        self.mode == "hermetic" && self.network == "none"
+    }
+
+    /// What this job's result may be credited as, validating first so an
+    /// unmodelled combination has no credit to be trusted by accident.
+    /// Ledger, cache, and replica wiring all ask here, never the class:
+    /// a `ci`-class cached-dev job is still [`ResultCredit::DevOnly`].
+    pub fn credit(&self) -> Result<ResultCredit, String> {
+        self.validate()?;
+        Ok(match self.mode.as_str() {
+            "cached-dev" => ResultCredit::DevOnly,
+            "buck-re" => ResultCredit::RemoteExecution,
+            _ if self.network == "none" => ResultCredit::Reproducible,
+            _ => ResultCredit::UndeclaredNetwork,
+        })
     }
 
     /// The action key: SHA-256 of the canonical encoding.
@@ -412,6 +801,7 @@ impl JobManifest {
         let mut e = Enc::domain(JOB_MANIFEST_SCHEMA);
         e.hash(&self.profile_fingerprint)
             .str(&self.network)
+            .str(&self.mode)
             .count(req.len());
         for l in req {
             e.str(l);
@@ -677,12 +1067,25 @@ pub enum Quorum {
     },
 }
 
-/// Decide quorum. Workers are trusted, so this is a determinism check,
+/// Decide quorum for a reproducible job; any other credit refuses by
+/// name before a vote is counted, so agreement can never launder a
+/// cached-dev store or an RE answer into farm verification. Workers are
+/// trusted, so this is a determinism check,
 /// not a Byzantine vote: any completed dissent blocks caching however
 /// large the majority, because a majority of a nondeterministic job is
 /// still a coin that came up heads twice. Untrusted capacity needs
 /// signed results and a real majority rule, and must not reuse this.
-pub fn assess_quorum(policy: &VerificationPolicy, seen: &[Observation]) -> Result<Quorum, String> {
+pub fn assess_quorum(
+    job: &JobManifest,
+    policy: &VerificationPolicy,
+    seen: &[Observation],
+) -> Result<Quorum, String> {
+    if job.credit()? != ResultCredit::Reproducible {
+        return Err(format!(
+            "quorum-not-reproducible: mode {:?} network {:?} earns no verification replicas",
+            job.mode, job.network
+        ));
+    }
     policy.validate()?;
     if seen.len() as u64 > policy.replicas
         || !distinct(&seen.iter().map(|o| &o.by.worker).collect::<Vec<_>>())
@@ -767,10 +1170,17 @@ pub fn cache_hit(
     policy.validate()?;
     let action = job.hash()?;
     if !job.cacheable() {
-        return Err(format!(
-            "cache-network-not-none: network {:?} inputs are undeclared, never cached",
-            job.network
-        ));
+        return Err(match job.mode.as_str() {
+            "cached-dev" => {
+                "cache-cached-dev: cache contents are undeclared; dev-only, never farm-cached"
+                    .into()
+            }
+            "buck-re" => "cache-buck-re: RE keeps its own cache; farmd never re-caches it".into(),
+            _ => format!(
+                "cache-network-not-none: network {:?} inputs are undeclared, never cached",
+                job.network
+            ),
+        });
     }
     if entry.action_sha256 != action {
         return Err(format!(

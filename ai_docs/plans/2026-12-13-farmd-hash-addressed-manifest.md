@@ -49,7 +49,8 @@ worker: sandbox recipe version, executor (`podman|docker`), resolved
 platform, image digest (64 hex; no name, no tag, and for a multi-arch
 index the resolved per-platform manifest — an index digest does not say
 which image ran), argv with container placeholders expanded, the explicit
-environment farmd sets, network mode, pids limit. Only its SHA-256
+environment farmd sets, network mode, pids limit, and run mode with its
+worker-only payload (below). Only its SHA-256
 **fingerprint** is advertised. That preserves "never its argv" while
 making profile identity comparable: the coordinator can tell two `build`
 profiles apart without learning either. Host profiles have no manifest at
@@ -58,9 +59,10 @@ and never run a verification replica. `{job_id}` in argv refuses a
 manifest: a per-job value declares a per-job result.
 
 **Job manifest** (`farmd/job-manifest/v1`), coordinator-side, whose hash
-is the action key: profile fingerprint, network mode repeated (so a hit
-can be refused without seeing the profile; the worker checks agreement
-before running), requirement labels, inputs, resources, timeout,
+is the action key: profile fingerprint, network mode and run-mode kind
+repeated (so a hit or credit can be refused without seeing the profile;
+the worker checks agreement before running), requirement labels, inputs,
+resources, timeout,
 declared outputs. Inputs are content hashes at disjoint mounts:
 `git-bundle` keys bundle bytes *and* commit and tree, because `.git` is
 observable — two bundles of one tree meet only after materialisation
@@ -108,14 +110,117 @@ is not `["a","bc"]`), which the tests pin, along with golden vectors
 produced by an independent Python implementation of this paragraph, so
 the format is pinned by two encoders rather than ratified by one.
 
-Changing any of this is a v2 schema with a new domain, never an edit to
-v1: old entries then miss cleanly instead of colliding.
+Changing any of this after it lands is a v2 schema with a new domain,
+never an edit to v1: old entries then miss cleanly instead of colliding.
+Run modes were folded into v1 before that, while nothing was stored or
+wired, and the golden vectors were re-derived by the independent encoder
+(verified first against the pre-mode vectors) rather than copied from
+the Rust output. A mode encodes as its kind, then each payload as an
+option in declaration order — kache id, mount, daemon unit; target mount
+and ceiling; gateway id, destinations sorted, CA digest raw.
+
+## Run modes: hermetic, cached-dev, buck-re
+
+Owner-decided modes, typed in `manifest.rs` (`RunMode`, `KacheStore`,
+`TargetCache`, `BuckReGateway`, `ResultCredit`) and, like the rest of
+this contract, not yet wired into a worker configuration. What has
+landed under it is exact: the executor's `none|egress|host` (egress
+pinned podman/pasta only, refused for docker in the manifest too),
+millicore quota with per-job thread-cap environment (a profile may not
+pin those keys), and the opt-in cpuset. What has not: cache mounts or
+profile environment, a `re-gateway` network (`NETWORKS` has no such
+value), and any governed container — the governor is host-only, so no
+mode is governor-wired. No worker configuration may claim a
+non-hermetic mode until its wiring slice implements it. The
+detailed payload stays on the worker inside the profile fingerprint; the
+job manifest repeats only the kind. A submitter still names only a
+profile — never a store, a target, a destination, or a mode of its own.
+
+| Mode | Network | Shared state | Credit |
+|---|---|---|---|
+| `hermetic` | `none/egress/host` | none | reproducible only on `none` |
+| `cached-dev` | `none` | kache store + target root | dev-only, always |
+| `buck-re` | `re-gateway` | RE's own cache | remote execution |
+
+**Cached-dev is speed, never proof.** Cache contents are undeclared
+mutable inputs — hashing a store's name pins nothing in it — so a
+cached-dev result gets no farm cache entry, no verification replicas,
+and no ledger or reproducible credit, in any class and however many
+replicas agree: replicas reading one stale or poisoned store are one
+answer repeated. `cache_hit` and `assess_quorum` refuse by name
+(`cache-cached-dev`, `quorum-not-reproducible`) rather than trusting
+callers to check, and ledger wiring asks `credit()`, never the class.
+A green cached-dev run says "worth running hermetically", nothing more.
+Trusted submitters only, never untrusted capacity: a writable shared
+compiler store is a poisoning channel, and upload quarantine does not
+see what a job wrote into it.
+
+Its kache rules are the settled shared-store rules of #2946
+slot-build-cache-roots, checked against the profile environment rather
+than trusted to agree: `RUSTC_WRAPPER` is kache (in the digest-pinned
+image, so the wrapper is pinned too), `KACHE_RUSTC_PATH_NORMALIZE=0`,
+`KACHE_CC_PATH_NORMALIZE=0`, and `KACHE_BUILD_SCRIPT_CACHE=0` — no path
+normalisation answering for a path the job did not run at, no cached
+build script executing out of a mutable store — `KACHE_CACHE_DIR`,
+`KACHE_CONFIG`, and `KACHE_RUNTIME_DIR` derived from the mount, never
+kache's default store, and no unmodelled `KACHE_*` switch. A hermetic
+or buck-re profile setting a wrapper or `KACHE_*` refuses too
+(`mode-ambient-cache`): a compiler cache is said out loud. Wiring drops
+every inherited `RUSTC_WRAPPER`/`KACHE_*` before setting exactly the
+manifest environment. The store is the daemon's custody, never farmd's:
+one logical store per filesystem (the host path is worker configuration,
+subject to #2946's ancestor refusals, and never travels or hashes), its
+custody unit created and owned outside farmd, farmd never starting,
+creating, pruning, or repairing it. Where wrkslots may fall back
+uncached, the farm may not: an inactive unit or a missing store refuses
+the claim, because building plain over a target root built wrapped is
+the silent stale answer cargo cannot detect. Whether the daemon's
+runtime socket works across the container mount under the runtime's uid
+mapping is a wiring-spike proof, not an assumption here.
+
+The target root is the opposite custody: farmd made it, so farmd bounds
+and clears it. The host directory is derived at wiring from worker slot,
+profile fingerprint, and the submitter credential — never a payload —
+so no two live attempts share a root, one submitter's target is never
+another's, and a wrapper or environment change is a new fingerprint and
+a fresh root instead of a marker argument. `max_bytes` is required and
+enforced between attempts (a persistent root with no ceiling is a disk
+leak; whether enforcement is a hard quota or a between-attempts trim is
+wiring — the landed hard quota is the governed host's ext4 image and
+containers have no enforced disk quota, so it cannot simply be reused —
+and admission must count resident roots). Kache and target mounts
+are disjoint under `/cache/`, and `/cache` is refused to job inputs in
+every mode, so an input can neither shadow a store nor inherit one.
+
+**Buck-re gets a gateway, not a network.** `re-gateway` is a fourth
+network value only this mode may name, and it is not egress with a nicer
+name: the container gets no default route, no DNS, and no credential,
+only a worker-administered gateway (a socket, or a veth to a farmd
+proxy) that resolves names itself, dials exactly the profile's 1..=8
+exact `host:port` destinations — action, CAS, and materialisation where
+they differ; no scheme, path, userinfo, or wildcard, because a pattern
+is an egress policy and a list is a gateway — and authenticates them
+against the pinned CA digest. There is no CONNECT, no other SNI, and
+nothing a submitter can widen, since destinations exist only on the
+worker. No local kache or target beside it, and buck-out stays in the
+attempt work directory: RE's content-addressed cache is the cache, and
+farmd never caches the answer again (`cache-buck-re`). Credit is
+`RemoteExecution`, deliberately neither reproducible nor worthless —
+farmd cannot yet see RE action or platform digests, and recording those
+is what could promote it, in a new decision. Two wiring proofs gate
+this mode, and it does not ship on the type alone: that Buck's RE client
+works through a re-originating gateway at all, and that credentials can
+stay outside the container (gateway-held, or a scoped per-job capability
+if the protocol forces end-to-end auth — never the worker's standing
+credential in a job, and trusted submitters until that is scoped, since
+RE access is itself a capability a job can spend).
 
 ## Cache: network-off, per-submitter, proof topped up
 
-Only `network: none` may be cached or served. With egress or host
-networking the real inputs include whatever answered, undeclared, and no
-hash of the declared part fixes that. Cacheability is also opt-in per
+Only hermetic `network: none` may be cached or served. With egress or
+host networking the real inputs include whatever answered, undeclared,
+and no hash of the declared part fixes that; cached-dev is `none` and
+still undeclared, for the reasons above. Cacheability is also opt-in per
 profile (a `deterministic` administrator assertion, wiring slice): the
 manifest proves the inputs are pinned, not that the program ignores the
 clock, and only the profile's owner can assert the second.
@@ -235,6 +340,15 @@ per-submitter indexing keeps that to the submitter's own history.
 5. CAS inputs and large outputs on the chunked store, content-keyed;
    canonical stripped checkout if same-tree dedup is worth its own
    sandbox version.
+6. Cached-dev wiring: daemon-activity and store-presence claim refusal,
+   cache mounts and environment, fingerprint-keyed target roots with
+   ceilings and clearing, dev-only labelling in the job record and
+   `queue --explain`. Acceptance: a second run is fast and still earns
+   no entry or credit; an inactive daemon refuses instead of degrading.
+7. Buck-re gateway spike, then wiring only on its proofs: RE through a
+   re-originating gateway, credentials outside the container, and a
+   job that can reach the named destinations and nothing else (no DNS,
+   no default route, a refused second destination) shown by trying.
 
 ## Decisions needing the owner
 

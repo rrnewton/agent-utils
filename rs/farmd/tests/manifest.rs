@@ -27,6 +27,7 @@ fn profile() -> ProfileManifest {
         ],
         network: "none".into(),
         pids: 512,
+        mode: RunMode::hermetic(),
     }
 }
 
@@ -35,6 +36,7 @@ fn job() -> JobManifest {
         schema: JOB_MANIFEST_SCHEMA.into(),
         profile_fingerprint: profile().fingerprint().unwrap(),
         network: "none".into(),
+        mode: "hermetic".into(),
         requirements: vec!["arch:amd64".into()],
         inputs: vec![
             InputRef {
@@ -111,11 +113,11 @@ fn result() -> ResultManifest {
 fn golden_vectors_match_independent_encoder() {
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "8b2679b8df742d98cfe5cded420c7e1d876a9a59f843c0b3cb56aa03b2ae214d"
+        "a0f7ec2db59e8464ddb7c2718224502c27ab49633580afc73a8227bc5ef0d157"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "9acc832b3bbb4a0736a4502c275d9dc2c7614c15b788f08789f016d0043540ff"
+        "d929ceef8aa036b0ae806e6e729ab1be71155585c19358e91b0acaf74ebb3dbc"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -215,6 +217,13 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
             p.executor = "docker".into();
             p.network = "egress".into();
         },
+        // Per-job thread caps derive from keyed millicores.
+        |p| {
+            p.env.push(EnvVar {
+                key: "OMP_NUM_THREADS".into(),
+                value: "64".into(),
+            })
+        },
     ] {
         let mut p = profile();
         f(&mut p);
@@ -270,7 +279,7 @@ fn obs(worker: &str, host: &str, vote: Option<&str>) -> Observation {
 fn quorum_allows_non_votes_never_dissent() {
     let p = policy(3, 2);
     assert_eq!(
-        assess_quorum(&p, &[obs("w1", "h1", Some("aa"))]).unwrap(),
+        assess_quorum(&job(), &p, &[obs("w1", "h1", Some("aa"))]).unwrap(),
         Quorum::Pending { agreeing: 1 }
     );
     // A timeout spends budget without voting; two agreeing still verify.
@@ -279,7 +288,7 @@ fn quorum_allows_non_votes_never_dissent() {
         obs("w2", "h2", None),
         obs("w3", "h3", Some("aa")),
     ];
-    assert!(matches!(assess_quorum(&p, &seen).unwrap(),
+    assert!(matches!(assess_quorum(&job(), &p, &seen).unwrap(),
                      Quorum::Verified { evidence, .. } if evidence.len() == 2));
     // A 2-1 majority of a nondeterministic job is a conflict, not a win.
     let seen = [
@@ -287,7 +296,7 @@ fn quorum_allows_non_votes_never_dissent() {
         obs("w2", "h2", Some("aa")),
         obs("w3", "h3", Some("bb")),
     ];
-    assert!(matches!(assess_quorum(&p, &seen).unwrap(),
+    assert!(matches!(assess_quorum(&job(), &p, &seen).unwrap(),
                      Quorum::Conflict { digests } if digests.len() == 2));
     let seen = [
         obs("w1", "h1", Some("aa")),
@@ -295,16 +304,18 @@ fn quorum_allows_non_votes_never_dissent() {
         obs("w3", "h3", None),
     ];
     assert_eq!(
-        assess_quorum(&p, &seen).unwrap(),
+        assess_quorum(&job(), &p, &seen).unwrap(),
         Quorum::Exhausted { agreeing: 1 }
     );
     // One worker cannot be two replicas, and budget is a bound.
     assert!(assess_quorum(
+        &job(),
         &p,
         &[obs("w1", "h1", Some("aa")), obs("w1", "h1", Some("aa"))]
     )
     .is_err());
     assert!(assess_quorum(
+        &job(),
         &policy(1, 1),
         &[obs("w1", "h1", Some("aa")), obs("w2", "h2", Some("aa"))]
     )
@@ -314,7 +325,7 @@ fn quorum_allows_non_votes_never_dissent() {
     p.distinct_hosts = true;
     let seen = [obs("w1", "h1", Some("aa")), obs("w2", "h1", Some("aa"))];
     assert_eq!(
-        assess_quorum(&p, &seen).unwrap(),
+        assess_quorum(&job(), &p, &seen).unwrap(),
         Quorum::Pending { agreeing: 1 }
     );
     assert!(policy(2, 3).validate().is_err());
@@ -388,4 +399,237 @@ fn cache_hit_is_network_off_verified_and_owned() {
     let mut p = policy(2, 2);
     p.serve_failures = true;
     assert!(cache_hit(&job(), "alice", &p, &f, 0).is_ok());
+}
+
+fn cached_profile() -> ProfileManifest {
+    let mut p = profile();
+    for (key, value) in [
+        ("RUSTC_WRAPPER", "/usr/bin/kache"),
+        ("KACHE_RUSTC_PATH_NORMALIZE", "0"),
+        ("KACHE_CC_PATH_NORMALIZE", "0"),
+        ("KACHE_BUILD_SCRIPT_CACHE", "0"),
+        ("KACHE_CACHE_DIR", "/cache/kache"),
+        ("KACHE_CONFIG", "/cache/kache/kache.toml"),
+        ("KACHE_RUNTIME_DIR", "/cache/kache/run"),
+        ("CARGO_TARGET_DIR", "/cache/target"),
+    ] {
+        p.env.push(EnvVar {
+            key: key.into(),
+            value: value.into(),
+        });
+    }
+    p.mode = RunMode {
+        kind: "cached-dev".into(),
+        kache: Some(KacheStore {
+            id: "shared-a".into(),
+            mount: "/cache/kache".into(),
+            daemon_unit: "kache-engine.service".into(),
+        }),
+        target: Some(TargetCache {
+            mount: "/cache/target".into(),
+            max_bytes: 50 << 30,
+        }),
+        gateway: None,
+    };
+    p
+}
+
+fn buck_profile() -> ProfileManifest {
+    let mut p = profile();
+    p.network = "re-gateway".into();
+    p.mode = RunMode {
+        kind: "buck-re".into(),
+        kache: None,
+        target: None,
+        gateway: Some(BuckReGateway {
+            id: "re-a".into(),
+            destinations: vec!["cas.example:443".into(), "[2001:db8::1]:8443".into()],
+            ca_sha256: "ab".repeat(32),
+        }),
+    };
+    p
+}
+
+fn mode_job(p: &ProfileManifest) -> JobManifest {
+    let mut j = job();
+    j.profile_fingerprint = p.fingerprint().unwrap();
+    j.network = p.network.clone();
+    j.mode = p.mode.kind.clone();
+    j
+}
+
+#[test]
+fn cached_dev_is_dev_only_however_many_replicas_agree() {
+    let j = mode_job(&cached_profile());
+    assert_ne!(j.hash().unwrap(), job().hash().unwrap(), "mode is keyed");
+    assert_eq!(j.credit().unwrap(), ResultCredit::DevOnly);
+    assert!(
+        !j.cacheable(),
+        "network none does not rescue a mutable store"
+    );
+    let mut e = entry(vec![ev("w1", "h1"), ev("w2", "h2")]);
+    e.action_sha256 = j.hash().unwrap();
+    assert!(cache_hit(&j, "alice", &policy(2, 2), &e, 0)
+        .unwrap_err()
+        .starts_with("cache-cached-dev"));
+    // Agreement through one shared store is one answer, not verification.
+    let seen = [obs("w1", "h1", Some("aa")), obs("w2", "h2", Some("aa"))];
+    assert!(assess_quorum(&j, &policy(2, 2), &seen)
+        .unwrap_err()
+        .starts_with("quorum-not-reproducible"));
+    assert_eq!(job().credit().unwrap(), ResultCredit::Reproducible);
+    let mut j = job();
+    j.network = "egress".into();
+    assert_eq!(j.credit().unwrap(), ResultCredit::UndeclaredNetwork);
+    assert!(assess_quorum(&j, &policy(1, 1), &seen[..1])
+        .unwrap_err()
+        .starts_with("quorum-not-reproducible"));
+}
+
+#[test]
+fn kache_store_rules_refuse_by_name() {
+    let base = cached_profile().fingerprint().unwrap();
+    let err = |p: &ProfileManifest| p.fingerprint().unwrap_err();
+    // Every settled off switch, set wrong and omitted.
+    for var in KACHE_OFF_VARS {
+        let mut p = cached_profile();
+        p.env.iter_mut().find(|e| e.key == var).unwrap().value = "1".into();
+        assert!(err(&p).starts_with("mode-kache-env"), "{var}=1");
+        let mut p = cached_profile();
+        p.env.retain(|e| e.key != var);
+        assert!(err(&p).starts_with("mode-kache-env"), "{var} omitted");
+    }
+    for (key, value) in [
+        ("KACHE_SURPRISE", "1"),
+        ("KACHE_CACHE_DIR", "/root/.cache/kache"), // the default store
+        ("KACHE_CONFIG", "/cache/other.toml"),
+        ("CARGO_TARGET_DIR", "/work/target"),
+        ("RUSTC_WRAPPER", "sccache"),
+    ] {
+        let mut p = cached_profile();
+        match p.env.iter_mut().find(|e| e.key == key) {
+            Some(e) => e.value = value.into(),
+            None => p.env.push(EnvVar {
+                key: key.into(),
+                value: value.into(),
+            }),
+        }
+        assert!(err(&p).starts_with("mode-kache-env"), "{key}={value}");
+    }
+    let mut p = cached_profile();
+    p.mode.kache.as_mut().unwrap().daemon_unit = "kache-engine".into();
+    assert!(err(&p).starts_with("mode-kache-daemon"));
+    for mount in ["/kache", "/cache/target", "/cache/target/kache"] {
+        let mut p = cached_profile();
+        p.mode.kache.as_mut().unwrap().mount = mount.into();
+        assert!(err(&p).starts_with("mode-cache-mount"), "{mount}");
+    }
+    let mut p = cached_profile();
+    p.mode.target.as_mut().unwrap().max_bytes = 0;
+    assert!(err(&p).starts_with("mode-target"));
+    let mut p = cached_profile();
+    p.mode.target = None;
+    assert!(err(&p).starts_with("mode-payload"));
+    let mut p = cached_profile();
+    p.network = "egress".into();
+    assert!(err(&p).starts_with("mode-network"));
+    // A compiler cache smuggled into hermetic env is cached-dev unsaid.
+    let mut p = profile();
+    p.env.push(EnvVar {
+        key: "RUSTC_WRAPPER".into(),
+        value: "kache".into(),
+    });
+    assert!(err(&p).starts_with("mode-ambient-cache"));
+    // Store, custody unit, and ceiling are identity.
+    for f in [
+        (|p: &mut ProfileManifest| p.mode.kache.as_mut().unwrap().id = "shared-b".into())
+            as fn(&mut ProfileManifest),
+        |p| p.mode.kache.as_mut().unwrap().daemon_unit = "other.service".into(),
+        |p| p.mode.target.as_mut().unwrap().max_bytes += 1,
+    ] {
+        let mut p = cached_profile();
+        f(&mut p);
+        assert_ne!(p.fingerprint().unwrap(), base);
+    }
+}
+
+#[test]
+fn buck_re_gets_the_gateway_and_no_general_egress() {
+    let j = mode_job(&buck_profile());
+    assert_eq!(j.credit().unwrap(), ResultCredit::RemoteExecution);
+    assert!(!j.cacheable());
+    let mut e = entry(vec![ev("w1", "h1")]);
+    e.action_sha256 = j.hash().unwrap();
+    assert!(cache_hit(&j, "alice", &policy(1, 1), &e, 0)
+        .unwrap_err()
+        .starts_with("cache-buck-re"));
+    assert!(
+        assess_quorum(&j, &policy(1, 1), &[obs("w1", "h1", Some("aa"))])
+            .unwrap_err()
+            .starts_with("quorum-not-reproducible")
+    );
+    let err = |p: &ProfileManifest| p.fingerprint().unwrap_err();
+    for network in ["none", "egress", "host"] {
+        let mut p = buck_profile();
+        p.network = network.into();
+        assert!(err(&p).starts_with("mode-network"), "{network}");
+        let mut j = mode_job(&buck_profile());
+        j.network = network.into();
+        assert!(j.hash().unwrap_err().starts_with("mode-network"));
+    }
+    let mut p = profile();
+    p.network = "re-gateway".into();
+    assert!(
+        err(&p).starts_with("mode-network"),
+        "gateway is buck-re only"
+    );
+    for dest in [
+        "*.example:443",
+        "https://cas.example:443",
+        "user@cas.example:443",
+        "cas.example:443/cas",
+        "cas.example:0",
+        "cas.example:65536",
+        "cas.example:0443",
+        "cas.example",
+        "[not-v6]:443",
+    ] {
+        let mut p = buck_profile();
+        p.mode.gateway.as_mut().unwrap().destinations = vec![dest.into()];
+        assert!(err(&p).starts_with("mode-re-gateway"), "{dest}");
+    }
+    let mut p = buck_profile();
+    p.mode.gateway.as_mut().unwrap().destinations.clear();
+    assert!(err(&p).starts_with("mode-re-gateway"));
+    let mut p = buck_profile();
+    let d = p.mode.gateway.as_ref().unwrap().destinations[0].clone();
+    p.mode.gateway.as_mut().unwrap().destinations.push(d);
+    assert!(err(&p).starts_with("mode-re-gateway"), "duplicate");
+    let mut p = buck_profile();
+    p.mode.gateway.as_mut().unwrap().ca_sha256 = "pinned".into();
+    assert!(err(&p).starts_with("mode-re-gateway"));
+    let mut p = buck_profile();
+    p.mode.target = cached_profile().mode.target;
+    assert!(
+        err(&p).starts_with("mode-payload"),
+        "no local cache beside RE"
+    );
+    // Destination order is a set; the destinations themselves are identity.
+    let mut p = buck_profile();
+    p.mode.gateway.as_mut().unwrap().destinations.reverse();
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        buck_profile().fingerprint().unwrap()
+    );
+    p.mode.gateway.as_mut().unwrap().destinations[0] = "other.example:443".into();
+    assert_ne!(
+        p.fingerprint().unwrap(),
+        buck_profile().fingerprint().unwrap()
+    );
+    let mut j = job();
+    j.inputs[0].mount = "/cache/target".into();
+    assert!(j.hash().is_err(), "/cache is the mode's, never an input");
+    let mut j = job();
+    j.mode = "fast".into();
+    assert!(j.hash().unwrap_err().starts_with("mode-unknown"));
 }
