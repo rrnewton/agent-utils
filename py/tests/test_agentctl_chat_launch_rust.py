@@ -112,6 +112,46 @@ def _die_with_parent(parent_pid: int) -> None:
         os.kill(os.getpid(), signal.SIGKILL)
 
 
+def _bridge_pids(proc: Path, state: Path) -> list[int]:
+    # The exec'd bridge only. Its gate names the launch gate, and the
+    # plugin supervisors are clones of `chat run` (#1061
+    # chat-launch-outer-kill-leak), so they carry its exact command
+    # line while masking SIGTERM: a matched PID whose parent also
+    # matches is a supervisor, never the bridge. Dropping clones by
+    # parentage, not by PID order, is what survives a PID wrap between
+    # the spawns, which puts a supervisor first in /proc order and
+    # item zero in every caller (#3016 chat-bridge-pid-wrap).
+    needle = f" chat run --bridge-state {state} ".encode()
+
+    def matches(pid: int) -> bool:
+        try:
+            # Compare as bytes: any host process may carry non-UTF-8 argv.
+            cmdline = (proc / str(pid) / "cmdline").read_bytes().replace(b"\0", b" ")
+        except OSError:
+            return False
+        return needle in cmdline and b"--chat-launch-gate" not in cmdline
+
+    def parent(pid: int) -> int | None:
+        try:
+            return int((proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return None
+
+    parents: dict[int, int | None] = {}
+    for entry in proc.iterdir():
+        if entry.name.isdigit() and matches(int(entry.name)):
+            parents[int(entry.name)] = parent(int(entry.name))
+    # The scan is not atomic: a supervisor spawned after it passed the
+    # bridge's PID can be its only match. Checking each parent directly
+    # recovers that bridge, so the clone is still dropped.
+    for pid in list(parents):
+        owner = parents[pid]
+        while owner is not None and owner not in parents and matches(owner):
+            parents[owner] = parent(owner)
+            owner = parents[owner]
+    return [pid for pid, owner in parents.items() if owner not in parents]
+
+
 class Fixture:
     def __init__(self, tmp_path: Path) -> None:
         self.agentctl, self.plugin_binary = _binaries()
@@ -257,21 +297,7 @@ class Fixture:
         return found
 
     def bridge_processes(self) -> list[int]:
-        # The exec'd bridge only: its gate names the launch gate, and
-        # bridge helpers do not carry the `chat run` token sequence.
-        found: list[int] = []
-        needle = f" chat run --bridge-state {self.state} "
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                # Compare as bytes: any host process may carry non-UTF-8 argv.
-                cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ")
-            except OSError:
-                continue
-            if needle.encode() in cmdline and b"--chat-launch-gate" not in cmdline:
-                found.append(int(entry.name))
-        return found
+        return _bridge_pids(Path("/proc"), self.state)
 
     def close(self) -> None:
         self.shell.kill()
@@ -306,6 +332,30 @@ def _wait_for(
             return True
         time.sleep(interval)
     return predicate()
+
+
+def test_bridge_pids_exclude_supervisor_clones_after_pid_wrap(tmp_path: Path) -> None:
+    # #3016 chat-bridge-pid-wrap: the plugin supervisor is a clone of
+    # `chat run` (#1061 chat-launch-outer-kill-leak): same command
+    # line, SIGTERM masked. /proc order normally puts the bridge first,
+    # but a PID wrap between the spawns puts a supervisor first, and
+    # every caller below signals item zero.
+    state = tmp_path / "chat-state"
+    proc = tmp_path / "proc"
+
+    def process(pid: int, parent: int, argv: list[str]) -> None:
+        entry = proc / str(pid)
+        entry.mkdir(parents=True)
+        (entry / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
+        (entry / "stat").write_text(f"{pid} (agentctl) S {parent} 0 0\n")
+
+    bridge = ["/x/agentctl", "chat", "run", "--bridge-state", str(state), "--config", "c"]
+    process(4194295, 999, ["/x/agentctl", "--chat-launch-gate", "999", "3", "4", "--", *bridge])
+    process(4194300, 999, bridge)
+    process(17, 4194300, bridge)
+    process(18, 4194300, bridge)
+    process(19, 1, ["/x/agentctl", "chat", "run", "--bridge-state", str(tmp_path / "other"), "x"])
+    assert _bridge_pids(proc, state) == [4194300]
 
 
 def test_launch_refuses_python_format_config(fixture: Fixture, tmp_path: Path) -> None:
