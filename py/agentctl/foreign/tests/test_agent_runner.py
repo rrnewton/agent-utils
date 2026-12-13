@@ -616,6 +616,63 @@ def test_context_reset_clears_session_before_the_next_codex_turn(fake_runner_sta
     assert "=== CONTEXT RESET ===" in lib.transcript_path(name).read_text()
 
 
+def test_context_reset_sees_a_claimed_turn(fake_runner_state: Path) -> None:
+    # #3038 worker-reset-registry-parity: the runner claims by renaming
+    # inbox to inflight before it loads the record or marks it busy, so
+    # an idle row with a claimed turn is busy, with no marker or save.
+    name = "reset"
+    rec = _install_agy_agent(fake_runner_state, name)
+    (lib.inflight_dir(name) / "000000000003.json").write_text("{}\n")
+
+    with pytest.raises(lib.AgentOperationError) as raised:
+        lib.reset_agent_context(name)
+
+    assert raised.value.code == "agent_busy"
+    assert lib.read_registry()[name].session_id == rec.session_id
+    assert not lib.transcript_path(name).exists()
+
+
+def test_context_reset_appends_only_to_a_regular_transcript(fake_runner_state: Path) -> None:
+    # #3038: a pipe with a reader is refused by its type rather than
+    # written into under the registry lock, a link's target is never
+    # marked, and no refusal saves the cleared session.
+    name = "reset"
+    rec = _install_agy_agent(fake_runner_state, name)
+    transcript = lib.transcript_path(name)
+    os.mkfifo(transcript)
+    reader = os.open(transcript, os.O_RDONLY | os.O_NONBLOCK)
+    errors: list[lib.AgentOperationError] = []
+
+    def attempt() -> None:
+        try:
+            lib.reset_agent_context(name)
+        except lib.AgentOperationError as exc:
+            errors.append(exc)
+
+    try:
+        worker = threading.Thread(target=attempt, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "reset must not wait on a pipe"
+    finally:
+        os.close(reader)
+    assert len(errors) == 1 and errors[0].code == "registry_io"
+    assert str(transcript) in errors[0].message
+    assert "not a regular file" in errors[0].message
+    assert lib.read_registry()[name].session_id == rec.session_id
+
+    transcript.unlink()
+    outside = fake_runner_state / "outside.log"
+    outside.write_text("outside\n")
+    transcript.symlink_to(outside)
+    with pytest.raises(lib.AgentOperationError) as raised:
+        lib.reset_agent_context(name)
+    assert raised.value.code == "registry_io"
+    assert str(transcript) in raised.value.message
+    assert outside.read_text() == "outside\n"
+    assert lib.read_registry()[name].session_id == rec.session_id
+
+
 #: Outer bound for waits whose completion is the runner exiting after a
 #: stop: the product's own harness cleanup budget (KILL_WAIT_S, 10 s) plus
 #: watcher join and exit bookkeeping. The waits poll observable events, so

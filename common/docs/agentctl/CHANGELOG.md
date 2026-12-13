@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.23] - 2026-12-13
+
+### Fixed
+
+- `reset` is the canonical worker runtime in both editions, sees a
+  claimed turn and marks only a regular transcript (#3038
+  worker-reset-registry-parity). The Rust top-level command no longer
+  keeps a second registry reader that flipped an old row's recorded
+  Codex permission policy to false, inferred its backend from the
+  wrong tab shape, destroyed a stripped TUI its presentation sidecar
+  proved, even an unrelated one, ignored corrupt and stale sidecars
+  and the runner boot identity, resaved invalid rows uncoerced, took
+  the first duplicate where the runtime takes the last, counted an
+  unreadable inbox empty and saved through a fixed temporary with no
+  fsync. It runs the runtime's own reset in process, as `migrate`
+  does, answering the sidecar-only boot identity in the response
+  record and nowhere in `registry.json`. A turn claimed into
+  `inflight/` before the runner loads the record or marks it busy now
+  refuses reset in both editions -- inbox first, then inflight, under
+  the registry lock, without taking the intake lock a runner holds for
+  the whole turn -- and a queue that cannot be listed errors instead
+  of counting shorter. The reset marker goes through a checked
+  regular-file descriptor, so a transcript link never marks its target
+  and a pipe never holds the registry lock. Repair still uses the old
+  row reader, named in the issue as the following slice.
+
 ## [0.3.22] - 2026-12-13
 
 ### Fixed

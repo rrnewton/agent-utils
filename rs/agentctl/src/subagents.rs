@@ -20654,7 +20654,14 @@ its drain would also type, so it was not queued",
         Ok(())
     }
 
-    /// Reset one idle headless turn-runner worker under the lifecycle lock.
+    /// Reset one idle headless turn-runner worker under the lifecycle
+    /// lock (#3038). The headless runtime's own reset runs in
+    /// process, as `migrate` already
+    /// does, so its canonical registry reader decides the answer: its
+    /// sidecars, validation, scalar rules, duplicate rows and durable
+    /// save decide every row, and a runtime refusal answers its
+    /// message alone, because the other edition discards the
+    /// structured code before its CLI.
     pub fn reset(&self, agent_name: &str) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
@@ -20663,15 +20670,38 @@ its drain would also type, so it was not queued",
         }
         if record.paused {
             return Err(fail(format!(
-                "agent {agent_name:?} is paused for human input; resume it before automated submission"
+                "agent '{}' is paused for human input; resume it before automated submission",
+                record.name
             )));
         }
         let home = record
             .runtime_home
             .clone()
             .ok_or_else(|| fail("turn-runner session has no runtime directory"))?;
-        let response = crate::worker_reset::reset_agent(std::path::Path::new(&home), agent_name)
-            .map_err(fail)?;
+        let home = std::path::Path::new(&home);
+        // The record's name, never the caller's: load resolves a rename
+        // alias, and the runtime row carries the current name.
+        let result = crate::foreign::lifecycle::reset_agent_context_at(home, &record.name)
+            .map_err(|error| fail(error.message))?;
+        let row = crate::foreign::registry::read_registry_at(home)
+            .map_err(|error| fail(error.message))?
+            .get(&record.name)
+            .map(|row| {
+                let mut document = row.to_dict();
+                // The boot identity is sidecar-only in the row, but the
+                // other edition's response record carries it; answer it
+                // here and nowhere in registry.json.
+                document["runner_boot_id"] = json!(row.runner_boot_id);
+                document
+            });
+        let response = json!({
+            "result": {
+                "name": result.name,
+                "previous_session_id": result.previous_session_id,
+                "transcript": result.transcript,
+            },
+            "record": row,
+        });
         self.sync_turn_runner_record(&mut record, &response)?;
         Ok(response)
     }

@@ -363,18 +363,33 @@ pub fn next_pending_message_at(
     Ok(files.into_iter().next())
 }
 
-/// Count message files still awaiting consumption.
-pub fn pending_count_at(base: &Path, name: &str) -> Result<usize, ForeignOwnershipError> {
-    let box_dir = inbox_dir_at(base, name)?;
-    let entries = match std::fs::read_dir(&box_dir) {
+/// The `.json` entries of one queue directory, whatever their type:
+/// a missing queue is empty, and a queue or entry that cannot be
+/// listed is an error by name rather than a shorter count (#3038).
+fn json_count_at(dir: &Path, context: &str) -> Result<usize, ForeignOwnershipError> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(io_error("list inbox", &box_dir, &error)),
+        Err(error) => return Err(io_error(context, dir, &error)),
     };
-    Ok(entries
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .count())
+    let mut count = 0;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error(context, dir, &error))?;
+        if entry.path().extension().is_some_and(|ext| ext == "json") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Count message files still awaiting consumption.
+pub fn pending_count_at(base: &Path, name: &str) -> Result<usize, ForeignOwnershipError> {
+    json_count_at(&inbox_dir_at(base, name)?, "list inbox")
+}
+
+/// Count requests a runner has claimed.
+fn inflight_count_at(base: &Path, name: &str) -> Result<usize, ForeignOwnershipError> {
+    json_count_at(&inflight_dir_at(base, name)?, "list inflight")
 }
 
 fn write_marker_json(path: &Path, value: &Value) -> Result<(), ForeignOwnershipError> {
@@ -971,7 +986,46 @@ fn new_uuid4() -> String {
     )
 }
 
+/// Append the reset marker through a checked descriptor (#3038).
+/// `O_NOFOLLOW` refuses a link, so its target is never marked as
+/// this worker's transcript, and
+/// `O_NONBLOCK` means a pipe is refused at the open or by the type
+/// check instead of holding the registry lock. Mode and owner are
+/// not judged: a runner's transcript carries no such policy, and
+/// fixtures and restores write ordinary modes.
+fn append_reset_marker(transcript: &Path) -> Result<(), ForeignOwnershipError> {
+    if let Some(parent) = transcript.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| io_error("create transcript dir", parent, &error))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(transcript)
+        .map_err(|error| io_error("append reset marker", transcript, &error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error("append reset marker", transcript, &error))?;
+    if !metadata.file_type().is_file() {
+        return Err(io_error(
+            "append reset marker",
+            transcript,
+            &std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"),
+        ));
+    }
+    file.write_all(b"=== CONTEXT RESET ===\n")
+        .map_err(|error| io_error("append reset marker", transcript, &error))
+}
+
 /// Clear one idle headless agent's harness session without disturbing its warm slot.
+///
+/// A busy row, a queued turn and a claimed one all refuse: a runner
+/// claims by renaming its inbox entry to inflight before it loads the
+/// record or marks it busy, so the inbox is listed first and inflight
+/// second under the registry lock, where a claim is in one or the
+/// other. The intake lock is not taken, because a runner holds it for
+/// the whole turn and a reset would block instead of refusing.
 pub fn reset_agent_context_at(
     base: &Path,
     name: &str,
@@ -991,7 +1045,10 @@ pub fn reset_agent_context_at(
                 message: "interactive TUI context is owned by its visible Codex process; use /new or /resume in that tab".to_string(),
             });
         }
-        if record.status == "busy" || pending_count_at(base, &name)? > 0 {
+        if record.status == "busy"
+            || pending_count_at(base, &name)? > 0
+            || inflight_count_at(base, &name)? > 0
+        {
             return Err(ForeignOwnershipError {
                 code: "agent_busy",
                 message: format!(
@@ -1005,16 +1062,7 @@ pub fn reset_agent_context_at(
         } else {
             None
         };
-        if let Some(parent) = transcript_file.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| io_error("create transcript dir", parent, &error))?;
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&transcript_file)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, b"=== CONTEXT RESET ===\n"))
-            .map_err(|error| io_error("append reset marker", &transcript_file, &error))?;
+        append_reset_marker(&transcript_file)?;
         Ok(previous)
     })?;
     Ok(ResetResult {
@@ -5742,5 +5790,552 @@ mod tests {
             ["[keeper] 1 agent(s) still registered — keeping it"]
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    const RESET_CREATED: &str = "2026-01-01T00:00:00Z";
+
+    fn reset_row(name: &str) -> Value {
+        serde_json::json!({
+            "name": name, "harness": "codex", "backend": "tmux",
+            "tmux_target": "s:1", "cwd": "/work", "model": null,
+            "session_id": format!("{name}-session"), "status": "idle",
+            "runner_pid": 12, "runner_started_at": null, "next_seq": 1,
+            "created_at": RESET_CREATED, "last_turn_at": null,
+            "mode": "headless", "presentation_pane": null,
+            "codex_bypass_permissions": false, "harness_args": [],
+        })
+    }
+
+    /// A row an old writer left: no backend, mode, pane, permission
+    /// policy, harness arguments or runner start.
+    fn old_reset_row(name: &str, target: &str) -> Value {
+        let mut row = reset_row(name);
+        row["tmux_target"] = serde_json::json!(target);
+        for field in [
+            "backend",
+            "mode",
+            "presentation_pane",
+            "codex_bypass_permissions",
+            "harness_args",
+            "runner_started_at",
+        ] {
+            row.as_object_mut().unwrap().remove(field);
+        }
+        row
+    }
+
+    fn write_reset_registry(base: &Path, rows: &[Value]) {
+        std::fs::write(
+            base.join("registry.json"),
+            serde_json::to_string(rows).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn reset_rows(base: &Path) -> Vec<Value> {
+        serde_json::from_slice(&std::fs::read(base.join("registry.json")).unwrap()).unwrap()
+    }
+
+    fn reset_row_named<'a>(rows: &'a [Value], name: &str) -> &'a Value {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no row for {name}: {rows:?}"))
+    }
+
+    fn plant_presentation(base: &Path, name: &str, target: &str, pane: &str) {
+        let dir = base.join("state").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("presentation.json"),
+            serde_json::to_string(&serde_json::json!({
+                "name": name, "created_at": RESET_CREATED, "backend": "herdr",
+                "tmux_target": target, "mode": "tui", "presentation_pane": pane,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn reset_fifo(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path; mkfifo only
+        // creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// On a thread, so a pipe regression fails a test in five seconds
+    /// instead of hanging the suite under the registry lock.
+    fn reset_without_hanging<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reset must not wait on a pipe")
+    }
+
+    #[test]
+    fn reset_keeps_the_canonical_rows_and_sidecars() {
+        // #3038 worker-reset-registry-parity: the canonical reader's
+        // rows, not a second reader's defaults. A genuinely old row
+        // keeps the historical permission policy and the backend its
+        // tab id proves, the tab shapes that prove nothing stay tmux,
+        // an empty backend or mode falls back, and an unrelated old
+        // row is not rewritten into a new policy either.
+        let base = fake_base("reset-canonical");
+        let mut empty = old_reset_row("empty", "wC:t3");
+        empty["backend"] = serde_json::json!("");
+        empty["mode"] = serde_json::json!("");
+        write_reset_registry(
+            &base,
+            &[
+                old_reset_row("worker", "wA:t1"),
+                old_reset_row("other", "wB:t2"),
+                old_reset_row("tx", "w1:tx"),
+                old_reset_row("bare", "w1:t"),
+                old_reset_row("extra", "w1:t1:x"),
+                empty,
+            ],
+        );
+        std::fs::create_dir_all(base.join("state/worker")).unwrap();
+        std::fs::write(base.join("state/worker/transcript.log"), "before\n").unwrap();
+        let result = reset_agent_context_at(&base, "worker").unwrap();
+        assert_eq!(result.name, "worker");
+        assert_eq!(
+            result.previous_session_id.as_deref(),
+            Some("worker-session")
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("state/worker/transcript.log")).unwrap(),
+            "before\n=== CONTEXT RESET ===\n"
+        );
+        let rows = reset_rows(&base);
+        let worker = reset_row_named(&rows, "worker");
+        assert_eq!(worker["backend"], "herdr");
+        assert_eq!(worker["mode"], "headless");
+        assert_eq!(worker["codex_bypass_permissions"], true);
+        assert_eq!(worker["session_id"], Value::Null);
+        let other = reset_row_named(&rows, "other");
+        assert_eq!(other["backend"], "herdr");
+        assert_eq!(other["codex_bypass_permissions"], true);
+        assert_eq!(other["session_id"], "other-session");
+        for name in ["tx", "bare", "extra"] {
+            assert_eq!(reset_row_named(&rows, name)["backend"], "tmux", "{name}");
+        }
+        let empty = reset_row_named(&rows, "empty");
+        assert_eq!(empty["backend"], "herdr");
+        assert_eq!(empty["mode"], "headless");
+        for name in ["worker", "other"] {
+            let saved: Value = serde_json::from_slice(
+                &std::fs::read(base.join("state").join(name).join("permissions.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved["codex_bypass_permissions"], true, "{name}");
+        }
+        assert!(!base.join("state/worker/presentation.json").exists());
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Sidecars a later legacy writer could resurrect do not survive
+        // the save: a stale permission policy is rewritten from the
+        // explicit row and a TUI presentation beside an explicit
+        // headless row is removed.
+        let base = fake_base("reset-stale-sidecars");
+        let mut row = reset_row("worker");
+        row["codex_bypass_permissions"] = serde_json::json!(true);
+        write_reset_registry(&base, &[row]);
+        plant_presentation(&base, "worker", "s:1", "wA:p1");
+        std::fs::write(
+            base.join("state/worker/permissions.json"),
+            serde_json::to_string(&serde_json::json!({
+                "name": "worker", "created_at": RESET_CREATED,
+                "codex_bypass_permissions": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        reset_agent_context_at(&base, "worker").unwrap();
+        let rows = reset_rows(&base);
+        assert_eq!(rows[0]["backend"], "tmux");
+        assert_eq!(rows[0]["mode"], "headless");
+        assert_eq!(rows[0]["presentation_pane"], Value::Null);
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(base.join("state/worker/permissions.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["codex_bypass_permissions"], true);
+        assert!(!base.join("state/worker/presentation.json").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_refuses_a_stripped_tui_and_preserves_an_unrelated_one() {
+        // #3038: presentation.json exists because old writers drop the
+        // backend, mode and pane. The stripped TUI the sidecar proves
+        // is refused unchanged as the target, and resetting a good
+        // worker publishes it whole again instead of an explicit
+        // headless row no later load can recover the pane from.
+        let base = fake_base("reset-stripped-tui");
+        write_reset_registry(&base, &[old_reset_row("worker", "wT:t9")]);
+        plant_presentation(&base, "worker", "wT:t9", "wA:p1");
+        let before = std::fs::read(base.join("registry.json")).unwrap();
+        let error = reset_agent_context_at(&base, "worker").unwrap_err();
+        assert_eq!(error.code, "tui_reset_unsupported", "{error}");
+        assert_eq!(std::fs::read(base.join("registry.json")).unwrap(), before);
+        assert!(!base.join("state/worker/transcript.log").exists());
+        let _ = std::fs::remove_dir_all(&base);
+
+        let base = fake_base("reset-unrelated-tui");
+        write_reset_registry(
+            &base,
+            &[reset_row("worker"), old_reset_row("other", "wT:t9")],
+        );
+        plant_presentation(&base, "other", "wT:t9", "wA:p1");
+        reset_agent_context_at(&base, "worker").unwrap();
+        let rows = reset_rows(&base);
+        let other = reset_row_named(&rows, "other");
+        assert_eq!(other["backend"], "herdr");
+        assert_eq!(other["mode"], "tui");
+        assert_eq!(other["presentation_pane"], "wA:p1");
+        assert_eq!(other["session_id"], "other-session");
+        assert!(base.join("state/other/presentation.json").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_refuses_the_rows_the_canonical_reader_refuses() {
+        // #3038: no marker and no save for a row, the target's or
+        // another worker's, that the canonical reader cannot load, or
+        // for a corrupt permission sidecar beside a row that omits it.
+        for label in [
+            "interactive",
+            "args-string",
+            "other-missing",
+            "bypass-string",
+            "next-seq-float",
+            "status-null",
+            "corrupt-permissions",
+        ] {
+            let base = fake_base(&format!("reset-invalid-{label}"));
+            let mut row = reset_row("worker");
+            match label {
+                "interactive" => row["mode"] = serde_json::json!("interactive"),
+                "args-string" => row["harness_args"] = serde_json::json!("--x"),
+                "bypass-string" => {
+                    row["codex_bypass_permissions"] = serde_json::json!("yes");
+                }
+                "next-seq-float" => row["next_seq"] = serde_json::json!(3.5),
+                "status-null" => row["status"] = Value::Null,
+                "corrupt-permissions" => {
+                    row.as_object_mut()
+                        .unwrap()
+                        .remove("codex_bypass_permissions");
+                    std::fs::create_dir_all(base.join("state/worker")).unwrap();
+                    std::fs::write(base.join("state/worker/permissions.json"), "{corrupt").unwrap();
+                }
+                _ => {}
+            }
+            let rows = if label == "other-missing" {
+                vec![row, serde_json::json!({"name": "other"})]
+            } else {
+                vec![row]
+            };
+            write_reset_registry(&base, &rows);
+            let before = std::fs::read(base.join("registry.json")).unwrap();
+            reset_agent_context_at(&base, "worker").unwrap_err();
+            assert_eq!(
+                std::fs::read(base.join("registry.json")).unwrap(),
+                before,
+                "{label}"
+            );
+            assert!(
+                !base.join("state/worker/transcript.log").exists(),
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        let base = fake_base("reset-unknown");
+        write_reset_registry(&base, &[reset_row("worker")]);
+        let error = reset_agent_context_at(&base, "x").unwrap_err();
+        assert_eq!(error.code, "unknown_agent");
+        assert_eq!(error.message, "unknown agent 'x'");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_coerces_scalars_deduplicates_and_rotates_muse() {
+        // #3038: the canonical scalar rules, the last duplicate row as
+        // the effective one, the sidecar-only boot identity, and a
+        // fresh Muse session where Codex takes none.
+        let base = fake_base("reset-scalars");
+        let mut row = reset_row("worker");
+        row["runner_started_at"] = serde_json::json!(555);
+        row["next_seq"] = serde_json::json!("3");
+        row["runner_pid"] = serde_json::json!("12");
+        write_reset_registry(&base, &[row]);
+        reset_agent_context_at(&base, "worker").unwrap();
+        let rows = reset_rows(&base);
+        assert_eq!(rows[0]["runner_started_at"], "555");
+        assert_eq!(rows[0]["next_seq"], 3);
+        assert_eq!(rows[0]["runner_pid"], 12);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let base = fake_base("reset-duplicate-busy");
+        let mut last = reset_row("worker");
+        last["session_id"] = serde_json::json!("busy-session");
+        last["status"] = serde_json::json!("busy");
+        write_reset_registry(&base, &[reset_row("worker"), last]);
+        let before = std::fs::read(base.join("registry.json")).unwrap();
+        let error = reset_agent_context_at(&base, "worker").unwrap_err();
+        assert_eq!(error.code, "agent_busy", "{error}");
+        assert_eq!(std::fs::read(base.join("registry.json")).unwrap(), before);
+        assert!(!base.join("state/worker/transcript.log").exists());
+        let _ = std::fs::remove_dir_all(&base);
+
+        let base = fake_base("reset-duplicate-idle");
+        let mut first = reset_row("worker");
+        first["status"] = serde_json::json!("busy");
+        let mut last = reset_row("worker");
+        last["session_id"] = serde_json::json!("last-session");
+        write_reset_registry(&base, &[first, last]);
+        let result = reset_agent_context_at(&base, "worker").unwrap();
+        assert_eq!(result.previous_session_id.as_deref(), Some("last-session"));
+        let rows = reset_rows(&base);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["session_id"], Value::Null);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let base = fake_base("reset-boot-muse");
+        let boot = "123e4567-e89b-42d3-a456-426614174000";
+        let mut row = reset_row("worker");
+        row["harness"] = serde_json::json!("muse");
+        row["runner_started_at"] = serde_json::json!("555");
+        write_reset_registry(&base, &[row]);
+        std::fs::create_dir_all(base.join("state/worker")).unwrap();
+        std::fs::write(
+            base.join("state/worker/runner-identity.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "agentctl-headless-runner/v1", "name": "worker",
+                "created_at": RESET_CREATED, "runner_pid": 12,
+                "runner_started_at": "555", "runner_boot_id": boot,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let result = reset_agent_context_at(&base, "worker").unwrap();
+        assert_eq!(
+            result.previous_session_id.as_deref(),
+            Some("worker-session")
+        );
+        let record = read_registry_at(&base).unwrap()["worker"].clone();
+        assert_eq!(record.runner_boot_id.as_deref(), Some(boot));
+        let session = record.session_id.unwrap();
+        assert_ne!(session, "worker-session");
+        assert_eq!(session.len(), 36, "{session}");
+        assert_eq!(session.as_bytes()[14], b'4', "{session}");
+        assert!(
+            matches!(session.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+            "{session}"
+        );
+        let text = std::fs::read_to_string(base.join("registry.json")).unwrap();
+        assert!(
+            !text.contains("runner_boot_id") && !text.contains(boot),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_sees_a_claimed_turn_and_refuses_unreadable_queues() {
+        // #3038: a daemon claims by renaming inbox to inflight before
+        // it loads the record or marks it busy, so an idle row with a
+        // claimed turn is busy here. Any .json entry counts in either
+        // queue, a queue that cannot be listed is an error by name
+        // rather than an empty one, and only a missing queue is empty.
+        use std::os::unix::fs::PermissionsExt as _;
+        for (label, queue, directory) in [
+            ("inbox-json", "inbox", false),
+            ("inflight-json", "inflight", false),
+            ("inbox-dir", "inbox", true),
+            ("inflight-dir", "inflight", true),
+        ] {
+            let base = fake_base(&format!("reset-{label}"));
+            write_reset_registry(&base, &[reset_row("worker")]);
+            let entry = base
+                .join("state/worker")
+                .join(queue)
+                .join("000000000003.json");
+            std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            if directory {
+                std::fs::create_dir_all(&entry).unwrap();
+            } else {
+                std::fs::write(&entry, "{}\n").unwrap();
+            }
+            let before = std::fs::read(base.join("registry.json")).unwrap();
+            let error = reset_agent_context_at(&base, "worker").unwrap_err();
+            assert_eq!(error.code, "agent_busy", "{label}: {error}");
+            assert_eq!(
+                std::fs::read(base.join("registry.json")).unwrap(),
+                before,
+                "{label}"
+            );
+            assert!(
+                !base.join("state/worker/transcript.log").exists(),
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        for label in ["inbox-000", "inflight-000", "inbox-file", "inflight-file"] {
+            let base = fake_base(&format!("reset-{label}"));
+            write_reset_registry(&base, &[reset_row("worker")]);
+            let queue = if label.starts_with("inbox") {
+                "inbox"
+            } else {
+                "inflight"
+            };
+            let path = base.join("state/worker").join(queue);
+            if label.ends_with("-000") {
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("000000000003.json"), "{}\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            } else {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "not a queue\n").unwrap();
+            }
+            let before = std::fs::read(base.join("registry.json")).unwrap();
+            let outcome = reset_agent_context_at(&base, "worker");
+            if label.ends_with("-000") {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let error = outcome.unwrap_err();
+            assert_eq!(error.code, "registry_io", "{label}: {error}");
+            assert!(
+                error.message.contains(&path.display().to_string()),
+                "{label}: {error}"
+            );
+            assert_eq!(
+                std::fs::read(base.join("registry.json")).unwrap(),
+                before,
+                "{label}"
+            );
+            assert!(
+                !base.join("state/worker/transcript.log").exists(),
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        // The busy-only status rule stays: every other recorded
+        // status, an unknown one included, resets when both queues
+        // are missing, and names no writer mints are no turn.
+        for status in [
+            "starting",
+            "error",
+            "quota_exhausted",
+            "auth_error",
+            "running",
+        ] {
+            let base = fake_base(&format!("reset-status-{status}"));
+            let mut row = reset_row("worker");
+            row["status"] = serde_json::json!(status);
+            write_reset_registry(&base, &[row]);
+            reset_agent_context_at(&base, "worker").unwrap();
+            assert_eq!(reset_rows(&base)[0]["session_id"], Value::Null, "{status}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        let base = fake_base("reset-non-json");
+        write_reset_registry(&base, &[reset_row("worker")]);
+        for queue in ["inbox", "inflight"] {
+            let dir = base.join("state/worker").join(queue);
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["README", ".json", "000000000003.json.tmp"] {
+                std::fs::write(dir.join(name), "{}\n").unwrap();
+            }
+        }
+        reset_agent_context_at(&base, "worker").unwrap();
+        assert_eq!(reset_rows(&base)[0]["session_id"], Value::Null);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_appends_only_to_a_regular_transcript() {
+        // #3038: the marker goes through a checked descriptor under
+        // the registry lock. A pipe with a reader is refused by its
+        // type rather than written into, a link's target is never
+        // marked, a directory errors by name, and no refusal saves
+        // the cleared session. The fixed registry temporary the old
+        // top-level reset wrote is no longer a name anything takes.
+        let base = fake_base("reset-transcript-fifo");
+        write_reset_registry(&base, &[reset_row("worker")]);
+        let transcript = base.join("state/worker/transcript.log");
+        reset_fifo(&transcript);
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&transcript)
+            .unwrap();
+        let before = std::fs::read(base.join("registry.json")).unwrap();
+        let held = base.clone();
+        let error =
+            reset_without_hanging(move || reset_agent_context_at(&held, "worker")).unwrap_err();
+        assert_eq!(error.code, "registry_io", "{error}");
+        assert!(
+            error.message.contains(&transcript.display().to_string())
+                && error.message.contains("not a regular file"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(base.join("registry.json")).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&base);
+
+        for label in ["link", "directory"] {
+            let base = fake_base(&format!("reset-transcript-{label}"));
+            write_reset_registry(&base, &[reset_row("worker")]);
+            let transcript = base.join("state/worker/transcript.log");
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            let outside = base.join("outside.log");
+            std::fs::write(&outside, "outside\n").unwrap();
+            if label == "link" {
+                std::os::unix::fs::symlink(&outside, &transcript).unwrap();
+            } else {
+                std::fs::create_dir_all(&transcript).unwrap();
+            }
+            let before = std::fs::read(base.join("registry.json")).unwrap();
+            let error = reset_agent_context_at(&base, "worker").unwrap_err();
+            assert_eq!(error.code, "registry_io", "{label}: {error}");
+            assert!(
+                error.message.contains(&transcript.display().to_string()),
+                "{label}: {error}"
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside\n");
+            assert_eq!(
+                std::fs::read(base.join("registry.json")).unwrap(),
+                before,
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        for label in ["link", "fifo"] {
+            let base = fake_base(&format!("reset-tmp-{label}"));
+            write_reset_registry(&base, &[reset_row("worker")]);
+            let outside = base.join("outside.json");
+            std::fs::write(&outside, "outside\n").unwrap();
+            if label == "link" {
+                std::os::unix::fs::symlink(&outside, base.join("registry.json.tmp")).unwrap();
+            } else {
+                reset_fifo(&base.join("registry.json.tmp"));
+            }
+            let held = base.clone();
+            reset_without_hanging(move || reset_agent_context_at(&held, "worker")).unwrap();
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside\n");
+            assert!(
+                std::fs::symlink_metadata(base.join("registry.json"))
+                    .unwrap()
+                    .file_type()
+                    .is_file(),
+                "{label}"
+            );
+            assert_eq!(reset_rows(&base)[0]["session_id"], Value::Null, "{label}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

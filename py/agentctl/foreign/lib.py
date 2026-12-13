@@ -22,6 +22,7 @@ import secrets
 import signal
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -1336,12 +1337,25 @@ def next_pending_message(name: str) -> Optional[Path]:
     return files[0] if files else None
 
 
-def pending_count(name: str) -> int:
-    """Count the worker message files still awaiting consumption."""
-    box = inbox_dir(name)
+def _json_count(box: Path) -> int:
+    """Count one queue's .json entries; only a missing queue is empty.
+
+    A queue that cannot be listed raises its OSError rather than
+    counting shorter (#3038 worker-reset-registry-parity).
+    """
     if not box.exists():
         return 0
     return sum(1 for p in box.iterdir() if p.suffix == ".json")
+
+
+def pending_count(name: str) -> int:
+    """Count the worker message files still awaiting consumption."""
+    return _json_count(inbox_dir(name))
+
+
+def _inflight_count(name: str) -> int:
+    """Count requests a runner has claimed and not yet completed."""
+    return _json_count(inflight_dir(name))
 
 
 def _record_tui_delivery_failure(path: Path, exc: AgentOperationError) -> int:
@@ -3023,11 +3037,58 @@ def send_message_to_agent(name: str, text: str, *, model: Optional[str] = None) 
     )
 
 
+def _append_reset_marker(transcript: Path) -> None:
+    """Append the reset marker through a checked descriptor.
+
+    O_NOFOLLOW refuses a link, so its target is never marked as this
+    worker's transcript, and O_NONBLOCK means a pipe is refused at
+    the open or by the type check instead of holding the registry lock
+    (#3038 worker-reset-registry-parity). Mode and owner are not
+    judged: a runner's transcript carries no such policy.
+    """
+    try:
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AgentOperationError(
+            "registry_io", f"cannot create transcript dir {transcript.parent}: {exc}"
+        ) from exc
+    try:
+        descriptor = os.open(
+            transcript,
+            os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            0o666,
+        )
+    except OSError as exc:
+        raise AgentOperationError(
+            "registry_io", f"cannot append reset marker {transcript}: {exc}"
+        ) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise AgentOperationError(
+                "registry_io", f"cannot append reset marker {transcript}: not a regular file"
+            )
+        with os.fdopen(descriptor, "a") as fh:
+            descriptor = -1
+            fh.write("=== CONTEXT RESET ===\n")
+    except OSError as exc:
+        raise AgentOperationError(
+            "registry_io", f"cannot append reset marker {transcript}: {exc}"
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 def reset_agent_context(name: str) -> ResetResult:
     """Clear one idle agent's harness session without disturbing its warm slot.
 
     Resetting during a running or queued turn could let that turn write its old
     session id back after the reset, so callers must reset at a task boundary.
+    A claimed turn refuses too: a runner renames its inbox entry to inflight
+    before it loads the record or marks it busy, so the inbox is listed first
+    and inflight second under the registry lock, where a claim is in one or
+    the other. The intake lock is not taken, because a runner holds it for
+    the whole turn and a reset would block instead of refusing.
     """
     valid_name = require_valid_name(name)
     with registry_lock() as agents:
@@ -3039,7 +3100,7 @@ def reset_agent_context(name: str) -> ResetResult:
                 "tui_reset_unsupported",
                 "interactive TUI context is owned by its visible Codex process; use /new or /resume in that tab",
             )
-        if rec.status == "busy" or pending_count(valid_name) > 0:
+        if rec.status == "busy" or pending_count(valid_name) > 0 or _inflight_count(valid_name) > 0:
             raise AgentOperationError(
                 "agent_busy",
                 f"agent {valid_name!r} has an active or queued turn; reset it at an idle task boundary",
@@ -3047,9 +3108,7 @@ def reset_agent_context(name: str) -> ResetResult:
         previous_session_id = rec.session_id
         rec.session_id = str(uuid.uuid4()) if rec.harness == "muse" else None
         transcript = transcript_path(valid_name)
-        transcript.parent.mkdir(parents=True, exist_ok=True)
-        with transcript.open("a") as fh:
-            fh.write("=== CONTEXT RESET ===\n")
+        _append_reset_marker(transcript)
     return ResetResult(
         name=valid_name,
         previous_session_id=previous_session_id,

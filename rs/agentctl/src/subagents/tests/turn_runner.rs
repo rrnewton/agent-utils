@@ -143,6 +143,59 @@ fn a_turn_runner_reset_clears_every_selector_of_the_old_conversation() {
 }
 
 #[test]
+fn a_turn_runner_reset_answers_the_canonical_row_and_its_boot_identity() {
+    // #3038 worker-reset-registry-parity: the top-level reset is the
+    // runtime's own, not a second reader. An old row keeps the backend
+    // its tab id proves and the historical permission policy where
+    // the duplicate wrote tmux and false, and the response record
+    // carries the sidecar-only boot identity the other edition
+    // answers, nowhere in registry.json.
+    let worker = Worker::new();
+    let boot = "123e4567-e89b-42d3-a456-426614174000";
+    let mut row = Worker::row(Some(RUNNER), Some("555"));
+    row["tmux_target"] = json!("wA:t1");
+    for field in [
+        "backend",
+        "mode",
+        "presentation_pane",
+        "codex_bypass_permissions",
+        "harness_args",
+    ] {
+        row.as_object_mut().unwrap().remove(field);
+    }
+    worker.write_registry(json!([row]));
+    fs::write(
+        worker.state().join("runner-identity.json"),
+        serde_json::to_string(&json!({
+            "schema": "agentctl-headless-runner/v1", "name": "worker",
+            "created_at": "2026-10-01T00:00:00+00:00", "runner_pid": RUNNER,
+            "runner_started_at": "555", "runner_boot_id": boot,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let manager = worker.fixture.manager();
+    let response = manager.reset("worker").unwrap();
+    assert_eq!(response["result"]["name"], "worker");
+    assert_eq!(response["result"]["previous_session_id"], "thread");
+    assert_eq!(
+        response["result"]["transcript"],
+        json!(worker.home.join("state/worker/transcript.log"))
+    );
+    assert_eq!(response["record"]["backend"], "herdr");
+    assert_eq!(response["record"]["mode"], "headless");
+    assert_eq!(response["record"]["codex_bypass_permissions"], true);
+    assert_eq!(response["record"]["session_id"], Value::Null);
+    assert_eq!(response["record"]["runner_boot_id"], boot);
+    let text = fs::read_to_string(worker.home.join("registry.json")).unwrap();
+    assert!(
+        !text.contains("runner_boot_id") && !text.contains(boot),
+        "{text}"
+    );
+    assert_eq!(manager.read_record("worker").unwrap().backend, "herdr");
+}
+
+#[test]
 fn a_turn_runner_sync_to_a_new_session_clears_the_old_selectors_only() {
     // #1603 agentctl-orphaned-harness: repair and reset share this
     // sync. A worker row naming a new session clears the old goal
