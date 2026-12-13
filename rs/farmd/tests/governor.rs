@@ -510,7 +510,9 @@ fn governed_memory_oom_and_disk_image() {
         .split("oom_kill ")
         .nth(1)
         .unwrap()
-        .trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
         .parse()
         .unwrap();
     assert!(oom > 0, "{done}");
