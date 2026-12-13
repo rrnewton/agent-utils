@@ -1246,6 +1246,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // locks and record and names its own failure.
             return Ok(None);
         };
+        // A receipt read by name from a same-name replacement is that
+        // generation's, never this plan's: ignore it, so it cannot
+        // answer as success (or mask the send's own generation
+        // refusal). A token never reverts, so checking after the
+        // lockless read decides it. No readable record keeps the
+        // receipt: a stopped target's archive still answers.
+        if self
+            .load(&plan.to)
+            .is_ok_and(|target| target.token != plan.target_token)
+        {
+            return Ok(None);
+        }
         match document["state"].as_str() {
             Some("delivered" | "pending" | "held" | "inflight") => Ok(Some(document)),
             Some("unknown") => Ok(None),
@@ -1268,24 +1280,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         plan: &DelegatePlan,
     ) -> std::result::Result<Value, RosterSendFailure> {
-        // Stopped and replaced in a gap after the locks dropped (the
-        // receipt check's own gap included, so this runs again just
-        // before each send): the brief belongs to the generation the
-        // lanes' edges name, never to its replacement.
-        let same_generation =
-            |manager: &Self| -> std::result::Result<AgentRecord, RosterSendFailure> {
-                let target = manager.load(&plan.to)?;
-                if target.token != plan.target_token {
-                    return Err(fail(format!(
-                        "target {:?} was replaced after the move, so no brief was sent to the new \
-                     generation",
-                        plan.to
-                    ))
-                    .into());
-                }
-                Ok(target)
-            };
-        let target = same_generation(self)?;
+        // The brief belongs to the generation the lanes' edges name,
+        // never to its replacement. This unlocked read only picks the
+        // mode and refuses a replacement already standing; it cannot
+        // close the gap after it, because a stop and a same-name start
+        // can win the send's own lifecycle-lock wait. The authoritative
+        // check is the expected token each mode's send verifies under
+        // that lock, after reloading the record, before any enqueue or
+        // tool call.
+        let target = self.load(&plan.to)?;
+        check_send_generation(&target, Some(&plan.target_token))?;
         if target.is_headless() {
             // Headless enqueue refuses a duplicate in any phase, and
             // the typed kind is lost in the error: a receipt pre-check
@@ -1293,15 +1297,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(document) = self.roster_receipt(plan)? {
                 return Ok(document);
             }
-            same_generation(self)?;
-            match self.send_headless(
+            match self.send_headless_for_generation(
                 &plan.to,
                 &plan.text,
                 Some(&plan.message_id),
-                false,
-                None,
-                None,
-                Duration::ZERO,
+                &plan.target_token,
             ) {
                 Ok(result) => Ok(json!(result)),
                 Err(error) => match self.roster_receipt(plan)? {
@@ -1321,15 +1321,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(document) = self.roster_receipt(plan)? {
                 return Ok(document);
             }
-            same_generation(self)?;
-            Ok(self.send_cloud(&plan.to, &plan.text, Some(&plan.message_id))?)
-        } else {
-            Ok(json!(self.queue_identified(
+            Ok(self.send_cloud_for_generation(
                 &plan.to,
                 &plan.text,
-                None,
-                None,
                 Some(&plan.message_id),
+                &plan.target_token,
+            )?)
+        } else {
+            Ok(json!(self.queue_identified_for_generation(
+                &plan.to,
+                &plan.text,
+                Some(&plan.message_id),
+                &plan.target_token,
             )?))
         }
     }

@@ -8893,6 +8893,26 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
     }
 }
 
+/// A send aimed at one generation (#3015 agentctl-direct-report-cap,
+/// the delegate roster brief): refuse when the record is a same-name
+/// replacement. It is authoritative only as each mode's send calls
+/// it, after its lifecycle lock and record load and before any
+/// enqueue or tool call — a check
+/// before the lock wait proves nothing, because a stop and a same-name
+/// start can win that wait and leave the brief aimed at a generation
+/// the moved lanes' edges do not name. Exact, never [`token_matches`]:
+/// the caller holds the full token it planned against.
+fn check_send_generation(record: &AgentRecord, expected_token: Option<&str>) -> Result<()> {
+    if expected_token.is_some_and(|token| token != record.token) {
+        return Err(fail(format!(
+            "agent {:?} was replaced before this send, so nothing was sent to the new \
+             generation",
+            record.name
+        )));
+    }
+    Ok(())
+}
+
 /// A directory or file name as it may be shown: token-shaped segments
 /// become markers (the one shared scan in the queue crate).
 pub(crate) fn display_token_shapes(name: &str) -> String {
@@ -17918,7 +17938,36 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         supersede_key: Option<&str>,
         message_id: Option<&str>,
     ) -> Result<QueueResult> {
-        self.queue_identified_core(agent_name, text, not_after, supersede_key, message_id, None)
+        self.queue_identified_core(
+            agent_name,
+            text,
+            not_after,
+            supersede_key,
+            message_id,
+            None,
+            None,
+        )
+    }
+
+    /// [`Self::queue_identified`] aimed at one generation (#3015): the
+    /// token is checked under the delivery lock, so a replacement that
+    /// won the lock wait is queued nothing.
+    pub(crate) fn queue_identified_for_generation(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        expected_token: &str,
+    ) -> Result<QueueResult> {
+        self.queue_identified_core(
+            agent_name,
+            text,
+            None,
+            None,
+            message_id,
+            None,
+            Some(expected_token),
+        )
     }
 
     /// [`Self::queue_identified`] for a raw slash command (#2838), as
@@ -17943,9 +17992,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             supersede_key,
             message_id,
             Some(RawSlash::Authorize(owner_console)),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_identified_core(
         &self,
         agent_name: &str,
@@ -17954,6 +18005,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         supersede_key: Option<&str>,
         message_id: Option<&str>,
         raw: Option<RawSlash<'_>>,
+        expected_token: Option<&str>,
     ) -> Result<QueueResult> {
         let (_lock, _probe) =
             self.delivery_lock(agent_name, DrainOptions::default(), message_id, false)?;
@@ -17961,6 +18013,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let provenance = self.raw_slash_provenance(agent_name, raw)?;
         let provenance = provenance.as_ref();
         let record = self.load(agent_name)?;
+        check_send_generation(&record, expected_token)?;
         if provenance.is_some() {
             Self::raw_slash_record(&record)?;
         }

@@ -128,6 +128,42 @@ fn sender() -> crate::sender_header::Sender {
     crate::sender_header::Sender::Agent("coord".to_owned())
 }
 
+/// Run `send` behind a held lifecycle lock, prove it registered as a
+/// waiter, replace the record's generation under that lock (the stop
+/// and same-name start that win the wait), then release it. A token
+/// check made before the lock wait passes here, so only a check under
+/// the lock can refuse.
+fn replaced_during_lock_wait<T: Send>(
+    fixture: &Fixture,
+    holder: LifecycleLock,
+    name: &str,
+    send: impl FnOnce() -> T + Send,
+) -> T {
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(send);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let report = crate::lock_wait::contention(&registry(fixture), name);
+            if report["waiters"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the send never registered as a waiter: {report}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        edit(fixture, name, |d| {
+            d["token"] = json!("replacement-generation");
+        });
+        drop(holder);
+        waiting.join().unwrap()
+    })
+}
+
 #[test]
 fn direct_report_settings_are_tolerant_and_integer_only() {
     let fixture = Fixture::new();
@@ -1246,4 +1282,52 @@ fn direct_report_revive_is_exempt_over_the_cap() {
         .revive("worker", false, Some(&old.token), Duration::from_secs(30))
         .unwrap();
     assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+}
+
+#[test]
+fn direct_report_interactive_roster_brief_never_goes_to_a_replacement_that_won_the_lock_wait() {
+    // The headless arm is below and the cloud arm is proved with the
+    // cloud fixture, in cloud.rs. Matching tokens queueing normally
+    // is the delegate tests above.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+
+    let token = manager.load("worker").unwrap().token;
+    let holder = manager.lock("worker").unwrap();
+    let error = replaced_during_lock_wait(&fixture, holder, "worker", || {
+        manager
+            .queue_identified_for_generation("worker", "the roster", Some("roster-1"), &token)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+    .unwrap_err();
+    assert!(error.contains("was replaced before this send"), "{error}");
+    assert!(
+        queued(&fixture, "worker").is_empty(),
+        "the interactive replacement was queued the roster"
+    );
+}
+
+#[test]
+fn direct_report_headless_roster_brief_never_goes_to_a_replacement_that_won_the_lock_wait() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless("sub", &fixture.root, headless(None))
+        .unwrap();
+    let token = manager.load("sub").unwrap().token;
+    let holder = manager.lock("sub").unwrap();
+    let error = replaced_during_lock_wait(&fixture, holder, "sub", || {
+        manager
+            .send_headless_for_generation("sub", "the roster", Some("roster-1"), &token)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+    .unwrap_err();
+    assert!(error.contains("was replaced before this send"), "{error}");
+    assert!(
+        queued(&fixture, "sub").is_empty(),
+        "the headless replacement was queued the roster"
+    );
 }

@@ -2139,8 +2139,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         text: &str,
         message_id: Option<&str>,
     ) -> Result<Value> {
+        self.send_cloud_core(agent_name, text, message_id, None)
+    }
+
+    /// [`Self::send_cloud`] aimed at one generation (#3015): the token
+    /// is checked under the lifecycle lock, so a replacement that won
+    /// the lock wait gets no tool call.
+    pub(super) fn send_cloud_for_generation(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        expected_token: &str,
+    ) -> Result<Value> {
+        self.send_cloud_core(agent_name, text, message_id, Some(expected_token))
+    }
+
+    fn send_cloud_core(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        expected_token: Option<&str>,
+    ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
+        check_send_generation(&record, expected_token)?;
         record.cloud()?;
         self.cloud_workspace_policy(&record)?;
         if record.session_value.is_some() && !record.paused {
@@ -3476,6 +3500,64 @@ exit 0
         assert_eq!(
             &create[create.len() - 2..],
             ["--skill=builder", "--narration"]
+        );
+    }
+
+    #[test]
+    fn direct_report_cloud_roster_brief_never_goes_to_a_replacement_that_won_the_lock_wait() {
+        // #3015: the cloud arm of the shared generation check. The
+        // send is proved waiting on the lifecycle lock before the
+        // record is replaced under it, so a token check made before
+        // the wait would pass and journal to the replacement.
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(None).unwrap();
+        let manager = fixture.manager();
+        let token = manager.load("sub-worker").unwrap().token;
+        manager
+            .send_cloud_for_generation("sub-worker", "the roster", Some("roster-0"), &token)
+            .unwrap();
+        let calls = fixture.calls().len();
+        let holder = manager.lock("sub-worker").unwrap();
+        let error = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                manager
+                    .send_cloud_for_generation("sub-worker", "the roster", Some("roster-1"), &token)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let report =
+                    crate::lock_wait::contention(&fixture.root.join("registry"), "sub-worker");
+                if report["waiters"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty())
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the send never registered as a waiter: {report}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut record = fixture.record();
+            record["token"] = json!("replacement-generation");
+            agent::atomic_json(
+                &fixture.root.join("registry/agents/sub-worker/agent.json"),
+                &record,
+            )
+            .unwrap();
+            drop(holder);
+            waiting.join().unwrap()
+        })
+        .unwrap_err();
+        assert!(error.contains("was replaced before this send"), "{error}");
+        assert_eq!(
+            fixture.calls().len(),
+            calls,
+            "the cloud replacement got a tool call"
         );
     }
 

@@ -1786,6 +1786,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             supersede_key,
             wait,
             &|_| {},
+            None,
+        )
+    }
+
+    /// [`Self::send_headless`] aimed at one generation (#3015), with
+    /// the roster brief's plain queueing: the token is checked under
+    /// the lifecycle lock, so a replacement that won the lock wait is
+    /// enqueued nothing.
+    pub(super) fn send_headless_for_generation(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        expected_token: &str,
+    ) -> Result<QueueResult> {
+        self.send_headless_inner(
+            agent_name,
+            text,
+            message_id,
+            false,
+            false,
+            None,
+            None,
+            Duration::ZERO,
+            &|_| {},
+            Some(expected_token),
         )
     }
 
@@ -1816,6 +1842,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             supersede_key,
             wait,
             receipt,
+            None,
         )
     }
 
@@ -1831,6 +1858,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         supersede_key: Option<&str>,
         wait: Duration,
         receipt: &dyn Fn(&str),
+        expected_token: Option<&str>,
     ) -> Result<QueueResult> {
         // #2834: the urgent flag alone raises the lifecycle-lock rank, as an
         // interactive urgent send does. `turnover --interrupt` sets it for its
@@ -1845,6 +1873,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let _lock = self.lock(agent_name)?;
             crate::relay::assert_sender_current(self).map_err(fail)?;
             let record = self.load(agent_name)?;
+            check_send_generation(&record, expected_token)?;
             self.enqueue_for(
                 &record,
                 text,
