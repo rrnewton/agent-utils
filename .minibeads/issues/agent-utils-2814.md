@@ -62,3 +62,32 @@ explicit-root throwaway proof are S2; lane lifecycle and launch records are late
 and renders the key and refuses every mutating/shell/image/removal verb project-wide while
 configured or recorded. No config key is deployed anywhere and S1 alone must not be deployed with
 one.
+
+M0 record (2026-12-12, [muse]; the disposable-image report and raw evidence are kept with the
+lane's scratch, summarized here so the landing record stands alone): substrate GO on one fully
+allocated btrfs image, with four conditions. (1) Simple quotas, level-0 limits, and
+unexpected-subvolume refusal: a nested subvolume escapes its parent's quota completely
+(detection, not prevention), snapshot subvolumes arrive unlimited, the owner pays for shared
+extents, over-quota is EDQUOT at write and at file creation, metadata is charged, and statvfs
+inside a lane reports the whole image. (2) A reserve floor in bytes: a fraction alone is
+disproven, because pinned metadata block groups are charged to nobody and chunk granularity,
+not a percentage of a tiny trial image, is the exposure; FIEMAP coverage plus flags and NOCOW
+is the attestation shape, and a quota is a ceiling, not a physical reservation, so only the
+admission sum plus reserve keeps neighbours writable. (3) Delete teardown as a pending sidecar,
+not a synchronous wait: return lag was the commit interval unsynced, and a stale qgroup at zero
+counts zero while one above zero counts and pauses. (4) Loop detach must also remove the device:
+discard_max_bytes=0 blocked FITRIM even after a discard remount, survived detach and rebind,
+and could not be raised again, while LOOP_CTL_REMOVE on the unbound device succeeded. Also
+measured: a second plain attach and a foreign mount of the same loop both succeed, so the census
+is load-bearing; identity was verified by kernel backing device and inode, never the rendered
+path. Unproven still: level-1 enforcement, metadata-full ENOSPC, compression charging in this
+shape, box-namespace identity, reserve at trial size, and host-full error modes; reserve at
+trial size and the sync question belong in the S2 throwaway proof before a real lane.
+
+S1 cold-review fold ([muse]): standing mounts re-prove simple quotas at ensure and launch;
+loop identity is LOOP_GET_STATUS64 in the root helper (verify-loop / detach-remove-loop, image
+owned by the invoking user, no offset/size-limit/read-only), a plain --find plus second census
+replaces --nooverlap so cleanup owns only its own device, and removal failure surfaces;
+non-regular or misshapen bind records refuse in both editions, targets are contained to slot
+roots and checked by target; coordinator box working directories inside a recorded slot take
+the launch check.

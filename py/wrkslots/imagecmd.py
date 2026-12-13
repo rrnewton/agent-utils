@@ -2623,6 +2623,7 @@ def _cmd_box(args: argparse.Namespace) -> int:
         cwd = Path(args.cwd).absolute() if args.cwd else config.root
         if not cwd.is_dir():
             raise _refuse(f"--cwd {cwd} is not a directory")
+        _assert_reservation_box_cwd(config, cwd)
         if settings.isolation != "cgroup":
             view = _agent_registry(view, cwd, create=not args.print_only)
         command = list(args.command)
@@ -2645,14 +2646,36 @@ def _assert_reservation_launch(config: object, slot: str, slot_type: str) -> Non
     from wrkslots import cli
 
     settings = getattr(config, "reservation_image", None)
-    if settings is None and not worktreesimage.record_path(
-        config.control, reservation=True  # type: ignore[attr-defined]
-    ).is_file():
+    if settings is None and not os.path.lexists(
+        worktreesimage.record_path(config.control, reservation=True)  # type: ignore[attr-defined]
+    ):
         return
     slot_path = cli._slot_directory(config, slot, slot_type)  # type: ignore[arg-type]
     try:
         worktreesimage.assert_reservation_launch_ok(
             config.control, slot, slot_path, settings, config.root  # type: ignore[attr-defined]
+        )
+    except worktreesimage.WorktreesImageError as exc:
+        raise _refuse(str(exc)) from exc
+
+
+def _assert_reservation_box_cwd(config: object, cwd: Path) -> None:
+    """Refuse a coordinator box landing in an unproven reservation slot."""
+
+    from wrkslots import cli
+
+    settings = getattr(config, "reservation_image", None)
+    if settings is None and not os.path.lexists(
+        worktreesimage.record_path(config.control, reservation=True)  # type: ignore[attr-defined]
+    ):
+        return
+    try:
+        worktreesimage.assert_reservation_box_cwd_ok(
+            config.control,  # type: ignore[attr-defined]
+            cwd,
+            settings,
+            config.root,  # type: ignore[attr-defined]
+            (config.worktrees, *cli._validate_bases(config)),  # type: ignore[attr-defined,arg-type]
         )
     except worktreesimage.WorktreesImageError as exc:
         raise _refuse(str(exc)) from exc
@@ -2905,6 +2928,9 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
                 )
             command = [args.slot, *command]
         cli._validate_name(args.name, "box name")
+        _assert_reservation_box_cwd(
+            config, Path(args.cwd).absolute() if args.cwd else config.root
+        )
     else:
         if args.slot is None:
             raise _refuse("shell-command needs a SLOT, or --box for a coordinator box")

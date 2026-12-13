@@ -274,7 +274,7 @@ mod reservation_render_tests {
             "default_lane_bytes:",
             "metadata_reserve_bytes:",
         ]
-        .iter()
+        .into_iter()
         .map(|key| text.find(key).expect(key))
         .collect();
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{text}");

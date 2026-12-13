@@ -124,9 +124,29 @@ pub(crate) fn parse_worktrees_image(
     Ok((Some(settings), None))
 }
 
-fn py_repr(value: &Value) -> String {
+/// A JSON value the way Python's `!r` spells it.
+pub(crate) fn py_repr(value: &Value) -> String {
     match value {
-        Value::String(text) => format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")),
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::String(text) => crate::storage_state::py_repr(text),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(py_repr).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(items) => format!(
+            "{{{}}}",
+            items
+                .iter()
+                .map(|(key, item)| format!(
+                    "{}: {}",
+                    crate::storage_state::py_repr(key),
+                    py_repr(item)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         other => other.to_string(),
     }
 }

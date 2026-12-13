@@ -25,8 +25,12 @@ class FakeRun:
     def __init__(self) -> None:
         self.calls: list[tuple[list[str], bool, str | None]] = []
         self.losetup_j: str = ""
+        self.losetup_j_after: str | None = None
+        self.found = False
         self.find_show: str = "/dev/loop7\n"
         self.fail_on: str | None = None
+        self.verify_fail_devices: set[str] = set()
+        self.fail_helper: dict[str, str] = {}
 
     def __call__(
         self,
@@ -39,10 +43,26 @@ class FakeRun:
         self.calls.append((list(argv), sudo, stdin))
         if self.fail_on is not None and argv[0] == self.fail_on:
             raise worktreesimage.WorktreesImageError(f"fake {argv[0]} failure")
+        if argv[:1] == ["--"]:  # the root image helper
+            operation, device = argv[4], argv[5]
+            if operation in self.fail_helper:
+                raise worktreesimage.WorktreesImageError(self.fail_helper[operation])
+            if operation == "verify-loop" and device in self.verify_fail_devices:
+                raise worktreesimage.WorktreesImageError(
+                    f"{device} is not backed by {argv[6]}"
+                )
         stdout = ""
         if argv[:2] == ["losetup", "-j"]:
-            stdout = self.losetup_j
+            if self.found:
+                stdout = (
+                    self.losetup_j_after
+                    if self.losetup_j_after is not None
+                    else f"{self.find_show.strip()}: [0803]:1234 ({argv[2]})\n"
+                )
+            else:
+                stdout = self.losetup_j
         elif argv[:3] == ["losetup", "--find", "--show"]:
+            self.found = True
             stdout = self.find_show
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
@@ -50,11 +70,18 @@ class FakeRun:
         return [call[0][0] for call in self.calls]
 
 
-@pytest.fixture()
+@pytest.fixture(autouse=True)
 def fake_run(monkeypatch: pytest.MonkeyPatch) -> FakeRun:
     fake = FakeRun()
     monkeypatch.setattr(worktreesimage, "_run", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def simple_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Standing/launch re-prove quotas through sudo btrfs; tests that
+    # judge quota itself override this.
+    monkeypatch.setattr(worktreesimage, "quota_mode_at", lambda *a: "simple")
 
 
 @pytest.fixture(autouse=True)
@@ -161,7 +188,13 @@ def test_attach_loop_fresh_attach_disables_discard(
     assert (device, attached) == ("/dev/loop7", True)
     argvs = [call[0] for call in fake_run.calls]
     assert argvs[0][:2] == ["losetup", "-j"]
-    assert ["losetup", "--find", "--show", "--nooverlap", str(image)] in argvs
+    # Not --nooverlap: that would return a racing hand's attachment
+    # as if it were this call's own (see the race test below).
+    assert ["losetup", "--find", "--show", str(image)] in argvs
+    helper = [argv for argv in argvs if argv[:1] == ["--"]]
+    assert helper and helper[0][2] == "-I"
+    assert helper[0][3].endswith("imagehelper.py")
+    assert helper[0][4:] == ["verify-loop", "/dev/loop7", str(image)]
     tee = [call for call in fake_run.calls if call[0][0] == "tee"]
     assert tee and tee[0][1] is True  # through the sudo gateway
     assert tee[0][0] == ["tee", "/sys/block/loop7/queue/discard_max_bytes"]
@@ -203,13 +236,14 @@ def test_attach_loop_detaches_when_discard_write_does_not_read_back_zero(
     _loop_sysfs(sys_block, "loop7", "4096", image)  # read-back never becomes 0
     with pytest.raises(worktreesimage.WorktreesImageError, match="discard"):
         worktreesimage.attach_loop(image)
-    argvs = [call[0] for call in fake_run.calls]
-    detach = argvs.index(["losetup", "-d", "/dev/loop7"])
-    # M0: discard_max_bytes=0 is one-way, so the detached device is
-    # removed from the pool, never returned trim-incapable.
-    assert argvs[detach + 1][-2:] == ["remove-loop", "/dev/loop7"]
-    assert argvs[detach + 1][-3].endswith("imagehelper.py")
-    assert fake_run.calls[detach + 1][1] is True
+    # M0: discard_max_bytes=0 is one-way, so one helper operation
+    # re-proves the backing, detaches, and removes the device from
+    # the pool, never returning it trim-incapable.
+    detach = [call for call in fake_run.calls if "detach-remove-loop" in call[0]]
+    assert len(detach) == 1 and detach[0][1] is True
+    assert detach[0][0][0] == "--"
+    assert detach[0][0][4:] == ["detach-remove-loop", "/dev/loop7", str(image)]
+    assert not any(call[0][:2] == ["losetup", "-d"] for call in fake_run.calls)
 
 
 def test_attach_loop_refuses_bad_device_name(
@@ -290,7 +324,7 @@ def test_ensure_reservation_refuses_non_simple_quota_mode(
         worktreesimage.ensure_reservation_image_mounted(tmp_path, control, _settings())
     argvs = [call[0] for call in fake_run.calls]
     assert ["umount", str(control / ".reservations-image")] in argvs
-    assert ["losetup", "-d", "/dev/loop7"] in argvs
+    assert any("detach-remove-loop" in argv for argv in argvs)
 
 
 # --- bind records --------------------------------------------------------
@@ -335,6 +369,9 @@ def _mounted_pair(tmp_path: Path, sys_block: Path) -> tuple[Path, Path, Path]:
         lambda records: {"lane-a": worktreesimage.BindRecord("lane-a")},
         reservation=True,
     )
+    fake = worktreesimage._run
+    if isinstance(fake, FakeRun):
+        fake.losetup_j = _losetup_j("/dev/loop7", image)
     return control, mount_dir, slot_path
 
 
@@ -353,7 +390,7 @@ def test_identity_accepts_matching_mount_table_entry(
 
 
 def test_identity_refuses_unmounted_and_wrong_backing(
-    tmp_path: Path, sys_block: Path
+    tmp_path: Path, sys_block: Path, fake_run: FakeRun
 ) -> None:
     control, mount_dir, slot_path = _mounted_pair(tmp_path, sys_block)
     reason = worktreesimage.reservation_slot_identity(
@@ -363,6 +400,8 @@ def test_identity_refuses_unmounted_and_wrong_backing(
     other = tmp_path / "other.img"
     other.write_bytes(b"y")
     _loop_sysfs(sys_block, "loop8", "0", other)
+    # Kernel identity, not the rendered path: the helper refuses.
+    fake_run.verify_fail_devices = {"/dev/loop8"}
     entries = [
         _entry(mount_dir, source="/dev/loop8", device="0:86"),
         _entry(slot_path, source="/dev/loop8", device="0:86", root="/lane-a"),
@@ -370,7 +409,7 @@ def test_identity_refuses_unmounted_and_wrong_backing(
     reason = worktreesimage.reservation_slot_identity(
         slot_path, control, _settings(), tmp_path, entries=entries, ino=256
     )
-    assert reason is not None and "backed by" in reason
+    assert reason is not None and "not backed by" in reason
 
 
 def test_identity_refuses_wrong_root_and_non_subvolume(
@@ -433,9 +472,12 @@ def test_config_key_parses_and_scopes_by_machine(tmp_path: Path) -> None:
     assert settings is None and skipped is not None and "host-b" in skipped
 
 
-def test_old_reader_refuses_the_new_key_by_name() -> None:
-    # The exclusion mechanism: a reader whose allowed set predates the
-    # key refuses it naming the key (existing _exact_keys behaviour).
+def test_exact_keys_mechanism_and_deployment_fence() -> None:
+    # Not an old-reader proof: an old reader handed ignorable_keys
+    # naming the key would ignore it, so deployment order (reader
+    # first, key never ignorable) is the fence, and this code refuses
+    # to write that combination (test_ignorable_keys_... below). Here
+    # only the exact-keys mechanism a reader without the key applies.
     with pytest.raises(cli.StateError, match="reservation_image"):
         cli._exact_keys(
             {"reservation_image": {}},
@@ -569,9 +611,22 @@ def test_key_absent_load_runs_no_reservation_calls(
         "heartbeat_ttl_seconds: 3600\nliveness_command: bin/agent-liveness\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(worktreesimage, "ensure_image_mounted", lambda *a: None)
-    monkeypatch.setattr(worktreesimage, "ensure_binds", lambda *a, **k: [])
+    established: list[str] = []
+    monkeypatch.setattr(
+        worktreesimage, "ensure_image_mounted", lambda *a: established.append("image")
+    )
+    monkeypatch.setattr(
+        worktreesimage,
+        "ensure_reservation_image_mounted",
+        lambda *a: established.append("reservation"),
+    )
+    def binds(*_a: object, **_k: object) -> list[str]:
+        established.append("binds")
+        return []
+
+    monkeypatch.setattr(worktreesimage, "ensure_binds", binds)
     config = cli._load_config(str(root), None)
+    assert established == []
     assert config.reservation_image is None
     assert config.reservation_image_state == "disabled"
     assert fake_run.calls == []
@@ -620,7 +675,7 @@ def test_ensure_quota_failure_keeps_reused_device_attached(
         worktreesimage.ensure_reservation_image_mounted(tmp_path, control, _settings())
     argvs = [call[0] for call in fake_run.calls]
     assert ["umount", str(control / ".reservations-image")] in argvs
-    assert not any(call[0][:2] == ["losetup", "-d"] for call in fake_run.calls)
+    assert not any("detach-remove-loop" in call[0] for call in fake_run.calls)
 
 
 def test_launch_refusal_wired_through_cmd_run(
@@ -742,24 +797,35 @@ def test_ignorable_keys_must_not_list_reservation_image(tmp_path: Path) -> None:
         )
 
 
-def test_remove_loop_number_only_unbound_discard_disabled(tmp_path: Path) -> None:
+def test_helper_loop_status_is_kernel_identity(tmp_path: Path) -> None:
+    import os
+
     from wrkslots import imagehelper
 
-    queue = tmp_path / "loop7" / "queue"
-    queue.mkdir(parents=True)
-    (queue / "discard_max_bytes").write_text("0\n", encoding="utf-8")
-    assert imagehelper._remove_loop_number("/dev/loop7", str(tmp_path)) == 7
-    (queue / "discard_max_bytes").write_text("4096\n", encoding="utf-8")
-    with pytest.raises(imagehelper.HelperError, match="discard-capable"):
-        imagehelper._remove_loop_number("/dev/loop7", str(tmp_path))
-    (queue / "discard_max_bytes").write_text("0\n", encoding="utf-8")
-    loop = tmp_path / "loop7" / "loop"
-    loop.mkdir()
-    (loop / "backing_file").write_text("/img\n", encoding="utf-8")
-    with pytest.raises(imagehelper.HelperError, match="still bound"):
-        imagehelper._remove_loop_number("/dev/loop7", str(tmp_path))
-    with pytest.raises(imagehelper.HelperError, match="whole loop"):
-        imagehelper._remove_loop_number("/dev/sda", str(tmp_path))
+    image = tmp_path / "res.img"
+    image.write_bytes(b"x")
+    info = image.stat()
+    dev = (os.major(info.st_dev), os.minor(info.st_dev))
+    plain = (dev, info.st_ino, 0, 0, 0)
+    imagehelper._check_loop_status("/dev/loop7", plain, str(image), info)
+    # Another inode (what a symlink swapped in at the rendered sysfs
+    # path would hide), an offset, a size limit, and read-only refuse.
+    for status in (
+        (dev, info.st_ino + 1, 0, 0, 0),
+        ((dev[0], dev[1] + 1), info.st_ino, 0, 0, 0),
+        (dev, info.st_ino, 4096, 0, 0),
+        (dev, info.st_ino, 0, 4096, 0),
+        (dev, info.st_ino, 0, 0, imagehelper._LO_FLAGS_READ_ONLY),
+    ):
+        with pytest.raises(imagehelper.HelperError):
+            imagehelper._check_loop_status("/dev/loop7", status, str(image), info)
+    assert imagehelper._loop_number("/dev/loop7") == 7
+    for device in ("/dev/sda", "/dev/loop7p1", "loop7", "/dev/loop"):
+        with pytest.raises(imagehelper.HelperError, match="whole loop"):
+            imagehelper._loop_number(device)
+    # No unverified removal operation survives in the helper table.
+    assert "remove-loop" not in imagehelper._OPERATIONS
+    assert {"verify-loop", "detach-remove-loop"} <= set(imagehelper._OPERATIONS)
 
 
 def test_standing_discard_option_and_foreign_mount_refuse(
@@ -850,3 +916,259 @@ def test_rust_writer_gate_classifies_every_verb() -> None:
     assert len(classified) == len(variants)
     for verb in ("run", "box", "init", "clean-caches"):
         assert f'"{verb}"' in text.split("const PY_ONLY")[1].split("];")[0]
+
+
+# --- cold-review folds: standing quota, race, records, box --------------
+
+
+def _standing(
+    tmp_path: Path, sys_block: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path, list[slotimage.MountEntry]]:
+    control, mount_dir, slot_path = _mounted_pair(tmp_path, sys_block)
+    entries = [
+        _entry(mount_dir, source="/dev/loop7", device="0:85"),
+        _entry(slot_path, source="/dev/loop7", device="0:85", root="/lane-a"),
+    ]
+    monkeypatch.setattr(worktreesimage, "host_mount_table", lambda: entries)
+    return control, mount_dir, slot_path, entries
+
+
+def test_standing_full_quota_refuses_ensure_and_launch(
+    tmp_path: Path, sys_block: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control, _mount, slot_path, _e = _standing(tmp_path, sys_block, monkeypatch)
+    monkeypatch.setattr(worktreesimage, "quota_mode_at", lambda *a: "full")
+    with pytest.raises(worktreesimage.WorktreesImageError, match="quota mode is full"):
+        worktreesimage.ensure_reservation_image_mounted(tmp_path, control, _settings())
+    with pytest.raises(worktreesimage.WorktreesImageError, match="quota mode is full"):
+        worktreesimage.assert_reservation_launch_ok(
+            control, "lane-a", slot_path, _settings(), tmp_path
+        )
+
+
+def test_standing_no_quota_ensure_enables_simple_launch_refuses(
+    tmp_path: Path, sys_block: Path, fake_run: FakeRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control, _mount, slot_path, _e = _standing(tmp_path, sys_block, monkeypatch)
+    monkeypatch.setattr(worktreesimage, "quota_mode_at", lambda *a: "none")
+    with pytest.raises(worktreesimage.WorktreesImageError, match="quota mode is none"):
+        worktreesimage.assert_reservation_launch_ok(
+            control, "lane-a", slot_path, _settings(), tmp_path
+        )
+    modes = iter(["none", "simple"])
+    monkeypatch.setattr(worktreesimage, "quota_mode_at", lambda *a: next(modes))
+    worktreesimage.ensure_reservation_image_mounted(tmp_path, control, _settings())
+    assert any(
+        call[0][:4] == ["btrfs", "quota", "enable", "--simple"]
+        for call in fake_run.calls
+    )
+
+
+def test_read_only_image_or_slot_mount_refuses(
+    tmp_path: Path, sys_block: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control, _mount, slot_path, entries = _standing(tmp_path, sys_block, monkeypatch)
+    for index in (0, 1):
+        object.__setattr__(entries[index], "options", "ro,noatime")
+        reason = worktreesimage.reservation_slot_identity(
+            slot_path, control, _settings(), tmp_path, entries=entries, ino=256
+        )
+        assert reason is not None and "read-only" in reason
+        object.__setattr__(entries[index], "options", "rw,noatime")
+
+
+def test_attach_race_detaches_only_own_device_and_surfaces_failure(
+    tmp_path: Path, fake_run: FakeRun, sys_block: Path
+) -> None:
+    image = tmp_path / "reservations.img"
+    image.write_bytes(b"x")
+    _loop_sysfs(sys_block, "loop7", "0", image)
+    # Another hand attached loop9 in the census-to-attach race.
+    fake_run.losetup_j_after = _losetup_j("/dev/loop7", image) + _losetup_j(
+        "/dev/loop9", image
+    )
+    with pytest.raises(worktreesimage.WorktreesImageError, match="loop9"):
+        worktreesimage.attach_loop(image)
+    detach = [call[0] for call in fake_run.calls if "detach-remove-loop" in call[0]]
+    assert [argv[5] for argv in detach] == ["/dev/loop7"]
+    fake_run.found = False
+    fake_run.fail_helper = {"detach-remove-loop": "device busy"}
+    with pytest.raises(
+        worktreesimage.WorktreesImageError, match="also failed: device busy"
+    ):
+        worktreesimage.attach_loop(image)
+
+
+def test_reused_unverified_device_is_not_detached(
+    tmp_path: Path, fake_run: FakeRun, sys_block: Path
+) -> None:
+    image = tmp_path / "reservations.img"
+    image.write_bytes(b"x")
+    fake_run.losetup_j = _losetup_j("/dev/loop9", image)
+    fake_run.verify_fail_devices = {"/dev/loop9"}
+    _loop_sysfs(sys_block, "loop9", "0", image)
+    with pytest.raises(worktreesimage.WorktreesImageError, match="not backed"):
+        worktreesimage.attach_loop(image)
+    assert not any("detach-remove-loop" in call[0] for call in fake_run.calls)
+
+
+def test_reservation_records_fail_closed_and_validate_shape(tmp_path: Path) -> None:
+    import json as _json
+
+    control = tmp_path / "worktrees"
+    path = worktreesimage.record_path(control, reservation=True)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / "missing.json")  # broken symlink, not absence
+    with pytest.raises(worktreesimage.WorktreesImageError, match="malformed reservation"):
+        worktreesimage.load_bind_records(control, reservation=True)
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(worktreesimage.WorktreesImageError, match="not a regular"):
+        worktreesimage.load_bind_records(control, reservation=True)
+    path.rmdir()
+    slots = tmp_path / "slots"
+    bad: list[object] = [
+        {"binds": {"../../evil": {"subvolume": "../../evil"}}},
+        {"binds": {"lane-a": {"subvolume": "../../etc"}}},
+        {"binds": {"lane-a": {"subvolume": "other"}}},
+        {"binds": {"lane-a": "lane-a"}},
+        {"binds": {"lane-a": {"subvolume": "lane-a", "target": "/etc"}}},
+        {"binds": {"lane-a": {"subvolume": "lane-a", "target": "relative/lane-a"}}},
+        {"binds": {"lane-a": {"subvolume": "lane-a", "target": f"{slots}/../lane-a"}}},
+        {"binds": {"lane-a": {"subvolume": "lane-a", "mount_id": True}}},
+        {"binds": {"lane-a": {"subvolume": "lane-a", "extra": 1}}},
+        {"binds": {}, "extra": 1},
+    ]
+    for payload in bad:
+        path.write_text(_json.dumps(payload), encoding="utf-8")
+        with pytest.raises(
+            worktreesimage.WorktreesImageError, match="malformed reservation"
+        ):
+            worktreesimage.load_bind_records(control, reservation=True)
+    real = tmp_path / "real.json"
+    real.write_text('{"binds": {}}', encoding="utf-8")
+    path.unlink()
+    path.symlink_to(real)  # a live symlink is refused too
+    with pytest.raises(worktreesimage.WorktreesImageError, match="malformed reservation"):
+        worktreesimage.load_bind_records(control, reservation=True)
+
+
+def test_record_target_outside_slot_roots_refuses_before_sudo(
+    tmp_path: Path, fake_run: FakeRun
+) -> None:
+    control = tmp_path / "worktrees"
+    slots = control / "slots"
+    slots.mkdir(parents=True)
+    worktreesimage._update_bind_records(
+        control,
+        lambda r: {
+            "lane-a": worktreesimage.BindRecord(
+                "lane-a", target=str(tmp_path / "elsewhere" / "lane-a")
+            )
+        },
+        reservation=True,
+    )
+    with pytest.raises(worktreesimage.WorktreesImageError, match="outside the slot roots"):
+        worktreesimage.ensure_binds(
+            control, control / ".reservations-image", slots, reservation=True
+        )
+    assert fake_run.calls == []
+
+
+def test_launch_checks_records_by_target_as_well_as_name(
+    tmp_path: Path, sys_block: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control, _mount, slot_path = _mounted_pair(tmp_path, sys_block)
+    # Re-key the record so only its target names this path.
+    worktreesimage._update_bind_records(
+        control,
+        lambda r: {"lane-a": worktreesimage.BindRecord("lane-a", target=str(slot_path))},
+        reservation=True,
+    )
+    monkeypatch.setattr(worktreesimage, "host_mount_table", lambda: [])
+    with pytest.raises(worktreesimage.WorktreesImageError, match="recorded reservation target"):
+        worktreesimage.assert_reservation_launch_ok(
+            control, "other", slot_path, _settings(), tmp_path
+        )
+    # A named record pointing at another root never launches here.
+    worktreesimage._update_bind_records(
+        control,
+        lambda r: {
+            "lane-a": worktreesimage.BindRecord(
+                "lane-a", target=str(tmp_path / "validate" / "lane-a")
+            )
+        },
+        reservation=True,
+    )
+    with pytest.raises(worktreesimage.WorktreesImageError, match="recorded at"):
+        worktreesimage.assert_reservation_launch_ok(
+            control, "lane-a", slot_path, _settings(), tmp_path
+        )
+
+
+def test_box_cwd_inside_unproven_reservation_slot_refuses(
+    tmp_path: Path, sys_block: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+
+    from wrkslots import imagecmd
+
+    control, _mount, slot_path = _mounted_pair(tmp_path, sys_block)
+    monkeypatch.setattr(worktreesimage, "host_mount_table", lambda: [])
+    roots = (slot_path.parent,)
+    with pytest.raises(worktreesimage.WorktreesImageError, match="lane-a"):
+        worktreesimage.assert_reservation_box_cwd_ok(
+            control, slot_path / "sub", _settings(), tmp_path, roots
+        )
+    worktreesimage.assert_reservation_box_cwd_ok(
+        control, tmp_path, _settings(), tmp_path, roots
+    )
+
+    class FakeConfig:
+        pass
+
+    config = FakeConfig()
+    config.control = control  # type: ignore[attr-defined]
+    config.root = tmp_path  # type: ignore[attr-defined]
+    config.worktrees = slot_path.parent  # type: ignore[attr-defined]
+    config.validate_root = None  # type: ignore[attr-defined]
+    config.reservation_image = _settings()  # type: ignore[attr-defined]
+    config.sandbox_settings = object()  # type: ignore[attr-defined]
+    monkeypatch.setattr(imagecmd, "_config", lambda _args: config)
+    monkeypatch.setattr(imagecmd, "_override_settings", lambda s, _a: s)
+    monkeypatch.setattr(imagecmd, "box_view", lambda *a: object())
+    # box: the settings object is only read after the cwd check.
+    class Settings:
+        coordinator_writable = "project"
+
+    config.sandbox_settings = Settings()  # type: ignore[attr-defined]
+    args = argparse.Namespace(
+        name="coord", cwd=str(slot_path), command=["true"], print_only=False
+    )
+    with pytest.raises(Exception, match="lane-a"):
+        imagecmd._cmd_box(args)
+    shell = argparse.Namespace(
+        box=True, slot=None, name="coord", cwd=str(slot_path), command=[],
+        checkout_alias=None, raw_arguments=[],
+    )
+    with pytest.raises(Exception, match="lane-a"):
+        imagecmd._cmd_shell_command(shell)
+
+
+def test_reservation_bytes_are_i64_in_both_editions() -> None:
+    for key in ("size_bytes", "default_lane_bytes", "metadata_reserve_bytes"):
+        with pytest.raises(worktreesimage.WorktreesImageError, match=key):
+            worktreesimage.reservation_settings_from_obj(
+                _section(**{key: 2**63 + 5, "size_bytes": 2**63 - 1}
+                           if key != "size_bytes" else {key: 2**63 + 5})
+            )
+
+def test_standing_second_attachment_refuses(
+    tmp_path: Path, sys_block: Path, fake_run: FakeRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control, _mount, slot_path, _e = _standing(tmp_path, sys_block, monkeypatch)
+    fake_run.losetup_j += _losetup_j("/dev/loop9", tmp_path / "reservations.img")
+    with pytest.raises(worktreesimage.WorktreesImageError, match="loop9"):
+        worktreesimage.assert_reservation_launch_ok(
+            control, "lane-a", slot_path, _settings(), tmp_path
+        )

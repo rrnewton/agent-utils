@@ -4132,11 +4132,12 @@ running; there is no setting that points wrkslots at a second copy. Read the war
 user-writable copies before writing any sudoers rule for it. In a coordinator box the same
 sudo command is reached through the user's systemd manager, so the mount lands in the host
 namespace. Image creation (`chattr`, truncation, `mkfs.ext4`), the truncation that starts a
-grow, and every FUSE mount run without privilege. This list is the per-slot kernel backend
-only. The worktrees image, root sandbox isolation and cgroup limits run their own direct
-`sudo -n` commands, so a grant for this helper does not enable them.
+grow, and every FUSE mount run without privilege. This list is every helper operation: the per-slot kernel backend, plus the
+reservation image's two loop operations (#2814). The worktrees and reservation image mounts
+themselves, root sandbox isolation and cgroup limits run their own direct `sudo -n` commands,
+so a grant for this helper does not enable them.
 
-The helper accepts exactly these six operations, with exactly these arguments. An unknown
+The helper accepts exactly these eight operations, with exactly these arguments. An unknown
 operation or the wrong number of arguments prints its usage and exits 2, and an option an
 operation does not list is refused:
 
@@ -4147,6 +4148,8 @@ rmdir-lost-found IMAGE MOUNT-POINT
 trim IMAGE MOUNT-POINT
 grow IMAGE MOUNT-POINT
 detach-orphan DEVICE IMAGE MOUNT-POINT
+verify-loop DEVICE IMAGE
+detach-remove-loop DEVICE IMAGE
 ```
 
 Every operation requires an effective uid of 0 and a non-zero `SUDO_UID`, as recorded by
@@ -4214,7 +4217,7 @@ skipped, and a device it cannot inspect for any other reason refuses the operati
   mounted device's sysfs entry, never from an argument. The helper does not check that the
   file grew, so `resize2fs` decides what a same-size device means, and it runs as root on a
   file system the invoking user owns and could have written by hand.
-- **`detach-orphan DEVICE IMAGE MOUNT-POINT`** is the one operation that cannot run the
+- **`detach-orphan DEVICE IMAGE MOUNT-POINT`** is the one mount operation that cannot run the
   existing-mount check, because the image file was deleted while still loop-mounted and its
   device and inode no longer exist. `DEVICE` must be `/dev/loop` followed by digits. The
   backing file the kernel renders in `/sys/block/loopN/loop/backing_file` must end in
@@ -4229,6 +4232,17 @@ skipped, and a device it cannot inspect for any other reason refuses the operati
   `umount2` on that path with `UMOUNT_NOFOLLOW`, refusing a busy mount rather than unmounting
   lazily, and issue `LOOP_CLR_FD` on the device, where an already-autocleared device is
   success. It prints the device, deleted image and mount point it acted on.
+
+- **`verify-loop DEVICE IMAGE`** and **`detach-remove-loop DEVICE IMAGE`** serve the reservation
+  image (#2814). `DEVICE` must be a whole `/dev/loopN`; `IMAGE` is opened without following a
+  link and must be a regular file owned by `SUDO_UID`, so no invoker can name another user's
+  device. The device is opened read-write and `LOOP_GET_STATUS64` on that descriptor must name
+  exactly the image by host device and inode, with no offset, no size limit and not read-only;
+  the backing path sysfs renders is never read. `verify-loop` then closes it and changes
+  nothing. `detach-remove-loop` issues `LOOP_CLR_FD` on the same verified descriptor, so no
+  rebind can slip between check and detach, then `LOOP_CTL_REMOVE` on `/dev/loop-control`:
+  a reservation device's disabled discard queue is one-way, so it is removed from the pool
+  rather than returned trim-incapable, and a busy removal is an error.
 
 **A loop mount whose backing image was deleted** is what `detach-orphan` exists for: a teardown
 that removed the slot tree under a live mount, for example, leaves the loop device stranded,
@@ -4257,6 +4271,10 @@ slot layout wrkslots happens to call it with:
   user-writable record, not root-owned evidence. The deleted backing string, the
   `slot-images/<type>/<slot>/` shape and the mount table are the whole check, so it can detach
   any mount on the host that meets that shape, including another user's stranded slot image.
+- `verify-loop` and `detach-remove-loop` have no registry or path allowlist either. Whoever
+  holds the grant can verify, and detach and remove, any loop device backed plainly by a
+  regular file they own, whether or not wrkslots attached it; the kernel still decides what a
+  detach of a device other holders keep means, and a busy removal refuses.
 - Descriptors pin most of the work, with path-shaped ends. `mount` names the loop device by
   its `/dev` path while holding it open, and checks the mount-point path afterwards. `umount`
   and `detach-orphan` call `umount2` on a path, after the checks above and with
@@ -4292,7 +4310,7 @@ alice ALL=(root) NOPASSWD: /usr/bin/true "", /usr/bin/python3.12 -I /usr/local/l
   that check on this grant and is then denied at its own helper.
 - **The `*` is the helper's arguments, and it matches across whitespace**, as sudoers wildcards
   in command arguments do. The interpreter, `-I` and the helper path before it are fixed, and
-  the helper refuses an operation or option outside the six above. Split the entry into one per
+  the helper refuses an operation or option outside the eight above. Split the entry into one per
   operation (`... imagehelper.py mount *`, and so on) to withhold `detach-orphan`, which only
   the recovery command needs, or to make an upgrade that adds an operation ask for a new rule.
   As written, `*` grants whatever operations the installed helper grows.
@@ -4329,23 +4347,41 @@ Lane and reserve bytes are required integers with no wrkslots defaults, so an un
 representable; the reserve is a byte floor for metadata and block-group pinning, never a fraction
 alone. Filesystem, mount, layout, and quota mode are not choices: btrfs, kernel binds, simple
 quotas only (a full-qgroup image refuses, with no fallback), and level-0 limits when lanes land.
-The key is a storage fence: `ignorable_keys` must not list it, and a reader that does not know it
-refuses the configuration naming the key. With the section absent, behaviour and config rendering
+The key is a storage fence, and deployment order is part of it: deploy a reader that knows the
+key before adding it, and never list it in `ignorable_keys` (current code refuses that
+combination; an old reader told to ignore the key would). With the section absent, behaviour and config rendering
 are exactly as before.
 
-The image mounts at `<control>/.reservations-image` by explicit `losetup --nooverlap` attach, with
-the loop queue's `discard_max_bytes` written 0 and read back, then `nodiscard`. That queue setting
-is one-way for a loop device's lifetime, so a self-attached device is detached and removed from
-the pool (`LOOP_CTL_REMOVE`) rather than returned trim-incapable. Establishing loads re-check a
-standing mount from the host mount table and refuse by name a wrong backing, a second attachment
-or foreign mount (`reservation-image-identity-mismatch`), or a discard queue or `discard`
-superblock option (`reservation-image-discard-capable`); read-only loads only classify and run no
-privileged call. Bind records live in `<control>/reservations/bind-records.json`, separate from
-the worktrees image's, and a recorded slot launches only when its mount-table identity (filesystem
-major:minor, recorded subvolume root, inode 256, verified loop backing) matches. The Rust edition
-validates and renders the section identically and keeps its readers, but every mutating, shell,
-image, and removal verb refuses `reservation-image-rust-refused` while the image applies on this
-host or reservation records exist; Python is the only writer.
+The image mounts at `<control>/.reservations-image` by explicit loop attach: a census first, a
+plain `losetup --find` (never `--nooverlap`, which could return a racing hand's attachment as
+this call's own), a census again, kernel verification of the device in the root helper
+(`verify-loop`: `LOOP_GET_STATUS64` device and inode, no offset, size limit or read-only flag,
+image owned by the invoking user), the loop queue's `discard_max_bytes` written 0 and read back,
+then `nodiscard`. That queue setting is one-way for a loop device's lifetime, so a self-attached
+device is detached and removed from the pool in one verified helper operation
+(`detach-remove-loop`, `LOOP_CTL_REMOVE`) rather than returned trim-incapable, and a failed
+removal is reported, never suppressed. Establishing loads and every launch re-prove a standing
+mount and refuse by name a wrong backing, a second attachment, foreign or read-only mount
+(`reservation-image-identity-mismatch`), a discard queue or `discard` superblock option
+(`reservation-image-discard-capable`), or quotas that are not simple
+(`reservation-image-quota-mode`; ensure enables `--simple` when quotas are off, full qgroups
+refuse with no fallback). Read-only loads only classify and run no privileged call, and an
+establishing failure that only warned cannot launch anything: launch re-proves all of it.
+
+Bind records live in `<control>/reservations/bind-records.json`, separate from the worktrees
+image's. Only a missing path is absence: a symlink, directory or other non-regular record
+refuses in both editions, and a reservation record must be a shape the binder could write (a
+slot name, that slot as its subvolume, a normalized target naming the slot or its fenced
+sibling under one of the project's slot roots) before any privileged bind. A recorded slot
+launches only when its mount-table identity (filesystem major:minor, recorded subvolume root,
+inode 256, read-write, kernel-verified loop backing, simple quotas) matches, judged by target
+as well as by name; a coordinator `box` or `shell-command --box` whose working directory is
+inside a recorded slot is refused on the same check. A box landing elsewhere still has the
+project writable, as coordinator boxes do: not writing into an unproven slot from there remains
+the coordinator's responsibility. The Rust edition validates and renders the section identically
+and keeps its readers, but every mutating, shell, image, and removal verb refuses
+`reservation-image-rust-refused` while the image applies on this host or reservation records
+exist; Python is the only writer.
 
 ## One image for every slot: the worktrees image
 

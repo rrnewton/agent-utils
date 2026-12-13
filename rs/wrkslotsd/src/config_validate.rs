@@ -995,19 +995,24 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
     let filesystem = match section.get("fs") {
         None => "btrfs",
         Some(value) => value.as_str().ok_or_else(|| {
-            format!("configuration.worktrees_image.fs must be one of btrfs, not {value:?}")
+            format!(
+                "configuration.worktrees_image.fs must be one of btrfs, not {}",
+                crate::worktrees_image::py_repr(value)
+            )
         })?,
     };
     if filesystem != "btrfs" {
         return Err(format!(
-            "configuration.worktrees_image.fs must be one of btrfs, not {filesystem:?}"
+            "configuration.worktrees_image.fs must be one of btrfs, not {}",
+            crate::storage_state::py_repr(filesystem)
         ));
     }
     let mount = match section.get("mount") {
         None => "kernel",
         Some(value) => value.as_str().ok_or_else(|| {
             format!(
-                "configuration.worktrees_image.mount must be one of kernel, auto, not {value:?}"
+                "configuration.worktrees_image.mount must be one of kernel, auto, not {}",
+                crate::worktrees_image::py_repr(value)
             )
         })?,
     };
@@ -1021,7 +1026,8 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
     }
     if !matches!(mount, "kernel" | "auto") {
         return Err(format!(
-            "configuration.worktrees_image.mount must be one of kernel, auto, not {mount:?}"
+            "configuration.worktrees_image.mount must be one of kernel, auto, not {}",
+            crate::storage_state::py_repr(mount)
         ));
     }
     let quota = match section.get("slot_quota_bytes") {
@@ -1278,6 +1284,20 @@ pub(crate) fn arm_reservation_writer_gate(verb: Option<&'static str>) {
 /// file counts: unreadable reservation state is never read as none.
 fn reservation_records_detail(control: &Path) -> Option<String> {
     let path = control.join("reservations").join("bind-records.json");
+    // Absence is only a missing path: a symlink (broken or not), a
+    // directory, or any non-regular record counts, exactly as the
+    // Python loader refuses it.
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("{} cannot be read ({error})", path.display())),
+        Ok(metadata) if !metadata.is_file() => {
+            return Some(format!(
+                "malformed reservation bind record: {} is not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,

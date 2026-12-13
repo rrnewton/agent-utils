@@ -8,8 +8,8 @@ prints, and both must agree, including refusal messages on bad fixtures.
 from __future__ import annotations
 
 import dataclasses
-import os
 import json
+import os
 import socket
 import subprocess
 from pathlib import Path
@@ -630,6 +630,18 @@ _RESERVATION = (
             _RESERVATION.replace("res.img", "worktrees/res.img"),
             "must live outside the slots directory",
         ),
+        (
+            _RESERVATION.replace("2147483648", "9223372036854775813"),
+            "configuration.reservation_image.size_bytes must be an integer",
+        ),
+        (
+            "worktrees_image: {path: wt.img, size_bytes: 2147483648, fs: 123}\n",
+            "configuration.worktrees_image.fs must be one of btrfs, not 123",
+        ),
+        (
+            "worktrees_image: {path: wt.img, size_bytes: 2147483648, mount: true}\n",
+            "configuration.worktrees_image.mount must be one of kernel, auto, not True",
+        ),
     ],
 )
 def test_reservation_config_refusals_match_python(
@@ -665,20 +677,49 @@ _RUST_WRITER_VERBS: list[tuple[str, ...]] = [
     ("shell-command", "--root", "{root}", "lane-a"),
     ("remove", "lane-a", "--coordinator-pid", "1", "--expected-generation", "1",
      "--root", "{root}"),
-    ("freeze", "set", "reason", "--root", "{root}"),
+    ("freeze", "--root", "{root}", "set", "reason"),
     ("config", "convert", "--to", "yaml", "--root", "{root}"),
 ]
 
 
+def _tree(root: Path) -> dict[str, bytes | None]:
+    return {
+        str(path.relative_to(root)): (
+            None if path.is_dir() and not path.is_symlink() else path.read_bytes()
+        )
+        for path in sorted(root.rglob("*"))
+    }
+
+
 def test_rust_writers_refuse_reservation_configured(tmp_path: Path) -> None:
     root = _root(tmp_path, _RESERVATION)
-    before = (root / ".wrkslots.yml").read_bytes()
+    before = _tree(root)
     for argv in _RUST_WRITER_VERBS:
         result = _rust_verb(root, *argv)
         assert result.returncode != 0, argv
         assert "reservation-image-rust-refused" in result.stderr, (argv, result.stderr)
-    assert (root / ".wrkslots.yml").read_bytes() == before
+    assert _tree(root) == before  # nothing written anywhere in the project
     assert _rust(root).returncode == 0  # readers keep working
+
+
+@pytest.mark.parametrize("kind", ["broken-symlink", "symlink", "directory"])
+def test_rust_writers_refuse_non_regular_reservation_records(
+    tmp_path: Path, kind: str
+) -> None:
+    root = _root(tmp_path)
+    path = root / "worktrees" / "reservations" / "bind-records.json"
+    path.parent.mkdir()
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "broken-symlink":
+        path.symlink_to(tmp_path / "missing.json")
+    else:
+        real = tmp_path / "real.json"
+        real.write_text('{"binds": {}}', encoding="utf-8")
+        path.symlink_to(real)
+    result = _rust_verb(root, "ensure-states", "--root", "{root}")
+    assert result.returncode != 0
+    assert "reservation-image-rust-refused" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize(

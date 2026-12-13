@@ -6622,6 +6622,7 @@ def _config_from_raw(
                     worktreesimage.reservation_image_mount_dir(config.control),
                     config.worktrees,
                     reservation=True,
+                    slot_roots=(config.worktrees, *_validate_bases(config)),
                 )
             except worktreesimage.WorktreesImageError as exc:
                 res_failure = str(exc)
