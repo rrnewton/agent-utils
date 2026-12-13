@@ -8,7 +8,7 @@
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 
-use crate::config::{Config, CARGO_ALWAYS_DENIED};
+use crate::config::{Config, CARGO_ALWAYS_DENIED, NIX_ALWAYS_DENIED};
 use crate::error::{HerdrRunError, Result};
 use crate::textfmt::quote;
 
@@ -140,6 +140,161 @@ fn control_refusal(value: &str, what: &str) -> Option<HerdrRunError> {
     })
 }
 
+fn validate_nix(args: &[String]) -> Result<()> {
+    let Some(first) = args.first() else {
+        return Err(HerdrRunError::refused(
+            "nix requires its subcommand as the first token",
+        ));
+    };
+    if ["shell", "develop", "run", "eval", "repl"].contains(&first.as_str()) {
+        return Err(HerdrRunError::refused(format!(
+            "nix {first} is denied everywhere"
+        )));
+    }
+    if first.starts_with('-') {
+        return Err(HerdrRunError::refused(
+            "nix requires its subcommand as the first token",
+        ));
+    }
+    let second: &[&str] = match first.as_str() {
+        "store" => &["cat", "info", "ls", "path-from-hash-part", "ping", "verify"],
+        "config" => &["check", "show"],
+        "flake" => &["check", "lock", "metadata", "show", "update"],
+        "derivation" => &["show"],
+        "hash" => &["file", "path"],
+        _ => &[],
+    };
+    if !second.is_empty() && !args.get(1).is_some_and(|x| second.contains(&x.as_str())) {
+        return Err(HerdrRunError::refused(format!(
+            "nix {first} requires one of: {}",
+            second.join(", ")
+        )));
+    }
+    const OPTIONS: &[&str] = &[
+        "--extra-experimental-features",
+        "--all-systems",
+        "--sri",
+        "--no-link",
+        "--print-out-paths",
+        "--out-link",
+        "--max-jobs",
+        "-j",
+        "--cores",
+        "--log-format",
+        "--print-build-logs",
+        "-L",
+        "-v",
+        "--verbose",
+        "--offline",
+        "--show-trace",
+        "--no-write-lock-file",
+        "--recreate-lock-file",
+        "--update-input",
+        "--to",
+        "--from",
+        "--all",
+        "--recursive",
+        "--type",
+        "--json",
+        "--size",
+        "--closure-size",
+        "--sigs",
+        "--derivation",
+        "--no-pretty",
+        "--keep-going",
+        "-k",
+        "--dry-run",
+        "--refresh",
+        "--no-registries",
+        "--tarball-ttl",
+        "--max-silent-time",
+        "--timeout",
+        "--repeat",
+        "--rebuild",
+        "--check",
+        "--include-closure",
+        "--exclude",
+        "--precise",
+    ];
+    const VALUE: &[&str] = &[
+        "--extra-experimental-features",
+        "--out-link",
+        "--max-jobs",
+        "-j",
+        "--cores",
+        "--log-format",
+        "--update-input",
+        "--to",
+        "--from",
+        "--type",
+        "--tarball-ttl",
+        "--max-silent-time",
+        "--timeout",
+        "--repeat",
+        "--exclude",
+    ];
+    let mut index = 1;
+    while index < args.len() {
+        let token = &args[index];
+        if token.starts_with('-') && token != "-" {
+            let (base, inline) = token
+                .split_once('=')
+                .map_or((token.as_str(), None), |(b, v)| (b, Some(v)));
+            if !OPTIONS.contains(&base) {
+                return Err(HerdrRunError::refused(format!(
+                    "option {} is not in the bounded nix option list",
+                    quote(token)
+                )));
+            }
+            if !VALUE.contains(&base) && inline.is_some() {
+                return Err(HerdrRunError::refused(format!(
+                    "option {} takes no value",
+                    quote(base)
+                )));
+            }
+            if VALUE.contains(&base) {
+                let value = if let Some(value) = inline {
+                    value.to_owned()
+                } else {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(HerdrRunError::refused(format!(
+                            "option {} requires a value",
+                            quote(base)
+                        )));
+                    };
+                    value.clone()
+                };
+                if value.starts_with('-') {
+                    return Err(HerdrRunError::refused(format!(
+                        "option {} value must not start with a dash",
+                        quote(base)
+                    )));
+                }
+                if base == "--extra-experimental-features"
+                    && !value
+                        .split_whitespace()
+                        .all(|x| ["nix-command", "flakes"].contains(&x))
+                {
+                    return Err(HerdrRunError::refused(
+                        "only nix-command and flakes experimental features are allowed",
+                    ));
+                }
+                if ["--to", "--from"].contains(&base)
+                    && (value.contains('?')
+                        || !(value.starts_with("https://") || value.starts_with("file://")))
+                {
+                    return Err(HerdrRunError::refused(
+                        "nix copy stores must be https or file URIs without a query",
+                    ));
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 /// Admit `command` under `config`, or return a typed refusal before any pane interaction.
 ///
 /// Every argument after the program is `~`-expanded first, with `HOME` read from this process's
@@ -237,24 +392,32 @@ pub fn admit_with_home(command: &str, config: &Config, home: Option<&OsStr>) -> 
 
     // Cargo accepts its "global" flags on either side of the subcommand. Check every token first,
     // including clap's attached/clustered short forms (`-Zfoo`, `-Z=foo`, `-qZfoo`).
-    if program == "cargo" {
+    if program == "cargo" || program == "nix" {
+        let always = if program == "cargo" {
+            &CARGO_ALWAYS_DENIED[..]
+        } else {
+            &NIX_ALWAYS_DENIED[..]
+        };
         let cargo_denied = deny_global
             .iter()
             .map(String::as_str)
-            .chain(CARGO_ALWAYS_DENIED);
+            .chain(always.iter().copied());
         for token in args {
             if let Some(denied) = cargo_denied
                 .clone()
                 .find(|denied| matches_denied_option(token, denied))
             {
                 return Err(HerdrRunError::refused(format!(
-                    "option {} is denied everywhere for cargo: it can make cargo execute arbitrary code",
+                    "option {} is denied everywhere for {program}: it can make {program} execute arbitrary code",
                     quote(denied)
                 )));
             }
         }
     }
 
+    if program == "nix" {
+        validate_nix(args)?;
+    }
     // First pass: find the subcommand without enforcing `deny_global`, so an
     // `allow_global_option` exemption scoped to that subcommand can be judged in the
     // second pass. Option VALUES are skipped exactly as the subcommand search requires.
@@ -314,10 +477,10 @@ pub fn admit_with_home(command: &str, config: &Config, home: Option<&OsStr>) -> 
         )));
     }
     let allowed_subcommands = config.allow_subcommand.get(&program);
-    if program == "cargo" && allowed_subcommands.is_none() {
-        return Err(HerdrRunError::refused(
-            "cargo requires an explicit allow_subcommand entry; omitting its positive list would silently admit compilation-oriented and unknown subcommands",
-        ));
+    if (program == "cargo" || program == "nix") && allowed_subcommands.is_none() {
+        return Err(HerdrRunError::refused(format!(
+            "{program} requires an explicit allow_subcommand entry; omitting its positive list would silently admit compilation-oriented and unknown subcommands"
+        )));
     }
     if let Some(allowed) = allowed_subcommands {
         let Some(candidate) = subcommand.as_deref() else {
@@ -328,9 +491,10 @@ pub fn admit_with_home(command: &str, config: &Config, home: Option<&OsStr>) -> 
         };
         if !allowed.iter().any(|item| item == candidate) {
             return Err(HerdrRunError::refused(format!(
-                "subcommand {} is not allowlisted. Allowed: {}. {program} compilation-oriented and unknown subcommands are deliberately excluded. Cargo must also be explicitly allowlisted because even dependency commands may execute ambiently configured helpers.",
+                "subcommand {} is not allowlisted. Allowed: {}. {program} compilation-oriented and unknown subcommands are deliberately excluded.{}",
                 quote(&format!("{program} {candidate}")),
-                sorted_join(allowed)
+                sorted_join(allowed),
+                if program == "cargo" { " Cargo must also be explicitly allowlisted because even dependency commands may execute ambiently configured helpers." } else { "" }
             )));
         }
     }
@@ -765,6 +929,44 @@ pub(crate) mod tests {
         assert_eq!(admission.program, "git");
         assert_eq!(admission.subcommand.as_deref(), Some("log"));
         assert!(admit("cargo fetch", &config).is_err());
+    }
+
+    #[test]
+    fn nix_is_opt_in_bounded_and_never_a_shell() {
+        assert!(admit("nix build .#x", &Config::default()).is_err());
+        let config = Config {
+            allow: vec!["nix".into()],
+            ..Config::default()
+        };
+        for command in [
+            "nix build .#x",
+            "with-proxy nix flake update",
+            "nix copy --to https://cache.example .#x",
+            "nix store ping",
+        ] {
+            assert!(admit(command, &config).is_ok(), "{command}");
+        }
+        for command in [
+            "nix shell",
+            "nix develop",
+            "nix run .#x",
+            "nix build --impure .#x",
+            "nix build --option sandbox false .#x",
+            "nix build -E x",
+            "nix eval .#x",
+            "nix --extra-system-features build shell x",
+            "nix build --extra-plugin-files /tmp/x.so .#x",
+            "nix build --no-pure-eval .#x",
+            "nix build -f /tmp/x.nix x",
+            "nix store gc",
+            "nix flake clone x y",
+            "nix why-depends --precise --extra-plugin-files=/tmp/e.so .#a .#b",
+            "nix copy --to ssh://h .#x",
+            "nix build --extra-experimental-features recursive-nix .#x",
+            "nix build --max-jobs -1 .#x",
+        ] {
+            assert!(admit(command, &config).is_err(), "{command}");
+        }
     }
 
     #[test]

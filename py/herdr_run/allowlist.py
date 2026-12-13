@@ -29,7 +29,7 @@ import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from herdr_run.config import CARGO_ALWAYS_DENIED, Config
+from herdr_run.config import CARGO_ALWAYS_DENIED, NIX_ALWAYS_DENIED, Config
 from herdr_run.errors import ConfigError, Refused
 from herdr_run.textfmt import quote
 
@@ -303,6 +303,47 @@ def _is_exempt_global_option(
     return False
 
 
+_NIX_SECOND = {"store": {"info", "ping", "ls", "cat", "verify", "path-from-hash-part"},
+    "config": {"show", "check"}, "flake": {"update", "lock", "show", "metadata", "check"},
+    "derivation": {"show"}, "hash": {"file", "path"}}
+_NIX_OPTIONS = set("--extra-experimental-features --all-systems --sri --no-link --print-out-paths --out-link --max-jobs -j --cores --log-format --print-build-logs -L -v --verbose --offline --show-trace --no-write-lock-file --recreate-lock-file --update-input --to --from --all --recursive --type --json --size --closure-size --sigs --derivation --no-pretty --keep-going -k --dry-run --refresh --no-registries --tarball-ttl --max-silent-time --timeout --repeat --rebuild --check --include-closure --exclude --precise".split())
+_NIX_VALUE = {"--extra-experimental-features", "--out-link", "--max-jobs", "-j", "--cores", "--log-format", "--update-input",
+    "--to", "--from", "--type", "--tarball-ttl", "--max-silent-time", "--timeout", "--repeat", "--exclude"}
+
+
+def _validate_nix(args: list[str]) -> None:
+    """Fail closed: subcommand first, positive second levels and options."""
+    if args and args[0] in ("shell", "develop", "run", "eval", "repl"):
+        raise Refused(f"nix {args[0]} is denied everywhere")
+    if not args or args[0].startswith("-"):
+        raise Refused("nix requires its subcommand as the first token")
+    if args[0] in _NIX_SECOND and (len(args) < 2 or args[1] not in _NIX_SECOND[args[0]]):
+        raise Refused(f"nix {args[0]} requires one of: {', '.join(sorted(_NIX_SECOND[args[0]]))}")
+    index = 1
+    while index < len(args):
+        token = args[index]
+        if token.startswith("-") and token != "-":
+            base, eq, _value = token.partition("=")
+            if base not in _NIX_OPTIONS:
+                raise Refused(f"option {quote(token)} is not in the bounded nix option list")
+            if base not in _NIX_VALUE and eq:
+                raise Refused(f"option {quote(base)} takes no value")
+            if base in _NIX_VALUE:
+                value = _value
+                if not eq:
+                    index += 1
+                    if index >= len(args):
+                        raise Refused(f"option {quote(base)} requires a value")
+                    value = args[index]
+                if value.startswith("-"):
+                    raise Refused(f"option {quote(base)} value must not start with a dash")
+                if base == "--extra-experimental-features" and not set(value.split()) <= {"nix-command", "flakes"}:
+                    raise Refused("only nix-command and flakes experimental features are allowed")
+                if base in ("--to", "--from") and ("?" in value or not value.startswith(("https://", "file://"))):
+                    raise Refused("nix copy stores must be https or file URIs without a query")
+        index += 1
+
+
 def admit(command: str, config: Config, *, home: object = _FROM_ENVIRONMENT) -> Admission:
     """Admit ``command`` under ``config``, or raise :class:`Refused` explaining exactly why.
 
@@ -379,18 +420,21 @@ def admit(command: str, config: Config, *, home: object = _FROM_ENVIRONMENT) -> 
     # Cargo's "global" flags are accepted on EITHER side of the subcommand. Scan the entire argv
     # before finding the subcommand so `cargo fetch --config ...` and attached/clustered `-Z` forms
     # cannot bypass the same checks that reject `cargo --config ... fetch`.
-    if program == "cargo":
-        cargo_denied = tuple(dict.fromkeys((*deny_global, *CARGO_ALWAYS_DENIED)))
+    if program in ("cargo", "nix"):
+        always = CARGO_ALWAYS_DENIED if program == "cargo" else NIX_ALWAYS_DENIED
+        cargo_denied = tuple(dict.fromkeys((*deny_global, *always)))
         for token in args:
             denied = next(
                 (option for option in cargo_denied if _matches_denied_option(token, option)), None
             )
             if denied is not None:
                 raise Refused(
-                    f"option {quote(denied)} is denied everywhere for cargo: it can make cargo execute "
+                    f"option {quote(denied)} is denied everywhere for {program}: it can make {program} execute "
                     "arbitrary code"
                 )
 
+    if program == "nix":
+        _validate_nix(args)
     # First pass: find the subcommand without enforcing ``deny_global``, so an
     # ``allow_global_option`` exemption scoped to that subcommand can be judged in the
     # second pass. Option VALUES are skipped exactly as the subcommand search requires:
@@ -439,9 +483,9 @@ def admit(command: str, config: Config, *, home: object = _FROM_ENVIRONMENT) -> 
     # is what makes `cargo` admissible at all -- `cargo fetch` only downloads, while `cargo build`
     # would execute build scripts from third-party crates OUTSIDE the sandbox.
     allowed_subcommands = config.allow_subcommand.get(program)
-    if program == "cargo" and allowed_subcommands is None:
+    if program in ("cargo", "nix") and allowed_subcommands is None:
         raise Refused(
-            "cargo requires an explicit allow_subcommand entry; omitting its positive list would "
+            f"{program} requires an explicit allow_subcommand entry; omitting its positive list would "
             "silently admit compilation-oriented and unknown subcommands"
         )
     if allowed_subcommands is not None:
@@ -455,8 +499,9 @@ def admit(command: str, config: Config, *, home: object = _FROM_ENVIRONMENT) -> 
                 f"subcommand {quote(program + ' ' + subcommand)} is not allowlisted. Allowed: "
                 f"{', '.join(sorted(allowed_subcommands))}. "
                 f"{program} compilation-oriented and unknown subcommands are deliberately "
-                "excluded. Cargo must also be explicitly allowlisted because even dependency "
-                "commands may execute ambiently configured helpers."
+                "excluded."
+                + (" Cargo must also be explicitly allowlisted because even dependency "
+                   "commands may execute ambiently configured helpers." if program == "cargo" else "")
             )
 
     if subcommand is not None and subcommand in config.deny_subcommand.get(program, ()):

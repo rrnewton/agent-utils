@@ -56,6 +56,7 @@ prefixes:
 # is never admitted without an explicit list, and never at all unless you add it to `allow` above.
 allow_subcommand:
   cargo: [fetch, update, generate-lockfile, vendor, metadata, tree, search]
+  nix: [build, copy, flake, hash, path-info, derivation, store, config, log, why-depends]
 
 # Exact global-option sequences exempted from `deny_global` for one subcommand only:
 # program -> subcommand -> sequences, each matched token for token (single-space joined)
@@ -84,6 +85,7 @@ deny_global:
   gh: []
   # Cargo accepts these on either side of its subcommand; attached forms are refused too.
   cargo: ["--config", "-Z"]
+  nix: ["--option", "--impure", "--expr", "-E", "--builders", "--post-build-hook", "--plugin-files", "--extra-sandbox-paths", "--sandbox", "--no-sandbox"]
 deny_subcommand:
   git: ["filter-branch", "daemon", "instaweb"]
   gh: ["alias", "extension", "ext", "codespace", "cs"]
@@ -109,6 +111,7 @@ value_options:
         "--super-prefix", "--shallow-file", "--attr-source"]
   gh: ["-R", "--repo"]
   cargo: ["--manifest-path", "--config", "-Z", "-p", "--package", "--target-dir"]
+  nix: ["--extra-experimental-features", "--experimental-features", "--log-format", "--max-jobs", "--cores"]
 
 
 # ===========================================================================

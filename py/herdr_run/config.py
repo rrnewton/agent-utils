@@ -31,6 +31,7 @@ from herdr_run.yamlcore import YamlError, core_load
 __all__ = [
     "ALLOW_ANY_PROGRAM",
     "CARGO_ALWAYS_DENIED",
+    "NIX_ALWAYS_DENIED",
     "CONFIG_FILENAMES",
     "DEFAULT_IDLE_TAB_TTL_SECONDS",
     "DEFAULT_MAX_IDLE_TABS",
@@ -139,6 +140,7 @@ _DEFAULT_DENY_GLOBAL: dict[str, tuple[str, ...]] = {
     # lock flags) do not themselves name a process or mutate Cargo configuration. Ambient Cargo
     # configuration can still execute helpers, which is why Cargo is not in `_DEFAULT_ALLOW`.
     "cargo": ("--config", "-Z"),
+    "nix": ("--option", "--impure", "--expr", "-E", "--builders", "--post-build-hook", "--plugin-files", "--extra-sandbox-paths", "--sandbox", "--no-sandbox"),
 }
 
 #: Cargo options refused in every argument position whatever ``deny_global`` says, because a
@@ -146,6 +148,7 @@ _DEFAULT_DENY_GLOBAL: dict[str, tuple[str, ...]] = {
 #: (:func:`herdr_run.allowlist.admit`) adds these to Cargo's ``deny_global`` entries, and
 #: :func:`missing_defaults` therefore never reports them as left out.
 CARGO_ALWAYS_DENIED: tuple[str, ...] = ("--config", "-Z")
+NIX_ALWAYS_DENIED: tuple[str, ...] = ("--option", "--impure", "--expr", "-E", "--builders", "--post-build-hook", "--plugin-files", "--extra-sandbox-paths", "--sandbox", "--no-sandbox")
 
 #: Per-program subcommand ALLOWLIST. When a program appears here its subcommand MUST be in the
 #: list; anything else -- including no subcommand at all -- is refused. This limits an explicit
@@ -164,6 +167,7 @@ CARGO_ALWAYS_DENIED: tuple[str, ...] = ("--config", "-Z")
 #: can appear at any time.
 _DEFAULT_ALLOW_SUBCOMMAND: dict[str, tuple[str, ...]] = {
     "cargo": ("fetch", "update", "generate-lockfile", "vendor", "metadata", "tree", "search"),
+    "nix": ("build", "copy", "flake", "hash", "path-info", "derivation", "store", "config", "log", "why-depends"),
 }
 
 #: Subcommands (the first non-option token) that define or execute arbitrary code.
@@ -219,6 +223,7 @@ _DEFAULT_VALUE_OPTIONS: dict[str, tuple[str, ...]] = {
     ),
     "gh": ("-R", "--repo"),
     "cargo": ("--manifest-path", "--config", "-Z", "-p", "--package", "--target-dir"),
+    "nix": ("--extra-experimental-features", "--experimental-features", "--log-format", "--max-jobs", "--cores"),
 }
 
 #: Process names accepted as "this pane is sitting at a shell prompt".
@@ -716,10 +721,11 @@ def _parse_config(
             f'{what}.allow: "{ALLOW_ANY_PROGRAM}" already admits every program, so it must be the '
             "only entry; listing programs beside it makes the policy look narrower than it is"
         )
-    if "cargo" in config.allow and "cargo" not in config.allow_subcommand:
-        raise ConfigError(
-            f"{what}.allow_subcommand: cargo is allowed but has no positive subcommand list"
-        )
+    for program in ("cargo", "nix"):
+        if program in config.allow and program not in config.allow_subcommand:
+            raise ConfigError(
+                f"{what}.allow_subcommand: {program} is allowed but has no positive subcommand list"
+            )
     return config
 
 
@@ -834,7 +840,7 @@ def missing_defaults(config: Config) -> tuple[MissingDefault, ...]:
                 f"deny_global.{program}",
                 defaults.deny_global[program],
                 config.deny_global.get(program, ()),
-                CARGO_ALWAYS_DENIED if program == "cargo" else (),
+                CARGO_ALWAYS_DENIED if program == "cargo" else NIX_ALWAYS_DENIED if program == "nix" else (),
             )
     for program in sorted(defaults.deny_subcommand):
         if admissible(program):

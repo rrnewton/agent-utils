@@ -72,6 +72,20 @@ pub const DEFAULT_MAX_IDLE_TABS: u64 = 3;
 /// [`missing_defaults`] therefore never reports them as left out.
 pub const CARGO_ALWAYS_DENIED: [&str; 2] = ["--config", "-Z"];
 
+/// Nix options refused everywhere (#3017): config/sandbox mutation, expressions and hooks.
+pub const NIX_ALWAYS_DENIED: [&str; 10] = [
+    "--option",
+    "--impure",
+    "--expr",
+    "-E",
+    "--builders",
+    "--post-build-hook",
+    "--plugin-files",
+    "--extra-sandbox-paths",
+    "--sandbox",
+    "--no-sandbox",
+];
+
 /// Largest command/readiness timeout accepted from configuration or the CLI.
 ///
 /// This deliberately stays far below platform monotonic-clock limits so a finite timeout cannot
@@ -183,6 +197,7 @@ impl Default for Config {
                 ("git", &["-c", "--config-env", "--exec-path", "--namespace"]),
                 ("gh", &[]),
                 ("cargo", &["--config", "-Z"]),
+                ("nix", &NIX_ALWAYS_DENIED),
             ]),
             deny_subcommand: string_map(&[
                 ("git", &["filter-branch", "daemon", "instaweb"]),
@@ -201,18 +216,35 @@ impl Default for Config {
                     ("rebase", &["-x"]),
                 ]),
             )]),
-            allow_subcommand: string_map(&[(
-                "cargo",
-                &[
-                    "fetch",
-                    "update",
-                    "generate-lockfile",
-                    "vendor",
-                    "metadata",
-                    "tree",
-                    "search",
-                ],
-            )]),
+            allow_subcommand: string_map(&[
+                (
+                    "cargo",
+                    &[
+                        "fetch",
+                        "update",
+                        "generate-lockfile",
+                        "vendor",
+                        "metadata",
+                        "tree",
+                        "search",
+                    ],
+                ),
+                (
+                    "nix",
+                    &[
+                        "build",
+                        "copy",
+                        "flake",
+                        "hash",
+                        "path-info",
+                        "derivation",
+                        "store",
+                        "config",
+                        "log",
+                        "why-depends",
+                    ],
+                ),
+            ]),
             allow_global_option: BTreeMap::new(),
             // Git's own list: the top-level options `handle_options` in git.c gives the next
             // argument to. `--super-prefix` was removed in Git 2.41 and is still read by older
@@ -243,6 +275,16 @@ impl Default for Config {
                         "-p",
                         "--package",
                         "--target-dir",
+                    ],
+                ),
+                (
+                    "nix",
+                    &[
+                        "--extra-experimental-features",
+                        "--experimental-features",
+                        "--log-format",
+                        "--max-jobs",
+                        "--cores",
                     ],
                 ),
             ]),
@@ -372,6 +414,8 @@ pub fn missing_defaults(config: &Config) -> Vec<MissingDefault> {
         if admissible(program) {
             let exempt: &[&str] = if program == "cargo" {
                 &CARGO_ALWAYS_DENIED
+            } else if program == "nix" {
+                &NIX_ALWAYS_DENIED
             } else {
                 &[]
             };
@@ -993,12 +1037,14 @@ pub fn parse_config(
             "{what}.allow: \"{ALLOW_ANY_PROGRAM}\" already admits every program, so it must be the only entry; listing programs beside it makes the policy look narrower than it is"
         )));
     }
-    if config.allow.iter().any(|program| program == "cargo")
-        && !config.allow_subcommand.contains_key("cargo")
-    {
-        return Err(HerdrRunError::config(format!(
-            "{what}.allow_subcommand: cargo is allowed but has no positive subcommand list"
-        )));
+    for program in ["cargo", "nix"] {
+        if config.allow.iter().any(|allowed| allowed == program)
+            && !config.allow_subcommand.contains_key(program)
+        {
+            return Err(HerdrRunError::config(format!(
+                "{what}.allow_subcommand: {program} is allowed but has no positive subcommand list"
+            )));
+        }
     }
     Ok(config)
 }

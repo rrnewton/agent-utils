@@ -800,6 +800,12 @@ every argument position, including attached forms. Fetching through the pane and
 locally with `--offline` can still be operationally useful, but it is not a no-code-execution
 guarantee.
 
+**`nix` is likewise opt-in and bounded.** A project may explicitly add it to `allow`; only
+`build`, `copy`, `flake`, `hash`, `path-info`, `derivation`, `store`, `config`, `log` and `why-depends` run, never
+`shell`, `develop`, `run` or `eval`. Config and sandbox mutation, expressions, builders, hooks
+and plugins are refused in every position. Builds still execute derivations under Nix's own
+sandbox and daemon policy, so this is a trust widening, not a no-code-execution guarantee.
+
 **Typing into another pane needs a sender header.** Whatever `allow` says, `herdr pane send-text`
 and `herdr pane run` are admitted only when their text opens with a sender header,
 `[from SENDER via ROUTE( · KEY: VALUE)*]`, followed by a space or nothing, and

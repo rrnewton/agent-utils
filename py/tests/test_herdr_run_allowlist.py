@@ -549,3 +549,14 @@ def test_the_admitted_argv_is_the_rendered_argv(config: Config) -> None:
 def test_a_home_holding_a_terminal_control_is_refused(config: Config) -> None:
     with pytest.raises(Refused, match="terminal control U[+]001B"):
         admit("git -C ~ log", config, home="/a\x1bb")
+
+
+def test_nix_is_opt_in_bounded_and_never_a_shell() -> None:
+    with pytest.raises(Refused):
+        admit("nix build .#x", Config())
+    config = Config(allow=("nix",))
+    for command in ("nix build .#x", "with-proxy nix flake update", "nix copy --to https://cache.example .#x", "nix store ping"):
+        assert admit(command, config).program == "nix"
+    for command in ("nix shell", "nix develop", "nix run .#x", "nix build --impure .#x", "nix build --option sandbox false .#x", "nix build -E x", "nix eval .#x", "nix --extra-system-features build shell x", "nix build --extra-plugin-files /tmp/x.so .#x", "nix build --no-pure-eval .#x", "nix build -f /tmp/x.nix x", "nix store gc", "nix flake clone x y", "nix why-depends --precise --extra-plugin-files=/tmp/e.so .#a .#b", "nix copy --to ssh://h .#x", "nix build --extra-experimental-features recursive-nix .#x", "nix build --max-jobs -1 .#x"):
+        with pytest.raises(Refused):
+            admit(command, config)

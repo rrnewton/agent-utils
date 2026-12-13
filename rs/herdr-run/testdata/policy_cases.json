@@ -1338,6 +1338,73 @@
       "expect": {
         "refused": "global option \"-c\" is denied for git: it can make git execute arbitrary code"
       }
+    },
+    {
+      "name": "nix nix build .#x --no-link --print-out-paths",
+      "config": "allow: [nix]\n",
+      "home": null,
+      "command": "nix build .#x --no-link --print-out-paths",
+      "expect": {
+        "allowed": {
+          "program": "nix",
+          "subcommand": "build",
+          "rendered": "nix build '.#x' --no-link --print-out-paths"
+        }
+      }
+    },
+    {
+      "name": "nix nix why-depends --precise --extra-plugin-files=/tmp/e.so .#a .#b",
+      "config": "allow: [nix]\n",
+      "home": null,
+      "command": "nix why-depends --precise --extra-plugin-files=/tmp/e.so .#a .#b",
+      "expect": {
+        "refused": "option \"--extra-plugin-files=/tmp/e.so\" is not in the bounded nix option list"
+      }
+    },
+    {
+      "name": "nix nix --extra-system-features build shell x",
+      "config": "allow: [nix]\n",
+      "home": null,
+      "command": "nix --extra-system-features build shell x",
+      "expect": {
+        "refused": "nix requires its subcommand as the first token"
+      }
+    },
+    {
+      "name": "nix nix store gc",
+      "config": "allow: [nix]\n",
+      "home": null,
+      "command": "nix store gc",
+      "expect": {
+        "refused": "nix store requires one of: cat, info, ls, path-from-hash-part, ping, verify"
+      }
+    },
+    {
+      "name": "nix nix copy --to ssh://h .#x",
+      "config": "allow: [nix]\n",
+      "home": null,
+      "command": "nix copy --to ssh://h .#x",
+      "expect": {
+        "refused": "nix copy stores must be https or file URIs without a query"
+      }
+    },
+    {
+      "name": "nix nix search x",
+      "config": "allow: [nix]\n",
+      "home": null,
+      "command": "nix search x",
+      "expect": {
+        "refused": "subcommand \"nix search\" is not allowlisted. Allowed: build, config, copy, derivation, flake, hash, log, path-info, store, why-depends. nix compilation-oriented and unknown subcommands are deliberately excluded."
+      }
+    },
+    {
+      "name": "nix nix shell",
+      "config": "allow: [nix]\n",
+      "home": null,
+      "command": "nix shell",
+      "expect": {
+        "refused": "nix shell is denied everywhere"
+      }
     }
   ],
   "upgrades": [
@@ -1394,6 +1461,13 @@
           "-p",
           "--package",
           "--target-dir"
+        ],
+        "nix": [
+          "--extra-experimental-features",
+          "--experimental-features",
+          "--log-format",
+          "--max-jobs",
+          "--cores"
         ]
       },
       "commands": [
@@ -1498,6 +1572,13 @@
           "-p",
           "--package",
           "--target-dir"
+        ],
+        "nix": [
+          "--extra-experimental-features",
+          "--experimental-features",
+          "--log-format",
+          "--max-jobs",
+          "--cores"
         ]
       },
       "commands": [
@@ -1602,6 +1683,13 @@
           "-p",
           "--package",
           "--target-dir"
+        ],
+        "nix": [
+          "--extra-experimental-features",
+          "--experimental-features",
+          "--log-format",
+          "--max-jobs",
+          "--cores"
         ]
       },
       "commands": [
@@ -1706,6 +1794,13 @@
           "-p",
           "--package",
           "--target-dir"
+        ],
+        "nix": [
+          "--extra-experimental-features",
+          "--experimental-features",
+          "--log-format",
+          "--max-jobs",
+          "--cores"
         ]
       },
       "commands": [
@@ -1811,6 +1906,13 @@
           "-p",
           "--package",
           "--target-dir"
+        ],
+        "nix": [
+          "--extra-experimental-features",
+          "--experimental-features",
+          "--log-format",
+          "--max-jobs",
+          "--cores"
         ]
       },
       "commands": [
@@ -1916,6 +2018,13 @@
           "-p",
           "--package",
           "--target-dir"
+        ],
+        "nix": [
+          "--extra-experimental-features",
+          "--experimental-features",
+          "--log-format",
+          "--max-jobs",
+          "--cores"
         ]
       },
       "commands": [
@@ -2021,6 +2130,13 @@
           "-p",
           "--package",
           "--target-dir"
+        ],
+        "nix": [
+          "--extra-experimental-features",
+          "--experimental-features",
+          "--log-format",
+          "--max-jobs",
+          "--cores"
         ]
       },
       "commands": [
