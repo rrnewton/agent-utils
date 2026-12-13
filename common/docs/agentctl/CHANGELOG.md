@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.17] - 2026-12-13
+
+### Fixed
+
+- The headless event log keeps whole events at its window and write
+  boundaries (#3031 headless-event-state-failures). A recent-events budget
+  of exactly the last event reads it, where a nonzero window start was
+  assumed to cut a line, and no segment is read past the length the budget
+  sized. Only the canonical segment names the writer mints are segments,
+  each read through a checked regular-file descriptor, so a pipe at a
+  segment or index name no longer hangs the wrapper, a tail or a watch, a
+  link's target is never truncated or adopted, `001.jsonl` cannot duplicate
+  a segment key, and the index is renamed in through a unique private
+  temporary instead of one predictable name. A write that fails or lands
+  short ends that writer generation, so the next event cannot be
+  concatenated onto a partial line or reuse its `seq`; a complete line
+  whose sync, prune or index write then fails leaves the next append
+  ordinary. Generation, `seq`, turn and segment counters at the limit
+  refuse or saturate instead of panicking or wrapping, an offset past a
+  shrunken segment says so instead of polling quiet, and rotation records
+  the segment it actually holds before anything that can fail after it.
+
 ## [0.3.16] - 2026-12-13
 
 ### Fixed
