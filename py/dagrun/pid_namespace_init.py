@@ -141,6 +141,7 @@ def _read_step_env(env_fd: int, prefix_name: bytes) -> dict[bytes, bytes] | None
 
 
 def run_init(argv: list[str]) -> int:
+    """Run as namespace PID 1 for one step and return its exit status."""
     # Not ``main``: this is a by-path exec target for the wrapper, not a
     # package entry point (see test_cli_surface.py).
     if os.getpid() != 1:

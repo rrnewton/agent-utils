@@ -19,9 +19,10 @@
 //! *empty* environment, so no variable class needs enumerating: `PATH`
 //! shims, `BASH_ENV`/`ENV`, `SHELLOPTS`+`PS4`, exported `BASH_FUNC_*`
 //! functions, loader variables (`LD_*`/`DYLD_*`), `IFS` and friends, and
-//! `PYTHON*` are all absent by construction, not by a denylist that a new
-//! name could slip past. The step's whole environment travels instead over
-//! an inherited pipe -- never argv, so it cannot land in the journal or
+//! interpreter-startup variables are all absent by construction, not by a
+//! denylist that a new name could slip past. The step's whole environment
+//! travels instead over an inherited pipe -- never argv, so it cannot land
+//! in the journal or
 //! `/proc` cmdlines -- and PID 1 installs it only for the primary child,
 //! inside the namespace. The one name carried back from the outer shell is
 //! the cgroup prefix's own build-jobs export, named explicitly in the
@@ -299,8 +300,7 @@ fn absolute(path: PathBuf) -> PathBuf {
 
 /// The platform default search path, `confstr(_CS_PATH)`.
 ///
-/// The same default the Python edition's `shutil.which` and `execvp` use,
-/// with the same `/bin:/usr/bin` fallback Python keeps as `os.defpath`.
+/// The default `execvp` uses, with a `/bin:/usr/bin` fallback.
 fn platform_default_path() -> OsString {
     let mut buffer: Vec<libc::c_char> = vec![0; 256];
     loop {

@@ -691,7 +691,7 @@ fn health_timeout(service: &Service, options: &RefreshOptions) -> Duration {
 
 /// Check once that a running service is healthy before anything changes: a refresh must not be
 /// blamed for, or rolled back over, a problem the service already had. The
-/// snapshot runs `chat health` (#766): the old binary may predate it, while
+/// snapshot runs `chat health` (#766): the old binary may not support it, while
 /// the process must still be the old binary.
 fn preflight(host: &dyn Host, service: &Service, health_binary: &Path) -> Result<String, String> {
     let mut last = String::new();
