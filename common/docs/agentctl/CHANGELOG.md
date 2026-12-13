@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.16] - 2026-12-13
+
+### Fixed
+
+- `chat health` and `chat latency` read the replies that were actually
+  sent (#3030 chat-health-reply-evidence): the first and last sent replies
+  of a request's terminal prefix, so a reply the provider permanently
+  refused no longer erases or rewinds the replies beside it, unreadable
+  reply evidence is an error naming it instead of no reply while a future
+  phase past the send pointer still lists, and a top-level fallback still
+  to send is stuck rather than never to be sent.
+  The provider and owner-loop markers and the small alarm and reply-source
+  documents are checked private regular files written whole, so a pipe
+  hangs no worker, owner loop or report, a torn stall bound is no marker
+  rather than no bound, and a small document is never written past the cap
+  its reader takes. An operator's RFC 3339 time must be a real date with a
+  digit offset, so 31 February is refused instead of moved. Signatures,
+  persisted shapes and caps are unchanged.
+
 ## [0.3.15] - 2026-12-13
 
 ### Fixed
