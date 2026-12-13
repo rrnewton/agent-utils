@@ -1741,7 +1741,9 @@ driver record gains the latest manifest and an actions ledger mirrored
 from the request files; older readers ignore both fields. A performed
 kill-pid action's evidence in that ledger and its request receipt is the
 matched comm plus a SHA-256 of the verified command line, never the
-command line itself.
+command line itself. Its `expect_cmdline` match text stays in state and
+the request file, where a queued request needs it; the records kick,
+kick-all and restore-driver print omit it.
 
 `agentctl team kick` starts or reports that driver, and
 `agentctl team restore-driver` runs it in the foreground:

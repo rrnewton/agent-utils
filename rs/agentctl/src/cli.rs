@@ -6213,11 +6213,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     &inputs,
                     &options,
                 )?;
-                write_json(
-                    &serde_json::to_value(&record)
-                        .map_err(|error| Failure::Usage(error.to_string()))?,
-                )
-                .map_err(Failure::Output)?;
+                write_json(&crate::team_driver::printed_record(&record))
+                    .map_err(Failure::Output)?;
                 return Ok(crate::team_driver::exit_code(&record));
             }
             TeamCommand::Kick(kick) => {
@@ -11960,6 +11957,49 @@ mod tests {
                 "{adapter}"
             );
         }
+    }
+
+    #[test]
+    fn the_lock_report_allowlists_match_the_real_parser() {
+        // #2290: `lock_wait` names an agentctl holder only through
+        // these lists, so a new top-level option or subcommand must
+        // update them here rather than silently change what a report
+        // may echo. Until it does, the derivation omits the action.
+        let mut command = Cli::command();
+        command.build();
+        let mut subcommands: Vec<&str> = command
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .filter(|name| *name != "help")
+            .collect();
+        subcommands.sort_unstable();
+        assert_eq!(subcommands, crate::lock_wait::SUBCOMMANDS);
+        let (mut values, mut flags) = (Vec::new(), Vec::new());
+        for argument in command.get_arguments() {
+            let long = argument
+                .get_long()
+                .expect("a top-level positional changes the lock report derivation");
+            if matches!(long, "help" | "version") {
+                continue;
+            }
+            assert_eq!(
+                argument.get_short(),
+                None,
+                "--{long}: a short top-level option changes the lock report derivation"
+            );
+            let names = std::iter::once(long)
+                .chain(argument.get_all_aliases().unwrap_or_default())
+                .map(|name| format!("--{name}"));
+            if argument.get_action().takes_values() {
+                values.extend(names);
+            } else {
+                flags.extend(names);
+            }
+        }
+        values.sort_unstable();
+        flags.sort_unstable();
+        assert_eq!(values, crate::lock_wait::TOP_LEVEL_VALUE_OPTIONS);
+        assert_eq!(flags, crate::lock_wait::TOP_LEVEL_FLAG_OPTIONS);
     }
 
     #[test]

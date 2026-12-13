@@ -2513,13 +2513,39 @@ pub fn run_driver<A: crate::subagents::ManagedApi + ?Sized>(
     run_with_effects(registry, host, &mut effects, options)
 }
 
+/// The driver record as printed, by kick, kick-all and restore-driver
+/// alike (#2290 agentctl-remaining-cmdline-in-output). A kill-pid
+/// action's `expect_cmdline` is the caller's bounded match text and
+/// stays in state and in its request file, because a queued request
+/// needs it later; no printed record carries it, queued or finished,
+/// so a later caller never reads another request's target command
+/// text. The legacy `matched_cmdline` evidence goes the same way if a
+/// free-form field ever holds one. Everything else prints as stored.
+#[must_use]
+pub fn printed_record(record: &DriverRecord) -> Value {
+    fn scrub(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.remove("expect_cmdline");
+                fields.remove("matched_cmdline");
+                fields.values_mut().for_each(scrub);
+            }
+            Value::Array(rows) => rows.iter_mut().for_each(scrub),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+    scrub(&mut value);
+    value
+}
+
 /// The kick report for one registry, as printed.
 fn kick_report(action: &str, record: &DriverRecord, directory: &Path) -> Value {
     serde_json::json!({
         "schema": KICK_SCHEMA,
         "action": action,
         "registry": record.registry,
-        "state": serde_json::to_value(record).unwrap_or(Value::Null),
+        "state": printed_record(record),
         "alarm": crate::restore::read_report(&directory.join("alarm.json")).unwrap_or(Value::Null),
         "exit_code": exit_code(record),
     })
@@ -3102,9 +3128,9 @@ mod tests {
 
     #[test]
     fn a_performed_kill_persists_comm_and_digest_never_the_command_line() {
-        // #2290: kick and restore-driver print the whole record, so a
-        // performed team kill must persist the same comm-plus-digest
-        // evidence as the direct CLI, within the v1 schemas.
+        // #2290: a performed team kill persists the same
+        // comm-plus-digest evidence as the direct CLI, within the v1
+        // schemas, and no printed record carries its match text.
         const DIGEST: &str = "6f4ed57472ade184efc0e49063419281f0abcf1c3bab7f7d8e9749533b7a23ed";
         let root = temp_root("kill-evidence");
         let registry = root.join("registry");
@@ -3118,7 +3144,7 @@ mod tests {
             "kill-1",
             &TeamAction::KillPid {
                 pid: 4242,
-                expect_cmdline: "sleep".to_owned(),
+                expect_cmdline: "sleep MATCHTEXT-private-argument".to_owned(),
                 expect_start: "111".to_owned(),
                 boot_id: "boot-a".to_owned(),
                 signal: None,
@@ -3169,6 +3195,36 @@ mod tests {
                 "{row}"
             );
             assert!(row.get("matched_cmdline").is_none(), "{row}");
+        }
+
+        // The match text stays durable, in state and in the request
+        // file, because a queued request needs it later. The one
+        // printed projection kick, kick-all and restore-driver share
+        // drops it, queued and finished alike, and keeps the rest.
+        assert_eq!(
+            state["actions"][0]["action"]["expect_cmdline"],
+            "sleep MATCHTEXT-private-argument"
+        );
+        assert_eq!(
+            request_doc["action"]["expect_cmdline"],
+            "sleep MATCHTEXT-private-argument"
+        );
+        let queued_printed = printed_record(&queued);
+        assert_eq!(queued_printed["actions"][0]["status"], "queued");
+        let finished = printed_record(&record);
+        assert_eq!(finished["actions"][0]["action"]["pid"], 4242);
+        assert_eq!(finished["actions"][0]["action"]["action"], "kill-pid");
+        assert_eq!(finished["actions"][0]["matched_comm"], "sleep");
+        assert_eq!(finished["actions"][0]["matched_cmdline_sha256"], DIGEST);
+        for printed in [
+            queued_printed,
+            finished,
+            kick_report("ran", &record, &directory),
+            kick_report("started-unit", &queued, &directory),
+        ] {
+            let text = printed.to_string();
+            assert!(!text.contains("MATCHTEXT"), "{text}");
+            assert!(!text.contains("expect_cmdline"), "{text}");
         }
 
         // Both reconcile branches restore the evidence from the

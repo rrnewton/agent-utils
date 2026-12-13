@@ -56,6 +56,124 @@ const AGENT_SUBCOMMANDS: &[&str] = &[
     "takeover",
 ];
 
+/// Top-level options that take a value, aliases included (`--state` for
+/// `--registry`). Only these may stand, with their value, before a
+/// subcommand [`agentctl_action`] reports (#2290
+/// agentctl-remaining-cmdline-in-output): an option this list does not
+/// name might take a value, and that value must never be mistaken for
+/// the subcommand. A CLI test holds the list to the real parser.
+pub(crate) const TOP_LEVEL_VALUE_OPTIONS: &[&str] = &[
+    "--agentcloud-url",
+    "--agentcloudctl-bin",
+    "--agentterm-bin",
+    "--from-session",
+    "--herdr-bin",
+    "--registry",
+    "--state",
+    "--term-backend",
+    "--tmux-bin",
+    "--tmux-socket",
+];
+
+/// Top-level options that take no value. `--help` and `--version` are
+/// absent on purpose: each ends the parse, so no subcommand follows one.
+pub(crate) const TOP_LEVEL_FLAG_OPTIONS: &[&str] = &["--show-tokens", "--userguide"];
+
+/// Every subcommand a report may name. A token outside this list is
+/// reported as nothing, never echoed (#2290); clap's own `help` is
+/// absent because it only prints help and exits. A CLI test holds the
+/// list to the real parser, so a new subcommand fails that test until
+/// it is listed here, and is omitted from reports until then.
+pub(crate) const SUBCOMMANDS: &[&str] = &[
+    "adopt",
+    "alias",
+    "anchor",
+    "answer",
+    "approvals",
+    "approve",
+    "attach",
+    "attach-self",
+    "bind-profile",
+    "bind-session",
+    "cancel",
+    "capabilities",
+    "chat",
+    "codex-goal",
+    "command-guard-hook",
+    "compact",
+    "console",
+    "coordinator",
+    "delegate",
+    "deny",
+    "doctor",
+    "drain",
+    "failed",
+    "goal",
+    "handback",
+    "handover",
+    "headless-muse-exec-relay",
+    "health",
+    "history",
+    "hold",
+    "idle",
+    "inbox",
+    "install-units",
+    "interrupt",
+    "kill-pid",
+    "lean-hook",
+    "list",
+    "manage",
+    "mcp",
+    "migrate-layout",
+    "move",
+    "pause",
+    "profiles",
+    "progress",
+    "promote",
+    "prompts",
+    "purpose",
+    "queue",
+    "quickstart",
+    "read",
+    "rebind-slot",
+    "receipt",
+    "recovery",
+    "redact",
+    "rename",
+    "repair",
+    "requests",
+    "reset",
+    "restart",
+    "restore",
+    "restore-teams",
+    "resume",
+    "retire-stale-registration",
+    "revive",
+    "run-headless",
+    "send",
+    "services",
+    "set",
+    "set-effort",
+    "set-model",
+    "shutdown",
+    "skill",
+    "start",
+    "start-recovery",
+    "status",
+    "stop",
+    "tabs",
+    "tail",
+    "takeover",
+    "takeover-hold",
+    "team",
+    "tree",
+    "turnover",
+    "userguide",
+    "wait",
+    "watch",
+    "watch-agents",
+];
+
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> f64 {
@@ -124,34 +242,59 @@ pub(crate) fn arguments_of(pid: u64) -> Option<Vec<String>> {
 
 /// The agentctl subcommand and target agent a process's arguments name, without exposing the
 /// arguments themselves (#2217): `("send", Some("liaison"))` for `agentctl send liaison …`.
-/// `None` when the process is not an agentctl process or names no subcommand. An agent is
-/// derived only for [`AGENT_SUBCOMMANDS`], whose first positional argument is the agent's
-/// name; global options before the subcommand (`--registry DIR`, `--flag=value`) are skipped,
-/// and a would-be agent containing `/` or whitespace is not an agent name and is not derived.
+/// `None` when the process is not an agentctl process or names no subcommand this build can
+/// prove.
+///
+/// Fail closed (#2290). Before the subcommand, only the listed top-level
+/// options may stand, a value option with its value in either spelling;
+/// any other dashed token ends the derivation, because its value could
+/// be the next token. The subcommand itself must be in [`SUBCOMMANDS`],
+/// so no argument text is ever echoed as one. An agent is derived only
+/// for [`AGENT_SUBCOMMANDS`] and only from the token directly after the
+/// subcommand, when it has the registry's agent-name shape: an option
+/// first (`send --message-id ID lane …`, `send --file PATH lane`) means
+/// the positional is not proved here, so none is named, rather than
+/// guessing which later token a subcommand option leaves. A `send`
+/// carrying `--to-manager` or `--to-children` anywhere names no agent
+/// either, because its first positional is then the prompt text, even
+/// when the flag follows it.
 fn agentctl_action(arguments: &[String]) -> Option<(String, Option<String>)> {
     let program = arguments.first()?;
     if Path::new(program).file_name()?.to_str()? != "agentctl" {
         return None;
     }
     let mut rest = arguments[1..].iter().map(String::as_str);
-    let subcommand = loop {
-        match rest.next()? {
-            // The one global option that takes a separate value; every other leading
-            // `--name` or `--name=value` is skipped as a single token.
-            "--registry" => {
-                rest.next()?;
-            }
-            token if token.starts_with('-') => {}
-            token => break token,
+    let token = loop {
+        let token = rest.next()?;
+        if TOP_LEVEL_VALUE_OPTIONS.contains(&token) {
+            rest.next()?;
+            continue;
         }
+        if TOP_LEVEL_FLAG_OPTIONS.contains(&token)
+            || token
+                .split_once('=')
+                .is_some_and(|(name, _)| TOP_LEVEL_VALUE_OPTIONS.contains(&name))
+        {
+            continue;
+        }
+        if token.starts_with('-') {
+            return None;
+        }
+        break token;
     };
-    let agent = AGENT_SUBCOMMANDS
-        .contains(&subcommand)
-        .then(|| {
-            rest.find(|token| !token.starts_with('-'))
-                .filter(|token| !token.contains(['/', ' ', '\t']))
-        })
+    let subcommand = *SUBCOMMANDS.iter().find(|known| **known == token)?;
+    let rest: Vec<&str> = rest.collect();
+    let prompt_positional = subcommand == "send"
+        && rest.iter().any(|token| {
+            matches!(
+                token.split('=').next(),
+                Some("--to-manager" | "--to-children")
+            )
+        });
+    let agent = (AGENT_SUBCOMMANDS.contains(&subcommand) && !prompt_positional)
+        .then(|| rest.first().copied())
         .flatten()
+        .filter(|token| agent_queue::registry::is_agent_name(token))
         .map(str::to_owned);
     Some((subcommand.to_owned(), agent))
 }
@@ -541,6 +684,118 @@ mod tests {
         // Not an agentctl process: nothing is derived, whatever it runs.
         assert_eq!(agentctl_action(&arguments(&["sleep", "30"])), None);
         assert_eq!(agentctl_action(&arguments(&["agentctl"])), None);
+    }
+
+    #[test]
+    fn an_unproved_agentctl_shape_names_no_argument_text() {
+        // #2290 review: the derivation is fail closed. Every top-level
+        // value option, the `--state` alias included, carries its value
+        // past the subcommand in either spelling, so no session, URL or
+        // path is read as one; the internal wake argv is the same shape.
+        let sentinel = "SENTINEL-private-value";
+        for option in TOP_LEVEL_VALUE_OPTIONS {
+            let joined = format!("{option}={sentinel}");
+            for words in [
+                vec!["agentctl", option, sentinel, "send", "lane", "hello"],
+                vec!["agentctl", &joined, "send", "lane"],
+            ] {
+                assert_eq!(
+                    agentctl_action(&arguments(&words)),
+                    Some(("send".to_owned(), Some("lane".to_owned()))),
+                    "{words:?}"
+                );
+            }
+        }
+        for option in TOP_LEVEL_FLAG_OPTIONS {
+            assert_eq!(
+                agentctl_action(&arguments(&["agentctl", option, "send", "lane"])),
+                Some(("send".to_owned(), Some("lane".to_owned()))),
+                "{option}"
+            );
+        }
+        assert_eq!(
+            agentctl_action(&arguments(&[
+                "agentctl",
+                "--registry",
+                "/some/registry",
+                "--herdr-bin",
+                sentinel,
+                "team",
+                "kick",
+                "--state-dir",
+                sentinel,
+            ])),
+            Some(("team".to_owned(), None))
+        );
+        // An option this build does not list, a terminal flag, or a
+        // subcommand outside the allowlist proves nothing at all.
+        for words in [
+            vec!["agentctl", "--unknown", sentinel, "send", "lane"],
+            vec!["agentctl", "--unknown=SENTINEL", "send", "lane"],
+            vec!["agentctl", "--show-tokens=SENTINEL", "send", "lane"],
+            vec!["agentctl", "--help", "send", "lane"],
+            vec!["agentctl", "-h", "send", "lane"],
+            vec!["agentctl", "--", "send", "lane"],
+            vec!["agentctl", sentinel, "lane"],
+            vec!["agentctl", "help", "send"],
+            vec!["agentctl", "--from-session"],
+        ] {
+            assert_eq!(agentctl_action(&arguments(&words)), None, "{words:?}");
+        }
+        // After the subcommand only its direct positional is proved: a
+        // subcommand or global option first, a prompt positional, or a
+        // token without the agent-name shape names the subcommand alone.
+        // The prompt cases use a name-shaped prompt, before the flag as
+        // well as after it, so the shape check cannot save them.
+        for words in [
+            vec![
+                "agentctl",
+                "send",
+                "--message-id",
+                sentinel,
+                "lane",
+                "hello",
+            ],
+            vec!["agentctl", "send", "--file", sentinel, "lane"],
+            vec!["agentctl", "send", "--registry", sentinel, "lane", "hello"],
+            vec!["agentctl", "send", "--to-manager", sentinel],
+            vec!["agentctl", "send", "sentinel-prompt", "--to-manager"],
+            vec!["agentctl", "send", "sentinel-prompt", "--to-children"],
+            vec!["agentctl", "send", sentinel, "hello"],
+            vec!["agentctl", "send", "/some/lane", "hello"],
+            vec!["agentctl", "send", "agents", "hello"],
+            vec!["agentctl", "revive", "--all"],
+        ] {
+            let expected = words[1].to_owned();
+            assert_eq!(
+                agentctl_action(&arguments(&words)),
+                Some((expected, None)),
+                "{words:?}"
+            );
+        }
+        let long = "a".repeat(33);
+        assert_eq!(
+            agentctl_action(&arguments(&["agentctl", "send", &long, "hello"])),
+            Some(("send".to_owned(), None))
+        );
+        // The report built from a refused shape carries no sentinel.
+        let report = report_for(
+            4242,
+            Some("agentctl".to_owned()),
+            Some(&arguments(&[
+                "agentctl",
+                "--from-session",
+                sentinel,
+                "send",
+                "--message-id",
+                sentinel,
+                "lane",
+                sentinel,
+            ])),
+        );
+        assert_eq!(report["subcommand"], json!("send"));
+        assert!(report.get("agent").is_none(), "{report}");
+        assert!(!report.to_string().contains(sentinel), "{report}");
     }
 
     #[test]

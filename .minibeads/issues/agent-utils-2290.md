@@ -94,3 +94,20 @@ text exists nowhere. Cwd stays in the kill report and log as this issue
 requires, and the other-team and not-owned cwd refusals are unchanged.
 Team act's own CLI report never printed the evidence and does not
 change. Refused and unknown kills keep evidence absent.
+
+Review found two deterministic leaks in that first cut, now closed. The
+derived agentctl action is fail closed: only listed top-level options
+(the `--state` alias included, either spelling) may precede an
+allowlisted subcommand, a CLI test holds both lists to the real parser,
+and an agent comes only from the direct positional of an agent
+subcommand with the registry name shape. An option first, or a
+`send --to-manager` or `--to-children` prompt positional, names the
+subcommand alone. That fixes contention reports and waiter records as
+well as work state. Kick, kick-all and restore-driver now share one
+printed projection that drops `expect_cmdline`, queued or finished,
+while state and request files keep it for later execution.
+
+One residual risk stays, and needs PID reuse: a gate journal step PID
+has no start-time proof, so a reused PID can make the sampled step's
+bounded waiting label name a foreign process. The journal carries no
+start ticks to prove it against.
