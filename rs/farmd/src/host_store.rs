@@ -43,7 +43,7 @@
 //! collect. `existed` in a receipt is dedup information: trusted and
 //! coordinator eyes only, never returned to an untrusted worker.
 
-use crate::manifest::OutputDecl;
+use crate::manifest::{cache_hit, CacheEntry, JobManifest, VerificationPolicy};
 use crate::quarantine::{Promotion, UploadPlan};
 use crate::*;
 use serde_json::{json, Value};
@@ -73,10 +73,10 @@ pub struct StoreObject {
 }
 
 impl StoreObject {
-    /// Name content by hash and size. Knowing a full SHA-256 is the
-    /// read capability this represents; callers get one from a record
-    /// they were already allowed to see, never by listing.
-    pub fn new(sha256: &str, bytes: u64) -> Result<Self, String> {
+    /// Name content by hash and size. Crate-private: knowing a hash is
+    /// not possession, so callers hold an [`UploadManifest`] or an
+    /// [`AuthorisedRead`], never an object minted from a bare hash.
+    pub(crate) fn new(sha256: &str, bytes: u64) -> Result<Self, String> {
         if !sha256_id(sha256) || bytes > 1 << 55 {
             return Err(format!("bad-store-object: sha256 {sha256:?} bytes {bytes}"));
         }
@@ -112,15 +112,23 @@ pub struct UploadManifest {
     sha256: String,
     bytes: u64,
     key: String,
+    // Authorisation farmd checks in `put`, never serialised: the plugin
+    // sees content, not work, and a generation or deadline is work.
+    #[serde(skip)]
+    generation: u64,
+    #[serde(skip)]
+    expires_ms: Option<u64>,
 }
 
 impl UploadManifest {
-    fn of(object: StoreObject) -> Self {
+    fn of(object: StoreObject, generation: u64, expires_ms: Option<u64>) -> Self {
         Self {
             schema: HOST_UPLOAD_SCHEMA.to_string(),
             sha256: object.sha256,
             bytes: object.bytes,
             key: object.key,
+            generation,
+            expires_ms,
         }
     }
     /// A trusted worker's large output, from its direct-store plan. An
@@ -133,34 +141,46 @@ impl UploadManifest {
                 plan.route_name()
             ));
         }
-        Ok(Self::of(StoreObject::new(
-            &plan.intent().sha256,
-            plan.intent().bytes,
-        )?))
+        Ok(Self::of(
+            StoreObject::new(&plan.intent().sha256, plan.intent().bytes)?,
+            plan.intent().generation,
+            Some(plan.expires_ms()),
+        ))
     }
     /// One large file of a verified quarantine promotion, run by the
     /// coordinator's host plugin — the untrusted worker still gets no
-    /// credential, key, or receipt. `decl` is the manifest declaration;
-    /// an inline output, or one the promotion never carried, refuses.
-    pub fn for_promotion(promotion: &Promotion, decl: &OutputDecl) -> Result<Self, String> {
+    /// credential, key, or receipt. Judged against the declarations the
+    /// capability was issued under, carried by the promotion: a
+    /// declaration supplied here could call an inline file large. No
+    /// expiry (the arrival met its deadline and the bytes are in
+    /// coordinator custody), but the generation is still checked in
+    /// `put`.
+    pub fn for_promotion(promotion: &Promotion, path: &str) -> Result<Self, String> {
+        let decl = promotion
+            .declarations()
+            .iter()
+            .find(|d| d.path == path)
+            .ok_or_else(|| {
+                format!("host-store-not-promoted: {path} was not in the verified upload")
+            })?;
         if !decl.large {
             return Err(format!(
-                "host-store-not-large: {} is inline and stays a coordinator blob",
-                decl.path
+                "host-store-not-large: {path} is inline and stays a coordinator blob"
             ));
         }
         let file = promotion
             .intent()
             .files
             .iter()
-            .find(|f| f.path == decl.path)
+            .find(|f| f.path == path)
             .ok_or_else(|| {
-                format!(
-                    "host-store-not-promoted: {} was not in the verified upload",
-                    decl.path
-                )
+                format!("host-store-not-promoted: {path} was not in the verified upload")
             })?;
-        Ok(Self::of(StoreObject::new(&file.sha256, file.bytes)?))
+        Ok(Self::of(
+            StoreObject::new(&file.sha256, file.bytes)?,
+            promotion.intent().generation,
+            None,
+        ))
     }
     /// The content this upload authorises, exactly.
     pub fn object(&self) -> StoreObject {
@@ -169,6 +189,62 @@ impl UploadManifest {
             bytes: self.bytes,
             key: self.key.clone(),
         }
+    }
+}
+
+/// One authorised read. Hash knowledge is not possession — the
+/// per-submitter cache index is the boundary — so [`HostStore::get`]
+/// takes this, never a bare object, and there is no general
+/// constructor: a cache hit already judged for this submitter, or a
+/// verified promotion whose bytes the coordinator observed. A plan is
+/// deliberately not one — it names a hash the worker has not yet proved
+/// it holds, so reading by it would hand back someone else's object. A
+/// wiring slice that records large job artifacts adds its constructor
+/// beside these, checking the job record's owner; it does not get a
+/// hash-shaped door.
+#[derive(Debug, PartialEq)]
+pub struct AuthorisedRead {
+    object: StoreObject,
+}
+
+impl AuthorisedRead {
+    /// One large output of a cache entry [`cache_hit`] serves to
+    /// `submitter` for `job`, now: the index check runs here, so a fetch
+    /// cannot skip it by forgetting to ask.
+    pub fn for_cache_hit(
+        job: &JobManifest,
+        submitter: &str,
+        policy: &VerificationPolicy,
+        entry: &CacheEntry,
+        path: &str,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        cache_hit(job, submitter, policy, entry, now_ms)?;
+        let out = entry
+            .result
+            .outputs
+            .iter()
+            .find(|o| o.path == path)
+            .ok_or_else(|| format!("host-store-not-in-entry: {path} is not in the cache entry"))?;
+        if out.storage.kind != "cas" {
+            return Err(format!(
+                "host-store-not-large: {path} is inline and stays a coordinator blob"
+            ));
+        }
+        Ok(Self {
+            object: StoreObject::new(&out.sha256, out.bytes)?,
+        })
+    }
+    /// One large file of a verified promotion: the coordinator observed
+    /// these bytes, so reading them back proves nothing new.
+    pub fn for_promotion(promotion: &Promotion, path: &str) -> Result<Self, String> {
+        Ok(Self {
+            object: UploadManifest::for_promotion(promotion, path)?.object(),
+        })
+    }
+    /// The content this read authorises, exactly.
+    pub fn object(&self) -> &StoreObject {
+        &self.object
     }
 }
 
@@ -245,15 +321,6 @@ pub struct StoreReceipt {
 }
 
 impl StoreReceipt {
-    /// A receipt for `object`, for in-process implementations.
-    pub fn new(object: &StoreObject, existed: bool) -> Self {
-        Self {
-            schema: HOST_STORE_RECEIPT_SCHEMA.to_string(),
-            sha256: object.sha256.clone(),
-            bytes: object.bytes,
-            existed,
-        }
-    }
     /// Whether the object was already stored. Dedup information:
     /// trusted and coordinator eyes only.
     pub fn existed(&self) -> bool {
@@ -276,8 +343,19 @@ impl StoreReceipt {
 
 /// Hash one regular file as it sits, refusing a symlink or anything
 /// else: staging farmd hashes must be the file the plugin opens, not a
-/// link a job planted at a credential or another attempt's output.
-fn hash_regular(path: &Path) -> Result<(String, u64), String> {
+/// link a job planted at a credential or another attempt's output. The
+/// length is judged from metadata before a byte is read, and again as
+/// it reads, so an arbitrarily large or growing file costs a stat, not
+/// a hash of however much someone landed.
+fn hash_regular(path: &Path, object: &StoreObject, what: &str) -> Result<(String, u64), String> {
+    let mismatch = |bytes: u64| {
+        format!(
+            "host-store-{what}-mismatch: {} is {bytes} bytes, want {} bytes {}",
+            path.display(),
+            object.bytes,
+            object.sha256
+        )
+    };
     let m = std::fs::symlink_metadata(path)
         .map_err(|e| format!("host-store-staging: {}: {e}", path.display()))?;
     if !m.file_type().is_file() {
@@ -285,6 +363,9 @@ fn hash_regular(path: &Path) -> Result<(String, u64), String> {
             "host-store-staging: {} is not a regular file",
             path.display()
         ));
+    }
+    if m.len() != object.bytes {
+        return Err(mismatch(m.len()));
     }
     let mut f = std::fs::File::open(path)
         .map_err(|e| format!("host-store-staging: {}: {e}", path.display()))?;
@@ -298,14 +379,17 @@ fn hash_regular(path: &Path) -> Result<(String, u64), String> {
         if n == 0 {
             break;
         }
-        h.update(&buf[..n]);
         bytes += n as u64;
+        if bytes > object.bytes {
+            return Err(mismatch(bytes));
+        }
+        h.update(&buf[..n]);
     }
     Ok((hex(&h.finalize()), bytes))
 }
 
 fn check_file(path: &Path, object: &StoreObject, what: &str) -> Result<(), String> {
-    let (sha256, bytes) = hash_regular(path)?;
+    let (sha256, bytes) = hash_regular(path, object, what)?;
     if sha256 == object.sha256 && bytes == object.bytes {
         Ok(())
     } else {
@@ -329,26 +413,75 @@ fn absolute(path: &Path, what: &str) -> Result<(), String> {
     }
 }
 
-/// One host store, as farmd sees it. Implementations supply the two
-/// transfers and the handshake; callers use the provided
-/// [`Self::put`]/[`Self::get`], which own every check that must not
-/// differ by site. An implementation that overrides a provided method
-/// is outside this contract.
-pub trait HostStore {
-    /// Limits and verbs, from the handshake.
-    fn manifest(&self) -> &HostStoreManifest;
-    /// Store `source` under the manifest's key. The implementation must
-    /// hash the source and publish nothing on a mismatch, treat an
-    /// already-present object of the declared length as success, and
-    /// never widen the key, list, or delete.
-    fn put_object(&self, upload: &UploadManifest, source: &Path) -> Result<StoreReceipt, String>;
-    /// Fetch `object` to `destination`, which does not exist yet, or
-    /// refuse by name where the handshake declared no get.
-    fn get_object(&self, object: &StoreObject, destination: &Path) -> Result<StoreReceipt, String>;
+/// The unchecked transfers, sealed: a private supertrait, so no caller
+/// outside this module can name it, implement it, or call a transfer
+/// around the checks in [`HostStore::put`]/[`HostStore::get`]. A site
+/// store arrives as a process plugin ([`CommandStore`]), never as an
+/// in-process implementation with the checks as a comment.
+mod transfer {
+    use super::*;
+    /// The two raw transfers and the handshake, for this module only.
+    pub trait Transfer {
+        /// Limits and verbs, from the handshake.
+        fn handshake(&self) -> &HostStoreManifest;
+        /// Store `source` under the manifest's key. The plugin must hash
+        /// the source and publish nothing on a mismatch, treat an
+        /// already-present object of the declared length as success,
+        /// and never widen the key, list, or delete.
+        fn put_object(
+            &self,
+            upload: &UploadManifest,
+            source: &Path,
+        ) -> Result<StoreReceipt, String>;
+        /// Fetch `object` to `destination`, which does not exist yet.
+        /// The plugin must abort the transfer the moment more than the
+        /// exact declared `bytes` arrive: post-hoc rejection is not a
+        /// quota, and a corrupt huge object must not fill staging
+        /// before farmd hashes it.
+        fn get_object(
+            &self,
+            object: &StoreObject,
+            destination: &Path,
+        ) -> Result<StoreReceipt, String>;
+    }
+}
+use transfer::Transfer;
 
-    /// Store one authorised upload: ceiling first, staging re-hashed
-    /// before the plugin runs, receipt checked against the manifest.
-    fn put(&self, upload: &UploadManifest, source: &Path) -> Result<StoreReceipt, String> {
+/// One host store, as farmd sees it: the checked [`Self::put`]/
+/// [`Self::get`] and the handshake, nothing else. Every check that must
+/// not differ by site lives here, and the raw transfers are sealed
+/// behind a private supertrait rather than left public by convention.
+pub trait HostStore: Transfer {
+    /// Limits and verbs, from the handshake.
+    fn manifest(&self) -> &HostStoreManifest {
+        self.handshake()
+    }
+
+    /// Store one authorised upload, live at `now_ms` under the job's
+    /// `current_generation`: liveness and ceiling first, staging
+    /// re-hashed before the plugin runs, receipt checked.
+    fn put(
+        &self,
+        upload: &UploadManifest,
+        source: &Path,
+        now_ms: u64,
+        current_generation: u64,
+    ) -> Result<StoreReceipt, String> {
+        // Liveness where the bytes land, not only where the grant was
+        // minted: a plan whose lease was lost, cancelled, or simply
+        // expired stores nothing, however valid its content.
+        if upload.generation != current_generation {
+            return Err(format!(
+                "stale-generation: upload for generation {}, current {current_generation}",
+                upload.generation
+            ));
+        }
+        if upload.expires_ms.is_some_and(|e| now_ms >= e) {
+            return Err(format!(
+                "host-store-upload-expired: expires {:?}, now {now_ms}",
+                upload.expires_ms
+            ));
+        }
         let object = upload.object();
         absolute(source, "source")?;
         if object.bytes > self.manifest().max_object_bytes {
@@ -368,7 +501,8 @@ pub trait HostStore {
     /// must not be handed a path to overwrite), and what arrived is
     /// hashed and removed whole on any mismatch, so no caller can
     /// collect unverified bytes by forgetting to check an error path.
-    fn get(&self, object: &StoreObject, destination: &Path) -> Result<StoreReceipt, String> {
+    fn get(&self, read: &AuthorisedRead, destination: &Path) -> Result<StoreReceipt, String> {
+        let object = &read.object;
         absolute(destination, "destination")?;
         if !self.manifest().get {
             return Err("host-store-no-get: this plugin only stores".into());
@@ -515,7 +649,10 @@ fn run_plugin(
 /// schema and verb alone and answers a [`HostStoreManifest`]; `put`
 /// adds `manifest` (an [`UploadManifest`]) and an absolute `source`;
 /// `get` adds `object` and an absolute `destination` that does not
-/// exist. Both transfers answer a [`StoreReceipt`]. A missing object,
+/// exist. Both transfers answer a [`StoreReceipt`]. A `get` plugin must
+/// abort the moment more than the exact declared `bytes` arrive, and a
+/// `put` plugin must hash its source and publish nothing on a mismatch:
+/// farmd's checks after the fact are not a quota on staging. A missing object,
 /// a refused credential, and a store failure are a non-zero exit with
 /// the reason on stderr — never a receipt, and never a partial success
 /// farmd has to guess at.
@@ -578,8 +715,10 @@ impl CommandStore {
     }
 }
 
-impl HostStore for CommandStore {
-    fn manifest(&self) -> &HostStoreManifest {
+impl HostStore for CommandStore {}
+
+impl Transfer for CommandStore {
+    fn handshake(&self) -> &HostStoreManifest {
         &self.manifest
     }
     fn put_object(&self, upload: &UploadManifest, source: &Path) -> Result<StoreReceipt, String> {

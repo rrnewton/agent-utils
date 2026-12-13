@@ -52,12 +52,16 @@ fn decl(path: &str, large: bool) -> OutputDecl {
         path: path.into(),
         required: true,
         large,
-        max_bytes: None,
+        max_bytes: large.then_some(1 << 30),
     }
+}
+fn attempt(trust: Trust, worker: &str) -> FencedAttempt {
+    FencedAttempt::new(trust, "job-000007", 2, worker).unwrap()
 }
 fn plan() -> UploadPlan {
     plan_upload(
-        Trust::Trusted,
+        &mut UploadLedger::new(),
+        &attempt(Trust::Trusted, "host-1"),
         &decl("out/model.bin", true),
         UploadIntent {
             job_id: "job-000007".into(),
@@ -69,6 +73,55 @@ fn plan() -> UploadPlan {
         },
         RouteChoice::DirectCas,
         1_000_000,
+        2_000_000,
+    )
+    .unwrap()
+}
+/// One verified quarantine promotion of `out/model.bin`.
+fn promotion(sha256: String, bytes: u64) -> Promotion {
+    let decls = vec![decl("out/model.bin", true), decl("out/summary.txt", false)];
+    let files = vec![UploadFile {
+        path: "out/model.bin".into(),
+        sha256,
+        bytes,
+        executable: false,
+    }];
+    let mut up = UploadLedger::new()
+        .issue(
+            &attempt(Trust::Untrusted, "donor-1"),
+            &decls,
+            OneUploadIntent {
+                job_id: "job-000007".into(),
+                generation: 2,
+                worker: "donor-1".into(),
+                files: files.clone(),
+                bundle_sha256: "ef".repeat(32),
+                bundle_bytes: 100,
+            },
+            UploadQuota {
+                max_bytes: 8192,
+                max_files: 2,
+            },
+            CapabilityRoute::CoordinatorStream {
+                expires_ms: 2_000_000,
+            },
+            1_000_000,
+        )
+        .unwrap();
+    up.receive(QuarantineArrival {
+        current_generation: 2,
+        arrived_ms: 1_500_000,
+        bundle_sha256: "ef".repeat(32),
+        bundle_bytes: 100,
+        files,
+    })
+    .unwrap();
+    up.promote().unwrap()
+}
+fn read() -> AuthorisedRead {
+    AuthorisedRead::for_promotion(
+        &promotion(sha256_hex(BYTES), BYTES.len() as u64),
+        "out/model.bin",
     )
     .unwrap()
 }
@@ -107,7 +160,8 @@ fn only_a_direct_plan_or_a_verified_promotion_authorises_an_upload() {
         format!("objects/sha256/{}/{sha}", &sha[..2])
     );
     let inline = plan_upload(
-        Trust::Trusted,
+        &mut UploadLedger::new(),
+        &attempt(Trust::Trusted, "host-1"),
         &decl("out/summary.txt", false),
         UploadIntent {
             job_id: "job-000007".into(),
@@ -119,12 +173,12 @@ fn only_a_direct_plan_or_a_verified_promotion_authorises_an_upload() {
         },
         RouteChoice::CoordinatorStream,
         1_000_000,
+        2_000_000,
     )
     .unwrap();
     assert!(UploadManifest::for_plan(&inline)
         .unwrap_err()
         .starts_with("host-store-not-direct:"));
-    assert!(StoreObject::new("not-a-hash", 1).is_err());
 
     // The untrusted route in: one capability, one verified arrival,
     // then the coordinator's plugin stores the large file.
@@ -138,7 +192,7 @@ fn only_a_direct_plan_or_a_verified_promotion_authorises_an_upload() {
     let mut ledger = UploadLedger::new();
     let mut up = ledger
         .issue(
-            Trust::Untrusted,
+            &attempt(Trust::Untrusted, "donor-1"),
             &decls,
             OneUploadIntent {
                 job_id: "job-000007".into(),
@@ -167,40 +221,59 @@ fn only_a_direct_plan_or_a_verified_promotion_authorises_an_upload() {
     })
     .unwrap();
     let promotion = up.promote().unwrap();
+    // Same content, judged against the declarations the capability
+    // carried: no declaration supplied here can call the inline file
+    // large, because none is taken.
     assert_eq!(
-        UploadManifest::for_promotion(&promotion, &decls[0]).unwrap(),
-        upload
+        UploadManifest::for_promotion(&promotion, "out/model.bin")
+            .unwrap()
+            .object(),
+        upload.object()
     );
-    assert!(UploadManifest::for_promotion(&promotion, &decls[1])
+    assert!(UploadManifest::for_promotion(&promotion, "out/summary.txt")
         .unwrap_err()
         .starts_with("host-store-not-large:"));
-    assert!(
-        UploadManifest::for_promotion(&promotion, &decl("out/other.bin", true))
-            .unwrap_err()
-            .starts_with("host-store-not-promoted:")
-    );
+    assert!(UploadManifest::for_promotion(&promotion, "out/other.bin")
+        .unwrap_err()
+        .starts_with("host-store-not-promoted:"));
 }
 
 #[test]
 fn a_plugin_round_trip_sees_content_not_work() {
     let (dir, store) = honest();
     let upload = UploadManifest::for_plan(&plan()).unwrap();
-    assert!(!store.put(&upload, &dir.join("source")).unwrap().existed());
+    // Liveness where the bytes land: a lost lease or an expired plan
+    // stores nothing, however valid the content.
+    assert!(store
+        .put(&upload, &dir.join("source"), 1_500_000, 3)
+        .unwrap_err()
+        .starts_with("stale-generation:"));
+    assert!(store
+        .put(&upload, &dir.join("source"), 2_000_000, 2)
+        .unwrap_err()
+        .starts_with("host-store-upload-expired:"));
+    assert!(!store
+        .put(&upload, &dir.join("source"), 1_500_000, 2)
+        .unwrap()
+        .existed());
     // One content key, so the repeat a crash causes is a success.
-    assert!(store.put(&upload, &dir.join("source")).unwrap().existed());
+    assert!(store
+        .put(&upload, &dir.join("source"), 1_500_000, 2)
+        .unwrap()
+        .existed());
     let dyn_store: &dyn HostStore = &store;
-    dyn_store
-        .get(&upload.object(), &dir.join("arrival"))
-        .unwrap();
+    dyn_store.get(&read(), &dir.join("arrival")).unwrap();
     assert_eq!(std::fs::read(dir.join("arrival")).unwrap(), BYTES);
     let requests = std::fs::read_to_string(dir.join("store/requests.jsonl")).unwrap();
-    for leaked in ["job-000007", "host-1", "model.bin", "generation"] {
+    for leaked in ["job-000007", "host-1", "model.bin", "generation", "expires"] {
         assert!(!requests.contains(leaked), "{leaked} in {requests}");
     }
     assert!(requests.contains(upload.object().key()), "{requests}");
     // A missing object is the plugin's named refusal, not a receipt,
     // and no destination is left behind.
-    let missing = StoreObject::new(&sha256_hex(b"absent"), 6).unwrap();
+    let missing =
+        AuthorisedRead::for_promotion(&promotion(sha256_hex(b"absent"), 6), "out/model.bin")
+            .unwrap();
     let err = store.get(&missing, &dir.join("gone")).unwrap_err();
     assert!(err.contains("no such object"), "{err}");
     assert!(!dir.join("gone").exists());
@@ -211,17 +284,21 @@ fn farmd_hashes_both_sides_whatever_the_plugin_says() {
     let upload = UploadManifest::for_plan(&plan()).unwrap();
     let (dir, store) = honest();
     std::fs::write(dir.join("swapped"), b"other bytes").unwrap();
-    let err = store.put(&upload, &dir.join("swapped")).unwrap_err();
+    let err = store
+        .put(&upload, &dir.join("swapped"), 1_500_000, 2)
+        .unwrap_err();
     assert!(err.starts_with("host-store-source-mismatch:"), "{err}");
     std::os::unix::fs::symlink(dir.join("source"), dir.join("link")).unwrap();
-    let err = store.put(&upload, &dir.join("link")).unwrap_err();
+    let err = store
+        .put(&upload, &dir.join("link"), 1_500_000, 2)
+        .unwrap_err();
     assert!(err.contains("not a regular file"), "{err}");
     // Neither refusal spawned a transfer: only the handshake is logged.
     let requests = std::fs::read_to_string(dir.join("store/requests.jsonl")).unwrap();
     assert_eq!(requests.lines().count(), 1, "{requests}");
     std::fs::write(dir.join("taken"), b"x").unwrap();
     assert!(store
-        .get(&upload.object(), &dir.join("taken"))
+        .get(&read(), &dir.join("taken"))
         .unwrap_err()
         .starts_with("host-store-destination-exists:"));
 
@@ -233,13 +310,15 @@ fn farmd_hashes_both_sides_whatever_the_plugin_says() {
         let (dir, store) = setup(mode, "1048576", 10_000);
         let store = store.unwrap();
         if mode == "lie" {
-            let err = store.put(&upload, &dir.join("source")).unwrap_err();
+            let err = store
+                .put(&upload, &dir.join("source"), 1_500_000, 2)
+                .unwrap_err();
             assert!(err.starts_with(want), "{err}");
         } else {
-            store.put(&upload, &dir.join("source")).unwrap();
-            let err = store
-                .get(&upload.object(), &dir.join("arrival"))
-                .unwrap_err();
+            store
+                .put(&upload, &dir.join("source"), 1_500_000, 2)
+                .unwrap();
+            let err = store.get(&read(), &dir.join("arrival")).unwrap_err();
             assert!(err.contains(want), "{mode}: {err}");
             assert!(
                 std::fs::symlink_metadata(dir.join("arrival")).is_err(),
@@ -250,13 +329,13 @@ fn farmd_hashes_both_sides_whatever_the_plugin_says() {
     let (dir, small) = setup("honest", "8", 10_000);
     let err = small
         .unwrap()
-        .put(&upload, &dir.join("source"))
+        .put(&upload, &dir.join("source"), 1_500_000, 2)
         .unwrap_err();
     assert!(err.starts_with("host-store-too-large:"), "{err}");
     let (dir, put_only) = setup("no-get", "1048576", 10_000);
     let err = put_only
         .unwrap()
-        .get(&upload.object(), &dir.join("arrival"))
+        .get(&read(), &dir.join("arrival"))
         .unwrap_err();
     assert!(err.starts_with("host-store-no-get:"), "{err}");
 }
@@ -276,7 +355,7 @@ fn configuration_handshake_and_deadline_are_refusals_by_name() {
     let started = std::time::Instant::now();
     let err = hanging
         .unwrap()
-        .put(&upload, &dir.join("source"))
+        .put(&upload, &dir.join("source"), 1_500_000, 2)
         .unwrap_err();
     assert!(err.starts_with("host-store-plugin-timeout:"), "{err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -286,7 +365,7 @@ fn configuration_handshake_and_deadline_are_refusals_by_name() {
     let started = std::time::Instant::now();
     let err = orphan
         .unwrap()
-        .put(&upload, &dir.join("source"))
+        .put(&upload, &dir.join("source"), 1_500_000, 2)
         .unwrap_err();
     assert!(err.contains("left its stdout open"), "{err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));

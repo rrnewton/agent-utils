@@ -109,8 +109,13 @@ Trust comes from the credential and enrollment record, never a payload.
 
 - **Trusted, direct CAS.** Scoped grants per job, generation, and declared
   output — chunk keys derived from the declared manifest — never a standing
-  bucket credential, and every chunk hash-checked on write. Dedup is a
-  trusted-worker privilege.
+  bucket credential, and every chunk hash-checked on write. Trusted is not
+  unbounded: the same ledger spends (job, generation, path) on the first
+  plan (and excludes a quarantined capability for that generation, and the
+  reverse), the intent must name the fenced attempt the caller built from
+  the credential and live lease, a large output must declare `max_bytes`,
+  and the plan expires within a day, checked again where the bytes land.
+  Dedup is a trusted-worker privilege, one declared output at a time.
 - **Untrusted, one capability for one upload.** Before anything is minted
   the worker declares the attempt's *complete* produced-output set, large
   and inline (`OneUploadIntent`: job, fenced generation, worker, every file's path,
@@ -142,8 +147,8 @@ promises the set cannot grow afterwards.
 
 **Expiry** is a deadline for the completed arrival, not for verification:
 at most an hour for a presigned URL (shorter when size allows; a bundle too
-slow for it streams), the attempt lease's deadline for the authenticated
-stream. The coordinator records when the PUT or stream completed, so an
+slow for it streams), at most a day for the authenticated stream or a
+trusted plan. The coordinator records when the PUT or stream completed, so an
 on-time bundle verified late still counts and a late one — at or after
 expiry — is refused however promptly it is checked.
 
@@ -176,10 +181,13 @@ persisted under the coordinator's lock before the capability is revealed
 and kept as a tombstone until the job's retention ends, so a crash or a
 concurrent request cannot mint a second; unpacking that caps extracted
 bytes per file and in total as it reads, reports every entry, and refuses
-non-regular entries and traversal. Persisted grants are the coordinator's
-own record, revalidated against the manifest on restore; plans and
-capabilities are not serialisable, so a worker-supplied one cannot be
-deserialised into existence.
+non-regular entries and traversal. The persistence seam is in the contract:
+ledger snapshot/restore for the tombstones and an upload record restored
+only against its tombstone and the manifest declarations, re-running the
+issue checks. Plans and capabilities are not serialisable, so a
+worker-supplied one cannot be deserialised into existence; a trusted plan
+is deliberately not restored, so a crash loses that path's grant rather
+than reopening it.
 
 Why not direct CAS with hash-checked writes for everyone? Content
 addressing then stops wrong bytes under a hash, but the writer still learns

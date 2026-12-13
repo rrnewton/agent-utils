@@ -38,10 +38,11 @@ filesystem is not a shared image cache.
 `CacheFilesystem::verify` proves it from the mount rather than the
 configuration: the root is an absolute directory in its own right (a
 symlink proves nothing about its target), its device differs from its
-parent's, and `statvfs` capacity is no larger than the quota. A plain
-directory on the host filesystem, the host root, and a filesystem
-larger than the quota refuse by name. Every later reading re-checks
-device and capacity, because an unmounted cache leaves an empty
+parent's, it is farmd's own uid at mode 0700, and `statvfs` capacity is
+no larger than the quota. A plain directory on the host filesystem, the
+host root, a shared world-writable mount, and a filesystem larger than
+the quota refuse by name. Every later reading re-checks device, inode,
+ownership, and capacity, because an unmounted cache leaves an empty
 directory on the host filesystem and pulling into that is precisely
 the unbounded store this exists to prevent.
 
@@ -89,9 +90,17 @@ least-recently-used first, digest as tie-break, excluding:
 
 An optional **maximum age** sweeps long-unused images even without
 pressure, still pinned- and in-use-exempt. A corrupt inventory —
-duplicate or malformed digests, more than the cap — collects nothing.
-A removal the runtime claims but keeps listing is attempted once, so
-no runtime behaviour loops the pass.
+duplicate or malformed digests, more than the cap — collects nothing
+more. A removal the runtime claims but keeps listing is attempted once,
+so no runtime behaviour loops the pass. `high_percent` must be under
+100, which usage can never be over. The runtime adapter reports its
+store root and the store refuses one rooted anywhere but the proved
+filesystem; removal is never forced and refuses an image any container
+references, failing closed. Claim, pull, and collect serialise through
+the one store — an admitted pull holds its borrow until recorded, a
+claim is recorded in-use under the same lock — and a pass that fails
+after a removal returns the partial report with the error, so recorded
+digests never diverge from the store.
 
 When candidates run out above the low threshold the report carries
 the removals already made plus `image-gc-still-over-low` naming the

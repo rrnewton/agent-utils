@@ -43,12 +43,19 @@
 //!   enforce those gets the coordinator stream, which caps as it reads.
 //!   Post-hoc rejection is not a quota: the bytes have already landed.
 //! - the ledger entry is persisted, under the coordinator's lock, before
-//!   the capability is revealed, and kept as a tombstone until the job's
-//!   retention ends; a crash or a concurrent request must not mint a
-//!   second capability. Persisted state is the coordinator's own record
-//!   (intent, quota, route, issue time, state), revalidated against the
-//!   manifest on restore — never a worker-supplied plan, which is why
-//!   plans and capabilities here are not serialisable.
+//!   the capability or plan is revealed, and kept as a tombstone until
+//!   the job's retention ends; a crash or a concurrent request must not
+//!   mint a second capability or re-plan an output. The seam is here:
+//!   [`UploadLedger::snapshot`]/[`UploadLedger::restore`] for the
+//!   tombstones and [`QuarantineUpload::record`]/
+//!   [`UploadLedger::restore_upload`] for an in-flight upload,
+//!   revalidated against the manifest declarations on restore and
+//!   refused unless its tombstone is in the ledger. Records are the
+//!   coordinator's own, never worker-supplied, which is why plans and
+//!   capabilities themselves are not serialisable. Trusted plans are
+//!   deliberately not restored: their tombstone survives, so a crash
+//!   loses the attempt's remaining grant for that path rather than
+//!   reopening it, and a new generation is the remedy.
 //! - unpacking caps extracted bytes per file and in total as it reads,
 //!   reports every entry, and refuses non-regular entries (symlinks,
 //!   devices, directories as content) and traversal, so the files the
@@ -60,7 +67,7 @@
 //! an untrusted worker computed them honestly. Result trust is quorum's
 //! problem, separately.
 
-use crate::manifest::OutputDecl;
+use crate::manifest::{prefix_conflict, OutputDecl};
 use crate::*;
 use std::collections::BTreeSet;
 
@@ -69,14 +76,75 @@ use std::collections::BTreeSet;
 /// streams through the coordinator instead of holding a long-lived URL.
 pub const MAX_PRESIGNED_TTL_MS: u64 = 3_600_000;
 
+/// Longest life of any other upload grant — a trusted direct or streamed
+/// plan, or a coordinator-stream capability — milliseconds. A slow
+/// bundle may need longer than a presigned URL should live, but no grant
+/// outlives a day: an attempt still uploading then is a new attempt,
+/// not a standing credential.
+pub const MAX_UPLOAD_TTL_MS: u64 = 86_400_000;
+
 /// A worker's trust, from its credential and the coordinator's enrollment
 /// record — never from anything the worker sends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Trust {
     /// Owned capacity: may be granted scoped direct CAS writes.
     Trusted,
     /// Donated or unowned capacity: one quarantined upload only.
     Untrusted,
+}
+
+/// The attempt a grant may be minted for, as the coordinator knows it.
+///
+/// The caller constructs this **only** from the authenticated credential
+/// and the job's current, live lease record — job, fencing generation,
+/// the worker holding that lease, and that worker's enrolled trust —
+/// never from fields in a worker's request. Every intent is then checked
+/// against it, so a worker naming another job, a stale generation, or
+/// another worker is refused instead of believed. Liveness at mint time
+/// is the caller's check (the lease renews on a far shorter clock than
+/// an upload); the grant's own expiry and the generation check where the
+/// bytes land bound what a lease lost mid-upload can still do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FencedAttempt {
+    trust: Trust,
+    job_id: String,
+    generation: u64,
+    worker: String,
+}
+
+impl FencedAttempt {
+    /// Name the live attempt, refusing identities no record could hold.
+    pub fn new(trust: Trust, job_id: &str, generation: u64, worker: &str) -> Result<Self, String> {
+        if bad_identity(job_id, generation, worker) {
+            return Err(format!(
+                "bad-fenced-attempt: job {job_id:?} generation {generation} worker {worker:?}"
+            ));
+        }
+        Ok(Self {
+            trust,
+            job_id: job_id.to_string(),
+            generation,
+            worker: worker.to_string(),
+        })
+    }
+    /// The lease holder's enrolled trust.
+    pub fn trust(&self) -> Trust {
+        self.trust
+    }
+    /// The fenced generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    fn check(&self, job_id: &str, generation: u64, worker: &str) -> Result<(), String> {
+        if (job_id, generation, worker) == (&self.job_id, self.generation, &self.worker) {
+            Ok(())
+        } else {
+            Err(format!(
+                "upload-not-fenced: intent names {job_id} generation {generation} worker {worker}, the live lease is {} generation {} worker {}",
+                self.job_id, self.generation, self.worker
+            ))
+        }
+    }
 }
 
 /// What one attempt says it will upload as a single file: one declared
@@ -116,11 +184,12 @@ pub enum RouteChoice {
 /// An authorised per-file upload. Fields are private and [`plan_upload`]
 /// is the only constructor, so an untrusted direct-CAS plan cannot be
 /// built, only refused.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct UploadPlan {
     trust: Trust,
     intent: UploadIntent,
     issued_ms: u64,
+    expires_ms: u64,
     direct_cas: bool,
 }
 
@@ -137,6 +206,11 @@ impl UploadPlan {
     pub fn issued_ms(&self) -> u64 {
         self.issued_ms
     }
+    /// Deadline for the bytes to land, milliseconds; where they land
+    /// checks it, so an expired plan stores nothing.
+    pub fn expires_ms(&self) -> u64 {
+        self.expires_ms
+    }
     /// `direct-cas` or `coordinator-stream`.
     pub fn route_name(&self) -> &'static str {
         if self.direct_cas {
@@ -151,22 +225,48 @@ fn bad_identity(job: &str, generation: u64, worker: &str) -> bool {
     !safe_id(job) || !safe_id(worker) || generation == 0
 }
 
+fn check_expiry(what: &str, issued_ms: u64, expires_ms: u64, cap: u64) -> Result<(), String> {
+    if expires_ms > issued_ms && expires_ms - issued_ms <= cap {
+        Ok(())
+    } else {
+        Err(format!(
+            "bad-{what}-expiry: issued {issued_ms}, expires {expires_ms}, ceiling {cap} ms"
+        ))
+    }
+}
+
 /// Authorise one per-file upload, or refuse it by name: trusted direct
 /// CAS for a large output, a coordinator stream for an inline one.
 ///
+/// Trusted is not unbounded. The intent must name the fenced attempt
+/// exactly, the ledger spends (job, generation, path) on the first
+/// plan — so a compromised trusted worker cannot re-plan one output
+/// under unlimited distinct hashes, fill the store, or probe dedup a
+/// hash at a time — an attempt that had a quarantined capability gets
+/// no per-file plan (and the reverse), and the plan expires within
+/// [`MAX_UPLOAD_TTL_MS`], checked again where the bytes land. One plan
+/// per declared output bounds a generation to its declarations; a
+/// refused declaration spends nothing, and the remedy for a spent path
+/// is a new attempt.
+///
 /// `decl` is the job manifest's declaration for `intent.path`; a path the
-/// job never declared and a size over its ceiling refuse here. An inline
-/// output is also capped at `BLOB_CAP` whether or not a ceiling was
-/// declared, so the stream route is not an unquota'd side door, and an
-/// untrusted output, or a large one, asked to stream refuses towards
-/// the one-upload capability instead of becoming a second route.
+/// job never declared and a size over its ceiling refuse here. A large
+/// output must declare `max_bytes` to go direct — there is no default
+/// ceiling to inherit — and an inline output is capped at `BLOB_CAP`
+/// whether or not a ceiling was declared, so the stream route is not an
+/// unquota'd side door. An untrusted output, or a large one, asked to
+/// stream refuses towards the one-upload capability instead of becoming
+/// a second route. Persist the ledger snapshot before revealing the plan.
 pub fn plan_upload(
-    trust: Trust,
+    ledger: &mut UploadLedger,
+    attempt: &FencedAttempt,
     decl: &OutputDecl,
     intent: UploadIntent,
     choice: RouteChoice,
     now_ms: u64,
+    expires_ms: u64,
 ) -> Result<UploadPlan, String> {
+    let trust = attempt.trust;
     if bad_identity(&intent.job_id, intent.generation, &intent.worker)
         || !safe_output(&intent.path)
         || !sha256_id(&intent.sha256)
@@ -177,17 +277,23 @@ pub fn plan_upload(
             intent.job_id, intent.generation, intent.worker, intent.path, intent.bytes
         ));
     }
+    attempt.check(&intent.job_id, intent.generation, &intent.worker)?;
+    check_expiry("upload", now_ms, expires_ms, MAX_UPLOAD_TTL_MS)?;
     if decl.path != intent.path {
         return Err(format!(
             "upload-not-declared: {:?} against declaration {:?}",
             intent.path, decl.path
         ));
     }
-    let ceiling = decl.max_bytes.unwrap_or(u64::MAX);
-    let ceiling = if decl.large {
-        ceiling
-    } else {
-        ceiling.min(BLOB_CAP)
+    let ceiling = match (decl.large, decl.max_bytes) {
+        (true, None) => {
+            return Err(format!(
+                "upload-no-ceiling: {} is large with no declared max_bytes; a direct write inherits no default ceiling",
+                intent.path
+            ))
+        }
+        (true, Some(m)) => m,
+        (false, m) => m.unwrap_or(BLOB_CAP).min(BLOB_CAP),
     };
     if intent.bytes > ceiling {
         return Err(format!(
@@ -221,10 +327,23 @@ pub fn plan_upload(
             false
         }
     };
+    let key = (
+        intent.job_id.clone(),
+        intent.generation,
+        intent.path.clone(),
+    );
+    if ledger.spent(&intent.job_id, intent.generation) || ledger.planned.contains(&key) {
+        return Err(format!(
+            "one-upload: {} generation {} path {} already had its plan or its one capability; a re-plan under another hash is refused, a new attempt is the remedy",
+            intent.job_id, intent.generation, intent.path
+        ));
+    }
+    ledger.planned.insert(key);
     Ok(UploadPlan {
         trust,
         intent,
         issued_ms: now_ms,
+        expires_ms,
         direct_cas,
     })
 }
@@ -301,19 +420,23 @@ pub enum CapabilityRoute {
     },
     /// The bundle streamed through the coordinator into its staging,
     /// capped and hashed as it reads. Authenticated and session-bound,
-    /// so its deadline is the attempt lease's, not the presigned cap.
+    /// so it may outlive the presigned cap, never [`MAX_UPLOAD_TTL_MS`].
     CoordinatorStream {
-        /// Deadline for the completed arrival, milliseconds.
+        /// Deadline for the completed arrival, milliseconds, at most
+        /// [`MAX_UPLOAD_TTL_MS`] out.
         expires_ms: u64,
     },
 }
 
 /// The one capability an attempt gets. Only [`UploadLedger::issue`]
 /// constructs one, so issuing it and spending the attempt are one act.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct OneUploadCapability {
     trust: Trust,
     intent: OneUploadIntent,
+    /// The declarations it was issued under, carried so promotion is
+    /// judged against them, not a declaration supplied later.
+    decls: Vec<OutputDecl>,
     quota: UploadQuota,
     issued_ms: u64,
     expires_ms: u64,
@@ -356,15 +479,43 @@ impl OneUploadCapability {
     }
 }
 
-/// Which attempts have had their one capability. Keyed by (job,
+/// Which attempts have had their one capability, and which outputs a
+/// trusted attempt has already planned. Capabilities are keyed by (job,
 /// generation) alone — not worker, route, or upload id — so no new id,
-/// route switch, or re-enrolled identity reopens an attempt. A refused
-/// declaration spends nothing (no capability existed to replay); an
-/// issued one spends the attempt whatever happens next, including
-/// expiry and rejection.
+/// route switch, or re-enrolled identity reopens an attempt; plans add
+/// the path, one per declared output, and the two kinds exclude each
+/// other for a generation. A refused declaration spends nothing (no
+/// grant existed to replay); an issued one spends its key whatever
+/// happens next, including expiry and rejection.
 #[derive(Debug, Default)]
 pub struct UploadLedger {
     spent: BTreeSet<(String, u64)>,
+    planned: BTreeSet<(String, u64, String)>,
+}
+
+/// The ledger's tombstones as the coordinator persists them. Its own
+/// record, never a worker's; [`UploadLedger::restore`] revalidates it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadLedgerSnapshot {
+    spent: Vec<(String, u64)>,
+    planned: Vec<(String, u64, String)>,
+}
+
+/// One in-flight quarantined upload as the coordinator persists it:
+/// intent, quota, route, times, and state, without the declarations —
+/// [`UploadLedger::restore_upload`] takes those from the manifest again,
+/// so a record cannot widen its own declarations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuarantineUploadRecord {
+    trust: Trust,
+    intent: OneUploadIntent,
+    quota: UploadQuota,
+    issued_ms: u64,
+    expires_ms: u64,
+    quarantine_key: Option<String>,
+    state: String,
 }
 
 impl UploadLedger {
@@ -376,15 +527,104 @@ impl UploadLedger {
     pub fn spent(&self, job_id: &str, generation: u64) -> bool {
         self.spent.contains(&(job_id.to_string(), generation))
     }
+    /// The tombstones to persist, under the coordinator's lock, before
+    /// any grant they cover is revealed.
+    pub fn snapshot(&self) -> UploadLedgerSnapshot {
+        UploadLedgerSnapshot {
+            spent: self.spent.iter().cloned().collect(),
+            planned: self.planned.iter().cloned().collect(),
+        }
+    }
+    /// Restore persisted tombstones, refusing a record no ledger could
+    /// have written: bad identities or paths, repeats, or a generation
+    /// holding both a capability and a plan.
+    pub fn restore(s: UploadLedgerSnapshot) -> Result<Self, String> {
+        let ledger = Self {
+            spent: s.spent.iter().cloned().collect(),
+            planned: s.planned.iter().cloned().collect(),
+        };
+        if ledger.spent.len() != s.spent.len()
+            || ledger.planned.len() != s.planned.len()
+            || s.spent.iter().any(|(j, g)| !safe_id(j) || *g == 0)
+            || s.planned
+                .iter()
+                .any(|(j, g, p)| !safe_id(j) || *g == 0 || !safe_output(p) || ledger.spent(j, *g))
+        {
+            return Err(format!(
+                "bad-upload-ledger: {} spent attempt(s), {} planned output(s)",
+                s.spent.len(),
+                s.planned.len()
+            ));
+        }
+        Ok(ledger)
+    }
+    /// Restore one in-flight upload from the coordinator's record,
+    /// revalidated whole against the manifest's `decls` — the same
+    /// checks as issuing, run on a scratch ledger — and only where this
+    /// ledger already holds the attempt's tombstone, so a record alone
+    /// resurrects nothing and an intent outside the manifest refuses.
+    pub fn restore_upload(
+        &self,
+        record: QuarantineUploadRecord,
+        decls: &[OutputDecl],
+    ) -> Result<QuarantineUpload, String> {
+        let i = &record.intent;
+        if !self.spent(&i.job_id, i.generation) {
+            return Err(format!(
+                "bad-upload-record: {} generation {} has no tombstone in the ledger",
+                i.job_id, i.generation
+            ));
+        }
+        let route = match &record.quarantine_key {
+            Some(key) => CapabilityRoute::PresignedQuarantine {
+                upload_id: key
+                    .strip_prefix(&format!("quarantine/{}/{}/", i.job_id, i.generation))
+                    .unwrap_or_default()
+                    .to_string(),
+                expires_ms: record.expires_ms,
+            },
+            None => CapabilityRoute::CoordinatorStream {
+                expires_ms: record.expires_ms,
+            },
+        };
+        // The record's own identity, not a live lease: issuing checks it
+        // against the intent, and the tombstone above is the authority.
+        let attempt = FencedAttempt {
+            trust: record.trust,
+            job_id: i.job_id.clone(),
+            generation: i.generation,
+            worker: i.worker.clone(),
+        };
+        let mut up = Self::new().issue(
+            &attempt,
+            decls,
+            record.intent,
+            record.quota,
+            route,
+            record.issued_ms,
+        )?;
+        up.state = match record.state.as_str() {
+            "issued" => "issued",
+            "verified" => "verified",
+            "rejected" => "rejected",
+            "promoted" => "promoted",
+            s => return Err(format!("bad-upload-record: state {s:?}")),
+        };
+        Ok(up)
+    }
 
     /// Issue an attempt's one quarantined-upload capability, or refuse it
     /// by name. `decls` is the job manifest's whole output list, so
     /// undeclared and duplicate paths refuse here rather than at
     /// promotion, and the quota is checked against the declaration before
-    /// any URL exists: files, bundle bytes, and extracted bytes.
+    /// any URL exists: files, bundle bytes, and extracted bytes. The
+    /// intent must name the fenced attempt exactly, and a generation
+    /// that already planned a per-file upload gets no capability.
+    /// Persist the ledger snapshot and the upload record before revealing
+    /// the capability.
     pub fn issue(
         &mut self,
-        trust: Trust,
+        attempt: &FencedAttempt,
         decls: &[OutputDecl],
         intent: OneUploadIntent,
         quota: UploadQuota,
@@ -412,9 +652,15 @@ impl UploadLedger {
                 intent.bundle_bytes
             ));
         }
-        if self.spent(&intent.job_id, intent.generation) {
+        attempt.check(&intent.job_id, intent.generation, &intent.worker)?;
+        if self.spent(&intent.job_id, intent.generation)
+            || self
+                .planned
+                .iter()
+                .any(|(j, g, _)| (j, *g) == (&intent.job_id, intent.generation))
+        {
             return Err(format!(
-                "one-upload: {} generation {} already had its one capability; a replay, remint, or route switch is refused, a new attempt is the remedy",
+                "one-upload: {} generation {} already had its one capability or a per-file plan; a replay, remint, or route switch is refused, a new attempt is the remedy",
                 intent.job_id, intent.generation
             ));
         }
@@ -433,6 +679,11 @@ impl UploadLedger {
                     d.path
                 ));
             }
+        }
+        if prefix_conflict(decls.iter().map(|d| d.path.as_str())) {
+            return Err(
+                "bad-upload-declarations: a file and its own child are both declared".into(),
+            );
         }
         for f in &intent.files {
             let Some(d) = declared.get(f.path.as_str()) else {
@@ -479,11 +730,7 @@ impl UploadLedger {
                             .into(),
                     );
                 }
-                if expires_ms <= now_ms || expires_ms - now_ms > MAX_PRESIGNED_TTL_MS {
-                    return Err(format!(
-                        "bad-presigned-expiry: issued {now_ms}, expires {expires_ms}, ceiling {MAX_PRESIGNED_TTL_MS} ms"
-                    ));
-                }
+                check_expiry("presigned", now_ms, expires_ms, MAX_PRESIGNED_TTL_MS)?;
                 let key = format!(
                     "quarantine/{}/{}/{upload_id}",
                     intent.job_id, intent.generation
@@ -491,11 +738,7 @@ impl UploadLedger {
                 (expires_ms, Some(key))
             }
             CapabilityRoute::CoordinatorStream { expires_ms } => {
-                if expires_ms <= now_ms {
-                    return Err(format!(
-                        "bad-stream-expiry: issued {now_ms}, expires {expires_ms}"
-                    ));
-                }
+                check_expiry("stream", now_ms, expires_ms, MAX_UPLOAD_TTL_MS)?;
                 (expires_ms, None)
             }
         };
@@ -503,8 +746,9 @@ impl UploadLedger {
             .insert((intent.job_id.clone(), intent.generation));
         Ok(QuarantineUpload {
             capability: OneUploadCapability {
-                trust,
+                trust: attempt.trust,
                 intent,
+                decls: decls.to_vec(),
                 quota,
                 issued_ms: now_ms,
                 expires_ms,
@@ -539,8 +783,9 @@ pub struct QuarantineArrival {
 /// One quarantined upload's state: issued, then exactly one arrival is
 /// verified or terminally rejected, then a verified upload is promoted
 /// once. A second arrival — a replayed URL, a re-stream, a worker
-/// changing its mind — refuses whatever its bytes are.
-#[derive(Debug, Clone, PartialEq)]
+/// changing its mind — refuses whatever its bytes are. Not `Clone`: a
+/// forked state machine is two arrivals with extra steps.
+#[derive(Debug, PartialEq)]
 pub struct QuarantineUpload {
     capability: OneUploadCapability,
     state: &'static str,
@@ -549,9 +794,10 @@ pub struct QuarantineUpload {
 /// The coordinator's instruction to chunk or copy verified quarantine
 /// bytes into the CAS. Only [`QuarantineUpload::promote`] constructs one,
 /// so unverified bytes have no promotion to be acted on by accident.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Promotion {
     intent: OneUploadIntent,
+    decls: Vec<OutputDecl>,
     quarantine_key: Option<String>,
 }
 
@@ -560,6 +806,10 @@ impl Promotion {
     /// hash promotion re-checks as it copies.
     pub fn intent(&self) -> &OneUploadIntent {
         &self.intent
+    }
+    /// The declarations the capability was issued under.
+    pub fn declarations(&self) -> &[OutputDecl] {
+        &self.decls
     }
     /// Source quarantine key, for a presigned upload; a streamed bundle is
     /// already in coordinator staging.
@@ -576,6 +826,20 @@ impl QuarantineUpload {
     /// The capability this upload rides, for minting or streaming it.
     pub fn capability(&self) -> &OneUploadCapability {
         &self.capability
+    }
+    /// The record to persist beside the ledger snapshot, and again on
+    /// every state change, so a restart restores this upload or none.
+    pub fn record(&self) -> QuarantineUploadRecord {
+        let c = &self.capability;
+        QuarantineUploadRecord {
+            trust: c.trust,
+            intent: c.intent.clone(),
+            quota: c.quota,
+            issued_ms: c.issued_ms,
+            expires_ms: c.expires_ms,
+            quarantine_key: c.quarantine_key.clone(),
+            state: self.state.to_string(),
+        }
     }
     /// Record the one arrival. Expiry, fencing, the bundle, and the
     /// unpacked files must all match the capability exactly; any mismatch
@@ -644,6 +908,7 @@ impl QuarantineUpload {
         self.state = "promoted";
         Ok(Promotion {
             intent: self.capability.intent.clone(),
+            decls: self.capability.decls.clone(),
             quarantine_key: self.capability.quarantine_key.clone(),
         })
     }

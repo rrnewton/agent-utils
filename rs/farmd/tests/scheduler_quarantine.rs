@@ -176,9 +176,28 @@ fn presigned() -> CapabilityRoute {
         expires_ms: 1_600_000,
     }
 }
+fn attempt(trust: Trust) -> FencedAttempt {
+    FencedAttempt::new(trust, "job-000007", 2, "donor-1").unwrap()
+}
+fn plan(
+    trust: Trust,
+    decl: &OutputDecl,
+    intent: UploadIntent,
+    choice: RouteChoice,
+) -> Result<UploadPlan, String> {
+    plan_upload(
+        &mut UploadLedger::new(),
+        &attempt(trust),
+        decl,
+        intent,
+        choice,
+        1_000_000,
+        2_000_000,
+    )
+}
 fn issue(ledger: &mut UploadLedger) -> Result<QuarantineUpload, String> {
     ledger.issue(
-        Trust::Untrusted,
+        &attempt(Trust::Untrusted),
         &decls(),
         bundle(),
         quota(),
@@ -198,91 +217,143 @@ fn arrival() -> QuarantineArrival {
 
 #[test]
 fn untrusted_never_direct_cas_and_has_no_per_file_side_door() {
-    let err = plan_upload(
-        Trust::Untrusted,
-        &decl(),
-        intent(),
-        RouteChoice::DirectCas,
-        1_000_000,
-    )
-    .unwrap_err();
+    let err = plan(Trust::Untrusted, &decl(), intent(), RouteChoice::DirectCas).unwrap_err();
     assert!(err.starts_with("untrusted-direct-cas:"), "{err}");
     assert_eq!(
-        plan_upload(
-            Trust::Trusted,
-            &decl(),
-            intent(),
-            RouteChoice::DirectCas,
-            1_000_000
-        )
-        .unwrap()
-        .route_name(),
+        plan(Trust::Trusted, &decl(), intent(), RouteChoice::DirectCas)
+            .unwrap()
+            .route_name(),
         "direct-cas"
     );
     // A large per-file stream would bypass the one capability entirely.
     for trust in [Trust::Untrusted, Trust::Trusted] {
-        assert!(plan_upload(
-            trust,
-            &decl(),
-            intent(),
-            RouteChoice::CoordinatorStream,
-            1_000_000
-        )
-        .unwrap_err()
-        .starts_with("upload-needs-capability:"));
+        assert!(
+            plan(trust, &decl(), intent(), RouteChoice::CoordinatorStream)
+                .unwrap_err()
+                .starts_with("upload-needs-capability:")
+        );
     }
     // Inline is no side door either: untrusted rides the bundle, trusted
     // streams it capped at BLOB_CAP, neither goes direct to the CAS.
     let inline = decls().pop().unwrap();
     let mut small = intent();
     small.path = inline.path.clone();
-    assert!(plan_upload(
+    assert!(plan(
         Trust::Untrusted,
         &inline,
         small.clone(),
-        RouteChoice::CoordinatorStream,
-        1_000_000
+        RouteChoice::CoordinatorStream
     )
     .unwrap_err()
     .starts_with("upload-needs-capability:"));
-    assert!(plan_upload(
+    assert!(plan(
         Trust::Trusted,
         &inline,
         small.clone(),
-        RouteChoice::CoordinatorStream,
-        1_000_000
+        RouteChoice::CoordinatorStream
     )
     .is_ok());
-    assert!(plan_upload(
+    assert!(plan(
         Trust::Trusted,
         &inline,
         small.clone(),
-        RouteChoice::DirectCas,
-        1_000_000
+        RouteChoice::DirectCas
     )
     .unwrap_err()
     .starts_with("upload-not-large:"));
     small.bytes = farmd::BLOB_CAP + 1;
-    assert!(plan_upload(
+    assert!(plan(
         Trust::Trusted,
         &inline,
         small,
-        RouteChoice::CoordinatorStream,
-        1_000_000
+        RouteChoice::CoordinatorStream
     )
     .unwrap_err()
     .starts_with("upload-over-ceiling:"));
     let mut other = intent();
     other.path = "out/other.bin".into();
-    assert!(plan_upload(
-        Trust::Trusted,
+    assert!(plan(Trust::Trusted, &decl(), other, RouteChoice::DirectCas)
+        .unwrap_err()
+        .starts_with("upload-not-declared:"));
+}
+
+#[test]
+fn trusted_plans_are_spent_fenced_bounded_and_expiring() {
+    let mut ledger = UploadLedger::new();
+    let a = attempt(Trust::Trusted);
+    let p = plan_upload(
+        &mut ledger,
+        &a,
         &decl(),
-        other,
+        intent(),
         RouteChoice::DirectCas,
-        1_000_000
+        1_000_000,
+        2_000_000,
+    )
+    .unwrap();
+    assert_eq!(p.expires_ms(), 2_000_000);
+    // The same output under another hash: no store-fill, no dedup probe
+    // a hash at a time, and no quarantined capability beside the plan.
+    let mut again = intent();
+    again.sha256 = "cd".repeat(32);
+    assert!(plan_upload(
+        &mut ledger,
+        &a,
+        &decl(),
+        again,
+        RouteChoice::DirectCas,
+        1_000_000,
+        2_000_000
     )
     .unwrap_err()
-    .starts_with("upload-not-declared:"));
+    .starts_with("one-upload:"));
+    assert!(issue(&mut ledger).unwrap_err().starts_with("one-upload:"));
+    // And the reverse: a capability spends every per-file path.
+    let mut ledger = UploadLedger::new();
+    issue(&mut ledger).unwrap();
+    assert!(plan_upload(
+        &mut ledger,
+        &a,
+        &decl(),
+        intent(),
+        RouteChoice::DirectCas,
+        1_000_000,
+        2_000_000
+    )
+    .unwrap_err()
+    .starts_with("one-upload:"));
+    // No declared ceiling, no direct write; a stale or foreign intent
+    // is refused against the lease, not believed; no grant outlives a day.
+    let mut unbounded = decl();
+    unbounded.max_bytes = None;
+    assert!(
+        plan(Trust::Trusted, &unbounded, intent(), RouteChoice::DirectCas)
+            .unwrap_err()
+            .starts_with("upload-no-ceiling:")
+    );
+    let mut stale = intent();
+    stale.generation = 1;
+    assert!(plan(Trust::Trusted, &decl(), stale, RouteChoice::DirectCas)
+        .unwrap_err()
+        .starts_with("upload-not-fenced:"));
+    let mut foreign = intent();
+    foreign.worker = "donor-2".into();
+    assert!(
+        plan(Trust::Trusted, &decl(), foreign, RouteChoice::DirectCas)
+            .unwrap_err()
+            .starts_with("upload-not-fenced:")
+    );
+    assert!(plan_upload(
+        &mut UploadLedger::new(),
+        &a,
+        &decl(),
+        intent(),
+        RouteChoice::DirectCas,
+        1_000_000,
+        1_000_001 + MAX_UPLOAD_TTL_MS
+    )
+    .unwrap_err()
+    .starts_with("bad-upload-expiry:"));
 }
 
 #[test]
@@ -338,13 +409,19 @@ fn capability_binds_one_key_quota_files_and_a_short_life() {
             },
             "bad-stream-expiry",
         ),
+        (
+            CapabilityRoute::CoordinatorStream {
+                expires_ms: 1_000_001 + MAX_UPLOAD_TTL_MS,
+            },
+            "bad-stream-expiry",
+        ),
     ] {
         // A refused issue spends nothing, so the same ledger can refuse
         // the next shape too rather than answering one-upload.
         let mut fresh = UploadLedger::new();
         let err = fresh
             .issue(
-                Trust::Untrusted,
+                &attempt(Trust::Untrusted),
                 &decls(),
                 bundle(),
                 quota(),
@@ -362,7 +439,7 @@ fn single_upload_quota_bounds_files_bundle_and_extracted_bytes() {
     let refuse = |intent: OneUploadIntent, q: UploadQuota, why: &str| {
         let err = UploadLedger::new()
             .issue(
-                Trust::Untrusted,
+                &attempt(Trust::Untrusted),
                 &decls(),
                 intent,
                 q,
@@ -412,7 +489,7 @@ fn single_upload_quota_bounds_files_bundle_and_extracted_bytes() {
     exact.files[1].bytes = 4096;
     assert!(UploadLedger::new()
         .issue(
-            Trust::Untrusted,
+            &attempt(Trust::Untrusted),
             &decls(),
             exact,
             quota(),
@@ -437,7 +514,7 @@ fn single_upload_quota_bounds_files_bundle_and_extracted_bytes() {
     );
     assert!(UploadLedger::new()
         .issue(
-            Trust::Untrusted,
+            &attempt(Trust::Untrusted),
             &decls(),
             with_inline.clone(),
             UploadQuota {
@@ -500,8 +577,9 @@ fn one_capability_per_attempt_whatever_happens_to_it() {
         ),
     ] {
         again.worker = "donor-2".into();
+        let reenrolled = FencedAttempt::new(Trust::Untrusted, "job-000007", 2, "donor-2").unwrap();
         assert!(ledger
-            .issue(Trust::Untrusted, &decls(), again, quota(), route, 1_000_000)
+            .issue(&reenrolled, &decls(), again, quota(), route, 1_000_000)
             .unwrap_err()
             .starts_with("one-upload:"));
     }
@@ -517,7 +595,7 @@ fn one_capability_per_attempt_whatever_happens_to_it() {
     next.generation = 3;
     assert!(ledger
         .issue(
-            Trust::Untrusted,
+            &FencedAttempt::new(Trust::Untrusted, "job-000007", 3, "donor-1").unwrap(),
             &decls(),
             next,
             quota(),
@@ -550,10 +628,10 @@ fn one_arrival_verified_then_promoted_once() {
     assert!(issue(&mut ledger).unwrap_err().starts_with("one-upload:"));
 
     // The streamed bundle is the same capability and state machine,
-    // minus the key, with the lease's deadline rather than the URL cap.
+    // minus the key, outliving the URL cap but never a day.
     let mut streamed = UploadLedger::new()
         .issue(
-            Trust::Untrusted,
+            &attempt(Trust::Untrusted),
             &decls(),
             bundle(),
             quota(),
@@ -613,4 +691,74 @@ fn a_wrong_or_late_arrival_rejects_terminally() {
             .starts_with("one-upload:"));
         assert!(up.promote().unwrap_err().starts_with("not-verified:"));
     }
+}
+
+#[test]
+fn a_crash_restores_tombstones_and_the_upload_or_nothing() {
+    let mut ledger = UploadLedger::new();
+    let mut up = issue(&mut ledger).unwrap();
+    up.receive(arrival()).unwrap();
+    // Through JSON, as the coordinator persists them.
+    let snapshot: UploadLedgerSnapshot =
+        serde_json::from_value(serde_json::to_value(ledger.snapshot()).unwrap()).unwrap();
+    let record: QuarantineUploadRecord =
+        serde_json::from_value(serde_json::to_value(up.record()).unwrap()).unwrap();
+    let mut restored = UploadLedger::restore(snapshot).unwrap();
+    // No remint after the crash, and the verified upload still promotes
+    // exactly once under the declarations it was issued with.
+    assert!(issue(&mut restored).unwrap_err().starts_with("one-upload:"));
+    let mut up = restored.restore_upload(record.clone(), &decls()).unwrap();
+    assert_eq!(up.state(), "verified");
+    assert_eq!(up.promote().unwrap().declarations(), decls().as_slice());
+    // A record without its tombstone, or one the manifest no longer fits,
+    // resurrects nothing.
+    assert!(UploadLedger::new()
+        .restore_upload(record.clone(), &decls())
+        .unwrap_err()
+        .starts_with("bad-upload-record:"));
+    let mut shrunk = decls();
+    shrunk[0].max_bytes = Some(1);
+    assert!(restored
+        .restore_upload(record, &shrunk)
+        .unwrap_err()
+        .starts_with("upload-over-ceiling:"));
+    // Trusted plan tombstones survive too, though the plan does not.
+    let mut ledger = UploadLedger::new();
+    let a = attempt(Trust::Trusted);
+    plan_upload(
+        &mut ledger,
+        &a,
+        &decl(),
+        intent(),
+        RouteChoice::DirectCas,
+        1_000_000,
+        2_000_000,
+    )
+    .unwrap();
+    let mut restored = UploadLedger::restore(ledger.snapshot()).unwrap();
+    assert!(plan_upload(
+        &mut restored,
+        &a,
+        &decl(),
+        intent(),
+        RouteChoice::DirectCas,
+        1_000_000,
+        2_000_000
+    )
+    .unwrap_err()
+    .starts_with("one-upload:"));
+    // A file and its own child are not declarations a bundle can carry.
+    let mut nested = decls();
+    nested[1].path = "out/model.bin/child".into();
+    assert!(UploadLedger::new()
+        .issue(
+            &attempt(Trust::Untrusted),
+            &nested,
+            bundle(),
+            quota(),
+            presigned(),
+            1_000_000
+        )
+        .unwrap_err()
+        .starts_with("bad-upload-declarations:"));
 }

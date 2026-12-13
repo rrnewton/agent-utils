@@ -77,14 +77,21 @@ and a store failure are a non-zero exit with the reason on stderr,
 never a receipt.
 
 Verification is farmd's on both sides, in provided trait methods so it
-cannot differ by site. `put` re-hashes a regular-file staging source
-(a symlink refuses: farmd must hash the file the plugin opens, not a
-link a job planted) before any plugin runs, and refuses a receipt
-echoing other content. `get` refuses an existing destination, then
-hashes what arrived and removes it whole on any mismatch, so no caller
-collects unverified bytes through an error path. The plugin adds its
-own check — hash the source, publish nothing on a mismatch — because
-farmd's check cannot cover bytes swapped in staging after it ran.
+cannot differ by site, and the raw transfers are sealed behind a private
+supertrait so no caller goes around them. `put` checks the plan's
+generation and expiry where the bytes land (neither is serialised to the
+plugin), re-hashes a regular-file staging source (a symlink refuses:
+farmd must hash the file the plugin opens, not a link a job planted;
+length is judged from metadata first) before any plugin runs, and refuses
+a receipt echoing other content. `get` takes an `AuthorisedRead` — a cache
+hit already judged for this submitter, or a verified promotion, never
+a bare hash or an unproved plan — refuses an existing destination, then hashes what
+arrived and removes it whole on any mismatch, so no caller collects
+unverified bytes through an error path. The plugin adds its own checks —
+hash the source, publish nothing on a mismatch, and abort a `get` the
+moment more than the exact declared bytes arrive — because farmd's check
+cannot cover bytes swapped in staging after it ran, and post-hoc
+rejection is not a quota on staging.
 `existed` may be true only when the stored length matches, and the
 store's own checksum too where it has one. It is dedup information:
 trusted and coordinator eyes only. What a verified hash proves is that

@@ -232,6 +232,19 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
     let mut j = job();
     j.inputs[0].mount = "/checkout/data".into(); // nested under /checkout
     assert!(j.hash().is_err());
+    // Inputs land only where the sandbox expects them: no system tree,
+    // cache, or output root is shadowed by submitter content.
+    for mount in [
+        "/usr", "/etc", "/proc", "/sys", "/dev", "/work", "/cache", "/inputs",
+    ] {
+        let mut j = job();
+        j.inputs[0].mount = mount.into();
+        assert!(j.hash().is_err(), "{mount}");
+    }
+    // A file and its own child cannot both be declared outputs.
+    let mut j = job();
+    j.outputs[0].path = "out/model.bin/child".into();
+    assert!(j.hash().is_err());
     let mut j = job();
     j.inputs[0].commit = Some("a".repeat(40)); // content with a commit
     assert!(j.hash().is_err());
@@ -359,6 +372,28 @@ fn ev(w: &str, h: &str) -> Evidence {
 fn cache_hit_is_network_off_verified_and_owned() {
     let e = entry(vec![ev("w1", "h1"), ev("w2", "h1")]);
     assert!(cache_hit(&job(), "alice", &policy(2, 2), &e, 9_999).is_ok());
+    // A store fetch runs the same index check: knowing the hash gives
+    // another submitter no read, and an inline output is not in the store.
+    let read = |who, path| {
+        farmd::host_store::AuthorisedRead::for_cache_hit(
+            &job(),
+            who,
+            &policy(2, 2),
+            &e,
+            path,
+            9_999,
+        )
+    };
+    assert_eq!(
+        read("alice", "out/model.bin").unwrap().object().bytes(),
+        4096
+    );
+    assert!(read("bob", "out/model.bin")
+        .unwrap_err()
+        .starts_with("cache-submitter:"));
+    assert!(read("alice", "out/report.txt")
+        .unwrap_err()
+        .starts_with("host-store-not-large:"));
     // Network-off is the whole ballgame, named for each other mode.
     for mode in ["egress", "host"] {
         let mut j = job();
@@ -505,6 +540,14 @@ fn kache_store_rules_refuse_by_name() {
         ("KACHE_CONFIG", "/cache/other.toml"),
         ("CARGO_TARGET_DIR", "/work/target"),
         ("RUSTC_WRAPPER", "sccache"),
+        // The wrapper is image code, never a PATH lookup or a binary a
+        // submitter or an earlier job could have planted.
+        ("RUSTC_WRAPPER", "kache"),
+        ("RUSTC_WRAPPER", "/cache/kache/kache"),
+        ("RUSTC_WRAPPER", "/checkout/kache"),
+        ("RUSTC_WRAPPER", "/inputs/data/kache"),
+        ("RUSTC_WRAPPER", "/work/kache"),
+        ("RUSTC_WRAPPER", "/tmp/kache"),
     ] {
         let mut p = cached_profile();
         match p.env.iter_mut().find(|e| e.key == key) {

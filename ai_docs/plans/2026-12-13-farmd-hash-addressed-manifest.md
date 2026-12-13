@@ -157,8 +157,10 @@ see what a job wrote into it.
 
 Its kache rules are the settled shared-store rules of #2946
 slot-build-cache-roots, checked against the profile environment rather
-than trusted to agree: `RUSTC_WRAPPER` is kache (in the digest-pinned
-image, so the wrapper is pinned too), `KACHE_RUSTC_PATH_NORMALIZE=0`,
+than trusted to agree: `RUSTC_WRAPPER` is an absolute image path ending
+`/kache`, outside `/cache`, the input mounts, `/work`, and `/tmp` (never
+a PATH lookup or a binary an earlier job planted, so the wrapper is
+pinned too), `KACHE_RUSTC_PATH_NORMALIZE=0`,
 `KACHE_CC_PATH_NORMALIZE=0`, and `KACHE_BUILD_SCRIPT_CACHE=0` — no path
 normalisation answering for a path the job did not run at, no cached
 build script executing out of a mutable store — `KACHE_CACHE_DIR`,
@@ -189,8 +191,10 @@ leak; whether enforcement is a hard quota or a between-attempts trim is
 wiring — the landed hard quota is the governed host's ext4 image and
 containers have no enforced disk quota, so it cannot simply be reused —
 and admission must count resident roots). Kache and target mounts
-are disjoint under `/cache/`, and `/cache` is refused to job inputs in
-every mode, so an input can neither shadow a store nor inherit one.
+are disjoint under `/cache/`, and job inputs mount only at `/checkout`
+or under `/inputs/` in every mode, so submitter content shadows no
+store, system tree, or output root; declared outputs may not name a
+file and its own child either.
 
 **Buck-re gets a gateway, not a network.** `re-gateway` is a fourth
 network value only this mode may name, and it is not egress with a nicer

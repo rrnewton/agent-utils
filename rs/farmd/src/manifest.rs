@@ -124,6 +124,14 @@ fn distinct<T: Ord>(v: &[T]) -> bool {
     v.iter().collect::<BTreeSet<_>>().len() == v.len()
 }
 
+/// Whether any path is a proper ancestor of another: a file and its own
+/// child cannot both exist, however distinct the strings are.
+pub(crate) fn prefix_conflict<'a>(v: impl IntoIterator<Item = &'a str>) -> bool {
+    let v: Vec<&str> = v.into_iter().collect();
+    v.iter()
+        .any(|a| v.iter().any(|b| a != b && b.starts_with(&format!("{a}/"))))
+}
+
 /// One explicit environment variable. Never a secret: it is hashed into a
 /// fingerprint other machines see, and a hash of a low-entropy secret is
 /// an oracle for it.
@@ -373,11 +381,24 @@ impl RunMode {
                         e.key
                     ));
                 }
-                if !get("RUSTC_WRAPPER").is_some_and(|w| w == "kache" || w.ends_with("/kache"))
+                // The wrapper is code every later job runs, so it lives
+                // in the digest-pinned image: an absolute path (never a
+                // PATH lookup a profile can point into an input) outside
+                // every mutable or submitter tree — the writable caches,
+                // the input mounts, work, and tmp.
+                let wrapper_ok = |w: &str| {
+                    safe_mount(w)
+                        && w.ends_with("/kache")
+                        && !matches!(
+                            w[1..].split('/').next(),
+                            Some("cache" | "checkout" | "inputs" | "work" | "tmp")
+                        )
+                };
+                if !get("RUSTC_WRAPPER").is_some_and(wrapper_ok)
                     || want.iter().any(|(k, v)| get(k) != Some(v))
                 {
                     return Err(format!(
-                        "mode-kache-env: RUSTC_WRAPPER {:?}, want kache with {want:?} (never kache's default store)",
+                        "mode-kache-env: RUSTC_WRAPPER {:?}, want an absolute image path ending /kache outside /cache, /checkout, /inputs, /work, and /tmp, with {want:?} (never kache's default store)",
                         get("RUSTC_WRAPPER")
                     ));
                 }
@@ -609,7 +630,7 @@ impl ProfileManifest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputRef {
-    /// Absolute in-container mount, e.g. `/checkout`, `/inputs/data`.
+    /// In-container mount: `/checkout` or under `/inputs/`, nothing else.
     pub mount: String,
     /// `git-bundle` or `content` (a CAS or inline blob, by content).
     pub kind: String,
@@ -709,10 +730,10 @@ impl JobManifest {
         let r = &self.resources;
         let input_ok = |i: &InputRef| {
             safe_mount(&i.mount)
-                // /cache is the run mode's, in every mode: an input there
-                // would shadow a store or inherit a stale one.
-                && i.mount != "/cache"
-                && !i.mount.starts_with("/cache/")
+                // An allowlist, not a denylist: submitter content may
+                // land only where the sandbox expects inputs, never over
+                // a system tree, the mode's /cache, or the output root.
+                && (i.mount == "/checkout" || i.mount.starts_with("/inputs/"))
                 && sha256_id(&i.sha256)
                 && i.bytes <= 1 << 55
                 && match i.kind.as_str() {
@@ -725,11 +746,7 @@ impl JobManifest {
                 }
         };
         let mounts: Vec<&str> = self.inputs.iter().map(|i| i.mount.as_str()).collect();
-        let disjoint = mounts.iter().all(|a| {
-            mounts
-                .iter()
-                .all(|b| a == b || !b.starts_with(&format!("{a}/")))
-        });
+        let disjoint = !prefix_conflict(mounts.iter().copied());
         if self.schema != JOB_MANIFEST_SCHEMA
             || !sha256_id(&self.profile_fingerprint)
             || !MANIFEST_NETWORKS.contains(&self.network.as_str())
@@ -754,6 +771,7 @@ impl JobManifest {
                 !safe_output(&o.path) || o.max_bytes.is_some_and(|m| m == 0 || m > 1 << 55)
             })
             || !distinct(&self.outputs.iter().map(|o| &o.path).collect::<Vec<_>>())
+            || prefix_conflict(self.outputs.iter().map(|o| o.path.as_str()))
         {
             return Err(bad(format!(
                 "job network {:?} inputs {} outputs {} millicores {} timeout {}",

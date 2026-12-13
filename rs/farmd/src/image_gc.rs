@@ -77,11 +77,13 @@ impl ImageGcPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.low_percent == 0
             || self.low_percent >= self.high_percent
-            || self.high_percent > 100
+            // Usage is never over 100%, so a high of 100 is a pass and a
+            // cold-pull refusal that silently never fire.
+            || self.high_percent >= 100
             || self.max_age_ms.is_some_and(|m| m <= self.min_age_ms)
         {
             return Err(format!(
-                "bad-image-gc-policy: low {}% high {}% min-age {}ms max-age {:?}ms (want 0 < low < high <= 100 and max-age over min-age)",
+                "bad-image-gc-policy: low {}% high {}% min-age {}ms max-age {:?}ms (want 0 < low < high < 100 and max-age over min-age)",
                 self.low_percent, self.high_percent, self.min_age_ms, self.max_age_ms
             ));
         }
@@ -173,8 +175,16 @@ fn statvfs(root: &Path) -> Result<FilesystemUsage, String> {
 pub struct CacheFilesystem {
     root: PathBuf,
     device: u64,
+    inode: u64,
     quota_bytes: u64,
     capacity_bytes: u64,
+}
+
+/// The root is farmd's alone, as a state root is: its own uid, mode
+/// 0700. A world-writable mount within quota is a cache any local user
+/// can fill, or plant content in for the runtime to run.
+fn owned(m: &std::fs::Metadata) -> bool {
+    m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o777 == 0o700
 }
 
 impl CacheFilesystem {
@@ -212,6 +222,14 @@ impl CacheFilesystem {
                 parent.display()
             ));
         }
+        if !owned(&m) {
+            return Err(format!(
+                "image-cache-permissions: {} is uid {} mode {:03o}, must be farmd's own uid at 700",
+                root.display(),
+                m.uid(),
+                m.mode() & 0o777
+            ));
+        }
         let usage = statvfs(root)?;
         if usage.capacity_bytes() > quota_bytes {
             return Err(format!(
@@ -223,6 +241,7 @@ impl CacheFilesystem {
         Ok(CacheFilesystem {
             root: root.to_path_buf(),
             device: m.dev(),
+            inode: m.ino(),
             quota_bytes,
             capacity_bytes: usage.capacity_bytes(),
         })
@@ -242,12 +261,20 @@ impl CacheFilesystem {
     pub fn usage(&self) -> Result<FilesystemUsage, String> {
         let m = std::fs::symlink_metadata(&self.root)
             .map_err(|e| format!("image-cache-root: {}: {e}", self.root.display()))?;
-        if !m.file_type().is_dir() || m.dev() != self.device {
+        // Device and inode together, and ownership again: a device
+        // number is reused after a remount, and a mount widened since
+        // the proof is no longer farmd's alone.
+        if !m.file_type().is_dir() || m.dev() != self.device || m.ino() != self.inode || !owned(&m)
+        {
             return Err(format!(
-                "image-cache-mount-changed: {} is device {}, proved as {}; re-verify before collecting or pulling",
+                "image-cache-mount-changed: {} is device {} inode {} uid {} mode {:03o}, proved as device {} inode {} at 700; re-verify before collecting or pulling",
                 self.root.display(),
                 m.dev(),
-                self.device
+                m.ino(),
+                m.uid(),
+                m.mode() & 0o777,
+                self.device,
+                self.inode
             ));
         }
         let usage = statvfs(&self.root)?;
@@ -294,11 +321,21 @@ pub struct CachedImage {
 /// in-use image is a second check behind the inventory, not a failure
 /// of the pass.
 pub trait ImageRuntime {
+    /// The store root this adapter lists and removes in, as configured
+    /// into the runtime itself. [`BoundedImageStore::new`] refuses a
+    /// runtime whose root is not the proved filesystem's, so metering
+    /// one store while deleting from another cannot be assembled.
+    fn root(&self) -> &Path;
     /// Farmd-recorded images present now, fresh on every call: a pass
     /// re-asks before each removal so an image that came into use
     /// mid-pass is seen.
     fn images(&mut self) -> Result<Vec<CachedImage>, String>;
-    /// Remove exactly this digest.
+    /// Remove exactly this digest, never a prune and never forced: no
+    /// `--force` or equivalent, an image any container — live, stopped,
+    /// or about to start — still references is refused, and a runtime
+    /// that cannot tell fails closed. A claim landing between inventory
+    /// and removal is the normal case, so this refusal is contract, not
+    /// a hope about a runtime's defaults.
     fn remove(&mut self, digest: &str) -> Result<(), String>;
 }
 
@@ -319,9 +356,40 @@ pub struct GcReport {
     pub refusal: Option<String>,
 }
 
+/// A pass that failed, with the removals it had already made. An error
+/// after a removal — a corrupt or churning inventory, a runtime or
+/// `statvfs` failure — must not lose them, or farmd's recorded digests
+/// diverge from the store. `report` is `None` only where the pass never
+/// started (a bad policy, or no first usage reading).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GcError {
+    /// Why the pass failed, by name.
+    pub error: String,
+    /// What it did before failing, when it started.
+    pub report: Option<Box<GcReport>>,
+}
+
+impl std::fmt::Display for GcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+impl std::error::Error for GcError {}
+
 /// A farmd-owned image store: a proved cache filesystem plus the
 /// runtime that keeps images on it. The only constructor takes the
-/// proof, so there is no store to collect or pull into without one.
+/// proof and refuses a runtime rooted elsewhere, so there is no store
+/// to collect or pull into without one, or against another.
+///
+/// One owner, one lock: wiring keeps exactly one of these per store and
+/// serialises claim, pull, and collect through it. Collection and pull
+/// admission take `&mut`, and an admitted pull holds that borrow (see
+/// [`PullAdmission`]) until the pull is recorded, so no pass runs
+/// against a pull in flight and no two pulls each admit under the high
+/// threshold. A claim is recorded in-use in the adapter's inventory
+/// under the same lock, before it is released — an inventory that
+/// cannot yet see a claim is the race [`ImageRuntime::remove`]'s
+/// no-force refusal then has to catch alone.
 #[derive(Debug)]
 pub struct BoundedImageStore<R: ImageRuntime> {
     fs: CacheFilesystem,
@@ -329,16 +397,25 @@ pub struct BoundedImageStore<R: ImageRuntime> {
 }
 
 impl<R: ImageRuntime> BoundedImageStore<R> {
-    /// Bind a runtime to a proved cache filesystem.
-    pub fn new(fs: CacheFilesystem, runtime: R) -> Self {
-        BoundedImageStore { fs, runtime }
+    /// Bind a runtime to a proved cache filesystem, refusing one rooted
+    /// anywhere else — exactly, not canonically: the adapter is
+    /// configured with the root that was proved.
+    pub fn new(fs: CacheFilesystem, runtime: R) -> Result<Self, String> {
+        if runtime.root() != fs.root() {
+            return Err(format!(
+                "image-store-root-mismatch: runtime rooted at {}, proved filesystem at {}; metering one store while deleting from another is refused",
+                runtime.root().display(),
+                fs.root().display()
+            ));
+        }
+        Ok(BoundedImageStore { fs, runtime })
     }
     /// The proved filesystem.
     pub fn filesystem(&self) -> &CacheFilesystem {
         &self.fs
     }
     /// One collection pass at `now_ms`, metered by the filesystem.
-    pub fn collect(&mut self, policy: &ImageGcPolicy, now_ms: u64) -> Result<GcReport, String> {
+    pub fn collect(&mut self, policy: &ImageGcPolicy, now_ms: u64) -> Result<GcReport, GcError> {
         let fs = self.fs.clone();
         collect_with(|| fs.usage(), &mut self.runtime, policy, now_ms)
     }
@@ -350,14 +427,35 @@ impl<R: ImageRuntime> BoundedImageStore<R> {
     /// size is admitted under the threshold, because the dedicated
     /// filesystem contains the `ENOSPC` a lying or unknown size earns.
     pub fn admit_pull(
-        &self,
+        &mut self,
         policy: &ImageGcPolicy,
         needed_bytes: Option<u64>,
-    ) -> Result<FilesystemUsage, String> {
+    ) -> Result<PullAdmission<'_, R>, String> {
         policy.validate()?;
         let usage = self.fs.usage()?;
         pull_admission(policy, usage, needed_bytes)?;
-        Ok(usage)
+        Ok(PullAdmission { store: self, usage })
+    }
+}
+
+/// One admitted cold pull, holding the store's `&mut` until it is
+/// dropped. Wiring pulls and records the digest in-use while holding
+/// it, so collection and a second admission are excluded in-process by
+/// the borrow, not by a lock someone must remember to take.
+#[derive(Debug)]
+pub struct PullAdmission<'a, R: ImageRuntime> {
+    store: &'a mut BoundedImageStore<R>,
+    usage: FilesystemUsage,
+}
+
+impl<R: ImageRuntime> PullAdmission<'_, R> {
+    /// Usage the pull was admitted under.
+    pub fn usage(&self) -> FilesystemUsage {
+        self.usage
+    }
+    /// The proved filesystem the pull lands on.
+    pub fn filesystem(&self) -> &CacheFilesystem {
+        &self.store.fs
     }
 }
 
@@ -390,9 +488,13 @@ fn collect_with<R: ImageRuntime>(
     runtime: &mut R,
     policy: &ImageGcPolicy,
     now_ms: u64,
-) -> Result<GcReport, String> {
-    policy.validate()?;
-    let before = usage()?;
+) -> Result<GcReport, GcError> {
+    let unstarted = |error| GcError {
+        error,
+        report: None,
+    };
+    policy.validate().map_err(unstarted)?;
+    let before = usage().map_err(unstarted)?;
     let mut report = GcReport {
         removed: vec![],
         failures: vec![],
@@ -406,23 +508,37 @@ fn collect_with<R: ImageRuntime>(
     let mut attempted: BTreeSet<String> = BTreeSet::new();
     loop {
         if attempted.len() >= IMAGE_INVENTORY_CAP {
-            return Err(format!(
-                "image-gc-inventory-churning: {IMAGE_INVENTORY_CAP} removals attempted in one pass and candidates still appear"
-            ));
+            return Err(GcError {
+                error: format!(
+                    "image-gc-inventory-churning: {IMAGE_INVENTORY_CAP} removals attempted in one pass and candidates still appear"
+                ),
+                report: Some(Box::new(report)),
+            });
         }
         if !pressure && policy.max_age_ms.is_none() {
             return Ok(report);
         }
-        let images = runtime.images()?;
+        let images = match runtime.images() {
+            Ok(i) => i,
+            Err(error) => {
+                return Err(GcError {
+                    error,
+                    report: Some(Box::new(report)),
+                })
+            }
+        };
         let digests: BTreeSet<&str> = images.iter().map(|i| i.digest.as_str()).collect();
         if images.len() > IMAGE_INVENTORY_CAP
             || digests.len() != images.len()
             || images.iter().any(|i| !sha256_id(&i.digest))
         {
-            return Err(format!(
-                "image-inventory-corrupt: {} image(s), {} distinct digest(s), cap {IMAGE_INVENTORY_CAP}; collecting nothing on an inventory farmd cannot read",
-                images.len(), digests.len()
-            ));
+            return Err(GcError {
+                error: format!(
+                    "image-inventory-corrupt: {} image(s), {} distinct digest(s), cap {IMAGE_INVENTORY_CAP}; collecting nothing more on an inventory farmd cannot read",
+                    images.len(), digests.len()
+                ),
+                report: Some(Box::new(report)),
+            });
         }
         let age = |i: &CachedImage| now_ms.saturating_sub(i.last_used_ms);
         let collecting = pressure && report.after.over(policy.low_percent);
@@ -461,7 +577,15 @@ fn collect_with<R: ImageRuntime>(
         // The filesystem, re-read, decides whether that was enough.
         // A removal the runtime claims but the inventory keeps naming
         // is in `attempted`, so the pass cannot loop on it.
-        report.after = usage()?;
+        report.after = match usage() {
+            Ok(u) => u,
+            Err(error) => {
+                return Err(GcError {
+                    error,
+                    report: Some(Box::new(report)),
+                })
+            }
+        };
         pressure |= report.after.over(policy.high_percent);
     }
 }
@@ -492,10 +616,20 @@ mod tests {
         keep: BTreeSet<String>,
         busy_after_remove: Option<String>,
         inventories: usize,
+        fail_inventory_from: Option<usize>,
     }
     impl ImageRuntime for Fake {
+        fn root(&self) -> &Path {
+            Path::new("/cache")
+        }
         fn images(&mut self) -> Result<Vec<CachedImage>, String> {
             self.inventories += 1;
+            if self
+                .fail_inventory_from
+                .is_some_and(|n| self.inventories >= n)
+            {
+                return Err("runtime inventory unavailable".into());
+            }
             Ok(self.images.clone())
         }
         fn remove(&mut self, digest: &str) -> Result<(), String> {
@@ -517,7 +651,7 @@ mod tests {
     /// Usage readings over a 1000-byte filesystem, the last repeating:
     /// what a removal reclaimed is whatever the next reading says,
     /// however the reported image sizes lie.
-    fn run(used: &[u64], fake: &mut Fake, policy: &ImageGcPolicy) -> Result<GcReport, String> {
+    fn run(used: &[u64], fake: &mut Fake, policy: &ImageGcPolicy) -> Result<GcReport, GcError> {
         let mut readings: VecDeque<u64> = used.iter().copied().collect();
         let mut last = *used.last().expect("a reading");
         collect_with(
@@ -621,10 +755,38 @@ mod tests {
             images: vec![img(1, 0), img(1, 0)],
             ..Default::default()
         };
-        assert!(run(&[900], &mut f, &policy())
-            .unwrap_err()
-            .starts_with("image-inventory-corrupt"));
+        let e = run(&[900], &mut f, &policy()).unwrap_err();
+        assert!(e.error.starts_with("image-inventory-corrupt"), "{e}");
         assert_eq!(f.images.len(), 2);
+        // A failure after a removal carries the removal: the inventory
+        // dying mid-pass, and usage dying right after one.
+        let mut f = Fake {
+            images: vec![img(1, 0), img(2, 100_000)],
+            fail_inventory_from: Some(2),
+            ..Default::default()
+        };
+        let e = run(&[900], &mut f, &policy()).unwrap_err();
+        assert_eq!(e.report.expect("partial report").removed, vec![d(1)]);
+        let mut f = Fake {
+            images: vec![img(1, 0)],
+            ..Default::default()
+        };
+        let mut readings = 0;
+        let e = collect_with(
+            || {
+                readings += 1;
+                if readings == 1 {
+                    FilesystemUsage::new(1000, 900, 100)
+                } else {
+                    Err("image-cache-statvfs: gone".into())
+                }
+            },
+            &mut f,
+            &policy(),
+            1_000_000,
+        )
+        .unwrap_err();
+        assert_eq!(e.report.expect("partial report").removed, vec![d(1)]);
     }
 
     #[test]
@@ -668,7 +830,8 @@ mod tests {
                 ..policy()
             },
             ImageGcPolicy {
-                high_percent: 101,
+                // Never over 100%, so this pass would never fire.
+                high_percent: 100,
                 ..policy()
             },
             ImageGcPolicy {
