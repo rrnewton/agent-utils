@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2791,4 +2792,165 @@ fn crash_left_logs_reconciled_and_queue_cursor_must_progress() {
         !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("no progress"),
         "{o:?}"
     );
+}
+
+/// A process is live when `/proc` has it in a state that is not a
+/// zombie: `kill(pid, 0)` finds a zombie too.
+fn live_pid(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|t| t.rsplit_once(") ").map(|(_, r)| r.to_string()))
+        .is_some_and(|r| !r.starts_with(['Z', 'X', 'x']))
+}
+
+#[test]
+fn killed_worker_orphan_is_reaped_by_the_successor_before_the_retry() {
+    let mut f = Farm::new("hostorphan", &["--lease-ms", "600"]);
+    let d = f.dir.display().to_string();
+    // Any payload whose argv[0] forks: the shell leader dies with the
+    // worker, the sleeper it forked has no parent-death signal (fork
+    // clears it) and never left the group. The retry says in its
+    // output whether that sleeper was still there when it ran.
+    let script = f.script(
+        "fork.sh",
+        &format!(
+            "if [ -e {d}/ran ]; then pid=$(cat {d}/orphan.pid); \
+             if [ -r /proc/$pid/stat ] && [ \"$(cut -d' ' -f3 /proc/$pid/stat)\" != Z ]; \
+             then echo alive > \"$2/out.txt\"; else echo dead > \"$2/out.txt\"; fi; \
+             else touch {d}/ran; sleep 90 & echo $! > {d}/orphan.pid; wait; fi"
+        ),
+    );
+    let stale = "a".repeat(32);
+    let veto = f.worker_env(
+        "w1",
+        1,
+        vec![("check", argv(&script, "w1"))],
+        &[("FARMD_HOST_CUSTODY", stale.clone())],
+    );
+    f.wait_workers(1);
+    let id = f.submit(spec("o1", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orphan = wait_until("orphan pid", || {
+        std::fs::read_to_string(f.dir.join("orphan.pid"))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    });
+    let generation = f.status(&id)["job"]["attempts"][0]["generation"]
+        .as_u64()
+        .unwrap();
+    let record_path = f.dir.join(format!(
+        "w1-state/attempts/{id}-g{generation}/host-group.json"
+    ));
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["version"], 1, "{record}");
+    let (leader, token) = (
+        record["pgid"].as_i64().unwrap().to_string(),
+        record["token"].as_str().unwrap().to_string(),
+    );
+    assert_eq!(token.len(), 32);
+    assert_ne!(token, stale, "an inherited token is overwritten");
+    assert!(record["leader_start_ticks"].as_u64().is_some(), "{record}");
+    assert!(!record["boot_id"].as_str().unwrap().is_empty(), "{record}");
+    let environ = std::fs::read(format!("/proc/{orphan}/environ")).unwrap();
+    assert!(
+        environ
+            .split(|b| *b == 0)
+            .any(|e| e == format!("FARMD_HOST_CUSTODY={token}").as_bytes()),
+        "the forked member carries the token"
+    );
+    for pid in [&leader, &orphan] {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&cmdline).contains(&token),
+            "the token is in no argv"
+        );
+    }
+
+    f.kill_worker("w1"); // SIGKILL: no cleanup of its own runs
+    wait_until("leader dead", || (!live_pid(&leader)).then_some(()));
+    assert!(live_pid(&orphan), "the bug: the tree outlives the worker");
+    assert!(record_path.exists(), "the record is what is left");
+
+    // Vetoed, so the successor can claim nothing: what it does to the
+    // orphan happens at startup, before any retry exists.
+    std::fs::write(&veto, "").unwrap();
+    f.worker("w1", 1, vec![("check", argv(&script, "w1"))]);
+    wait_until("successor reaps the orphan", || {
+        (!live_pid(&orphan) && !record_path.exists()).then_some(())
+    });
+    assert_eq!(
+        f.status(&id)["job"]["attempts"].as_array().unwrap().len(),
+        1,
+        "reaped before the retry was claimed"
+    );
+    std::fs::remove_file(&veto).unwrap();
+    let done = f.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    assert_eq!(done["job"]["attempts"].as_array().unwrap().len(), 2);
+    let (_, out) = f
+        .call(
+            "me",
+            "get-blob",
+            json!({"job_id": id, "sha256": done["job"]["artifacts"][0]["sha256"]}),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "dead\n");
+    // Normal completion leaves no record either.
+    let left: Vec<_> = std::fs::read_dir(f.dir.join("w1-state/attempts"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().join("host-group.json").exists())
+        .collect();
+    assert!(left.is_empty(), "a finished attempt kept its record");
+}
+
+#[test]
+fn exec_custody_refuses_a_cgroup_and_a_record_it_cannot_write() {
+    let f = Farm::new("custodyexec", &[]);
+    let marker = f.dir.join("ran");
+    let payload = format!("touch {}", marker.display());
+    let run = |args: Vec<String>| {
+        Command::new(BIN)
+            .args(&args)
+            .args(["--", "/bin/sh", "-c", &payload])
+            .process_group(0)
+            .output()
+            .unwrap()
+    };
+    // One custody per attempt: governed custody stays the cgroup's.
+    let o = run(vec![
+        "__exec".into(),
+        "--network".into(),
+        "host".into(),
+        "--cgroup".into(),
+        "/sys/fs/cgroup/nope".into(),
+        "--custody".into(),
+        f.dir.join("host-group.json").display().to_string(),
+    ]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--custody with a job cgroup"),
+        "{o:?}"
+    );
+    // A record that cannot be written means the payload never runs:
+    // no unrecorded payload can exist.
+    std::fs::write(f.dir.join("blocker"), "").unwrap();
+    let o = run(vec![
+        "__exec".into(),
+        "--network".into(),
+        "host".into(),
+        "--custody".into(),
+        f.dir.join("blocker/host-group.json").display().to_string(),
+    ]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("host-custody-unproven"),
+        "{o:?}"
+    );
+    assert!(!marker.exists(), "a refused trampoline ran the payload");
 }

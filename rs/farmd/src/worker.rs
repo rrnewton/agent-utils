@@ -316,7 +316,10 @@ fn prune_attempts(cfg: &WorkerConfig, running: &[RunningJob]) {
         .flatten()
         .filter(|e| !live.contains(&e.file_name().to_string_lossy().into_owned()))
         // A custody record not proven removed is never pruned away.
-        .filter(|e| !e.path().join("container.json").exists())
+        .filter(|e| {
+            !e.path().join("container.json").exists()
+                && std::fs::symlink_metadata(e.path().join(host_custody::RECORD)).is_err()
+        })
         .map(|e| {
             (
                 e.metadata()
@@ -568,6 +571,7 @@ pub fn run(
         governor,
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
+    host_custody::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
@@ -622,12 +626,12 @@ pub fn run(
                                 let (c, r) = (ctx.clone(), running.clone());
                                 let key = (job.id.clone(), grant.generation);
                                 let (job2, key2) = (job.clone(), key.clone());
-                                // Set before a container can spawn,
-                                // cleared only on proven removal (or a
-                                // proven non-spawn): an unproven
-                                // container keeps its slot and resources
-                                // until a successor reaps it, panic
-                                // included.
+                                // Set before a container or a recorded
+                                // host group can spawn, cleared only on
+                                // proven removal (or a proven non-spawn):
+                                // unproven custody keeps its slot and
+                                // resources until a successor reaps it,
+                                // panic included.
                                 let unproven = Arc::new(AtomicBool::new(false));
                                 let held = unproven.clone();
                                 match std::thread::Builder::new().spawn(move || {
@@ -1521,6 +1525,10 @@ fn execute(
         );
     }
     let container = plan.container;
+    // One custody per attempt: a governed job's cgroup, a container's
+    // record, or — only here — a recorded host group a successor can
+    // reap when this worker dies with the pgid in its memory.
+    let mut host_record: Option<PathBuf> = None;
     // Host payloads trampoline through __exec: job cgroup when governed,
     // and the profile network mode either way.
     let mut cmd = match plan.host_argv {
@@ -1540,6 +1548,12 @@ fn execute(
                     .arg(&cg.leaf)
                     .arg("--job-cgroup")
                     .arg(&cg.root);
+            } else {
+                // The trampoline writes it itself, before exec: no
+                // unrecorded payload can exist (see `host_custody`).
+                let path = attempt.join(host_custody::RECORD);
+                c.arg("--custody").arg(&path);
+                host_record = Some(path);
             }
             c.arg("--").args(&argv);
             // A governed payload gets the thread caps its quota
@@ -1559,17 +1573,30 @@ fn execute(
         .stderr(log_file)
         .process_group(0);
     unsafe {
-        // The leader dies with the worker; governed jobs also have
-        // cgroup custody, ungoverned host trees do not (named gap).
+        // The leader dies with the worker, and only the leader: the
+        // signal is cleared by fork. A governed tree is its cgroup's,
+        // an ungoverned host tree the recorded group's, reaped by a
+        // successor rather than at this worker's death.
         cmd.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             Ok(())
         });
     }
+    if host_record.is_some() {
+        unproven.store(true, Ordering::SeqCst);
+    }
+    // A host record goes only on proven-gone, on every terminal
+    // path; a failed deletion is unproven custody like any other.
+    let settle = |proven: bool| {
+        let (proven, note) = host_custody::clear_proven(host_record.as_deref(), proven);
+        unproven.store(!proven, Ordering::SeqCst);
+        (proven, note)
+    };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            // The runtime CLI never started, so no container exists.
+            // Nothing started: no container, and no payload the
+            // trampoline could have recorded.
             if let Some(c) = &container {
                 c.discard_records();
             }
@@ -1587,6 +1614,11 @@ fn execute(
         let custody = container.as_ref().map(|c| c.finish());
         if let Some(c) = &custody {
             unproven.store(!c.proven, Ordering::SeqCst);
+        } else if host_record.is_some() {
+            // The trampoline refuses a group that is not its own, so
+            // no payload ran; still, only a proven-gone group frees
+            // the slot and the record.
+            settle(host_custody::group_gone(pid).unwrap_or(false));
         }
         if let Some(c) = &job_cg {
             c.kill();
@@ -1620,18 +1652,24 @@ fn execute(
                     Some(executor::Custody { proven, text })
                 }
                 (None, Some(_)) => None,
-                (None, None) if unsafe { libc::kill(-pid, 0) } == 0 => {
-                    let (proven, text) = stop_group(&mut child, pid);
-                    Some(executor::Custody {
-                        proven,
-                        text: format!("stopped remaining group: {text}"),
-                    })
-                }
-                (None, None) => None,
+                (None, None) => match host_custody::group_gone(pid) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        let (proven, text) = stop_group(&mut child, pid);
+                        Some(executor::Custody {
+                            proven,
+                            text: format!("stopped remaining group: {text}"),
+                        })
+                    }
+                    Err(text) => Some(executor::Custody {
+                        proven: false,
+                        text,
+                    }),
+                },
             };
-            let proven = custody.as_ref().is_none_or(|c| c.proven);
-            unproven.store(!proven, Ordering::SeqCst);
-            let leftover = custody.map(|c| format!("; {}", c.text)).unwrap_or_default();
+            let (proven, note) = settle(custody.as_ref().is_none_or(|c| c.proven));
+            let leftover = custody.map(|c| format!("; {}", c.text)).unwrap_or_default()
+                + &note.map(|n| format!("; {n}")).unwrap_or_default();
             break if status.success() && proven {
                 ("succeeded", format!("exit {code:?}{leftover}"), code)
             } else {
@@ -1646,15 +1684,19 @@ fn execute(
             // Fenced out: another attempt owns the job. Stop ours, say
             // nothing; an unproven stop still keeps the slot.
             let proof = stop_attempt(&container, &job_cg, &mut child, pid);
-            unproven.store(!proof.proven, Ordering::SeqCst);
+            if let (_, Some(note)) = settle(proof.proven) {
+                eprintln!("farmd worker: {} {note}", job.id);
+            }
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
             lease.stop_renewal();
             return;
         }
         if lease.cancelled.load(Ordering::SeqCst) {
-            let proof = stop_attempt(&container, &job_cg, &mut child, pid);
-            unproven.store(!proof.proven, Ordering::SeqCst);
+            let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
+            if let (_, Some(note)) = settle(proof.proven) {
+                proof.text = format!("{}; {note}", proof.text);
+            }
             break ("aborted", format!("cancelled; {}", proof.text), None);
         }
         // Local timeout excludes frozen time; the server wall timeout
@@ -1664,8 +1706,10 @@ fn execute(
         }
         last_tick = Instant::now();
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
-            let proof = stop_attempt(&container, &job_cg, &mut child, pid);
-            unproven.store(!proof.proven, Ordering::SeqCst);
+            let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
+            if let (_, Some(note)) = settle(proof.proven) {
+                proof.text = format!("{}; {note}", proof.text);
+            }
             break (
                 "failed",
                 format!(
@@ -1783,5 +1827,48 @@ mod tests {
             at_unwind,
             "lease renewed after its attempt panicked"
         );
+    }
+
+    #[test]
+    fn retention_never_prunes_a_custody_record() {
+        let state = std::env::temp_dir().join(format!("farmd-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let attempts = state.join("attempts");
+        // The records are the oldest attempts there are, behind more
+        // finished ones than retention keeps: unguarded, they go first.
+        for (name, record, at) in [
+            ("host-g1", host_custody::RECORD, 1_700_000_000u64),
+            ("box-g1", "container.json", 1_700_000_001),
+        ] {
+            let dir = attempts.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(record), "{}").unwrap();
+            touch(&dir, at);
+        }
+        for i in 0..21u64 {
+            let dir = attempts.join(format!("done{i}-g1"));
+            std::fs::create_dir_all(&dir).unwrap();
+            touch(&dir, 1_700_000_100 + i);
+        }
+        fn touch(dir: &Path, at: u64) {
+            assert!(Command::new("touch")
+                .args(["-d", &format!("@{at}")])
+                .arg(dir)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let cfg: WorkerConfig = serde_json::from_value(json!({"state_dir": state, "slots": 1,
+            "cpus": 1, "memory_bytes": 1, "disk_bytes": 1, "profiles": {}}))
+        .unwrap();
+        prune_attempts(&cfg, &[]);
+        assert!(attempts.join("host-g1").join(host_custody::RECORD).exists());
+        assert!(attempts.join("box-g1/container.json").exists());
+        assert!(
+            !attempts.join("done0-g1").exists(),
+            "retention still prunes"
+        );
+        assert!(attempts.join("done20-g1").exists());
+        let _ = std::fs::remove_dir_all(&cfg.state_dir);
     }
 }

@@ -30,6 +30,8 @@ pub mod cpuset;
 pub mod executor;
 /// Foreground-aware cgroup governor for a worker.
 pub mod governor;
+/// Recorded successor custody for an ungoverned host group.
+pub(crate) mod host_custody;
 /// Host object-store trait and process plugin; credentials stay on the host.
 pub mod host_store;
 /// HTCondor behind the scheduler trait, and its execute wrapper.

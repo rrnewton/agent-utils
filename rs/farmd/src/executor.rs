@@ -610,7 +610,7 @@ impl Executor {
         let mut lines = vec![format!("{label}: executor {}", self.kind)];
         match self.kind.as_str() {
             "host" => lines.push(format!(
-                "  host processes, proven process group; {}; cpuset {}; accident boundary, trusted code only",
+                "  host processes, proven process group recorded for a successor when ungoverned (setsid descendants and the no-successor window survive it); {}; cpuset {}; accident boundary, trusted code only",
                 if network == "host" {
                     "host network (administrator-configured)"
                 } else {

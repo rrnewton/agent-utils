@@ -2088,19 +2088,26 @@ fn block_ip_sockets() -> Result<(), String> {
 }
 
 /// Hidden payload trampoline: enter the job leaf, apply the network mode,
+/// record an ungoverned host group for its successor, and only then
 /// exec argv without a shell. Cooperative nested tools inherit the job
 /// cgroup through the delegated-cgroup environment.
 pub fn exec_helper(args: &[String]) -> Result<(), String> {
-    let (mut network, mut leaf, mut root, mut i) = ("none".to_string(), None, None, 0usize);
+    let (mut network, mut leaf, mut root, mut custody, mut i) =
+        ("none".to_string(), None, None, None, 0usize);
     while i < args.len() && args[i] != "--" {
         let v = args.get(i + 1).ok_or("__exec: missing value")?.clone();
         match args[i].as_str() {
             "--network" => network = v,
             "--cgroup" => leaf = Some(v),
             "--job-cgroup" => root = Some(v),
+            "--custody" => custody = Some(v),
             other => return Err(format!("__exec: unknown {other}")),
         }
         i += 2;
+    }
+    if custody.is_some() && (leaf.is_some() || root.is_some()) {
+        // One custody per attempt: a governed job's is its cgroup.
+        return Err("__exec: --custody with a job cgroup".into());
     }
     let argv = args
         .get(i + 1..)
@@ -2123,6 +2130,17 @@ pub fn exec_helper(args: &[String]) -> Result<(), String> {
     if let Some(root) = root {
         cmd.env("FARMD_DELEGATED_CGROUP", &root)
             .env("DAGRUN_DELEGATED_CGROUP", &root);
+    }
+    if let Some(path) = custody {
+        // Last, so a refusal above leaves no record, and still before
+        // the payload exists. The token is generated here, in no
+        // argv, over any value the worker inherited.
+        let token = host_custody::record_before_exec(Path::new(&path))?;
+        cmd.env(host_custody::TOKEN_ENV, token);
+    } else {
+        // No record, no token: a worker that is itself a job must
+        // not hand its own attempt's identifier to a governed one.
+        cmd.env_remove(host_custody::TOKEN_ENV);
     }
     Err(format!("spawn {}: {}", argv[0], cmd.exec()))
 }

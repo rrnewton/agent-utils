@@ -168,6 +168,32 @@ record. Disk is not an enforced
 quota, advertisements do not yet carry runtime health, and one worker
 owns a state directory.
 
+An ungoverned host attempt on the reference worker has the same
+successor shape, because a parent-death signal is not custody: it
+binds the group leader alone and `fork` clears it, so any payload
+whose argv[0] forks — a shell, a launcher, a build tool — would
+orphan its tree when the worker is killed. The trampoline writes
+`host-group.json` itself (boot id, pgid, the leader's start ticks, a
+random token), fsynced, before it execs the payload, and puts the
+token in the payload's `FARMD_HOST_CUSTODY` environment — in no argv,
+an identifier that grants nothing, not a credential; a record it
+cannot write means the payload never runs. A successor on the same
+state directory settles every record before claiming. Another boot's,
+an empty or zombie-only group, and a leader present with other start
+ticks (the pgid reused whole) are deleted without signalling
+anything. A populated group is signalled only when proven this
+attempt's — the leader's ticks match, or a live member's
+`/proc/<pid>/environ` carries the token, which the kernel exposes
+only to the same uid and which covers in-group members that scrubbed
+their environment — then `SIGKILL` until no non-zombie member
+remains, bounded. A corrupt, ambiguous (leader dead, no token), or
+unkillable record is `host-custody-unproven`: the successor refuses
+to claim by name, nothing unproven is signalled, and retention never
+prunes the record. The live worker deletes it only once the group is
+proven gone, on natural exit, cancel, timeout, and fencing alike.
+One custody per attempt: a governed job's is its cgroup, a
+container's its record, so neither carries a host record or token.
+
 ## State and scheduling
 
 Under the state root, one collection per directory: `jobs/<id>.json`,
@@ -507,8 +533,11 @@ still lie about static capacity); bulk blobs are held in RAM under their
 per-verb caps and two bulk permits rather than streamed; ungoverned
 host-profile CPU/memory limits are not enforced (governed and container
 CPU/memory/pids are; checkout and setup are not); ungoverned host custody
-is the proven process group plus a parent-death signal, so a `setsid`
-descendant can survive it (governed custody is the job cgroup); a persistent local flooder can deny the pre-auth pool; credits have no per-submitter class
+is the recorded proven process group, reaped by a successor on the
+same state directory, so a `setsid` descendant leaves it and the tree
+keeps running through the no-successor window — a retry claimed by a
+different worker first duplicates it, as a recorded container already
+did (governed custody is the job cgroup, `setsid` included); a persistent local flooder can deny the pre-auth pool; credits have no per-submitter class
 ACL beyond the active-job quota; `queue` shows worker records to any
 submitter; wall-clock steps move leases.
 
