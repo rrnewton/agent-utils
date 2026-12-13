@@ -18344,7 +18344,7 @@ its drain would also type, so it was not queued",
         self.checked(&record)?;
         let screen = self.turn_screen(&record)?;
         let input_blocked = |screen: &str| {
-            crate::agent_watch::approval_prompt_line(screen).is_some()
+            crate::agent_watch::approval_prompt_line(screen, Some(&record.harness)).is_some()
                 || crate::turn_state::composer_draft(screen).is_some()
                 || crate::turn_state::read_screen(screen).running
                 || crate::harness_tui::followup_tui(Some(&record.harness)).is_some_and(|tui| {
@@ -19049,7 +19049,8 @@ its drain would also type, so it was not queued",
         }
         // Escape on an approval dialog denies the command, and a draft in the input box would
         // be merged with the queue and submitted by the Enter.
-        if let Some(line) = crate::agent_watch::approval_prompt_line(&first) {
+        if let Some(line) = crate::agent_watch::approval_prompt_line(&first, Some(&record.harness))
+        {
             return Err(fail(format!(
                 "{agent_name:?} shows an approval prompt ({line}); Escape would answer it, so nothing was pressed"
             )));

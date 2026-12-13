@@ -1633,7 +1633,7 @@ fn an_urgent_send_presses_no_escape_when_the_pane_flips_to_a_question_under_the_
     assert!(!agent::screen_blocks_typing(Some("codex"), CODEX_LONG));
     assert!(crate::turn_state::read_screen(CODEX_LONG).running);
     assert!(agent::screen_blocks_typing(Some("codex"), &flipped));
-    assert!(crate::agent_watch::approval_prompt_line(&flipped).is_none());
+    assert!(crate::agent_watch::approval_prompt_line(&flipped, Some("codex")).is_none());
     assert!(crate::turn_state::composer_draft(&flipped).is_none());
     assert!(crate::turn_state::read_screen(&flipped).running);
     show(&fixture, "working", &flipped);

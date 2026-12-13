@@ -51,8 +51,9 @@ impl MuseTui {
     }
 
     /// Whether Muse's peer-approval dialog stands where the editor would be (#974
-    /// muse-peer-approval-prompt), so the pane waits for a person. Allowing a peer is a human
-    /// decision: nothing here answers it, and the #2421 deny sweep reports it only.
+    /// muse-peer-approval-prompt; the strict live-bottom shape, #2436), so the pane waits
+    /// for a person. Allowing a peer is a human decision: nothing here answers it, and
+    /// the #2421 deny sweep reports it only. No harness gate: its callers are Muse paths.
     pub(crate) fn peer_approval_form(screen: &str) -> bool {
         crate::agent_watch::peer_approval_prompt_line(screen).is_some()
     }
@@ -74,6 +75,41 @@ impl MuseTui {
             .to_lowercase();
         APPROVAL_MARKERS.iter().any(|marker| tail.contains(marker))
     }
+}
+
+/// Whether `after`, the rows below a Muse dialog's menu, are the live
+/// bottom of the screen (#2421): only blank rows and Muse's own hints,
+/// then its closing rule, then only its status line (at most two rows of
+/// `a · b · c`, none an option or a rule; none at all passes). The one
+/// tail both the command approval and the peer dialog
+/// ([`crate::agent_watch::peer_approval_prompt_line`]) read, so the two
+/// cannot drift apart on what a live dialog may have under it.
+pub(crate) fn live_dialog_tail(after: &[&str]) -> bool {
+    let hint = |row: &str| {
+        let lower = row.to_lowercase();
+        row.trim().is_empty()
+            || lower.contains("approval defaults")
+            || lower.contains("to navigate")
+            || lower.contains("enter to select")
+    };
+    let is_rule = |row: &str| {
+        let trimmed = row.trim();
+        trimmed.chars().count() >= 3 && trimmed.chars().all(|c| c == '─')
+    };
+    let Some(closing) = after.iter().position(|row| is_rule(row)) else {
+        return false;
+    };
+    if !after[..closing].iter().all(|row| hint(row)) {
+        return false;
+    }
+    let status: Vec<&&str> = after[closing + 1..]
+        .iter()
+        .filter(|row| !row.trim().is_empty())
+        .collect();
+    status.len() <= 2
+        && !status.iter().any(|row| {
+            is_rule(row) || !row.contains(" · ") || super::option_row(row, '⟩').is_some()
+        })
 }
 
 /// Muse's command approval form, when recognised well enough to refuse
@@ -114,34 +150,7 @@ pub(crate) fn permission_denial(screen: &str) -> Option<super::Denial> {
     while start > 0 && super::option_row(body[start - 1], '⟩').is_some() {
         start -= 1;
     }
-    let hint = |row: &str| {
-        let lower = row.to_lowercase();
-        row.trim().is_empty()
-            || lower.contains("approval defaults")
-            || lower.contains("to navigate")
-            || lower.contains("enter to select")
-    };
-    // Below the menu: Muse's hints, then its closing rule, then only its
-    // status line (at most two rows of `a · b · c`, none an option or a
-    // rule), so the dialog is the live bottom of the screen.
-    let is_rule = |row: &str| {
-        let trimmed = row.trim();
-        trimmed.chars().count() >= 3 && trimmed.chars().all(|c| c == '─')
-    };
-    let after = &body[end + 1..];
-    let closing = after.iter().position(|row| is_rule(row))?;
-    if !after[..closing].iter().all(|row| hint(row)) {
-        return None;
-    }
-    let status: Vec<&&str> = after[closing + 1..]
-        .iter()
-        .filter(|row| !row.trim().is_empty())
-        .collect();
-    if status.len() > 2
-        || status.iter().any(|row| {
-            is_rule(row) || !row.contains(" · ") || super::option_row(row, '⟩').is_some()
-        })
-    {
+    if !live_dialog_tail(&body[end + 1..]) {
         return None;
     }
     let mut options = Vec::new();

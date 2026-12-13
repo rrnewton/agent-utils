@@ -1,12 +1,13 @@
 ---
 title: 'agentctl-peer-detector-harness-gate: the watcher reports a non-Muse pane quoting the Muse peer dialog as waiting at a peer prompt'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - agentctl
 created_at: 2026-11-27T23:08:07-05:00
-updated_at: 2026-11-27T23:08:07-05:00
+updated_at: 2026-12-12T19:29:33-08:00
+closed_at: 2026-12-12T19:29:33-08:00
 ---
 
 # Description
@@ -51,3 +52,41 @@ and picks its recognisers by the agent's harness.
 
 Reserved by the coordinator during #2421; reporting only, no key
 path is involved.
+
+## Resolution
+
+[spacecraft-preview] The reporting-only premise above was no longer
+true when this was picked up, so no watcher-only second detector was
+added. `approval_prompt_line` also fed the typing gate and its detail,
+urgent Escape, transient recovery, the second Enter, auto-interrupt
+and the paste backstop, and `MuseTui::peer_approval_form` fed Muse
+classification, blocked status, the submitted-steer recheck and the
+command-denial veto. A quote could therefore hold a Claude send, and
+a Muse send above an idle editor, as well as raise the false notice.
+One gated, strict detector fixes the notice and those holds together,
+and every key path above inherits it.
+
+Only the peer leg is gated: Muse, the literal unknown harness, and
+an unnamed pane (`None` or empty, so a record that cannot be read
+stays guarded) may be at the dialog; any other named harness, agy
+included, skips it. Typed failures and the union of generic approval
+phrases stay ungated. The full pass and auto-interrupt use the
+observation, the quick check reads each record once for the blocked
+loop and its sweeps, and the other callers pass the harness they
+already held. The strict shape keeps the 24-row window and needs no
+editor, the last contiguous run of at least two exact known choice
+rows numbered contiguously with at most one cursor, the nearest
+`Message from ` heading above it (the message between is free text),
+and the one #2421 hint, closing-rule and status tail, now shared with
+the command form. Both recorded dialogs and a partial two- or
+three-row screen still read, focused or not.
+
+Risk stated, not solved: a new Muse hint or a status row without
+` · ` will miss the dialog for notices and key guards, as #2421
+already does for command denial. Other guards still help (Muse
+classification is unknown, not a composer, and the recheck Enter
+needs an exact composer); urgent Escape is the sharp edge, and no
+unrecorded hint was invented. Focused Rust tests passed (27 library
+tests and the 36-test TUI prompts target), with agentctl clippy and
+formatting clean and the wrappers unset; the broad validation was
+not run.

@@ -1677,7 +1677,7 @@ fn second_enter(
         return None;
     };
     if blocked(harness, &screen)
-        || crate::agent_watch::approval_prompt_line(&screen).is_some()
+        || crate::agent_watch::approval_prompt_line(&screen, Some(harness)).is_some()
         || crate::agent_watch::blocked_finding_for(&screen, Some(harness)).is_some()
     {
         runtime.note_second_enter_skipped("approval, permission, picker or dialog showing");

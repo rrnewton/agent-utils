@@ -6579,7 +6579,7 @@ fn composer_occupied_error<A: AgentApi + ?Sized>(
 /// the urgent interrupt all read, so they cannot disagree about a
 /// blocked pane.
 pub(crate) fn screen_blocks_typing(harness: Option<&str>, screen: &str) -> bool {
-    crate::agent_watch::approval_prompt_line(screen).is_some()
+    crate::agent_watch::approval_prompt_line(screen, harness).is_some()
         || crate::harness_tui::followup_tui(harness).is_some_and(|adapter| {
             matches!(
                 adapter.classify(screen).state,
@@ -6602,7 +6602,7 @@ pub(crate) fn blocked_screen_detail(harness: Option<&str>, screen: &str) -> Stri
                 `agentctl answer` or in the pane, then resend"
             .to_owned();
     }
-    if let Some(line) = crate::agent_watch::approval_prompt_line(screen) {
+    if let Some(line) = crate::agent_watch::approval_prompt_line(screen, harness) {
         format!("approval prompt: {line}; answer it in the pane")
     } else if let Some(adapter) = crate::harness_tui::followup_tui(harness) {
         crate::harness_tui::blocked_hint(&adapter.classify(screen))

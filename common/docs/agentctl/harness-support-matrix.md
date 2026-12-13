@@ -601,10 +601,15 @@ and, for a hook confirmation, the owner alarm.
   only by Muse's hints, its closing rule and its status line, and the
   editor must be absent, so rows quoted in a command or in an idle lane's
   transcript are never a prompt. The peer-approval dialog (#974) stays
-  reported only: no key is known that refuses it without a race (its Esc
-  meaning is unverified, and Enter on a dialog that replaced it in the
-  instant before the key could allow a peer). The plugin-hooks trust
-  dialog keeps its own policy (Trust dialogs row).
+  reported only, and only for a Muse, unknown or unnamed pane (#2436),
+  with no editor drawn and the same live-bottom shape: its own numbered
+  choice rows under the heading, then only Muse's hints, closing rule
+  and status line, so another harness quoting it, or a capture above an
+  idle editor, is never a prompt. No key is known that refuses it
+  without a race (its Esc meaning is unverified, and Enter on a dialog
+  that replaced it in the instant before the key could allow a peer).
+  The plugin-hooks trust dialog keeps its own policy (Trust dialogs
+  row).
 - **Unknown TUI**: none — no recogniser, so nothing is answered.
 - **Headless (Claude Code)**: supported — `approval_timeout_s` 0, the
   built-in default (profile, then registry; `run-headless

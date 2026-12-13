@@ -465,12 +465,17 @@ use crate::harness::approval_patterns;
 /// failure ([`crate::stuck::classify`], such as a guardrail refusal or exhausted quota), else an
 /// approval, permission or trust prompt at the bottom ([`approval_prompt_line`]). This is the one
 /// table of blocked-agent patterns: a full pass, the quick check between passes, and any other
-/// reader that alerts on a blocked agent read the screen through it.
-pub(crate) fn blocked_finding(screen: &str) -> Option<(EpisodeKind, String)> {
+/// reader that alerts on a blocked agent read the screen through it. `harness` gates only
+/// the Muse peer dialog (#2436); the typed failures and the union of generic approval
+/// phrases stay ungated.
+pub(crate) fn blocked_finding(
+    screen: &str,
+    harness: Option<&str>,
+) -> Option<(EpisodeKind, String)> {
     if let Some(cause) = crate::stuck::classify(screen) {
         return Some((EpisodeKind::Stuck(cause), cause.as_str().to_owned()));
     }
-    approval_prompt_line(screen).map(|line| (EpisodeKind::ApprovalPrompt, line))
+    approval_prompt_line(screen, harness).map(|line| (EpisodeKind::ApprovalPrompt, line))
 }
 
 /// [`blocked_finding`], plus one harness's own question and picker forms
@@ -497,7 +502,7 @@ pub(crate) fn blocked_finding_for(
             }
         }
     }
-    if let Some(finding) = blocked_finding(screen).filter(|(kind, _)| kind.is_blocked()) {
+    if let Some(finding) = blocked_finding(screen, harness).filter(|(kind, _)| kind.is_blocked()) {
         return Some(finding);
     }
     let view = crate::harness_tui::harness_tui(harness)?.classify(screen);
@@ -520,10 +525,26 @@ pub(crate) fn blocked_finding_for(
     }
 }
 
+/// Whether a pane of `harness` can be at Muse's peer dialog (#2436
+/// agentctl-peer-detector-harness-gate): a Muse pane, the literal
+/// unknown harness, or one nobody named (`None` or empty, so a record or
+/// pane that did not say stays guarded by the strict shape). Any other
+/// named harness is known not to be Muse — `agy` has no TUI adapter,
+/// but a named agy pane still cannot show Muse's dialog — so it skips
+/// the peer leg rather than reading a quote of it as a prompt.
+fn may_show_muse_peer_dialog(harness: Option<&str>) -> bool {
+    matches!(harness, None | Some("" | "muse"))
+        || harness.is_some_and(crate::unknown_harness::is_unknown)
+}
+
 /// The prompt line at the bottom of `screen`, trimmed and bounded, when one is showing.
-pub(crate) fn approval_prompt_line(screen: &str) -> Option<String> {
-    if let Some(peer) = peer_approval_prompt_line(screen) {
-        return Some(peer);
+/// `harness` gates only the Muse peer dialog ([`may_show_muse_peer_dialog`]); the union
+/// of generic approval phrases below it stays ungated.
+pub(crate) fn approval_prompt_line(screen: &str, harness: Option<&str>) -> Option<String> {
+    if may_show_muse_peer_dialog(harness) {
+        if let Some(peer) = peer_approval_prompt_line(screen) {
+            return Some(peer);
+        }
     }
     let lines: Vec<&str> = screen.lines().collect();
     let start = lines.len().saturating_sub(PROMPT_WINDOW_LINES);
@@ -549,39 +570,71 @@ const PEER_APPROVAL_CHOICES: [&str; 4] = [
 /// (`Allow once / Reject once / Allow for this session / Block`). Allowing a peer
 /// is a human decision, so this only names the dialog; nothing answers it (the
 /// #2421 deny sweep reports it only).
-/// Both the heading and at least two choices must show in the prompt window, so
-/// a screen merely quoting a peer message does not count. The returned line
-/// names the dialog and the choices it offers, focused or not (before a Down
-/// key focuses the menu the choices are drawn with no focus marker).
+///
+/// The shape is the live dialog's, not its words (#2436): no Muse editor is
+/// drawn, the menu is the last contiguous run of option rows in the window —
+/// at least two, each carrying its own known choice exactly (ASCII case
+/// aside), numbered contiguously, at most one cursor — a `Message from `
+/// heading stands above it (the message between is free text), and below the
+/// menu only the #2421 tail ([`crate::harness_tui::muse::live_dialog_tail`]).
+/// So a doc comment naming the heading and all four choices, or a capture
+/// quoted above an idle editor, is not the dialog, while a partial screen
+/// showing two or three rows still is. The returned line names the dialog
+/// and the choices actually seen, focused or not (before a Down key focuses
+/// the menu the choices are drawn with no focus marker). A new Muse hint, or
+/// a status row with no ` · `, will miss the dialog: the #2421 command form
+/// already takes that risk, and no unrecorded hint is invented here.
 pub(crate) fn peer_approval_prompt_line(screen: &str) -> Option<String> {
-    let lines: Vec<&str> = screen.lines().collect();
+    let clean = crate::harness_tui::plain(screen);
+    // The live dialog stands where the editor would be, as in #2421.
+    if crate::client::muse_verified_process_editor_rows(&clean).is_some() {
+        return None;
+    }
+    let rows: Vec<&str> = clean.lines().collect();
+    let last = rows.iter().rposition(|row| !row.trim().is_empty())?;
     // The dialog is taller than the generic prompt window: heading, message and four
-    // choices, plus a navigation hint once the menu has focus.
-    let window = &lines[lines.len().saturating_sub(24)..];
-    let lowered: Vec<String> = window
+    // choices, plus a navigation hint once the menu has focus. A heading a long peer
+    // message pushed out of these rows already failed before #2436.
+    let window = &rows[(last + 1).saturating_sub(24)..=last];
+    // Quoted option rows touching the menu join its run and fail it; the
+    // real dialog puts a blank row before its menu.
+    let end = window
         .iter()
-        .map(|line| line.to_ascii_lowercase())
-        .collect();
-    let heading = window
-        .iter()
-        .zip(&lowered)
-        .find(|(_, line)| line.contains("message from "))
-        .map(|(line, _)| {
-            line.trim()
-                .chars()
-                .take(QUOTED_LINE_CHARS)
-                .collect::<String>()
-        })?;
-    let offered: Vec<&str> = PEER_APPROVAL_CHOICES
-        .iter()
-        .filter(|choice| {
-            lowered
-                .iter()
-                .any(|line| line.contains(&choice.to_ascii_lowercase()))
-        })
-        .copied()
-        .collect();
-    (offered.len() >= 2).then(|| format!("{heading} (choices: {})", offered.join(" / ")))
+        .rposition(|row| crate::harness_tui::option_row(row, '⟩').is_some())?;
+    let mut start = end;
+    while start > 0 && crate::harness_tui::option_row(window[start - 1], '⟩').is_some() {
+        start -= 1;
+    }
+    if !crate::harness_tui::muse::live_dialog_tail(&window[end + 1..]) {
+        return None;
+    }
+    let mut offered = Vec::new();
+    let mut cursors = 0;
+    let mut first = None;
+    for (offset, row) in window[start..=end].iter().enumerate() {
+        let (option, selected) = crate::harness_tui::option_row(row, '⟩')?;
+        cursors += usize::from(selected);
+        let choice = PEER_APPROVAL_CHOICES.get(option.number.checked_sub(1)?)?;
+        let first = *first.get_or_insert(option.number);
+        if option.number != first + offset || !option.text.eq_ignore_ascii_case(choice) {
+            return None;
+        }
+        offered.push(*choice);
+    }
+    if offered.len() < 2 || cursors > 1 {
+        return None;
+    }
+    // The nearest heading above the menu: its row starts with the words,
+    // so a comment or tool output quoting them does not count.
+    const HEADING: &str = "Message from ";
+    let heading = window[..start].iter().rev().find_map(|row| {
+        let trimmed = row.trim();
+        let prefix = trimmed.get(..HEADING.len())?;
+        let rest = trimmed.get(HEADING.len()..)?;
+        (prefix.eq_ignore_ascii_case(HEADING) && !rest.trim().is_empty()).then_some(trimmed)
+    })?;
+    let heading: String = heading.chars().take(QUOTED_LINE_CHARS).collect();
+    Some(format!("{heading} (choices: {})", offered.join(" / ")))
 }
 
 /// Bullets a harness draws at column 0 to open an assistant block: Claude Code's `●` (`⏺`
@@ -2267,7 +2320,7 @@ fn classify(
         return classify_headless(observation, view, options, memory, now);
     }
     let screen = observation.screen.as_deref()?;
-    if let Some((kind, detail)) = blocked_finding(screen) {
+    if let Some((kind, detail)) = blocked_finding(screen, observation.harness.as_deref()) {
         return Some(Finding::new(kind, detail));
     }
     if let Some(finding) = turn_error_finding(observation, now) {
@@ -3379,7 +3432,7 @@ fn auto_interrupt_reason(
     let queued = turn.queued + observation.backlog.deliverable;
     if queued == 0
         || observation.status == "blocked"
-        || approval_prompt_line(screen).is_some()
+        || approval_prompt_line(screen, observation.harness.as_deref()).is_some()
         || interactive_prompt(screen, observation.transcript.as_ref())
         || crate::turn_state::composer_draft(screen).is_some()
         || crate::harness::claude::scrolled_below(screen).is_some()
@@ -5882,8 +5935,23 @@ fn check_blocked(
 ) -> Option<Value> {
     let mut found = Vec::new();
     let visible = probe.visible_screens();
-    for (name, screen) in &visible {
-        let Some((kind, detail)) = blocked_finding(screen).filter(|(kind, _)| kind.is_blocked())
+    // Each agent's harness, read from its record once for the blocked
+    // loop and the sweeps below (#2436): only a Muse or unknown pane can
+    // be at the peer dialog. A record that cannot be read names no
+    // harness (empty), so the strict peer shape still guards it.
+    let editor_screens: Vec<(String, String, String)> = visible
+        .iter()
+        .map(|(name, screen)| {
+            (
+                name.clone(),
+                screen.clone(),
+                probe.agent_harness(name).unwrap_or_default(),
+            )
+        })
+        .collect();
+    for (name, screen, harness) in &editor_screens {
+        let Some((kind, detail)) =
+            blocked_finding(screen, Some(harness)).filter(|(kind, _)| kind.is_blocked())
         else {
             continue;
         };
@@ -5951,16 +6019,6 @@ fn check_blocked(
     }
     // The draft sweep runs on the quick check too (#731
     // agentctl-paste-tail-flush), on the screens just read.
-    let editor_screens: Vec<(String, String, String)> = visible
-        .iter()
-        .map(|(name, screen)| {
-            (
-                name.clone(),
-                screen.clone(),
-                probe.agent_harness(name).unwrap_or_default(),
-            )
-        })
-        .collect();
     // The deny sweep runs on the quick check too (#2421), so a prompt is
     // refused within one quick-check interval of its bound.
     let swept: Vec<(String, String, String)> = editor_screens
@@ -7255,9 +7313,9 @@ fn sweep_paste_backstop(
         }
         // Approval guard (#671 path): Enter must never answer an approval,
         // permission or picker prompt. When unsure, notice and don't press.
-        let approval = approval_prompt_line(&screen).or_else(|| {
-            let harness = (!harness.is_empty()).then_some(harness.as_str());
-            blocked_finding_for(&screen, harness)
+        let named = (!harness.is_empty()).then_some(harness.as_str());
+        let approval = approval_prompt_line(&screen, named).or_else(|| {
+            blocked_finding_for(&screen, named)
                 .and_then(|(kind, detail)| (kind == EpisodeKind::ApprovalPrompt).then_some(detail))
         });
         if let Some(detail) = approval {
@@ -13329,9 +13387,15 @@ mod tests {
         // coordb's live report (2026-11-27): a running watcher read a Claude
         // pane quoting the Muse peer-dialog detector as a peer prompt. The
         // deny sweep picks its recogniser by the agent's harness, and no
-        // recogniser accepts the quote: no attempt, no key, no row.
-        let screen = include_str!("../tests/fixtures/tui/claude-quoting-muse-peer.txt");
-        for harness in ["claude", "muse"] {
+        // recogniser accepts the quote: no attempt, no key, no row. Since
+        // #2436 the full pass makes no approval-prompt episode of it
+        // either (another kind is the working screen's own business), and
+        // the recorded dialog itself on a Claude observation proves the
+        // harness reaches the gate, where the quote's shape alone would
+        // already fail.
+        let quote = include_str!("../tests/fixtures/tui/claude-quoting-muse-peer.txt");
+        let peer = include_str!("../testdata/muse-busy/muse-peer-approval.txt");
+        for (harness, screen) in [("claude", quote), ("muse", quote), ("claude", peer)] {
             let passes = (0..3)
                 .map(|_| {
                     let mut row = observation("lane", "working", Some(screen));
@@ -13351,6 +13415,14 @@ mod tests {
                 assert_eq!(
                     report["permission_denials"].as_array().map(Vec::len),
                     Some(0),
+                    "{harness}: {report}"
+                );
+                assert!(
+                    state.agents["lane"]
+                        .episode
+                        .as_ref()
+                        .map(|episode| episode.kind)
+                        != Some(EpisodeKind::ApprovalPrompt),
                     "{harness}: {report}"
                 );
             }
@@ -16645,9 +16717,12 @@ mod tests {
     }
 
     /// A probe for the quick check: scripted full passes, and scripted visible rows between them.
+    /// `harness` is what every record says (#2436), set at each construction
+    /// so an unnamed pane cannot pass the peer gate by accident.
     struct QuickProbe {
         passes: Vec<Vec<Observation>>,
         visible: Vec<Vec<(String, String)>>,
+        harness: Option<String>,
     }
 
     impl Probe for QuickProbe {
@@ -16664,6 +16739,9 @@ mod tests {
             } else {
                 self.visible.remove(0)
             }
+        }
+        fn agent_harness(&self, _agent: &str) -> Option<String> {
+            self.harness.clone()
         }
     }
 
@@ -16693,6 +16771,7 @@ mod tests {
                 ],
                 vec![("worker".to_owned(), PROMPT_SCREEN.to_owned())],
             ],
+            harness: Some("claude".to_owned()),
         };
         let mut notifier = RecordingNotifier::default();
         let mut state = WatchState::default();
@@ -16748,7 +16827,8 @@ mod tests {
         let peer = include_str!("../testdata/muse-busy/muse-peer-approval.txt");
         let peer_focused = include_str!("../testdata/muse-busy/muse-peer-approval-focused.txt");
         for screen in [peer, peer_focused] {
-            let (kind, detail) = blocked_finding(screen).expect("the dialog is blocked");
+            let (kind, detail) =
+                blocked_finding(screen, Some("muse")).expect("the dialog is blocked");
             assert_eq!(kind, EpisodeKind::ApprovalPrompt);
             assert!(detail.contains("Message from coordinator"), "{detail}");
             assert!(detail.contains("Allow once"), "{detail}");
@@ -16761,11 +16841,13 @@ mod tests {
             options.min_notice_interval = Duration::from_secs(3600);
             let worker = |screen: &str| Observation {
                 recipient: Some("lieutenant".to_owned()),
+                harness: Some("muse".to_owned()),
                 ..observation("worker", "working", Some(screen))
             };
             let mut probe = QuickProbe {
                 passes: vec![vec![worker("◆ building the thing\n")]],
                 visible: vec![vec![("worker".to_owned(), screen.to_owned())]],
+                harness: Some("muse".to_owned()),
             };
             let mut notifier = RecordingNotifier::default();
             let mut state = WatchState::default();
@@ -16783,8 +16865,52 @@ mod tests {
         }
         // Merely quoting the dialog far above the prompt window is not the dialog.
         let quoted = format!("{peer}{}", "\n◆ later work on other things".repeat(15));
-        assert!(blocked_finding(&quoted).is_none());
-        assert!(blocked_finding(IDLE_SCREEN).is_none());
+        assert!(blocked_finding(&quoted, Some("muse")).is_none());
+        assert!(blocked_finding(IDLE_SCREEN, Some("muse")).is_none());
+    }
+
+    #[test]
+    fn the_quick_check_never_reports_a_claude_pane_at_the_muse_peer_dialog() {
+        // #2436: the harness comes from the record. The quote's shape
+        // alone would fail, so the recorded Muse dialog drawn on a
+        // Claude record is the leg that proves the gate: no approval
+        // prompt, and nothing sent, either way.
+        let quote = include_str!("../tests/fixtures/tui/claude-quoting-muse-peer.txt");
+        let peer = include_str!("../testdata/muse-busy/muse-peer-approval.txt");
+        let peer_focused = include_str!("../testdata/muse-busy/muse-peer-approval-focused.txt");
+        for screen in [quote, peer, peer_focused] {
+            let mut options = options();
+            options.approval = Duration::ZERO;
+            options.interval = Duration::from_secs(900);
+            options.blocked_check = Duration::from_secs(60);
+            options.min_notice_interval = Duration::from_secs(3600);
+            let worker = Observation {
+                recipient: Some("lieutenant".to_owned()),
+                harness: Some("claude".to_owned()),
+                ..observation("worker", "working", Some("● building the thing\n"))
+            };
+            let mut probe = QuickProbe {
+                passes: vec![vec![worker]],
+                visible: vec![vec![("worker".to_owned(), screen.to_owned())]],
+                harness: Some("claude".to_owned()),
+            };
+            let mut notifier = RecordingNotifier::default();
+            let mut state = WatchState::default();
+            watch_agents_once(&mut probe, &mut notifier, &mut state, 0.0, &options);
+            assert!(notifier.sent.is_empty());
+            assert!(
+                check_blocked(&mut probe, &mut notifier, &mut state, 60.0, &options).is_none(),
+                "{screen}"
+            );
+            assert!(notifier.sent.is_empty(), "{:?}", notifier.sent);
+            assert!(
+                state.agents["worker"]
+                    .episode
+                    .as_ref()
+                    .map(|episode| episode.kind)
+                    != Some(EpisodeKind::ApprovalPrompt)
+            );
+        }
     }
 
     #[test]
@@ -16795,6 +16921,7 @@ mod tests {
         let mut probe = QuickProbe {
             passes: vec![vec![observation("worker", "working", Some("◆ building\n"))]],
             visible: vec![prompt(), prompt(), prompt(), prompt()],
+            harness: Some("claude".to_owned()),
         };
         let mut notifier = RecordingNotifier::default();
         let mut state = WatchState::default();
@@ -16818,6 +16945,7 @@ mod tests {
         let mut probe = QuickProbe {
             passes: vec![vec![observation("worker", "idle", Some(unsafe_command))]],
             visible: vec![vec![("worker".to_owned(), PROMPT_SCREEN.to_owned())]],
+            harness: Some("claude".to_owned()),
         };
         let mut notifier = RecordingNotifier::default();
         let mut state = WatchState::default();
@@ -16923,6 +17051,7 @@ mod tests {
         let mut probe = QuickProbe {
             passes: Vec::new(),
             visible: Vec::new(),
+            harness: Some("claude".to_owned()),
         };
         let mut notifier = RecordingNotifier::default();
         let mut state = WatchState::default();
@@ -16956,12 +17085,223 @@ mod tests {
     fn the_blocked_pattern_table_is_shared() {
         let refused = include_str!("../testdata/stuck/claude-safety.txt");
         assert_eq!(
-            blocked_finding(PROMPT_SCREEN).map(|(kind, _)| kind),
+            blocked_finding(PROMPT_SCREEN, None).map(|(kind, _)| kind),
             Some(EpisodeKind::ApprovalPrompt)
         );
-        assert!(blocked_finding(refused).is_some_and(|(kind, _)| kind.is_blocked()));
-        assert!(blocked_finding(IDLE_SCREEN).is_none());
+        assert!(blocked_finding(refused, None).is_some_and(|(kind, _)| kind.is_blocked()));
+        assert!(blocked_finding(IDLE_SCREEN, None).is_none());
         assert!(!EpisodeKind::Stuck(crate::stuck::StuckCause::ApiRateLimit).is_blocked());
+    }
+
+    #[test]
+    fn the_muse_peer_dialog_needs_its_live_bottom_shape() {
+        // #2436 agentctl-peer-detector-harness-gate: the words of the
+        // dialog are not the dialog. It stands where the editor would
+        // be, its choices are its own numbered rows, and below them
+        // only Muse's hints, closing rule and status line.
+        let peer = include_str!("../testdata/muse-busy/muse-peer-approval.txt");
+        let focused = include_str!("../testdata/muse-busy/muse-peer-approval-focused.txt");
+        for screen in [peer, focused] {
+            assert_eq!(
+                peer_approval_prompt_line(screen).as_deref(),
+                Some(
+                    "Message from coordinator (choices: Allow once / Reject once / \
+                     Allow for this session / Block)"
+                )
+            );
+        }
+        // The peer message itself is free text: one quoting the command
+        // form's heading is still the peer dialog, and no refusal is
+        // recognised on it.
+        let quoting_command = peer.replace(
+            "  \"The gate queue moved; may I re-run your shard on the new base?\"",
+            "  \"Would you like to run the following command?\"",
+        );
+        assert_ne!(quoting_command, peer);
+        assert!(peer_approval_prompt_line(&quoting_command).is_some());
+        assert!(crate::harness_tui::permission_denial(Some("muse"), &quoting_command).is_none());
+
+        let tail = "────────────\n  model · xhigh · /work/project\n";
+        let dialog = |heading: &str, menu: &str, tail: &str| {
+            format!("{heading}\n\n  \"please reply\"\n\n{menu}\n{tail}")
+        };
+        let shape = |menu: &str| dialog("Message from coordinator", menu, tail);
+        let menu = "  1. Allow once\n  2. Reject once";
+        // A partial screen keeps its liveness: two or three contiguous
+        // known rows, no cursor needed, and the detail names only the
+        // rows seen. Case, a known hint and no status row (#2421) pass.
+        assert_eq!(
+            peer_approval_prompt_line(&shape("  2. Reject once\n  3. Allow for this session"))
+                .as_deref(),
+            Some("Message from coordinator (choices: Reject once / Allow for this session)")
+        );
+        assert!(peer_approval_prompt_line(&shape(
+            "  2. Reject once\n  3. Allow for this session\n  4. Block"
+        ))
+        .is_some());
+        assert_eq!(
+            peer_approval_prompt_line(&dialog(
+                "message from coordinator",
+                "⟩ 1. allow ONCE\n  2. reject once",
+                "\n↑/↓ to navigate · Enter to select\n────────────\n",
+            ))
+            .as_deref(),
+            Some("message from coordinator (choices: Allow once / Reject once)")
+        );
+        for (name, screen) in [
+            (
+                "one-line choice list",
+                shape("  1. Allow once / Reject once / Allow for this session / Block"),
+            ),
+            ("one row", shape("  1. Allow once")),
+            ("wrong number", shape("  2. Allow once\n  3. Reject once")),
+            (
+                "wrong text",
+                shape("  1. Allow once\n  2. Reject once please"),
+            ),
+            ("duplicate row", shape("  1. Allow once\n  1. Allow once")),
+            ("out of order", shape("  2. Reject once\n  1. Allow once")),
+            (
+                "a gap in the numbers",
+                shape("  1. Allow once\n  3. Allow for this session"),
+            ),
+            (
+                "quoted rows touching the menu",
+                shape(&format!("{menu}\n{menu}")),
+            ),
+            ("two cursors", shape("⟩ 1. Allow once\n⟩ 2. Reject once")),
+            (
+                "Blocked is not Block",
+                shape("  3. Allow for this session\n  4. Blocked"),
+            ),
+            (
+                "heading below the menu",
+                dialog(
+                    "",
+                    menu,
+                    "────────────\n  Message from coordinator · xhigh\n",
+                ),
+            ),
+            (
+                "doc-comment heading",
+                dialog("  /// a `Message from <peer>` heading", menu, tail),
+            ),
+            (
+                "no closing rule",
+                dialog("Message from coordinator", menu, "  model · xhigh\n"),
+            ),
+            (
+                "unknown hint",
+                dialog(
+                    "Message from coordinator",
+                    menu,
+                    "\npress q to quit\n────────────\n  model · xhigh\n",
+                ),
+            ),
+            (
+                "a status row with no separator",
+                dialog(
+                    "Message from coordinator",
+                    menu,
+                    "────────────\n  model xhigh\n",
+                ),
+            ),
+            (
+                "text after the status",
+                format!("{}◆ later work\n", shape(menu)),
+            ),
+        ] {
+            assert!(
+                peer_approval_prompt_line(&screen).is_none(),
+                "{name}:\n{screen}"
+            );
+        }
+
+        // The recorded dialog quoted just above an idle editor, well
+        // inside the prompt window: the editor is drawn, so no peer
+        // dialog stands in its place.
+        let idle = include_str!("../testdata/muse-busy/muse-idle.txt");
+        let rows: Vec<&str> = peer.lines().collect();
+        let start = rows
+            .iter()
+            .position(|row| row.starts_with("Message from "))
+            .unwrap();
+        let end = rows
+            .iter()
+            .rposition(|row| row.trim() == "4. Block")
+            .unwrap();
+        let idle_rows: Vec<&str> = idle.lines().collect();
+        let quoted = format!(
+            "{}\n{}\n",
+            rows[start..=end].join("\n"),
+            idle_rows[idle_rows.len() - 4..].join("\n")
+        );
+        assert!(quoted.lines().count() <= 24, "{quoted}");
+        assert!(
+            crate::client::muse_verified_process_editor_rows(&quoted).is_some(),
+            "the idle editor is drawn:\n{quoted}"
+        );
+        assert!(peer_approval_prompt_line(&quoted).is_none(), "{quoted}");
+        assert!(!crate::harness_tui::muse::MuseTui::peer_approval_form(
+            &quoted
+        ));
+        assert!(blocked_finding(&quoted, Some("muse")).is_none(), "{quoted}");
+    }
+
+    #[test]
+    fn only_a_muse_or_unknown_pane_can_be_at_the_peer_dialog() {
+        // #2436: the gate is the peer leg only. A named harness with no
+        // TUI adapter (agy) is still known not to be Muse; nobody
+        // naming the pane leaves the strict shape guarding it.
+        let peer = include_str!("../testdata/muse-busy/muse-peer-approval.txt");
+        let focused = include_str!("../testdata/muse-busy/muse-peer-approval-focused.txt");
+        for screen in [peer, focused] {
+            for harness in [Some("muse"), Some("unknown"), Some(""), None] {
+                let detail = approval_prompt_line(screen, harness)
+                    .unwrap_or_else(|| panic!("{harness:?}:\n{screen}"));
+                assert!(detail.contains("Message from coordinator"), "{detail}");
+                assert!(detail.contains("Allow once"), "{detail}");
+                assert!(detail.contains("Block"), "{detail}");
+                assert_eq!(
+                    blocked_finding(screen, harness).map(|(kind, _)| kind),
+                    Some(EpisodeKind::ApprovalPrompt),
+                    "{harness:?}"
+                );
+            }
+            for harness in ["claude", "codex", "agy", "agentcloud", "a-future-harness"] {
+                assert!(
+                    approval_prompt_line(screen, Some(harness)).is_none(),
+                    "{harness}"
+                );
+                assert!(
+                    blocked_finding(screen, Some(harness)).is_none(),
+                    "{harness}"
+                );
+            }
+        }
+        // The recorded Claude quote is no harness's prompt, and a generic
+        // approval phrase still reads for a harness the peer gate skips.
+        let quote = include_str!("../tests/fixtures/tui/claude-quoting-muse-peer.txt");
+        for harness in [
+            Some("muse"),
+            Some("claude"),
+            Some("codex"),
+            Some("agy"),
+            Some("agentcloud"),
+            Some("unknown"),
+            Some(""),
+            None,
+        ] {
+            assert!(
+                approval_prompt_line(quote, harness).is_none(),
+                "{harness:?}"
+            );
+        }
+        assert_eq!(
+            approval_prompt_line("● Bash(make)\nDo you want to proceed?\n", Some("claude"))
+                .as_deref(),
+            Some("Do you want to proceed?")
+        );
     }
 
     // ---- #570 agent-progress-monitoring: what "working" means -------------------------------
