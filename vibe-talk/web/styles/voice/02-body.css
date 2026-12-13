@@ -214,7 +214,6 @@
    (rule 370: nothing moves on its own), and the rows under it stand on whole pixels in both states. */
 #screen-settings #settings-server {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   min-width: 0;
@@ -285,7 +284,6 @@
 
 /* `#3212`: commit, date and uptime on their own quiet row, wrapping. */
 #screen-settings .settings-server-about {
-  flex: 1 1 100%;
   min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.85rem;

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.1 — 2026-12-13
+
+About's commit/date/uptime stands below the server line, which keeps its one-line height on a phone.
+
 ## 0.5.0 — 2026-12-13
 
 GitHub document fetches can use separate token files for each repository owner
