@@ -3,17 +3,24 @@
 //! after a handoff that came too late, and with the agent's own handoff), and once abandoned.
 //! Each new session must read the handoff first, then the messages that waited for it; the
 //! record keeps its name and token and changes only its session; the lineage shows every step.
+//! The state a turnover did not write is refused where it stands (#3041
+//! headless-turnover-state-failures): aliases, a concurrent command, a lost or cancelled
+//! request, a damaged journal, a drifted session or handoff, a cancelled prompt under its
+//! mark, and a wrapper on another session.
 //! Skips (passes) when python3 is not installed. Linux only: the wrapper reads `/proc`.
 
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, DirBuilder};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 /// A stand-in for `claude -p` stream-json, enough for the wrapper: each input is acknowledged,
 /// started, written to the transcript and answered. `SLOW` makes a turn last five seconds. A
@@ -211,6 +218,144 @@ fn first_input_of(inputs: &[(String, String)], session: &str) -> Vec<String> {
         .filter(|(owner, _)| owner == session)
         .map(|(_, text)| text.clone())
         .collect()
+}
+
+const NONCE: &str = "33333333-3333-4333-8333-333333333333";
+const FRESH: &str = "22222222-2222-4222-8222-222222222222";
+const DRIFTED: &str = "99999999-9999-4999-8999-999999999999";
+
+fn start_no_launch(fixture: &Fixture) {
+    let work = fixture.work.display().to_string();
+    fixture.json(&[
+        "start",
+        "to-turn",
+        "--mode",
+        "headless",
+        "--harness",
+        "claude",
+        "--effort",
+        "high",
+        "--harness-arg=--permission-mode=bypassPermissions",
+        "--no-launch",
+        "--cwd",
+        &work,
+    ]);
+}
+
+fn record(fixture: &Fixture) -> Value {
+    serde_json::from_slice(&fs::read(fixture.registry.join("agents/to-turn/agent.json")).unwrap())
+        .unwrap()
+}
+
+fn write_record(fixture: &Fixture, record: &Value) {
+    fs::write(
+        fixture.registry.join("agents/to-turn/agent.json"),
+        format!("{}\n", serde_json::to_string_pretty(record).unwrap()),
+    )
+    .unwrap();
+}
+
+fn private(path: &Path, bytes: &[u8]) {
+    let directory = path.parent().unwrap();
+    fs::create_dir_all(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn journal_path(fixture: &Fixture) -> PathBuf {
+    fixture.registry.join(".lineage/to-turn/turnover.json")
+}
+
+fn read_journal(fixture: &Fixture) -> Value {
+    serde_json::from_slice(&fs::read(journal_path(fixture)).unwrap()).unwrap()
+}
+
+/// A journal this build could have written, for the record as it stands.
+fn crafted(fixture: &Fixture, phase: &str, kind: &str) -> Value {
+    let record = record(fixture);
+    let mut journal = json!({
+        "schema": "agentctl-turnover/v1",
+        "name": "to-turn",
+        "token": record["token"],
+        "old_session": record["headless"]["session"],
+        "nonce": NONCE,
+        "handoff_path": fixture.registry.join(".lineage/to-turn/handoffs/3.md").display().to_string(),
+        "started_at": 1.5,
+        "handoff_kind": kind,
+        "phase": phase,
+    });
+    if kind == "agent" {
+        journal["request_id"] = json!(format!("turnover-request-{NONCE}"));
+    }
+    if matches!(phase, "switching" | "feeding" | "starting") {
+        journal["new_session"] = json!(FRESH);
+        journal["handoff_sha256"] = json!(digest(b"the handoff\n"));
+        journal["systemd_unit"] = Value::Null;
+    }
+    if phase == "starting" {
+        journal["prompt_id"] = json!(format!("turnover-{NONCE}"));
+    }
+    journal
+}
+
+fn write_journal(fixture: &Fixture, journal: &Value) {
+    private(
+        &journal_path(fixture),
+        format!("{}\n", serde_json::to_string_pretty(journal).unwrap()).as_bytes(),
+    );
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn refused(fixture: &Fixture, args: &[&str], needle: &str) {
+    let output = fixture.agentctl(args);
+    assert!(
+        !output.status.success(),
+        "agentctl {args:?} succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(needle), "{needle:?} not in {stderr}");
+}
+
+fn queue_file(fixture: &Fixture, phase: &str, identifier: &str) -> PathBuf {
+    fixture
+        .registry
+        .join(format!("agents/to-turn/queue/{phase}/{identifier}.json"))
+}
+
+/// A socket answering every control request with `answer`, until the
+/// flag is set.
+fn status_server(
+    socket: &Path,
+    answer: Value,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_done = done.clone();
+    let server = std::thread::spawn(move || {
+        while !server_done.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut request = [0_u8; 256];
+                    let _ = stream.read(&mut request);
+                    let _ = stream.write_all(format!("{answer}\n").as_bytes());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    (done, server)
 }
 
 #[test]
@@ -489,5 +634,456 @@ fn an_owner_agent_can_enqueue_and_a_refused_sender_changes_nothing() {
             .join(".lineage/to-turn/turnover.json")
             .exists(),
         "a refused sender left a turnover journal"
+    );
+}
+
+#[test]
+fn a_journal_an_older_build_left_under_an_old_name_is_moved_not_begun_again() {
+    // #3041: the older build journalled under the caller's kept old name
+    // while naming the canonical record and handoff, so canonicalising
+    // first alone left its turnover invisible and began a second beside
+    // it. Its capture of a whole handoff whose wrapper had exited also
+    // kept the timeout's flag past `asking`.
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    start_no_launch(&fixture);
+    let mut renamed = record(&fixture);
+    renamed["name_history"] = json!([{
+        "name": "old-name", "renamed_at": 1.5, "journal_id": "a".repeat(32),
+    }]);
+    write_record(&fixture, &renamed);
+    private(
+        &fixture.registry.join("aliases/old-name.json"),
+        format!(
+            "{}\n",
+            json!({
+                "schema": "agentctl-alias/v1",
+                "old": "old-name",
+                "new": "to-turn",
+                "token": record(&fixture)["token"],
+                "created": 1.0,
+                "expires": 4_102_444_800.0,
+            })
+        )
+        .as_bytes(),
+    );
+    let generated = "00000000000000000001-4242";
+    let mut journal = crafted(&fixture, "asking", "agent");
+    journal["request_id"] = json!(generated);
+    journal["timed_out"] = json!(true);
+    let old_journal = fixture.registry.join(".lineage/old-name/turnover.json");
+    private(
+        &old_journal,
+        format!("{}\n", serde_json::to_string_pretty(&journal).unwrap()).as_bytes(),
+    );
+    private(
+        &queue_file(&fixture, "inbox.v2", generated),
+        format!(
+            "{}\n",
+            json!({
+                "id": generated,
+                "text": format!("Write ONE self-contained handoff\n<!-- agentctl-turnover {NONCE} -->"),
+                "queued_at": 1.5,
+            })
+        )
+        .as_bytes(),
+    );
+    fs::set_permissions(
+        fixture.registry.join("agents/to-turn/queue"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    // Invoked canonically, not even by the alias that began it: the same
+    // turnover waits on the same request, at the canonical path.
+    let late = fixture.agentctl(&["turnover", "to-turn", "--handoff-timeout", "1"]);
+    assert_eq!(late.status.code(), Some(75), "{late:?}");
+    assert!(!old_journal.exists(), "moved, not copied");
+    assert_eq!(read_journal(&fixture)["nonce"], NONCE);
+    assert_eq!(read_journal(&fixture)["request_id"], generated);
+    assert!(queue_file(&fixture, "inbox.v2", generated).exists());
+    assert!(!queue_file(&fixture, "inbox.v2", &format!("turnover-request-{NONCE}")).exists());
+
+    // The split the older build could already have written is refused by
+    // name, and a reused name's own journal is left where it stands.
+    private(
+        &old_journal,
+        format!("{}\n", serde_json::to_string_pretty(&journal).unwrap()).as_bytes(),
+    );
+    refused(
+        &fixture,
+        &["turnover", "to-turn", "--abort"],
+        "has 2 turnover journals",
+    );
+    journal["token"] = json!("another-generation");
+    private(
+        &old_journal,
+        format!("{}\n", serde_json::to_string_pretty(&journal).unwrap()).as_bytes(),
+    );
+    let aborted = fixture.json(&["turnover", "to-turn", "--abort"]);
+    assert_eq!(aborted["aborted"], true);
+    assert!(old_journal.exists(), "another generation's journal stands");
+    assert!(queue_file(&fixture, "cancelled", generated).exists());
+
+    // The timeout's flag past `asking` is that build's honest capture.
+    let mut captured = crafted(&fixture, "captured", "agent");
+    captured["timed_out"] = json!(true);
+    write_journal(&fixture, &captured);
+    let aborted = fixture.json(&["turnover", "to-turn", "--abort"]);
+    assert_eq!(aborted["phase"], "captured");
+}
+
+#[test]
+fn an_alias_journals_canonically_and_a_lost_or_cancelled_request_recovers() {
+    // #3041: the caller's old alias split the journal from the record, a
+    // request lost after its journal was never repaired, a cancelled one
+    // left a plain rerun waiting, and the timeout's promised --no-ask was
+    // ignored in `asking`.
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    start_no_launch(&fixture);
+    let first = fixture.session();
+    private(
+        &fixture.registry.join("aliases/old-name.json"),
+        format!(
+            "{}\n",
+            json!({
+                "schema": "agentctl-alias/v1",
+                "old": "old-name",
+                "new": "to-turn",
+                "token": record(&fixture)["token"],
+                "created": 1.0,
+                "expires": 4_102_444_800.0,
+            })
+        )
+        .as_bytes(),
+    );
+    let late = fixture.agentctl(&["turnover", "old-name", "--handoff-timeout", "1"]);
+    assert_eq!(late.status.code(), Some(75), "{late:?}");
+    assert!(!fixture.registry.join(".lineage/old-name").exists());
+    let journal = read_journal(&fixture);
+    assert_eq!(journal["name"], "to-turn");
+    let nonce = journal["nonce"].as_str().unwrap().to_owned();
+    let request = format!("turnover-request-{nonce}");
+    assert_eq!(journal["request_id"], request.as_str());
+    let pending = queue_file(&fixture, "inbox.v2", &request);
+    assert!(pending.exists(), "the recorded request stands");
+
+    // Lost between journal and queue, or deleted: a canonical rerun
+    // repairs the same identifier instead of beginning again.
+    fs::remove_file(&pending).unwrap();
+    let late = fixture.agentctl(&["turnover", "to-turn", "--handoff-timeout", "1"]);
+    assert_eq!(late.status.code(), Some(75), "{late:?}");
+    assert!(pending.exists(), "the request was repaired");
+    assert_eq!(read_journal(&fixture)["nonce"], nonce.as_str());
+
+    // Cancelled: a plain rerun names it and its remedies at once.
+    let cancelled = queue_file(&fixture, "cancelled", &request);
+    fs::create_dir_all(cancelled.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        cancelled.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::rename(&pending, &cancelled).unwrap();
+    refused(
+        &fixture,
+        &["turnover", "to-turn", "--handoff-timeout", "60"],
+        "was cancelled; rerun with --no-ask",
+    );
+
+    // The promised recovery: cancel what is known, write a different
+    // handoff number, and turn over mechanically.
+    let turned = fixture.json(&["turnover", "to-turn", "--no-ask", "--wait", "60"]);
+    assert_eq!(turned["turned_over"], true, "{turned:#}");
+    assert_eq!(turned["handoff_kind"], "mechanical");
+    assert!(
+        turned["handoff"].as_str().unwrap().ends_with("/2.md"),
+        "a different handoff number: {turned:#}"
+    );
+    assert_ne!(fixture.session(), first);
+    assert!(cancelled.exists() && !pending.exists());
+    let fresh = fixture.session();
+    fixture.wait_for("the fresh session's handoff", || {
+        !first_input_of(&fixture.inputs(), &fresh).is_empty()
+    });
+    assert!(first_input_of(&fixture.inputs(), &fresh)[0].contains("Mechanical handoff"));
+}
+
+#[test]
+fn a_concurrent_turnover_refuses_an_abort_cancels_and_damaged_state_stays() {
+    // #3041: turnovers were not serialised, an abort left its request live,
+    // and an unknown phase, an equal or empty session, a drifted session or
+    // digest, and a later pause all drove effects.
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    start_no_launch(&fixture);
+    let first = fixture.session();
+    let late = fixture.agentctl(&["turnover", "to-turn", "--handoff-timeout", "1"]);
+    assert_eq!(late.status.code(), Some(75), "{late:?}");
+    let nonce = read_journal(&fixture)["nonce"].as_str().unwrap().to_owned();
+    let request = format!("turnover-request-{nonce}");
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.registry.join("locks/to-turn.turnover.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    refused(
+        &fixture,
+        &["turnover", "to-turn", "--abort"],
+        "already running; refusing a concurrent turnover",
+    );
+    drop(lock);
+    let aborted = fixture.json(&["turnover", "to-turn", "--abort"]);
+    assert_eq!(aborted["aborted"], true);
+    assert!(!journal_path(&fixture).exists());
+    assert!(
+        queue_file(&fixture, "cancelled", &request).exists(),
+        "the abort cancelled the request"
+    );
+    assert!(!queue_file(&fixture, "inbox.v2", &request).exists());
+
+    let empty = fixture.root.join("empty.md");
+    fs::write(&empty, " \n").unwrap();
+    refused(
+        &fixture,
+        &[
+            "turnover",
+            "to-turn",
+            "--handoff-file",
+            empty.to_str().unwrap(),
+        ],
+        "has no body",
+    );
+    assert!(!journal_path(&fixture).exists());
+
+    private(
+        &fixture.registry.join(".lineage/to-turn/handoffs/3.md"),
+        b"the handoff\n",
+    );
+    for (label, mut journal, needle) in [
+        (
+            "unknown",
+            {
+                let mut journal = crafted(&fixture, "starting", "mechanical");
+                journal["phase"] = json!("done");
+                journal
+            },
+            "is not a turnover phase",
+        ),
+        (
+            "equal",
+            {
+                let mut journal = crafted(&fixture, "switching", "mechanical");
+                journal["new_session"] = json!(first);
+                journal
+            },
+            "is not a fresh harness session",
+        ),
+        (
+            "empty",
+            {
+                let mut journal = crafted(&fixture, "switching", "mechanical");
+                journal["new_session"] = json!("");
+                journal
+            },
+            "is not a fresh harness session",
+        ),
+        (
+            "digest",
+            {
+                let mut journal = crafted(&fixture, "switching", "mechanical");
+                journal["handoff_sha256"] = json!(digest(b"another file\n"));
+                journal
+            },
+            "changed since its digest was recorded",
+        ),
+    ] {
+        journal["future_key"] = json!(label);
+        write_journal(&fixture, &journal);
+        refused(&fixture, &["turnover", "to-turn"], needle);
+        assert_eq!(
+            read_journal(&fixture)["future_key"],
+            label,
+            "journal intact"
+        );
+        assert_eq!(fixture.session(), first);
+        assert!(
+            record(&fixture)["headless"].get("takeover").is_none(),
+            "{label} left no mark"
+        );
+    }
+
+    // A socket refusing status in `switching` is named, never read as no
+    // wrapper and then held or stopped, and it leaves no mark.
+    write_journal(&fixture, &crafted(&fixture, "switching", "mechanical"));
+    let socket = fixture.registry.join("agents/to-turn/control.sock");
+    let (done, server) = status_server(&socket, json!({"ok": false, "error": "no wrapper here"}));
+    refused(
+        &fixture,
+        &["turnover", "to-turn"],
+        "refused status: no wrapper here",
+    );
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    server.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    assert_eq!(fixture.session(), first);
+    assert!(record(&fixture)["headless"].get("takeover").is_none());
+
+    write_journal(&fixture, &crafted(&fixture, "captured", "mechanical"));
+    let mut drifted = record(&fixture);
+    drifted["headless"]["session"] = json!(DRIFTED);
+    write_record(&fixture, &drifted);
+    refused(
+        &fixture,
+        &["turnover", "to-turn"],
+        "not the session its captured",
+    );
+    drifted["headless"]["session"] = json!(first);
+    drifted["paused"] = json!(true);
+    write_record(&fixture, &drifted);
+    refused(&fixture, &["turnover", "to-turn"], "is paused");
+    assert!(journal_path(&fixture).exists());
+    drifted["paused"] = json!(false);
+    write_record(&fixture, &drifted);
+
+    // A legacy journal with no identifier finds the waiting request by its
+    // exact nonce, records it, and queues no second request.
+    let mut legacy = crafted(&fixture, "asking", "agent");
+    legacy.as_object_mut().unwrap().remove("request_id");
+    write_journal(&fixture, &legacy);
+    let generated = "00000000000000000001-4242";
+    private(
+        &queue_file(&fixture, "inbox.v2", generated),
+        format!(
+            "{}\n",
+            json!({
+                "id": generated,
+                "text": format!("Write ONE self-contained handoff\n<!-- agentctl-turnover {NONCE} -->"),
+                "queued_at": 1.5,
+            })
+        )
+        .as_bytes(),
+    );
+    let late = fixture.agentctl(&["turnover", "to-turn", "--handoff-timeout", "1"]);
+    assert_eq!(late.status.code(), Some(75), "{late:?}");
+    assert_eq!(read_journal(&fixture)["request_id"], generated);
+    assert!(!queue_file(&fixture, "inbox.v2", &format!("turnover-request-{NONCE}")).exists());
+    let aborted = fixture.json(&["turnover", "to-turn", "--abort"]);
+    assert_eq!(aborted["aborted"], true);
+    assert!(queue_file(&fixture, "cancelled", generated).exists());
+}
+
+#[test]
+fn the_mark_stands_through_a_cancelled_prompt_and_a_wrong_session_wrapper() {
+    // #3041: switching cleared the fence before feeding, any prompt state
+    // suppressed queueing, and a live old-session wrapper satisfied the
+    // start. The mark and journal stand through both refusals, and the
+    // honest feeding then reads the handoff first.
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    start_no_launch(&fixture);
+    let first = fixture.session();
+    private(
+        &fixture.registry.join(".lineage/to-turn/handoffs/3.md"),
+        b"the handoff\n",
+    );
+    // A normal `starting`, whose mark is legitimately gone: a cancelled
+    // prompt is refused without fencing it again.
+    let journal = crafted(&fixture, "starting", "mechanical");
+    write_journal(&fixture, &journal);
+    let mut switched = record(&fixture);
+    switched["headless"]["session"] = json!(FRESH);
+    write_record(&fixture, &switched);
+    let prompt = format!("turnover-{NONCE}");
+    let cancelled = queue_file(&fixture, "cancelled", &prompt);
+    private(
+        &cancelled,
+        format!(
+            "{}\n",
+            json!({"id": prompt, "text": "set aside", "queued_at": 1.5})
+        )
+        .as_bytes(),
+    );
+    refused(
+        &fixture,
+        &["turnover", "to-turn"],
+        "was cancelled; the turnover journal is left intact",
+    );
+    assert_eq!(read_journal(&fixture)["phase"], "starting");
+    assert!(
+        record(&fixture)["headless"].get("takeover").is_none(),
+        "no new mark from a refusal"
+    );
+
+    // Captured from the old session, switched under this turnover's mark.
+    let mut journal = crafted(&fixture, "feeding", "mechanical");
+    journal["old_session"] = json!(first);
+    write_journal(&fixture, &journal);
+    switched["headless"]["takeover"] = json!({
+        "schema": "agentctl-headless-takeover/v1",
+        "token": NONCE,
+        "state": "turnover",
+        "purpose": "turnover",
+        "since": 1.5,
+        "systemd_unit": null,
+    });
+    write_record(&fixture, &switched);
+    refused(
+        &fixture,
+        &["turnover", "to-turn"],
+        "was cancelled; the turnover journal is left intact",
+    );
+    assert_eq!(read_journal(&fixture)["phase"], "feeding");
+    assert_eq!(
+        record(&fixture)["headless"]["takeover"]["token"],
+        NONCE,
+        "the fence stands"
+    );
+    fs::remove_file(&cancelled).unwrap();
+
+    // Status answers from the old session: refused before queueing.
+    let socket = fixture.registry.join("agents/to-turn/control.sock");
+    let (done, server) = status_server(
+        &socket,
+        json!({
+            "ok": true, "status": "idle", "busy": false, "current": null,
+            "session": first, "wrapper_pid": std::process::id(),
+        }),
+    );
+    refused(
+        &fixture,
+        &["turnover", "to-turn"],
+        &format!("runs session {first}, not {FRESH}"),
+    );
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    server.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    assert!(!queue_file(&fixture, "inbox.v2", &prompt).exists());
+    assert_eq!(record(&fixture)["headless"]["takeover"]["token"], NONCE);
+
+    let turned = fixture.json(&["turnover", "to-turn", "--wait", "60"]);
+    assert_eq!(turned["turned_over"], true, "{turned:#}");
+    assert_eq!(turned["new_session"], FRESH);
+    assert!(record(&fixture)["headless"].get("takeover").is_none());
+    fixture.wait_for("the fresh session's handoff", || {
+        !first_input_of(&fixture.inputs(), FRESH).is_empty()
+    });
+    let seen = first_input_of(&fixture.inputs(), FRESH);
+    assert!(seen[0].contains("the handoff"), "{}", seen[0]);
+    assert!(
+        seen[0].contains(&format!("previous session ({first})")),
+        "{}",
+        seen[0]
     );
 }

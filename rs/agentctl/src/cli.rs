@@ -331,7 +331,7 @@ enum Commands {
     History(History),
     /// Continue a headless agent in a fresh harness session: ask it for one self-contained handoff, stop its wrapper at a turn boundary, switch the record to a new session, queue the handoff as the new session's first input, and start the wrapper again; same name, token, queue and slot
     #[command(
-        after_help = "Examples:\n  agentctl turnover cl-foo\n  agentctl turnover cl-foo --handoff-timeout 1800\n  agentctl turnover cl-foo --no-ask            # the harness is wedged: a mechanical handoff\n  agentctl turnover cl-foo --handoff-file notes.md\n  agentctl turnover cl-foo --abort\n\nThe agent writes its handoff to REGISTRY/.lineage/NAME/handoffs/<n>.md, ending with the nonce line\nthe request gives; the turnover continues once that line is there and the agent is idle. Messages\nsent meanwhile wait in the queue and reach the new session after the handoff. The journal\nREGISTRY/.lineage/NAME/turnover.json records the phase, so rerunning the same command continues an\ninterrupted turnover. The lineage records the old session as ended (turned-over) and the new one\nwith relation turnover and the handoff (agentctl history NAME). Headless agents only in this build.\nExit 0 when turned over (or aborted), 75 when no handoff arrived in time (the agent is unchanged)."
+        after_help = "Examples:\n  agentctl turnover cl-foo\n  agentctl turnover cl-foo --handoff-timeout 1800\n  agentctl turnover cl-foo --no-ask            # the harness is wedged: a mechanical handoff\n  agentctl turnover cl-foo --handoff-file notes.md\n  agentctl turnover cl-foo --abort\n\nThe agent writes its handoff to REGISTRY/.lineage/NAME/handoffs/<n>.md, ending with the nonce line\nthe request gives; the turnover continues once that line is there and the agent is idle. Messages\nsent meanwhile wait in the queue and reach the new session after the handoff. The journal\nREGISTRY/.lineage/NAME/turnover.json records the phase, so rerunning the same command continues an\ninterrupted turnover: a lost request is repaired under its recorded identifier, a cancelled or\nfailed one is named with its remedies, and --no-ask or --handoff-file in the asking phase cancels\nthat request and writes a different handoff number. One turnover per agent runs at a time (a\nkept old name resolves first), state the journal cannot prove, a paused or drifted record, and a\nchanged handoff are refused with the journal intact, and the turnover mark stands until the\nhandoff prompt does. The lineage records the old session as ended (turned-over) and the new one\nwith relation turnover and the handoff (agentctl history NAME). Headless agents only in this build.\nExit 0 when turned over (or aborted), 75 when no handoff arrived in time (the agent is unchanged)."
     )]
     Turnover(Turnover),
     /// Run a headless agent's wrapper in the foreground: one persistent harness process (Claude Code stream-json) that is the only drainer of the agent's queue; normally run by a systemd user unit
@@ -1314,13 +1314,13 @@ struct Turnover {
     /// Deliver the handoff request mid-turn as a headless send whose urgent flag is set, so it waits for the lifecycle lock at urgent rank, and interrupt a running turn instead of waiting for it before the stop
     #[arg(long)]
     interrupt: bool,
-    /// Use this file as the handoff instead of asking the agent (for a wedged or dead harness)
+    /// Use this file as the handoff instead of asking the agent (for a wedged or dead harness): a bounded regular text file with a body, a readable link included; in the asking phase it cancels the known request and replaces its handoff under a different number
     #[arg(long, value_name = "PATH", conflicts_with = "no_ask")]
     handoff_file: Option<PathBuf>,
-    /// Do not ask the agent: write a mechanical handoff from its event log, queue and working tree
+    /// Do not ask the agent: write a mechanical handoff from its event log, queue and working tree; in the asking phase it cancels the known request and replaces its handoff under a different number
     #[arg(long)]
     no_ask: bool,
-    /// Abandon a turnover that has not stopped the wrapper yet (the handoff file is kept)
+    /// Abandon a turnover that has not stopped the wrapper yet, cancelling its known handoff request first (the handoff file is kept)
     #[arg(long, conflicts_with_all = ["handoff_file", "no_ask", "interrupt"])]
     abort: bool,
 }

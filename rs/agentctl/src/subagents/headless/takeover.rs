@@ -413,6 +413,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ) -> std::result::Result<bool, StopFailure> {
         let socket = hcontrol::socket_path(directory);
         let ask = |op: &str| hcontrol::request(&socket, &json!({"op": op}), CONTROL_TIMEOUT);
+        // A wrapper answers status and stop `ok`; a refusal is another
+        // program on the socket, or a wrapper this build cannot prove,
+        // and is named rather than held, watched for idleness or stopped
+        // (#3041 headless-turnover-state-failures).
+        let refused = |op: &str, answer: &Value| {
+            stop_failure(
+                false,
+                format!(
+                    "the wrapper refused {op}: {}",
+                    answer["error"].as_str().unwrap_or("no reason given")
+                ),
+            )
+        };
         match ask("status") {
             Err(hcontrol::ClientError::NotRunning(_)) => {
                 // No wrapper: the lock must be free, or something else holds the session.
@@ -431,6 +444,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     format!("the wrapper does not answer: {error}"),
                 ))
             }
+            Ok(answer) if answer["ok"] != true => return Err(refused("status", &answer)),
             Ok(_) => {}
         }
         // A wrapper older than holds answers "unknown op"; it is then only watched for idleness.
@@ -452,6 +466,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     return Err(stop_failure(false, error.to_string()));
                 }
             };
+            if status["ok"] != true {
+                release();
+                return Err(refused("status", &status));
+            }
             if status["busy"] != true && status["current"].is_null() {
                 break;
             }
@@ -467,12 +485,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        if let Err(error) = ask("stop") {
-            release();
-            return Err(stop_failure(
-                false,
-                format!("ask the wrapper to stop: {error}"),
-            ));
+        match ask("stop") {
+            Ok(answer) if answer["ok"] != true => {
+                release();
+                return Err(refused("stop", &answer));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                release();
+                return Err(stop_failure(
+                    false,
+                    format!("ask the wrapper to stop: {error}"),
+                ));
+            }
         }
         let deadline = Instant::now() + STOP_WAIT;
         loop {

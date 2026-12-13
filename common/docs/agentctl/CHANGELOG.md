@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.26] - 2026-12-13
+
+### Fixed
+
+- A headless turnover acts only on state it can prove (#3041
+  headless-turnover-state-failures). A kept old name resolves to the
+  canonical record, one private per-agent try-lock refuses a concurrent
+  turnover, and a journal an older build left in flight under a kept old
+  name is moved to the canonical path, so aliases and racing commands no
+  longer split, replace or begin again beside a journal. The request
+  identifier is recorded before queueing and a lost
+  request is repaired under it, a legacy waiting request is found by its
+  exact nonce, a cancelled or failed one is named with its remedies, and
+  the timeout's promised `--no-ask` and `--handoff-file` now cancel the
+  known request and write a different handoff number in the asking phase,
+  as an abort cancels it before removing the journal. The journal is one
+  checked shape per phase, a paused or drifted record and a missing,
+  changed, empty or unreadable handoff are refused before any effect, the
+  turnover mark stands until the handoff prompt does, a cancelled or failed
+  prompt, a truncated standing prompt and a wrapper on another session or
+  refusing status no longer read as success, a queue item a wrapper is
+  draining is read with bounded settled looks, and
+  mechanical handoffs quote only the old session under bounded Git work.
+  The schema, phases, CLI and wrapper protocol are unchanged.
+
 ## [0.3.25] - 2026-12-13
 
 ### Fixed

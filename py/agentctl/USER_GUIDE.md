@@ -355,7 +355,8 @@ REGISTRY/
   agents/NAME/           one directory per active agent: agent.json, queue/, logs
   agents/agent.json      the layout tripwire; not an agent
   locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock,
-                          NAME.watcher.lock, NAME.viewer.lock for its headless viewer)
+                          NAME.watcher.lock, NAME.viewer.lock for its headless viewer,
+                          NAME.turnover.lock for its headless turnover)
   archive/NAME-TOKEN/    retired agents
   bridges/NAME/          chat bridges (a state directory, or a link to one)
   .progress/  .waiting/  .renames/  .revives/  .inbox/
@@ -366,8 +367,8 @@ agent.
 
 Builds before layout 2 kept each agent at `REGISTRY/NAME/` and its locks at
 `REGISTRY/.NAME.lock` and `REGISTRY/.NAME.rank.lock`, with
-`REGISTRY/.NAME.watcher.lock` beside them since the lock ranks below; the newer viewer lock
-has no old form, so it is always in `locks/`. Both editions still read
+`REGISTRY/.NAME.watcher.lock` beside them since the lock ranks below; the newer viewer and
+turnover locks have no old form, so they are always in `locks/`. Both editions still read
 that layout until 2026-11-26 (#593 registry-agents-subdir; its removal is
 tracked as #597 registry-old-layout-removal), and always create new agents in
 layout 2. `agentctl migrate-layout` reports what it would move;
@@ -1374,7 +1375,16 @@ were still waiting. The handoff is complete when it ends with the nonce line
 the request names and the agent is idle. With no complete handoff by the
 timeout (default 900 seconds) the command exits 75 and changes nothing. Rerun
 it to wait again, pass `--no-ask` for a handoff assembled from the event log,
-queue and working tree, or pass `--abort`.
+queue and working tree, pass `--handoff-file`, or pass `--abort`. The journal
+records the request's queue identifier before anything is queued, so a request
+lost to a crash is repaired under that identifier (one an older build queued
+without recording it is found by its exact nonce among the waiting items), a
+cancelled or failed request is named with its remedies instead of waited on,
+and `--no-ask`, `--handoff-file` and `--abort` cancel the known request first.
+A replacement handoff takes a different number, so a turn still writing the
+old file cannot land in it. Every handoff needs a body, an agent's its final
+nonce line too, and a mechanical one quotes only the old session's messages
+and names evidence it could not read or had to truncate.
 
 With `--interrupt`, the handoff request is a headless send whose urgent flag
 is set, so it waits for the lifecycle lock at urgent rank (see Lifecycle lock
@@ -1385,10 +1395,22 @@ is queued as the new session's first input, and the wrapper starts again
 unit when it ran in one). The name, record token, queue and slot stay the
 same, and messages sent meanwhile are never refused. While the record holds the
 turnover mark, `status` reports `turning-over`, `stop` refuses, and a wrapper
-that a supervisor starts exits at once. The journal
+that a supervisor starts exits at once. The mark stands through the switch
+until the handoff prompt is pending, in flight or processed and the starting
+phase is durable, so no supervisor can drain waiting messages into the fresh
+session first; a cancelled or failed prompt, and a wrapper proved to run
+another session, are refused with the journal intact. The journal
 `REGISTRY/.lineage/NAME/turnover.json` records the phase, so rerunning the
 command finishes an interrupted turnover; `--abort` works only until the
-wrapper is asked to stop. The lineage records the old session as ended
+wrapper is asked to stop. A kept old name resolves to the canonical record
+first, one private per-agent try-lock (`locks/NAME.turnover.lock`) refuses a
+concurrent turnover by name, a journal an older build left under a kept old
+name is proved and moved to the canonical path (two journals of one record
+are refused by name), and the journal is proved as one shape per phase
+before any effect: an unknown phase, another name or session, a bad nonce,
+digest, queue identifier, unit or handoff path, a paused record, and a
+missing, changed or unreadable handoff are refused where they stand, unknown
+journal keys kept. The lineage records the old session as ended
 (`turned-over`) and the new one with relation `turnover` and its handoff.
 Headless agents only in this build.
 

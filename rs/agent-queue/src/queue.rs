@@ -609,6 +609,15 @@ pub fn plain_item(identifier: &str, text: &str) -> Value {
 /// caller that excludes concurrent writers can tell. An item whose stored `id` differs from its
 /// file name, or one present in two phases, is an error.
 pub fn message_state(root: &Path, message_id: &str) -> Result<Option<MessageState>> {
+    Ok(message_artifact(root, message_id)?.map(|(state, _)| state))
+}
+
+/// One look for `message_id`, as [`message_state`] describes, keeping the
+/// document that look read.
+fn message_artifact(
+    root: &Path,
+    message_id: &str,
+) -> Result<Option<(MessageState, Map<String, Value>)>> {
     validate_message_id(message_id)?;
     if fs::symlink_metadata(root).is_err() {
         return Ok(None);
@@ -628,7 +637,7 @@ pub fn message_state(root: &Path, message_id: &str) -> Result<Option<MessageStat
                         path.display()
                     )));
                 }
-                if observed.replace(state).is_some() {
+                if observed.replace((state, document)).is_some() {
                     return Err(Error::invalid(format!(
                         "message id {message_id:?} exists in multiple queue phases"
                     )));
@@ -639,6 +648,44 @@ pub fn message_state(root: &Path, message_id: &str) -> Result<Option<MessageStat
         }
     }
     Ok(observed)
+}
+
+/// `read`, looked at again a few times while a drain moving the item
+/// between directories can explain what it saw (#3041
+/// headless-turnover-state-failures): the item in two phases, gone between
+/// listing and reading (both [`ErrorKind::Invalid`]), or moved into a phase
+/// the look had already passed (no item at all). What still stands after
+/// the bounded looks is the answer, so a genuinely duplicated or damaged
+/// identifier still fails and a genuinely absent one still reads absent.
+fn settled<T>(mut read: impl FnMut() -> Result<Option<T>>) -> Result<Option<T>> {
+    let mut attempt = 0;
+    loop {
+        match read() {
+            Ok(None) if attempt < 5 => {}
+            Err(error) if attempt < 5 && error.kind() == ErrorKind::Invalid => {}
+            answer => return answer,
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// [`message_state`] for a queue a drain may be moving items in: an ordinary
+/// move between phases is waited out under a bound, and a duplicated or
+/// damaged identifier that still stands then is an error.
+pub fn settled_message_state(root: &Path, message_id: &str) -> Result<Option<MessageState>> {
+    settled(|| message_state(root, message_id))
+}
+
+/// The state and document of `message_id` in a queue a drain may be moving
+/// items in, under [`settled_message_state`]'s bound: the document is the
+/// one the settled look itself read, so a caller proving an item's text is
+/// not handed a move to report as damage.
+pub fn settled_message(
+    root: &Path,
+    message_id: &str,
+) -> Result<Option<(MessageState, Map<String, Value>)>> {
+    settled(|| message_artifact(root, message_id))
 }
 
 /// The identifiers waiting in the queue's inbox and `inbox.v2/`, sorted by name; empty when the
@@ -1384,22 +1431,6 @@ impl Waiter for NoWait {
     fn sleep(&self, _duration: std::time::Duration) {}
 }
 
-/// [`message_state`], retried a few times when a drain moving the item between directories makes
-/// one look see it twice or lose it between listing and reading.
-fn settled_state(root: &Path, message_id: &str) -> Result<Option<MessageState>> {
-    let mut attempt = 0;
-    loop {
-        match message_state(root, message_id) {
-            Ok(state) => return Ok(state),
-            Err(error) if attempt < 5 && error.kind() == ErrorKind::Invalid => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 /// Ask every drainer not to type item `message_id`, never waiting for a lock: write the tombstone
 /// `cancel/<id>.json` (`id`, `reason`, `cancelled_at`), then, if no drain holds the queue, set a
 /// waiting item aside at once ([`CancelOutcome::SetAside`]), except a `raw_slash` command typing
@@ -1418,7 +1449,7 @@ pub fn cancel(root: &Path, message_id: &str, reason: &str) -> Result<CancelOutco
             .map(|(_, state)| *state)
             .collect()
     };
-    match settled_state(root, message_id) {
+    match settled_message_state(root, message_id) {
         Ok(Some(MessageState::Cancelled)) => return Ok(CancelOutcome::AlreadyCancelled),
         Ok(Some(MessageState::Processed | MessageState::Failed)) => {
             return Ok(CancelOutcome::TooLate);
@@ -1479,7 +1510,7 @@ pub fn cancel(root: &Path, message_id: &str, reason: &str) -> Result<CancelOutco
             CancelOutcome::TooLate
         });
     }
-    Ok(match settled_state(root, message_id)? {
+    Ok(match settled_message_state(root, message_id)? {
         Some(MessageState::Pending) => CancelOutcome::Pending,
         Some(MessageState::Inflight) => CancelOutcome::Inflight,
         Some(MessageState::Processed | MessageState::Failed) => CancelOutcome::TooLate,
@@ -1922,6 +1953,61 @@ mod tests {
         enqueue(root, Some(id), serialize, &Blocking, |id| {
             plain_item(id, "hello")
         })
+    }
+
+    #[test]
+    fn a_settled_look_waits_out_a_move_and_still_refuses_a_duplicate() {
+        // #3041: a drain moving an item can make one look see it twice,
+        // lose it between listing and reading, or pass the phase it moved
+        // into. None of those is damage; what stands after the bound is.
+        let mut looks = 0;
+        let answer = settled(|| {
+            looks += 1;
+            match looks {
+                1 => Err(Error::invalid("exists in multiple queue phases")),
+                2 => Ok(None),
+                _ => Ok(Some(MessageState::Inflight)),
+            }
+        })
+        .unwrap();
+        assert_eq!(answer, Some(MessageState::Inflight));
+        assert_eq!(looks, 3);
+        let mut looks = 0;
+        assert!(settled::<()>(|| {
+            looks += 1;
+            Err(Error::invalid("exists in multiple queue phases"))
+        })
+        .is_err());
+        assert_eq!(looks, 6, "a bound, not a wait");
+        let mut looks = 0;
+        assert_eq!(
+            settled::<()>(|| {
+                looks += 1;
+                Ok(None)
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(looks, 6);
+        let mut looks = 0;
+        assert!(settled::<()>(|| {
+            looks += 1;
+            Err(Error::unsafe_path("not private"))
+        })
+        .is_err());
+        assert_eq!(looks, 1, "only a move is looked at again");
+
+        let queue = TestQueue::new();
+        let root = &queue.0;
+        put(root, "a-1", true).unwrap();
+        fs::copy(root.join("inbox/a-1.json"), root.join("inflight/a-1.json")).unwrap();
+        let error = settled_message_state(root, "a-1").unwrap_err().to_string();
+        assert!(error.contains("multiple queue phases"), "{error}");
+        assert!(settled_message(root, "a-1").is_err());
+        fs::remove_file(root.join("inbox/a-1.json")).unwrap();
+        let (state, document) = settled_message(root, "a-1").unwrap().unwrap();
+        assert_eq!(state, MessageState::Inflight);
+        assert_eq!(document["text"], "hello");
     }
 
     #[test]
