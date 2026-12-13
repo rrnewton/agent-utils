@@ -5,6 +5,21 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.6] - 2026-12-13
+
+### Fixed
+
+- Rust `chat context` over a configured `transport_socket` now keeps the
+  socket contract the other edition tests (#3020 chat-context-socket-parity):
+  responses may reach 8 MiB instead of 1 MiB, so a valid page of full-length
+  messages is no longer refused, a symlinked socket parent is refused, the
+  adapter peer's account is checked before the request is sent, and one
+  60-second deadline covers every read and write instead of a fresh timeout
+  per read. An unterminated response, a second frame already buffered, and
+  an `error` field beside valid messages are failures, and the adapter's
+  error text is never echoed. The request bound, the command transport, and
+  context validation are unchanged.
+
 ## [0.3.5] - 2026-12-13
 
 ### Fixed

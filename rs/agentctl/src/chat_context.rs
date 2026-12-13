@@ -11,7 +11,7 @@
 //! refuses and names the other edition, rather than guessing at provider
 //! credentials.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -234,12 +234,23 @@ fn call_transport(transport: &Transport, request: &Value) -> Result<Value> {
 }
 
 fn call_socket(path: &str, request: &Value) -> Result<Value> {
+    call_socket_with_timeout(path, request, TRANSPORT_TIMEOUT)
+}
+
+/// One newline-delimited exchange with the operator's adapter, on the
+/// socket contract the other edition tests (#3020 chat-context-socket-parity):
+/// neither the socket nor its private parent may be a symlink, the peer's
+/// account is checked before anything is sent, one deadline covers every
+/// read and write, and the reply is one complete frame of at most 8 MiB
+/// (a full context page is well over 1 MiB) with no `error` field. The
+/// timeout is a parameter only so tests can watch a trickle run out.
+fn call_socket_with_timeout(path: &str, request: &Value, timeout: Duration) -> Result<Value> {
     let socket_path = Path::new(path);
     let parent = socket_path
         .parent()
         .ok_or_else(|| invalid("chat adapter socket path has no parent"))?;
     let uid = unsafe { libc::getuid() };
-    let parent_meta = std::fs::metadata(parent).map_err(|error| {
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|error| {
         invalid(format!(
             "cannot inspect chat adapter socket directory: {error}"
         ))
@@ -267,40 +278,111 @@ fn call_socket(path: &str, request: &Value) -> Result<Value> {
     if payload.len() > 1024 * 1024 {
         return Err(invalid("chat adapter request exceeds 1 MiB"));
     }
-    let deadline = Instant::now() + TRANSPORT_TIMEOUT;
+    // The deadline starts before the connect, so a slow connect leaves the
+    // reads and writes only what remains of it; the connect itself is the
+    // one blocking step the standard library gives no timeout for.
+    let deadline = Instant::now() + timeout;
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|error| invalid(format!("cannot connect to chat adapter socket: {error}")))?;
-    stream
-        .set_read_timeout(Some(TRANSPORT_TIMEOUT))
-        .map_err(|error| invalid(format!("cannot bound chat adapter socket: {error}")))?;
-    stream
-        .write_all(&payload)
-        .map_err(|error| invalid(format!("cannot send to chat adapter socket: {error}")))?;
+    match crate::headless::approval::peer_credentials(&stream) {
+        Some((_, peer_uid)) if peer_uid == uid => {}
+        Some(_) => return Err(invalid("chat adapter peer belongs to a different account")),
+        None => return Err(invalid("cannot verify chat adapter peer account")),
+    }
+    // What is left of the deadline, or nothing. Never a fraction of a
+    // microsecond: a socket timeout that truncates to zero means no timeout.
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .map(|left| left.max(Duration::from_micros(1)))
+    };
+    let mut sent = 0;
+    while sent < payload.len() {
+        let Some(left) = remaining() else {
+            return Err(invalid("chat adapter request exceeded its deadline"));
+        };
+        stream
+            .set_write_timeout(Some(left))
+            .map_err(|error| invalid(format!("cannot bound chat adapter socket: {error}")))?;
+        match stream.write(&payload[sent..]) {
+            Ok(0) => {
+                return Err(invalid(
+                    "cannot send to chat adapter socket: it accepted no bytes",
+                ))
+            }
+            Ok(count) => sent += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(invalid("chat adapter request exceeded its deadline"))
+            }
+            Err(error) => {
+                return Err(invalid(format!(
+                    "cannot send to chat adapter socket: {error}"
+                )))
+            }
+        }
+    }
     let mut response = Vec::new();
     let mut chunk = [0_u8; 65536];
     while !response.contains(&b'\n') {
-        if Instant::now() > deadline {
+        let Some(left) = remaining() else {
             return Err(invalid("chat adapter response exceeded its deadline"));
-        }
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|error| invalid(format!("cannot read chat adapter response: {error}")))?;
-        if read == 0 {
-            break;
-        }
-        response.extend_from_slice(&chunk[..read]);
-        if response.len() > 1024 * 1024 {
-            return Err(invalid("chat adapter response exceeds 1 MiB"));
+        };
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|error| invalid(format!("cannot bound chat adapter socket: {error}")))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(invalid(
+                    "chat adapter disconnected before a complete response",
+                ))
+            }
+            Ok(count) => {
+                response.extend_from_slice(&chunk[..count]);
+                if response.len() > 8 * 1024 * 1024 {
+                    return Err(invalid("chat adapter response exceeds 8 MiB"));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(invalid("chat adapter response exceeded its deadline"))
+            }
+            Err(error) => {
+                return Err(invalid(format!(
+                    "cannot read chat adapter response: {error}"
+                )))
+            }
         }
     }
-    let line = response
-        .split(|b| *b == b'\n')
-        .next()
-        .ok_or_else(|| invalid("chat adapter response is empty"))?;
+    let Some(newline) = response.iter().position(|byte| *byte == b'\n') else {
+        return Err(invalid(
+            "chat adapter disconnected before a complete response",
+        ));
+    };
+    let (line, remainder) = response.split_at(newline);
+    // Buffered data past the frame is a second response, less the ASCII
+    // whitespace the other edition strips before it decides.
+    if remainder[1..]
+        .iter()
+        .any(|&byte| !matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+    {
+        return Err(invalid("chat adapter sent more than one response"));
+    }
     let text =
         std::str::from_utf8(line).map_err(|_| invalid("chat adapter response is not UTF-8"))?;
-    serde_json::from_str(text)
-        .map_err(|error| invalid(format!("chat adapter response is not JSON: {error}")))
+    let document: Value = serde_json::from_str(text)
+        .map_err(|error| invalid(format!("chat adapter response is not JSON: {error}")))?;
+    if document
+        .as_object()
+        .is_some_and(|fields| fields.contains_key("error"))
+    {
+        // The adapter's diagnostics stay private: the field is never echoed.
+        return Err(invalid(
+            "chat socket adapter reported failure; inspect its private diagnostics",
+        ));
+    }
+    Ok(document)
 }
 
 fn call_command(command: &[String], request: &Value) -> Result<Value> {
@@ -643,7 +725,100 @@ fn context_fixture() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// A private directory holding one fixture adapter socket. The names
+    /// stay short, because a Unix socket path has a fixed length limit and
+    /// the temporary directory may already be deep.
+    struct SocketFixture {
+        directory: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl Drop for SocketFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    fn socket_fixture() -> SocketFixture {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "au3020-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let private = directory.join("p");
+        std::fs::create_dir_all(&private).expect("adapter fixture directory");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+            .expect("private adapter fixture directory");
+        SocketFixture {
+            socket: private.join("s"),
+            directory,
+        }
+    }
+
+    /// Accept one connection, read its request frame, then hand the stream
+    /// to `handler` to answer however the test wants.
+    fn serve_once(
+        fixture: &SocketFixture,
+        handler: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(&fixture.socket).expect("bind adapter fixture");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept adapter fixture");
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !request.contains(&b'\n') {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => request.extend_from_slice(&chunk[..count]),
+                }
+            }
+            handler(&mut stream);
+        })
+    }
+
+    /// Call a fixture adapter that answers with exactly `bytes`, then closes.
+    fn socket_reply(bytes: Vec<u8>) -> Result<Value> {
+        let fixture = socket_fixture();
+        let server = serve_once(&fixture, move |stream| {
+            let _ = stream.write_all(&bytes);
+        });
+        let result = call_socket(
+            fixture.socket.to_str().expect("fixture socket path"),
+            &serde_json::json!({"action": "context"}),
+        );
+        server.join().expect("join adapter fixture");
+        result
+    }
+
+    fn wire(value: &Value) -> Vec<u8> {
+        let mut frame = serde_json::to_vec(value).expect("encode fixture frame");
+        frame.push(b'\n');
+        frame
+    }
+
+    /// Valid context rows for `context_fixture`, newest first.
+    fn context_rows(count: usize, text: &str) -> Vec<Value> {
+        (0..count)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("spaces/test/messages/m{index}"),
+                    "thread": "spaces/test/threads/original-thread",
+                    "created_at": format!("2026-01-01T00:{:02}:00Z", 59 - index),
+                    "sender": "users/owner",
+                    "text": text,
+                })
+            })
+            .collect()
+    }
 
     #[test]
     fn instant_preserves_nanoseconds_and_offsets() {
@@ -697,5 +872,149 @@ mod tests {
         assert!(valid_limit(200).is_ok());
         let _ = transport;
         let _ = context_fixture();
+    }
+
+    #[test]
+    fn socket_accepts_a_context_page_over_one_mib() {
+        // The page the old 1 MiB cap refused: the limit allows 200 messages
+        // of 32,000 text bytes, so 33 full ones already pass 1 MiB, and the
+        // whole page must survive context validation, not just the reader.
+        let text = "x".repeat(MAX_TEXT_BYTES);
+        let frame = wire(&serde_json::json!({
+            "messages": context_rows(33, &text),
+            "cursor": null,
+        }));
+        assert!(frame.len() > 1024 * 1024, "{} bytes", frame.len());
+        let fixture = socket_fixture();
+        let server = serve_once(&fixture, move |stream| {
+            let _ = stream.write_all(&frame);
+        });
+        let document = read_context_with(
+            &Transport::Socket(
+                fixture
+                    .socket
+                    .to_str()
+                    .expect("fixture socket path")
+                    .to_owned(),
+            ),
+            &context_fixture(),
+            33,
+            None,
+        )
+        .expect("a valid page over 1 MiB");
+        server.join().expect("join adapter fixture");
+        let Some(Ordered::Array(messages)) = document.get("messages") else {
+            panic!("messages must be an array: {document:?}")
+        };
+        assert_eq!(messages.len(), 33);
+    }
+
+    #[test]
+    fn socket_refuses_a_symlinked_parent_directory() {
+        let fixture = socket_fixture();
+        let _listener = UnixListener::bind(&fixture.socket).expect("bind adapter fixture");
+        let alias = fixture.directory.join("a");
+        std::os::unix::fs::symlink(fixture.socket.parent().expect("private directory"), &alias)
+            .expect("alias the private directory");
+        let error = call_socket(
+            alias.join("s").to_str().expect("aliased socket path"),
+            &serde_json::json!({"action": "context"}),
+        )
+        .expect_err("a symlinked parent is not the private directory");
+        assert!(error.contains("private directory"), "{error}");
+    }
+
+    #[test]
+    fn socket_refuses_eof_before_a_newline() {
+        // Complete JSON, no frame: a lost newline is a lost response.
+        let error = socket_reply(b"{\"messages\":[]}".to_vec()).expect_err("unterminated frame");
+        assert!(error.contains("before a complete response"), "{error}");
+    }
+
+    #[test]
+    fn socket_refuses_two_buffered_frames() {
+        let mut bytes = wire(&serde_json::json!({"messages": []}));
+        bytes.extend(wire(&serde_json::json!({"messages": []})));
+        let error = socket_reply(bytes).expect_err("two frames in one buffer");
+        assert!(error.contains("more than one response"), "{error}");
+    }
+
+    #[test]
+    fn socket_accepts_whitespace_past_the_frame() {
+        let document = socket_reply(b"{\"messages\":[]}\n \t\r\x0b\x0c\n".to_vec())
+            .expect("only whitespace past the frame");
+        assert_eq!(document["messages"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn socket_refuses_an_error_field_without_echoing_it() {
+        let error = socket_reply(wire(&serde_json::json!({
+            "error": "fixture-private-credential",
+            "messages": context_rows(1, "earlier"),
+            "cursor": null,
+        })))
+        .expect_err("an error beside valid messages is still a failure");
+        assert!(error.contains("reported failure"), "{error}");
+        assert!(!error.contains("fixture-private-credential"), "{error}");
+        // Presence decides, not truth: a null error fails the same way.
+        let error = socket_reply(b"{\"error\":null,\"messages\":[]}\n".to_vec())
+            .expect_err("a null error field");
+        assert!(error.contains("reported failure"), "{error}");
+    }
+
+    #[test]
+    fn socket_refuses_a_response_over_eight_mib() {
+        let error = socket_reply(vec![b'x'; 8 * 1024 * 1024 + 1]).expect_err("oversized frame");
+        assert!(error.contains("response exceeds 8 MiB"), "{error}");
+    }
+
+    #[test]
+    fn socket_trickle_cannot_extend_the_deadline() {
+        // A byte every 40 ms for four seconds: a fresh timeout per read
+        // would ride the trickle to its valid end, one deadline runs out.
+        let fixture = socket_fixture();
+        let server = serve_once(&fixture, |stream| {
+            if stream.write_all(b"{\"messages\": [").is_err() {
+                return;
+            }
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(40));
+                if stream.write_all(b" ").is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"]}\n");
+        });
+        let start = Instant::now();
+        let error = call_socket_with_timeout(
+            fixture.socket.to_str().expect("fixture socket path"),
+            &serde_json::json!({"action": "context"}),
+            Duration::from_millis(400),
+        )
+        .expect_err("the trickle outlives the deadline");
+        assert!(error.contains("exceeded its deadline"), "{error}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        server.join().expect("join adapter fixture");
+    }
+
+    #[test]
+    fn socket_expired_deadline_refuses_the_write() {
+        // A blocking write cannot be staged without assuming a socket
+        // buffer smaller than the 1 MiB request bound, so this pins the
+        // deadline the write loop checks before it sends anything.
+        let fixture = socket_fixture();
+        let server = serve_once(&fixture, |_stream| {});
+        let error = call_socket_with_timeout(
+            fixture.socket.to_str().expect("fixture socket path"),
+            &serde_json::json!({"action": "context"}),
+            Duration::ZERO,
+        )
+        .expect_err("no time left to send the request");
+        assert!(error.contains("request exceeded its deadline"), "{error}");
+        server.join().expect("join adapter fixture");
     }
 }
