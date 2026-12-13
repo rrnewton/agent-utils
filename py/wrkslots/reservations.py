@@ -64,10 +64,14 @@ class ReservationError(worktreesimage.WorktreesImageError):
 
 
 def sidecars_dir(control: Path) -> Path:
+    """The directory holding the reservation sidecars under ``control``."""
+
     return control / "reservations" / "sidecars"
 
 
 def admission_lock_path(control: Path) -> Path:
+    """The admission lock file under ``control``."""
+
     return control / "reservations" / "locks" / "admission.lock"
 
 
@@ -90,6 +94,8 @@ class Sidecar:
 
 @dataclasses.dataclass(frozen=True)
 class Qgroup:
+    """One sysfs qgroup reading, with ``limit`` None when uncapped."""
+
     level: int
     subvolume_id: int
     referenced: int
@@ -98,17 +104,23 @@ class Qgroup:
 
     @property
     def label(self) -> str:
+        """The qgroup's ``level/subvolume_id`` label."""
+
         return f"{self.level}/{self.subvolume_id}"
 
 
 @dataclasses.dataclass(frozen=True)
 class Subvolume:
+    """One top-level subvolume of the reservation image, by name and id."""
+
     name: str
     subvolume_id: int
 
 
 @dataclasses.dataclass(frozen=True)
 class Snapshot:
+    """One sysfs reading: filesystem id, qgroups and block-group allocation."""
+
     fsid: str
     qgroups: tuple[Qgroup, ...]
     allocation: dict[str, object]
@@ -116,6 +128,8 @@ class Snapshot:
 
 @dataclasses.dataclass(frozen=True)
 class Admission:
+    """The admission sum for one request, with its refusals and notes."""
+
     size_bytes: int
     reserve_bytes: int
     requested_bytes: int
@@ -127,6 +141,8 @@ class Admission:
 
     @property
     def ok(self) -> bool:
+        """Whether the request is admissible, with no refusal."""
+
         return not self.refusals
 
 
@@ -146,6 +162,8 @@ _SIDECAR_KEYS = {
 
 
 def sidecar_to_obj(sidecar: Sidecar) -> dict[str, object]:
+    """One sidecar as its versioned JSON mapping."""
+
     return {
         "schema": SCHEMA,
         "reservation_id": sidecar.reservation_id,

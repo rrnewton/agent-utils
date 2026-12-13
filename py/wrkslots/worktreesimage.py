@@ -1011,6 +1011,8 @@ class ReservationAttestation:
 
     @property
     def ok(self) -> bool:
+        """Whether the image attested cleanly, with no problem."""
+
         return not self.problems
 
 
