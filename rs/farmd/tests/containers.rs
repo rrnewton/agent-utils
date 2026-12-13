@@ -365,6 +365,32 @@ fn containers_left(storage: &Path) -> String {
         .to_string()
 }
 
+/// Controllers the real Podman reports for this storage, from the
+/// same `info --format json` call (and `host.cgroupControllers`
+/// field) farmd's preflight reads. A probe failure is a test
+/// failure, not a skip: the boxed job already ran through it.
+fn podman_controllers(storage: &Path) -> Vec<String> {
+    let mut c = Command::new("podman");
+    c.arg("--root")
+        .arg(storage.join("root"))
+        .arg("--runroot")
+        .arg(storage.join("run"))
+        .args(["info", "--format", "json"]);
+    let out = run(&mut c);
+    assert!(
+        out.status.success(),
+        "podman info: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("podman info is not JSON");
+    v["host"]["cgroupControllers"]
+        .as_array()
+        .expect("podman info lacks host.cgroupControllers")
+        .iter()
+        .map(|x| x.as_str().expect("controller not a string").to_string())
+        .collect()
+}
+
 #[test]
 fn podman_job_custody_and_negatives() {
     if Command::new("podman").arg("--version").output().is_err() {
@@ -447,15 +473,35 @@ fn podman_job_custody_and_negatives() {
     // ancestor set may already be narrow). Opted in, the cpuset
     // makes the host's own nproc report that width, not this box.
     // 1500 millicores needs two allowed CPUs to mean anything; 500
-    // proves a fraction never reports zero or two.
+    // proves a fraction never reports zero or two. The pinned cases
+    // run only where the runtime reports `cpuset`: a cgroup that
+    // delegates only memory/cpu/pids (dagrun's per-step scope, #28
+    // delegated-cpuset) makes farmd rightly refuse an opted-in
+    // profile by name, and `limits_error` is not relaxed to suit
+    // the gate. The fake-CLI tests prove that refusal and the
+    // no-cpuset default; here the default case and everything
+    // after it run either way, so a missing controller costs only
+    // the pinned proof, never the custody and negative cases.
     if host_nproc().is_some() {
         let pool = farmd::cpuset::allowed().unwrap().len();
-        let mut cases = vec![("nproc-pinned", 500u64, 1usize)];
-        if pool >= 2 {
-            cases.push(("nproc", 1500, 2));
-            cases.push(("nproc-pinned", 1500, 2));
+        let mut cases = vec![if pool >= 2 {
+            ("nproc", 1500u64, 2usize)
         } else {
-            eprintln!("SKIP container nproc 1500: only {pool} allowed CPU");
+            ("nproc", 500, 1)
+        }];
+        let controllers = podman_controllers(&storage);
+        if controllers.iter().any(|c| c == "cpuset") {
+            cases.push(("nproc-pinned", 500, 1));
+            if pool >= 2 {
+                cases.push(("nproc-pinned", 1500, 2));
+            } else {
+                eprintln!("SKIP container nproc-pinned 1500: only {pool} allowed CPU");
+            }
+        } else {
+            eprintln!(
+                "SKIP container nproc-pinned 500/1500: runtime-controllers-missing: \
+                 podman cgroup controllers {controllers:?} lack [\"cpuset\"]"
+            );
         }
         for (prof, milli, width) in cases {
             let id = farm.submit_milli(&format!("{prof}{milli}"), prof, 60, milli);
