@@ -857,6 +857,12 @@ struct TurnNotice {
     finish: bool,
     /// When the latest notice for the turn was queued.
     notified_at: f64,
+    /// The agent was seen working after that notice. That ends the
+    /// notice's suppression unless the exact turn end (or, for a finish,
+    /// the same harness turn stamp) proves the working pass was only a
+    /// flicker through the turn already told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seen_working: bool,
 }
 
 /// What an idle episode ([`EpisodeKind::idle_escalation`]) remembers beyond
@@ -969,8 +975,8 @@ struct PendingStatusPage {
     heading: String,
     /// The page text flattened to the one digest line it rides as.
     detail: String,
-    /// Pages recorded before this one; part of its identity, so a crash
-    /// before the state write re-derives the same digest id.
+    /// Pages recorded before this one; part of its identity, so a repage
+    /// is a distinct notice from the page before it.
     pages_before: u32,
     /// When the page became due, for digest order.
     due_at: f64,
@@ -1050,8 +1056,9 @@ impl Retry {
     }
 }
 
-/// A batch of notices whose send was attempted; retried under the same message ID, so a
-/// crash after queueing cannot send it twice.
+/// A batch of notices recorded before its send is attempted (#3014); retried under the
+/// same message ID, so a crash after queueing cannot send it twice or fold its notices
+/// into a digest with the notices that became due meanwhile.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct InflightBatch {
     message_id: String,
@@ -1066,9 +1073,10 @@ struct InflightBatch {
     generation: u32,
 }
 
-/// Batches a recipient may have unconfirmed at once. A second one lets notices past a batch
-/// whose own queue ID is stuck; more would only pile up while the recipient itself is failing,
-/// to arrive as that many messages at once when it recovers.
+/// Routine batches a recipient may have unconfirmed at once. A second one lets notices
+/// past a batch whose own queue ID is stuck; more would only pile up while the recipient
+/// itself is failing, to arrive as that many messages at once when it recovers. An urgent
+/// notice is exempt: a dead or blocked agent must not wait behind stuck routine batches.
 const BATCHES_PER_RECIPIENT: usize = 2;
 
 /// Failed sends after which a batch moves to a fresh queue ID, so an ID that can never deliver
@@ -1077,9 +1085,9 @@ const BATCHES_PER_RECIPIENT: usize = 2;
 /// the notices are read twice, a lesser harm than never.
 const REBATCH_AFTER_FAILURES: u32 = 4;
 
-/// The queue ID of a batch: derived from its notices, its recipient, and its generation, so a
-/// watcher killed between queueing a batch and persisting that fact re-derives the same ID after
-/// a restart and the recipient's queue recognises it as sent.
+/// The queue ID of a batch: derived from its notices, its recipient, and its generation.
+/// The batch itself is persisted before the send ([`send_batch`]), because the derived ID
+/// alone cannot tell a restart which notices were in it once another notice is due.
 fn batch_id(keys: &[String], recipient: Option<&str>, generation: u32) -> String {
     let mut text = match recipient {
         None => keys.join("\n"),
@@ -1122,7 +1130,7 @@ struct WatchState {
     /// this state retries that batch under its own ID instead of queueing its notices again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inflight: Option<InflightBatch>,
-    /// Every batch whose send was attempted and is still unconfirmed. Each is retried on its own
+    /// Every batch recorded before its send and still unconfirmed. Each is retried on its own
     /// schedule, so one that cannot be delivered holds up no other notice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     batches: Vec<InflightBatch>,
@@ -1158,6 +1166,13 @@ struct WatchState {
     /// watcher that rewrites the state cannot drop it (it never opens that file).
     #[serde(skip)]
     delivery_notices: DeliveryNotices,
+    /// Where this state is persisted, when it is: a digest batch is
+    /// written there before it is sent (#3014), so a crash between
+    /// queueing and the end-of-pass save keeps the batch and its ID.
+    /// `None` is a watcher with no state directory, and the in-memory
+    /// states tests drive.
+    #[serde(skip)]
+    state_path: Option<PathBuf>,
     /// For each agent whose stale queue is held by a refusal that typed nothing and was
     /// escalated (#834), the kind of refusal escalated, so one hold is told once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1843,6 +1858,19 @@ pub trait Notifier {
     /// recipient or an unreadable queue never silences a request for good.
     /// The default proves nothing.
     fn notice_waiting(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
+        let _ = (recipient, message_id);
+        None
+    }
+    /// Whether `message_id` may be folded into another digest (#3014):
+    /// `Some(true)` when every attempt at it is proved absent or filed
+    /// failed (the same copies a retry would requeue past),
+    /// `Some(false)` when one is pending, in flight, processed, or
+    /// cancelled, so its lines were already told or set aside, and
+    /// `None` when neither can be proved. Only `Some(true)` lets an
+    /// urgent notice claim a failed batch's routine lines, so a batch
+    /// that reached the queue is never told twice beside it. The
+    /// default proves nothing.
+    fn notice_rebatchable(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
         let _ = (recipient, message_id);
         None
     }
@@ -2870,6 +2898,7 @@ fn remembered_turn_notice(memory: &AgentMemory) -> Option<TurnNotice> {
             notified_level: memory.child_done_idle_level.unwrap_or(0),
             finish: true,
             notified_at: memory.child_done_notified_at.unwrap_or(0.0),
+            seen_working: false,
         });
     }
     if let Some(episode) = memory
@@ -2886,6 +2915,7 @@ fn remembered_turn_notice(memory: &AgentMemory) -> Option<TurnNotice> {
             notified_level: idle.and_then(|idle| idle.notified_level).unwrap_or(0),
             finish: episode.kind == EpisodeKind::ChildDone,
             notified_at: episode.notified_at.unwrap_or(episode.since),
+            seen_working: false,
         });
     }
     candidates.into_iter().max_by(|left, right| {
@@ -2896,13 +2926,16 @@ fn remembered_turn_notice(memory: &AgentMemory) -> Option<TurnNotice> {
 }
 
 /// Whether a queued turn notice is the turn now read as `kind` (#3014).
-/// Two known ends must be the same exact end. Without both ends, only a
+/// Two known ends must be the same exact end, which also proves that a
+/// working pass between them was a flicker. Without both ends, an agent
+/// seen working since the notice ends its suppression; otherwise only a
 /// notified finish suppresses idleness, and only until a new turn is
 /// proved: an end materially after the finish was queued is a new turn,
 /// while a pass that cannot read an end proves nothing either way.
 fn same_turn_notice(notice: &TurnNotice, kind: EpisodeKind, turn_end: Option<f64>) -> bool {
     match (notice.turn_end_at, turn_end) {
         (Some(old), Some(new)) => old == new,
+        _ if notice.seen_working => false,
         (None, Some(end)) => {
             notice.finish
                 && kind == EpisodeKind::IdleNoVerdict
@@ -3057,27 +3090,39 @@ fn mark_notified(state: &mut WatchState, notice: &PendingNotice, now: f64) {
         // notice below that level: same-turn levels only rise, so one
         // that fired below it is a turn the watcher never saw working,
         // and crediting it would silence its own warnings.
-        let old =
-            remembered_turn_notice(memory).filter(|old| match (old.turn_end_at, turn_end_at) {
+        let old = remembered_turn_notice(memory).filter(|old| {
+            // Work seen since the old notice makes this a new turn,
+            // unless the exact end proves it was only a flicker.
+            let exact = matches!(
+                (old.turn_end_at, turn_end_at),
+                (Some(left), Some(right)) if left == right
+            );
+            if old.seen_working && !exact {
+                return false;
+            }
+            match (old.turn_end_at, turn_end_at) {
                 (Some(left), Some(right)) => left == right,
                 (None, Some(end)) => {
                     end <= old.notified_at + CLOCK_SLACK_SECONDS && level >= old.notified_level
                 }
                 (Some(_), None) => false,
                 (None, None) => level >= old.notified_level,
-            });
+            }
+        });
         memory.turn_notice = Some(match old {
             Some(old) => TurnNotice {
                 turn_end_at: turn_end_at.or(old.turn_end_at),
                 notified_level: old.notified_level.max(level),
                 finish: old.finish || finish,
                 notified_at: now,
+                seen_working: false,
             },
             None => TurnNotice {
                 turn_end_at,
                 notified_level: level,
                 finish,
                 notified_at: now,
+                seen_working: false,
             },
         });
     }
@@ -3476,10 +3521,19 @@ fn update_episode(
         memory.child_done_turn_end_at = None;
         memory.child_done_idle_level = None;
         // Seen working also spends the turn notice (#3014), so idleness
-        // after the new turn is not suppressed by the old finish. With a
-        // transcript or a headless log, the turn end itself proves a new
-        // turn and a flicker through `working` spends nothing.
+        // after the new turn is not suppressed by the old finish.
         memory.turn_notice = None;
+    } else if observation.status == "working" {
+        // With a transcript or a headless log the verdict memory stands,
+        // because a turn stamp may still name the old turn, but the work
+        // is recorded on the turn notice (#3014): a transcript that
+        // names no end cannot suppress the next turn for ever merely by
+        // existing. Only the exact end, or the same stamp for a finish,
+        // later proves this pass was a flicker ([`same_turn_notice`]).
+        if let Some(mut notice) = remembered_turn_notice(&memory) {
+            notice.seen_working = true;
+            memory.turn_notice = Some(notice);
+        }
     }
     // A standing agent rests idle by design: only its idle-without-verdict finding is dropped.
     let found = classify(observation, options, &memory, now)
@@ -3699,9 +3753,24 @@ fn update_episode(
         false
     };
     // The same turn already queued under either reading (#3014).
-    let turn_notice = turn_pair(kind)
+    let remembered_notice = turn_pair(kind)
         .then(|| remembered_turn_notice(&memory))
-        .flatten()
+        .flatten();
+    if remembered_notice.as_ref().is_some_and(|notice| {
+        matches!(
+            (notice.turn_end_at, turn_end),
+            (Some(old), Some(new)) if old == new
+        )
+    }) {
+        // The exact end proves a working pass since the notice was a
+        // flicker, so a later pass that cannot read an end does not
+        // spend the notice on that flicker after all.
+        if let Some(notice) = &mut memory.turn_notice {
+            notice.seen_working = false;
+        }
+    }
+    let turn_notice = remembered_notice
+        .clone()
         .filter(|notice| same_turn_notice(notice, kind, turn_end));
     // A stall is timed from the last screen change, not from the first working poll:
     // an agent that works for an hour with changing output, then stops changing,
@@ -3716,9 +3785,23 @@ fn update_episode(
         .then(|| child_done_turn_stamp(observation, &memory))
         .flatten();
     // A new turn end is a new finish even when the verdict text and the
-    // older turn stamp cannot tell the two turns apart (#2995).
+    // older turn stamp cannot tell the two turns apart (#2995). Work
+    // seen since the last notice is a new finish too (#3014), unless
+    // the exact end or the same harness turn stamp proves a flicker:
+    // an empty transcript names no turn, so its mere presence must not
+    // keep the verdict text suppressing every later turn.
+    let spent_by_working = remembered_notice.as_ref().is_some_and(|notice| {
+        notice.seen_working
+            && !matches!(
+                (notice.turn_end_at, turn_end),
+                (Some(old), Some(new)) if old == new
+            )
+            && !(memory.child_done_turn_stamp.is_some()
+                && memory.child_done_turn_stamp == turn_stamp)
+    });
     let already_notified = kind == EpisodeKind::ChildDone
         && !new_turn_end
+        && !spent_by_working
         && !matches!((finish_end, turn_end), (Some(old), Some(new)) if old != new)
         && child_done_already_notified(&memory, &detail, turn_stamp);
     let since = match (turn_end, kind, given_since) {
@@ -3908,13 +3991,63 @@ struct BatchSend {
     sent: Option<SentDigest>,
 }
 
+/// Fold a recipient's failed batches back into its pending lines when
+/// an unbatched notice may bypass the interval for that recipient
+/// (#3014), so the urgent digest carries the routine lines a due or
+/// retry-waiting batch holds instead of leaving them as prompts beside
+/// it, and stuck batches cannot starve it under the routine cap. Only
+/// a batch proved rebatchable ([`Notifier::notice_rebatchable`]) is
+/// folded: one that reached the queue, or cannot be proved either way,
+/// keeps its own ID and schedule, and the urgent notice goes out past
+/// the cap without repeating it. The folded shape is persisted with
+/// the urgent batch before that send ([`send_batch`]).
+fn claim_failed_batches_for_urgent(
+    state: &mut WatchState,
+    notifier: &mut dyn Notifier,
+    now: f64,
+    options: &WatchAgentsOptions,
+) {
+    let batched = batched_keys(state);
+    let mut recipients: Vec<Option<String>> = Vec::new();
+    for notice in &state.pending {
+        if !batched.contains(&notice.key())
+            && bypasses_interval(state, notice, now, options)
+            && !recipients.contains(&notice.recipient)
+        {
+            recipients.push(notice.recipient.clone());
+        }
+    }
+    if recipients.is_empty() {
+        return;
+    }
+    let live: Vec<String> = state
+        .pending
+        .iter()
+        .map(PendingNotice::key)
+        .chain(state.pending_status.iter().map(PendingStatusPage::key))
+        .collect();
+    state.batches.retain(|batch| {
+        if !recipients.contains(&batch.recipient) {
+            return true;
+        }
+        if !batch.keys.iter().any(|key| live.contains(key)) {
+            return false;
+        }
+        notifier.notice_rebatchable(
+            batch.recipient.as_deref().unwrap_or(&options.coordinator),
+            &batch.message_id,
+        ) != Some(true)
+    });
+}
+
 /// Send the pending notices and status pages, finishes included, as the
 /// interval allows (#3014). Every batch whose earlier send failed is tried
 /// again once its own backoff has passed, and the notices in no batch go
 /// out in a new digest per recipient, so a batch that cannot be delivered
 /// holds up no other notice, not even a later one for the same recipient.
-/// An urgent notice bypasses the interval and carries that recipient's
-/// pending routine lines in the same message, resetting the interval.
+/// An urgent notice bypasses the interval and the routine batch cap,
+/// carries that recipient's pending routine lines in the same message
+/// ([`claim_failed_batches_for_urgent`]), and resets the interval.
 /// Returns the report row of the first send, with any later sends of the
 /// same pass under `more` (with nothing sent, why), and every digest
 /// queued.
@@ -3932,6 +4065,9 @@ fn flush_notices(
     }
     let mut rows = Vec::new();
     let mut sent = Vec::new();
+    // Before any retry: a due failed batch must not go out alone beside
+    // the urgent notice that can carry it.
+    claim_failed_batches_for_urgent(state, notifier, now, options);
     let retries: Vec<String> = state
         .batches
         .iter()
@@ -3952,8 +4088,13 @@ fn flush_notices(
     }
     // Each new batch takes every unbatched notice for its recipient, and a notice changes
     // recipient at most once (a manager's failed batch is redirected to the coordinator), so
-    // this ends.
-    while let Some(message_id) = open_batch(state, now, options) {
+    // this ends. Claiming again each round lets an urgent notice a retry
+    // just redirected carry its new recipient's failed lines too.
+    loop {
+        claim_failed_batches_for_urgent(state, notifier, now, options);
+        let Some(message_id) = open_batch(state, now, options) else {
+            break;
+        };
         let send = send_batch(state, notifier, &message_id, now, options);
         record(send, &mut rows);
     }
@@ -4019,11 +4160,12 @@ fn rate_limited(
 
 /// Start a batch of every pending notice and status page, finishes
 /// included, that is in no batch yet and is for the first recipient whose
-/// interval allows a message (or that is owed an urgent notice,
-/// [`bypasses_interval`]) and that has fewer than
-/// [`BATCHES_PER_RECIPIENT`] batches unconfirmed. Zero interval allows a
-/// digest every pass. Returns its message ID, or `None` when no recipient
-/// may be sent one now.
+/// interval allows a message and that has fewer than
+/// [`BATCHES_PER_RECIPIENT`] batches unconfirmed, or that is owed an
+/// urgent notice ([`bypasses_interval`]), which bypasses the interval
+/// and the routine cap alike. Zero interval allows a digest every pass.
+/// Returns its message ID, or `None` when no recipient may be sent one
+/// now.
 fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) -> Option<String> {
     let batched = batched_keys(state);
     let open = |notice: &PendingNotice| !batched.contains(&notice.key());
@@ -4064,8 +4206,10 @@ fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) ->
         })
     };
     let recipient = recipients.into_iter().find(|recipient| {
-        (!rate_limited(state, recipient.as_deref(), now, options) || urgent(recipient))
-            && unconfirmed(recipient) < BATCHES_PER_RECIPIENT
+        let urgent = urgent(recipient);
+        urgent
+            || (!rate_limited(state, recipient.as_deref(), now, options)
+                && unconfirmed(recipient) < BATCHES_PER_RECIPIENT)
     })?;
     let keys: Vec<String> = state
         .pending
@@ -4192,6 +4336,28 @@ fn send_batch(
     if notices.is_empty() && pages.is_empty() {
         state.batches.remove(index);
         return None;
+    }
+    // The intent before the send (#3014): the batch, its ID, and the
+    // notices in it are persisted first, so a watcher killed between
+    // queueing and the end-of-pass save retries this batch under this
+    // ID instead of folding its notices into a new digest with whatever
+    // became due meanwhile. A state that cannot be written sends
+    // nothing; the batch stays for a later pass, with no send failure
+    // or backoff recorded for a send that never happened.
+    if let Some(path) = state.state_path.clone() {
+        if let Err(error) = save_state(state, &path) {
+            return Some(BatchSend {
+                row: json!({
+                    "sent": false,
+                    "message_id": batch.message_id,
+                    "reason": format!(
+                        "cannot persist the batch intent before sending: {error}; nothing was sent"
+                    ),
+                    "waiting": pending_count(state),
+                }),
+                sent: None,
+            });
+        }
     }
     let lines = digest_lines(&notices, &pages, now, options);
     let text = format!(
@@ -8000,6 +8166,7 @@ fn load_state(path: &Path) -> WatchState {
     state.delivery_notices = read(&path.with_file_name(DELIVERY_NOTICES_FILE))
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
+    state.state_path = Some(path.to_owned());
     state
 }
 
@@ -8337,6 +8504,7 @@ fn rest(
 /// Write the watcher's state, with `inflight` a copy of the oldest unconfirmed batch so an older
 /// build run on it retries that batch under its own ID.
 fn save_state(state: &mut WatchState, path: &Path) -> Result<()> {
+    state.state_path = Some(path.to_owned());
     state.inflight = state.batches.first().cloned();
     let value = serde_json::to_value(&*state).map_err(|error| fail(error.to_string()))?;
     write_json_file(path, &value)?;
@@ -9846,6 +10014,28 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             }
         }
         proved.then_some(false)
+    }
+
+    fn notice_rebatchable(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
+        let manager = ManagedAgents::new(self.client, &self.registry).ok()?;
+        // Every requeue suffix a retry may have used, as
+        // `notice_waiting` reads them. A failed copy is one a retry
+        // already requeues past; any other state means the batch
+        // reached the queue, and an unreadable recipient proves nothing.
+        let mut proved = true;
+        for attempt in 0..=NOTICE_REQUEUE_ATTEMPTS {
+            match manager.message_state(recipient, &attempt_message_id(message_id, attempt)) {
+                Ok(Some(
+                    QueueMessageState::Pending
+                    | QueueMessageState::Inflight
+                    | QueueMessageState::Processed
+                    | QueueMessageState::Cancelled,
+                )) => return Some(false),
+                Ok(_) => {}
+                Err(_) => proved = false,
+            }
+        }
+        proved.then_some(true)
     }
 
     fn flush_draft(&mut self, agent: &str) -> Result<String> {
@@ -12291,6 +12481,9 @@ mod tests {
         fail_attempts: usize,
         /// Every send whose text contains one of these fails, however often it is tried.
         fail_containing: Vec<String>,
+        /// Ids a `fail_containing` send left in flight in the queue, as
+        /// its error says: reached the queue, so never rebatchable.
+        inflight: Vec<String>,
         urgent: Vec<String>,
         interrupted: Vec<String>,
         press_nothing: bool,
@@ -12389,6 +12582,16 @@ mod tests {
         }
         fn notice_waiting(&mut self, _recipient: &str, message_id: &str) -> Option<bool> {
             Some(self.waiting.iter().any(|waiting| waiting == message_id))
+        }
+        fn notice_rebatchable(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
+            Some(
+                !self.inflight.iter().any(|inflight| inflight == message_id)
+                    && !self.waiting.iter().any(|waiting| waiting == message_id)
+                    && !self
+                        .sent
+                        .iter()
+                        .any(|(to, _, id)| to == recipient && id == message_id),
+            )
         }
 
         fn owner_alarm(&mut self, text: &str, alarm_id: &str) -> Result<String> {
@@ -12500,6 +12703,9 @@ mod tests {
                 .iter()
                 .any(|part| text.contains(part.as_str()))
             {
+                if !self.inflight.iter().any(|inflight| inflight == message_id) {
+                    self.inflight.push(message_id.to_owned());
+                }
                 return Err(fail(
                     "the notice is still in flight in the coordinator's queue; will recheck",
                 ));

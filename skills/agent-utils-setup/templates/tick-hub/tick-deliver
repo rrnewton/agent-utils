@@ -12,9 +12,14 @@
 # The last message is checked before anything else. While it is pending,
 # held, or in flight, this run drains and exits without a flushed tick:
 # cadence is never spent on work nobody has read, and a newer tick never
-# supersedes a distinct older action. A delivered, cancelled, failed, or
-# unknown receipt clears the record and the tick runs. Only ACTION, ERROR,
-# NO_RESULT, SKIPPED, and stale or missing HEALTH lines are delivered,
+# supersedes a distinct older action. An unknown receipt (a send that
+# failed after cadence was flushed, before the queue held it) or a failed
+# one not proved to have reached the pane resends the recorded message
+# under its recorded id, which rechecks a failed filing's arrival before
+# requeueing it; no fresh tick spends cadence beside it. A delivered or
+# cancelled receipt, or a failed one that reached the pane, clears the
+# record and the tick runs. Only ACTION, ERROR, NO_RESULT, SKIPPED, and
+# stale or missing HEALTH lines are delivered,
 # under the reminder header each belongs to; NOTE, fresh HEALTH, and
 # SUPPRESSED lines stay in the state directory's last-tick.txt.
 set -u
@@ -30,6 +35,41 @@ err="$STATE/last-tick.err"
 msg="$STATE/message.txt"
 lines="$STATE/deliver.txt"
 record="$STATE/last-message-id"
+
+# Queue message.txt under the recorded id $1 and exit with the send's
+# outcome. The TTL covers one busy hour, and the supersede key is one per
+# harness and recipient as a backstop; the receipt check below is what
+# keeps a second tick from being flushed while this one waits (#1157,
+# #3014). A failed send keeps the record, so the next run resends this
+# same message instead of flushing cadence that was already spent.
+deliver() {
+    "$AU/agentctl" send "$AGENT" --file "$msg" --queue-only --ready-timeout 0 \
+        --message-id "$1" --ttl 3600 \
+        --supersede-key "tick-hub:$(basename "$H"):$AGENT"
+    rc=$?
+    case "$rc" in
+        0|75)
+            # Queued. Drain in this run, so an idle recipient is not left
+            # waiting for the next timer; the record stands either way, and
+            # the next receipt says where it ended.
+            "$AU/agentctl" drain "$AGENT" --ready-timeout 0 >/dev/null 2>&1
+            exit 0
+            ;;
+    esac
+    exit "$rc"
+}
+
+# Send the recorded tick again under its recorded id, spending no
+# cadence. With no message left to send there is nothing to recover:
+# say so and clear the record, rather than wedge every later tick.
+resend_recorded() {
+    if [ ! -s "$msg" ]; then
+        echo "tick-deliver: recorded tick $id has no message to resend; clearing its record" >&2
+        rm -f "$record"
+        return
+    fi
+    deliver "$id"
+}
 
 if [ -s "$record" ]; then
     id=$(cat "$record")
@@ -47,15 +87,30 @@ if [ -s "$record" ]; then
             # document proves nothing live waits; an error (no such agent,
             # an unreadable record) must spend no cadence.
             case "$receipt" in
-                *'"state": "unknown"'*) rm -f "$record" ;;
+                *'"state": "unknown"'*|*'"state":"unknown"'*)
+                    # The queue never held it: its cadence was spent and
+                    # message.txt is the only copy, so send that copy
+                    # under the recorded id instead of a fresh tick.
+                    resend_recorded
+                    ;;
                 *)
                     echo "agentctl receipt failed (exit $rc); tick not run" >&2
                     exit "$rc"
                     ;;
             esac
             ;;
-        0|65|76)
-            # Delivered, cancelled, or failed: nothing live waits.
+        76)
+            # Failed. One that reached the pane was told, so resending
+            # would duplicate it; any other is sent again under the
+            # same id, which rechecks arrival before requeueing, and
+            # the record stands while it still ends failed.
+            case "$receipt" in
+                *'"reached_pane": "yes"'*|*'"reached_pane":"yes"'*) rm -f "$record" ;;
+                *) resend_recorded ;;
+            esac
+            ;;
+        0|65)
+            # Delivered or cancelled: nothing live waits.
             rm -f "$record"
             ;;
         *)
@@ -93,21 +148,4 @@ awk '
 } > "$msg"
 id="tick-hub-$(date +%s)-$$"
 printf '%s\n' "$id" > "$record.$$" && mv "$record.$$" "$record"
-# Queue-only, under the recorded id. The TTL covers one busy hour, and
-# the supersede key is one per harness and recipient as a backstop; the
-# receipt check above is what keeps a second tick from being flushed
-# while this one waits (#1157, #3014).
-"$AU/agentctl" send "$AGENT" --file "$msg" --queue-only --ready-timeout 0 \
-    --message-id "$id" --ttl 3600 \
-    --supersede-key "tick-hub:$(basename "$H"):$AGENT"
-rc=$?
-case "$rc" in
-    0|75)
-        # Queued. Drain in this run, so an idle recipient is not left
-        # waiting for the next timer; the record stands either way, and
-        # the next receipt says where it ended.
-        "$AU/agentctl" drain "$AGENT" --ready-timeout 0 >/dev/null 2>&1
-        exit 0
-        ;;
-esac
-exit "$rc"
+deliver "$id"

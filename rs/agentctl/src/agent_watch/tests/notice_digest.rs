@@ -36,6 +36,21 @@ fn digest_notice(agent: &str, kind: EpisodeKind, detail: &str, due_at: f64) -> P
     }
 }
 
+/// A batch whose send already failed, due again at `retry_at`.
+fn failed_batch(message_id: &str, notice: &PendingNotice, retry_at: f64) -> InflightBatch {
+    InflightBatch {
+        message_id: message_id.to_owned(),
+        keys: vec![notice.key()],
+        recipient: notice.recipient.clone(),
+        retry: Retry {
+            failures: 1,
+            at: Some(retry_at),
+            error: Some("coordinator unreachable".to_owned()),
+        },
+        generation: 0,
+    }
+}
+
 fn landing_directory(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
         "agentctl-agent-watch-digest-{name}-{}",
@@ -713,4 +728,280 @@ fn an_endless_finish_is_not_credited_with_an_older_turns_level() {
         &options,
     );
     assert_eq!(notifier.sent.len(), 3, "{:?}", notifier.sent);
+}
+
+#[test]
+fn a_crash_after_queueing_keeps_the_persisted_batch_beside_a_new_notice() {
+    let directory = landing_directory("crash-intent");
+    let path = directory.join("agent-watch-state.json");
+    let mut options = options();
+    options.min_notice_interval = Duration::from_secs(600);
+    let mut state = WatchState::default();
+    save_state(&mut state, &path).unwrap();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![vec![observation("lane-a", "idle", Some(DONE_SCREEN))]]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    let queued = notifier.sent[0].2.clone();
+
+    // The watcher queued lane-a and died before the end-of-pass save.
+    // Only what was persisted before the send may be used now, and lane-b
+    // has become due meanwhile: lane-a must keep its recorded batch and
+    // id, never join lane-b under a new digest id.
+    let mut state = load_state(&path);
+    assert_eq!(
+        state.batches.len(),
+        1,
+        "the batch intent was persisted first"
+    );
+    assert_eq!(state.batches[0].message_id, queued);
+    let both = || {
+        vec![
+            observation("lane-a", "idle", Some(DONE_SCREEN)),
+            observation("lane-b", "idle", Some(DONE_SCREEN)),
+        ]
+    };
+    let mut probe = ScriptedProbe(vec![both(), both()]);
+    pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert_eq!(notifier.sent[1].2, queued, "the queue recognises the retry");
+    assert!(
+        !notifier.sent[1].1.contains("lane-b"),
+        "{}",
+        notifier.sent[1].1
+    );
+    pass(&mut probe, &mut notifier, &mut state, 660.0, &options);
+    assert_eq!(notifier.sent.len(), 3, "{:?}", notifier.sent);
+    assert!(
+        notifier.sent[2].1.contains("- lane-b:"),
+        "{}",
+        notifier.sent[2].1
+    );
+    assert!(
+        !notifier.sent[2].1.contains("lane-a"),
+        "{}",
+        notifier.sent[2].1
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_batch_whose_intent_cannot_be_persisted_is_not_sent() {
+    let directory = landing_directory("intent-unwritable");
+    let path = directory.join("agent-watch-state.json");
+    let mut state = WatchState::default();
+    save_state(&mut state, &path).unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+    fs::write(&directory, "not a directory").unwrap();
+    state.pending.push(digest_notice(
+        "lane",
+        EpisodeKind::ChildDone,
+        "DONE: quiet work",
+        0.0,
+    ));
+    let mut notifier = RecordingNotifier::default();
+    let (row, _) = flush_notices(&mut state, &mut notifier, 0.0, &options());
+    assert!(notifier.sent.is_empty(), "{row} {:?}", notifier.sent);
+    assert!(
+        row["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("persist")),
+        "{row}"
+    );
+    assert_eq!(state.batches.len(), 1, "the intent stays for a later pass");
+    assert_eq!(state.pending.len(), 1);
+    let _ = fs::remove_file(&directory);
+}
+
+#[test]
+fn urgent_carries_routine_from_failed_batches_past_the_cap() {
+    let mut options = options();
+    options.min_notice_interval = Duration::from_secs(600);
+    // A routine line in a due failed batch is not retried alone beside
+    // the urgent message.
+    let routine = digest_notice("routine", EpisodeKind::ChildDone, "DONE: x", 1_010.0);
+    let mut state = WatchState {
+        last_notice_at: Some(1_000.0),
+        batches: vec![failed_batch("old", &routine, 1_020.0)],
+        pending: vec![
+            routine,
+            digest_notice("urgent", EpisodeKind::Dead, "gone", 1_020.0),
+        ],
+        ..WatchState::default()
+    };
+    let mut notifier = RecordingNotifier::default();
+    flush_notices(&mut state, &mut notifier, 1_030.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    assert!(notifier.sent[0].1.contains("- routine:"));
+    assert!(notifier.sent[0].1.contains("- urgent:"));
+
+    // Nor do two retry-waiting batches starve or sit beside a dead agent
+    // or a BLOCKED verdict: the cap bounds routine batches, not urgency.
+    for urgent in [
+        digest_notice("urgent", EpisodeKind::Dead, "gone", 1_020.0),
+        digest_notice(
+            "urgent",
+            EpisodeKind::ChildDone,
+            "BLOCKED: a decision is needed",
+            1_020.0,
+        ),
+    ] {
+        let first = digest_notice("routine-a", EpisodeKind::ChildDone, "DONE: a", 1_005.0);
+        let second = digest_notice("routine-b", EpisodeKind::ChildDone, "DONE: b", 1_010.0);
+        let mut state = WatchState {
+            last_notice_at: Some(1_000.0),
+            batches: vec![
+                failed_batch("old-a", &first, 2_000.0),
+                failed_batch("old-b", &second, 2_000.0),
+            ],
+            pending: vec![first, second, urgent],
+            ..WatchState::default()
+        };
+        let mut notifier = RecordingNotifier::default();
+        flush_notices(&mut state, &mut notifier, 1_030.0, &options);
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        for agent in ["routine-a", "routine-b", "urgent"] {
+            assert!(
+                notifier.sent[0].1.contains(&format!("- {agent}:")),
+                "{}",
+                notifier.sent[0].1
+            );
+        }
+        assert!(state.batches.is_empty() && state.pending.is_empty());
+    }
+
+    // A status page in a failed batch rides the urgent message too.
+    let page = PendingStatusPage {
+        request: "lane:abc".to_owned(),
+        agent: "lane".to_owned(),
+        heading: "land".to_owned(),
+        detail: "Status request waiting for you: land".to_owned(),
+        pages_before: 0,
+        due_at: 1_010.0,
+        recipient: None,
+        redirected: false,
+    };
+    let routine = digest_notice("routine", EpisodeKind::ChildDone, "DONE: x", 1_005.0);
+    let mut batch = failed_batch("old-page", &routine, 2_000.0);
+    batch.keys.push(page.key());
+    let mut state = WatchState {
+        last_notice_at: Some(1_000.0),
+        batches: vec![batch],
+        pending: vec![
+            routine,
+            digest_notice("urgent", EpisodeKind::Dead, "gone", 1_020.0),
+        ],
+        pending_status: vec![page],
+        ..WatchState::default()
+    };
+    let mut notifier = RecordingNotifier::default();
+    flush_notices(&mut state, &mut notifier, 1_030.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    assert!(notifier.sent[0].1.contains("- lane: Status request"));
+    assert!(state.pending_status.is_empty());
+}
+
+#[test]
+fn urgent_bypasses_the_cap_without_repeating_a_queued_batch() {
+    let mut options = options();
+    options.min_notice_interval = Duration::from_secs(600);
+    let first = digest_notice("routine-a", EpisodeKind::ChildDone, "DONE: a", 1_005.0);
+    let second = digest_notice("routine-b", EpisodeKind::ChildDone, "DONE: b", 1_010.0);
+    let mut state = WatchState {
+        last_notice_at: Some(1_000.0),
+        batches: vec![
+            failed_batch("old-a", &first, 2_000.0),
+            failed_batch("old-b", &second, 2_000.0),
+        ],
+        pending: vec![
+            first,
+            second,
+            digest_notice("urgent", EpisodeKind::Dead, "gone", 1_020.0),
+        ],
+        ..WatchState::default()
+    };
+    // Both old ids are proved still queued, so their lines are already
+    // told and may not ride the urgent message as second copies. The
+    // dead agent still goes out now, past the routine cap.
+    let mut notifier = RecordingNotifier {
+        waiting: vec!["old-a".to_owned(), "old-b".to_owned()],
+        ..RecordingNotifier::default()
+    };
+    flush_notices(&mut state, &mut notifier, 1_030.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    assert!(notifier.sent[0].1.contains("- urgent:"));
+    assert!(
+        !notifier.sent[0].1.contains("routine"),
+        "{}",
+        notifier.sent[0].1
+    );
+    assert_eq!(state.batches.len(), 2);
+}
+
+#[test]
+fn seen_working_with_a_transcript_spends_an_endless_finish() {
+    let options = options();
+    let seen = |status: &str, screen: &str| {
+        let mut row = observation("lane", status, Some(screen));
+        row.transcript = Some(Activity::default());
+        row
+    };
+    // Idle without an end after the new work notices at its threshold.
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![seen("idle", DONE_SCREEN)],
+        vec![seen("working", "◆ working\n")],
+        vec![seen("idle", IDLE_SCREEN)],
+        vec![seen("idle", IDLE_SCREEN)],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 120.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 1_020.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+
+    // The same verdict text after the new work is a new finish too: an
+    // empty transcript names no turn that could prove otherwise.
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![seen("idle", DONE_SCREEN)],
+        vec![seen("working", "◆ working\n")],
+        vec![seen("idle", DONE_SCREEN)],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 120.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+}
+
+#[test]
+fn a_working_flicker_before_the_same_turn_end_repeats_nothing() {
+    const END: f64 = 10_000.0;
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+        vec![ended("lane", "working", "◆ working\n", END)],
+        vec![ended("lane", "idle", IDLE_SCREEN, END)],
+        vec![ended("lane", "idle", IDLE_SCREEN, END)],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, END, &options);
+    pass(&mut probe, &mut notifier, &mut state, END + 60.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, END + 900.0, &options);
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 1_800.0,
+        &options,
+    );
+    assert_eq!(
+        notifier.sent.len(),
+        1,
+        "the exact end proves the same turn: {:?}",
+        notifier.sent
+    );
 }

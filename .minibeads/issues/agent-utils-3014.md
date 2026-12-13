@@ -1,13 +1,14 @@
 ---
 title: 'agentctl-notice-digest: batch finishes with watcher notices and skip an untyped tick'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
 - agentctl
 - tick-hub
 created_at: 2026-12-13T01:08:26+00:00
-updated_at: 2026-12-13T01:08:26+00:00
+updated_at: 2026-12-13T02:41:04+00:00
+closed_at: 2026-12-13T02:41:04+00:00
 ---
 
 # Description
@@ -187,3 +188,32 @@ finish latency can keep 300 and still get one prompt per interval.
 Unverified in the audit: how often a verdict stops being recognised
 with no new turn, and how many live units pin the old interval. Both
 are named above rather than assumed.
+
+## Resolution
+
+[spacecraft-preview] Delivered by the #3014 agentctl-notice-digest stack.
+Finishes and status-file requests ride one per-recipient digest at the
+600-second default, urgent notices bypass with the pending routine lines,
+one turn notices once per escalation level, and the tick template spends
+no cadence while its last tick waits.
+
+Review fixes are part of the delivery, not remains. A digest batch, its
+notices, and its derived ID are persisted before the send, and a state
+that cannot be written sends no digest, so a crash after queueing retries
+that batch instead of folding it into a new digest. An urgent notice
+bypasses the routine unconfirmed-batch cap and carries due or
+retry-waiting failed lines proved not to have reached the queue; a batch
+already queued keeps its own ID and is not repeated. Work seen after an
+end-less finish ends its suppression even when a transcript exists, with
+only the exact same turn end, or the same turn stamp for a finish,
+proving a flicker. The tick design above is
+corrected in one respect: an unknown receipt, or a failed one not proved
+to have reached the pane, resends the recorded message under its
+recorded id instead of clearing the record and flushing cadence already
+spent.
+
+Focused evidence, with compiler wrappers unset: `agent_watch` plus the
+CLI interval test 239 passed, tick template 13 passed, and clippy
+`agentctl --lib --tests -D warnings`, `cargo fmt --check`, and strict
+mypy on the tick test clean. Broad validation was not run, so the landing
+gate remains unverified.

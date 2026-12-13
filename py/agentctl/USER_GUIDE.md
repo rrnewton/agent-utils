@@ -2812,8 +2812,12 @@ or 12 hours, the stall family, `turn-queued`, `looping`, `over-expected`,
 `no-progress`, `background-wait`, `untimed-tool`, an auto-interrupt, and a
 status-file request. A blocked agent (an approval prompt or a guardrail
 refusal, once per agent per window), a `BLOCKED:` verdict, a dead agent, and
-a red alert over 24 hours bypass the interval, carry that recipient's pending
-routine lines in the same message, and reset the interval. `BLOCKED:` is
+a red alert over 24 hours bypass the interval and the routine
+unconfirmed-batch cap, carry that recipient's pending routine lines in
+the same message, and reset the interval. That includes routine lines
+in a due or retry-waiting failed batch proved not to have reached the
+queue; a batch already queued keeps its own ID and is not repeated
+beside the urgent message. `BLOCKED:` is
 urgent by its marker only when that exact marker is in the `--done-marker`
 set and opens the verdict, never by free text after another marker. A digest
 puts urgent lines first, then the order notices became due, one line each,
@@ -2828,7 +2832,10 @@ told as idle: the idle line never carried it, so it bypasses at once
 instead of waiting for the next level. A routine finish first read after
 idle carries its landing holders at that next level.
 Without a turn end, a notified finish suppresses the idle threshold until
-the agent is seen working or a new turn is proved. A finish still waiting
+the agent is seen working or a new turn is proved; a transcript that
+names no end does not change that, and only the exact same end, or the same
+turn stamp for a finish, later proves a working pass was a flicker.
+A finish still waiting
 for its digest and then read as idle keeps its verdict line. A
 model-provider error stays distinct and still notices. If an agent recovers
 before its notice is sent, the notice is withdrawn. The pass report keeps a
@@ -2843,10 +2850,13 @@ whether it was reported, and notices still owed — is kept in
 `agent-watch-state.json` in `--state-dir` (default
 `$XDG_STATE_HOME/agentctl/agent-watch`), next to the last pass's
 `agent-watch.json`. A reported `child-done` of an agent that is no longer
-listed (it was stopped, usually) is forgotten an hour after it was reported. A batch's queue ID is derived from its notices, so a
-watcher stopped between queueing a batch and recording that fact re-derives
-the same ID after a restart and the coordinator's queue recognises it instead
-of delivering it twice. `--once` runs a single pass, prints it as JSON, and
+listed (it was stopped, usually) is forgotten an hour after it was reported.
+A batch, its notices, and its derived queue ID are persisted before the
+send, so a watcher stopped between queueing it and the end-of-pass save
+retries that batch under the same ID after a restart, even if another
+notice became due meanwhile, and the queue recognises it instead of
+delivering it twice. A state that cannot be written sends no digest.
+`--once` runs a single pass, prints it as JSON, and
 exits 0 only when the team could be probed, no episode other than `child-done`
 is reported or due, and no view is scrolled up, 1 otherwise (a finished child
 is news for the coordinator, not a fault); `--check-only` sends nothing and does not consume an episode's

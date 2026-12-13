@@ -31,6 +31,9 @@ case "$1" in
     if [ "${FAKE_RECEIPT:-1}" = 1 ]; then
       printf '{"state": "unknown"}\n'
     fi
+    if [ "${FAKE_RECEIPT:-1}" = 76 ]; then
+      printf '{"state": "failed", "reached_pane": "%s"}\n' "${FAKE_REACHED:-no}"
+    fi
     exit "${FAKE_RECEIPT:-1}" ;;
   drain) exit 0 ;;
   send)
@@ -85,7 +88,14 @@ class Harness:
         self.output = root / "tick-output.txt"
         self.output.write_text(_TICK)
 
-    def run(self, *args: str, receipt: int | None = None, receipt_error: bool = False) -> subprocess.CompletedProcess[str]:
+    def run(
+        self,
+        *args: str,
+        receipt: int | None = None,
+        receipt_error: bool = False,
+        send: int | None = None,
+        reached: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             **os.environ,
             "FAKE_LOG": str(self.log),
@@ -96,6 +106,10 @@ class Harness:
             env["FAKE_RECEIPT"] = str(receipt)
         if receipt_error:
             env["FAKE_RECEIPT_ERROR"] = "1"
+        if send is not None:
+            env["FAKE_SEND"] = str(send)
+        if reached is not None:
+            env["FAKE_REACHED"] = reached
         return subprocess.run(
             [str(self.root / "bin/tick-deliver"), *args],
             env=env,
@@ -153,7 +167,7 @@ def test_a_pending_message_spends_no_cadence(harness: Harness) -> None:
     assert (state / "last-message-id").read_text() == "tick-hub-old\n"
 
 
-@pytest.mark.parametrize("receipt", [0, 1, 65, 76])
+@pytest.mark.parametrize("receipt", [0, 65])
 def test_a_terminal_receipt_clears_the_record_and_the_tick_runs(
     harness: Harness, receipt: int
 ) -> None:
@@ -207,3 +221,67 @@ def test_a_queued_tick_is_drained_in_the_same_run(harness: Harness) -> None:
     calls = harness.calls().splitlines()
     send = next(i for i, line in enumerate(calls) if line.startswith("agentctl send"))
     assert any(line.startswith("agentctl drain") for line in calls[send + 1 :]), calls
+
+
+def test_an_unknown_receipt_resends_the_recorded_tick_without_spending_cadence(
+    harness: Harness,
+) -> None:
+    # The first run flushed cadence, recorded its id, and the send failed
+    # before the queue held it. The recorded message is the only copy of
+    # that work, so an unknown receipt sends it again under the same id
+    # instead of clearing the record and flushing a fresh tick.
+    failed = harness.run(send=1)
+    assert failed.returncode == 1
+    state = harness.root / ".tick-hub"
+    recorded = (state / "last-message-id").read_text().strip()
+    message = (state / "message.txt").read_text()
+    assert "ACTION: sweep now" in message
+
+    result = harness.run(receipt=1)
+    assert result.returncode == 0, result.stderr
+    calls = harness.calls()
+    assert calls.count("tick-hub tick") == 1, calls
+    assert calls.count(f"--message-id {recorded}") == 2, calls
+    assert harness.sent.read_text() == message
+    assert (state / "last-message-id").read_text().strip() == recorded
+
+
+def test_a_resend_that_fails_again_keeps_the_record(harness: Harness) -> None:
+    state = harness.root / ".tick-hub"
+    state.mkdir()
+    (state / "last-message-id").write_text("tick-hub-old\n")
+    (state / "message.txt").write_text("tick-hub:\nACTION: sweep now\n")
+    result = harness.run(receipt=1, send=1)
+    assert result.returncode == 1
+    assert "tick-hub tick" not in harness.calls()
+    assert "--message-id tick-hub-old" in harness.calls()
+    assert (state / "last-message-id").read_text() == "tick-hub-old\n"
+
+
+@pytest.mark.parametrize("reached", ["no", "unproven"])
+def test_a_failed_receipt_resends_the_recorded_tick(harness: Harness, reached: str) -> None:
+    # A failed filing that never reached the pane, or may not have, is
+    # sent again under the same id, which rechecks arrival before
+    # requeueing. A send that still ends failed keeps the record.
+    state = harness.root / ".tick-hub"
+    state.mkdir()
+    (state / "last-message-id").write_text("tick-hub-old\n")
+    (state / "message.txt").write_text("tick-hub:\nACTION: sweep now\n")
+    result = harness.run(receipt=76, reached=reached, send=76 if reached == "unproven" else None)
+    assert result.returncode == (76 if reached == "unproven" else 0), result.stderr
+    assert "tick-hub tick" not in harness.calls()
+    assert "--message-id tick-hub-old" in harness.calls()
+    assert "ACTION: sweep now" in harness.sent.read_text()
+    assert (state / "last-message-id").read_text() == "tick-hub-old\n"
+
+
+def test_a_failed_tick_that_reached_the_pane_is_not_resent(harness: Harness) -> None:
+    state = harness.root / ".tick-hub"
+    state.mkdir()
+    (state / "last-message-id").write_text("tick-hub-old\n")
+    (state / "message.txt").write_text("tick-hub:\nACTION: old\n")
+    result = harness.run(receipt=76, reached="yes")
+    assert result.returncode == 0, result.stderr
+    assert "tick-hub tick" in harness.calls()
+    assert "--message-id tick-hub-old" not in harness.calls()
+    assert (state / "last-message-id").read_text().strip() != "tick-hub-old"

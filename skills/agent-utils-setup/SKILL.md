@@ -578,7 +578,9 @@ link to `.agents/skills/` if it has one, and commit the harness. For each tool, 
   state directory, and recipient (`tick-deliver MANAGER ops-MANAGER.yaml .tick-MANAGER`, one
   timer each), never one tick fanning every manager's work into the top coordinator (#3014).
   `tick-deliver` checks the last message's receipt before anything else, spends no cadence
-  while it waits unread, and delivers only `ACTION`, `ERROR`, `NO_RESULT`, `SKIPPED`, and
+  while it waits unread, resends the recorded message under its recorded id on an unknown
+  receipt or a failed one not proved to have reached the pane, instead of flushing cadence
+  already spent, and delivers only `ACTION`, `ERROR`, `NO_RESULT`, `SKIPPED`, and
   stale or missing `HEALTH` lines under their reminder headers, queue-only with a one-hour
   TTL. Run one watcher, not `watch-agents` and `inbox watch` together. Add each tick state
   directory to the harness `.gitignore`.

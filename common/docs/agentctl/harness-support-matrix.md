@@ -1217,7 +1217,11 @@ finishes and status-file requests ride the per-recipient episode digest,
 the first routine notice after a quiet period goes in that pass, later
 routine digests keep `--min-notice-interval` (default 600 seconds), and a
 blocked agent, a `BLOCKED:` verdict by its exact configured marker, a dead
-agent, or a red alert bypasses it with the pending routine lines. One turn
+agent, or a red alert bypasses it and the routine unconfirmed-batch cap
+with the pending routine lines (a failed batch proved not to have
+reached the queue included; one already queued is not repeated), and a
+batch is persisted before its send so a restart retries it under its
+own ID. One turn
 notices once per escalation level between a finish and idle without a
 verdict, except a `BLOCKED:` verdict first read after idle was told,
 which bypasses at once; a model-provider error stays distinct. Safety side notices and
