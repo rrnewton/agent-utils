@@ -28,7 +28,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Iterator, NoReturn, Optional, cast
+from typing import Iterator, NoReturn, Optional
 
 TMUX_SESSION: str = os.environ.get("SUBAGENTS_TMUX_SESSION", "subagents")
 PACKAGE: Path = Path(__file__).resolve().parent
@@ -1094,15 +1094,47 @@ def staged_runner_activated_path(name: str, token: str) -> Path:
     return agent_dir(name) / f"MIGRATION_ACTIVATED_{token}"
 
 
+def _marker_names(path: Path, identity: RunnerIdentity) -> bool:
+    """Whether a marker's pid and start name this exact process.
+
+    A missing, unreadable or malformed marker names nobody, so a pause
+    still being written is simply retried on the runner's next poll.
+    """
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(raw, dict)
+        and raw.get("pid") == identity.pid
+        and raw.get("started_at") == identity.started_at
+    )
+
+
 def write_migration_pause(name: str, old: RunnerIdentity) -> None:
-    """Record the source identity whose intake must pause before migration."""
+    """Record the source identity whose intake must pause before migration.
+
+    Callers hold the registry lock. An acknowledgement left by an earlier
+    migration is removed before the pause is visible, so the only
+    acknowledgement that can confirm this pause is one written in
+    response to it.
+    """
+    migration_pause_ack_path(name).unlink(missing_ok=True)
     migration_pause_path(name).write_text(
         json.dumps({"pid": old.pid, "started_at": old.started_at, "created_at": now_iso()}) + "\n"
     )
 
 
 def acknowledge_migration_pause(name: str, identity: RunnerIdentity) -> None:
-    """Record that this runner has stopped consuming pending messages."""
+    """Record that this runner has stopped consuming pending messages.
+
+    Only when the pause names this runner: intake stays paused whenever
+    the marker exists, but a destination activated while the pause still
+    names its source must not acknowledge it, or both runners write the
+    same acknowledgement through the same temporary name.
+    """
+    if not _marker_names(migration_pause_path(name), identity):
+        return
     tmp = migration_pause_ack_path(name).with_suffix(".tmp")
     tmp.write_text(
         json.dumps({"pid": identity.pid, "started_at": identity.started_at, "acknowledged_at": now_iso()})
@@ -1113,11 +1145,7 @@ def acknowledge_migration_pause(name: str, identity: RunnerIdentity) -> None:
 
 def pause_acknowledged(name: str, old: RunnerIdentity) -> bool:
     """Check that the pause acknowledgement belongs to the expected source process."""
-    try:
-        raw = cast(dict[str, object], json.loads(migration_pause_ack_path(name).read_text()))
-    except (OSError, json.JSONDecodeError):
-        return False
-    return raw.get("pid") == old.pid and raw.get("started_at") == old.started_at
+    return _marker_names(migration_pause_ack_path(name), old)
 
 
 def write_staged_runner(name: str, token: str, identity: RunnerIdentity) -> None:

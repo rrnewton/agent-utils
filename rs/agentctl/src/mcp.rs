@@ -3,9 +3,9 @@
 //!
 //! The server is a thin protocol shell: each tool call is validated against
 //! the operation table and then run through this same executable's CLI, so
-//! there is exactly one implementation of every operation. Operations this
-//! edition does not implement (the headless-worker commands) surface the
-//! CLI's own refusal as an error result, exactly as the CLI prints it.
+//! there is exactly one implementation of every operation. A refused
+//! operation surfaces the CLI's own refusal as an error result, exactly
+//! as the CLI prints it.
 
 use std::io::{BufRead, Write};
 use std::process::Command;

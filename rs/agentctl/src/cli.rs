@@ -463,6 +463,11 @@ enum Commands {
         after_help = "Examples:\n  agentctl repair worker\n  agentctl repair coordinator\n\nFor a turn-runner record, repair recreates the worker's terminal presentation as before.\nFor a running headless harness-wrapper record it proves the recorded viewer tab and prints\n{name, state, viewer_tab_id, reason}: live (untouched), recreated (the console typed into\nthe recorded tab's own idle pane when that pane is ours and alone, else a fresh console tab\nin the recorded workspace; reason is the dead reason it healed), no-viewer, or unproven\n(untouched, with the proof's reason). No-viewer and unproven exit 1. A paused or\nnon-running headless record and a cloud record refuse by name; cloud agentterm viewers are\nnot recreated here. No harness or cloud session is started or restarted: the console is a\nclient of the running session."
     )]
     Repair(Named),
+    /// Move an idle headless turn-runner worker to another terminal backend, preserving its conversation and queue
+    #[command(
+        after_help = "Examples:\n  agentctl migrate worker --backend tmux\n  agentctl migrate worker --backend herdr --mode interactive\n\nOnly an idle persistent turn-runner session migrates. A busy or queued, paused, or interactive\nTUI worker is refused, and a destination that cannot be confirmed leaves the source runner and\nits window in place. --backend is required and has no default; --mode defaults to retaining\nthe current mode. --mode interactive converts an idle headless Codex worker to its Herdr TUI,\nso it requires --backend herdr, and the worker must have recorded a Codex session."
+    )]
+    Migrate(Migrate),
     /// Re-enable automation input; queued messages still require drain or send
     #[command(after_help = "Example: agentctl resume reviewer && agentctl drain reviewer")]
     Resume(Named),
@@ -2697,6 +2702,18 @@ struct BindProfile {
 }
 
 #[derive(Args)]
+struct Migrate {
+    #[command(flatten)]
+    agent: Named,
+    /// Destination terminal host for the idle turn-runner worker: herdr or tmux (required; no default)
+    #[arg(long, required = true, value_parser = ["herdr", "tmux"])]
+    backend: String,
+    /// Destination execution mode: interactive converts a headless Codex worker to its Herdr TUI and requires --backend herdr (default: retain the current mode)
+    #[arg(long, value_parser = ["interactive", "headless"])]
+    mode: Option<String>,
+}
+
+#[derive(Args)]
 #[command(disable_help_subcommand = true)]
 struct Chat {
     #[command(subcommand)]
@@ -3928,6 +3945,21 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
             .collect();
         return crate::chat_launch::gate_main(&gate_arguments);
     }
+    if raw_arguments.first().and_then(|value| value.to_str()) == Some("__runner") {
+        // The headless runtime's presentation wrapper re-executes the
+        // current binary as `__runner NAME` (#545
+        // rust-primary-agentctl-chat-readers), so this binary must host
+        // the runner it stages or every headless migration would roll
+        // back unidentified. Not a subcommand: the runtime dispatcher
+        // owns its usage and staging environment, and the wrapper
+        // already carries the runtime home, so no registry is resolved
+        // and no layout migration runs here.
+        let runner_arguments: Vec<String> = raw_arguments
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        return crate::foreign::cli::main(&runner_arguments);
+    }
     let arguments: Vec<OsString> = std::iter::once(OsString::from("agentctl"))
         .chain(raw_arguments)
         .collect();
@@ -4106,10 +4138,12 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
     }
 }
 
-// Commands only the Python edition implements: the headless-worker operations.
-// This edition refuses them with exit status 2 and names the Python opt-in,
-// instead of Clap's unrecognised-subcommand error.
-const PYTHON_ONLY_COMMANDS: [&str; 1] = ["migrate"];
+// Commands only the Python edition implements. This edition refuses them
+// with exit status 2 and names the Python opt-in, instead of Clap's
+// unrecognised-subcommand error. None remain (#545
+// rust-primary-agentctl-chat-readers); the lists stay because the editions
+// check parses them against validation/editions.json.
+const PYTHON_ONLY_COMMANDS: [&str; 0] = [];
 const PYTHON_ONLY_CHAT_COMMANDS: [&str; 0] = [];
 // Global options whose value is the following argument.
 const GLOBAL_VALUE_OPTIONS: [&str; 7] = [
@@ -5501,6 +5535,7 @@ fn writes_registry(command: &Commands) -> bool {
         | Commands::RebindSlot(_)
         | Commands::Pause(_)
         | Commands::Reset(_)
+        | Commands::Migrate(_)
         | Commands::Resume(_)
         | Commands::Turnover(_) => true,
         _ => false,
@@ -8860,6 +8895,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             refused = matches!(result["state"].as_str(), Some("no-viewer" | "unproven"));
             result
         }
+        Commands::Migrate(value) => {
+            manager.migrate(&value.agent.name, &value.backend, value.mode.as_deref())?
+        }
         Commands::Progress(value) => {
             let result = manager.progress(
                 &value.name,
@@ -11397,10 +11435,7 @@ mod tests {
     fn python_only_commands_are_detected_behind_global_options() {
         let cases: &[(&[&str], Option<&str>)] = &[
             (&["agentctl", "mcp"], None),
-            (
-                &["agentctl", "--registry", "/tmp/r", "migrate"],
-                Some("migrate"),
-            ),
+            (&["agentctl", "--registry", "/tmp/r", "migrate"], None),
             (&["agentctl", "--herdr-bin=/bin/herdr", "reset"], None),
             (&["agentctl", "chat", "launch", "--config", "c.json"], None),
             (&["agentctl", "--state=/tmp/r", "chat", "history"], None),

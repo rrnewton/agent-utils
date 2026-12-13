@@ -20676,6 +20676,74 @@ its drain would also type, so it was not queued",
         Ok(response)
     }
 
+    /// Move one idle turn-runner worker under the lifecycle lock (#545
+    /// rust-primary-agentctl-chat-readers). The headless runtime's own
+    /// migration runs in process, held across its registry locks and
+    /// runner handshake exactly as the other edition's subprocess was;
+    /// its own bounds (the migration ready timeout, the Herdr and tmux
+    /// bounds, TUI readiness) replace that subprocess bound, as reset
+    /// and repair already dropped theirs, and both editions' runtime
+    /// reads `HERDR_BIN`, so the main client's Herdr is not threaded
+    /// in. A runtime refusal answers its message alone, because the
+    /// other edition discards the structured code before its CLI.
+    pub fn migrate(&self, agent_name: &str, backend: &str, mode: Option<&str>) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        let mut record = self.load(agent_name)?;
+        if record.adapter != "turn-runner" {
+            return Err(fail("migrate requires a persistent turn-runner session"));
+        }
+        if record.paused {
+            return Err(fail(format!(
+                "agent '{}' is paused for human input; resume it before automated submission",
+                record.name
+            )));
+        }
+        let home = record
+            .runtime_home
+            .clone()
+            .ok_or_else(|| fail("turn-runner session has no runtime directory"))?;
+        let home = std::path::Path::new(&home);
+        // The record's name, never the caller's: load resolves a rename
+        // alias, and the runtime row carries the current name.
+        let result = crate::foreign::lifecycle::migrate_agent_at(
+            home,
+            std::path::Path::new("/proc"),
+            &record.name,
+            backend,
+            match mode {
+                Some("interactive") => Some("tui"),
+                other => other,
+            },
+        )
+        .map_err(|error| fail(error.message))?;
+        let row = crate::foreign::registry::read_registry_at(home)
+            .map_err(|error| fail(error.message))?
+            .get(&record.name)
+            .map(|row| {
+                let mut document = row.to_dict();
+                // The boot identity is sidecar-only in the row, but the
+                // other edition's response record carries it; answer it
+                // here and nowhere in registry.json.
+                document["runner_boot_id"] = json!(row.runner_boot_id);
+                document
+            });
+        let response = json!({
+            "result": {
+                "name": result.name,
+                "from_backend": result.from_backend,
+                "to_backend": result.to_backend,
+                "from_mode": result.from_mode,
+                "to_mode": result.to_mode,
+                "tmux_target": result.tmux_target,
+                "session_id": result.session_id,
+                "transcript": result.transcript,
+            },
+            "record": row,
+        });
+        self.sync_turn_runner_record(&mut record, &response)?;
+        Ok(response)
+    }
+
     /// Verify the live agent identity, then focus its pane without changing input ownership.
     pub fn attach(&self, agent_name: &str) -> Result<Value> {
         let _lock = self.lock(agent_name)?;

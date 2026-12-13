@@ -389,12 +389,38 @@ fn write_marker_json(path: &Path, value: &Value) -> Result<(), ForeignOwnershipE
     std::fs::rename(&temporary, path).map_err(|error| io_error("publish marker", path, &error))
 }
 
+/// Whether a marker's pid and start name this exact process.
+///
+/// A missing, unreadable or malformed marker names nobody, so a pause
+/// still being written is simply retried on the runner's next poll.
+fn marker_names(path: &Path, identity: &ProcessIdentity) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    raw.get("pid").and_then(Value::as_i64) == Some(identity.pid)
+        && raw.get("started_at").and_then(Value::as_str) == identity.started_at.as_deref()
+}
+
 /// Record the source identity whose intake must pause before migration.
+///
+/// Callers hold the registry lock. An acknowledgement left by an earlier
+/// migration is removed before the pause is visible, so the only
+/// acknowledgement that can confirm this pause is one written in
+/// response to it.
 pub fn write_migration_pause_at(
     base: &Path,
     name: &str,
     old: &ProcessIdentity,
 ) -> Result<(), ForeignOwnershipError> {
+    let ack = migration_pause_ack_path_at(base, name)?;
+    match std::fs::remove_file(&ack) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("remove stale pause acknowledgement", &ack, &error)),
+    }
     let path = migration_pause_path_at(base, name)?;
     write_marker_json(
         &path,
@@ -407,11 +433,19 @@ pub fn write_migration_pause_at(
 }
 
 /// Record that this runner has stopped consuming pending messages.
+///
+/// Only when the pause names this runner: intake stays paused whenever
+/// the marker exists, but a destination activated while the pause still
+/// names its source must not acknowledge it, or both runners write the
+/// same acknowledgement through the same temporary name.
 pub fn acknowledge_migration_pause_at(
     base: &Path,
     name: &str,
     identity: &ProcessIdentity,
 ) -> Result<(), ForeignOwnershipError> {
+    if !marker_names(&migration_pause_path_at(base, name)?, identity) {
+        return Ok(());
+    }
     let path = migration_pause_ack_path_at(base, name)?;
     write_marker_json(
         &path,
@@ -429,15 +463,7 @@ pub fn pause_acknowledged_at(
     name: &str,
     old: &ProcessIdentity,
 ) -> Result<bool, ForeignOwnershipError> {
-    let path = migration_pause_ack_path_at(base, name)?;
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(false);
-    };
-    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
-        return Ok(false);
-    };
-    Ok(raw.get("pid").and_then(Value::as_i64) == Some(old.pid)
-        && raw.get("started_at").and_then(Value::as_str) == old.started_at.as_deref())
+    Ok(marker_names(&migration_pause_ack_path_at(base, name)?, old))
 }
 
 /// Publish the identity of a replacement runner awaiting activation.
@@ -4500,7 +4526,7 @@ fn migrate_legacy_tmux_source_at(
 }
 
 /// Atomically move one idle headless runner between backends without losing
-/// its durable session. Destination TUI conversion is a later slice.
+/// its durable session, or convert it to its destination TUI.
 pub fn migrate_agent_at(
     base: &Path,
     proc_root: &Path,
@@ -5544,6 +5570,50 @@ mod tests {
         assert!(wait_for_staged_runner_activation_at(&base, "worker-1", "tok1").unwrap());
         clear_migration_markers_at(&base, "worker-1", "tok1").unwrap();
         assert!(!migration_pause_path_at(&base, "worker-1").unwrap().exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migration_pause_is_acknowledged_only_by_the_runner_it_names() {
+        let base = fake_base("pause-ack");
+        ensure_agent_dirs_at(&base, "worker-1").unwrap();
+        let source = ProcessIdentity::new(4242, Some("100".to_string()), None);
+        let ack = migration_pause_ack_path_at(&base, "worker-1").unwrap();
+        // An acknowledgement naming the source, left by an earlier
+        // migration, does not survive the next pause.
+        std::fs::write(
+            &ack,
+            format!(
+                "{}\n",
+                serde_json::json!({"pid": 4242, "started_at": "100"})
+            ),
+        )
+        .unwrap();
+        write_migration_pause_at(&base, "worker-1", &source).unwrap();
+        assert!(!ack.exists());
+        assert!(!pause_acknowledged_at(&base, "worker-1", &source).unwrap());
+        // Neither the destination nor a reused pid acknowledges a pause
+        // that names the source.
+        for other in [
+            ProcessIdentity::new(4243, Some("200".to_string()), None),
+            ProcessIdentity::new(4242, Some("101".to_string()), None),
+        ] {
+            acknowledge_migration_pause_at(&base, "worker-1", &other).unwrap();
+            assert!(!ack.exists());
+        }
+        acknowledge_migration_pause_at(&base, "worker-1", &source).unwrap();
+        assert!(pause_acknowledged_at(&base, "worker-1", &source).unwrap());
+        // A malformed pause names nobody.
+        for malformed in [&b"[]\n"[..], &b"\xff\n"[..]] {
+            clear_migration_markers_at(&base, "worker-1", "").unwrap();
+            std::fs::write(
+                migration_pause_path_at(&base, "worker-1").unwrap(),
+                malformed,
+            )
+            .unwrap();
+            acknowledge_migration_pause_at(&base, "worker-1", &source).unwrap();
+            assert!(!ack.exists());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

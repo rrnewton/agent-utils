@@ -124,6 +124,7 @@ pub(crate) const SUBCOMMANDS: &[&str] = &[
     "list",
     "manage",
     "mcp",
+    "migrate",
     "migrate-layout",
     "move",
     "pause",

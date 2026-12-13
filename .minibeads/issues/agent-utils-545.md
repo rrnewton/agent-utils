@@ -1,10 +1,10 @@
 ---
 title: 'rust-primary-agentctl-chat-readers: Rust chat history and context readers'
-status: open
+status: closed
 priority: 2
 issue_type: task
 created_at: 2026-10-26T19:56:33.565034111+00:00
-updated_at: 2026-10-26T19:56:33.565034111+00:00
+updated_at: 2026-12-13T09:47:12.000000000+00:00
 ---
 
 # Description
@@ -75,3 +75,51 @@ Differential py/tests/test_agentctl_repair_rust.py with fake tmux
 and a live sleeper runner. Removed from PYTHON_ONLY_COMMANDS and
 from the editions python-only subcommands. Migrate remains
 python-only, ported next. Fixture-only; no live workers touched.
+
+[spacecraft-preview] Migrate ported to Rust, this issue's last slice,
+so it closes. `ManagedAgents::migrate` calls the headless runtime's
+own migration in process under the canonical lifecycle lock -- no third
+migration -- with reset's turn-runner, paused and runtime-home
+refusals, the record's current name rather than a caller's rename
+alias, and interactive mapped to the runtime's TUI mode. The seam the
+wiring needed: the runtime's presentation wrapper re-executes the
+current binary as `__runner NAME`, which only herdr-subagents
+dispatched, so agentctl now hosts that hidden entry beside
+`--chat-launch-gate` (raw arguments to the runtime dispatcher, no
+registry resolution or layout migration, no sibling binary, so
+snapshots stay self-contained); without it every headless migration
+would stage a destination that never identifies itself and roll back.
+The answer is Python's document: the result's eight fields and the
+row re-read after the operation or null, with the sidecar-only
+`runner_boot_id` inserted into the response record only, never into
+registry.json, then the shared turn-runner record sync. Runtime
+refusals answer the message alone, because Python discards the
+structured code before its CLI; there is no subprocess bound (the
+operation's own ready, Herdr/tmux and TUI bounds apply, as reset and
+repair already dropped theirs) and no `--herdr-bin` threading, because
+both editions' runtime reads `HERDR_BIN`. Migrate writes the registry
+(layout auto-migration and the stale-build refusal apply),
+`PYTHON_ONLY_COMMANDS` is empty with both refusal lists kept for the
+editions check, the lock-report allowlist names the new subcommand,
+and validation/editions.json records no agentctl subcommand
+exceptions. Its differential exposed a pause-handshake race, fixed in
+both editions: a runner stays paused whenever the pause marker exists
+but acknowledges it only when its pid and start name that runner, and
+writing a pause under the registry lock first removes any
+acknowledgement an earlier migration left, so only an acknowledgement
+written in response can confirm it (no new field, so live old runners
+keep working). Differential py/tests/test_agentctl_migrate_rust.py:
+herdr-to-tmux success with each edition's real source runner and a
+fake tmux that spawns the real wrapper (its markers never simulated) and
+no migration marker surviving, rollback acknowledging in response to
+the pause, a stale acknowledgement alone confirming nothing, the
+refusals at the same exit status and stderr, a rename alias, and the
+existing MCP `agent_migrate` tool reaching the command. Unverified
+remainder: no live Herdr or tmux, no successful TUI-conversion proof,
+whose health-check delivery needs a real composer, and the
+tmux-to-herdr and legacy tmux-source directions, which share the port
+but have no differential of their own.
+#1125 herdr-subagents-differentials still owns every subagents
+command and the parity job, so herdr-subagents stays
+paused in the editions model. Fixture registries and scripted
+tmux/Herdr only.

@@ -1649,6 +1649,34 @@ def test_legacy_headless_to_tui_failure_restores_tmux_source(
     assert restored_row.mode == lib.HEADLESS_MODE
 
 
+def test_migration_pause_is_acknowledged_only_by_the_runner_it_names(
+    fake_backend_state: Path,
+) -> None:
+    name = "pause-ack"
+    lib.ensure_agent_dirs(name)
+    source = lib.RunnerIdentity(4242, "100")
+    ack = lib.migration_pause_ack_path(name)
+    # An acknowledgement naming the source, left by an earlier migration,
+    # does not survive the next pause.
+    ack.write_text(json.dumps({"pid": 4242, "started_at": "100"}) + "\n")
+    lib.write_migration_pause(name, source)
+    assert not ack.exists()
+    assert not lib.pause_acknowledged(name, source)
+    # Neither the destination nor a reused pid acknowledges a pause that
+    # names the source.
+    for other in (lib.RunnerIdentity(4243, "200"), lib.RunnerIdentity(4242, "101")):
+        lib.acknowledge_migration_pause(name, other)
+        assert not ack.exists()
+    lib.acknowledge_migration_pause(name, source)
+    assert lib.pause_acknowledged(name, source)
+    # A malformed pause names nobody.
+    for malformed in (b"[]\n", b"\xff\n"):
+        lib.clear_migration_markers(name, "")
+        lib.migration_pause_path(name).write_bytes(malformed)
+        lib.acknowledge_migration_pause(name, source)
+        assert not ack.exists()
+
+
 def test_resume_source_intake_removes_pause_and_ack_markers(
     fake_backend_state: Path,
 ) -> None:

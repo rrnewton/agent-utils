@@ -6,8 +6,9 @@
 //! registry. The registry row is kept as ordered JSON and only its
 //! `session_id` changes; every other field is rewritten exactly as loaded,
 //! with the same defaults the existing reader applies to older rows.
-//! `migrate` and `repair` deliberately stay with the other edition until the
-//! herdr-subagents port; see the campaign editions model.
+//! Its sibling operations are native too: `repair` recreates the
+//! presentation, and `migrate` runs the headless runtime's own migration
+//! in process.
 
 use std::fs::OpenOptions;
 use std::io::Write;
