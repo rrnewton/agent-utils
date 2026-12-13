@@ -576,9 +576,12 @@ const PEER_APPROVAL_CHOICES: [&str; 4] = [
 /// at least two, each carrying its own known choice exactly (ASCII case
 /// aside), numbered contiguously, at most one cursor — a `Message from `
 /// heading stands above it (the message between is free text), and below the
-/// menu only the #2421 tail ([`crate::harness_tui::muse::live_dialog_tail`]).
-/// So a doc comment naming the heading and all four choices, or a capture
-/// quoted above an idle editor, is not the dialog, while a partial screen
+/// menu only the #2421 tail, with Muse's known terminals panel allowed
+/// between the closing rule and the status line
+/// ([`crate::harness_tui::muse::live_peer_dialog_tail`]; the command form,
+/// whose recognition sends a key, keeps the strict tail). So a doc comment
+/// naming the heading and all four choices, or a capture quoted above an
+/// idle editor, is not the dialog, while a partial screen
 /// showing two or three rows still is. The returned line names the dialog
 /// and the choices actually seen, focused or not (before a Down key focuses
 /// the menu the choices are drawn with no focus marker). A new Muse hint, or
@@ -605,7 +608,7 @@ pub(crate) fn peer_approval_prompt_line(screen: &str) -> Option<String> {
     while start > 0 && crate::harness_tui::option_row(window[start - 1], '⟩').is_some() {
         start -= 1;
     }
-    if !crate::harness_tui::muse::live_dialog_tail(&window[end + 1..]) {
+    if !crate::harness_tui::muse::live_peer_dialog_tail(&window[end + 1..]) {
         return None;
     }
     let mut offered = Vec::new();
@@ -17098,7 +17101,8 @@ mod tests {
         // #2436 agentctl-peer-detector-harness-gate: the words of the
         // dialog are not the dialog. It stands where the editor would
         // be, its choices are its own numbered rows, and below them
-        // only Muse's hints, closing rule and status line.
+        // only Muse's hints, closing rule, known terminals panel and
+        // status line.
         let peer = include_str!("../testdata/muse-busy/muse-peer-approval.txt");
         let focused = include_str!("../testdata/muse-busy/muse-peer-approval-focused.txt");
         for screen in [peer, focused] {
@@ -17246,6 +17250,111 @@ mod tests {
             &quoted
         ));
         assert!(blocked_finding(&quoted, Some("muse")).is_none(), "{quoted}");
+    }
+
+    #[test]
+    fn the_muse_peer_dialog_reads_over_the_terminals_panel() {
+        // #2436: Muse draws its terminals panel between the bottom rule
+        // and the status line while a shell or sub-agent exists, so the
+        // peer tail must not read that live layout as later transcript
+        // text. No capture holds the dialog and the panel together: the
+        // rows below are the recorded ones, spliced between the recorded
+        // dialog's closing rule and its status line, where the panel
+        // captures draw them under the editor's bottom rule.
+        let peer = include_str!("../testdata/muse-busy/muse-peer-approval.txt");
+        let focused = include_str!("../testdata/muse-busy/muse-peer-approval-focused.txt");
+        let panel = |capture: &str| {
+            let rows: Vec<&str> = capture.lines().collect();
+            let header = rows
+                .iter()
+                .position(|row| row.starts_with("main · "))
+                .unwrap();
+            rows[header..rows.len() - 1].join("\n")
+        };
+        let shell_panel = panel(include_str!("../testdata/muse-busy/muse-steered.txt"));
+        let subagent_panel = panel(include_str!(
+            "../testdata/muse-busy/muse-subagent-panel.txt"
+        ));
+        let (header, shell) = shell_panel.split_once('\n').unwrap();
+        let (_, subagent) = subagent_panel.split_once('\n').unwrap();
+        // Both recorded items at once, the shell's tree glyph moved to
+        // the one Muse draws for a row another row follows.
+        let shell_first = shell.replacen('└', "├", 1);
+        let both = format!("{header}\n{shell_first}\n{subagent}");
+        let with_rows = |screen: &str, inserted: &str| {
+            let rows: Vec<&str> = screen.lines().collect();
+            assert!(
+                rows[rows.len() - 2].chars().all(|c| c == '─'),
+                "the closing rule stands above the status line:\n{screen}"
+            );
+            format!(
+                "{}\n{inserted}\n{}\n",
+                rows[..rows.len() - 1].join("\n"),
+                rows[rows.len() - 1]
+            )
+        };
+        for screen in [peer, focused] {
+            for inserted in [&shell_panel, &subagent_panel, &both] {
+                let screen = with_rows(screen, inserted);
+                assert_eq!(
+                    peer_approval_prompt_line(&screen).as_deref(),
+                    Some(
+                        "Message from coordinator (choices: Allow once / Reject once / \
+                         Allow for this session / Block)"
+                    ),
+                    "{screen}"
+                );
+                assert!(crate::harness_tui::muse::MuseTui::peer_approval_form(
+                    &screen
+                ));
+                assert!(
+                    crate::harness_tui::permission_denial(Some("muse"), &screen).is_none(),
+                    "{screen}"
+                );
+            }
+        }
+        // Only the known panel, only in its place: tree rows no header
+        // opens, another header, a non-tree row, the panel below the
+        // status line, and later text under it are not the live bottom.
+        for (name, screen) in [
+            (
+                "tree rows with no header",
+                with_rows(peer, &format!("{shell_first}\n{subagent}")),
+            ),
+            (
+                "another header",
+                with_rows(peer, &shell_panel.replacen("main ·", "terminals ·", 1)),
+            ),
+            (
+                "a non-tree row under the header",
+                with_rows(peer, &format!("{header}\n◆ later work")),
+            ),
+            (
+                "the panel below the status line",
+                format!("{}\n{shell_panel}\n", peer.trim_end()),
+            ),
+            (
+                "text after the panel and status",
+                format!("{}◆ later work\n", with_rows(peer, &shell_panel)),
+            ),
+        ] {
+            assert!(
+                peer_approval_prompt_line(&screen).is_none(),
+                "{name}:\n{screen}"
+            );
+        }
+        // The command form keeps the strict #2421 tail: recognising it
+        // sends Escape, and no capture shows that form over a panel, so
+        // the spliced rows that only guard a peer dialog prove no key.
+        let approval = include_str!("../testdata/muse-busy/muse-approval.txt");
+        assert!(crate::harness_tui::permission_denial(Some("muse"), approval).is_some());
+        for inserted in [&shell_panel, &subagent_panel, &both] {
+            let screen = with_rows(approval, inserted);
+            assert!(
+                crate::harness_tui::permission_denial(Some("muse"), &screen).is_none(),
+                "{screen}"
+            );
+        }
     }
 
     #[test]

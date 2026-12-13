@@ -77,14 +77,29 @@ impl MuseTui {
     }
 }
 
-/// Whether `after`, the rows below a Muse dialog's menu, are the live
-/// bottom of the screen (#2421): only blank rows and Muse's own hints,
-/// then its closing rule, then only its status line (at most two rows of
-/// `a · b · c`, none an option or a rule; none at all passes). The one
-/// tail both the command approval and the peer dialog
-/// ([`crate::agent_watch::peer_approval_prompt_line`]) read, so the two
-/// cannot drift apart on what a live dialog may have under it.
+/// Whether `after`, the rows below the command approval's menu, are the
+/// live bottom of the screen (#2421): only blank rows and Muse's own
+/// hints, then its closing rule, then only its status line (at most two
+/// rows of `a · b · c`, none an option or a rule; none at all passes).
+/// Strict, because recognising the form sends Escape and no capture
+/// shows it over a terminals panel.
 pub(crate) fn live_dialog_tail(after: &[&str]) -> bool {
+    dialog_tail(after, false)
+}
+
+/// [`live_dialog_tail`] for the peer dialog
+/// ([`crate::agent_watch::peer_approval_prompt_line`], #2436), which may
+/// also carry Muse's terminals panel between the closing rule and the
+/// status line: its `main · ` header, then at least one `├`/`└`/`│` tree
+/// row, the shape [`crate::harness::muse::background_items`] reads. The
+/// rows' states are not read, because a finished, collapsed or
+/// unrecognised row is still the panel, and recognising the peer dialog
+/// only reports and guards it; it sends no key of its own.
+pub(crate) fn live_peer_dialog_tail(after: &[&str]) -> bool {
+    dialog_tail(after, true)
+}
+
+fn dialog_tail(after: &[&str], terminals_panel: bool) -> bool {
     let hint = |row: &str| {
         let lower = row.to_lowercase();
         row.trim().is_empty()
@@ -102,10 +117,27 @@ pub(crate) fn live_dialog_tail(after: &[&str]) -> bool {
     if !after[..closing].iter().all(|row| hint(row)) {
         return false;
     }
-    let status: Vec<&&str> = after[closing + 1..]
+    let below: Vec<&&str> = after[closing + 1..]
         .iter()
         .filter(|row| !row.trim().is_empty())
         .collect();
+    let status = &below[..];
+    // A known panel opening the rows below the rule is set aside whole;
+    // anything else is read as the status line, as before.
+    let status = if terminals_panel {
+        let panel_rows = status.get(1..).map_or(0, |rows| {
+            rows.iter()
+                .take_while(|row| row.trim_start().starts_with(['├', '└', '│']))
+                .count()
+        });
+        if panel_rows > 0 && status[0].trim_start().starts_with("main · ") {
+            &status[1 + panel_rows..]
+        } else {
+            status
+        }
+    } else {
+        status
+    };
     status.len() <= 2
         && !status.iter().any(|row| {
             is_rule(row) || !row.contains(" · ") || super::option_row(row, '⟩').is_some()

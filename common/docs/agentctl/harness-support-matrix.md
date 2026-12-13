@@ -603,11 +603,15 @@ and, for a hook confirmation, the owner alarm.
   transcript are never a prompt. The peer-approval dialog (#974) stays
   reported only, and only for a Muse, unknown or unnamed pane (#2436),
   with no editor drawn and the same live-bottom shape: its own numbered
-  choice rows under the heading, then only Muse's hints, closing rule
-  and status line, so another harness quoting it, or a capture above an
-  idle editor, is never a prompt. No key is known that refuses it
-  without a race (its Esc meaning is unverified, and Enter on a dialog
-  that replaced it in the instant before the key could allow a peer).
+  choice rows under the heading, then only Muse's hints and closing
+  rule, its known terminals panel (`main · ` header and tree rows) when
+  one shows, and its status line, so another harness quoting it, or a
+  capture above an idle editor, is never a prompt. The panel is allowed
+  for the peer dialog only: no capture shows the command form over one,
+  and recognising that form sends a key. No key is known that refuses
+  the peer dialog without a race (its Esc meaning is unverified, and
+  Enter on a dialog that replaced it in the instant before the key could
+  allow a peer).
   The plugin-hooks trust dialog keeps its own policy (Trust dialogs
   row).
 - **Unknown TUI**: none — no recogniser, so nothing is answered.
