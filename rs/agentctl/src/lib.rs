@@ -82,8 +82,6 @@ pub(crate) mod unit_cleanup;
 pub mod units;
 pub mod unknown_harness;
 pub mod work_state;
-pub(crate) mod worker_repair;
-pub(crate) mod worker_reset;
 
 /// Reference for the canonical command and its supported adapters.
 pub const USER_GUIDE: &str = include_str!("embedded_userguide.md");

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,9 @@ use super::ownership::{
 };
 use super::procstat::ProcessStat;
 use super::registry::{
-    agent_dir_at, failed_dir_at, inbox_dir_at, inflight_dir_at, owned_by_record, processed_dir_at,
-    read_active_harness_at, state_dir, terminate_active_harness_at, with_registry_lock_at,
-    write_durable_json, AgentRecord, Message,
+    agent_dir_at, failed_dir_at, inbox_dir_at, inflight_dir_at, load_backend_config_at,
+    owned_by_record, processed_dir_at, read_active_harness_at, state_dir,
+    terminate_active_harness_at, with_registry_lock_at, write_durable_json, AgentRecord, Message,
 };
 
 /// How long migration waits for a runner identity step (`$SUBAGENTS_MIGRATION_READY_TIMEOUT`).
@@ -800,23 +801,30 @@ fn tmux_target_exists(target: &str) -> bool {
     }
 }
 
-/// Whether the recorded presentation exists.
-pub fn window_exists(record: &AgentRecord) -> bool {
+/// Whether the recorded presentation exists (#3044).
+///
+/// A TUI answers from its pane probe and tmux from its window list,
+/// as before. Any other backend with a recorded target gets a
+/// bounded Herdr tab proof: only canonical not-found text is absent,
+/// while an empty or invalid read, an API error and a timeout stay
+/// errors. An empty non-tmux target is absent without a call.
+pub fn window_exists(
+    proc_root: &Path,
+    record: &AgentRecord,
+) -> Result<bool, ForeignOwnershipError> {
     if record.mode == "tui" {
-        return record
+        return Ok(record
             .presentation_pane
             .as_ref()
-            .is_some_and(|pane| herdr_tui_probe_at(Path::new("/proc"), pane).pane_alive);
+            .is_some_and(|pane| herdr_tui_probe_at(proc_root, pane).pane_alive));
     }
     if record.backend == "tmux" {
-        return tmux_target_exists(&record.tmux_target);
+        return Ok(tmux_target_exists(&record.tmux_target));
     }
     if record.tmux_target.is_empty() {
-        return false;
+        return Ok(false);
     }
-    // Herdr presentation probing arrives with its presentation slice;
-    // a recorded target with no probe is not positive evidence.
-    false
+    herdr_tab_exists(&record.tmux_target)
 }
 
 /// True if the agent was created so recently its runner may not have recorded
@@ -876,7 +884,10 @@ pub fn require_live_agent_at(
     if runner_identity_alive_at(proc_root, &record)? {
         return Ok(record);
     }
-    if record.runner_pid.is_none() && within_startup_grace(&record) && window_exists(&record) {
+    if record.runner_pid.is_none()
+        && within_startup_grace(&record)
+        && window_exists(proc_root, &record)?
+    {
         return Ok(record);
     }
     if record.runner_pid.is_none() {
@@ -1969,7 +1980,17 @@ pub fn gc_at(base: &Path, proc_root: &Path) -> Result<Vec<String>, ForeignOwners
                     }
                     continue;
                 }
-                if herdr_tab_exists(&rec.tmux_target) {
+                let tab = match herdr_tab_exists(&rec.tmux_target) {
+                    Ok(tab) => tab,
+                    Err(error) => {
+                        notes.push(format!(
+                            "{name} Herdr tab probe failed; preserving state: {}",
+                            error.message
+                        ));
+                        continue;
+                    }
+                };
+                if tab {
                     notes.push(format!(
                         "{name} degraded: Herdr tab {} remains but its TUI pane is gone; preserving state for inspection",
                         rec.tmux_target
@@ -1985,7 +2006,16 @@ pub fn gc_at(base: &Path, proc_root: &Path) -> Result<Vec<String>, ForeignOwners
                 notes.push(format!("reaped {name} (Herdr TUI pane is gone){tail}"));
                 continue;
             }
-            let win = window_exists(&rec);
+            let win = match window_exists(proc_root, &rec) {
+                Ok(win) => win,
+                Err(error) => {
+                    notes.push(format!(
+                        "{name} Herdr tab probe failed; preserving state: {}",
+                        error.message
+                    ));
+                    continue;
+                }
+            };
             let runner_alive = runner_identity_alive_at(proc_root, &rec)?;
             if runner_alive {
                 if !win {
@@ -2037,11 +2067,14 @@ pub fn gc_at(base: &Path, proc_root: &Path) -> Result<Vec<String>, ForeignOwners
     Ok(notes)
 }
 
-fn herdr_tab_exists(tab_id: &str) -> bool {
+/// A bounded Herdr tab proof: only canonical not-found text is
+/// absent (#3044). An empty or invalid read, an API error and a
+/// timeout are errors, never existence or absence.
+fn herdr_tab_exists(tab_id: &str) -> Result<bool, ForeignOwnershipError> {
     match herdr_call(&["tab", "get", tab_id], None) {
-        Ok(_) => true,
-        Err(error) if herdr_not_found(&error) => false,
-        Err(error) => !herdr_not_found(&error),
+        Ok(_) => Ok(true),
+        Err(error) if herdr_not_found(&error) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -2162,7 +2195,7 @@ fn agent_status_at(
         });
     }
     let runner_alive = runner_identity_alive_at(proc_root, record)?;
-    let win = window_exists(record);
+    let win = window_exists(proc_root, record)?;
     Ok(AgentStatus {
         name: record.name.clone(),
         harness: record.harness.clone(),
@@ -2337,9 +2370,9 @@ pub fn bring_down_agent_at(
         }
     } else if let Some(record) = &record {
         killed_window = if record.mode == "tui" {
-            herdr_tab_exists(&record.tmux_target)
+            herdr_tab_exists(&record.tmux_target)?
         } else {
-            window_exists(record)
+            window_exists(proc_root, record)?
         };
         if killed_window {
             if record.mode == "tui" {
@@ -2935,7 +2968,7 @@ fn tmux_run(args: &[&str], check: bool) -> Result<std::process::Output, ForeignO
             Ok(output)
         }
         Err(_error) if !check => Ok(std::process::Output {
-            status: std::process::ExitStatus::default(),
+            status: std::process::ExitStatus::from_raw(127 << 8),
             stdout: Vec::new(),
             stderr: b"tmux: not found".to_vec(),
         }),
@@ -3036,10 +3069,7 @@ fn herdr_action(args: &[&str]) -> Result<(), ForeignOwnershipError> {
 }
 
 fn herdr_orphan_window_exists(base: &Path, name: &str) -> Result<bool, ForeignOwnershipError> {
-    let Some(workspace_id) = backend_config_value(base, "herdr_workspace_id")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(workspace_id) = configured_herdr_workspace(base)? else {
         return Ok(false);
     };
     match herdr_call(&["tab", "list", "--workspace", &workspace_id], None) {
@@ -3064,35 +3094,36 @@ fn herdr_workspace_label() -> String {
     std::env::var("SUBAGENTS_HERDR_WORKSPACE").unwrap_or_else(|_| "subagents".to_string())
 }
 
-fn backend_config_value(base: &Path, key: &str) -> Option<Value> {
-    let bytes = std::fs::read(super::registry::backend_config_path(base)).ok()?;
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()?
-        .get(key)
-        .cloned()
+/// The configured Herdr workspace, from the canonical backend
+/// config loader (#3044): a corrupt or non-object `backend.json`
+/// refuses rather than reading as empty, and a non-string or empty
+/// id reads as none.
+fn configured_herdr_workspace(base: &Path) -> Result<Option<String>, ForeignOwnershipError> {
+    Ok(load_backend_config_at(base)?
+        .get("herdr_workspace_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned))
 }
 
-fn remember_herdr_workspace(base: &Path, workspace_id: &str) {
-    let path = super::registry::backend_config_path(base);
-    let mut config = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
+/// Remember a Herdr workspace beside the other backend keys. The
+/// reload refuses a damaged config unchanged, and a write error is
+/// reported, never swallowed.
+fn remember_herdr_workspace(base: &Path, workspace_id: &str) -> Result<(), ForeignOwnershipError> {
+    let mut config = load_backend_config_at(base)?;
     config.insert(
         "herdr_workspace_id".into(),
         Value::String(workspace_id.to_string()),
     );
-    let _ = std::fs::create_dir_all(base);
-    let _ = write_durable_json(&path, &Value::Object(config));
+    std::fs::create_dir_all(base).map_err(|error| io_error("create", base, &error))?;
+    let path = super::registry::backend_config_path(base);
+    write_durable_json(&path, &Value::Object(config))
+        .map_err(|error| io_error("write backend config", &path, &error))
 }
 
 fn herdr_workspace_id(base: &Path, cwd: &str) -> Result<String, ForeignOwnershipError> {
     let label = herdr_workspace_label();
-    if let Some(configured) = backend_config_value(base, "herdr_workspace_id")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(configured) = configured_herdr_workspace(base)? {
         match herdr_call(&["workspace", "get", &configured], None) {
             Ok(found)
                 if found
@@ -3119,7 +3150,7 @@ fn herdr_workspace_id(base: &Path, cwd: &str) -> Result<String, ForeignOwnership
     for workspace in workspaces {
         if workspace.get("label").and_then(Value::as_str) == Some(label.as_str()) {
             if let Some(id) = workspace.get("workspace_id").and_then(Value::as_str) {
-                remember_herdr_workspace(base, id);
+                remember_herdr_workspace(base, id)?;
                 return Ok(id.to_string());
             }
         }
@@ -3145,7 +3176,7 @@ fn herdr_workspace_id(base: &Path, cwd: &str) -> Result<String, ForeignOwnership
             message: "Herdr did not return its new workspace id".to_string(),
         })?
         .to_string();
-    remember_herdr_workspace(base, &id);
+    remember_herdr_workspace(base, &id)?;
     Ok(id)
 }
 
@@ -3668,31 +3699,43 @@ pub fn break_runner_pane_to_window_at(
     Ok(Some(pane_id))
 }
 
-/// A recreated presentation: where the live pane now lives.
+/// A recreated presentation: how it was restored and where it lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecreateWindowResult {
     /// Agent name.
     pub name: String,
-    /// Worker mode.
+    /// Repair mode: `already_present`, `break_pane` or `transcript_view`.
     pub mode: String,
     /// Presentation backend.
     pub backend: String,
     /// Recorded presentation target (display id).
     pub tmux_target: String,
-    /// Live pane id, when one could be located.
+    /// The broken-out tmux pane; only `break_pane` answers one.
     pub pane_id: Option<String>,
-    /// Whether that pane is in its own window.
+    /// The final presentation proof.
     pub window_alive: bool,
 }
 
-/// Recreate a headless worker's lost presentation as a live tail of its transcript.
+/// Restore a worker presentation while retaining the conversation
+/// and queued prompts (#3044), in the other edition's order.
+///
+/// A TUI and a dead or reused runner refuse before any backend
+/// call, a proved presentation answers `already_present` with no
+/// pane, launch, save or event, and a displaced tmux runner pane
+/// is broken into its own window before a transcript view is
+/// launched. Only transcript launch errors, an invalid recorded
+/// tmux target included, wrap as `presentation_recreate_failed`;
+/// break-pane errors stay outside that wrap. A transcript view
+/// changes only the current row's target under the registry lock,
+/// the locked `presentation_restored` event follows, and the final
+/// window is probed again.
 pub fn recreate_window_at(
     base: &Path,
     proc_root: &Path,
     name: &str,
 ) -> Result<RecreateWindowResult, ForeignOwnershipError> {
     let valid_name = super::registry::require_valid_name(name)?.to_string();
-    let Some(record) = super::registry::read_registry_at(base)?
+    let Some(mut record) = super::registry::read_registry_at(base)?
         .get(&valid_name)
         .cloned()
     else {
@@ -3702,99 +3745,92 @@ pub fn recreate_window_at(
         });
     };
     if record.mode == "tui" {
-        let pane_id = record.presentation_pane.clone();
-        let alive = pane_id
-            .as_ref()
-            .is_some_and(|pane| herdr_tui_probe_at(proc_root, pane).pane_alive);
-        return Ok(RecreateWindowResult {
-            name: record.name.clone(),
-            mode: record.mode.clone(),
-            backend: record.backend.clone(),
-            tmux_target: record.tmux_target.clone(),
-            pane_id,
-            window_alive: alive,
+        return Err(ForeignOwnershipError {
+            code: "tui_recreate_unsupported",
+            message: "recreating an interactive TUI would lose its visible conversation; inspect or restore its Herdr tab manually".to_string(),
         });
     }
-    if !window_exists(&record) {
-        let broken = if record.backend == "tmux" {
-            break_runner_pane_to_window_at(proc_root, &record)?
-        } else {
-            None
-        };
-        if broken.is_none() {
-            let (session, _window_name) = record
-                .tmux_target
-                .split_once(':')
-                .map(|(s, n)| (s.to_string(), n.to_string()))
-                .unwrap_or_else(|| (tmux_session(), valid_name.clone()));
-            let session = session.to_string();
-            let tail_cmd = format!(
-                "tail -n 200 -F {}",
-                shlex_quote(&transcript_path_at(base, &valid_name)?.display().to_string())
-            );
-            let target = if record.backend == "tmux" {
-                launch_tmux_window(&valid_name, &record.cwd, &tail_cmd, Some(&session))?
-            } else {
-                launch_herdr_window(base, &valid_name, &record.cwd, &tail_cmd)?
-            };
-            with_registry_lock_at(base, |agents| {
-                let Some(current) = agents.get_mut(&valid_name) else {
-                    return Err(ForeignOwnershipError {
-                        code: "unknown_agent",
-                        message: format!("unknown agent '{valid_name}'"),
-                    });
-                };
-                current.tmux_target = target.clone();
-                Ok(())
-            })?;
-        }
+    let runner_pid = record
+        .runner_pid
+        .map(|pid| pid.to_string())
+        .unwrap_or_else(|| "None".to_string());
+    if !runner_identity_alive_at(proc_root, &record)? {
+        return Err(ForeignOwnershipError {
+            code: "dead_runner",
+            message: format!(
+                "agent '{valid_name}' runner pid {runner_pid} is not alive or was reused"
+            ),
+        });
     }
-    let record = super::registry::read_registry_at(base)?
-        .get(&valid_name)
-        .cloned()
-        .ok_or_else(|| ForeignOwnershipError {
-            code: "unknown_agent",
-            message: format!("unknown agent '{valid_name}'"),
-        })?;
+    if window_exists(proc_root, &record)? {
+        return Ok(RecreateWindowResult {
+            name: valid_name,
+            mode: "already_present".to_string(),
+            backend: record.backend,
+            tmux_target: record.tmux_target,
+            pane_id: None,
+            window_alive: true,
+        });
+    }
     let pane_id = if record.backend == "tmux" {
-        find_runner_pane_at(proc_root, &record)
+        break_runner_pane_to_window_at(proc_root, &record)?
     } else {
-        let tab = herdr_call(&["tab", "get", &record.tmux_target], None)
-            .ok()
-            .and_then(|payload| payload.get("tab").cloned());
-        let workspace_fallback = tab
-            .as_ref()
-            .and_then(|tab| tab.get("workspace_id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let workspace_id = backend_config_value(base, "herdr_workspace_id")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .filter(|value| !value.is_empty())
-            .unwrap_or(workspace_fallback);
-        herdr_call(&["pane", "list", "--workspace", &workspace_id], None)
-            .ok()
-            .and_then(|listed| {
-                listed
-                    .get("panes")?
-                    .as_array()?
-                    .iter()
-                    .find(|pane| {
-                        pane.get("tab_id").and_then(Value::as_str) == Some(&record.tmux_target)
-                    })
-                    .and_then(|pane| pane.get("pane_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
+        None
     };
-    let alive = window_exists(&record);
+    let mode = if pane_id.is_some() {
+        "break_pane"
+    } else {
+        "transcript_view"
+    };
+    if pane_id.is_none() {
+        let transcript = shlex_quote(&transcript_path_at(base, &valid_name)?.display().to_string());
+        let cmd = format!(
+            "echo '[subagents] presentation view for live runner pid {runner_pid}'; echo '[subagents] input still goes through inbox/MCP, not this pane'; touch {transcript}; tail -n +1 -F {transcript}"
+        );
+        let target = (|| -> Result<String, ForeignOwnershipError> {
+            if record.backend == "tmux" {
+                exact_tmux_target(&record.tmux_target)?;
+                let session = record.tmux_target.split(':').next().unwrap_or_default();
+                launch_tmux_window(&valid_name, &record.cwd, &cmd, Some(session))
+            } else {
+                launch_window_at(base, &record.backend, &valid_name, &record.cwd, &cmd)
+            }
+        })()
+        .map_err(|error| ForeignOwnershipError {
+            code: "presentation_recreate_failed",
+            message: format!(
+                "failed to create transcript-view window for '{valid_name}': {}",
+                error.message
+            ),
+        })?;
+        record = with_registry_lock_at(base, |agents| {
+            let Some(current) = agents.get_mut(&valid_name) else {
+                return Err(ForeignOwnershipError {
+                    code: "unknown_agent",
+                    message: format!("unknown agent '{valid_name}'"),
+                });
+            };
+            current.tmux_target = target;
+            Ok(current.clone())
+        })?;
+    }
+    let preview = last_message_preview_at(base, &valid_name, 240)?;
+    write_event_at(
+        base,
+        "presentation_restored",
+        &valid_name,
+        None,
+        None,
+        Some(&preview),
+    )?;
+    let window_alive = window_exists(proc_root, &record)?;
     Ok(RecreateWindowResult {
-        name: record.name.clone(),
-        mode: record.mode.clone(),
+        name: valid_name,
+        mode: mode.to_string(),
         backend: record.backend.clone(),
         tmux_target: record.tmux_target.clone(),
         pane_id,
-        window_alive: alive,
+        window_alive,
     })
 }
 
@@ -4212,7 +4248,7 @@ fn restore_headless_runner_at(
     name: &str,
     old: &AgentRecord,
 ) -> Result<ProcessIdentity, ForeignOwnershipError> {
-    if window_exists(old) {
+    if window_exists(proc_root, old)? {
         kill_window(old);
     }
     let wrapper = runner_wrapper_at(base, name, None)?;
@@ -4279,7 +4315,7 @@ fn restore_legacy_tmux_runner_at(
             ),
         });
     }
-    if window_exists(old) {
+    if window_exists(proc_root, old)? {
         kill_window(old);
     }
     let wrapper = runner_wrapper_at(base, name, None)?;

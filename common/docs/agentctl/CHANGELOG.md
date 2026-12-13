@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.1] - 2026-12-13
+
+### Fixed
+
+- Repair is the canonical runtime, and a Herdr tab is proved (#3044
+  worker-repair-registry-parity, the residual named by #3038
+  worker-reset-registry-parity). A recorded headless Herdr target
+  gets one bounded tab proof, where only canonical not-found text is
+  absent and an empty or invalid read, an API error or a timeout
+  stays an error, so status no longer calls a live tab degraded, a
+  startup-grace worker with a real tab is live, and GC, down and
+  migration restore close the tab that is there; GC names a probe
+  error, preserves that worker and continues, and forced down still
+  probes no tab. Repair refuses a TUI and a dead or reused runner
+  before any backend call, answers a proved presentation
+  `already_present` with no pane, launch, save or event, breaks a
+  displaced tmux pane out or launches the exact transcript view,
+  wraps only transcript launch errors, an invalid tmux target
+  included, changes only the current row's target under the registry
+  lock, writes the locked restored event and probes the final
+  window again, so a turn no longer mints another tab each time.
+  Top-level repair runs that runtime in process under the record's
+  name, so a stripped TUI, the historical permission policy,
+  duplicate and invalid rows and the sidecar boot identity are the
+  canonical reader's, a corrupt or non-object `backend.json` refuses
+  unchanged, missing tmux is a failed call, and the second row
+  reader is gone. No schema, flag, lock or harness support moves.
+
 ## [0.4.0] - 2026-12-13
 
 ### Changed

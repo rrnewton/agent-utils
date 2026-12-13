@@ -20634,16 +20634,48 @@ its drain would also type, so it was not queued",
         }
         if record.paused {
             return Err(fail(format!(
-                "agent {agent_name:?} is paused for human input; resume it before automated submission"
+                "agent '{}' is paused for human input; resume it before automated submission",
+                record.name
             )));
         }
         let home = record
             .runtime_home
             .clone()
             .ok_or_else(|| fail("turn-runner session has no runtime directory"))?;
-        let response =
-            crate::worker_repair::recreate_window(std::path::Path::new(&home), agent_name)
-                .map_err(fail)?;
+        let home = std::path::Path::new(&home);
+        // The record's name, never the caller's: load resolves a rename
+        // alias, and the runtime row carries the current name. The
+        // runtime's own repair runs in process (#3044), as reset and
+        // migrate already do, so its canonical registry reader decides
+        // the answer and a runtime refusal answers its message alone.
+        let result = crate::foreign::lifecycle::recreate_window_at(
+            home,
+            std::path::Path::new("/proc"),
+            &record.name,
+        )
+        .map_err(|error| fail(error.message))?;
+        let row = crate::foreign::registry::read_registry_at(home)
+            .map_err(|error| fail(error.message))?
+            .get(&record.name)
+            .map(|row| {
+                let mut document = row.to_dict();
+                // The boot identity is sidecar-only in the row, but the
+                // other edition's response record carries it; answer it
+                // here and nowhere in registry.json.
+                document["runner_boot_id"] = json!(row.runner_boot_id);
+                document
+            });
+        let response = json!({
+            "result": {
+                "name": result.name,
+                "mode": result.mode,
+                "backend": result.backend,
+                "tmux_target": result.tmux_target,
+                "pane_id": result.pane_id,
+                "window_alive": result.window_alive,
+            },
+            "record": row,
+        });
         self.sync_turn_runner_record(&mut record, &response)?;
         Ok(response)
     }

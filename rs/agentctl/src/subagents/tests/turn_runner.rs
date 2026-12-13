@@ -196,6 +196,77 @@ fn a_turn_runner_reset_answers_the_canonical_row_and_its_boot_identity() {
 }
 
 #[test]
+fn a_turn_runner_repair_refuses_a_stripped_tui_without_syncing_it() {
+    // #3044 worker-repair-registry-parity: the top-level repair is
+    // the runtime's own, not a second row reader. A row an old writer
+    // stripped of backend, mode, pane and permission policy is the
+    // TUI its sidecar proves, so repair refuses with the runtime
+    // message alone and never syncs the top record to a headless row
+    // with no pane. A paused record takes the other edition's single
+    // quotes first.
+    let worker = Worker::new();
+    let mut row = Worker::row(Some(RUNNER), Some("555"));
+    row["tmux_target"] = json!("wT:t9");
+    for field in [
+        "backend",
+        "mode",
+        "presentation_pane",
+        "codex_bypass_permissions",
+        "harness_args",
+    ] {
+        row.as_object_mut().unwrap().remove(field);
+    }
+    worker.write_registry(json!([row]));
+    fs::write(
+        worker.state().join("presentation.json"),
+        serde_json::to_string(&json!({
+            "name": "worker", "created_at": "2026-10-01T00:00:00+00:00",
+            "backend": "herdr", "tmux_target": "wT:t9", "mode": "tui",
+            "presentation_pane": "wA:p1",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let manager = worker.fixture.manager();
+    let mut record = manager.read_record("worker").unwrap();
+    record.mode = "interactive".to_owned();
+    record.backend = "herdr".to_owned();
+    record.pane_id = Some("wA:p1".to_owned());
+    record.paused = true;
+    manager.save(&record).unwrap();
+    let error = manager.repair("worker").unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "agent 'worker' is paused for human input; resume it before automated submission"
+        ),
+        "{error}"
+    );
+    record.paused = false;
+    manager.save(&record).unwrap();
+    let before = worker.record();
+    let error = manager.repair("worker").unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "recreating an interactive TUI would lose its visible conversation; \
+             inspect or restore its Herdr tab manually"
+        ),
+        "{error}"
+    );
+    assert_eq!(worker.record(), before, "no sync to headless");
+    let saved = manager.read_record("worker").unwrap();
+    assert_eq!(saved.mode, "interactive");
+    assert_eq!(saved.backend, "herdr");
+    assert_eq!(saved.pane_id.as_deref(), Some("wA:p1"));
+    let rows: Value =
+        serde_json::from_slice(&fs::read(worker.home.join("registry.json")).unwrap()).unwrap();
+    assert_eq!(rows[0]["backend"], "herdr");
+    assert_eq!(rows[0]["mode"], "tui");
+    assert_eq!(rows[0]["presentation_pane"], "wA:p1");
+    assert_eq!(rows[0]["codex_bypass_permissions"], true);
+    assert!(!worker.home.join("state/events.jsonl").exists());
+}
+
+#[test]
 fn a_turn_runner_sync_to_a_new_session_clears_the_old_selectors_only() {
     // #1603 agentctl-orphaned-harness: repair and reset share this
     // sync. A worker row naming a new session clears the old goal

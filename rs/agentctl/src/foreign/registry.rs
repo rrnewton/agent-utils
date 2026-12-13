@@ -1350,7 +1350,7 @@ fn load_json_object(
     })
 }
 
-fn load_backend_config_at(
+pub(crate) fn load_backend_config_at(
     base: &Path,
 ) -> Result<serde_json::Map<String, Value>, ForeignOwnershipError> {
     load_json_object(
