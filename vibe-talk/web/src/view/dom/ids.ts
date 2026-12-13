@@ -318,6 +318,8 @@ export interface ElementById {
   "forget-dismissed-sends": HTMLButtonElement;
   "forget-token": HTMLButtonElement;
   "frame-body": HTMLElement;
+  "glossary-candidate": HTMLInputElement;
+  "glossary-candidate-row": HTMLParagraphElement;
   "glossary-hidden-group": HTMLElement;
   "glossary-hidden-list": HTMLUListElement;
   "glossary-hidden-state": HTMLParagraphElement;
@@ -330,8 +332,11 @@ export interface ElementById {
   "glossary-panel-state": HTMLParagraphElement;
   "glossary-panel-title": HTMLSpanElement;
   "glossary-popover": HTMLDivElement;
+  "glossary-popover-ask": HTMLButtonElement;
   "glossary-popover-body": HTMLParagraphElement;
   "glossary-popover-close": HTMLButtonElement;
+  "glossary-popover-define": HTMLButtonElement;
+  "glossary-popover-delete": HTMLButtonElement;
   "glossary-popover-hide": HTMLButtonElement;
   "glossary-popover-link": HTMLAnchorElement;
   "glossary-popover-open": HTMLButtonElement;

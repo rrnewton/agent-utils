@@ -1032,3 +1032,82 @@ async fn the_glossary_popup_reads_every_term_with_its_origin() {
     seen.dedup();
     assert_eq!(seen.len(), all, "a term is served twice: {body}");
 }
+
+#[tokio::test]
+async fn candidate_usage_guard_extract_and_delete() {
+    let usage = "the frobnicator exploded again during the nightly deploy run yesterday";
+    let reply = message(
+        9,
+        "frobnicator is a tool that rewrites deployment manifests",
+    );
+    let backend = backend_with(vec![message(1, usage), reply]);
+    let (state, summarizer, _dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    let app = vibe_talk::http::router(state);
+    let base = format!("/api/v1/channels/{WRITE_CHANNEL}/glossary");
+    let (_, body) = post(
+        &app,
+        &format!("{base}/candidate"),
+        Some(WRITE_TOKEN),
+        &json!({"selected":"the robnicator","context":usage}),
+    )
+    .await;
+    assert_eq!(body["term"], json!("frobnicator"), "{body}");
+    summarizer.answer_with("{\"term\":\"frobnicator\",\"why\":\"jargon\"}");
+    let (_, body) = post(
+        &app,
+        &format!("{base}/candidate"),
+        Some(WRITE_TOKEN),
+        &json!({"selected":usage,"context":usage}),
+    )
+    .await;
+    assert_eq!(body["term"], json!("frobnicator"), "{body}");
+    // Model echoes usage: refused, nothing saved.
+    summarizer.answer_with(&format!("{{\"term\":\"frobnicator\",\"definition\":{:?},\"source_kind\":\"message\",\"source_id\":\"x\"}}", usage));
+    let (_, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected":"frobnicator","context":usage}),
+    )
+    .await;
+    assert_ne!(body["state"], json!("found"), "{body}");
+    // Agent reply extraction saves; no-definition stays unresolved; delete tombstones.
+    summarizer.answer_with(
+        "{\"defined\":true,\"definition\":\"a tool that rewrites deployment manifests\"}",
+    );
+    let (_, body) = post(
+        &app,
+        &format!("{base}/extract"),
+        Some(WRITE_TOKEN),
+        &json!({"selected":"frobnicator","term":"frobnicator","asked_ms":base_ms()+2000}),
+    )
+    .await;
+    assert_eq!(body["state"], json!("found"), "{body}");
+    summarizer.answer_with("{\"defined\":false,\"definition\":null}");
+    let (_, body) = post(
+        &app,
+        &format!("{base}/extract"),
+        Some(WRITE_TOKEN),
+        &json!({"selected":"frobnicator","term":"frobnicator","asked_ms":base_ms()+2000}),
+    )
+    .await;
+    assert_eq!(body["state"], json!("unresolved"), "{body}");
+    let (_, body) = post(
+        &app,
+        &format!("{base}/delete"),
+        Some(WRITE_TOKEN),
+        &json!({"selected":"frobnicator","term":"frobnicator"}),
+    )
+    .await;
+    assert_eq!(body["deleted"], json!(true));
+    let (_, body) = get(&app, "/api/v1/glossary/terms", READ_TOKEN).await;
+    assert!(
+        !body["terms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["term"] == json!("frobnicator")),
+        "{body}"
+    );
+}

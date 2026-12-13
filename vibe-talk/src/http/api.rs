@@ -4241,6 +4241,206 @@ async fn glossary_retrieval(
     }
 }
 
+/// `#3211` candidate/extract/delete bodies.
+#[derive(Debug, Deserialize)]
+pub struct GlossaryCandidateRequest {
+    /// selected.
+    pub selected: String,
+    /// context.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// term.
+    #[serde(default)]
+    pub term: Option<String>,
+    /// question_id.
+    #[serde(default)]
+    pub question_id: Option<String>,
+    /// asked_ms.
+    #[serde(default)]
+    pub asked_ms: Option<i64>,
+}
+
+/// `POST .../glossary/candidate`: trim locally; a long span is narrowed by the model.
+pub async fn glossary_candidate_term(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(channel_id): Path<String>,
+    Json(request): Json<GlossaryCandidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = ops::allowed_channel(&state, &channel_id).await?;
+    let context = request.context.unwrap_or_default();
+    let local = crate::glossary_dynamic::candidate_term(&request.selected, &context);
+    if request.selected.split_whitespace().count() <= 8 {
+        return Ok(Json(
+            serde_json::json!({"term": local, "why": "trimmed selection"}),
+        ));
+    }
+    let (Some(summarizer), Some(_model)) = (
+        state.catchup_summarizer.clone(),
+        state.catchup_model.clone(),
+    ) else {
+        return Ok(Json(
+            serde_json::json!({"term": local, "why": "no model; edit the candidate"}),
+        ));
+    };
+    let prompt = format!("Narrow this selection to the one unknown jargon term (multiword allowed, at most 8 words). Answer ONLY JSON {{\"term\":\"...\",\"why\":\"...\"}}. Selection: {}\nContext: {}", request.selected.chars().take(500).collect::<String>(), context.chars().take(1000).collect::<String>());
+    let raw = summarizer
+        .complete_prompt("You narrow glossary terms.", &prompt)
+        .await
+        .unwrap_or_default();
+    let parsed: Option<serde_json::Value> = raw
+        .find('{')
+        .and_then(|a| raw.rfind('}').map(|b| (a, b)))
+        .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
+    let term = parsed
+        .as_ref()
+        .and_then(|v| v["term"].as_str())
+        .map(|t| crate::glossary_dynamic::candidate_term(t, &context))
+        .filter(|t| !t.is_empty() && t.split_whitespace().count() <= 8)
+        .unwrap_or(local);
+    Ok(Json(
+        serde_json::json!({"term": term, "why": parsed.as_ref().and_then(|v| v["why"].as_str()).unwrap_or("narrowed")}),
+    ))
+}
+
+/// `POST .../glossary/delete`: tombstone a dynamic entry (redo).
+pub async fn glossary_delete(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(channel_id): Path<String>,
+    Json(request): Json<GlossaryCandidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = ops::allowed_channel(&state, &channel_id).await?;
+    let term = request.term.unwrap_or(request.selected);
+    if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
+        let row = crate::glossary_dynamic::DynamicEntry {
+            v: 1,
+            norm: crate::glossary_dynamic::normalize(&term),
+            term: term.clone(),
+            definition: String::new(),
+            source: None,
+            model: String::new(),
+            created: jiff::Timestamp::now().to_string(),
+            deleted: true,
+            case_sensitive: false,
+        };
+        let _ = crate::glossary_dynamic::append_row(
+            &crate::glossary_dynamic::glossary_path(&dir),
+            &row,
+            crate::glossary_dynamic::DEFAULT_MAX_BYTES,
+        );
+    }
+    Ok(Json(serde_json::json!({"deleted": true, "term": term})))
+}
+
+/// `POST .../glossary/extract`: find a reply after the question and extract.
+pub async fn glossary_extract(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(channel_id): Path<String>,
+    Json(request): Json<GlossaryCandidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let channel = ops::allowed_channel(&state, &channel_id).await?;
+    let term = request
+        .term
+        .clone()
+        .unwrap_or_else(|| request.selected.clone());
+    let answer = crate::server_search::search(
+        &state,
+        Scope::Write,
+        vec![channel],
+        &crate::server_search::Ask {
+            q: term.clone(),
+            tz: None,
+            below_ms: None,
+            limit: Some(50),
+        },
+    )
+    .await;
+    let hits = answer.map(|a| a.hits).unwrap_or_default();
+    let mut candidates: Vec<_> = hits
+        .into_iter()
+        .filter(|m| {
+            Some(m.id.as_str()) != request.question_id.as_deref()
+                && m.created_ms().unwrap_or(0) > request.asked_ms.unwrap_or(0)
+        })
+        .collect();
+    candidates.sort_by_key(|m| {
+        (
+            m.reply_to.as_ref().map(|id| id.as_str()) == request.question_id.as_deref(),
+            m.created_ms().unwrap_or(0),
+        )
+    });
+    let reply = candidates.pop();
+    let Some(reply) = reply else {
+        return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
+    };
+    let (Some(summarizer), Some(model)) = (
+        state.catchup_summarizer.clone(),
+        state.catchup_model.clone(),
+    ) else {
+        return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
+    };
+    let prompt = format!("Extract a one-sentence definition of {term:?} ONLY if this reply explains what it is. Answer ONLY JSON {{\"defined\":true,\"definition\":\"...\"}} or {{\"defined\":false,\"definition\":null}}. Reply: {}", reply.content.chars().take(3000).collect::<String>());
+    let raw = summarizer
+        .complete_prompt("You extract glossary definitions.", &prompt)
+        .await
+        .unwrap_or_default();
+    let parsed: Option<serde_json::Value> = raw
+        .find('{')
+        .and_then(|a| raw.rfind('}').map(|b| (a, b)))
+        .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
+    let definition = parsed
+        .as_ref()
+        .filter(|v| v["defined"].as_bool() == Some(true))
+        .and_then(|v| v["definition"].as_str())
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(ToOwned::to_owned);
+    let Some(definition) = definition else {
+        return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
+    };
+    let provider = state
+        .channel(&channel_id)
+        .and_then(|c| c.provider)
+        .unwrap_or_else(|| "discord".to_owned());
+    let href = crate::catchup::message_link(
+        &provider,
+        &channel_id,
+        "all",
+        None,
+        &reply.id,
+        reply.thread.as_ref().map(|t| t.id.as_str()),
+    );
+    let source = crate::glossary_dynamic::GlossarySource::Message {
+        channel: channel_id.clone(),
+        message: reply.id.as_str().to_owned(),
+        href: href.clone(),
+        label: "agent reply".to_owned(),
+    };
+    if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
+        let row = crate::glossary_dynamic::DynamicEntry {
+            v: 1,
+            norm: crate::glossary_dynamic::normalize(&term),
+            term: term.clone(),
+            definition: definition.clone(),
+            source: Some(source),
+            model: model.to_string(),
+            created: jiff::Timestamp::now().to_string(),
+            deleted: false,
+            case_sensitive: false,
+        };
+        let _ = crate::glossary_dynamic::append_row(
+            &crate::glossary_dynamic::glossary_path(&dir),
+            &row,
+            crate::glossary_dynamic::DEFAULT_MAX_BYTES,
+        );
+    }
+    Ok(Json(
+        serde_json::json!({"state":"found","term":term,"definition":definition,"source":{"kind":"message","href":href,"label":"agent reply"}}),
+    ))
+}
+
 /// `GET /api/v1/glossary/terms` — every term the page renders as a glossary
 /// link: reviewed entries first (they win), then dynamic ones.
 /// `#2156 vibe-talk-wtf-glossary-lookup`. READ scope: definitions already
@@ -4585,7 +4785,7 @@ exactly one JSON object and nothing else: \
 {\"term\": \"<term>\", \"definition\": \"<one line, at most 240 characters>\", \
 \"source_kind\": \"message\" or \"document\", \"source_id\": \"<the msg id or doc key the \
 definition rests on>\"}. When the evidence does not define the words, answer \
-{\"term\": null}. Never invent a meaning the evidence does not support.";
+{\"term\": null}. Never invent a meaning the evidence does not support, and never copy a usage sentence as the definition.";
     let qualifier_line = record
         .qualifier
         .as_deref()
@@ -4649,6 +4849,13 @@ definition rests on>\"}. When the evidence does not define the words, answer \
             ),
         )));
     };
+    {
+        let usages: Vec<&str> = vec![context.as_str()];
+        if crate::glossary_dynamic::definition_is_usage(&definition, &usages) {
+            record.outcome = "miss_usage_definition".to_owned();
+            return Ok(glossary_not_found(&selected, &searched_reason));
+        }
+    }
     let source_kind = parsed
         .get("source_kind")
         .and_then(serde_json::Value::as_str)

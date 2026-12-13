@@ -171,6 +171,8 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   ): void {
     popoverTerm = known ? term : null;
     setHiddenIfChanged(deps.byId("glossary-popover-hide"), !known || hiddenNorms().has(normalize(term)));
+    setHiddenIfChanged(deps.byId("glossary-popover-delete"), !(known && byNorm.get(normalize(term))?.origin === "dynamic"));
+    if (known) { setHiddenIfChanged(deps.byId("glossary-candidate-row"), true); setHiddenIfChanged(deps.byId("glossary-popover-ask"), true); }
     deps.byId("glossary-popover-state").textContent = "";
     deps.byId("glossary-popover-term").textContent = term;
     deps.byId("glossary-popover-body").textContent = savedNote
@@ -248,53 +250,63 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
    */
   const skippedForSelection = new Set<ParentNode>();
 
+  let pendingInfo: { text: string; messageId: string; context: string; channel: string } | null = null;
   async function pressWtf(): Promise<void> {
     const info = selectionInfo() ?? (lastRange ? selectionInfo(lastRange) : null);
     const channel = deps.selectedChannelId();
     if (!info || !channel) return;
+    pendingInfo = { ...info, channel };
     popoverOpener = wtf();
     anchor = anchor ?? { top: 80, left: 16, bottom: 120 };
-    showPopover(info.text, "Looking this up…", null, false);
+    showPopover(info.text, "Narrowing the term…", null, false);
+    let term = info.text;
     try {
-      const answer = (await deps.api(
-        `/api/v1/channels/${encodeURIComponent(channel)}/glossary/lookup`,
-        {
-          method: "POST",
-          body: { selected: info.text, message_id: info.messageId || null, context: info.context },
-        },
-      )) as {
-        state?: string;
-        term?: string;
-        definition?: string | null;
-        source?: GlossaryTerm["source"];
-        reason?: string | null;
-        saved?: boolean;
-      };
-      if (answer && answer.state === "found" && answer.definition) {
-        showPopover(
-          String(answer.term || info.text),
-          String(answer.definition),
-          answer.source ?? null,
-          answer.saved === true,
-          true,
-        );
+      const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/candidate`, { method: "POST", body: { selected: info.text, context: info.context } })) as { term?: string };
+      if (answer?.term) term = answer.term;
+    } catch { /* editable local candidate */ }
+    showPopover(term, "Define this term?", null, false);
+    deps.byId("glossary-candidate").value = term;
+    setHiddenIfChanged(deps.byId("glossary-candidate-row"), false);
+    setHiddenIfChanged(deps.byId("glossary-popover-ask"), true);
+  }
+  async function defineCandidate(): Promise<void> {
+    const info = pendingInfo; if (!info) return;
+    const term = deps.byId("glossary-candidate").value.trim() || info.text;
+    setHiddenIfChanged(deps.byId("glossary-candidate-row"), true);
+    showPopover(term, "Looking this up…", null, false);
+    try {
+      const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/lookup`, { method: "POST", body: { selected: term, message_id: info.messageId || null, context: info.context } })) as { state?: string; term?: string; definition?: string | null; source?: GlossaryTerm["source"]; reason?: string | null; saved?: boolean };
+      if (answer?.state === "found" && answer.definition) {
+        showPopover(String(answer.term || term), String(answer.definition), answer.source ?? null, answer.saved === true, true);
         await refreshTerms();
-        const log = document.getElementById("discord-log");
-        if (log) linkTermsIn(log, true);
+        const log = document.getElementById("discord-log"); if (log) linkTermsIn(log, true);
       } else {
-        const searched = answer && typeof answer.reason === "string" ? answer.reason : "";
-        showPopover(
-          info.text,
-          searched
-            ? `Couldn't find what “${info.text}” means. ${searched}`
-            : `Couldn't find what “${info.text}” means in recent messages or fetched documents.`,
-          null,
-          false,
-        );
+        showPopover(term, `Couldn't define “${term}” from history.${answer?.reason ? ` ${answer.reason}` : ""}`, null, false);
+        setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
       }
     } catch {
-      showPopover(info.text, "The lookup failed — check the connection and try again.", null, false);
+      showPopover(term, `Couldn't define “${term}” from history.`, null, false);
+      setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
     }
+  }
+  async function askAgent(): Promise<void> {
+    const info = pendingInfo; if (!info) return;
+    const term = deps.byId("glossary-popover-term").textContent || info.text;
+    setHiddenIfChanged(deps.byId("glossary-popover-ask"), true);
+    showPopover(term, "Asking the coding agent…", null, false);
+    try {
+      const asked = Date.now();
+      const posted = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/reply`, { method: "POST", body: { text: `What does “${term}” mean here? Please define it in one sentence.`, reply_to: info.messageId || null } })) as { posted?: { id?: string } };
+      const questionId = posted?.posted?.id || null;
+      showPopover(term, "Asked the coding agent. Watching for its reply…", null, false);
+      const check = async (left: number): Promise<void> => {
+        const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/extract`, { method: "POST", body: { selected: term, term, question_id: questionId, asked_ms: asked } })) as { state?: string; definition?: string; source?: GlossaryTerm["source"] };
+        if (answer?.state === "found" && answer.definition) { showPopover(term, answer.definition, answer.source ?? null, true, true); await refreshTerms(); }
+        else if (left > 0) setTimeout(() => void check(left - 1), 15000);
+        else showPopover(term, `“${term}” is unresolved: no defining reply yet.`, null, false);
+      };
+      await check(40);
+    } catch { showPopover(term, "Couldn't ask the coding agent.", null, false); setHiddenIfChanged(deps.byId("glossary-popover-ask"), false); }
   }
 
   function linkTermsIn(root: ParentNode, force = false): void {
@@ -456,6 +468,12 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     if (hiddenNorms().has(normalize(term)) || writeHidden([...hiddenList, term])) closePopover();
     else deps.byId("glossary-popover-state").textContent =
       `Couldn't hide “${term}”: the hidden list is too large for the server to keep. Nothing was removed.`;
+  });
+  listen<MouseEvent>(deps.byId("glossary-popover-define"), "click", () => void defineCandidate());
+  listen<MouseEvent>(deps.byId("glossary-popover-ask"), "click", () => void askAgent());
+  listen<MouseEvent>(deps.byId("glossary-popover-delete"), "click", () => {
+    const term = popoverTerm; const channel = deps.selectedChannelId(); if (!term || !channel) return;
+    void deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/delete`, { method: "POST", body: { selected: term, term } }).then(async () => { closePopover(); await refreshTerms(); });
   });
   listen<MouseEvent>(deps.byId("glossary-popover-close"), "click", () => closePopover());
   // `#2233`. The Glossary button: the popover gives way to the full-screen glossary, at the term the

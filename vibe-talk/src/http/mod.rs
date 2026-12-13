@@ -376,6 +376,18 @@ fn routes(state: AppState) -> Router {
             "/api/v1/channels/{channel_id}/glossary/lookup",
             post(api::glossary_lookup),
         )
+        .route(
+            "/api/v1/channels/{channel_id}/glossary/candidate",
+            post(api::glossary_candidate_term),
+        )
+        .route(
+            "/api/v1/channels/{channel_id}/glossary/extract",
+            post(api::glossary_extract),
+        )
+        .route(
+            "/api/v1/channels/{channel_id}/glossary/delete",
+            post(api::glossary_delete),
+        )
         .route("/api/v1/glossary/terms", get(api::glossary_terms))
         // `discuss-summarize-button`. WRITE scope, as the read's: its unread preview.
         .route(

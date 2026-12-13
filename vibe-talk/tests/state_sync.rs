@@ -2031,6 +2031,27 @@ fn classification() -> Vec<Entry> {
                 step: "S4",
             },
         ),
+        e(
+            "POST",
+            "/api/v1/channels/{channel_id}/glossary/candidate",
+            Class::Awaited {
+                bound: "model on long span",
+                step: "S4",
+            },
+        ),
+        e(
+            "POST",
+            "/api/v1/channels/{channel_id}/glossary/extract",
+            Class::Awaited {
+                bound: "cache search + model",
+                step: "S4",
+            },
+        ),
+        e(
+            "POST",
+            "/api/v1/channels/{channel_id}/glossary/delete",
+            Class::Local,
+        ),
         e("GET", "/api/v1/glossary/terms", Class::Zero),
         e("GET", "/api/v1/channels/{channel_id}/drafts", Class::Zero),
         e("PUT", "/api/v1/channels/{channel_id}/drafts", Class::Local),

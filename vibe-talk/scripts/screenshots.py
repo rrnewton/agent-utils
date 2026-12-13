@@ -7545,6 +7545,7 @@ def _act_orphan_popover(driver: Driver) -> None:
     stand or go together; closing the popover never takes WTF? alone."""
     _act_glossary_button(driver)
     driver.page.click("#selection-chip-wtf", force=True)
+    _glossary_define(driver)
     # The lookup's answer, not its "Looking this up" placeholder: an answer landing after the
     # close would open the popover again over the shot.
     driver.page.wait_for_function(
@@ -7659,6 +7660,7 @@ def _act_glossary_wtf(driver: Driver) -> None:
     # The phone's own selection bar can stand over the button; the press is
     # still the page's own button, forced past the covering bar.
     driver.page.click("#selection-chip-wtf", force=True)
+    _glossary_define(driver)
     driver.page.wait_for_function(
         "() => window.__visible('glossary-popover') "
         "&& document.getElementById('glossary-popover-body').textContent.includes('glossary definition')",
@@ -7671,7 +7673,7 @@ def _act_glossary_wtf(driver: Driver) -> None:
         "() => document.querySelectorAll('#discord-log .glossary-term').length > 0",
         timeout=10_000,
     )
-    driver.page.locator("#discord-log .glossary-term").first.click(force=True)
+    driver.page.locator(f"#discord-log .glossary-term[data-glossary-term={json.dumps(term)}]").first.click(force=True)
     driver.page.wait_for_function(
         "() => window.__visible('glossary-popover') "
         "&& document.getElementById('glossary-popover-body').textContent.includes('glossary definition')",
@@ -7746,6 +7748,7 @@ def _act_glossary_not_found(driver: Driver) -> None:
     else:
         raise AssertionError("the WTF? chip never stood under the selection")
     driver.page.click("#selection-chip-wtf", force=True)
+    _glossary_define(driver)
     driver.page.wait_for_function(
         "() => window.__visible('glossary-popover') "
         "&& document.getElementById('glossary-popover-body').textContent.includes('Couldn') "
@@ -7824,11 +7827,17 @@ def _glossary_select(driver: Driver, term: str) -> None:
     raise AssertionError("the WTF? chip never stood under the selection")
 
 
+def _glossary_define(driver: Driver) -> None:
+    driver.page.wait_for_function("() => window.__visible('glossary-candidate-row')", timeout=15_000)
+    driver.page.click("#glossary-popover-define", force=True)
+
+
 def _glossary_press_wtf(driver: Driver, term: str, answered: bool = True) -> None:
     """Select `term` and press WTF?; with `answered`, wait for the lookup's answer in the popover."""
     _glossary_select(driver, term)
     # The phone's own selection bar can stand over the button; the press is still the page's own.
     driver.page.click("#selection-chip-wtf", force=True)
+    _glossary_define(driver)
     driver.page.wait_for_function("() => window.__visible('glossary-popover')", timeout=10_000)
     if answered:
         driver.page.wait_for_function(
@@ -8148,6 +8157,13 @@ def _act_glossary_case_sensitive(driver: Driver) -> None:
         "() => document.querySelector('#discord-log .glossary-term[data-glossary-term=\"One\"]') !== null",
         timeout=15_000,
     )
+
+
+def _act_glossary_candidate(driver: Driver) -> None:
+    _glossary_channel(driver)
+    _glossary_select(driver, "release checklist")
+    driver.page.click("#selection-chip-wtf", force=True)
+    driver.page.wait_for_function("() => window.__visible('glossary-candidate-row')", timeout=15_000)
 
 
 def _act_glossary_open(driver: Driver) -> None:
@@ -13042,6 +13058,7 @@ SCENES: tuple[Scene, ...] = (
         keep_transient=True,
         expect=(
             ("the popover says the term was not found", "window.__visible('glossary-popover') && document.getElementById('glossary-popover-body').textContent.includes('Couldn')"),
+            ("#3211 Ask the coding agent stands", "window.__visible('glossary-popover-ask')"),
             *GLOSSARY_POPOVER_EXPECT,
         ),
     ),
@@ -13450,6 +13467,17 @@ SCENES: tuple[Scene, ...] = (
         ),
     ),
     Scene(
+        name="163-glossary-candidate",
+        profiles=MATRIX_PROFILES,
+        what="#3211 editable candidate term before defining",
+        act=_act_glossary_candidate,
+        keep_transient=True,
+        expect=(
+            ("candidate editable", "document.getElementById('glossary-candidate').value.length > 0"),
+            ("Define stands", "window.__visible('glossary-popover-define')"),
+        ),
+    ),
+    Scene(
         name=SUMMARY_FAILED_STATE,
         what="summary mode when the summariser fails: the row says so quietly and keeps the message",
         act=_act_summary_failed,
@@ -13729,7 +13757,7 @@ def run_captures(
     discuss_scenes = [s for s in scenes if s.name.startswith(("73-", "74-", "75-", "76-", "78-", "84-", "85-", "89-", "90-", "91-", "92-", "93-", "94-", "95-", "96-", "97-", "98-", "99-", "100-", "101-", "102-", "103-",
                                                                         "107-", "108-", "109-", "110-", "111-", "112-", "113-", "114-", "115-", "116-", "117-",
                                                                         "120-", "121-", "123-", "124-", "125-", "126-", "127-", "128-", "129-", "130-", "131-", "138-",
-                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "154-", "156-", "157-", "158-", "159-", "160-", "161-"))]
+                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "154-", "156-", "157-", "158-", "159-", "160-", "161-", "163-"))]
     discuss_only = bool(wanted) and len(wanted) == len(discuss_scenes)
     if discuss_scenes and not seed_discuss_cache(60 if discuss_only else 10):
         if discuss_only:

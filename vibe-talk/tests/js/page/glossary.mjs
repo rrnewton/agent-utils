@@ -76,6 +76,7 @@ async function pressWtf(page, words = "about the runner") {
   await page.settle();
   await page.el("selection-chip-wtf").dispatch("click", tap(page.el("selection-chip-wtf")));
   await page.settle();
+  if (!page.el("glossary-candidate-row").hidden) { await page.el("glossary-popover-define").click(); await page.settle(); }
 }
 
 /** A known term in a message, as the linker draws one, and a tap on it (the fixture's DOM has no tree walker). */
@@ -469,4 +470,18 @@ test("`#2714 vibe-talk-glossary-hide-terms`: a kept hidden list is back on reloa
   await pressWtf(page);
   await openGlossary(page);
   assert.ok(page.el("glossary-panel-list").descendants().some((n) => n.textContent === "Hidden"));
+});
+
+test("`#3211`: candidate is editable, failure offers Ask the coding agent", async () => {
+  const page = await glossaryPage(PHONE);
+  await page.selectText(wordsIn(rowWithId(page, "1000000000000000001")), null, "about the zzz");
+  await page.settle();
+  await page.el("selection-chip-wtf").dispatch("click", tap(page.el("selection-chip-wtf")));
+  await page.settle();
+  assert.equal(page.el("glossary-candidate-row").hidden, false);
+  assert.ok(page.el("glossary-candidate").value);
+  await page.el("glossary-popover-define").click();
+  await page.settle();
+  assert.match(page.el("glossary-popover-body").textContent, /Couldn't define/);
+  assert.equal(page.el("glossary-popover-ask").hidden, false);
 });

@@ -363,6 +363,24 @@ fn inventory() -> Vec<Route> {
             Write,
             Json(r#"{"selected":"Family A"}"#),
         ),
+        route(
+            "POST",
+            "/api/v1/channels/{channel_id}/glossary/candidate",
+            Write,
+            Json(r#"{"selected":"Family A"}"#),
+        ),
+        route(
+            "POST",
+            "/api/v1/channels/{channel_id}/glossary/extract",
+            Write,
+            Json(r#"{"selected":"Family A"}"#),
+        ),
+        route(
+            "POST",
+            "/api/v1/channels/{channel_id}/glossary/delete",
+            Write,
+            Json(r#"{"selected":"Family A"}"#),
+        ),
         route("GET", "/api/v1/glossary/terms", Read, Nothing),
         // `#1840`: synced drafts are the owner's unsent words, so write scope,
         // reads included.

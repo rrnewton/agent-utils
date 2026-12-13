@@ -5091,6 +5091,13 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         page.glossaryLookups.push(body);
         return json(200, page.glossaryLookup(body));
       }
+      if (/\/glossary\/candidate$/.test(String(path))) {
+        const body = options && options.body ? JSON.parse(options.body) : {};
+        return json(200, { term: String(body.selected || "").replace(/^(the|a|an) /i, ""), why: "trimmed" });
+      }
+      if (/\/glossary\/(extract|delete)$/.test(String(path))) {
+        return json(200, page.glossaryExtract || { state: "unresolved", deleted: true });
+      }
       // `#1840 vibe-talk-draft-sync-across-devices`: the synced composer drafts, as the real
       // routes keep them — one row per channel/thread/scope, mentions riding with the words
       // (`#2859`), an empty write clearing, the answer naming what it replaced.

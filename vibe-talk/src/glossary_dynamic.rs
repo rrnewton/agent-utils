@@ -280,3 +280,104 @@ mod tests {
         assert_eq!(parse_rows(&text), vec![row]);
     }
 }
+
+/// `#3211`: trim a selection to its candidate term: strip leading articles
+/// and surrounding punctuation, expand partial fragments to whole tokens in
+/// `context` (hyphenated/dotted/camelCase identifiers stay whole).
+#[must_use]
+pub fn candidate_term(selected: &str, context: &str) -> String {
+    let tokens: Vec<&str> = context
+        .split(|c: char| c.is_whitespace() || "\"'“”‘’()[]{}<>|,;:!?".contains(c))
+        .map(|t| t.trim_matches(|c| c == '.' || c == '-'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut words: Vec<String> = selected
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| "\"'“”‘’()[]{}<>|,;:!?".contains(c))
+                .to_owned()
+        })
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            if tokens.iter().any(|t| t.eq_ignore_ascii_case(&w)) {
+                w
+            } else {
+                tokens
+                    .iter()
+                    .find(|t| t.to_lowercase().contains(&w.to_lowercase()) && t.len() > w.len())
+                    .map_or(w, |t| (*t).to_owned())
+            }
+        })
+        .collect();
+    while words.len() > 1
+        && matches!(
+            words[0].to_lowercase().as_str(),
+            "the" | "a" | "an" | "this" | "that" | "these" | "those"
+        )
+    {
+        words.remove(0);
+    }
+    words.join(" ")
+}
+
+/// `#3211`: a definition that is just a usage site: a long verbatim word run
+/// shared with the triggering context in the triggering context.
+#[must_use]
+pub fn definition_is_usage(definition: &str, usages: &[&str]) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '.')
+            .filter(|w| !w.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let def = words(definition);
+    if def.len() < 4 {
+        return true;
+    }
+    usages.iter().any(|usage| {
+        let other = words(usage);
+        let mut longest = 0;
+        for i in 0..def.len() {
+            for j in 0..other.len() {
+                let run = def[i..]
+                    .iter()
+                    .zip(&other[j..])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                longest = longest.max(run);
+            }
+        }
+        longest >= 8 || (def.len() >= 6 && longest * 10 >= def.len() * 7)
+    })
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::{candidate_term, definition_is_usage};
+    #[test]
+    fn trims_and_expands() {
+        assert_eq!(candidate_term("the Foo", "the Foo broke"), "Foo");
+        assert_eq!(
+            candidate_term("oobar", "the foobar-baz.qux broke"),
+            "foobar-baz.qux"
+        );
+        assert_eq!(
+            candidate_term("the nightly build check", "the nightly build check ran"),
+            "nightly build check"
+        );
+    }
+    #[test]
+    fn usage_guard() {
+        let usage = "the frobnicator exploded again during the nightly deploy run yesterday";
+        assert!(definition_is_usage(usage, &[usage]));
+        assert!(definition_is_usage(
+            "frobnicator exploded again during the nightly deploy",
+            &[usage]
+        ));
+        assert!(!definition_is_usage(
+            "a tool that rewrites deployment manifests",
+            &[usage]
+        ));
+    }
+}
