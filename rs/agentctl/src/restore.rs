@@ -4271,6 +4271,36 @@ pub(crate) fn derived_lifecycle(
         .ok_or_else(|| format!("{} records no lifecycle", path.display()))
 }
 
+/// Desired agents not proven live, and launch_failed agents needing
+/// promotion (#2070). Stopped records are not desired; undecidable are.
+fn desired_missing(
+    registry: &Path,
+    config: &RestoreConfig,
+    alive: &dyn Fn(&str) -> bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut wanted: Vec<String> = config.coordinator.iter().cloned().collect();
+    match &config.agents {
+        Some(agents) => wanted.extend(agents.iter().cloned()),
+        None => wanted.extend(registered_names(registry)?),
+    }
+    wanted.sort();
+    wanted.dedup();
+    let mut missing = Vec::new();
+    let mut unchecked = Vec::new();
+    for name in wanted.into_iter().filter(|n| !config.exclude.contains(n)) {
+        match derived_lifecycle(registry, &name).ok().as_deref() {
+            Some("launch_failed") => unchecked.push(name),
+            Some("running") | None => {
+                if !alive(&name) {
+                    missing.push(name);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok((missing, unchecked))
+}
+
 fn notice_text(report: &Value, boot_time: Option<u64>, path: &Path) -> String {
     let rows = |key: &str| report[key].as_array().cloned().unwrap_or_default();
     let mut agents = rows("agents");
@@ -6798,13 +6828,60 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     "boot is recent; restore may still run".to_owned(),
                     false,
                 ),
-                BootReportState::Missing => (
+                BootReportState::Missing if !herdr_up => (
                     false,
-                    "no completed restore report for this boot".to_owned(),
-                    true,
+                    "unchecked: no restore report for this boot; Herdr is down".to_owned(),
+                    false,
                 ),
+                BootReportState::Missing => {
+                    let manager = ManagedAgents::new(client, registry);
+                    let absent = manager.as_ref().map_err(|e| e.to_string()).and_then(|m| {
+                        desired_missing(registry, config, &|name| {
+                            m.revive(name, true, None, Duration::from_secs(30))
+                                .is_ok_and(|plan| {
+                                    plan["action"] == "skip"
+                                        && plan["reason"].as_str()
+                                            == Some("recorded harness process is alive")
+                                })
+                        })
+                        .map_err(|e| e.to_string())
+                    });
+                    match absent {
+                        Ok((absent, promotion)) if absent.is_empty() && promotion.is_empty() => (
+                            true,
+                            "no restore report for this boot, but every desired agent is live"
+                                .to_owned(),
+                            false,
+                        ),
+                        Ok((absent, promotion)) if absent.is_empty() => (
+                            false,
+                            format!(
+                                "unchecked: no restore report; launch_failed needs promotion: {}",
+                                promotion.join(", ")
+                            ),
+                            false,
+                        ),
+                        Ok((absent, _)) => (
+                            false,
+                            format!(
+                                "no completed restore report for this boot; missing: {}",
+                                absent.join(", ")
+                            ),
+                            true,
+                        ),
+                        Err(error) => (
+                            false,
+                            format!("unchecked: no restore report for this boot: {error}"),
+                            false,
+                        ),
+                    }
+                }
             };
-            let mut row = finding("restore", &boot_id, ok, &detail, Value::Null);
+            let mut row = if detail.starts_with("unchecked:") {
+                unchecked("restore", &boot_id, detail.clone(), Value::Null)
+            } else {
+                finding("restore", &boot_id, ok, &detail, Value::Null)
+            };
             if missing {
                 row["missing_restore_report"] = json!(true);
             }
@@ -11126,6 +11203,110 @@ mod tests {
         );
         fs::remove_dir_all(&directory).unwrap();
         fs::remove_dir_all(&directory_b).unwrap();
+    }
+
+    #[test]
+    fn desired_missing_names_only_agents_not_proven_live() {
+        let (directory, registry) = registry_with_agents("desired", &["coord", "lane"]);
+        for (name, pane) in [("coord", "w1:p1"), ("lane", "w1:p2")] {
+            fs::write(
+                registry.join("agents").join(name).join("agent.json"),
+                json!({"lifecycle": "running", "pane_id": pane}).to_string(),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(registry.join("agents").join("not-an-agent")).unwrap();
+        let mut config = RestoreConfig::load(&registry).unwrap();
+        config.coordinator = Some("coord".to_owned());
+        assert!(desired_missing(&registry, &config, &|_| true)
+            .unwrap()
+            .0
+            .is_empty());
+        // Recreated shells: panes exist, revive proof does not.
+        assert_eq!(
+            desired_missing(&registry, &config, &|name| name == "coord")
+                .unwrap()
+                .0,
+            vec!["lane"]
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn watch_missing_report_uses_revive_proof_not_pane_existence() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.use_pane("coord-pane");
+        fixture
+            .manager()
+            .start(
+                "coord",
+                &fixture.root,
+                crate::subagents::StartOptions {
+                    harness: "codex".to_owned(),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..crate::subagents::StartOptions::default()
+                },
+            )
+            .unwrap();
+        let registry = fixture.root.join("registry");
+        let mut config = RestoreConfig::load(&registry).unwrap();
+        config.coordinator = Some("coord".to_owned());
+        config.duties = WatchDuties {
+            restore_check: true,
+            herdr: true,
+            notify: false,
+            status_requests: false,
+            tab_hygiene: false,
+            unit_repair: false,
+            slot_images: false,
+            queue_drain: false,
+        };
+        let host = ListingHost {
+            now: 2_000_000_000.0,
+            boot: "boot-a".to_owned(),
+        };
+        let options = WatchOptions {
+            interval: Duration::from_secs(60),
+            once: true,
+            check_only: true,
+            wrkslots: None,
+            state_dir: None,
+            queue_stale: Duration::from_secs(60),
+        };
+        let row = |fixture: &crate::subagents::tests::Fixture| {
+            watch_once(
+                &fixture.client,
+                &registry,
+                &host,
+                &config,
+                &options,
+                &mut BTreeMap::new(),
+                &mut Default::default(),
+            )
+            .into_iter()
+            .find(|r| r["check"] == "restore")
+            .unwrap()
+        };
+        assert_eq!(row(&fixture)["ok"], true);
+        fs::create_dir_all(registry.join("agents/failed")).unwrap();
+        fs::write(
+            registry.join("agents/failed/agent.json"),
+            json!({"lifecycle": "launch_failed"}).to_string(),
+        )
+        .unwrap();
+        let promotion = row(&fixture);
+        assert_eq!(promotion["ok"], Value::Null, "{promotion}");
+        assert!(promotion["detail"].as_str().unwrap().contains("promotion"));
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert("coord-pane".to_owned());
+        let missing = row(&fixture);
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert_eq!(missing["missing_restore_report"], true, "{missing}");
+        assert!(missing["detail"].as_str().unwrap().contains("coord"));
     }
 
     #[test]

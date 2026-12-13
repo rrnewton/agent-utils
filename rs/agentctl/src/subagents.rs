@@ -25068,7 +25068,7 @@ pub(crate) mod tests {
         require_start_lock: AtomicBool,
         started: AtomicBool,
         fresh_presentations: AtomicBool,
-        dead_panes: Mutex<BTreeSet<String>>,
+        pub(crate) dead_panes: Mutex<BTreeSet<String>>,
         stale_reported_panes: Mutex<BTreeSet<String>>,
         /// Panes reporting only a session identity, with no agent kind.
         session_only_panes: Mutex<BTreeMap<String, (String, String)>>,

@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-watch-false-reports: watch reports a non-agent directory and a missing restore report as problems'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -24,3 +24,5 @@ Skip directories without an agent record; report a missing restore report only w
 # Notes
 
 Filed by the coordinator so the issue link resolves on main; the owning lane refines this file as it works.
+
+[spacecraft-preview] Closed: missing report uses dry-run revive proof; live desired green, recreated shell missing, launch_failed unchecked needs-promotion, stopped excluded, errors unchecked. Watch-level test.
