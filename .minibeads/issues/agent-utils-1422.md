@@ -79,8 +79,11 @@ the resolved service's. A pinned triggered service holds the whole
 repair in every form (stale; active with no next elapse; inactive with
 `repair_stopped`; failed), with no restart, no cooldown and one
 `pin_notice`, and an invalid service pin fails closed before any
-mutation. `Triggers` giving no usable answer is could-not-check with
-pin state kept, unless the timer's own pin already holds it. An answer
+mutation. For a schedule-broken timer whose `Triggers` gives no usable
+answer, nothing is restarted: unpinned it is could-not-check with pin
+state kept, a valid timer pin holds it, and an invalid one fails the row.
+A stale timer whose `Triggers` cannot be read is could-not-check before
+any pin read, so no pin holds it. An answer
 naming no one checkable unit — empty, as real systemd answers a
 not-found timer (checked locally), or several or malformed units —
 proves no pin can be checked, so the confirmed problem, stale included,

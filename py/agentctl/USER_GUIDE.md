@@ -1869,9 +1869,11 @@ service immediately on activation — so a stale or schedule-broken timer's
 holds the whole repair in every form (active with no next elapse, inactive
 with `repair_stopped`, or failed), with no restart, no cooldown spent, and
 the usual one `pin_notice`; an invalid service pin likewise fails closed
-before any mutation. If `Triggers` gives no usable answer the row is
-could-not-check and nothing is restarted, unless the timer's own pin
-already holds it; an answer naming no one checkable unit (empty, as a
+before any mutation. For a schedule-broken timer whose `Triggers` gives
+no usable answer, nothing is restarted: unpinned it is could-not-check, a
+valid timer pin holds it, and an invalid one fails the row. A stale timer
+whose `Triggers` cannot be read is could-not-check before any pin read, so
+no pin holds it. An answer naming no one checkable unit (empty, as a
 not-found timer answers, or several or malformed units) keeps the confirmed
 problem failing and alerting, unrepaired and with no cooldown spent, rather
 than restarting on the assumption there is no service.
