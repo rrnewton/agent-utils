@@ -2610,11 +2610,12 @@ fn classify_headless(
                 return Some(Finding::timed(
                     EpisodeKind::TurnQueued,
                     format!(
-                        "turn {} running for {} with {} input(s) queued behind it, the oldest for {}",
+                        "turn {} running for {} with {} input(s) queued behind it, the oldest for {}{}",
                         view.turn,
                         age(since),
                         backlog.waiting,
-                        crate::turn_state::format_age(backlog.oldest_waiting_seconds.unwrap_or(0.0)),
+                        backlog.oldest_waiting_seconds.map_or_else(|| "unknown".to_owned(), crate::turn_state::format_age),
+                        backlog.incomplete_suffix(),
                     ),
                     since,
                     Some(options.turn.as_secs_f64()),
@@ -2646,9 +2647,10 @@ fn classify_headless(
             Some(Finding::timed(
                 EpisodeKind::Stalled,
                 format!(
-                    "interactive takeover over for {} with {} input(s) queued; run agentctl handback {} to resume it headless",
+                    "interactive takeover over for {} with {} input(s) queued{}; run agentctl handback {} to resume it headless",
                     age(since),
                     observation.backlog.waiting,
+                    observation.backlog.incomplete_suffix(),
                     observation.name
                 ),
                 since,
@@ -2662,9 +2664,10 @@ fn classify_headless(
                 return Some(Finding::timed(
                     EpisodeKind::Stalled,
                     format!(
-                        "idle with {} input(s) queued for {}; the wrapper has not delivered them",
+                        "idle with {} input(s) queued for {}; the wrapper has not delivered them{}",
                         backlog.deliverable,
-                        age(since)
+                        age(since),
+                        backlog.incomplete_suffix()
                     ),
                     since,
                     Some(options.dead.as_secs_f64()),
@@ -3459,7 +3462,9 @@ fn auto_interrupt_reason(
     // Without a /proc sample a long tool that is still working cannot be ruled out.
     let work = observation.work.as_ref()?;
     let turn = crate::turn_state::read_screen(screen);
-    // Only input a drain would still type counts: a cancelled or expired item does not.
+    // Only proved input counts (#3046 turn-state-state-failures): a cancelled or
+    // expired item does not, and neither does a damaged one or one whose set-aside
+    // evidence could not be read, so a phantom prompt never presses Escape.
     let queued = turn.queued + observation.backlog.deliverable;
     if queued == 0
         || observation.status == "blocked"
@@ -3495,11 +3500,12 @@ fn auto_interrupt_reason(
     };
     Some((
         format!(
-            "no progress for {} over {} checks (screen unchanged, {tools}; {}); {queued} input(s) queued{}",
+            "no progress for {} over {} checks (screen unchanged, {tools}; {}); {queued} input(s) queued{}{}",
             ago(now, memory.moved_at),
             memory.still_passes,
             transcript_clause(observation.transcript.as_ref(), now),
             if urgent { ", marked urgent" } else { "" },
+            observation.backlog.incomplete_suffix(),
         ),
         stable_hash(&crate::turn_state::quiet_rows(screen)),
     ))
@@ -18571,6 +18577,108 @@ mod tests {
             &options
         )
         .is_none());
+    }
+
+    #[test]
+    fn incomplete_queue_scans_are_named_by_the_findings_that_fire() {
+        // #3046: errors alone make no new episode, and a finding that fires for proved
+        // input (or a takeover) does not call its counts complete.
+        let options = options();
+        let damaged = |waiting: usize, deliverable: usize| crate::turn_state::Backlog {
+            waiting,
+            deliverable,
+            oldest_waiting_seconds: Some(400.0),
+            errors: vec!["cannot read queued message a.json".to_owned()],
+            ..crate::turn_state::Backlog::default()
+        };
+        let mut state = WatchState::default();
+        let mut waiting = headless("idle", view_at(3, 0.0));
+        waiting.backlog = damaged(2, 2);
+        let row = update_episode(&mut state, &waiting, 1_000.0, &options).unwrap();
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .contains("queue scan incomplete: cannot read queued message a.json"),
+            "{row}"
+        );
+        let mut state = WatchState::default();
+        let mut long = headless(
+            "working",
+            crate::headless::watch::View {
+                busy_since: Some(0.0),
+                ..view_at(5, 7_100.0)
+            },
+        );
+        long.backlog = damaged(1, 1);
+        let row = update_episode(&mut state, &long, 7_300.0, &options).unwrap();
+        assert_eq!(row["kind"], "turn-queued");
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .contains("queue scan incomplete:"),
+            "{row}"
+        );
+        let mut state = WatchState::default();
+        let mut over = headless("taken-over", view_at(5, 0.0));
+        over.backlog = damaged(0, 0);
+        let row = update_episode(&mut state, &over, 1_000.0, &options).unwrap();
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .contains("queue scan incomplete:"),
+            "{row}"
+        );
+        // Damage beside an agent never sent anything is no episode of its own.
+        let mut state = WatchState::default();
+        let mut fresh = Observation {
+            has_delivered: false,
+            ..headless("idle", view_at(2, 0.0))
+        };
+        fresh.backlog = damaged(0, 0);
+        assert!(update_episode(&mut state, &fresh, 5_000.0, &options).is_none());
+    }
+
+    #[test]
+    fn a_phantom_queue_never_auto_interrupts_and_a_proved_one_names_its_damage() {
+        let options = auto_options();
+        let backlog = |deliverable: usize| crate::turn_state::Backlog {
+            waiting: deliverable,
+            deliverable,
+            errors: vec!["cannot read queued message a.json".to_owned()],
+            ..crate::turn_state::Backlog::default()
+        };
+        let round = || {
+            vec![
+                Observation {
+                    backlog: backlog(1),
+                    ..working("lane-a", CODEX_AFTER, idle_harness())
+                },
+                Observation {
+                    backlog: backlog(0),
+                    ..working("phantom", CODEX_AFTER, idle_harness())
+                },
+            ]
+        };
+        let mut probe = ScriptedProbe(vec![round(), round(), round()]);
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        for now in [0.0, 1_800.0, 3_700.0] {
+            pass(&mut probe, &mut notifier, &mut state, now, &options);
+        }
+        assert_eq!(notifier.interrupted, ["lane-a"], "{:?}", notifier.sent);
+        let text = notifier
+            .sent
+            .iter()
+            .map(|(_, text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("queue scan incomplete: cannot read queued message a.json"),
+            "{text}"
+        );
     }
 
     /// A probe for status-file requests (#862 watch-status-requests): fixed observations, the

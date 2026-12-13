@@ -3107,7 +3107,8 @@ is reported; being long is not by itself a reason to interrupt it.
 The **auto-interrupt** policy (#574) acts only on a stuck turn. On by default,
 it presses Escape and delivers the input queued for an agent (submitting what
 its harness held, or draining agentctl's queue) only when every one of these
-holds: input a drain would still type is queued; nothing moved on at least
+holds: proved input a drain would still type is queued (a damaged queue item
+never is, below); nothing moved on at least
 `--auto-deliver-checks` consecutive passes (default 2) spanning
 `--auto-deliver-after` minutes (default 60; 0 turns the policy off), where
 moving means the screen changed with its turn timer and queued-input block
@@ -3803,9 +3804,37 @@ interrupt)` in Claude Code); Muse's row times the current step, so its
 `timer_scope` is `step` and `age_seconds` is null. `harness_queue` is
 `codex-end-of-turn`, `codex-next-tool-call`, `claude-queued` or `muse-queued`;
 Claude Code shows only a hint while messages wait, so its count is "one or
-more" (`harness_queued_exact` false). `sent_during_turn` counts the prompts
+more" (`harness_queued_exact` false), as does a Muse `◆ Queued input`
+heading drawing no item. `sent_during_turn` counts the prompts
 agentctl typed after the turn began, and `undelivered` is what is known not to
 have reached the model, counting both queues.
+
+A queue block is read whole when it ends near the bottom of the read, however
+tall it grew, and the running row above it with it: Codex's two queues standing
+together, and Muse's `├` and `└` items with their wrapped rows. A block with
+ordinary output under it is an old block and is not revived. What is counted is
+exactly what the watcher's stillness mask removes, so a queue that grows by a
+wrapped item is not progress. A token counter is a plain decimal; `inf` or an
+exponent on screen is no counter, and a negated marker (`non-urgent:`,
+`isn't urgent:`, `not really urgent:`) is not urgent input.
+
+The agentctl counts are of proved items only (#3046
+turn-state-state-failures), judged by the drain's own item reader. A missing
+queue or lane is empty. A lane that is a file, a link or unreadable, a corrupt,
+linked or blank item or one with bad delivery attempts, a pipe where an item should be, an
+identifier in several phases after bounded second looks while a drain rename
+can explain it, unreadable tombstone evidence, and a read cap are named in
+`queue_errors` (at most 16, with `queue_errors_omitted` past them) and in the
+summary as `queue scan incomplete: ...`, even when every proved count is zero;
+the items that can be proved beside them still count. Names are sorted before
+at most 2,000 items a lane are read, and processed items pass their file-time
+filter before that cap, so old names cannot crowd out this turn's; an
+absent or text `queued_at` is placed by file time. Only proved deliverable
+input can make the auto-interrupt press Escape, and it is that drain's typed
+limit, so an unread rest stays for the next delivery. Turn, takeover,
+idle-queue and auto-interrupt findings name an incomplete scan when they fire;
+queue errors alone make no watcher episode, and damage beside an idle screen
+makes no `turn`.
 
 When a delivered `send` finds its prompt in such a queue, it says so on
 standard error and in its JSON (`queued_behind_turn`, `warning`, `turn`)

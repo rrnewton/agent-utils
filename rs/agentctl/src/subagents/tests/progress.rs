@@ -2225,3 +2225,48 @@ fn an_urgent_send_jumps_the_backlog_and_leaves_it_pending() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert!(runs[0].contains("urgent: switch now"), "{runs:?}");
 }
+
+#[test]
+fn a_corrupt_only_queue_presses_nothing_and_status_names_it() {
+    // #3046: the corrupt item used to be the deliverable input an auto-interrupt
+    // pressed Escape for, and status called it a prompt waiting with no error.
+    let fixture = Fixture::new();
+    let manager = start(&fixture, "codex");
+    let queue = manager.queue("worker").unwrap();
+    agent_queue::queue::prepare(&queue).unwrap();
+    std::fs::write(queue.join("inbox/a.json"), "{").unwrap();
+    show(&fixture, "working", CODEX_AFTER);
+    let status = manager.status("worker").unwrap();
+    assert_eq!(status["turn"]["agentctl_waiting"], 0, "{status}");
+    assert_eq!(status["turn"]["undelivered"], 0, "{status}");
+    assert_eq!(
+        status["turn"]["queue_errors"].as_array().unwrap().len(),
+        1,
+        "{status}"
+    );
+    assert!(
+        status["turn"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("queue scan incomplete:"),
+        "{status}"
+    );
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let expected = crate::agent_watch::stable_hash(&crate::turn_state::quiet_rows(CODEX_AFTER));
+    let report = manager.interrupt_and_deliver("worker", expected).unwrap();
+    assert_eq!(report["interrupted"], false, "{report}");
+    assert_eq!(report["pressed"], false, "{report}");
+    assert_eq!(
+        report["queue_errors"].as_array().unwrap().len(),
+        1,
+        "{report}"
+    );
+    assert!(
+        report["detail"]
+            .as_str()
+            .unwrap()
+            .contains("queue scan incomplete:"),
+        "{report}"
+    );
+    assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+}

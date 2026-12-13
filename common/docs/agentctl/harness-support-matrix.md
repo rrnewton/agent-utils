@@ -368,7 +368,14 @@ and let the screen overrule it where the host's rules cannot see
 (`settle_herdr_state`, `rs/agentctl/src/harness/mod.rs`; turn and queue
 reading in `rs/agentctl/src/turn_state.rs`; process and transcript
 progress in `rs/agentctl/src/work_state.rs` and
-`rs/agentctl/src/agent_watch.rs`, #570 agent-progress-monitoring).
+`rs/agentctl/src/agent_watch.rs`, #570 agent-progress-monitoring). The Rust
+turn scan reads a Codex or Muse queued-input block whole when it ends in the
+bottom window, however tall, with the running row above it (#3046
+turn-state-state-failures): Codex's two queues standing together and Muse's
+`├`/`└` items with wrapped rows are counted and masked by one parser, a Muse
+heading alone is one or more like Claude Code's hint, and an old block with
+ordinary output under it is not revived. No cell below moves; the Python
+edition still has no turn object.
 
 - **Claude Code**: supported — the running row, background shell/agent
   counts in the footer, and the scrolled-up pill are all read

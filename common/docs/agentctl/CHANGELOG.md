@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.3] - 2026-12-13
+
+### Fixed
+
+- A turn scan counts only input it can prove and sees a tall queue (#3046
+  turn-state-state-failures). The agentctl queue is judged by the drain's own
+  item reader, so a corrupt, linked, blank, sealed or pipe item, a damaged
+  lane or root, an identifier in several phases after bounded settled looks,
+  unreadable tombstone evidence and a 2,000-item read cap are named in
+  `queue_errors` beside the proved items, never counted as waiting or
+  deliverable and never as absence; names are sorted first and processed
+  items pass their file-time filter before the cap, with legacy times placed
+  by file time. A phantom prompt can therefore no longer press Escape, the
+  proved deliverable part is an interrupt drain's typed limit, and turn,
+  takeover, idle-queue and auto-interrupt findings name an incomplete scan
+  when they fire, with no new episode for errors alone. On screen, one block
+  parser counts and masks Codex's queues and Muse's `├`/`└` wrapped items
+  whole when they end near the bottom, with the running row above a tall
+  block, a Muse heading alone one or more, and an old block not revived;
+  negated urgent markers do not shorten a wait, and token counters and ages
+  must be finite and countable.
+
 ## [0.4.2] - 2026-12-13
 
 ### Fixed

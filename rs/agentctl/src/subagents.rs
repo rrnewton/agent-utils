@@ -18929,8 +18929,23 @@ its drain would also type, so it was not queued",
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-        let waiting = crate::turn_state::backlog(&queue, now, None).deliverable;
+        let backlog = crate::turn_state::backlog(&queue, now, None);
+        // Only proved deliverable input can ask for Escape (#3046
+        // turn-state-state-failures), and it is also the drain's typed limit below:
+        // under a read cap the proved part is drained and the unread rest stays for
+        // the next delivery, beside the truncation the report names.
+        let waiting = backlog.deliverable;
         let mut report = self.interrupt_with(agent_name, waiting == 0, Some(expected))?;
+        if !backlog.errors.is_empty() {
+            report["queue_errors"] = json!(backlog.errors);
+            if backlog.errors_omitted > 0 {
+                report["queue_errors_omitted"] = json!(backlog.errors_omitted);
+            }
+            if let Some(detail) = report["detail"].as_str() {
+                let detail = format!("{detail}{}", backlog.incomplete_suffix());
+                report["detail"] = json!(detail);
+            }
+        }
         if waiting > 0 && report["interrupted"] == true {
             let detail = report["detail"].as_str().unwrap_or_default().to_owned();
             let record = self.load(agent_name)?;
