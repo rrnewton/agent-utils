@@ -852,6 +852,26 @@ fn console_banner(name: &str, purpose: Option<&str>) -> String {
     )
 }
 
+/// Record this console's own Herdr tab as the agent's viewer tab
+/// (#1225 workspace-goal-reconciler, Phase 1), when it runs inside
+/// Herdr. Best-effort, exactly as `tail --follow` records its tab: no
+/// value or an empty one records nothing, and a failure warns and
+/// never stops the console. A viewer pass already holding the viewer
+/// lock is not a failure and stays silent, because that pass owns the
+/// decision and an automatic console commonly starts inside it.
+fn record_own_tab<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    tab: Option<&str>,
+) {
+    let Some(tab) = tab.filter(|tab| !tab.is_empty()) else {
+        return;
+    };
+    if let Err(error) = manager.record_console_viewer(name, tab) {
+        eprintln!("agentctl console: viewer tab not recorded for {name}: {error}");
+    }
+}
+
 /// Run the console until the owner leaves it; `0` on a clean exit.
 pub fn run<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
@@ -875,6 +895,10 @@ pub fn run<A: ManagedApi + ?Sized>(
         eprintln!("agentctl console: waiting for {name}'s first event (no event log yet)");
     }
     let socket = hcontrol::socket_path(&directory);
+    // Only now, after the owner and headless gates, so a refused
+    // console records nothing; before raw mode, so a warning is plain.
+    let tab = std::env::var_os("HERDR_TAB_ID").map(|tab| tab.to_string_lossy().into_owned());
+    record_own_tab(manager, name, tab.as_deref());
     let quit = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(libc::SIGTERM, quit.clone());
     let _ = signal_hook::flag::register(libc::SIGHUP, quit.clone());
@@ -1204,6 +1228,36 @@ mod console_override_tests {
             editor.insert_str(line);
         }
         submit(manager, socket, name, "owner", "/dev/pts/test", shared);
+    }
+
+    #[test]
+    fn a_console_records_its_own_tab_only_when_herdr_names_one() {
+        // #1225 Phase 1: the value is handed in, so no process
+        // environment is set and no terminal is faked. Outside Herdr
+        // nothing is recorded; inside it the tab and kind are.
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        manager
+            .start_headless(
+                "lead",
+                &fixture.root,
+                HeadlessStart {
+                    harness: "claude".to_owned(),
+                    arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                    launch: false,
+                    ..HeadlessStart::default()
+                },
+            )
+            .unwrap();
+        record_own_tab(&manager, "lead", None);
+        record_own_tab(&manager, "lead", Some(""));
+        let status = manager.status("lead").unwrap();
+        assert!(status["viewer_tab_id"].is_null(), "{status}");
+        assert!(status["viewer_kind"].is_null(), "{status}");
+        record_own_tab(&manager, "lead", Some("w1:t5"));
+        let status = manager.status("lead").unwrap();
+        assert_eq!(status["viewer_tab_id"], "w1:t5", "{status}");
+        assert_eq!(status["viewer_kind"], "console", "{status}");
     }
 
     #[test]

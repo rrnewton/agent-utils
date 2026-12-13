@@ -2419,8 +2419,10 @@ verdict on a later turn, is reported in its own right.
 
 A headless agent's viewer tab can be named on its record with
 `agentctl set NAME --viewer-tab TAB_ID` (`--no-viewer-tab` clears it), and
-`agentctl tail --follow` run inside Herdr records its own tab that way
-(#1225 workspace-goal-reconciler, Phase 1). The `agentctl watch` tab hygiene
+`agentctl tail --follow` or `agentctl console` run inside Herdr records its
+own tab that way (#1225 workspace-goal-reconciler, Phase 1). A console
+defers silently when a viewer pass already holds the agent's viewer lock,
+because that pass owns the decision. The `agentctl watch` tab hygiene
 then ranks that tab with the agent — a designated coordinator's or bridge
 target's viewer first, a lane's viewer as that lane — instead of last as an
 unmanaged tab. The name is a tab only: no pane id is read or changed, and a

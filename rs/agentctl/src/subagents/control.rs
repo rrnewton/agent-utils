@@ -3489,6 +3489,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut record = self.load(agent_name)?;
         let previous = record.viewer_tab();
         record.set_viewer_tab(tab.as_deref());
+        if previous != tab {
+            // The creation time describes the old tab (#1225): its
+            // starting grace must not call a dead new viewer unproven.
+            // The same tab keeps its time, and removing the tab already
+            // cleared it above. No new time is stamped here; the paths
+            // that create a tab stamp their own.
+            record.set_viewer_created_at(None);
+        }
         if tab.is_some() {
             record.set_viewer_kind(kind);
         }
@@ -3574,26 +3582,58 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// lifecycle lock first. A kept old name locks the renamed agent,
     /// as the lifecycle lock does.
     pub(crate) fn viewer_lock(&self, agent_name: &str) -> Result<agent_queue::fsio::HeldLock> {
+        let (agent_name, file) = self.viewer_lock_file(agent_name)?;
+        file.lock_exclusive()
+            .map_err(|error| fail(format!("lock the viewer of {agent_name}: {error}")))?;
+        // Unregistered, so threads of one process contend too; nested
+        // viewer paths call the locked helpers, never this again.
+        Ok(agent_queue::fsio::HeldLock::unregistered(file))
+    }
+
+    /// The resolved name and the opened, still unlocked viewer lock
+    /// file of `agent_name`, shared by the blocking lock above and the
+    /// console's try-lock below.
+    fn viewer_lock_file(&self, agent_name: &str) -> Result<(String, File)> {
         name(agent_name)?;
-        let resolved;
         let agent_name = match self.resolve_alias(agent_name)? {
             Some((current, alias)) => {
                 self.note_alias(agent_name, &alias);
-                resolved = current;
-                resolved.as_str()
+                current
             }
-            None => agent_name,
+            None => agent_name.to_owned(),
         };
         agent::create_private_directory(&self.registry, "agent registry", true, true)?;
         let locks = agent_queue::registry::locks_directory(&self.registry);
         agent::create_private_directory(&locks, "agent lock collection", false, true)?;
         let path = locks.join(format!("{agent_name}.viewer.lock"));
         let file = agent::open_private_lock(&path, "agent viewer lock")?;
-        file.lock_exclusive()
-            .map_err(|error| fail(format!("lock the viewer of {agent_name}: {error}")))?;
-        // Unregistered, so threads of one process contend too; nested
-        // viewer paths call the locked helpers, never this again.
-        Ok(agent_queue::fsio::HeldLock::unregistered(file))
+        Ok((agent_name, file))
+    }
+
+    /// Record a running console's own Herdr `tab` as `agent_name`'s
+    /// viewer (#1225 workspace-goal-reconciler, Phase 1), or answer
+    /// `false` when a viewer pass already holds the viewer lock. The
+    /// lock is only tried, never waited on: a busy lock means that
+    /// pass already owns the decision — an ensure-created or in-place
+    /// console commonly starts while its maker still holds it, and
+    /// that maker records the tab — while a wedged pass must not park
+    /// the owner's console. Only contention is busy; a broken lock
+    /// file is an error the console can name. The guard stays
+    /// unregistered, as [`Self::viewer_lock`]'s does, so this thread
+    /// is never re-entrant, and the lock order stays viewer lock, then
+    /// the brief record lock inside [`Self::set_viewer_tab_kind`].
+    pub(crate) fn record_console_viewer(&self, agent_name: &str, tab: &str) -> Result<bool> {
+        let (agent_name, file) = self.viewer_lock_file(agent_name)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => {
+                return Err(fail(format!("lock the viewer of {agent_name}: {error}")));
+            }
+        }
+        let _viewer = agent_queue::fsio::HeldLock::unregistered(file);
+        self.set_viewer_tab_kind(&agent_name, Some(tab.to_owned()), Some("console"))?;
+        Ok(true)
     }
 
     /// Classify every pane of `agent_name`'s recorded viewer `tab`
@@ -3667,7 +3707,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// ensure `agent_name` has a Herdr tab running `agentctl console NAME` in
     /// `workspace`, recorded as its `viewer_tab_id` with kind `console`, and return
     /// that tab. Idempotent: the recorded tab is judged from every pane in it by
-    /// the proof the watch uses (#2791), with its label as the ownership proof, so
+    /// the proof the watch uses (#2791), with a proved console of this agent as
+    /// its own ownership proof and its label as the proof otherwise, so
     /// a live or unproven viewer of this agent is never duplicated and a
     /// missing, blank-shell or stale-tail viewer is replaced unless a pane
     /// runs the console itself.
@@ -3751,9 +3792,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             if !tab_panes.is_empty() {
                 let stale_tail = snapshot.viewer_kind().as_deref() == Some("tail");
-                // Ownership proof: the tab carries this agent's name. A recycled
-                // tab id after a reboot (another agent's shell, the coordinator's
-                // tab) does not, and is never closed or claimed as the viewer.
+                // Ownership proof, short of a proved console below: the tab
+                // carries this agent's name. A recycled tab id after a reboot
+                // (another agent's shell, the coordinator's tab) does not, and
+                // is never closed or claimed as the viewer.
                 let label = self.client.tab_label(tab);
                 let ours = label.as_deref().is_ok_and(|label| label == agent_name);
                 let label_unreadable = label.is_err();
@@ -3771,12 +3813,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let all_idle = states
                     .iter()
                     .all(|state| matches!(state, ViewerPaneState::Idle));
+                let console = states
+                    .iter()
+                    .any(|state| matches!(state, ViewerPaneState::Console));
                 let proof = viewer_proof_from_states(agent_name, tab, &states, stale_tail, young);
-                // A just-created all-idle tab is still starting,
-                // whatever kind the record names. A live or unproven
-                // tab is claimed only when its label is ours or
-                // unreadable; a readable other label is a recycled
-                // id, left open while a fresh console is recorded. A
+                // A pane provably running this agent's console for
+                // this registry is its own ownership proof (#1225):
+                // a hand-run console commonly sits in a shell tab
+                // with another label, and keeping its tab, split or
+                // not, neither closes nor renames anything. A
+                // just-created all-idle tab is still starting,
+                // whatever kind the record names. Otherwise a live
+                // or unproven tab is claimed only when its label is
+                // ours or unreadable; a readable other label is a
+                // recycled id, left open while a fresh console is
+                // recorded. A
                 // stale or all-idle dead tab is replaced even when
                 // its label cannot be read (closing it still needs
                 // ours below); the only other dead shape, a sole
@@ -3786,7 +3837,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // that listing missed or saw idle is still kept, and
                 // withholding the close alone would not stop a fresh
                 // console being created and recorded over it.
-                let keep = (young && all_idle)
+                let keep = console
+                    || (young && all_idle)
                     || (protected && matches!(&proof, HeadlessViewerProof::StaleTail(_)))
                     || match proof {
                         HeadlessViewerProof::Live | HeadlessViewerProof::Unproven(_) => {

@@ -35,6 +35,20 @@ fn record_viewer(manager: &ManagedAgents<'_, Fake>, tab: &str, kind: &str) {
         .unwrap();
 }
 
+/// A young creation time on the recorded viewer, truncated so the
+/// record round-trips it exactly.
+fn plant_young_viewer_created(manager: &ManagedAgents<'_, Fake>) -> f64 {
+    let young = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        .trunc();
+    let mut record = manager.load("lead").unwrap();
+    record.set_viewer_created_at(Some(young));
+    manager.save(&record).unwrap();
+    young
+}
+
 fn push_pane(fixture: &Fixture, pane: &str, tab: &str, workspace: &str) {
     fixture.client.panes.lock().unwrap().push(Pane {
         pane_id: pane.to_owned(),
@@ -233,6 +247,85 @@ fn a_recycled_tab_id_naming_another_agent_is_never_closed_or_claimed() {
         fixture.client.panes.lock().unwrap().len(),
         2,
         "the other tab's pane survives beside the new console"
+    );
+}
+
+#[test]
+fn a_hand_run_console_tab_does_not_carry_the_old_tabs_creation_grace() {
+    // #1225 Phase 1: the console's own tab replaces a stale recorded
+    // one, and the old tab's young creation time goes with it, so its
+    // grace cannot call a dead new viewer unproven. The same tab keeps
+    // its time, because an ensure-created console may still be starting.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "tail");
+    plant_young_viewer_created(&manager);
+    assert!(manager.record_console_viewer("lead", "w1:t9").unwrap());
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.viewer_tab().as_deref(), Some("w1:t9"));
+    assert_eq!(record.viewer_kind().as_deref(), Some("console"));
+    assert_eq!(record.viewer_created_at(), None);
+    let young = plant_young_viewer_created(&manager);
+    assert!(manager.record_console_viewer("lead", "w1:t9").unwrap());
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.viewer_tab().as_deref(), Some("w1:t9"));
+    assert_eq!(record.viewer_kind().as_deref(), Some("console"));
+    assert_eq!(record.viewer_created_at(), Some(young));
+}
+
+#[test]
+fn a_console_defers_to_a_running_viewer_pass() {
+    // #1225 Phase 1: a held viewer lock is contention, not an error,
+    // and changes no field; once the holder drops, the same call
+    // records, so the case proves contention, not a broken registry.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "tail");
+    let young = plant_young_viewer_created(&manager);
+    let holder = manager.viewer_lock("lead").unwrap();
+    assert!(!manager.record_console_viewer("lead", "w1:t9").unwrap());
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.viewer_tab().as_deref(), Some("w1:t5"));
+    assert_eq!(record.viewer_kind().as_deref(), Some("tail"));
+    assert_eq!(record.viewer_created_at(), Some(young));
+    drop(holder);
+    assert!(manager.record_console_viewer("lead", "w1:t9").unwrap());
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.viewer_tab().as_deref(), Some("w1:t9"));
+    assert_eq!(record.viewer_kind().as_deref(), Some("console"));
+    assert_eq!(record.viewer_created_at(), None);
+}
+
+#[test]
+fn a_proved_console_is_kept_whatever_its_tab_label_says() {
+    // #1225 Phase 1: a hand-run console commonly sits in a shell tab
+    // with another label. Its foreground argv already proved this
+    // agent and this registry, so the wrapper ensure path keeps that
+    // tab instead of leaving it open beside a fresh duplicate. The
+    // recycled-id case above stays the negative control for a busy
+    // non-console tab, and another agent's console proves nothing here.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    record_viewer(&manager, "w1:t5", "console");
+    push_pane(&fixture, "w1:p5", "w1:t5", "w1");
+    relabel(&fixture, "w1:t5", "scratch");
+    pane_busy(&fixture);
+    plant_foreground(&fixture, "w1:p5", console_argv(&fixture, "lead"));
+    let tab = manager.ensure_headless_viewer("lead", "w1").unwrap();
+    assert_eq!(tab, "w1:t5", "the proved console keeps its tab");
+    assert_eq!(creates(&fixture), 0, "no duplicate tab was created");
+    assert!(fixture.client.viewer_commands.lock().unwrap().is_empty());
+    assert!(fixture.client.closed_tabs.lock().unwrap().is_empty());
+    // The same tab running another agent's console is a recycled id:
+    // left open, never closed, while a fresh console is recorded.
+    plant_foreground(&fixture, "w1:p5", console_argv(&fixture, "other"));
+    let tab = manager.ensure_headless_viewer("lead", "w1").unwrap();
+    assert_ne!(tab, "w1:t5");
+    assert_eq!(creates(&fixture), 1);
+    assert_eq!(fixture.client.viewer_commands.lock().unwrap().len(), 1);
+    assert!(
+        fixture.client.closed_tabs.lock().unwrap().is_empty(),
+        "the other agent's console tab was closed"
     );
 }
 

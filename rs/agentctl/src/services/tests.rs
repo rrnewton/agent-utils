@@ -583,7 +583,7 @@ impl Host for Fake {
             return Some(version.clone());
         }
         self.binary_commit(binary)
-            .map(|commit| format!("agentctl 0.2.0\ncommit {commit}\n"))
+            .map(|commit| format!("agentctl 0.2.2\ncommit {commit}\n"))
     }
 
     fn file_sha256(&self, path: &Path) -> Option<String> {
