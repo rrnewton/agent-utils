@@ -1755,7 +1755,8 @@ fn host_scoped_accepts_from_pins_the_sending_host() {
             "body",
         );
         let answer = accept(&ctx, &envelope, &fake).expect("accept");
-        (answer, fake.pastes.lock().expect("pastes").len())
+        let delivered = fake.pastes.lock().expect("pastes").len();
+        (answer, delivered)
     };
     let (answer, delivered) = attempt(
         "tm-alpha-7790000000000001",
@@ -1943,7 +1944,8 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
             "body",
         );
         let answer = accept(&ctx, &envelope, &fake).expect("accept");
-        (answer, fake.pastes.lock().expect("pastes").len())
+        let delivered = fake.pastes.lock().expect("pastes").len();
+        (answer, delivered)
     };
     // No rule for alpha at all: same-host default accepts.
     let (answer, delivered) = attempt(&state, "tm-alpha-7790000000000011", &json!([]));
