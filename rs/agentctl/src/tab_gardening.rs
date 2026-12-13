@@ -7,9 +7,12 @@
 //! the runner detection the status, team-verify, and turnover surfaces
 //! share. Exactly one runner gardens a registry: the `agentctl watch`
 //! keeper (`agent-watch.service`, its `tab_hygiene` duty on by default)
-//! or the per-registry tab-hygiene timer pair as fallback. Detection
-//! reads only those exact unit names and the watch health file; it
-//! never lists other units.
+//! or the per-registry tab-hygiene timer pair as fallback. On a host
+//! without systemd, a long-running `agentctl watch` under any
+//! supervisor is the third runner, `foreground` (#3208), proven by the
+//! record it writes after each pass. Detection reads only those exact
+//! unit names, the watch health file and that record; it never lists
+//! other units.
 //!
 //! Exit-code precedence for `tabs check`: 0 when no violation and no
 //! unproven row exists, 1 when at least one violation is proven (a
@@ -341,6 +344,136 @@ pub struct HealthFacts {
     pub tab_since: BTreeMap<String, f64>,
 }
 
+/// The foreground-runner record a long-running `agentctl watch`
+/// writes in the registry after each pass with the `tab_hygiene` duty
+/// on (#3208 tab-gardening-foreground-runner): the proof a watch run
+/// under any supervisor, on a host without systemd, is gardening.
+pub const FOREGROUND_FILE: &str = "tab-hygiene-foreground.json";
+/// Schema of [`FOREGROUND_FILE`].
+pub const FOREGROUND_SCHEMA: &str = "agentctl-tab-hygiene-foreground/v1";
+/// The fix for a foreground runner that stopped or went stale.
+const FOREGROUND_FIX: &str = "restart the supervised agentctl --registry REGISTRY watch \
+     (agentctl userguide: Hosts without systemd), or run agentctl tabs enable where systemd runs";
+
+/// What the foreground-runner record says, plus the recorded pid's
+/// liveness now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForegroundFacts {
+    /// The watch process id.
+    pub pid: Option<u64>,
+    /// The watch process's `/proc` start ticks when it wrote the record.
+    pub pid_start: Option<String>,
+    /// The boot the record was written in.
+    pub boot_id: Option<String>,
+    /// When the watch's last pass finished (Unix seconds).
+    pub checked_at: Option<f64>,
+    /// The watch's pass interval in seconds.
+    pub interval_seconds: Option<f64>,
+    /// The recorded pid's start ticks now; `None` when no live
+    /// (non-zombie) process has that pid.
+    pub live_start: Option<String>,
+}
+
+impl ForegroundFacts {
+    /// Whether the recorded process is still the one running: pid
+    /// alive with the recorded start ticks, in this boot.
+    fn live(&self, boot_id: Option<&str>) -> bool {
+        self.liveness_problem(boot_id).is_none()
+    }
+
+    /// Why the recorded process is not provably the one running.
+    fn liveness_problem(&self, boot_id: Option<&str>) -> Option<String> {
+        let (Some(pid), Some(start)) = (self.pid, self.pid_start.as_deref()) else {
+            return Some("the foreground watch record names no pid and start time".to_owned());
+        };
+        match (boot_id, self.boot_id.as_deref()) {
+            (Some(boot), Some(recorded)) if boot != recorded => {
+                return Some("the foreground watch record belongs to another boot".to_owned());
+            }
+            (_, None) => {
+                return Some("the foreground watch record names no boot".to_owned());
+            }
+            _ => {}
+        }
+        match self.live_start.as_deref() {
+            None => Some(format!(
+                "the foreground watch (pid {pid}) is no longer running"
+            )),
+            Some(now) if now != start => Some(format!(
+                "the foreground watch's pid {pid} now belongs to another process"
+            )),
+            Some(_) => None,
+        }
+    }
+
+    /// How old a last pass may be and still read fresh: the health
+    /// bound, or three intervals for a slower watch.
+    fn fresh_bound(&self) -> f64 {
+        HEALTH_FRESH_SECONDS.max(3.0 * self.interval_seconds.unwrap_or(0.0))
+    }
+}
+
+/// The `/proc` start ticks (field 22) of a live, non-zombie pid.
+fn live_start_ticks(pid: u64) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18).map(str::to_owned)
+}
+
+/// Whether this process runs inside the keeper unit's cgroup: the
+/// keeper's own watch is the systemd runner, never a foreground one.
+fn in_keeper_cgroup() -> bool {
+    fs::read_to_string("/proc/self/cgroup").is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.ends_with(&format!("/{KEEPER_UNIT}")))
+    })
+}
+
+/// Record this watch process as the registry's foreground runner
+/// after a pass (#3208). A watch inside the keeper unit records
+/// nothing: it is the systemd runner.
+///
+/// # Errors
+///
+/// The record cannot be written.
+pub fn write_foreground_record(registry: &Path, host: &dyn Host, interval: Duration) -> Result<()> {
+    if in_keeper_cgroup() {
+        return Ok(());
+    }
+    let pid = u64::from(std::process::id());
+    write_json_atomic(
+        &registry.join(FOREGROUND_FILE),
+        &json!({
+            "schema": FOREGROUND_SCHEMA,
+            "pid": pid,
+            "pid_start": live_start_ticks(pid),
+            "boot_id": host.boot_id().ok(),
+            "checked_at": host.now(),
+            "interval_seconds": interval.as_secs_f64(),
+        }),
+    )
+}
+
+/// Read the foreground-runner record and probe its pid, read-only.
+fn foreground_facts(registry: &Path) -> Option<ForegroundFacts> {
+    let record = crate::restore::read_report(&registry.join(FOREGROUND_FILE))?;
+    if record["schema"] != FOREGROUND_SCHEMA {
+        return None;
+    }
+    let pid = record["pid"].as_u64();
+    Some(ForegroundFacts {
+        pid,
+        pid_start: record["pid_start"].as_str().map(str::to_owned),
+        boot_id: record["boot_id"].as_str().map(str::to_owned),
+        checked_at: record["checked_at"].as_f64(),
+        interval_seconds: record["interval_seconds"].as_f64(),
+        live_start: pid.and_then(live_start_ticks),
+    })
+}
+
 /// Everything runner detection knows about one registry, read-only.
 #[derive(Clone, Debug)]
 pub struct RunnerFacts {
@@ -378,6 +511,8 @@ pub struct RunnerFacts {
     pub timer_pass_boot: Option<String>,
     /// How many closed bare shells the timer state names.
     pub timer_closed: Option<usize>,
+    /// The foreground-runner record, when one is readable (#3208).
+    pub foreground: Option<ForegroundFacts>,
     /// This boot's id, when readable.
     pub boot_id: Option<String>,
     /// Detection time (Unix seconds).
@@ -584,6 +719,7 @@ pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path
         timer_closed: timer_state
             .as_ref()
             .and_then(|state| state["closed_bare_shells"].as_array().map(Vec::len)),
+        foreground: foreground_facts(registry),
         boot_id: host.boot_id().ok(),
         now: host.now(),
     }
@@ -594,7 +730,7 @@ pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path
 pub struct RunnerVerdict {
     /// `on`, `off`, `pinned-off`, or `unknown`.
     pub state: &'static str,
-    /// `watch`, `timer`, or `none`.
+    /// `watch`, `timer`, `foreground` (#3208), or `none`.
     pub via: &'static str,
     /// The runner unit, when one is named.
     pub unit: Option<String>,
@@ -661,6 +797,17 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
     let keeper_active = facts.keeper == UnitProbe::Active;
     let timer_active = facts.timer == UnitProbe::Active;
     let keeper_ours = keeper_active && facts.keeper_serves == Some(true);
+    let foreground_live = facts
+        .foreground
+        .as_ref()
+        .is_some_and(|foreground| foreground.live(facts.boot_id.as_deref()));
+    let foreground_pass = || {
+        facts
+            .foreground
+            .as_ref()
+            .and_then(|foreground| foreground.checked_at)
+            .map(|checked| json!({"checked_at": checked}))
+    };
     let last_pass = if keeper_ours {
         facts.health.as_ref().and_then(|health| {
             health.checked_at.map(|checked| {
@@ -680,13 +827,15 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
             pass
         })
     } else {
-        None
+        foreground_pass()
     };
     if let Some(reason) = facts.pin.display_reason() {
         let (via, unit) = if keeper_ours {
             ("watch", Some(KEEPER_UNIT.to_owned()))
         } else if timer_active {
             ("timer", Some(timer_name.clone()))
+        } else if foreground_live {
+            ("foreground", None)
         } else {
             ("none", None)
         };
@@ -708,6 +857,31 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
             detail: "both the keeper and the timer are active".to_owned(),
             problem: Some(format!(
                 "both {KEEPER_UNIT} and {timer_name} are active; exactly one runner may garden a registry"
+            )),
+            unknown_reason: None,
+            last_pass,
+        };
+    }
+    // Exactly one runner (#3208): a live foreground watch beside an
+    // active systemd runner is a proven conflict.
+    if foreground_live && (keeper_ours || timer_active) {
+        let (via, unit) = if keeper_ours {
+            ("watch", KEEPER_UNIT.to_owned())
+        } else {
+            ("timer", timer_name.clone())
+        };
+        let pid = facts
+            .foreground
+            .as_ref()
+            .and_then(|foreground| foreground.pid)
+            .unwrap_or_default();
+        return RunnerVerdict {
+            state: "on",
+            via,
+            unit: Some(unit.clone()),
+            detail: format!("both {unit} and a foreground agentctl watch (pid {pid}) are active"),
+            problem: Some(format!(
+                "a foreground agentctl watch (pid {pid}) gardens while {unit} is active; exactly one runner may garden a registry"
             )),
             unknown_reason: None,
             last_pass,
@@ -899,6 +1073,11 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
             last_pass,
         };
     }
+    // No systemd runner gardens: a foreground watch's record decides
+    // (#3208), even where systemctl cannot run at all.
+    if let Some(foreground) = &facts.foreground {
+        return foreground_verdict(facts, foreground, last_pass);
+    }
     if matches!(facts.keeper, UnitProbe::Unknown(_)) || matches!(facts.timer, UnitProbe::Unknown(_))
     {
         let reason = match (&facts.keeper, &facts.timer) {
@@ -936,6 +1115,73 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
     }
 }
 
+/// Judge a foreground-runner record when no systemd runner gardens
+/// (#3208): on while its process is the one that wrote it, in this
+/// boot, with a fresh pass and the duty on; off otherwise.
+fn foreground_verdict(
+    facts: &RunnerFacts,
+    foreground: &ForegroundFacts,
+    last_pass: Option<Value>,
+) -> RunnerVerdict {
+    let verdict = |state, detail: String, problem: Option<String>, unknown_reason| RunnerVerdict {
+        state,
+        via: "foreground",
+        unit: None,
+        detail,
+        problem,
+        unknown_reason,
+        last_pass: last_pass.clone(),
+    };
+    if !facts.duty_known {
+        return verdict(
+            "unknown",
+            "the tab_hygiene duty cannot be read".to_owned(),
+            None,
+            Some("the tab_hygiene duty cannot be read from the watch configuration".to_owned()),
+        );
+    }
+    if !facts.duty_on {
+        let detail = "the tab_hygiene duty is off".to_owned();
+        return verdict(
+            "off",
+            detail,
+            Some("the foreground watch record stands with the tab_hygiene duty off".to_owned()),
+            None,
+        );
+    }
+    let problem = foreground
+        .liveness_problem(facts.boot_id.as_deref())
+        .or_else(|| match foreground.checked_at {
+            None => Some("the foreground watch record names no pass time".to_owned()),
+            Some(checked) if facts.now - checked > foreground.fresh_bound() => Some(format!(
+                "the foreground watch's last pass is stale (last pass {:.0}s ago)",
+                facts.now - checked
+            )),
+            Some(_) => None,
+        });
+    match problem {
+        Some(problem) => verdict("off", problem.clone(), Some(problem), None),
+        None => verdict(
+            "on",
+            format!(
+                "a foreground agentctl watch (pid {}) is running and its last pass is fresh with tab_hygiene on",
+                foreground.pid.unwrap_or_default()
+            ),
+            None,
+            None,
+        ),
+    }
+}
+
+/// The remedy for a foreground watch beside an active systemd runner.
+fn foreground_both_fix(unit: &str) -> String {
+    format!(
+        "stop one runner: stop the supervised foreground agentctl watch to keep {unit}, \
+         or systemctl --user disable --now {unit} to keep the foreground watch, \
+         then rerun agentctl tabs check"
+    )
+}
+
 /// The both-runners-active remedy (#2878 S7): `tabs enable`
 /// refuses while both runners run, so the fix disables one runner
 /// first, then runs the kept runner's enable to clear the other
@@ -960,8 +1206,15 @@ fn both_active_fix(timer_name: &str) -> String {
 pub fn status_object(registry: &Path, facts: &RunnerFacts, verdict: &RunnerVerdict) -> Value {
     let (detail, fix) = match (&verdict.problem, verdict.state) {
         (Some(problem), "on") => {
+            let foreground_conflict = verdict.via != "foreground"
+                && facts
+                    .foreground
+                    .as_ref()
+                    .is_some_and(|foreground| foreground.live(facts.boot_id.as_deref()));
             let fix = if verdict.via == "watch" && facts.timer == UnitProbe::Active {
                 both_active_fix(&timer_unit(registry))
+            } else if foreground_conflict {
+                foreground_both_fix(verdict.unit.as_deref().unwrap_or(KEEPER_UNIT))
             } else if verdict.via == "timer" {
                 "agentctl tabs enable --timer".to_owned()
             } else {
@@ -971,7 +1224,9 @@ pub fn status_object(registry: &Path, facts: &RunnerFacts, verdict: &RunnerVerdi
         }
         _ => (
             verdict.detail.clone(),
-            if verdict.state == "off" {
+            if verdict.state == "off" && verdict.via == "foreground" {
+                json!(FOREGROUND_FIX)
+            } else if verdict.state == "off" {
                 json!("agentctl tabs enable")
             } else {
                 Value::Null
@@ -1172,12 +1427,18 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
         // keeper's boot presence directly, so name that.
         let both_active =
             facts.runner["keeper"]["active"] == true && facts.runner["timer"]["active"] == true;
+        let foreground_conflict =
+            facts.runner["foreground"]["live"] == true && facts.verdict.via != "foreground";
         let fix = if both_active {
             both_active_fix(
                 facts.runner["timer"]["unit"]
                     .as_str()
                     .unwrap_or("the tab-hygiene timer"),
             )
+        } else if foreground_conflict {
+            foreground_both_fix(facts.verdict.unit.as_deref().unwrap_or(KEEPER_UNIT))
+        } else if facts.verdict.via == "foreground" {
+            FOREGROUND_FIX.to_owned()
         } else if facts.verdict.state == "on" && facts.verdict.via == "timer" {
             ENABLE_TIMER_FIX.to_owned()
         } else {
@@ -1189,10 +1450,19 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
             Some(fix),
         ));
     } else if let Some(reason) = &facts.verdict.unknown_reason {
+        // A probe that cannot run at all (no systemd) names the
+        // foreground runner as the way to prove gardening (#3208).
+        let fix = if facts.verdict.via == "none" {
+            "read the runner units with systemctl --user show; on a host without systemd, \
+             run agentctl --registry REGISTRY watch under a supervisor \
+             (agentctl userguide: Hosts without systemd)"
+        } else {
+            "read the runner units with systemctl --user show"
+        };
         unproven.push(CheckRow::new(
             "runner-unproven",
             reason.clone(),
-            Some("read the runner units with systemctl --user show".to_owned()),
+            Some(fix.to_owned()),
         ));
     }
     if let Some(error) = &facts.config_error {
@@ -1394,6 +1664,11 @@ fn runner_json(facts: &RunnerFacts, verdict: &RunnerVerdict, registry: &Path) ->
         "unit": verdict.unit,
         "keeper": {"unit": KEEPER_UNIT, "active": active(&facts.keeper)},
         "timer": {"unit": timer_unit(registry), "active": active(&facts.timer)},
+        "foreground": facts.foreground.as_ref().map(|foreground| json!({
+            "pid": foreground.pid,
+            "live": foreground.live(facts.boot_id.as_deref()),
+            "checked_at": foreground.checked_at,
+        })),
         "duty_tab_hygiene": if facts.duty_known { json!(facts.duty_on) } else { Value::Null },
     })
 }
@@ -3226,6 +3501,7 @@ mod tests {
             timer_last_pass: None,
             timer_pass_boot: None,
             timer_closed: None,
+            foreground: None,
             boot_id: Some(BOOT.to_owned()),
             now: NOW,
         }
@@ -3424,6 +3700,194 @@ mod tests {
         assert_eq!(verdict.state, "unknown");
         assert!(verdict.unknown_reason.is_some());
         assert_eq!(off_warning(&verdict), None);
+    }
+
+    fn live_foreground() -> ForegroundFacts {
+        ForegroundFacts {
+            pid: Some(4242),
+            pid_start: Some("777".to_owned()),
+            boot_id: Some(BOOT.to_owned()),
+            checked_at: Some(NOW - 30.0),
+            interval_seconds: Some(60.0),
+            live_start: Some("777".to_owned()),
+        }
+    }
+
+    #[test]
+    fn foreground_runner_verdicts() {
+        // #3208 tab-gardening-foreground-runner.
+        let registry = Path::new("/reg");
+        let unprobeable = |f: &mut RunnerFacts| {
+            f.keeper = UnitProbe::Unknown("cannot run systemctl".to_owned());
+            f.timer = UnitProbe::Unknown("cannot run systemctl".to_owned());
+        };
+        // Fresh and live with no systemctl at all: on via foreground.
+        let mut on = facts();
+        unprobeable(&mut on);
+        on.foreground = Some(live_foreground());
+        let verdict = runner_verdict(&on, registry);
+        assert_eq!(
+            (verdict.state, verdict.via),
+            ("on", "foreground"),
+            "{verdict:?}"
+        );
+        assert!(verdict.problem.is_none() && verdict.unknown_reason.is_none());
+        assert_eq!(
+            verdict.last_pass.as_ref().unwrap()["checked_at"],
+            NOW - 30.0
+        );
+        assert_eq!(off_warning(&verdict), None);
+        // The same with systemd present and both units inactive.
+        let mut inactive = on.clone();
+        inactive.keeper = UnitProbe::Inactive;
+        inactive.timer = UnitProbe::Inactive;
+        assert_eq!(runner_verdict(&inactive, registry).state, "on");
+        // Each broken record is off via foreground, with its reason
+        // and the foreground fix.
+        for (mutate, expect) in [
+            (
+                (|f: &mut ForegroundFacts| f.checked_at = Some(NOW - 1_000.0))
+                    as fn(&mut ForegroundFacts),
+                "stale",
+            ),
+            (
+                |f: &mut ForegroundFacts| f.live_start = None,
+                "no longer running",
+            ),
+            (
+                |f: &mut ForegroundFacts| f.live_start = Some("778".to_owned()),
+                "another process",
+            ),
+            (
+                |f: &mut ForegroundFacts| f.boot_id = Some("boot-b".to_owned()),
+                "another boot",
+            ),
+            (|f: &mut ForegroundFacts| f.pid_start = None, "no pid"),
+        ] {
+            let mut broken = on.clone();
+            mutate(broken.foreground.as_mut().unwrap());
+            let verdict = runner_verdict(&broken, registry);
+            assert_eq!(
+                (verdict.state, verdict.via),
+                ("off", "foreground"),
+                "{verdict:?}"
+            );
+            assert!(verdict.detail.contains(expect), "{}", verdict.detail);
+            assert!(verdict.problem.is_some());
+            let object = status_object(registry, &broken, &verdict);
+            assert_eq!(object["fix"], FOREGROUND_FIX);
+        }
+        // A slower watch's interval widens the freshness bound.
+        let mut slow = on.clone();
+        let foreground = slow.foreground.as_mut().unwrap();
+        foreground.interval_seconds = Some(3_600.0);
+        foreground.checked_at = Some(NOW - 3_000.0);
+        assert_eq!(runner_verdict(&slow, registry).state, "on");
+        // Duty off or unreadable is never on.
+        let mut duty_off = on.clone();
+        duty_off.duty_on = false;
+        assert_eq!(runner_verdict(&duty_off, registry).state, "off");
+        let mut duty_unknown = on.clone();
+        duty_unknown.duty_known = false;
+        assert_eq!(runner_verdict(&duty_unknown, registry).state, "unknown");
+        // A pin holds it, naming the runner.
+        let mut pinned = on.clone();
+        pinned.pin = PinState::Present("demo".to_owned());
+        let verdict = runner_verdict(&pinned, registry);
+        assert_eq!((verdict.state, verdict.via), ("pinned-off", "foreground"));
+        // Both runners: a live foreground watch beside the keeper or
+        // the timer is on with a proven conflict and the stop-one fix.
+        let mut keeper = facts();
+        keeper.keeper = UnitProbe::Active;
+        keeper.keeper_serves = Some(true);
+        keeper.health = Some(fresh_health());
+        keeper.foreground = Some(live_foreground());
+        let verdict = runner_verdict(&keeper, registry);
+        assert_eq!((verdict.state, verdict.via), ("on", "watch"));
+        assert!(verdict
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("exactly one runner"));
+        let object = status_object(registry, &keeper, &verdict);
+        assert!(
+            object["fix"].as_str().unwrap().contains("stop one runner"),
+            "{object}"
+        );
+        let mut timer = facts();
+        timer.timer = UnitProbe::Active;
+        timer.timer_last_pass = Some(NOW - 60.0);
+        timer.foreground = Some(live_foreground());
+        let verdict = runner_verdict(&timer, registry);
+        assert_eq!((verdict.state, verdict.via), ("on", "timer"));
+        assert!(verdict.problem.as_deref().unwrap().contains("foreground"));
+        // A dead foreground record beside the keeper is no conflict:
+        // the keeper's own verdict stands.
+        keeper.foreground.as_mut().unwrap().live_start = None;
+        let verdict = runner_verdict(&keeper, registry);
+        assert_eq!((verdict.state, verdict.via), ("on", "watch"));
+        assert!(verdict.problem.is_none(), "{verdict:?}");
+        // No record and no systemctl: unknown, as before.
+        let mut bare = facts();
+        unprobeable(&mut bare);
+        assert_eq!(runner_verdict(&bare, registry).state, "unknown");
+    }
+
+    #[test]
+    fn foreground_runner_check_rows() {
+        let registry = Path::new("/reg");
+        let judged = |runner_facts: &RunnerFacts| {
+            let verdict = runner_verdict(runner_facts, registry);
+            let mut check = check_facts();
+            check.runner = runner_json(runner_facts, &verdict, registry);
+            check.verdict = verdict;
+            check
+        };
+        let mut on = facts();
+        on.keeper = UnitProbe::Unknown("cannot run systemctl".to_owned());
+        on.timer = UnitProbe::Unknown("cannot run systemctl".to_owned());
+        let mut bare = on.clone();
+        on.foreground = Some(live_foreground());
+        // A live foreground runner proves the runner row clean.
+        let check = judged(&on);
+        let (violations, _, unproven, exit) = evaluate_check(&check);
+        assert_eq!(exit, 0, "{:?} {:?}", violations, unproven);
+        assert_eq!(check.runner["via"], "foreground");
+        assert_eq!(check.runner["foreground"]["live"], true);
+        assert!(check_report(&check)
+            .text
+            .ends_with("agentctl tabs check: ok: all tab invariants hold (own workspace w1, runner foreground)"));
+        // A dead one is the hygiene-daemon-dead violation with the
+        // foreground fix.
+        on.foreground.as_mut().unwrap().live_start = None;
+        let (violations, _, _, exit) = evaluate_check(&judged(&on));
+        assert_eq!(exit, 1);
+        assert_eq!(names(&violations), ["hygiene-daemon-dead"]);
+        assert_eq!(violations[0].fix.as_deref(), Some(FOREGROUND_FIX));
+        // No record and no systemctl: unproven, the fix naming the
+        // foreground option.
+        bare.foreground = None;
+        let (_, _, unproven, exit) = evaluate_check(&judged(&bare));
+        assert_eq!(exit, 2);
+        assert_eq!(names(&unproven), ["runner-unproven"]);
+        assert!(unproven[0]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("Hosts without systemd"));
+        // Both runners: violation naming stop-one.
+        let mut both = facts();
+        both.keeper = UnitProbe::Active;
+        both.keeper_serves = Some(true);
+        both.health = Some(fresh_health());
+        both.foreground = Some(live_foreground());
+        let (violations, _, _, exit) = evaluate_check(&judged(&both));
+        assert_eq!(exit, 1);
+        assert!(violations[0]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("stop one runner"));
     }
 
     fn check_facts() -> CheckFacts {

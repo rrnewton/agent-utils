@@ -990,6 +990,27 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
                        hygiene.get("state") == "off" and hygiene.get("via") == "none"
                        and hygiene.get("fix") == "agentctl tabs enable",
                        f"off state not reported: {hygiene!r}")
+        # Foreground runner (#3208): no systemd runner active, a
+        # record naming this live process, fresh and same-boot, is on
+        # via foreground in both editions; a dead pid is off with the
+        # foreground fix. The records are removed before later phases.
+        own_start = Path(f"/proc/{os.getpid()}/stat").read_text().rpartition(")")[2].split()[19]
+        for phase, pid in (("on", os.getpid()), ("off", 2**22 + 12345)):
+            for registry in registries:
+                (registry / "tab-hygiene-foreground.json").write_text(json.dumps({
+                    "schema": "agentctl-tab-hygiene-foreground/v1",
+                    "pid": pid, "pid_start": own_start, "boot_id": boot,
+                    "checked_at": time.time(), "interval_seconds": 60.0,
+                }))
+            python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-foreground-{phase}",
+                              ("status", "worker", *_COMMON))
+            hygiene = status_of(python)
+            report.require(f"{label}/tab-hygiene-foreground-{phase}-state",
+                           hygiene.get("state") == phase and hygiene.get("via") == "foreground"
+                           and (phase == "on" or "Hosts without systemd" in str(hygiene.get("fix"))),
+                           f"foreground {phase} state not reported: {hygiene!r}")
+        for registry in registries:
+            (registry / "tab-hygiene-foreground.json").unlink()
         # Timer on: same-boot fresh pass.
         mode_file.write_text("timer")
         timer_state(boot, time.time())

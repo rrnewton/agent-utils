@@ -1,12 +1,13 @@
 ---
 title: 'tab-gardening-foreground-runner: prove a supervised agentctl watch on a host without systemd'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 labels:
 - agentctl
 created_at: 2026-12-13T22:49:16.627179292+00:00
-updated_at: 2026-12-13T22:49:16.627179292+00:00
+updated_at: 2026-12-13T22:57:07.517881315+00:00
+closed_at: 2026-12-13T22:57:07.517880929+00:00
 ---
 
 # Description

@@ -21,6 +21,12 @@ PIN_FILE = "tab-hygiene.pin"
 KEEPER_UNIT = "agent-watch.service"
 OFF_WARNING = "agentctl: warning: tab hygiene is off; run `agentctl tabs enable` to turn it on"
 HEALTH_FRESH_SECONDS = 900.0
+FOREGROUND_FILE = "tab-hygiene-foreground.json"
+FOREGROUND_SCHEMA = "agentctl-tab-hygiene-foreground/v1"
+FOREGROUND_FIX = (
+    "restart the supervised agentctl --registry REGISTRY watch "
+    "(agentctl userguide: Hosts without systemd), or run agentctl tabs enable where systemd runs"
+)
 
 
 def _timer_unit(registry: Path) -> str:
@@ -512,6 +518,58 @@ def _health_problem(health: dict[str, object] | None, boot_id: str | None, now: 
     return "the watch health file names no tab_hygiene duty"
 
 
+def _live_start_ticks(pid: int) -> str | None:
+    """The /proc start ticks (field 22) of a live, non-zombie pid."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    _head, sep, rest = stat.rpartition(")")
+    fields = rest.split()
+    if not sep or len(fields) < 20 or fields[0] in ("Z", "X"):
+        return None
+    return fields[19]
+
+
+def _foreground_record(registry: Path) -> dict[str, object] | None:
+    """The foreground-runner record a supervised `agentctl watch`
+    writes after each pass (#3208), with the recorded pid's liveness."""
+    _ok, document = _read_json(registry / FOREGROUND_FILE)
+    if not isinstance(document, dict) or document.get("schema") != FOREGROUND_SCHEMA:
+        return None
+    pid = document.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+        pid = None
+    pid_start = document.get("pid_start")
+    boot = document.get("boot_id")
+    return {
+        "pid": pid,
+        "pid_start": pid_start if isinstance(pid_start, str) else None,
+        "boot_id": boot if isinstance(boot, str) else None,
+        "checked_at": _number_value(document.get("checked_at")),
+        "interval_seconds": _number_value(document.get("interval_seconds")),
+        "live_start": _live_start_ticks(pid) if pid is not None else None,
+    }
+
+
+def _foreground_liveness_problem(record: dict[str, object], boot_id: str | None) -> str | None:
+    pid = record["pid"]
+    start = record["pid_start"]
+    if pid is None or start is None:
+        return "the foreground watch record names no pid and start time"
+    recorded_boot = record["boot_id"]
+    if boot_id is not None and recorded_boot is not None and boot_id != recorded_boot:
+        return "the foreground watch record belongs to another boot"
+    if recorded_boot is None:
+        return "the foreground watch record names no boot"
+    live = record["live_start"]
+    if live is None:
+        return f"the foreground watch (pid {pid}) is no longer running"
+    if live != start:
+        return f"the foreground watch's pid {pid} now belongs to another process"
+    return None
+
+
 def tab_hygiene_status(registry: Path) -> dict[str, object]:
     """The per-registry `tab_hygiene` object status and list carry."""
     now = time.time()
@@ -565,6 +623,10 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             health = {str(key): value for key, value in document.items()}
     duty_on, duty_known = _duty(registry)
     pin_reason = _pin_reason(registry)
+    foreground = _foreground_record(registry)
+    foreground_live = (
+        foreground is not None and _foreground_liveness_problem(foreground, boot_id) is None
+    )
     timer_failed: bool | None = None
     timer_never_ran = False
     props = (
@@ -604,10 +666,15 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
                 closed = health.get("closed_bare_shells")
                 if isinstance(closed, list):
                     last_pass["closed_bare_shells"] = len(closed)
-    elif timer_active and timer_last_pass is not None:
-        last_pass = {"checked_at": timer_last_pass}
-        if timer_closed is not None:
-            last_pass["closed_bare_shells"] = timer_closed
+    elif timer_active:
+        if timer_last_pass is not None:
+            last_pass = {"checked_at": timer_last_pass}
+            if timer_closed is not None:
+                last_pass["closed_bare_shells"] = timer_closed
+    elif foreground is not None:
+        foreground_checked = foreground["checked_at"]
+        if isinstance(foreground_checked, float):
+            last_pass = {"checked_at": foreground_checked}
 
     def verdict(
         state: str,
@@ -625,7 +692,9 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             fix_value: str | None = fix
         else:
             fix_value = fix if fix is not None else (
-                "agentctl tabs enable" if state == "off" else None
+                (FOREGROUND_FIX if via == "foreground" else "agentctl tabs enable")
+                if state == "off"
+                else None
             )
         return {
             "state": state,
@@ -643,6 +712,8 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             return verdict("pinned-off", "watch", KEEPER_UNIT, f"pinned off: {pin_reason}")
         if timer_active:
             return verdict("pinned-off", "timer", timer_name, f"pinned off: {pin_reason}")
+        if foreground_live:
+            return verdict("pinned-off", "foreground", None, f"pinned off: {pin_reason}")
         return verdict("pinned-off", "none", None, f"pinned off: {pin_reason}")
     if keeper_ours and timer_active:
         return verdict(
@@ -660,6 +731,27 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
                 f"timer's boot listing), or systemctl --user disable --now {KEEPER_UNIT} "
                 "to keep the timer (then run agentctl tabs enable --timer to clear "
                 "the keeper's boot listing), then rerun agentctl tabs check"
+            ),
+        )
+    if foreground_live and (keeper_ours or timer_active):
+        # Exactly one runner (#3208): a live foreground watch beside
+        # an active systemd runner is a proven conflict.
+        assert foreground is not None
+        unit = KEEPER_UNIT if keeper_ours else timer_name
+        pid = foreground["pid"]
+        return verdict(
+            "on",
+            "watch" if keeper_ours else "timer",
+            unit,
+            f"both {unit} and a foreground agentctl watch (pid {pid}) are active",
+            problem=(
+                f"a foreground agentctl watch (pid {pid}) gardens while {unit} is active; "
+                "exactly one runner may garden a registry"
+            ),
+            fix=(
+                f"stop one runner: stop the supervised foreground agentctl watch to keep {unit}, "
+                f"or systemctl --user disable --now {unit} to keep the foreground watch, "
+                "then rerun agentctl tabs check"
             ),
         )
     if keeper_ours:
@@ -746,6 +838,31 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
                 fix="agentctl tabs enable --timer",
             )
         return verdict("on", "timer", timer_name, detail)
+    if foreground is not None:
+        # No systemd runner gardens: the foreground watch's record
+        # decides (#3208), even where systemctl cannot run at all.
+        if not duty_known:
+            return verdict("unknown", "foreground", None, "the tab_hygiene duty cannot be read")
+        if not duty_on:
+            return verdict("off", "foreground", None, "the tab_hygiene duty is off")
+        problem = _foreground_liveness_problem(foreground, boot_id)
+        if problem is None:
+            passed_at = foreground["checked_at"]
+            interval = foreground["interval_seconds"]
+            bound = max(HEALTH_FRESH_SECONDS, 3.0 * (interval if isinstance(interval, float) else 0.0))
+            if not isinstance(passed_at, float):
+                problem = "the foreground watch record names no pass time"
+            elif now - passed_at > bound:
+                problem = f"the foreground watch's last pass is stale (last pass {now - passed_at:.0f}s ago)"
+        if problem is not None:
+            return verdict("off", "foreground", None, problem)
+        return verdict(
+            "on",
+            "foreground",
+            None,
+            f"a foreground agentctl watch (pid {foreground['pid']}) is running "
+            "and its last pass is fresh with tab_hygiene on",
+        )
     if keeper == "unknown" or timer == "unknown":
         if keeper == "unknown":
             reason = f"the keeper unit cannot be probed: {keeper_unknown}"

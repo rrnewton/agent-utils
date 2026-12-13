@@ -2536,7 +2536,7 @@ per violation, held rows under a pin, unproven rows when cleanliness cannot
 be proven, and exits 0, 1, or 2; `--json` prints schema
 `agentctl-tabs-check/v1`. `agentctl status NAME` and `agentctl list` carry
 the same state as a `tab_hygiene` object (state on, off, pinned-off, or
-unknown; via watch, timer, or none) and print one stderr warning naming
+unknown; via watch, timer, foreground, or none) and print one stderr warning naming
 `agentctl tabs enable` while the state is off. `team verify` delegates its
 `tab-hygiene` check to the same evaluator, and `services turnover --report`
 names a registry with no runner and no pin behind with the enable fix,
@@ -2544,6 +2544,38 @@ without ever installing a keeper silently. Switching runners is safe at
 boot too: enabling one runner while the other is stopped but still
 systemd-enabled or listed in `restore.json` units disables the other and
 removes its restore listing, so exactly one runner starts at boot.
+
+Hosts without systemd (#3208 tab-gardening-foreground-runner): a
+container image or minimal host with no user manager cannot run the
+keeper or the timer, so run the watch itself under whatever supervisor
+the host has (a container entrypoint, s6, runit, or a shell restart
+loop), with the `tab_hygiene` duty on:
+
+```sh
+while :; do
+  agentctl --registry ~/project/.agentctl watch --interval 60
+  sleep 5
+done
+```
+
+After each pass that long-running watch writes
+`REGISTRY/tab-hygiene-foreground.json` (schema
+`agentctl-tab-hygiene-foreground/v1`): its pid, that pid's `/proc` start
+ticks, the boot id, the last pass time, and the interval. When neither
+the keeper nor the timer gardens the registry, including when
+`systemctl` cannot run at all, `tabs check`, `status`, and `list` read
+that record: a process still alive with the recorded start ticks, in
+this boot, whose last pass is within max(900 seconds, three intervals),
+is gardening `on` via `foreground`, and `tabs check` ends
+`(own workspace w1, runner foreground)`. A dead or recycled pid, another
+boot, or a stale pass is `off` via `foreground`, the
+`hygiene-daemon-dead` violation, with the fix to restart the supervised
+watch. `--once` and `--check-only` passes write no record, and a watch
+running inside `agent-watch.service` writes none either: it is the
+keeper. Exactly one runner still applies: a live foreground watch beside
+an active keeper or timer is the both-runners problem, fixed by stopping
+one. With no record and no `systemctl`, the check stays unproven and its
+fix names this option.
 
 Who keeps each Herdr invariant (#2791
 agentctl-headless-viewer-heal):

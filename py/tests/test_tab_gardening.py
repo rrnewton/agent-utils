@@ -470,3 +470,58 @@ def test_early_keeper_is_boot_present(
     assert "enabled for boot" in str(status["detail"])
     assert status["fix"] == "agentctl tabs enable --timer"
     assert status["duty_tab_hygiene"] is True
+
+
+def _foreground_record(registry: Path, *, pid: int | None = None, start: str | None = None,
+                       boot: str | None = None, checked_at: float | None = None) -> None:
+    """A foreground-runner record (#3208) naming this live test process."""
+    me = os.getpid()
+    own_start = Path(f"/proc/{me}/stat").read_text().rpartition(")")[2].split()[19]
+    (registry / "tab-hygiene-foreground.json").write_text(json.dumps({
+        "schema": "agentctl-tab-hygiene-foreground/v1",
+        "pid": me if pid is None else pid,
+        "pid_start": own_start if start is None else start,
+        "boot_id": _boot() if boot is None else boot,
+        "checked_at": time.time() - 30 if checked_at is None else checked_at,
+        "interval_seconds": 60.0,
+    }))
+
+
+def test_foreground_runner_without_systemctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3208 tab-gardening-foreground-runner: a live, fresh, same-boot
+    foreground watch is on with no systemctl; each broken record is off
+    with the foreground fix."""
+    registry = _registry(tmp_path)
+    monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(tmp_path / "absent"))
+    monkeypatch.delenv("AGENTCTL_TEST_HARNESS", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _foreground_record(registry)
+    status = tab_hygiene_status(registry)
+    assert (status["state"], status["via"], status["unit"]) == ("on", "foreground", None), status
+    assert status["fix"] is None
+    for kwargs, expect in (
+        ({"checked_at": time.time() - 1000}, "stale"),
+        ({"start": "1"}, "another process"),
+        ({"boot": "other-boot"}, "another boot"),
+        ({"pid": 2**22 + 12345}, "no longer running"),
+    ):
+        _foreground_record(registry, **kwargs)
+        status = tab_hygiene_status(registry)
+        assert (status["state"], status["via"]) == ("off", "foreground"), status
+        assert expect in str(status["detail"]), status
+        assert "Hosts without systemd" in str(status["fix"])
+
+
+def test_foreground_beside_the_keeper_is_a_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
+    _healthy_keeper(tmp_path, monkeypatch)
+    _foreground_record(registry)
+    status = tab_hygiene_status(registry)
+    assert (status["state"], status["via"]) == ("on", "watch"), status
+    assert "exactly one runner" in str(status["detail"])
+    assert "stop one runner" in str(status["fix"])

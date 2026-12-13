@@ -10390,6 +10390,16 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
         if options.once {
             return Ok(health);
         }
+        // A long-running watch gardening this registry records itself
+        // as its foreground runner (#3208), so a host without systemd
+        // can prove gardening; the keeper's own watch records nothing.
+        if !options.check_only && config.duties.tab_hygiene {
+            if let Err(error) =
+                crate::tab_gardening::write_foreground_record(registry, host, options.interval)
+            {
+                eprintln!("agentctl watch: {error}");
+            }
+        }
         if !host.terminated() {
             host.sleep(options.interval);
         }

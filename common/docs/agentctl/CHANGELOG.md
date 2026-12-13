@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.0] - 2026-12-14
+
+### Added
+
+- A third tab-gardening runner, `foreground`, for hosts without systemd
+  (#3208 tab-gardening-foreground-runner). A long-running
+  `agentctl watch` under any supervisor records itself after each pass
+  with the `tab_hygiene` duty on in `REGISTRY/tab-hygiene-foreground.json`
+  (schema `agentctl-tab-hygiene-foreground/v1`: pid, its `/proc` start
+  ticks, boot id, last pass, interval); a watch inside
+  `agent-watch.service` records nothing. When neither the keeper nor the
+  timer gardens, including when `systemctl` cannot run, `tabs check`,
+  `status` and `list` read that record: a live, same-boot process with a
+  pass within max(900 s, three intervals) is `on` via `foreground`; a
+  dead, recycled, other-boot or stale record is `off` with the restart
+  fix. A live foreground watch beside an active keeper or timer is the
+  both-runners problem. With no record and no `systemctl`, the
+  `runner-unproven` fix names the foreground option.
+
 ## [0.4.7] - 2026-12-14
 
 ### Fixed
