@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.19] - 2026-12-13
+
+### Fixed
+
+- The stale-binary guard reads the checkout HEAD Git wrote
+  (#3033 checkout-head-state-failures): a symbolic ref is followed,
+  a present but unreadable or corrupt loose ref never revives the
+  older packed commit, a linked worktree reads common and
+  per-worktree refs from their own directories, and a ref name
+  cannot leave the Git directory. Every Git file opens without
+  waiting on a pipe, a first line is bounded, and `packed-refs`
+  streams as bytes with no total cap, so no command hangs on a
+  checkout file and a non-UTF-8 other branch hides nothing. It
+  still reads files only, and an unreadable checkout still only
+  warns.
+
 ## [0.3.18] - 2026-12-13
 
 ### Fixed
