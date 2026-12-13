@@ -57,16 +57,6 @@ const BATCH_ID_PLACEHOLDER: &str = "????????????????";
 /// Batch id shown by `render`; the same length as a real id, so render and deliver choose the
 /// same notices under the same budget.
 const PREVIEW_BATCH_ID: &str = "preview-not-sent";
-/// How long a non-blocking lock retries before reporting busy: zero in production, where a busy
-/// lock means another process really holds it. In the crate's own tests every test shares one
-/// process, and a child forked by any test thread (in any module) inherits the other threads'
-/// lock descriptors until its exec, keeping a just-released lock held for a moment; tests
-/// therefore retry briefly. A lock that stays held still reports busy, which the concurrent
-/// delivery test asserts.
-#[cfg(not(test))]
-const TEST_LOCK_RETRY: Duration = Duration::ZERO;
-#[cfg(test)]
-const TEST_LOCK_RETRY: Duration = Duration::from_millis(500);
 /// Busy: the queue is full or another delivery is running.
 const EXIT_BUSY: i32 = crate::error::EXIT_BUSY;
 /// The delivery adapter failed; the batch stays claimed for a retry with the same key.
@@ -554,7 +544,7 @@ impl Inbox {
         })
     }
 
-    fn lock(&self, name: &str, wait: bool) -> Result<fs::File> {
+    fn lock(&self, name: &str, wait: bool) -> Result<agent_queue::fsio::HeldLock> {
         let path = self.root.join(name);
         let file = fs::OpenOptions::new()
             .create(true)
@@ -566,19 +556,20 @@ impl Inbox {
             file.lock_exclusive().map_err(|error| {
                 InboxError::io(&format!("cannot lock {}", path.display()), &error)
             })?;
-        } else {
-            let deadline = std::time::Instant::now() + TEST_LOCK_RETRY;
-            while file.try_lock_exclusive().is_err() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(InboxError::busy(format!(
-                        "another process holds {}; retry later",
-                        path.display()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+        } else if file.try_lock_exclusive().is_err() {
+            return Err(InboxError::busy(format!(
+                "another process holds {}; retry later",
+                path.display()
+            )));
         }
-        Ok(file)
+        // Unregistered, so drop unlocks explicitly (#2635
+        // agentctl-trylock-fork-window-audit): a flock belongs to the open
+        // file description, so close alone would keep this lock held while
+        // a child forked by any thread sits between fork and exec, and the
+        // next no-wait take would read busy with no live holder. No caller
+        // wants re-entry, and this function never checks the thread's
+        // held-lock registry, so a second description still contends.
+        Ok(agent_queue::fsio::HeldLock::unregistered(file))
     }
 
     fn read_dir_json<T: for<'de> Deserialize<'de>>(
@@ -1386,9 +1377,10 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 }
 
 /// Test-only coordination. Every test in this binary shares one process, and a child forked by one
-/// test thread briefly inherits the other threads' descriptors until its exec: an inbox lock stays
-/// held, or a freshly written fake executable stays open for writing. Tests that spawn processes
-/// take the guard exclusively; tests that depend on lock timing take it shared.
+/// test thread briefly inherits the other threads' descriptors until its exec, so a freshly
+/// written fake executable stays open for writing. Tests that spawn processes take the guard
+/// exclusively; the rest take it shared. Inbox locks need no such help, because they unlock
+/// explicitly on drop.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -1999,6 +1991,108 @@ mod tests {
             })
             .unwrap();
         assert_eq!(delivered, 1);
+    }
+
+    /// Lets a child parked between fork and exec go on to exec (and exit) when dropped, so a
+    /// failing assertion never leaves it holding a copy of the lock's description. It owns the
+    /// write end of the child's go pipe.
+    struct ReleaseParkedChild(std::os::fd::OwnedFd);
+
+    impl Drop for ReleaseParkedChild {
+        fn drop(&mut self) {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: a plain write of one byte to a pipe this guard owns.
+            unsafe {
+                libc::write(self.0.as_raw_fd(), [1_u8].as_ptr().cast(), 1);
+            }
+        }
+    }
+
+    /// The pipe ends the spawning thread hands to the parked child, closed in this process once
+    /// the spawn returns, however it returns, so a failed spawn ends the parent's read at once.
+    struct ParkedChildEnds([libc::c_int; 2]);
+
+    impl Drop for ParkedChildEnds {
+        fn drop(&mut self) {
+            // SAFETY: closing descriptors only this guard closes.
+            unsafe {
+                for descriptor in self.0 {
+                    libc::close(descriptor);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_released_inbox_lock_is_free_at_once_while_a_forked_child_has_not_execd() {
+        // #2635 agentctl-trylock-fork-window-audit: `.deliver.lock` and
+        // `.watch.lock` never wait, and a lock released by close alone stayed
+        // held while another thread's child sat between fork and exec holding
+        // a copy of its description, so the next delivery, release, or
+        // watcher start read busy with no live holder. The child here parks
+        // in pre_exec on a pipe, so the window stays open with no clock. The
+        // concurrent delivery case above is the positive control: a live
+        // holder still refuses, on the same thread.
+        use std::os::unix::process::CommandExt as _;
+        let _serial = exclusive();
+        let registry = scratch();
+        let inbox = Inbox::open(&registry, "coord").unwrap();
+        let held = inbox.lock(".deliver.lock", false).unwrap();
+        let mut ready = [0 as libc::c_int; 2];
+        let mut go = [0 as libc::c_int; 2];
+        // SAFETY: pipe(2) fills two descriptors this test owns.
+        unsafe {
+            assert_eq!(libc::pipe(ready.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
+        }
+        let (ready_read, ready_write, go_read, go_write) = (ready[0], ready[1], go[0], go[1]);
+        // SAFETY: each descriptor was just made by pipe(2) and is owned here alone.
+        let (ready_read, release) = unsafe {
+            use std::os::fd::FromRawFd as _;
+            (
+                std::os::fd::OwnedFd::from_raw_fd(ready_read),
+                ReleaseParkedChild(std::os::fd::OwnedFd::from_raw_fd(go_write)),
+            )
+        };
+        let spawner = std::thread::spawn(move || {
+            let _child_ends = ParkedChildEnds([ready_write, go_read]);
+            let mut command = Command::new("true");
+            // SAFETY: the closure makes only async-signal-safe calls (write and read on pipes)
+            // and allocates nothing.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::write(ready_write, [1_u8].as_ptr().cast(), 1);
+                    let mut byte = [0_u8; 1];
+                    libc::read(go_read, byte.as_mut_ptr().cast(), 1);
+                    Ok(())
+                });
+            }
+            command.status()
+        });
+        let mut byte = [0_u8; 1];
+        // SAFETY: a plain read of one byte from a pipe this test owns; a failed spawn closes
+        // the write end, so this returns 0 instead of blocking.
+        let readied = unsafe {
+            use std::os::fd::AsRawFd as _;
+            libc::read(ready_read.as_raw_fd(), byte.as_mut_ptr().cast(), 1)
+        };
+        assert_eq!(readied, 1, "the child reached pre_exec");
+        // The child now holds copies of every descriptor, the delivery lock's included.
+        drop(held);
+        let retaken = inbox.lock(".deliver.lock", false);
+        let freed = retaken
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        drop(retaken);
+        drop(release);
+        let status = spawner.join().unwrap().unwrap();
+        assert!(status.success(), "{status}");
+        assert_eq!(
+            freed,
+            Ok(()),
+            "the released inbox lock stayed held by a child between fork and exec"
+        );
     }
 
     #[test]

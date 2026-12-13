@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-30T22:30:00-05:00
-updated_at: 2026-11-30T22:30:00-05:00
+updated_at: 2026-12-13T05:31:20-08:00
 ---
 
 # Description
@@ -56,3 +56,5 @@ The registry layout migration's no-wait takes are #2636. The Python edition (`fc
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb; the number is from coordb. The sites were gathered with `grep -rn 'try_lock_exclusive\|try_lock_shared' rs/agentctl/src rs/agent-queue/src` on c76b3c16e, test modules excluded. Related: #2604, #2487, #2594, #2636, owner rule 346.
+
+Inbox row done 2026-12-13, and this issue stays open for the rest. Classification: `Inbox::lock` (rs/agentctl/src/inbox.rs, :547 now) returned a plain `File`, so every release was close alone. Its no-wait takers are `.deliver.lock` for deliver and release, and `.watch.lock` in rs/agentctl/src/inbox/watch.rs:1040, found on current main and not in the table above, where a busy take says another watcher runs; the waiting `.lock` for every mutation goes through the same function. Decision: the function wraps the taken file in `HeldLock::unregistered`, never `new` or `reentrant`, because it does no `already_held` check and no caller wants re-entry, so a second description on the same thread still contends. Taking it is otherwise unchanged, and any try error still reads as busy. The test-only 500 ms `TEST_LOCK_RETRY` went with the fix, because its stated cause was this window, so a no-wait take now tries once in tests and in production alike. `a_released_inbox_lock_is_free_at_once_while_a_forked_child_has_not_execd` parks a child in `pre_exec`, drops the guard, and retakes `.deliver.lock` without waiting while the child stays parked; `a_second_concurrent_delivery_is_refused_as_busy` is the positive control. Python has no `.inbox` lock site. Still open: every other Rust row above, both probes (observe.rs and queue.rs), and the Python `LOCK_NB` pass.

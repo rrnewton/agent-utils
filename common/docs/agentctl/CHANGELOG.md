@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.1] - 2026-12-13
+
+### Fixed
+
+- A released inbox lock no longer reads busy while a child forked by any
+  thread sits between fork and exec (#2635
+  agentctl-trylock-fork-window-audit, the inbox row): `.lock`,
+  `.deliver.lock`, and `.watch.lock` unlock explicitly on drop instead of
+  releasing by close alone, so the next delivery, release, or watcher start
+  is refused only by a live holder.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
