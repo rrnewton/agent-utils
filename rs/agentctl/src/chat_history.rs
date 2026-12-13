@@ -14,6 +14,9 @@
 //! UUIDv5 derivation, implemented here (with the SHA-1 it needs) rather than
 //! hand-maintained a second time in the other edition's terms.
 
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -22,6 +25,16 @@ use serde_json::Value;
 const MAX_REPLY_ITEMS: i64 = 1_000_000;
 const MAX_REPLY_BYTES: i64 = 30_000;
 const REPLY_BUCKET_SIZE: i64 = 1_000;
+/// Encoded-file caps the writers already enforce (#3021
+/// chat-history-artifact-parity). The bridge cap is the current runtime's
+/// 1 MiB, the union of the two editions: the polling edition's 512 KiB
+/// would refuse current state the runtime wrote and reads back. The
+/// request and current reply caps are the runtime's record caps; the
+/// `reply_storage` 2 item cap is the polling edition's reply artifact cap.
+const MAX_BRIDGE_RECORD_BYTES: usize = 1 << 20;
+const MAX_REQUEST_RECORD_BYTES: usize = 512 * 1_024;
+const MAX_REPLY_ARTIFACT_BYTES: usize = 256 * 1_024;
+const MAX_REPLY_RECORD_BYTES: usize = 64 * 1_024;
 const ALLOWED_ITEM_FIELDS: [&str; 8] = [
     "reply_key",
     "request_id",
@@ -514,18 +527,29 @@ fn valid_timestamp(value: &str) -> bool {
     }
     let number =
         |start: usize, len: usize| -> Option<u32> { value.get(start..start + len)?.parse().ok() };
-    let (month, day, hour, minute, second) = (
+    let (year, month, day, hour, minute, second) = (
+        number(0, 4).unwrap_or(0),
         number(5, 2).unwrap_or(0),
         number(8, 2).unwrap_or(0),
         number(11, 2).unwrap_or(0),
         number(14, 2).unwrap_or(0),
         number(17, 2).unwrap_or(0),
     );
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+    // A real calendar date, as the other edition's `datetime` check: the
+    // Gregorian leap rule, so 1900 has no 29 February and 2000 does.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if !(1..=9999).contains(&year)
+        || !(1..=month_days).contains(&day)
         || hour > 23
         || minute > 59
-        || second > 60
+        || second > 59
     {
         return false;
     }
@@ -543,12 +567,18 @@ fn valid_timestamp(value: &str) -> bool {
     match bytes.get(index) {
         Some(b'Z') | Some(b'z') => index + 1 == bytes.len(),
         Some(b'+') | Some(b'-') => {
+            // Total minutes, not a minute field under 60: the other
+            // edition's `fromisoformat` folds offset minutes, so it
+            // accepts `+00:60` and `+22:99` and refuses `+23:60`, whose
+            // total is the whole day a timezone offset must stay inside.
             index + 6 == bytes.len()
                 && digit(index + 1)
                 && digit(index + 2)
                 && bytes.get(index + 3) == Some(&b':')
                 && digit(index + 4)
                 && digit(index + 5)
+                && number(index + 1, 2).unwrap_or(99) * 60 + number(index + 4, 2).unwrap_or(99)
+                    < 1_440
         }
         _ => false,
     }
@@ -637,11 +667,138 @@ fn reply_item_path(state: &Path, key: &str, index: i64, sent: bool) -> PathBuf {
         .join(format!("{index:06}.json"))
 }
 
+/// The unbounded reader `chat context` still uses for its state files.
+/// History reads through [`read_history_json`] instead (#3021
+/// chat-history-artifact-parity); tightening this one in place is the
+/// following slice, because its caller's fixtures and errors are its own.
 pub(crate) fn read_json_value(path: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
     serde_json::from_str(&text)
         .map_err(|error| invalid(format!("cannot parse {}: {error}", path.display())))
+}
+
+/// One private state artifact, read the way both writers read theirs:
+/// no symlink followed, a regular owner-only file of this account with
+/// at most one link, the cap refused from the opened file's own length
+/// before any byte is read, and a file that changes length while it is
+/// read refused rather than returned in part. This copies the current
+/// runtime's private artifact reader, which is private to its module;
+/// sharing one helper is a later dedup. `O_NONBLOCK` matters most here:
+/// the request and the replies are read under the shared state lock, so
+/// a pipe left where a record belongs must be refused by the type check
+/// instead of blocking the open, and with it every bridge writer waiting
+/// for the exclusive side. It changes nothing for a regular file. No
+/// links left means a writer renamed a replacement over the file after
+/// it was opened, so what was opened is a complete earlier copy; more
+/// than one link is a hard link to the record, and is refused.
+fn read_private_artifact(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.file_type().is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() > 1
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(invalid(format!(
+            "chat artifact is not a private owner-only regular file: {}",
+            path.display()
+        )));
+    }
+    let maximum_u64 = u64::try_from(maximum).unwrap_or(u64::MAX);
+    if metadata.len() > maximum_u64 {
+        return Err(invalid(format!(
+            "chat artifact exceeds {maximum} bytes: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(metadata.len())
+            .unwrap_or(maximum)
+            .min(maximum),
+    );
+    Read::by_ref(&mut file)
+        .take(maximum_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+        return Err(invalid(format!(
+            "chat artifact changed while it was read: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Strict JSON from already bounded bytes: duplicate keys at every
+/// depth, non-standard constants, raw control characters, bad numbers,
+/// trailing data and nesting past serde's recursion limit are all
+/// refused, and the document must be an object, as every state file
+/// history reads is.
+fn decode_history_object(path: &Path, bytes: &[u8]) -> Result<Value> {
+    let value: Value = chat_subscription_plugin::decode_strict_json(bytes)
+        .map_err(|error| invalid(format!("cannot parse {}: {error}", path.display())))?;
+    if !value.is_object() {
+        return Err(invalid(format!("{} is not a JSON object", path.display())));
+    }
+    Ok(value)
+}
+
+fn read_history_json(path: &Path, maximum: usize) -> Result<Value> {
+    decode_history_object(path, &read_private_artifact(path, maximum)?)
+}
+
+/// The lock whose shared side history takes: the current runtime's
+/// `.state.lock` when one is there, else the polling bridge's
+/// `.bridge.lock`, created as before. Presence is by `symlink_metadata`,
+/// never `exists()`, so a dangling `.state.lock` symlink is refused
+/// instead of silently falling back to the wrong lock. An existing state
+/// lock is opened without following a link and never created, and must
+/// be the private regular file of this account the runtime made, with
+/// its one link still there: locking an unlinked copy would exclude
+/// nobody. `O_NONBLOCK` keeps a pipe at that path from blocking the
+/// open. Read-only is enough for a shared flock.
+fn open_history_lock(state: &Path) -> Result<File> {
+    let state_lock = state.join(".state.lock");
+    match std::fs::symlink_metadata(&state_lock) {
+        Ok(_) => {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&state_lock)
+                .map_err(|error| invalid(format!("cannot open chat state lock: {error}")))?;
+            let metadata = file
+                .metadata()
+                .map_err(|error| invalid(format!("cannot open chat state lock: {error}")))?;
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            if !metadata.file_type().is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.nlink() != 1
+                || metadata.permissions().mode() & 0o077 != 0
+            {
+                return Err(invalid(format!(
+                    "chat state lock is not a private owner-only regular file: {}",
+                    state_lock.display()
+                )));
+            }
+            Ok(file)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::agent::open_private_lock(&state.join(".bridge.lock"), "chat bridge lock")
+                .map_err(|error| invalid(error.to_string()))
+        }
+        Err(error) => Err(invalid(format!(
+            "cannot inspect {}: {error}",
+            state_lock.display()
+        ))),
+    }
 }
 
 fn get_text<'a>(item: &'a Ordered, field: &str, label: &str) -> Result<&'a str> {
@@ -873,7 +1030,7 @@ fn read_current_reply_history(
         let item_path = state
             .join("replies")
             .join(format!("{record_key}-{ordinal:06}.json"));
-        let item = read_json_value(&item_path)?;
+        let item = read_history_json(&item_path, MAX_REPLY_RECORD_BYTES)?;
         if item.get("request_key").and_then(Value::as_str) != Some(record_key) {
             return Err(invalid(
                 "reply artifact request key does not match its request",
@@ -902,16 +1059,30 @@ fn read_current_reply_history(
                 "reply artifact phase must be pending, sending, sent, or failed",
             ));
         }
-        let reserved = item
-            .get("reserved_bytes")
-            .and_then(Value::as_i64)
-            .filter(|bytes| *bytes >= 0)
-            .unwrap_or(text.len() as i64);
-        total_bytes += reserved;
+        // The runtime bounds a reservation by the record cap it reserved
+        // under. A present non-negative count over that cap is refused by
+        // name, `i64::MAX` included, instead of panicking a debug sum or
+        // wrapping a release one; a missing or otherwise invalid one
+        // still falls back to the text length, because history is
+        // deliberately more lenient than the runtime validator.
+        let reserved = match item.get("reserved_bytes").and_then(Value::as_u64) {
+            Some(bytes) if bytes > u64::try_from(MAX_REPLY_RECORD_BYTES).unwrap_or(u64::MAX) => {
+                return Err(invalid(format!(
+                    "reply artifact reserved_bytes exceeds {MAX_REPLY_RECORD_BYTES} bytes"
+                )))
+            }
+            Some(bytes) => i64::try_from(bytes).unwrap_or(i64::MAX),
+            None => text.len() as i64,
+        };
+        total_bytes = total_bytes
+            .checked_add(reserved)
+            .ok_or_else(|| invalid("saved reply byte total is outside the durable range"))?;
         if phase == "sent" {
             sent += 1;
         } else {
-            pending_bytes += reserved;
+            pending_bytes = pending_bytes
+                .checked_add(reserved)
+                .ok_or_else(|| invalid("saved reply byte total is outside the durable range"))?;
         }
         let provider = match item.get("provider_message_id") {
             Some(Value::String(id)) => Ordered::Text(id.clone()),
@@ -961,34 +1132,13 @@ fn read_current_reply_history(
 /// Read every retained reply body for one request; returns the JSON document
 /// the other edition's `chat history` prints (without the trailing newline).
 pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
-    let bridge = read_json_value(&state.join("bridge.json"))?;
+    let bridge = read_history_json(&state.join("bridge.json"), MAX_BRIDGE_RECORD_BYTES)?;
     let config = bridge.get("config").cloned();
-    // The current runtime locks its state with `.state.lock`; the polling
-    // bridge used `.bridge.lock`. Take the shared side of the one that is
-    // there, creating the polling bridge's lock as before when neither is.
-    let state_lock = state.join(".state.lock");
-    let lock_file = if state_lock.exists() {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&state_lock)
-            .map_err(|error| invalid(format!("cannot open chat bridge lock: {error}")))?
-    } else {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(state.join(".bridge.lock"))
-            .map_err(|error| invalid(format!("cannot open chat bridge lock: {error}")))?
-    };
+    let lock_file = open_history_lock(state)?;
     FileExt::lock_shared(&lock_file)
         .map_err(|error| invalid(format!("cannot lock chat bridge lock: {error}")))?;
     let path = request_path(state, key)?;
-    let record_text = std::fs::read_to_string(&path)
-        .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
-    let record: Value = serde_json::from_str(&record_text)
-        .map_err(|error| invalid(format!("cannot parse {}: {error}", path.display())))?;
+    let record = read_history_json(&path, MAX_REQUEST_RECORD_BYTES)?;
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -1005,8 +1155,16 @@ pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
         let mut items = Vec::new();
         for index in 0..count {
             let item_path = reply_item_path(state, &record_key, index, index < sent);
-            let item_text = std::fs::read_to_string(&item_path).map_err(|error| {
-                invalid(format!("cannot read {}: {error}", item_path.display()))
+            let item_bytes = read_private_artifact(&item_path, MAX_REPLY_ARTIFACT_BYTES)?;
+            // Strict decode first, the ordered parser only after it: the
+            // hand parser keeps field order for byte-faithful output, but
+            // it recurses without a depth bound, takes the first of a
+            // duplicate key, and accepts bad numbers and raw control
+            // characters. Serde's recursion limit bounds it, and the rest
+            // are refused before it runs.
+            decode_history_object(&item_path, &item_bytes)?;
+            let item_text = String::from_utf8(item_bytes).map_err(|error| {
+                invalid(format!("cannot parse {}: {error}", item_path.display()))
             })?;
             let item = Parser::parse(&item_text)?;
             validate_reply_item(&record, &item, index, space.as_deref())?;
@@ -1049,23 +1207,35 @@ mod tests {
         assert_eq!(&identity[14..15], "5");
     }
 
-    #[test]
-    fn history_reads_python_format_state() {
-        let directory = tempfile_dir();
-        let state = directory.join("state");
+    const TEST_REQUEST_ID: &str = "12345678-1234-5678-1234-567812345678";
+
+    /// A state file as the real writers leave it: private, one link.
+    /// Any earlier node at the path goes first, so a mutation never
+    /// writes through a link or a pipe a test planted.
+    fn write_private(path: &Path, contents: impl AsRef<[u8]>) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent");
+        }
+        let _ = std::fs::remove_file(path);
+        std::fs::write(path, contents.as_ref()).expect("write private");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("private mode");
+    }
+
+    /// One pending `reply_storage` 2 reply; returns the state, the
+    /// request key, and the item path.
+    fn storage2_state() -> (PathBuf, String, PathBuf) {
+        let state = tempfile_dir().join("state");
         let key = "a".repeat(64);
-        let request_id = "12345678-1234-5678-1234-567812345678";
-        std::fs::create_dir_all(state.join("requests")).expect("requests");
-        std::fs::write(
-            state.join("bridge.json"),
+        write_private(
+            &state.join("bridge.json"),
             r#"{"config": {"space": "spaces/test"}}"#,
-        )
-        .expect("bridge");
-        std::fs::write(
-            state.join("requests").join(format!("{key}.json")),
+        );
+        write_private(
+            &state.join("requests").join(format!("{key}.json")),
             serde_json::json!({
                 "key": key,
-                "request_id": request_id,
+                "request_id": TEST_REQUEST_ID,
                 "reply_storage": 2,
                 "reply_item_count": 1,
                 "reply_sent_count": 0,
@@ -1073,15 +1243,13 @@ mod tests {
                 "reply_pending_bytes": 5
             })
             .to_string(),
-        )
-        .expect("request");
+        );
         let item_path = reply_item_path(&state, &key, 0, false);
-        std::fs::create_dir_all(item_path.parent().expect("parent")).expect("items");
-        std::fs::write(
+        write_private(
             &item_path,
             serde_json::json!({
                 "reply_key": "0",
-                "request_id": request_id,
+                "request_id": TEST_REQUEST_ID,
                 "reply_source": "capture",
                 "text": "hello",
                 "reply_ordinal": 1,
@@ -1090,30 +1258,39 @@ mod tests {
                 "replied_at": null
             })
             .to_string(),
-        )
-        .expect("item");
-        let output = read_reply_history(&state, &key[..12]).expect("history");
-        assert!(output.contains("\"text\": \"hello\""), "{output}");
-        assert!(output.contains("\"count\": 1"), "{output}");
-        let bad = read_reply_history(&state, "zzzzzzzzzzzz");
-        assert!(bad.is_err());
+        );
+        (state, key, item_path)
     }
 
-    #[test]
-    fn history_reads_current_runtime_layout_state() {
-        let directory = tempfile_dir();
-        let state = directory.join("state");
+    fn current_reply(key: &str, reserved_bytes: Value) -> String {
+        serde_json::json!({
+            "version": 1,
+            "request_key": key,
+            "ordinal": 1,
+            "body": "fixture reply",
+            "send_request_id": "00000000-0000-4000-8000-000000000001",
+            "reserved_bytes": reserved_bytes,
+            "phase": "sent",
+            "provider_message_id": "p-fixture",
+            "captured_at_millis": 1000,
+            "sent_at_millis": 2000,
+            "send_attempts": 1
+        })
+        .to_string()
+    }
+
+    /// One sent current-runtime reply; returns the state, the request
+    /// key, and the reply path.
+    fn current_state() -> (PathBuf, String, PathBuf) {
+        let state = tempfile_dir().join("state");
         let key = "b".repeat(64);
-        std::fs::create_dir_all(state.join("requests")).expect("requests");
-        std::fs::create_dir_all(state.join("replies")).expect("replies");
-        std::fs::write(
-            state.join("bridge.json"),
+        write_private(
+            &state.join("bridge.json"),
             r#"{"version": 1, "config": {"channel_ids": ["Cfixture001", "Cfixture002"]}}"#,
-        )
-        .expect("bridge");
-        std::fs::write(state.join(".state.lock"), "").expect("lock");
-        std::fs::write(
-            state.join("requests").join(format!("{key}.json")),
+        );
+        write_private(&state.join(".state.lock"), "");
+        write_private(
+            &state.join("requests").join(format!("{key}.json")),
             serde_json::json!({
                 "key": key,
                 "version": 1,
@@ -1125,26 +1302,32 @@ mod tests {
                 "reply_bytes": 15
             })
             .to_string(),
-        )
-        .expect("request");
-        std::fs::write(
-            state.join("replies").join(format!("{key}-000001.json")),
-            serde_json::json!({
-                "version": 1,
-                "request_key": key,
-                "ordinal": 1,
-                "body": "fixture reply",
-                "send_request_id": "00000000-0000-4000-8000-000000000001",
-                "reserved_bytes": 15,
-                "phase": "sent",
-                "provider_message_id": "p-fixture",
-                "captured_at_millis": 1000,
-                "sent_at_millis": 2000,
-                "send_attempts": 1
-            })
-            .to_string(),
-        )
-        .expect("reply");
+        );
+        let reply_path = state.join("replies").join(format!("{key}-000001.json"));
+        write_private(&reply_path, current_reply(&key, serde_json::json!(15)));
+        (state, key, reply_path)
+    }
+
+    fn make_fifo(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
+        // SAFETY: `name` is a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    #[test]
+    fn history_reads_python_format_state() {
+        let (state, key, _item) = storage2_state();
+        let output = read_reply_history(&state, &key[..12]).expect("history");
+        assert!(output.contains("\"text\": \"hello\""), "{output}");
+        assert!(output.contains("\"count\": 1"), "{output}");
+        let bad = read_reply_history(&state, "zzzzzzzzzzzz");
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn history_reads_current_runtime_layout_state() {
+        let (state, key, _reply) = current_state();
         let output = read_reply_history(&state, &key[..12]).expect("history");
         assert!(output.contains("\"text\": \"fixture reply\""), "{output}");
         assert!(output.contains("\"count\": 1"), "{output}");
@@ -1156,16 +1339,13 @@ mod tests {
         let directory = tempfile_dir();
         let state = directory.join("state");
         let key = "c".repeat(64);
-        std::fs::create_dir_all(state.join("requests")).expect("requests");
-        std::fs::create_dir_all(state.join("replies")).expect("replies");
-        std::fs::write(
-            state.join("bridge.json"),
+        write_private(
+            &state.join("bridge.json"),
             r#"{"version": 1, "config": {"channel_ids": ["Cfixture001"]}}"#,
-        )
-        .expect("bridge");
-        std::fs::write(state.join(".state.lock"), "").expect("lock");
-        std::fs::write(
-            state.join("requests").join(format!("{key}.json")),
+        );
+        write_private(&state.join(".state.lock"), "");
+        write_private(
+            &state.join("requests").join(format!("{key}.json")),
             serde_json::json!({
                 "key": key,
                 "version": 1,
@@ -1177,10 +1357,222 @@ mod tests {
                 "reply_bytes": 0
             })
             .to_string(),
-        )
-        .expect("request");
+        );
         let error = read_reply_history(&state, &key[..12]).expect_err("refusal");
         assert!(error.contains("different configured channel"), "{error}");
+    }
+
+    #[test]
+    fn history_keeps_item_field_order_and_non_ascii_escaping() {
+        let (state, key, item) = storage2_state();
+        write_private(
+            &item,
+            format!(
+                r#"{{"replied_at": null, "reply_id": null, "text": "café —", "reply_source": "capture", "request_id": "{TEST_REQUEST_ID}", "reply_key": "0"}}"#
+            ),
+        );
+        let output = read_reply_history(&state, &key[..12]).expect("history");
+        assert!(
+            output.contains("\"text\": \"caf\\u00e9 \\u2014\""),
+            "{output}"
+        );
+        assert!(
+            output.find("\"text\"").expect("text") < output.find("\"reply_key\"").expect("key"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn history_refuses_a_fifo_reply_without_blocking_under_the_lock() {
+        let (state, key, item) = storage2_state();
+        make_fifo(&item);
+        // On a thread, so a regression fails this test instead of
+        // hanging the suite in the open.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_key = key[..12].to_owned();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_reply_history(&state, &reader_key));
+        });
+        let error = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO reply must not block history")
+            .expect_err("refusal");
+        assert!(
+            error.contains("not a private owner-only regular file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn history_refuses_public_hard_linked_and_symlinked_artifacts() {
+        let (state, key, item) = storage2_state();
+        std::fs::set_permissions(&item, std::fs::Permissions::from_mode(0o644))
+            .expect("public mode");
+        let error = read_reply_history(&state, &key[..12]).expect_err("public");
+        assert!(
+            error.contains("not a private owner-only regular file"),
+            "{error}"
+        );
+        std::fs::set_permissions(&item, std::fs::Permissions::from_mode(0o600))
+            .expect("private mode");
+        let linked = state.join("linked.json");
+        std::fs::hard_link(&item, &linked).expect("hard link");
+        let error = read_reply_history(&state, &key[..12]).expect_err("hard linked");
+        assert!(
+            error.contains("not a private owner-only regular file"),
+            "{error}"
+        );
+        std::fs::remove_file(&linked).expect("unlink");
+        std::fs::remove_file(&item).expect("remove item");
+        std::os::unix::fs::symlink(state.join("bridge.json"), &item).expect("symlink");
+        let error = read_reply_history(&state, &key[..12]).expect_err("symlink");
+        assert!(error.contains("cannot read"), "{error}");
+    }
+
+    #[test]
+    fn history_refuses_every_state_file_past_the_writers_cap() {
+        let (state, key, _item) = storage2_state();
+        write_private(
+            &state.join("bridge.json"),
+            vec![b'x'; MAX_BRIDGE_RECORD_BYTES + 1],
+        );
+        let error = read_reply_history(&state, &key[..12]).expect_err("bridge");
+        assert!(error.contains("exceeds 1048576 bytes"), "{error}");
+
+        let (state, key, _item) = storage2_state();
+        write_private(
+            &state.join("requests").join(format!("{key}.json")),
+            vec![b'x'; MAX_REQUEST_RECORD_BYTES + 1],
+        );
+        let error = read_reply_history(&state, &key[..12]).expect_err("request");
+        assert!(error.contains("exceeds 524288 bytes"), "{error}");
+
+        let (state, key, item) = storage2_state();
+        write_private(&item, vec![b'x'; MAX_REPLY_ARTIFACT_BYTES + 1]);
+        let error = read_reply_history(&state, &key[..12]).expect_err("storage 2 item");
+        assert!(error.contains("exceeds 262144 bytes"), "{error}");
+
+        let (state, key, reply) = current_state();
+        write_private(&reply, vec![b'x'; MAX_REPLY_RECORD_BYTES + 1]);
+        let error = read_reply_history(&state, &key[..12]).expect_err("current reply");
+        assert!(error.contains("exceeds 65536 bytes"), "{error}");
+    }
+
+    #[test]
+    fn history_refuses_duplicates_depth_constants_and_a_non_object_bridge() {
+        let (state, key, _item) = storage2_state();
+        write_private(&state.join("bridge.json"), "[]");
+        let error = read_reply_history(&state, &key[..12]).expect_err("non-object");
+        assert!(error.contains("is not a JSON object"), "{error}");
+
+        let (state, key, _item) = storage2_state();
+        write_private(
+            &state.join("requests").join(format!("{key}.json")),
+            format!(r#"{{"key": "{key}", "key": "{key}"}}"#),
+        );
+        let error = read_reply_history(&state, &key[..12]).expect_err("request duplicate");
+        assert!(error.contains("duplicate JSON object key"), "{error}");
+
+        let (state, key, item) = storage2_state();
+        for (contents, wanted) in [
+            (
+                r#"{"reply_key": "0", "reply_key": "0"}"#.to_owned(),
+                "duplicate JSON object key",
+            ),
+            (
+                format!(r#"{{"x": {}1{}}}"#, "[".repeat(200), "]".repeat(200)),
+                "recursion limit",
+            ),
+            (r#"{"x": NaN}"#.to_owned(), "cannot parse"),
+            (r#"{"x": 1..2}"#.to_owned(), "cannot parse"),
+            ("{\"x\": \"a\u{1}b\"}".to_owned(), "cannot parse"),
+        ] {
+            write_private(&item, contents);
+            let error = read_reply_history(&state, &key[..12]).expect_err("strict item");
+            assert!(error.contains(wanted), "{error}");
+        }
+    }
+
+    #[test]
+    fn history_never_falls_back_from_a_planted_state_lock() {
+        let (state, key, _item) = storage2_state();
+        std::os::unix::fs::symlink(state.join("absent"), state.join(".state.lock"))
+            .expect("dangling symlink");
+        let error = read_reply_history(&state, &key[..12]).expect_err("dangling");
+        assert!(error.contains("cannot open chat state lock"), "{error}");
+        assert!(
+            std::fs::symlink_metadata(state.join(".bridge.lock")).is_err(),
+            "the wrong lock must not be created"
+        );
+        make_fifo(&state.join(".state.lock"));
+        let error = read_reply_history(&state, &key[..12]).expect_err("fifo lock");
+        assert!(
+            error.contains("not a private owner-only regular file"),
+            "{error}"
+        );
+        assert!(
+            std::fs::symlink_metadata(state.join(".bridge.lock")).is_err(),
+            "the wrong lock must not be created"
+        );
+    }
+
+    #[test]
+    fn history_refuses_a_reservation_past_the_record_cap_by_name() {
+        let (state, key, reply) = current_state();
+        for reserved in [
+            serde_json::json!(MAX_REPLY_RECORD_BYTES + 1),
+            serde_json::json!(i64::MAX),
+            serde_json::json!(u64::MAX),
+        ] {
+            write_private(&reply, current_reply(&key, reserved));
+            let error = read_reply_history(&state, &key[..12]).expect_err("reserved");
+            assert!(
+                error.contains("reserved_bytes exceeds 65536 bytes"),
+                "{error}"
+            );
+        }
+        // An invalid count keeps the lenient text-length fallback.
+        write_private(&reply, current_reply(&key, serde_json::json!(-1)));
+        assert!(read_reply_history(&state, &key[..12]).is_ok());
+    }
+
+    #[test]
+    fn timestamps_are_real_calendar_dates_inside_a_day_of_offset() {
+        // Probed against the other edition's `_timestamp`: offset
+        // minutes fold, so `+00:60` and `+22:99` pass and `+23:60`,
+        // a whole day, does not.
+        for value in [
+            "2024-02-29T03:04:05Z",
+            "2000-02-29T03:04:05Z",
+            "2026-01-02T03:04:05+23:59",
+            "2026-01-02T03:04:05+00:60",
+            "2026-01-02T03:04:05+00:99",
+            "2026-01-02T03:04:05+22:99",
+            "2026-01-02T03:04:05-23:59",
+            "2026-01-02T03:04:05.123456789Z",
+            "0001-01-01T00:00:00Z",
+            "9999-12-31T23:59:59Z",
+        ] {
+            assert!(valid_timestamp(value), "{value}");
+        }
+        for value in [
+            "2026-02-31T03:04:05Z",
+            "2026-02-29T03:04:05Z",
+            "1900-02-29T03:04:05Z",
+            "2026-04-31T03:04:05Z",
+            "2026-01-02T03:04:60Z",
+            "0000-01-01T00:00:00Z",
+            "2026-01-02T03:04:05+24:00",
+            "2026-01-02T03:04:05+23:60",
+            "2026-01-02T03:04:05-24:00",
+            "2026-01-02T03:04:05+99:99",
+            "2026-01-02T03:04:05.1234567890Z",
+            "2026-01-00T03:04:05Z",
+            "2026-13-01T03:04:05Z",
+            "2026-01-02T03:60:00Z",
+        ] {
+            assert!(!valid_timestamp(value), "{value}");
+        }
     }
 
     fn tempfile_dir() -> PathBuf {

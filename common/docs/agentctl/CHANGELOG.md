@@ -5,6 +5,21 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.7] - 2026-12-13
+
+### Fixed
+
+- Rust `chat history` now reads its state files under the bounded private
+  artifact contract the writers enforce (#3021 chat-history-artifact-parity):
+  the bridge, request and replies are capped at 1 MiB, 512 KiB and 256 KiB
+  or 64 KiB by layout, opened without following symlinks, and refused when
+  they are not private regular files of the account, so a pipe or a huge
+  reply can no longer block history, or the bridge writers behind its shared
+  lock, or grow it without bound. Duplicate keys, deep nesting, constants,
+  a non-object document and a planted `.state.lock` are refusals, reply
+  timestamps must be real calendar dates, and a `reserved_bytes` count past
+  the record cap is refused by name. Well-formed history is unchanged.
+
 ## [0.3.6] - 2026-12-13
 
 ### Fixed
