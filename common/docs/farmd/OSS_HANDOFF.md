@@ -2,8 +2,9 @@
 
 Status first: a working single-binary prototype with measured local
 proof, not a fleet system and not a release. No second machine has run
-it, no signed static binary exists, Docker is unproven live, HTCondor has
-not been spiked, and untrusted donors are a different system.
+it, no signed static binary exists, Docker is unproven live, HTCondor
+runs one loopback container job behind the same CLI (HTCONDOR.md), and
+untrusted donors are a different system.
 
 ## Problem and ceiling
 
@@ -71,7 +72,11 @@ endpoints, flooding quotas beyond connection pools, and attestation.
 Operations as they exist are in OPERATIONS.md; every rule and refusal in
 USER_GUIDE.md.
 
-On HTCondor: the spike has not run (egress blocked it), any option shape
-is not adoption, and symmetric token signing may be decisive — an execute
-box that validates tokens may be able to mint them. Decide that with
-evidence before building an adapter.
+On HTCondor: disposable spikes proved keyless execute boxes (advertise+read
+IDTOKEN, never POOL or DAEMON), revocation, loopback CCB reversal, and a
+CAS transfer plugin; the backend now behind the trait ran one real
+networkless container job on a loopback pool through the exact CLI
+(HTCONDOR.md, with digest-pinned official images and the gap list). The
+intended-network run, governor integration, and enrollment remain gates.
+The bundled reference demo was also rerun clean: 8 jobs, 2 workers x 2
+slots, 4 each, 3.6 s against 8 s of serial sleep.

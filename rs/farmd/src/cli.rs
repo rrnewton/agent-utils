@@ -11,7 +11,8 @@ farmd -- loopback pull-worker job farm prototype (slice 1, #3008 job-farm-protot
 
 Whole runs spread over workers that only dial out and claim only when the
 local box says yes. Jobs name a worker-configured profile, never a command.
-Loopback only, no TLS: not wide-area safety. Host or pinned-container profiles.
+Reference queue is loopback only; HTCondor is the wide-area backend
+(HTCONDOR.md). Host or pinned-container profiles.
 
 Usage: farmd <command> [options]     (farmd help <command> for details)
   quickstart   first farm in a few minutes
@@ -29,13 +30,17 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   collect      write job.json, the log, and hashed artifacts to a directory
   ping         connectivity and identity for any role (claims nothing)
   governor     probe|status for a governed worker config
+  htcondor     wrapper|attrs: execute-box provisioning (not a job verb)
   unit-templates  print-only systemd user units (server, tunnel, worker)
   --version    version
 
-Client options on submit/status/queue/cancel/wait/collect/worker:
+Client options on submit/status/queue/cancel/wait/collect: either
+  --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
+or the reference server's:
   --server ADDR       default 127.0.0.1:7411, or unix:/abs/path
   --token-file FILE   mode-600 token file (required; tokens never ride argv)
   --server-key HEX    pinned server public key (required; farmd identity)
+Worker takes the reference options only.
 ";
 
 /// An executable file of this name on `PATH` (an empty entry is the
@@ -64,6 +69,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required)}. See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n",
+        "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json (sibling container\n  or host), and leaves one result, log, and upload bundle.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmProfiles/FarmLabels attributes.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [], upload_quota_bytes,\n  upload_quota_files, log_cap_bytes 8388608, command_timeout_secs 60}.\n  Quota is explicit policy. See common/docs/farmd/HTCONDOR.md.\n",
         _ => return None,
     })
 }
@@ -118,7 +124,7 @@ fn parse_opts(args: &[String], allowed: &[&str], bools: &[&str]) -> Result<Opts,
     Ok(o)
 }
 
-const CLIENT: [&str; 3] = ["server", "token-file", "server-key"];
+const CLIENT: [&str; 4] = ["server", "token-file", "server-key", "backend-config"];
 
 fn client(o: &Opts) -> Result<(String, String, String), String> {
     Ok((
@@ -129,9 +135,22 @@ fn client(o: &Opts) -> Result<(String, String, String), String> {
 }
 
 /// The scheduler backend the client verbs run against: the reference
-/// queue server today, HTCondor behind the same trait when it lands.
+/// queue server, or HTCondor behind the same trait.
 /// Client commands see only `dyn Scheduler`, never a wire verb.
 fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
+    // One config file names the backend, never a per-command flag a
+    // script could disagree on; reference options beside it refuse.
+    if let Some(f) = o.get("backend-config") {
+        if o.get("token-file").is_some() || o.get("server-key").is_some() {
+            return Err(
+                "bad-backend: --backend-config or the reference --token-file/--server-key, not both"
+                    .into(),
+            );
+        }
+        return Ok(Box::new(htcondor::HtCondorScheduler::new(
+            htcondor::load_config(Path::new(f))?,
+        )));
+    }
     let (addr, token, key) = client(o)?;
     Ok(Box::new(ReferenceScheduler::new(addr, token, key)))
 }
@@ -223,12 +242,13 @@ fn run(args: &[String]) -> Result<(), String> {
             // reads nothing, and names the reference server itself
             // (HTCondor has its own daemon identity). The six client
             // job verbs go through `backend` instead.
-            let o = parse_opts(rest, &CLIENT, &[])?;
+            let o = parse_opts(rest, &CLIENT[..3], &[])?;
             let (addr, token, key) = client(&o)?;
             print(&request(&addr, &key, Some(&token), "ping", json!({}), &[])?.0);
             Ok(())
         }
         "governor" => governor_cli(rest),
+        "htcondor" => htcondor_cli(rest),
         "unit-templates" => unit_templates(rest),
         "serve" => {
             let o = parse_opts(
@@ -347,13 +367,21 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "submit" => submit(rest),
         "status" => {
-            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job"], &[])?;
+            let o = parse_opts(
+                rest,
+                &[CLIENT[0], CLIENT[1], CLIENT[2], CLIENT[3], "job"],
+                &[],
+            )?;
             let job = o.req("job")?.to_string();
             print(&backend(&o)?.status(&job)?);
             Ok(())
         }
         "cancel" => {
-            let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job"], &[])?;
+            let o = parse_opts(
+                rest,
+                &[CLIENT[0], CLIENT[1], CLIENT[2], CLIENT[3], "job"],
+                &[],
+            )?;
             let job = o.req("job")?.to_string();
             print(&backend(&o)?.cancel(&job)?);
             Ok(())
@@ -368,7 +396,14 @@ fn run(args: &[String]) -> Result<(), String> {
         "wait" => {
             let o = parse_opts(
                 rest,
-                &[CLIENT[0], CLIENT[1], CLIENT[2], "job", "timeout-ms"],
+                &[
+                    CLIENT[0],
+                    CLIENT[1],
+                    CLIENT[2],
+                    CLIENT[3],
+                    "job",
+                    "timeout-ms",
+                ],
                 &[],
             )?;
             let (job, timeout) = (o.req("job")?.to_string(), o.num("timeout-ms", 600_000)?);
@@ -393,6 +428,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
             CLIENT[0],
             CLIENT[1],
             CLIENT[2],
+            CLIENT[3],
             "idempotency-key",
             "label",
             "class",
@@ -462,7 +498,11 @@ fn submit(rest: &[String]) -> Result<(), String> {
 }
 
 fn collect(rest: &[String]) -> Result<(), String> {
-    let o = parse_opts(rest, &[CLIENT[0], CLIENT[1], CLIENT[2], "job", "out"], &[])?;
+    let o = parse_opts(
+        rest,
+        &[CLIENT[0], CLIENT[1], CLIENT[2], CLIENT[3], "job", "out"],
+        &[],
+    )?;
     let (job, out) = (o.req("job")?.to_string(), o.req("out")?.to_string());
     print(&backend(&o)?.collect(&job, Path::new(&out))?);
     Ok(())
@@ -598,4 +638,38 @@ TimeoutStopSec=30
 [Install]
 WantedBy=default.target");
     Ok(())
+}
+
+fn htcondor_cli(rest: &[String]) -> Result<(), String> {
+    match rest.first().map(|s| s.as_str()) {
+        Some("attrs") => {
+            let o = parse_opts(&rest[1..], &["config", "node"], &[])?;
+            print!(
+                "{}",
+                htcondor::startd_attrs(Path::new(o.req("config")?), o.req("node")?)?
+            );
+            Ok(())
+        }
+        Some("wrapper") => {
+            // HTCondor appends the executable and job arguments after
+            // our options; they are ignored by design (see htcondor).
+            let args = &rest[1..];
+            let mut config = None;
+            let mut node = None;
+            let mut i = 0;
+            while i + 1 < args.len() && args[i].starts_with("--") {
+                match args[i].as_str() {
+                    "--config" => config = Some(args[i + 1].clone()),
+                    "--node" => node = Some(args[i + 1].clone()),
+                    other => return Err(format!("unknown option {other}")),
+                }
+                i += 2;
+            }
+            htcondor::wrapper(
+                Path::new(&config.ok_or("missing --config (see farmd htcondor --help)")?),
+                &node.ok_or("missing --node (see farmd htcondor --help)")?,
+            )
+        }
+        _ => Err("usage: farmd htcondor wrapper|attrs --config WORKER.json --node NODE".into()),
+    }
 }

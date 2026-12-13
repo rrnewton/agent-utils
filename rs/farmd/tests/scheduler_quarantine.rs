@@ -72,6 +72,8 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         "ping",
         "governor",
         "unit-templates",
+        // Execute-box wrapper and startd attributes: provisioning.
+        "htcondor",
     ];
     for verb in CLIENT_VERBS {
         assert!(commands.contains(&verb), "{verb} not in CLI {commands:?}");

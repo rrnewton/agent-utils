@@ -1,0 +1,1593 @@
+//! HTCondor behind the one [`crate::scheduler::Scheduler`] trait (#3008
+//! job-farm-prototype; operator guide and named gaps in
+//! `common/docs/farmd/HTCONDOR.md`).
+//!
+//! The cut that ships: `condor_submit` / `condor_q` / `condor_rm` /
+//! `condor_status` as bounded subprocesses (JSON ClassAds, never a
+//! linked library), farmd's own durable coordinator state for what
+//! HTCondor does not provide (idempotency, job records, the upload
+//! ledger, the CAS), and an execute-side wrapper
+//! (`farmd htcondor wrapper`, installed as `USER_JOB_WRAPPER`) that
+//! ignores the transferred executable entirely and runs only a profile
+//! from the execute box's own worker config, through the same
+//! [`crate::executor::plan`] sibling container the reference worker
+//! uses. A submitted job therefore still names a profile, never a
+//! command, whichever backend answers.
+//!
+//! Outputs are the untrusted one-upload shape, simplest form: the
+//! wrapper packs every declared output it produced into one bundle
+//! (one format byte, then contents concatenated in sorted path order; the intent's sizes
+//! and hashes define the slicing, so the bundle carries no paths to
+//! traverse with) and HTCondor's authenticated file transfer streams
+//! that one file, the result record, and the capped log into the
+//! coordinator's quarantine spool. No execute box holds a CAS
+//! credential or writes the store. At first observation the
+//! coordinator spends the attempt in the persisted
+//! [`crate::quarantine::UploadLedger`], verifies bundle and files
+//! against the declaration and quota, and only then promotes whole
+//! objects into `cas/objects/<sha256>`. Stated plainly, because the
+//! pure contract allows more: declaration and bytes ride one schedd
+//! transfer, so the capability is minted and spent before any CAS
+//! write, not before the bytes travel, and the spool is pre-bounded
+//! only by `request_disk` and pool transfer policy. Presigned URLs,
+//! chunking, dedup for untrusted capacity, and a grant-before-bytes
+//! stream are gaps, not claims (see the guide).
+
+use crate::manifest::OutputDecl;
+use crate::quarantine::*;
+use crate::scheduler::Scheduler;
+use crate::*;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::os::unix::io::AsRawFd;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const RESULT_SCHEMA: &str = "farmd/htcondor-result/v1";
+const TRANSFER_SCHEMA: &str = "farmd/htcondor-transfer/v1";
+
+fn log_cap_default() -> u64 {
+    8 << 20
+}
+fn command_timeout_default() -> u64 {
+    60
+}
+
+/// Coordinator configuration, named by one file (`--backend-config`)
+/// so scripts cannot disagree about which backend a verb meant.
+/// HTCondor's own configuration (pool, IDTOKENS, CCB) stays in
+/// `condor_config`; farmd duplicates none of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CondorConfig {
+    /// Must be `htcondor`.
+    pub backend: String,
+    /// Coordinator state (mode 700: records, spool, logs, CAS).
+    pub state_dir: PathBuf,
+    /// The one submitter this coordinator serves. Authentication to
+    /// the schedd is the IDTOKEN in `condor_config`'s token directory;
+    /// this names the farmd identity records carry.
+    pub submitter: String,
+    /// HTCondor `CONDOR_CONFIG` for every tool invocation.
+    pub condor_config: PathBuf,
+    /// Directory holding `condor_submit` etc.; absent means `PATH`.
+    #[serde(default)]
+    pub condor_bin_dir: Option<PathBuf>,
+    /// Schedd name (`-name`), when the config does not pick one.
+    #[serde(default)]
+    pub schedd: Option<String>,
+    /// Execute nodes of record (`FarmNode` values). Non-empty means
+    /// jobs require one of them and `queue` shows no other ad:
+    /// collector ads are claims, inventory is ours.
+    #[serde(default)]
+    pub inventory: Vec<String>,
+    /// Single-upload quota, bytes. Explicit policy, no default.
+    pub upload_quota_bytes: u64,
+    /// Single-upload quota, files. Explicit policy, no default.
+    pub upload_quota_files: u32,
+    /// Per-job log cap, bytes (default 8 MiB, the reference's).
+    #[serde(default = "log_cap_default")]
+    pub log_cap_bytes: u64,
+    /// Bound on one HTCondor tool invocation, seconds (default 60).
+    #[serde(default = "command_timeout_default")]
+    pub command_timeout_secs: u64,
+}
+
+/// Load and validate a backend config file.
+pub fn load_config(path: &Path) -> Result<CondorConfig, String> {
+    let cfg: CondorConfig = serde_json::from_str(
+        &std::fs::read_to_string(path)
+            .map_err(|e| format!("backend config {}: {e}", path.display()))?,
+    )
+    .map_err(|e| format!("backend config {}: {e}", path.display()))?;
+    if cfg.backend != "htcondor"
+        || !safe_id(&cfg.submitter)
+        || cfg.upload_quota_bytes == 0
+        || cfg.upload_quota_bytes > BLOB_CAP
+        || !(1..=64).contains(&cfg.upload_quota_files)
+        || !(1..=64 << 20).contains(&cfg.log_cap_bytes)
+        || !(1..=600).contains(&cfg.command_timeout_secs)
+        || cfg.inventory.iter().any(|n| !safe_id(n))
+        || !unique(&cfg.inventory)
+        || cfg.schedd.as_deref().is_some_and(|s| {
+            s.is_empty() || s.len() > 256 || s.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+    {
+        return Err(format!(
+            "bad-config: backend {:?} submitter {:?} upload quota {} bytes {} files log_cap {} (want htcondor, a safe submitter, quota within BLOB_CAP and 64 files)",
+            cfg.backend, cfg.submitter, cfg.upload_quota_bytes, cfg.upload_quota_files,
+            cfg.log_cap_bytes
+        ));
+    }
+    Ok(cfg)
+}
+
+/// The coordinator's private record: the farmd job, plus the backend
+/// mapping no caller-visible record may carry.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    job: Job,
+    cluster: Option<u64>,
+    proc_id: u64,
+    submit_error: Option<String>,
+    upload: Option<QuarantineUploadRecord>,
+}
+
+/// What the wrapper reports back. Untrusted: every field is checked
+/// against the coordinator's record and the schedd ad before use.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrapperResult {
+    schema: String,
+    job_id: String,
+    generation: u64,
+    worker: String,
+    outcome: String,
+    reason: String,
+    exit_code: Option<i64>,
+    missing_outputs: Vec<String>,
+    upload: Option<OneUploadIntent>,
+    log_truncated: bool,
+}
+
+/// The transferred job envelope: the record and coordinator caps.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer {
+    schema: String,
+    job: Job,
+    log_cap_bytes: u64,
+    upload_quota_bytes: u64,
+    upload_quota_files: u32,
+}
+
+/// The HTCondor backend: a coordinator state directory plus the
+/// HTCondor command-line tools.
+pub struct HtCondorScheduler {
+    cfg: CondorConfig,
+}
+
+impl HtCondorScheduler {
+    /// A backend from a validated config.
+    pub fn new(cfg: CondorConfig) -> Self {
+        Self { cfg }
+    }
+    fn dirs(&self) -> Result<(), String> {
+        secure_state_root(&self.cfg.state_dir)?;
+        // One directory per growing collection, never mixed with the
+        // fixed lock and ledger files.
+        for d in ["records", "spool", "logs", "cas/objects", "cas/manifests"] {
+            std::fs::create_dir_all(self.cfg.state_dir.join(d))
+                .map_err(|e| format!("mkdir {d}: {e}"))?;
+        }
+        Ok(())
+    }
+    fn lock(&self) -> Result<std::fs::File, String> {
+        self.dirs()?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.cfg.state_dir.join("transaction.lock"))
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(f);
+            }
+            if Instant::now() >= deadline {
+                return Err("transaction-lock-timeout: not free within 30000ms".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn records(&self) -> Result<Vec<Record>, String> {
+        self.dirs()?;
+        let mut out = Vec::new();
+        let dir = self.cfg.state_dir.join("records");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map_err(|e| format!("read records: {e}"))?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read records: {e}"))?
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        paths.sort();
+        for p in paths {
+            let rec: Record = serde_json::from_str(
+                &std::fs::read_to_string(&p)
+                    .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?,
+            )
+            .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
+            validate_job(&rec.job)?;
+            if p.file_stem().is_none_or(|s| s != rec.job.id.as_str()) {
+                return Err(format!(
+                    "corrupt-record: {} holds {}",
+                    p.display(),
+                    rec.job.id
+                ));
+            }
+            out.push(rec);
+        }
+        out.sort_by_key(|r| r.job.sequence);
+        if out
+            .windows(2)
+            .any(|w| w[0].job.sequence >= w[1].job.sequence)
+            || out.iter().any(|a| {
+                out.iter()
+                    .filter(|b| {
+                        b.job.submitter == a.job.submitter
+                            && b.job.spec.idempotency_key == a.job.spec.idempotency_key
+                    })
+                    .count()
+                    > 1
+            })
+        {
+            return Err("corrupt-record: duplicate job sequence or idempotency key".into());
+        }
+        Ok(out)
+    }
+    fn save(&self, rec: &Record) -> Result<(), String> {
+        validate_job(&rec.job)?;
+        atomic_write(
+            &self
+                .cfg
+                .state_dir
+                .join("records")
+                .join(format!("{}.json", rec.job.id)),
+            serde_json::to_string_pretty(rec).unwrap().as_bytes(),
+        )
+    }
+    fn spool(&self, id: &str) -> PathBuf {
+        self.cfg.state_dir.join("spool").join(id)
+    }
+    /// One bounded HTCondor tool call. The environment is scrubbed to
+    /// what the tools need plus `CONDOR_CONFIG`, so an ambient
+    /// `_CONDOR_*` override cannot retarget a coordinator.
+    fn tool(
+        &self,
+        name: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> Result<(bool, String, String), String> {
+        let bin = self
+            .cfg
+            .condor_bin_dir
+            .as_ref()
+            .map(|d| d.join(name))
+            .unwrap_or_else(|| PathBuf::from(name));
+        let mut cmd = Command::new(&bin);
+        cmd.args(args)
+            .env_clear()
+            .env("CONDOR_CONFIG", &self.cfg.condor_config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for k in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR"] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(d) = cwd {
+            cmd.current_dir(d);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("scheduler-unavailable: {name} ({}): {e}", bin.display()))?;
+        let readers: Vec<_> = [
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .map(|p| {
+            std::thread::spawn(move || {
+                let mut b = Vec::new();
+                if let Some(mut p) = p {
+                    // Ads are records, not bulk: cap what a tool may
+                    // make the coordinator hold.
+                    let _ = p.by_ref().take(16 << 20).read_to_end(&mut b);
+                }
+                b
+            })
+        })
+        .collect();
+        let deadline = Instant::now() + Duration::from_secs(self.cfg.command_timeout_secs);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "scheduler-timeout: {name} past {}s",
+                        self.cfg.command_timeout_secs
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(format!("scheduler-unavailable: {name}: {e}")),
+            }
+        };
+        let mut out = readers.into_iter().map(|r| r.join().unwrap_or_default());
+        Ok((
+            status.success(),
+            String::from_utf8_lossy(&out.next().unwrap_or_default()).into_owned(),
+            String::from_utf8_lossy(&out.next().unwrap_or_default()).into_owned(),
+        ))
+    }
+    fn schedd_args(&self) -> Vec<String> {
+        self.cfg
+            .schedd
+            .as_ref()
+            .map(|s| vec!["-name".to_string(), s.clone()])
+            .unwrap_or_default()
+    }
+    fn tool_json(&self, name: &str, args: &[String]) -> Result<Vec<Value>, String> {
+        let (ok, stdout, stderr) = self.tool(name, args, None)?;
+        if !ok {
+            return Err(format!(
+                "scheduler-unreachable: {name}: {}",
+                truncate_str(clean_text(stderr.trim()).trim(), 500)
+            ));
+        }
+        if stdout.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        serde_json::from_str(&stdout).map_err(|e| format!("scheduler-protocol: {name} JSON: {e}"))
+    }
+}
+
+fn ad_u64(ad: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|k| {
+            ad[k]
+                .as_u64()
+                .or_else(|| ad[k].as_f64().map(|f| f.max(0.0) as u64))
+        })
+        .unwrap_or(0)
+}
+
+impl HtCondorScheduler {
+    /// Worker records from startd ads, cross-checked against the
+    /// inventory. Ads are claims by some token holder (the spike
+    /// inserted a fake), so an unlisted node never appears, numbers
+    /// are clamped to what a record may hold, and the wrapper
+    /// rechecks its own config before running anything. Partitionable
+    /// slots collapse to one record per node: totals from the largest
+    /// ad, free from the largest unclaimed one, running from claimed
+    /// dynamic slots — an operator view, not matchmaking's input.
+    fn workers(&self) -> Result<Vec<WorkerRecord>, String> {
+        let ads = self.tool_json(
+            "condor_status",
+            &[
+                "-json".into(),
+                "-attributes".into(),
+                "Name,FarmNode,FarmProfiles,FarmLabels,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
+            ],
+        )?;
+        let mut nodes: Vec<String> = Vec::new();
+        for ad in &ads {
+            if let Some(n) = ad["FarmNode"].as_str() {
+                if safe_id(n)
+                    && (self.cfg.inventory.is_empty() || self.cfg.inventory.iter().any(|i| i == n))
+                    && !nodes.iter().any(|x| x == n)
+                {
+                    nodes.push(n.to_string());
+                }
+            }
+        }
+        nodes.sort();
+        let mut out = Vec::new();
+        for node in nodes {
+            let mine: Vec<&Value> = ads.iter().filter(|a| a["FarmNode"] == node).collect();
+            let biggest = mine
+                .iter()
+                .max_by_key(|a| ad_u64(a, &["TotalCpus", "Cpus"]))
+                .unwrap();
+            let free = mine
+                .iter()
+                .filter(|a| a["State"].as_str() != Some("Claimed"))
+                .max_by_key(|a| ad_u64(a, &["Cpus"]));
+            let running = mine
+                .iter()
+                .filter(|a| a["State"].as_str() == Some("Claimed"))
+                .count() as u64;
+            let cpus = ad_u64(biggest, &["TotalCpus", "Cpus"]).clamp(1, 100_000);
+            let mut profiles: Vec<ProfileAd> = Vec::new();
+            for tok in biggest["FarmProfiles"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .filter(|t| !t.is_empty())
+            {
+                let parts: Vec<&str> = tok.split(':').collect();
+                if parts.len() != 3
+                    || !safe_id(parts[0])
+                    || !CLASSES.contains(&parts[1])
+                    || !NETWORKS.contains(&parts[2])
+                {
+                    continue;
+                }
+                match profiles
+                    .iter_mut()
+                    .find(|p| p.name == parts[0] && p.network == parts[2])
+                {
+                    Some(p) => {
+                        if !p.classes.iter().any(|c| c == parts[1]) {
+                            p.classes.push(parts[1].to_string());
+                        }
+                    }
+                    None => profiles.push(ProfileAd {
+                        name: parts[0].into(),
+                        classes: vec![parts[1].into()],
+                        network: parts[2].into(),
+                    }),
+                }
+            }
+            let mem = |a: &Value| ad_u64(a, &["TotalMemory", "Memory"]).saturating_mul(1024 * 1024);
+            let disk = |a: &Value| ad_u64(a, &["TotalDisk", "Disk"]).saturating_mul(1024);
+            let rec = WorkerRecord {
+                id: node,
+                last_seen_ms: ad_u64(biggest, &["LastHeardFrom"])
+                    .saturating_mul(1000)
+                    .max(1),
+                ad: Advertisement {
+                    labels: biggest["FarmLabels"]
+                        .as_str()
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|l| safe_id(l))
+                        .map(str::to_string)
+                        .collect(),
+                    profiles,
+                    allowed_submitters: vec![],
+                    slots: cpus.min(256),
+                    cpus,
+                    memory_bytes: mem(biggest).min(1 << 55),
+                    disk_bytes: disk(biggest).min(1 << 55),
+                    free_cpus: free.map_or(0, |a| ad_u64(a, &["Cpus"])).min(cpus),
+                    free_memory_bytes: free
+                        .map_or(0, |a| ad_u64(a, &["Memory"]).saturating_mul(1024 * 1024))
+                        .min(mem(biggest)),
+                    free_disk_bytes: free
+                        .map_or(0, |a| ad_u64(a, &["Disk"]).saturating_mul(1024))
+                        .min(disk(biggest).max(1)),
+                    running: running.min(cpus.min(256)),
+                    vetoed: false,
+                    can_claim: free.is_some_and(|a| ad_u64(a, &["Cpus"]) > 0),
+                    cpu_millicores: 0,
+                    free_cpu_millicores: 0,
+                    governor: None,
+                },
+            };
+            // A claim no farmd record may hold is dropped, not shown.
+            if validate_worker(&rec).is_ok() {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    fn submit_text(&self, job: &Job, input_bytes: u64) -> String {
+        let (s, r) = (&job.spec, &job.spec.resources);
+        let mut reqs = vec![format!(
+            "member(\"{}\", split(FarmProfiles, \",\"))",
+            profile_token(&s.profile, &s.class, &s.network)
+        )];
+        for l in &s.requirements {
+            reqs.push(format!("member(\"{l}\", split(FarmLabels, \",\"))"));
+        }
+        if !self.cfg.inventory.is_empty() {
+            let set: Vec<String> = self
+                .cfg
+                .inventory
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect();
+            reqs.push(format!("member(FarmNode, {{{}}})", set.join(", ")));
+        }
+        let disk_kb = if r.disk_bytes > 0 {
+            r.disk_bytes.div_ceil(1024)
+        } else {
+            (self.cfg.upload_quota_bytes + self.cfg.log_cap_bytes + input_bytes + (64 << 20))
+                .div_ceil(1024)
+        };
+        let priority = match s.class.as_str() {
+            "ci" => 20,
+            "benchmark" => 10,
+            "batch" => 0,
+            _ => -10,
+        };
+        format!(
+            "universe = vanilla\n\
+             executable = farmd-placeholder\n\
+             should_transfer_files = YES\n\
+             when_to_transfer_output = ON_EXIT\n\
+             transfer_input_files = farmd-job.json{}\n\
+             transfer_output_files = farmd-result.json,farmd-upload.bin,farmd-job.log\n\
+             output = condor.out\nerror = condor.err\nlog = condor.log\n\
+             request_cpus = {}\nrequest_memory = {}\nrequest_disk = {disk_kb}\n\
+             priority = {priority}\n\
+             requirements = {}\n\
+             leave_in_queue = true\n\
+             periodic_remove = (NumJobStarts > {})\n\
+             job_machine_attrs = FarmNode\n\
+             job_machine_attrs_history_length = 5\n\
+             +FarmdJobId = \"{}\"\nqueue 1\n",
+            if input_bytes > 0 {
+                ",farmd-input.bundle"
+            } else {
+                ""
+            },
+            // Partitionable slots are whole CPUs; the container still
+            // gets the exact fractional quota from the record.
+            r.millicores().div_ceil(1000).max(1),
+            r.memory_bytes.div_ceil(1024 * 1024).max(64),
+            reqs.join(" && "),
+            s.max_attempts,
+            job.id,
+        )
+    }
+}
+
+fn profile_token(profile: &str, class: &str, network: &str) -> String {
+    format!("{profile}:{class}:{network}")
+}
+
+/// Startd attributes for one execute box, from its own worker config:
+/// the profile/class/network tuples matchmaking requirements name.
+/// Print-only; the operator puts them in the startd configuration.
+pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> {
+    if !safe_id(node) {
+        return Err(format!("bad-id: node {node:?} must be a safe id"));
+    }
+    let cfg = worker::load_config(worker_config)?;
+    if cfg.labels.iter().any(|l| !safe_id(l)) {
+        return Err(format!(
+            "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
+            cfg.labels
+        ));
+    }
+    let mut tokens = Vec::new();
+    for (name, p) in &cfg.profiles {
+        for class in &p.classes {
+            tokens.push(profile_token(name, class, &p.network));
+        }
+    }
+    Ok(format!(
+        "FarmNode = \"{node}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nSTARTD_ATTRS = FarmNode FarmProfiles FarmLabels\n",
+        tokens.join(","),
+        cfg.labels.join(",")
+    ))
+}
+
+fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut b = Vec::new();
+    f.take(cap + 1).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
+/// The live attempt for `generation`, closing any earlier live one as
+/// a lost lease (an eviction, in HTCondor's vocabulary).
+fn ensure_attempt(job: &mut Job, generation: u64, worker: &str, now: u64) {
+    let generation = generation.clamp(1, job.spec.max_attempts.max(1));
+    if job
+        .attempts
+        .last()
+        .is_some_and(|a| a.generation == generation && a.outcome.is_none())
+    {
+        if job
+            .attempts
+            .last()
+            .is_some_and(|a| a.worker == "unknown-worker")
+        {
+            job.attempts.last_mut().unwrap().worker = worker.to_string();
+        }
+        return;
+    }
+    if let Some(a) = job.attempts.last_mut() {
+        if a.outcome.is_none() {
+            a.outcome = Some("lease_expired".into());
+            a.reason = Some("attempt ended without a result; the job was rescheduled".into());
+        }
+    }
+    if job
+        .attempts
+        .last()
+        .is_none_or(|a| a.generation < generation)
+    {
+        job.attempts.push(Attempt {
+            worker: worker.to_string(),
+            generation,
+            // HTCondor holds the claim; no farmd lease clock exists to
+            // report, and inventing one would be a lie in the record.
+            lease_expires_ms: 0,
+            started_ms: now,
+            outcome: None,
+            reason: None,
+        });
+    }
+}
+
+fn close_attempt(job: &mut Job, outcome: &str, reason: &str) {
+    if let Some(a) = job.attempts.last_mut() {
+        if a.outcome.is_none() {
+            a.outcome = Some(outcome.to_string());
+            a.reason = Some(truncate_str(reason, 4000));
+        }
+    }
+}
+
+impl HtCondorScheduler {
+    fn job_ad(&self, rec: &Record) -> Result<Option<Value>, String> {
+        let mut args = self.schedd_args();
+        args.extend([
+            format!("{}.{}", rec.cluster.unwrap_or(0), rec.proc_id),
+            "-json".into(),
+            "-attributes".into(),
+            "ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId".into(),
+        ]);
+        let ads = self.tool_json("condor_q", &args)?;
+        let Some(ad) = ads.into_iter().next() else {
+            return Ok(None);
+        };
+        if ad["FarmdJobId"].as_str() != Some(rec.job.id.as_str()) {
+            return Err(format!(
+                "scheduler-protocol: schedd ad for {} names {:?}",
+                rec.job.id, ad["FarmdJobId"]
+            ));
+        }
+        Ok(Some(ad))
+    }
+
+    /// Verify and promote the one upload, or refuse it whole. The
+    /// ledger tombstone and upload record persist before any CAS byte.
+    fn promote_upload(
+        &self,
+        rec: &mut Record,
+        intent: OneUploadIntent,
+        worker: &str,
+    ) -> Result<Vec<Artifact>, String> {
+        let spool_bundle = self.spool(&rec.job.id).join("farmd-upload.bin");
+        let len = std::fs::metadata(&spool_bundle)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if len > self.cfg.upload_quota_bytes {
+            return Err(format!(
+                "upload-over-quota: bundle {len} bytes, quota {} bytes",
+                self.cfg.upload_quota_bytes
+            ));
+        }
+        let bundle = read_cap(&spool_bundle, self.cfg.upload_quota_bytes)
+            .ok_or("quarantine-bundle-missing: declared upload never arrived")?;
+        let decls: Vec<OutputDecl> = rec
+            .job
+            .spec
+            .outputs
+            .iter()
+            .map(|p| OutputDecl {
+                path: p.clone(),
+                required: false,
+                large: false,
+                max_bytes: Some(self.cfg.upload_quota_bytes),
+            })
+            .collect();
+        let ledger_path = self.cfg.state_dir.join("upload-ledger.json");
+        let mut ledger = match std::fs::read_to_string(&ledger_path) {
+            Ok(t) => UploadLedger::restore(
+                serde_json::from_str(&t).map_err(|e| format!("corrupt-record: ledger: {e}"))?,
+            )?,
+            Err(_) => UploadLedger::new(),
+        };
+        let now = now_ms();
+        let attempt = FencedAttempt::new(Trust::Untrusted, &rec.job.id, intent.generation, worker)?;
+        let mut upload = ledger.issue(
+            &attempt,
+            &decls,
+            intent.clone(),
+            UploadQuota {
+                max_bytes: self.cfg.upload_quota_bytes,
+                max_files: self.cfg.upload_quota_files,
+            },
+            // The bytes streamed through the schedd into quarantine;
+            // this deadline bounds verification, stated in the guide.
+            CapabilityRoute::CoordinatorStream {
+                expires_ms: now + 3_600_000,
+            },
+            now,
+        )?;
+        atomic_write(
+            &ledger_path,
+            serde_json::to_string_pretty(&ledger.snapshot())
+                .unwrap()
+                .as_bytes(),
+        )?;
+        rec.upload = Some(upload.record());
+        self.save(rec)?;
+        // What the coordinator itself observed: slices defined by the
+        // declaration, each rehashed. A bundle of any other size
+        // observes no files and rejects whole.
+        let mut observed = Vec::new();
+        let mut at = 1usize;
+        if bundle.first() == Some(&b'F')
+            && intent.files.iter().map(|f| f.bytes).sum::<u64>() + 1 == bundle.len() as u64
+        {
+            for f in &intent.files {
+                let slice = &bundle[at..at + f.bytes as usize];
+                observed.push(UploadFile {
+                    path: f.path.clone(),
+                    sha256: sha256_hex(slice),
+                    bytes: f.bytes,
+                    executable: f.executable,
+                });
+                at += f.bytes as usize;
+            }
+        }
+        let received = upload.receive(QuarantineArrival {
+            current_generation: intent.generation,
+            arrived_ms: now,
+            bundle_sha256: sha256_hex(&bundle),
+            bundle_bytes: bundle.len() as u64,
+            files: observed,
+        });
+        rec.upload = Some(upload.record());
+        self.save(rec)?;
+        received?;
+        let promotion = upload.promote()?;
+        if sha256_hex(&bundle) != promotion.intent().bundle_sha256 {
+            return Err("quarantine-bundle-mismatch: bundle changed under promotion".into());
+        }
+        let (mut artifacts, mut at) = (Vec::new(), 1usize);
+        for f in &promotion.intent().files {
+            let slice = &bundle[at..at + f.bytes as usize];
+            atomic_write(
+                &self.cfg.state_dir.join("cas/objects").join(&f.sha256),
+                slice,
+            )?;
+            artifacts.push(Artifact {
+                path: f.path.clone(),
+                sha256: f.sha256.clone(),
+                bytes: f.bytes,
+            });
+            at += f.bytes as usize;
+        }
+        atomic_write(
+            &self
+                .cfg
+                .state_dir
+                .join("cas/manifests")
+                .join(format!("{}-g{}.json", rec.job.id, intent.generation)),
+            serde_json::to_string_pretty(promotion.intent())
+                .unwrap()
+                .as_bytes(),
+        )?;
+        rec.upload = Some(upload.record());
+        Ok(artifacts)
+    }
+
+    /// A completed schedd job becomes a farmd terminal record, from
+    /// the wrapper result in quarantine plus the ad. No result is
+    /// could-not-run by name (wrapper absent or dead), never success.
+    fn finish(&self, rec: &mut Record, ad: &Value, worker: &str) {
+        let now = now_ms();
+        let starts = ad_u64(ad, &["NumJobStarts"]).max(1);
+        ensure_attempt(&mut rec.job, starts, worker, now);
+        rec.job.state = "running".into();
+        let spool = self.spool(&rec.job.id);
+        let log =
+            read_cap(&spool.join("farmd-job.log"), self.cfg.log_cap_bytes).unwrap_or_default();
+        let log_truncated_file = log.len() as u64 > self.cfg.log_cap_bytes;
+        let log = &log[..log.len().min(self.cfg.log_cap_bytes as usize)];
+        let _ = atomic_write(
+            &self
+                .cfg
+                .state_dir
+                .join("logs")
+                .join(format!("{}.log", rec.job.id)),
+            log,
+        );
+        rec.job.log_bytes = log.len() as u64;
+        let result: Option<WrapperResult> = read_cap(&spool.join("farmd-result.json"), 256 * 1024)
+            .filter(|b| b.len() <= 256 * 1024)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .filter(|r: &WrapperResult| {
+                r.schema == RESULT_SCHEMA
+                    && r.job_id == rec.job.id
+                    && safe_id(&r.worker)
+                    && matches!(
+                        r.outcome.as_str(),
+                        "succeeded" | "failed" | "could_not_run" | "aborted"
+                    )
+                    && r.exit_code.is_none_or(|c| (-256..=256).contains(&c))
+                    && r.missing_outputs
+                        .iter()
+                        .all(|o| rec.job.spec.outputs.contains(o))
+                    && unique(&r.missing_outputs)
+            });
+        let Some(r) = result else {
+            let reason = format!(
+                "wrapper-result-missing: no valid farmd result arrived (exit {:?}); is USER_JOB_WRAPPER the farmd wrapper on the execute box?",
+                ad["ExitCode"]
+            );
+            rec.job.log_truncated = log_truncated_file;
+            rec.job.state = "could_not_run".into();
+            rec.job.result_reason = Some(reason.clone());
+            rec.job.missing_outputs = rec.job.spec.outputs.clone();
+            close_attempt(&mut rec.job, "could_not_run", &reason);
+            rec.job.updated_ms = now;
+            return;
+        };
+        let worker = if worker == "unknown-worker"
+            && (self.cfg.inventory.is_empty() || self.cfg.inventory.contains(&r.worker))
+        {
+            // No machine attribute in the ad: the wrapper's node is a
+            // claim, accepted only inside the inventory.
+            if let Some(a) = rec.job.attempts.last_mut() {
+                a.worker = r.worker.clone();
+            }
+            r.worker.clone()
+        } else {
+            worker.to_string()
+        };
+        let worker = &worker;
+        rec.job.log_truncated = log_truncated_file || r.log_truncated;
+        let (mut outcome, mut reason) = (
+            r.outcome.clone(),
+            truncate_str(&clean_text(&r.reason), 4000),
+        );
+        // Generation is the schedd's count, not the wrapper's claim.
+        let generation = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
+        let mut missing = r.missing_outputs.clone();
+        if r.generation != generation {
+            reason = format!(
+                "{reason}; stale-generation: result for generation {}, current {generation}",
+                r.generation
+            );
+            outcome = "failed".into();
+            missing = rec.job.spec.outputs.clone();
+        } else if let Some(intent) = r.upload.filter(|_| outcome != "could_not_run") {
+            match self.promote_upload(rec, intent, worker) {
+                Ok(artifacts) => {
+                    missing.retain(|m| !artifacts.iter().any(|a| &a.path == m));
+                    rec.job.artifacts = artifacts;
+                }
+                Err(e) => {
+                    reason = format!("{reason}; {e}");
+                    if outcome == "succeeded" {
+                        outcome = "failed".into();
+                    }
+                    missing = rec.job.spec.outputs.clone();
+                }
+            }
+        }
+        if outcome == "aborted" && !rec.job.cancel_requested {
+            // An abort nobody asked for is a failure, not a cancel.
+            outcome = "failed".into();
+        }
+        rec.job.state = outcome.clone();
+        rec.job.exit_code = r.exit_code;
+        rec.job.missing_outputs = missing;
+        rec.job.result_reason = Some(truncate_str(&reason, 4000));
+        close_attempt(&mut rec.job, &outcome, &reason);
+        rec.job.updated_ms = now;
+    }
+
+    /// Join one record with its schedd ad and persist the result.
+    /// Terminal records never re-query: farmd's record is final, the
+    /// schedd's `leave_in_queue` copy is retention for the operator.
+    fn reconcile(&self, rec: &mut Record) -> Result<String, String> {
+        if rec.job.terminal() {
+            return Ok(format!(
+                "{}: {}",
+                rec.job.state,
+                rec.job.result_reason.as_deref().unwrap_or("")
+            ));
+        }
+        if rec.cluster.is_none() {
+            return Ok(format!(
+                "queued: submission not confirmed ({})",
+                rec.submit_error
+                    .as_deref()
+                    .unwrap_or("no schedd job recorded")
+            ));
+        }
+        let now = now_ms();
+        let Some(ad) = self.job_ad(rec)? else {
+            // Gone from the schedd: a cancel landing, or somebody
+            // else's removal. Either way no result will arrive.
+            if rec.job.attempts.iter().any(|a| a.outcome.is_none()) {
+                rec.job.state = "aborted".into();
+                rec.job.result_reason = Some("cancelled or removed before a result arrived".into());
+                close_attempt(&mut rec.job, "aborted", "removed before a result");
+            } else if rec.job.cancel_requested {
+                rec.job.state = "cancelled".into();
+                rec.job.result_reason = Some("cancelled before claim".into());
+            } else {
+                ensure_attempt(&mut rec.job, 1, "unknown-worker", now);
+                rec.job.state = "could_not_run".into();
+                rec.job.result_reason =
+                    Some("scheduler-job-gone: removed outside farmd, no result".into());
+                close_attempt(&mut rec.job, "could_not_run", "scheduler-job-gone");
+            }
+            rec.job.updated_ms = now;
+            self.save(rec)?;
+            return self.reconcile(rec);
+        };
+        let worker = ad["MachineAttrFarmNode0"]
+            .as_str()
+            .filter(|n| safe_id(n))
+            .unwrap_or("unknown-worker")
+            .to_string();
+        let starts = ad_u64(&ad, &["NumJobStarts"]);
+        let explain = match ad_u64(&ad, &["JobStatus"]) {
+            // Completed.
+            4 => {
+                self.finish(rec, &ad, &worker);
+                format!(
+                    "{}: {}",
+                    rec.job.state,
+                    rec.job.result_reason.as_deref().unwrap_or("")
+                )
+            }
+            // Removed.
+            3 => {
+                if starts > 0 {
+                    ensure_attempt(&mut rec.job, starts, &worker, now);
+                    rec.job.state = "aborted".into();
+                    close_attempt(&mut rec.job, "aborted", "removed before a result");
+                    rec.job.result_reason =
+                        Some("cancelled or removed before a result arrived".into());
+                } else {
+                    rec.job.cancel_requested = true;
+                    rec.job.state = "cancelled".into();
+                    rec.job.result_reason = Some("cancelled before claim".into());
+                }
+                rec.job.updated_ms = now;
+                format!(
+                    "{}: {}",
+                    rec.job.state,
+                    rec.job.result_reason.as_deref().unwrap_or("")
+                )
+            }
+            // Held: queued if it never started, running (and named)
+            // if an attempt is in flight. Release is the operator's.
+            5 => {
+                let why = truncate_str(&clean_text(ad["HoldReason"].as_str().unwrap_or("")), 500);
+                if starts > 0 {
+                    ensure_attempt(&mut rec.job, starts, &worker, now);
+                    rec.job.state = "running".into();
+                    format!("running on {worker} generation {starts}; held: {why}")
+                } else if rec.job.cancel_requested {
+                    rec.job.state = "cancelled".into();
+                    rec.job.result_reason = Some("cancelled before claim".into());
+                    format!("cancelled; held: {why}")
+                } else {
+                    rec.job.state = "queued".into();
+                    format!("queued; held: {why}")
+                }
+            }
+            // Running, transferring output, suspended.
+            2 | 6 | 7 => {
+                ensure_attempt(&mut rec.job, starts.max(1), &worker, now);
+                rec.job.state = "running".into();
+                let g = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
+                format!("running on {worker} generation {g}")
+            }
+            // Idle (including an eviction back to the queue), and
+            // anything unrecognised, which is not progress.
+            _ => {
+                if rec.job.attempts.iter().any(|a| a.outcome.is_none()) {
+                    close_attempt(
+                        &mut rec.job,
+                        "lease_expired",
+                        "attempt ended without a result; the job was rescheduled",
+                    );
+                }
+                if rec.job.cancel_requested {
+                    rec.job.state = "cancelled".into();
+                    rec.job.result_reason = Some("cancelled before claim".into());
+                    "cancelled: cancelled before claim".into()
+                } else {
+                    rec.job.state = "queued".into();
+                    "queued: waiting for a matching worker".into()
+                }
+            }
+        };
+        rec.job.updated_ms = now;
+        self.save(rec)?;
+        Ok(explain)
+    }
+    fn find(&self, records: Vec<Record>, id: &str) -> Result<Record, String> {
+        let rec = records
+            .into_iter()
+            .find(|r| r.job.id == id)
+            .ok_or_else(|| format!("no-such-job: {id}"))?;
+        if rec.job.submitter != self.cfg.submitter {
+            return Err(format!("not-your-job: {id} belongs to another submitter"));
+        }
+        Ok(rec)
+    }
+}
+
+impl Scheduler for HtCondorScheduler {
+    fn submit(&self, spec: &SubmitBody, input_blob: &[u8]) -> Result<Value, String> {
+        let mut spec = spec.clone();
+        server::validate_submit_blob(&mut spec, input_blob.len() as u64, &sha256_hex(input_blob))?;
+        if spec.resources.exclusive {
+            return Err("backend-unsupported-exclusive: whole-worker jobs have no partitionable-slot expression in this cut".into());
+        }
+        if let Some(l) = spec.requirements.iter().find(|l| !safe_id(l)) {
+            return Err(format!(
+                "backend-unsupported-label: {l:?} (startd attributes carry safe ids only)"
+            ));
+        }
+        if input_blob.len() as u64 > BLOB_CAP {
+            return Err(format!("blob-too-large: {} bytes", input_blob.len()));
+        }
+        let workers = self.workers()?;
+        let _lock = self.lock()?;
+        let all = self.records()?;
+        let body_sha256 = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
+        if let Some(r) = all.iter().find(|r| {
+            r.job.submitter == self.cfg.submitter
+                && r.job.spec.idempotency_key == spec.idempotency_key
+        }) {
+            if r.job.body_sha256 == body_sha256 {
+                return Ok(json!({"job": r.job, "duplicate": true}));
+            }
+            return Err(format!(
+                "idempotency-conflict: key {} already names {} with a different body",
+                spec.idempotency_key, r.job.id
+            ));
+        }
+        if !workers.is_empty()
+            && !workers
+                .iter()
+                .any(|w| server::static_fit(&w.ad, &spec, &self.cfg.submitter))
+        {
+            let r = &spec.resources;
+            return Err(format!(
+                "no-worker-can-fit: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}; registered {:?}",
+                spec.profile, spec.class, r.cpus, r.millicores(), spec.network,
+                r.memory_bytes, r.disk_bytes, spec.requirements,
+                workers.iter().map(|w| &w.id).collect::<Vec<_>>()
+            ));
+        }
+        let sequence = all.iter().map(|r| r.job.sequence).max().unwrap_or(0) + 1;
+        let now = now_ms();
+        if let Some(sha) = &spec.input.blob_sha256 {
+            atomic_write(
+                &self.cfg.state_dir.join("cas/objects").join(sha),
+                input_blob,
+            )?;
+        }
+        // Durable record first, then the schedd: a crash between the
+        // two leaves a named unconfirmed submission, never an
+        // untracked schedd job a repeat key would duplicate.
+        let mut rec = Record {
+            job: Job {
+                schema: JOB_SCHEMA.into(),
+                id: format!("job-{sequence:06}"),
+                sequence,
+                submitter: self.cfg.submitter.clone(),
+                body_sha256,
+                spec,
+                state: "queued".into(),
+                submitted_ms: now,
+                updated_ms: now,
+                attempts: vec![],
+                cancel_requested: false,
+                log_bytes: 0,
+                log_truncated: false,
+                artifacts: vec![],
+                missing_outputs: vec![],
+                stale_rejections: vec![],
+                result_reason: None,
+                exit_code: None,
+                progress: None,
+            },
+            cluster: None,
+            proc_id: 0,
+            submit_error: None,
+            upload: None,
+        };
+        self.save(&rec)?;
+        let spool = self.spool(&rec.job.id);
+        std::fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
+        atomic_write(
+            &spool.join("farmd-job.json"),
+            serde_json::to_string_pretty(&Transfer {
+                schema: TRANSFER_SCHEMA.into(),
+                job: rec.job.clone(),
+                log_cap_bytes: self.cfg.log_cap_bytes,
+                upload_quota_bytes: self.cfg.upload_quota_bytes,
+                upload_quota_files: self.cfg.upload_quota_files,
+            })
+            .unwrap()
+            .as_bytes(),
+        )?;
+        if !input_blob.is_empty() {
+            atomic_write(&spool.join("farmd-input.bundle"), input_blob)?;
+        }
+        // The executable HTCondor transfers is a refusal, not a
+        // command: without the farmd wrapper installed, nothing runs.
+        atomic_write(
+            &spool.join("farmd-placeholder"),
+            b"#!/bin/sh\necho 'farmd: USER_JOB_WRAPPER is not the farmd wrapper; refusing' >&2\nexit 97\n",
+        )?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                spool.join("farmd-placeholder"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        atomic_write(
+            &spool.join("job.sub"),
+            self.submit_text(&rec.job, input_blob.len() as u64)
+                .as_bytes(),
+        )?;
+        let mut args = self.schedd_args();
+        args.extend(["-terse".into(), "job.sub".into()]);
+        let submitted = self.tool("condor_submit", &args, Some(&spool));
+        let parsed = submitted.as_ref().ok().and_then(|(ok, out, _)| {
+            if !ok {
+                return None;
+            }
+            out.split(|c: char| !c.is_ascii_digit() && c != '.')
+                .find_map(|t| {
+                    let (c, p) = t.split_once('.')?;
+                    Some((c.parse::<u64>().ok()?, p.parse::<u64>().ok()?))
+                })
+        });
+        match parsed {
+            Some((cluster, proc_id)) => {
+                rec.cluster = Some(cluster);
+                rec.proc_id = proc_id;
+                self.save(&rec)?;
+                Ok(json!({"job": rec.job, "duplicate": false, "workers_registered": workers.len()}))
+            }
+            None => {
+                let why = match &submitted {
+                    Ok((_, out, err)) => {
+                        truncate_str(&clean_text(format!("{out} {err}").trim()), 500)
+                    }
+                    Err(e) => e.clone(),
+                };
+                rec.submit_error = Some(why.clone());
+                self.save(&rec)?;
+                Err(format!(
+                    "scheduler-submit-unconfirmed: {} is recorded but condor_submit did not name a job: {why}",
+                    rec.job.id
+                ))
+            }
+        }
+    }
+    fn status(&self, job_id: &str) -> Result<Value, String> {
+        let _lock = self.lock()?;
+        let mut rec = self.find(self.records()?, job_id)?;
+        let explain = self.reconcile(&mut rec)?;
+        Ok(json!({"job": rec.job, "explain": explain}))
+    }
+    fn queue(&self) -> Result<Value, String> {
+        let workers = self.workers()?;
+        let _lock = self.lock()?;
+        let mut jobs = Vec::new();
+        for mut rec in self.records()? {
+            if rec.job.submitter != self.cfg.submitter {
+                continue;
+            }
+            let explain = self.reconcile(&mut rec)?;
+            jobs.push(json!({"job": rec.job, "explain": explain}));
+        }
+        Ok(json!({"jobs": jobs, "workers": workers}))
+    }
+    fn cancel(&self, job_id: &str) -> Result<Value, String> {
+        let _lock = self.lock()?;
+        let mut rec = self.find(self.records()?, job_id)?;
+        self.reconcile(&mut rec)?;
+        if rec.job.terminal() {
+            return Err(format!(
+                "already-terminal: {} is {}",
+                rec.job.id, rec.job.state
+            ));
+        }
+        rec.job.cancel_requested = true;
+        if let Some(cluster) = rec.cluster {
+            let mut args = self.schedd_args();
+            args.push(format!("{cluster}.{}", rec.proc_id));
+            let (ok, out, err) = self.tool("condor_rm", &args, None)?;
+            if !ok {
+                return Err(format!(
+                    "scheduler-unreachable: condor_rm {}: {}",
+                    rec.job.id,
+                    truncate_str(&clean_text(format!("{out} {err}").trim()), 500)
+                ));
+            }
+        }
+        if rec.job.state == "queued" {
+            rec.job.state = "cancelled".into();
+            rec.job.result_reason =
+                Some(format!("cancelled by {} before claim", self.cfg.submitter));
+        }
+        // Running stays running with the tombstone set, exactly as the
+        // reference: the next reconcile sees the removal and aborts.
+        rec.job.updated_ms = now_ms();
+        self.save(&rec)?;
+        Ok(json!({"job": rec.job}))
+    }
+    fn collect(&self, job_id: &str, out: &Path) -> Result<Value, String> {
+        let body = self.status(job_id)?;
+        let job: Job = serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
+        validate_job(&job)?;
+        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+        std::fs::write(
+            out.join("job.json"),
+            serde_json::to_string_pretty(&job).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+        let log = std::fs::read(
+            self.cfg
+                .state_dir
+                .join("logs")
+                .join(format!("{job_id}.log")),
+        )
+        .unwrap_or_default();
+        std::fs::write(out.join("job.log"), &log).map_err(|e| e.to_string())?;
+        for a in &job.artifacts {
+            let bytes = std::fs::read(self.cfg.state_dir.join("cas/objects").join(&a.sha256))
+                .map_err(|e| format!("cas-object-missing: {} {}: {e}", a.path, a.sha256))?;
+            if sha256_hex(&bytes) != a.sha256 {
+                return Err(format!(
+                    "artifact-hash-mismatch: {} record {}, fetched {}",
+                    a.path,
+                    a.sha256,
+                    sha256_hex(&bytes)
+                ));
+            }
+            atomic_write(&out.join(&a.path), &bytes)?;
+        }
+        Ok(
+            json!({"job": job_id, "state": job.state, "out": out.display().to_string(),
+                  "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
+        )
+    }
+}
+
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_signal(_: i32) {
+    SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+/// The execute-side wrapper (`USER_JOB_WRAPPER`). HTCondor hands it
+/// the transferred executable and arguments; both are ignored — the
+/// job envelope names a profile, and the profile's argv, image, and
+/// network come only from this box's worker config. Always leaves a
+/// result, a log, and an upload file (possibly empty) for transfer,
+/// and exits 0: the outcome is farmd's record, not HTCondor's exit
+/// code. A signal (cancel/vacate) stops the recorded container or
+/// proven process group before answering.
+pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
+    if !safe_id(node) {
+        return Err(format!("bad-id: node {node:?} must be a safe id"));
+    }
+    let scratch = std::env::current_dir().map_err(|e| e.to_string())?;
+    let generation = std::fs::read_to_string(scratch.join(".job.ad"))
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("NumJobStarts = "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(1)
+        .max(1);
+    let transfer: Transfer = serde_json::from_slice(
+        &std::fs::read(scratch.join("farmd-job.json"))
+            .map_err(|e| format!("farmd-job.json: {e}"))?,
+    )
+    .map_err(|e| format!("farmd-job.json: {e}"))?;
+    if transfer.schema != TRANSFER_SCHEMA {
+        return Err(format!("bad-transfer: schema {:?}", transfer.schema));
+    }
+    validate_job(&transfer.job)?;
+    let (job, cap) = (&transfer.job, transfer.log_cap_bytes.clamp(1, 64 << 20));
+    let mut result = WrapperResult {
+        schema: RESULT_SCHEMA.into(),
+        job_id: job.id.clone(),
+        generation,
+        worker: node.to_string(),
+        outcome: "could_not_run".into(),
+        reason: String::new(),
+        exit_code: None,
+        missing_outputs: job.spec.outputs.clone(),
+        upload: None,
+        log_truncated: false,
+    };
+    let answer = |result: &WrapperResult, scratch: &Path| -> Result<(), String> {
+        if !scratch.join("farmd-job.log").exists() {
+            let _ = std::fs::write(scratch.join("farmd-job.log"), "");
+        }
+        if !scratch.join("farmd-upload.bin").exists() {
+            let _ = std::fs::write(scratch.join("farmd-upload.bin"), "");
+        }
+        std::fs::write(
+            scratch.join("farmd-result.json"),
+            serde_json::to_string_pretty(result).unwrap(),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let run = wrapper_run(worker_config, &scratch, &transfer, cap, &mut result);
+    if let Err(e) = run {
+        // Setup and admission refusals are could-not-run, in the log
+        // as well as the record, as on the reference worker.
+        result.outcome = "could_not_run".into();
+        result.reason = truncate_str(&clean_text(&e), 4000);
+        let _ = std::fs::write(
+            scratch.join("farmd-job.log"),
+            format!("[farmd could-not-run] {}\n", result.reason),
+        );
+        let _ = std::fs::write(scratch.join("farmd-upload.bin"), "");
+    }
+    answer(&result, &scratch)
+}
+
+fn wrapper_run(
+    worker_config: &Path,
+    scratch: &Path,
+    transfer: &Transfer,
+    cap: u64,
+    result: &mut WrapperResult,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let job = &transfer.job;
+    let cfg = worker::load_config(worker_config)?;
+    if cfg.governor.is_some() {
+        return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
+    }
+    if cfg.veto_file.as_ref().is_some_and(|v| v.exists()) {
+        return Err("vetoed: the local veto file exists".into());
+    }
+    // Ads are claims and config changes after matching: every term is
+    // rechecked here, against this box's own config.
+    let profile = cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
+        format!(
+            "profile-absent: {} is not configured here",
+            job.spec.profile
+        )
+    })?;
+    let r = &job.spec.resources;
+    if (!cfg.allowed_submitters.is_empty() && !cfg.allowed_submitters.contains(&job.submitter))
+        || !profile.classes.contains(&job.spec.class)
+        || profile.network != job.spec.network
+        || !job.spec.requirements.iter().all(|l| cfg.labels.contains(l))
+        || r.millicores() > cfg.millicores()
+        || r.memory_bytes > cfg.memory_bytes
+        || r.disk_bytes > cfg.disk_bytes
+    {
+        return Err(format!(
+            "admission-refused: profile {} class {} network {} needs {} millicores {} memory_bytes {} disk_bytes labels {:?}; this box configures classes {:?} network {} {} millicores",
+            job.spec.profile, job.spec.class, job.spec.network, r.millicores(),
+            r.memory_bytes, r.disk_bytes, job.spec.requirements, profile.classes,
+            profile.network, cfg.millicores()
+        ));
+    }
+    if profile.cpuset {
+        return Err("cpuset-scheduler-unproven: no allocated CPU set reaches the wrapper in this cut; quota and thread caps only".into());
+    }
+    let attempt = scratch.join("farmd-attempt");
+    let (work, checkout) = (attempt.join("work"), attempt.join("checkout"));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(cfg.setup_timeout_secs);
+    if job.spec.input.kind == "none" {
+        std::fs::create_dir_all(&checkout).map_err(|e| e.to_string())?;
+    } else {
+        let bundle = scratch.join("farmd-input.bundle");
+        let bytes = std::fs::read(&bundle).map_err(|e| format!("input bundle: {e}"))?;
+        if Some(sha256_hex(&bytes)) != job.spec.input.blob_sha256 {
+            return Err(format!(
+                "bundle-hash-mismatch: record {:?}, transferred {}",
+                job.spec.input.blob_sha256,
+                sha256_hex(&bytes)
+            ));
+        }
+        worker::materialise(job, &bundle, &checkout, deadline)?;
+    }
+    let log_path = scratch.join("farmd-job.log");
+    let (log_file, log_stop, drain) = worker::capped_log(&log_path, cap)?;
+    let log_stdout = log_file.try_clone().map_err(|e| e.to_string())?;
+    let plan = executor::plan(
+        &profile.executor,
+        &profile.argv,
+        job,
+        &executor::AttemptDirs {
+            attempt: &attempt,
+            work: &work,
+            checkout: &checkout,
+        },
+        &profile.network,
+        None,
+    )
+    .inspect_err(|_| {
+        log_stop.store(true, Ordering::SeqCst);
+    })?;
+    let container = plan.container;
+    let mut cmd = match plan.host_argv {
+        Some(argv) => {
+            let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+            c.args(["__exec", "--network", &profile.network, "--"])
+                .args(&argv);
+            c
+        }
+        None => plan.program,
+    };
+    cmd.current_dir(&work)
+        .stdin(Stdio::null())
+        .stdout(log_stdout)
+        .stderr(log_file)
+        .process_group(0);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
+        libc::signal(libc::SIGINT, on_signal as *const () as usize);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        if let Some(c) = &container {
+            c.discard_records();
+        }
+        log_stop.store(true, Ordering::SeqCst);
+        format!("spawn profile {}: {e}", job.spec.profile)
+    })?;
+    let pid = child.id() as i32;
+    if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
+        let _ = child.kill();
+        let _ = child.wait();
+        log_stop.store(true, Ordering::SeqCst);
+        let _ = drain.join();
+        return Err("child is not its own process group".into());
+    }
+    let start = Instant::now();
+    let (outcome, reason, exit) = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let code = status.code().map(|c| c as i64);
+            let custody = match &container {
+                Some(c) => Some(c.finish()),
+                None if unsafe { libc::kill(-pid, 0) } == 0 => {
+                    let (proven, text) = worker::stop_group(&mut child, pid);
+                    Some(executor::Custody { proven, text })
+                }
+                None => None,
+            };
+            let proven = custody.as_ref().is_none_or(|c| c.proven);
+            let note = custody.map(|c| format!("; {}", c.text)).unwrap_or_default();
+            break if status.success() && proven {
+                ("succeeded", format!("exit {code:?}{note}"), code)
+            } else {
+                ("failed", format!("exit {code:?} ({status}){note}"), code)
+            };
+        }
+        if SIGNALLED.load(Ordering::SeqCst) {
+            let proof = worker::stop_attempt(&container, &None, &mut child, pid);
+            break ("aborted", format!("cancelled; {}", proof.text), None);
+        }
+        if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
+            let proof = worker::stop_attempt(&container, &None, &mut child, pid);
+            break (
+                "failed",
+                format!(
+                    "timeout: {}s exceeded; {}",
+                    job.spec.timeout_secs, proof.text
+                ),
+                None,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    log_stop.store(true, Ordering::SeqCst);
+    let _ = drain.join();
+    result.log_truncated = std::fs::metadata(&log_path).is_ok_and(|m| m.len() > cap);
+    if result.log_truncated {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&log_path) {
+            let _ = f.set_len(cap);
+        }
+    }
+    result.outcome = outcome.into();
+    result.reason = truncate_str(&clean_text(&reason), 4000);
+    result.exit_code = exit;
+    // One bundle or none: declared outputs under the quota, sorted,
+    // contents only. Over-quota output is missing by name, never a
+    // second route around the quota.
+    match worker::collect_outputs(
+        &work,
+        &job.spec.outputs,
+        transfer.upload_quota_bytes,
+        Duration::from_secs(cfg.setup_timeout_secs),
+    ) {
+        Ok(mut c) => {
+            result.missing_outputs = c.missing;
+            for note in c.notes {
+                result.reason = truncate_str(&format!("{}; {note}", result.reason), 4000);
+            }
+            c.got.sort_by(|a, b| a.0.cmp(&b.0));
+            if c.got.len() > transfer.upload_quota_files as usize {
+                result.reason = truncate_str(
+                    &format!(
+                        "{}; upload-over-quota: {} files, quota {}",
+                        result.reason,
+                        c.got.len(),
+                        transfer.upload_quota_files
+                    ),
+                    4000,
+                );
+                result.missing_outputs = job.spec.outputs.clone();
+            } else if !c.got.is_empty() {
+                let mut bundle: Vec<u8> = vec![b'F'];
+                bundle.extend(c.got.iter().flat_map(|(_, b)| b.iter().copied()));
+                std::fs::write(scratch.join("farmd-upload.bin"), &bundle)
+                    .map_err(|e| e.to_string())?;
+                result.upload = Some(OneUploadIntent {
+                    job_id: job.id.clone(),
+                    generation: result.generation,
+                    worker: result.worker.clone(),
+                    files: c
+                        .got
+                        .iter()
+                        .map(|(p, b)| UploadFile {
+                            path: p.clone(),
+                            sha256: sha256_hex(b),
+                            bytes: b.len() as u64,
+                            // Mode does not survive collection, as on
+                            // the reference: artifacts land mode 600.
+                            executable: false,
+                        })
+                        .collect(),
+                    bundle_sha256: sha256_hex(&bundle),
+                    bundle_bytes: bundle.len() as u64,
+                });
+            }
+        }
+        Err(e) => {
+            result.missing_outputs = job.spec.outputs.clone();
+            result.reason = truncate_str(&format!("{}; {e}", result.reason), 4000);
+            if result.outcome == "succeeded" {
+                result.outcome = "failed".into();
+            }
+        }
+    }
+    if !scratch.join("farmd-upload.bin").exists() {
+        std::fs::write(scratch.join("farmd-upload.bin"), "").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

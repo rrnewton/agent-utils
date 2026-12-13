@@ -448,7 +448,7 @@ fn quota(
     Ok(())
 }
 
-fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str) -> bool {
+pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str) -> bool {
     let r = &spec.resources;
     (ad.allowed_submitters.is_empty() || ad.allowed_submitters.iter().any(|s| s == submitter))
         && ad.profiles.iter().any(|p| {
@@ -697,6 +697,16 @@ fn fenced(
 }
 
 fn validate_submit(spec: &mut SubmitBody, blob: &Incoming) -> Result<(), String> {
+    validate_submit_blob(spec, blob.len(), &blob.sha256())
+}
+
+/// [`validate_submit`] for a backend that already holds the blob bytes
+/// (HTCondor): one validation, so refusal names cannot drift by backend.
+pub(crate) fn validate_submit_blob(
+    spec: &mut SubmitBody,
+    blob_len: u64,
+    blob_sha256: &str,
+) -> Result<(), String> {
     if !safe_id(&spec.idempotency_key) || !safe_id(&spec.profile) {
         return Err("bad-id: idempotency_key and profile must be safe ids".into());
     }
@@ -716,7 +726,7 @@ fn validate_submit(spec: &mut SubmitBody, blob: &Incoming) -> Result<(), String>
     }
     match spec.input.kind.as_str() {
         "none" => {
-            if !blob.is_empty() || spec.input.commit.is_some() || spec.input.tree.is_some() {
+            if blob_len != 0 || spec.input.commit.is_some() || spec.input.tree.is_some() {
                 return Err("bad-input: none takes no blob, commit, or tree".into());
             }
             spec.input.blob_sha256 = None;
@@ -726,10 +736,10 @@ fn validate_submit(spec: &mut SubmitBody, blob: &Incoming) -> Result<(), String>
                 spec.input.commit.as_deref().unwrap_or(""),
                 spec.input.tree.as_deref().unwrap_or(""),
             );
-            if blob.is_empty() || !full_oid(c) || !full_oid(t) {
-                return Err(format!("bad-input: git-bundle needs bundle bytes and full commit/tree ids, got commit {c:?} tree {t:?} {} bytes", blob.len()));
+            if blob_len == 0 || !full_oid(c) || !full_oid(t) {
+                return Err(format!("bad-input: git-bundle needs bundle bytes and full commit/tree ids, got commit {c:?} tree {t:?} {} bytes", blob_len));
             }
-            spec.input.blob_sha256 = Some(blob.sha256());
+            spec.input.blob_sha256 = Some(blob_sha256.to_string());
         }
         k => return Err(format!("bad-input: kind {k} (none|git-bundle)")),
     }
@@ -754,9 +764,6 @@ impl Incoming {
             Incoming::Bytes(b) => b.len() as u64,
             Incoming::Staged { len, .. } => *len,
         }
-    }
-    fn is_empty(&self) -> bool {
-        self.len() == 0
     }
     fn sha256(&self) -> String {
         match self {

@@ -1,0 +1,132 @@
+# farmd on HTCondor
+
+The same six client verbs — `submit`, `status`, `queue`, `cancel`, `wait`,
+`collect`, same records, states, and refusal names — answered by HTCondor
+instead of the dumb reference queue. HTCondor owns matching, claims, NAT
+traversal, and daemon authentication; farmd owns job records and
+idempotency, profile containment (the per-job sibling container, through
+the same executor the reference worker uses), the upload quarantine and
+CAS, and every explanation. This is a working cut with named gaps below,
+not a fleet claim: the live proof is one container job on a loopback pool.
+
+## Demo: one real container job, WAN-shaped
+
+```bash
+rs/farmd/install.sh                       # ~/.local/bin/farmd
+# An upstream HTCondor tarball, unpacked (usr/ + etc/condor), or equivalent:
+python3 rs/farmd/htcondor-demo.py ~/.local/bin/farmd "$(mktemp -d)" /path/to/condor
+```
+
+Central manager, access point, and execute box are separate nodes with
+separate state; authentication, encryption, and integrity are required
+(IDTOKENS only), and the execute box is **keyless** — an advertise+read
+token, never POOL, never DAEMON scope (a DAEMON token could submit to the
+schedd in the spike). The demo builds a scratch guest image locally, pulls
+nothing, submits through the farmd CLI, and collects the output. Observed
+2026-12-13 with HTCondor 25.0.15: `job-000001` succeeded on `ep1`,
+`ifs=lo, memory.max=536870912 cpu.max=150000 100000 socket=0` — networkless
+sibling container, exact 512 MiB and 1.5-core quotas, no runtime socket,
+artifact in the CAS, container removal proven in the record.
+
+Official images for a real deployment, pin by digest never tag: base
+26.1.0-el9 manifest
+`sha256:73f9350b698a73aa5a2fbed9a9410b2c9dcdab1adf8769d0a3908100e59cb2b9`;
+LTS 26.0.1-el9
+`sha256:ebda1b8976afe11908a52f82be0a496be898a30f58e127d0cb312c7ae24319a9`.
+Nixpkgs htcondor 24.2.2 is broken; the demo's tarball shape or these images
+come first.
+
+## Wiring a pool
+
+Coordinator (submit side), one config file names the backend; HTCondor's
+own pool, token, and CCB configuration stays in `condor_config`:
+
+```json
+{"backend": "htcondor", "state_dir": "/srv/farmd", "submitter": "me",
+ "condor_config": "/etc/condor/condor_config", "condor_bin_dir": null,
+ "schedd": null, "inventory": ["ep1"],
+ "upload_quota_bytes": 67108864, "upload_quota_files": 64}
+```
+
+`log_cap_bytes` defaults to 8388608, `command_timeout_secs` to 60; the
+upload quota is explicit policy with no default. Then every client verb
+takes `--backend-config FILE` instead of `--server/--token-file/--server-key`.
+
+Execute box: the same worker JSON the reference worker takes (profiles,
+digest-pinned images, labels, veto), its attributes in the startd config,
+and farmd as the job wrapper:
+
+```bash
+farmd htcondor attrs --config worker.json --node ep1   # FarmNode/Profiles/Labels
+# in the startd configuration, beside that output:
+#   USER_JOB_WRAPPER = /usr/local/bin/farmd-wrapper
+# where farmd-wrapper is:  exec farmd htcondor wrapper --config worker.json --node ep1 "$@"
+```
+
+The transferred executable is a refusal script and the wrapper ignores it:
+a job names a profile, and argv, image, and network come only from the
+execute box's config, rechecked there (class, network, labels, resources,
+veto, allowed submitters) because ads are claims and config changes after
+matching. `inventory` is the node list of record: jobs require a listed
+`FarmNode` and `queue` shows no other ad, since collector ads are not bound
+to identities by default.
+
+## Mapping and data path
+
+Durable farmd record first, then `condor_submit -terse` (a crash leaves a
+named unconfirmed submission, never an untracked job a repeat key would
+duplicate); cluster/proc live only in the coordinator's private record.
+Profile/class/network and labels are `member(...)` requirements over startd
+attributes; classes also set job priority. `condor_q -json` ads join the
+record on every read: idle/held is queued (hold reason named), running/
+transferring/suspended is running, `NumJobStarts` is the generation (an
+eviction is a lost lease), removed is cancelled or aborted, completed is
+judged from the wrapper result — no valid result is
+`wrapper-result-missing` could-not-run, never success. `cancel` is
+`condor_rm` plus the reference tombstone shape. Terminal records never
+re-query; `leave_in_queue` keeps the schedd copy for the operator.
+
+Outputs are the untrusted one-upload shape, simplest form. The wrapper
+packs declared outputs into one bundle (one format byte, then contents in
+sorted path order; the declaration's sizes and hashes define the slicing)
+and HTCondor's authenticated transfer streams that file, the result, and
+the capped log into the coordinator spool. No execute box holds a CAS
+credential. At first observation the coordinator spends the attempt in the
+persisted upload ledger, verifies bundle and files against declaration and
+quota, and only then promotes whole objects to `cas/objects/<sha256>` with
+a manifest beside them. Input bundles are CAS objects too, transferred
+natively and hash/HEAD/tree-verified on the box. `collect` hash-checks
+every artifact it writes.
+
+## Gaps, in the order they will bite
+
+1. **Intended network unproven.** Loopback only; CCB is connection
+   reversal, not a relay (the access point must accept inbound TCP,
+   private-to-private unsupported), and shared-port behaviour, link drops,
+   and a real NAT execute box are the production gate.
+2. **Grant-before-bytes does not exist.** Declaration and bundle ride one
+   schedd transfer, so the capability is spent before any CAS write, not
+   before the bytes travel; the spool is pre-bounded only by `request_disk`
+   and pool policy (startd disk enforcement was off in the spike). No
+   presigned URLs, chunking, resume, dedup, or CAS GC; whole objects in
+   RAM under quota. Logs arrive at exit, not streamed.
+3. **Governor and cpuset refuse by name.** The landed governor admits for
+   the reference worker; startd START-policy integration and allocated CPU
+   sets do not exist here, so governed boxes and cpuset profiles run no
+   HTCondor job. Partitionable slots are whole CPUs (the container quota
+   is still exact); exclusive jobs and non-safe-id labels refuse.
+4. **No retries of farmd's.** Evictions reschedule up to `max_attempts`
+   starts, but a could-not-run result is terminal, where the reference
+   retries. Held jobs wait for an operator. Queue-depth quotas, retention
+   and pruning (records, spool, `leave_in_queue` jobs), and aged-job
+   protection are the schedd's or nobody's.
+5. **One submitter per coordinator**, no enrollment automation: keys,
+   per-node split keys (the demo shares POOL between central manager and
+   access point; production must not), short-lived tokens, revocation
+   expression distribution, and rotation are operator work. Suspend
+   through the container wrapper, plugin credentials, second-machine
+   cancel timing, and schedd backup/HA are unproven.
+6. **Trust is unchanged.** Quarantine bounds one attempt's bytes; it does
+   not prove an untrusted box computed honestly. Result trust (quorum,
+   Sybil) is a separate problem, and worker capacity in `queue` is ad
+   claims collapsed per node, an operator view, not matchmaking's input.

@@ -1,0 +1,464 @@
+//! HTCondor backend contract (#3008 job-farm-prototype): the exact
+//! client CLI against fake `condor_submit/q/rm/status` tools (JSON
+//! ClassAds, state beside the fake config), with the real wrapper
+//! running the real profile between submit and completion. The live
+//! pool is `rs/farmd/htcondor-demo.py`; this pins the mapping,
+//! idempotency, quarantine, and refusals without one.
+
+use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_farmd");
+static N: AtomicU64 = AtomicU64::new(0);
+
+const FAKE: &str = r#"#!/usr/bin/env python3
+import json, os, pathlib, re, sys
+cfg = pathlib.Path(os.environ["CONDOR_CONFIG"]); state = cfg.parent / "fake.json"
+d = json.loads(state.read_text()) if state.exists() else {"next": 41, "jobs": {}}
+name = pathlib.Path(sys.argv[0]).name; args = sys.argv[1:]
+def save(): state.write_text(json.dumps(d))
+if name == "condor_status":
+    print(json.dumps(d.get("ads", [])))
+elif name == "condor_submit":
+    sub = pathlib.Path("job.sub").read_text()
+    c = str(d["next"]); d["next"] += 1
+    d["jobs"][c] = {"id": re.search(r'FarmdJobId = "([^"]+)"', sub).group(1),
+                    "status": 1, "starts": 0, "spool": os.getcwd()}
+    save(); print(f"{c}.0 - {c}.0")
+elif name in ("condor_q", "condor_rm"):
+    jid = next(a for a in args if re.fullmatch(r"\d+\.\d+", a))
+    c, p = jid.split("."); j = d["jobs"].get(c)
+    if name == "condor_rm":
+        if j: j["status"] = 3; save()
+        print(f"Job {jid} marked for removal")
+    elif not j:
+        print("[]")
+    else:
+        ad = {"ClusterId": int(c), "ProcId": int(p), "JobStatus": j["status"],
+              "NumJobStarts": j["starts"], "FarmdJobId": j["id"], "ExitCode": 0}
+        if j["starts"]: ad["MachineAttrFarmNode0"] = "ep1"
+        if "hold" in j: ad["HoldReason"] = j["hold"]
+        print(json.dumps([ad]))
+"#;
+
+struct Farm {
+    dir: PathBuf,
+    backend: PathBuf,
+    worker: PathBuf,
+}
+impl Drop for Farm {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Farm {
+    fn new(name: &str) -> Farm {
+        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let dir = Path::new(&base).join(format!(
+            "farmd-condor-{}-{name}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["condor_submit", "condor_q", "condor_rm", "condor_status"] {
+            let f = bin.join(tool);
+            std::fs::write(&f, FAKE).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("condor_config"), "# fake\n").unwrap();
+        std::fs::write(
+            dir.join("fake.json"),
+            json!({"next": 41, "jobs": {}, "ads": [
+                {"Name": "slot1@ep", "FarmNode": "ep1",
+                 "FarmProfiles": "check:ci:none,check:batch:none",
+                 "FarmLabels": "linux", "Cpus": 4, "TotalCpus": 4,
+                 "Memory": 8192, "TotalMemory": 8192, "Disk": 20000000,
+                 "TotalDisk": 20000000, "State": "Unclaimed",
+                 "LastHeardFrom": 1760000000},
+                // A claim outside the inventory: never shown, never matched.
+                {"Name": "slot1@fake", "FarmNode": "fake9",
+                 "FarmProfiles": "check:ci:none", "FarmLabels": "linux",
+                 "Cpus": 999, "Memory": 8192, "Disk": 20000000,
+                 "State": "Unclaimed", "LastHeardFrom": 1760000000}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("work.sh"),
+            "#!/bin/sh\necho guest-log\nprintf 'hello %s\\n' \"$2\" > \"$1/out.txt\"\n: > \"$1/empty.txt\"\n",
+        )
+        .unwrap();
+        let worker = dir.join("worker.json");
+        std::fs::write(
+            &worker,
+            json!({"state_dir": dir.join("w-state"), "slots": 2, "cpus": 4,
+                   "memory_bytes": 8000000000u64, "disk_bytes": 20000000000u64,
+                   "labels": ["linux"],
+                   "profiles": {"check": {
+                       "argv": ["/bin/sh", dir.join("work.sh"), "{work}", "{job_id}"],
+                       "classes": ["ci", "batch"]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let backend = dir.join("backend.json");
+        std::fs::write(
+            &backend,
+            json!({"backend": "htcondor", "state_dir": dir.join("state"),
+                   "submitter": "me", "condor_config": dir.join("condor_config"),
+                   "condor_bin_dir": bin, "inventory": ["ep1"],
+                   "upload_quota_bytes": 1048576, "upload_quota_files": 8})
+            .to_string(),
+        )
+        .unwrap();
+        Farm {
+            dir,
+            backend,
+            worker,
+        }
+    }
+    fn cli(&self, args: &[&str]) -> (bool, String, String) {
+        let out = Command::new(BIN)
+            .args(args)
+            .args(["--backend-config", self.backend.to_str().unwrap()])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+    fn ok(&self, args: &[&str]) -> Value {
+        let (ok, out, err) = self.cli(args);
+        assert!(ok, "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    }
+    fn fake(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.dir.join("fake.json")).unwrap()).unwrap()
+    }
+    /// Move the schedd job for `id` to a status, as HTCondor would.
+    fn schedd(&self, id: &str, status: u64, starts: u64) {
+        let mut d = self.fake();
+        for (_, j) in d["jobs"].as_object_mut().unwrap() {
+            if j["id"] == id {
+                j["status"] = json!(status);
+                j["starts"] = json!(starts);
+            }
+        }
+        std::fs::write(self.dir.join("fake.json"), d.to_string()).unwrap();
+    }
+    /// Run the real wrapper in a fresh scratch, as the starter would,
+    /// and transfer its three files back to the spool.
+    fn run_wrapper(&self, id: &str, starts: u64) {
+        let spool = self.dir.join("state/spool").join(id);
+        let scratch = self.dir.join(format!("scratch-{id}"));
+        std::fs::create_dir_all(&scratch).unwrap();
+        for f in ["farmd-job.json", "farmd-placeholder", "farmd-input.bundle"] {
+            if spool.join(f).exists() {
+                std::fs::copy(spool.join(f), scratch.join(f)).unwrap();
+            }
+        }
+        std::fs::write(
+            scratch.join(".job.ad"),
+            format!("NumJobStarts = {starts}\n"),
+        )
+        .unwrap();
+        let out = Command::new(BIN)
+            .args(["htcondor", "wrapper", "--config"])
+            .arg(&self.worker)
+            .args(["--node", "ep1", "./farmd-placeholder"])
+            .current_dir(&scratch)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "wrapper: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for f in ["farmd-result.json", "farmd-upload.bin", "farmd-job.log"] {
+            std::fs::copy(scratch.join(f), spool.join(f)).unwrap();
+        }
+    }
+    fn submit(&self, key: &str) -> Value {
+        self.ok(&[
+            "submit",
+            "--idempotency-key",
+            key,
+            "--profile",
+            "check",
+            "--class",
+            "ci",
+            "--cpu-millicores",
+            "1500",
+            "--memory-bytes",
+            "268435456",
+            "--require",
+            "linux",
+            "--output",
+            "out.txt",
+            "--output",
+            "empty.txt",
+        ])
+    }
+}
+
+#[test]
+fn exact_cli_one_upload_and_cas() {
+    let f = Farm::new("happy");
+    let attrs = Command::new(BIN)
+        .args(["htcondor", "attrs", "--config"])
+        .arg(&f.worker)
+        .args(["--node", "ep1"])
+        .output()
+        .unwrap();
+    let attrs = String::from_utf8(attrs.stdout).unwrap();
+    assert!(
+        attrs.contains("FarmProfiles = \"check:ci:none,check:batch:none\""),
+        "{attrs}"
+    );
+
+    let body = f.submit("run-1");
+    assert_eq!(body["job"]["id"], "job-000001");
+    assert_eq!(body["job"]["state"], "queued");
+    assert_eq!(body["duplicate"], false);
+    assert_eq!(
+        body["workers_registered"], 1,
+        "fake ad outside inventory: {body}"
+    );
+    // No backend id in a caller-visible record.
+    assert!(!body.to_string().contains("41"), "{body}");
+    let sub = std::fs::read_to_string(f.dir.join("state/spool/job-000001/job.sub")).unwrap();
+    for want in [
+        "request_cpus = 2", // 1500 millicores, whole partitionable CPUs
+        "request_memory = 256",
+        "member(\"check:ci:none\", split(FarmProfiles, \",\"))",
+        "member(\"linux\", split(FarmLabels, \",\"))",
+        "member(FarmNode, {\"ep1\"})",
+        "transfer_output_files = farmd-result.json,farmd-upload.bin,farmd-job.log",
+        "leave_in_queue = true",
+    ] {
+        assert!(sub.contains(want), "{want} not in:\n{sub}");
+    }
+    assert!(
+        !sub.contains("work.sh"),
+        "profile argv leaked to the schedd:\n{sub}"
+    );
+
+    // Idempotent repeat, and a changed body refuses by the same name.
+    assert_eq!(f.submit("run-1")["duplicate"], true);
+    let (ok, _, err) = f.cli(&[
+        "submit",
+        "--idempotency-key",
+        "run-1",
+        "--profile",
+        "check",
+        "--output",
+        "other.txt",
+    ]);
+    assert!(!ok && err.contains("idempotency-conflict"), "{err}");
+    assert_eq!(f.fake()["jobs"].as_object().unwrap().len(), 1);
+
+    let q = f.ok(&["queue", "--explain"]);
+    assert_eq!(q["workers"][0]["id"], "ep1");
+    assert_eq!(q["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(q["jobs"][0]["job"]["state"], "queued");
+
+    f.schedd("job-000001", 2, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "running");
+    assert_eq!(st["job"]["attempts"][0]["worker"], "ep1");
+    assert!(
+        st["explain"].as_str().unwrap().contains("running on ep1"),
+        "{st}"
+    );
+
+    f.run_wrapper("job-000001", 1);
+    f.schedd("job-000001", 4, 1);
+    let done = f.ok(&["wait", "--job", "job-000001", "--timeout-ms", "5000"]);
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
+    assert_eq!(done["job"]["artifacts"].as_array().unwrap().len(), 2);
+    assert_eq!(done["job"]["exit_code"], 0);
+    // Whole objects in the CAS, a manifest, and a spent ledger.
+    let sha = done["job"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["path"] == "out.txt")
+        .unwrap()["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("state/cas/objects").join(&sha)).unwrap(),
+        "hello job-000001\n"
+    );
+    assert!(f
+        .dir
+        .join("state/cas/manifests/job-000001-g1.json")
+        .exists());
+    assert!(
+        std::fs::read_to_string(f.dir.join("state/upload-ledger.json"))
+            .unwrap()
+            .contains("job-000001")
+    );
+
+    let out = f.dir.join("collected");
+    let c = f.ok(&[
+        "collect",
+        "--job",
+        "job-000001",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(c["state"], "succeeded");
+    assert_eq!(
+        std::fs::read_to_string(out.join("out.txt")).unwrap(),
+        "hello job-000001\n"
+    );
+    assert_eq!(std::fs::read(out.join("empty.txt")).unwrap(), b"");
+    assert!(std::fs::read_to_string(out.join("job.log"))
+        .unwrap()
+        .contains("guest-log"));
+    let (ok, _, err) = f.cli(&["cancel", "--job", "job-000001"]);
+    assert!(!ok && err.contains("already-terminal"), "{err}");
+}
+
+#[test]
+fn tampered_upload_rejects_whole_and_cancels_map() {
+    let f = Farm::new("negatives");
+    // Refusals keep the reference names where the contract has them.
+    for (args, want) in [
+        (vec!["status", "--job", "job-000099"], "no-such-job"),
+        (
+            vec!["submit", "--idempotency-key", "x", "--profile", "nope"],
+            "no-worker-can-fit",
+        ),
+        (
+            vec![
+                "submit",
+                "--idempotency-key",
+                "y",
+                "--profile",
+                "check",
+                "--exclusive",
+            ],
+            "backend-unsupported-exclusive",
+        ),
+        (
+            vec![
+                "submit",
+                "--idempotency-key",
+                "z",
+                "--profile",
+                "check",
+                "--class",
+                "nope",
+            ],
+            "bad-class",
+        ),
+    ] {
+        let (ok, _, err) = f.cli(&args);
+        assert!(!ok && err.contains(want), "{args:?} want {want}: {err}");
+    }
+
+    f.submit("tamper");
+    f.run_wrapper("job-000001", 1);
+    let bundle = f.dir.join("state/spool/job-000001/farmd-upload.bin");
+    let mut bytes = std::fs::read(&bundle).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&bundle, bytes).unwrap();
+    f.schedd("job-000001", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "failed", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("quarantine"),
+        "{st}"
+    );
+    assert!(st["job"]["artifacts"].as_array().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_dir(f.dir.join("state/cas/objects"))
+            .unwrap()
+            .count(),
+        0,
+        "rejected bytes reached the CAS"
+    );
+
+    // Queued cancel ends cancelled; running cancel tombstones, then
+    // the schedd removal aborts it.
+    f.submit("q-cancel");
+    let c = f.ok(&["cancel", "--job", "job-000002"]);
+    assert_eq!(c["job"]["state"], "cancelled");
+    f.submit("r-cancel");
+    f.schedd("job-000003", 2, 1);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000003"])["job"]["state"],
+        "running"
+    );
+    let c = f.ok(&["cancel", "--job", "job-000003"]);
+    assert_eq!(c["job"]["state"], "running");
+    assert_eq!(c["job"]["cancel_requested"], true);
+    let st = f.ok(&["status", "--job", "job-000003"]);
+    assert_eq!(st["job"]["state"], "aborted", "{st}");
+
+    // A completed job with no wrapper result (wrapper never installed)
+    // is could-not-run, and a held job explains itself.
+    f.submit("no-wrapper");
+    f.schedd("job-000004", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000004"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(st["job"]["result_reason"]
+        .as_str()
+        .unwrap()
+        .contains("wrapper-result-missing"));
+    f.submit("held");
+    let mut d = f.fake();
+    for (_, j) in d["jobs"].as_object_mut().unwrap() {
+        if j["id"] == "job-000005" {
+            j["status"] = json!(5);
+            j["hold"] = json!("transfer failure");
+        }
+    }
+    std::fs::write(f.dir.join("fake.json"), d.to_string()).unwrap();
+    let st = f.ok(&["status", "--job", "job-000005"]);
+    assert_eq!(st["job"]["state"], "queued");
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("held: transfer failure"),
+        "{st}"
+    );
+}
+
+#[test]
+fn wrapper_rechecks_the_box_not_the_ad() {
+    let f = Farm::new("wrapper");
+    f.submit("veto");
+    // Veto the box after matching: the wrapper refuses, by name.
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
+    cfg["veto_file"] = json!(f.dir.join("veto"));
+    std::fs::write(&f.worker, cfg.to_string()).unwrap();
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.run_wrapper("job-000001", 1);
+    f.schedd("job-000001", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("vetoed"),
+        "{st}"
+    );
+}

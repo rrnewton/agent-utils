@@ -897,6 +897,18 @@ fn prepare(
     }
     let bundle_path = attempt.join("input.bundle");
     std::fs::write(&bundle_path, &bundle).map_err(|e| e.to_string())?;
+    materialise(job, &bundle_path, checkout, deadline)
+}
+
+/// Clone and verify an exact bundle already on disk: HEAD, tree, and
+/// cleanliness, shared by the pull worker and the HTCondor wrapper so
+/// a transferred bundle is judged exactly as a fetched one.
+pub(crate) fn materialise(
+    job: &Job,
+    bundle_path: &Path,
+    checkout: &Path,
+    deadline: Instant,
+) -> Result<(), String> {
     let (b, c) = (
         bundle_path.to_string_lossy().into_owned(),
         checkout.to_string_lossy().into_owned(),
@@ -1149,7 +1161,7 @@ fn report(
 /// The child's stdout/stderr pipe, drained into the local log up to the
 /// server cap plus one byte (so truncation is provable), the rest discarded
 /// as it arrives: the log fills neither disk nor a blocked pipe.
-fn capped_log(
+pub(crate) fn capped_log(
     path: &Path,
     cap: u64,
 ) -> Result<(std::fs::File, Arc<AtomicBool>, std::thread::JoinHandle<()>), String> {
@@ -1235,7 +1247,7 @@ pub(crate) fn stop_group(child: &mut Child, pid: i32) -> (bool, String) {
 }
 
 /// Stop an attempt by its custody: recorded container, or proven group.
-fn stop_attempt(
+pub(crate) fn stop_attempt(
     c: &Option<executor::Container>,
     cg: &Option<governor::JobCgroup>,
     child: &mut Child,
@@ -1277,10 +1289,10 @@ fn stop_attempt(
     }
 }
 
-struct Collected {
-    got: Vec<(String, Vec<u8>)>,
-    missing: Vec<String>,
-    notes: Vec<String>,
+pub(crate) struct Collected {
+    pub(crate) got: Vec<(String, Vec<u8>)>,
+    pub(crate) missing: Vec<String>,
+    pub(crate) notes: Vec<String>,
 }
 /// Read declared outputs out of the work directory, under one bound
 /// for the whole walk: a hung FUSE daemon can block canonicalize,
@@ -1288,7 +1300,7 @@ struct Collected {
 /// a timeout leaves that thread to the disk guard's lazy detach
 /// rather than holding the attempt (and its slot) with it. Uploads
 /// stay on the caller, each under its wire deadline.
-fn collect_outputs(
+pub(crate) fn collect_outputs(
     work: &Path,
     outputs: &[String],
     cap: u64,

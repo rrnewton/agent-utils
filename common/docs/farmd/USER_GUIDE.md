@@ -450,6 +450,24 @@ without claiming, `token list|revoke` operate under the transaction lock
 `unit-templates` prints systemd user units without installing anything.
 Claim errors back off to 30 s with one log line per streak.
 
+## HTCondor backend
+
+`submit/status/queue/cancel/wait/collect` take either the reference
+options or `--backend-config FILE` (strict JSON: `backend` `"htcondor"`,
+`state_dir`, `submitter`, `condor_config`, `condor_bin_dir` null,
+`schedd` null, `inventory` [], explicit `upload_quota_bytes` and
+`upload_quota_files`, `log_cap_bytes` 8388608, `command_timeout_secs`
+60). Records, states, idempotency, and refusal names are farmd's;
+cluster/proc never leave the coordinator's private record.
+`farmd htcondor attrs --config WORKER.json --node NODE` prints startd
+attributes; `farmd htcondor wrapper` is the execute box's
+`USER_JOB_WRAPPER`, ignoring the transferred executable and running
+only a locally configured profile. Outputs arrive as one quarantined
+upload through schedd transfer and are verified before CAS promotion;
+no execute box writes the store. Governor, cpuset, exclusive jobs, and
+non-safe-id labels refuse by name in this cut. Wiring, the loopback
+demo, and every gap are in common/docs/farmd/HTCONDOR.md.
+
 ## Wire, and what is not claimed
 
 One request per connection: a small single-line strict JSON header
@@ -483,7 +501,7 @@ submitter; wall-clock steps move leases.
 
 Not yet, and not smuggled in as flags: a proven second-machine trial
 (the Unix/SSH shape and runbook exist; no fleet has run it), TLS or SSH
-forced-command stdio, HTCondor, Docker live, deterministic-runner jobs,
+forced-command stdio, HTCondor on an intended network (the loopback backend and demo exist), Docker live, deterministic-runner jobs,
 governed containers, IO/GPU caps, gate
 or hub integration, real validation, runner populations, step-level
 distribution, Windows, unowned boxes, high availability. A full bundle of a

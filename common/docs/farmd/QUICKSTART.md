@@ -14,7 +14,7 @@ workers under a directory you name, spreads eight synthetic jobs, collects
 every output, and prints counts and wall time:
 
 ```bash
-cargo build --release -p farmd --manifest-path rs/Cargo.toml
+rs/farmd/install.sh            # or: rs/farmd/install.sh            # or: cargo build --release -p farmd --manifest-path rs/Cargo.toml
 rs/farmd/demo.sh rs/target/release/farmd "$(mktemp -d)"
 ```
 
@@ -55,6 +55,20 @@ git bundle create run.bundle HEAD
 farmd submit ... --bundle run.bundle \
   --commit "$(git rev-parse HEAD)" --tree "$(git rev-parse 'HEAD^{tree}')"
 ```
+
+The same six client verbs also run on HTCondor, picked by one config file
+(`--backend-config FILE` instead of the reference options), with the
+execute box running only its own configured profiles through
+`farmd htcondor wrapper`. One real container job on a loopback
+IDTOKENS pool, keyless execute box:
+
+```bash
+rs/farmd/install.sh
+python3 rs/farmd/htcondor-demo.py ~/.local/bin/farmd "$(mktemp -d)" /path/to/condor
+```
+
+common/docs/farmd/HTCONDOR.md has the wiring, data path, and gaps
+(intended-network CCB first).
 
 ## What to know next
 

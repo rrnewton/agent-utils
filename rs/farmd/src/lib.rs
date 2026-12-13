@@ -27,6 +27,8 @@ pub mod executor;
 pub mod governor;
 /// Host object-store trait and process plugin; credentials stay on the host.
 pub mod host_store;
+/// HTCondor behind the scheduler trait, and its execute wrapper.
+pub mod htcondor;
 /// Kubelet-style image GC over a proved, quota-bounded cache filesystem.
 pub mod image_gc;
 /// Canonical hash-addressed job, profile, and result manifests.
