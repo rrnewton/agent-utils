@@ -404,8 +404,30 @@ mod tests {
         }
     }
 
+    /// Write `script` to `path` as an executable through a short-lived `sh`, so that no
+    /// descriptor open for writing to it ever exists in this process. A script that a test
+    /// writes itself and runs at once can fail with "Text file busy": a child that another
+    /// test's thread forks while the file is open keeps a copy of that descriptor until the
+    /// child executes (#2595 skill-install-liar-argv-flake). A rename would not help, because
+    /// the descriptor is held on the inode, not the name.
     fn executable(path: &Path, script: &str) -> PathBuf {
-        fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        use std::io::Write as _;
+        let mut writer = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\"")
+            .arg("sh")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start the script writer");
+        writer
+            .stdin
+            .take()
+            .expect("writer stdin")
+            .write_all(format!("#!/bin/sh\n{script}\n").as_bytes())
+            .expect("send the script");
+        let status = writer.wait().expect("wait for the script writer");
+        assert!(status.success(), "could not write {}", path.display());
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         path.to_path_buf()
     }
@@ -569,15 +591,21 @@ mod tests {
             &format!("printf '%s\\n' \"$@\" > '{}'\n{receipt}", argv.display()),
         );
         let error = install_muse_with(&liar, &config, true, INSTALL_TIMEOUT).unwrap_err();
-        assert!(fs::read_to_string(&argv)
-            .unwrap()
-            .lines()
-            .any(|line| line == "--force"));
+        // Name the error before reading the argv file. A failure before the script's first
+        // line leaves no argv file, so reading it first would report only that absence and
+        // lose the cause (#2595 skill-install-liar-argv-flake).
         assert!(
             error
                 .to_string()
                 .contains("refusing to overwrite divergent skill"),
             "{error}"
+        );
+        let arguments = fs::read_to_string(&argv).unwrap_or_else(|read| {
+            panic!("the lying manager left no argv file ({read}); the install error was: {error}")
+        });
+        assert!(
+            arguments.lines().any(|line| line == "--force"),
+            "{arguments}"
         );
         fs::remove_file(config.join("skills/agentctl/SKILL.md")).unwrap();
         assert_eq!(

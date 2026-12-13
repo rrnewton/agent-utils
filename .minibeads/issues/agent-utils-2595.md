@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-30T09:15:00-05:00
-updated_at: 2026-11-30T09:15:00-05:00
+updated_at: 2026-12-13T14:02:40.478644592+00:00
 ---
 
 # Description
@@ -40,3 +40,35 @@ The runs: release build of main as the gate's `rust.agentctl.test` step builds i
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb, found during the `#2575 agentctl-lib-tests-parallel-flake` runs; the number is from coordb. Related: `#2575`, owner rule 346. cl-flaketriage keeps the run logs.
+
+## Code change, many-run proof pending
+
+[spacecraft-preview] 2026-12-13: the lying run now asserts its error text
+before it reads the argv file, and a missing argv file also prints that
+error. So a failure before the script's first line names itself, instead of
+reporting only the absent file. The test-only `executable` helper writes
+each script through a short-lived `sh`, in the same shape as the
+`subagents` test writer, so no descriptor open for writing to the script
+ever exists in the test process and no concurrent fork can inherit one.
+The design's rename was not used, because such a descriptor is held on the
+inode, not the name; no exec retry or production code was needed. Every
+user of the helper gets this, including the output-bound, deadline,
+hostile-path and symlinked-destination tests, and the mode stays `0o700`.
+
+The original red's cause stays unproved, because that red never printed
+its error. This removes the `ETXTBSY` class for these scripts by
+construction, but a 30 s install timeout or another pre-script failure is
+only named now, not removed. The three behaviours stay asserted: the
+native manager's arguments and installed skill, an identical skill
+reported unchanged without running it again, and a lying manager refused
+both with `--force` over divergent content and with the skill absent.
+
+This issue stays open, because its acceptance runs were not done: no 5
+unloaded and 5 CPU-quota full parallel library runs at the default thread
+count, no hot-host run at load1 at or above 237, and so no load1 per run
+to record. Focused evidence only: a kernel probe showed the old shape
+refused with `ETXTBSY` while a forked sibling held the write descriptor,
+and the writer-subprocess shape running with its sibling still alive;
+rustfmt check, issue-parse, issue-numbers and client-names were clean. A
+validation gate was running, so no cargo ran here at all: the focused Rust
+test, clippy and the broad gate are all still to run.
