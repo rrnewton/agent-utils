@@ -809,7 +809,7 @@ status for the others); {notices}",
         match outcome {
             ReminderOutcome::Withdrawn(_) => {
                 if let Some(seen_working) = seen_working {
-                    self.hold_off(seen_working);
+                    self.hold_off(seen_working, Instant::now());
                 }
             }
             ReminderOutcome::Waiting(_) => {}
@@ -841,12 +841,12 @@ status for the others); {notices}",
     /// A reminder was taken back out of the queue, or never queued, when the turn evidence had
     /// counted `seen_working`: hold off the next until the coordinator has been seen working, or
     /// for the retry delay.
-    fn hold_off(&mut self, seen_working: u64) {
+    fn hold_off(&mut self, seen_working: u64, now: Instant) {
         self.withdrawals = self.withdrawals.saturating_add(1);
         let delay = retry_delay(self.retry_first, self.withdrawals, self.retry_max);
         self.hold = Some(Hold {
             seen_working,
-            until: Instant::now() + delay,
+            until: now + delay,
         });
         self.say(format_args!(
             "agentctl: reply reminders: no other reminder is sent until the coordinator has been \
@@ -859,7 +859,7 @@ seen working and is idle again, or for {}s if it is not seen working",
     /// once the coordinator has been seen working since, which also ends the idle period, so the
     /// next reminder waits for a whole idle period after that work; or, if it has not been seen
     /// working, once the retry delay has passed, and the idle period goes on.
-    fn held(&mut self, turn: &TurnEvidence) -> bool {
+    fn held(&mut self, turn: &TurnEvidence, now: Instant) -> bool {
         let Some(hold) = &self.hold else {
             return false;
         };
@@ -868,7 +868,7 @@ seen working and is idle again, or for {}s if it is not seen working",
             self.withdrawals = 0;
             self.period.end();
             false
-        } else if Instant::now() < hold.until {
+        } else if now < hold.until {
             true
         } else {
             self.hold = None;
@@ -967,7 +967,7 @@ seen working and is idle again, or for {}s if it is not seen working",
         }
         // While a reminder taken back out of the queue holds off the next, Herdr's status still
         // ends the idle period, but Claude Code is not asked.
-        if self.held(turn) {
+        if self.held(turn, Instant::now()) {
             self.herdr_idle(&info, turn);
             self.note_withheld(
                 eligible.len(),
@@ -1652,16 +1652,19 @@ mod tests {
 
     #[test]
     fn a_hold_ends_once_the_coordinator_is_seen_working_or_its_delay_has_passed() {
+        // One origin only (#2609 agentctl-hold-ends-reminder-flake): every time below is a
+        // fixed offset from it, so no assertion reads real time or sleeps.
+        let base = Instant::now();
         let mut reminders = ReplyReminders::with_source(
             Duration::from_secs(10),
             Box::new(Answers(std::sync::Mutex::new(Vec::new()))),
         );
         let mut turn = TurnEvidence::default();
         turn.status("idle");
-        assert!(!reminders.held(&turn), "nothing holds at first");
-        reminders.hold_off(turn.seen_working());
+        assert!(!reminders.held(&turn, base), "nothing holds at first");
+        reminders.hold_off(turn.seen_working(), base);
         assert_eq!(reminders.withdrawals, 1);
-        assert!(reminders.held(&turn));
+        assert!(reminders.held(&turn, base));
         // Neither a prompt the loop asked to be typed nor a screen that shows no running turn is
         // a sign of work.
         turn.report(&CycleReport {
@@ -1670,21 +1673,21 @@ mod tests {
         });
         turn.read("visible output");
         turn.status("idle");
-        assert!(reminders.held(&turn));
+        assert!(reminders.held(&turn, base));
         // Herdr reporting the pane working is: the hold, the run of withdrawals and the idle
         // period all end.
         reminders.period.idle(1);
         turn.status("working");
-        assert!(!reminders.held(&turn));
+        assert!(!reminders.held(&turn, base));
         assert_eq!(reminders.withdrawals, 0);
         assert_eq!(reminders.period.since_millis, None);
         assert!(reminders.hold.is_none());
 
         // A screen that shows a running turn is a sign of work too.
-        reminders.hold_off(turn.seen_working());
-        assert!(reminders.held(&turn));
+        reminders.hold_off(turn.seen_working(), base);
+        assert!(reminders.held(&turn, base));
         turn.read("✻ Thinking… (esc to interrupt)\n");
-        assert!(!reminders.held(&turn));
+        assert!(!reminders.held(&turn, base));
 
         // Not seen working, a hold lasts its delay, after which the idle period goes on.
         let mut reminders = ReplyReminders::with_source(
@@ -1694,18 +1697,23 @@ mod tests {
         .with_retry(Duration::from_millis(50), Duration::from_secs(1));
         let turn = TurnEvidence::default();
         reminders.period.idle(7);
-        reminders.hold_off(turn.seen_working());
-        assert!(reminders.held(&turn));
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(!reminders.held(&turn));
+        reminders.hold_off(turn.seen_working(), base);
+        assert!(reminders.held(&turn, base + Duration::from_millis(49)));
+        assert!(
+            !reminders.held(&turn, base + Duration::from_millis(50)),
+            "a hold ends at its exact end time"
+        );
         assert_eq!(reminders.period.since_millis, Some(7));
         assert_eq!(reminders.withdrawals, 1, "the next in a row waits longer");
-        reminders.hold_off(turn.seen_working());
-        assert!(reminders
-            .hold
-            .as_ref()
-            .is_some_and(|hold| hold.until.saturating_duration_since(Instant::now())
-                > Duration::from_millis(60)));
+        reminders.hold_off(turn.seen_working(), base + Duration::from_millis(50));
+        assert_eq!(reminders.withdrawals, 2);
+        assert_eq!(
+            reminders.hold.as_ref().map(|hold| hold.until),
+            Some(base + Duration::from_millis(150)),
+            "the second hold in a row lasts twice the first"
+        );
+        assert!(reminders.held(&turn, base + Duration::from_millis(149)));
+        assert!(!reminders.held(&turn, base + Duration::from_millis(150)));
     }
 
     #[test]

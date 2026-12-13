@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-30T13:49:00-05:00
-updated_at: 2026-11-30T13:49:00-05:00
+updated_at: 2026-12-13T12:38:17.000000000+00:00
 ---
 
 # Description
@@ -47,3 +47,30 @@ Cause: if the thread is descheduled for more than 40 ms between the second `hold
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb, from the robust-tests triage (item 9); the number is from coordb. Runs: `base-4` and `base-11` of the `#2604` baseline. Related: `#2604`, owner rule 346.
+
+## Code change, repeat proof pending
+
+[spacecraft-preview] 2026-12-13: the two private hold methods take the time
+instead of reading it, so no clock field or trait object was needed.
+`hold_off` and `held` each take a monotonic `now: Instant`, and their one
+production caller each passes `Instant::now()`, so the log line, delay ladder
+and state changes are unchanged. `record`'s wall-time milliseconds were not
+reused, because the hold is monotonic.
+
+The named test captures one origin before its assertions and uses fixed
+offsets from it, so no assertion reads real time and nothing sleeps. The
+status and screen legs still show work ending the hold at once and resetting
+the count and idle period. The delay leg pins more than the old test: held at
+49 ms, ended at exactly 50 ms with the idle period kept, a second hold whose
+`until` is exactly 150 ms from the origin, held at 149 ms and ended at
+150 ms.
+
+This issue stays open, because its repeat proof was not done: no 25 full
+parallel library runs and no hot-host run at load1 at or above 237. Focused
+evidence only: the named test and the retry-delay ladder test passed in
+release, and rustfmt, client-names and issue-parse were clean; a validation gate then
+started, so clippy did not run here and no broad gate did either. One nearby race stays outside
+this item: the owner-loop test
+`a_reminder_taken_back_is_tried_again_after_its_retry_delay_though_the_agent_never_works`
+in `chat_service.rs` uses a one second retry and samples the held state after
+600 ms, so a slow loop could cross the full second first.
